@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>RektBull in Telegram</title>
+  <!-- Telegram's own Mini App script, as its docs give it (core.telegram.org/bots/webapps): before any other script. -->
+  <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+  <style>
+    body { padding: 12px 14px calc(18px + env(safe-area-inset-bottom, 0px)); }
+    .tg-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .tg-top strong { font-family: var(--display); font-size: 20px; }
+    .tg-card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+    .tg-card h2 { font-size: 16px; margin: 0 0 8px; }
+    .tg-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .tg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .tg-grid label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+    .tg-grid input, .tg-grid select { width: 100%; box-sizing: border-box; }
+    .tg-pos, .tg-alert { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 6px; }
+    .tg-pos:first-child, .tg-alert:first-child { border-top: 0; }
+    .tg-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .tg-seg button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+    .tg-apps { display: grid; gap: 4px; }
+    .tg-apps a { display: block; padding: 10px; border-radius: 10px; background: var(--soft); color: var(--text); text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="tg-top"><strong>RektBull</strong><span id="tg-who" class="small muted"></span></div>
+  <p id="tg-msg" class="msg"></p>
+
+  <section class="tg-card" id="tg-unlinked" hidden>
+    <h2>Link your RektBull account</h2>
+    <p id="tg-how" class="small"></p>
+    <button id="tg-open-site" class="primary" type="button">Open rektbull.com</button>
+  </section>
+
+  <section class="tg-card" id="tg-perps" hidden>
+    <h2>Hyperliquid perps</h2>
+    <p id="tg-grant" class="small"></p>
+    <div id="tg-positions"></div>
+    <p id="tg-pos-src" class="small muted"></p>
+  </section>
+
+  <section class="tg-card" id="tg-trade" hidden>
+    <h2>Open a position</h2>
+    <p id="tg-trade-off" class="small" hidden></p>
+    <div id="tg-trade-form">
+      <div class="tg-seg"><button type="button" id="tg-long" aria-pressed="true">Long</button><button type="button" id="tg-short" aria-pressed="false">Short</button></div>
+      <div class="tg-grid" style="margin-top:8px">
+        <label>Market<input id="tg-coin" value="BTC" autocomplete="off" autocapitalize="characters"></label>
+        <label>Size (USD)<input id="tg-size" type="number" inputmode="decimal" min="10" step="1" value="50"></label>
+        <label>Leverage (x)<input id="tg-lev" type="number" inputmode="numeric" min="1" step="1" value="2"></label>
+        <label>Stop-loss (%)<input id="tg-sl" type="number" inputmode="decimal" min="0.5" step="0.5" placeholder="none"></label>
+        <label>Take-profit (%)<input id="tg-tp" type="number" inputmode="decimal" min="0.5" step="0.5" placeholder="none"></label>
+      </div>
+      <div class="tg-row" style="margin-top:10px"><button id="tg-go" class="primary" type="button">Review and open</button></div>
+      <p id="tg-risk" class="small muted"></p>
+    </div>
+  </section>
+
+  <section class="tg-card" id="tg-alerts" hidden>
+    <h2>Latest alerts</h2>
+    <div id="tg-alert-list"></div>
+  </section>
+
+  <p class="small muted">RektBull never asks for your seed phrase or private key. Every buy is signed by your own wallet; RektBull's Hyperliquid agent can trade within your limits and can never withdraw.</p>
+
+  <script src="/common.js"></script>
+  <script src="/tg.js"></script>
+</body>
+</html>

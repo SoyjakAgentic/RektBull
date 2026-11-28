@@ -225,4 +225,4 @@ async function notify(intent) {
   await bot.send(String(intent.notify_chat), text).catch(err => logger.warn('telegram perps: result not sent', { error: err.message }));
 }
 
-module.exports = { COMMAND, status, setEnabled, command, callback, notify, parseOpen, TgRefused };
+module.exports = { COMMAND, status, setEnabled, command, callback, notify, parseOpen, openRefusal, describe, TgRefused };
