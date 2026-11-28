@@ -25,8 +25,8 @@ use anchor_lang::solana_program::{
     system_instruction,
 };
 use anchor_spl::token_2022::spl_token_2022::{
-    extension::{transfer_fee::TransferFeeAmount, BaseStateWithExtensions, StateWithExtensions},
-    state::Account as SplAccount,
+    extension::{transfer_fee::TransferFeeAmount, BaseStateWithExtensions, ExtensionType, StateWithExtensions},
+    state::{Account as SplAccount, Mint as SplMint},
 };
 use anchor_spl::token_interface::{
     self, CloseAccount, Mint, TokenAccount, TokenInterface, TransferChecked,
@@ -132,6 +132,426 @@ pub fn fee_on_used(used: u64) -> u64 {
     ((used as u128) * (FEE_BPS as u128) / (10_000 - FEE_BPS as u128)) as u64
 }
 
+/// What a swap must do for whoever asked (an order's fill or a budget's buy).
+pub struct Terms {
+    /// Whose input and output: the input comes only from them, the output goes only to them.
+    pub owner: Pubkey,
+    pub input_mint: Pubkey,
+    pub output_mint: Pubkey,
+    /// The output is delivered as native SOL (output_mint is then wrapped SOL).
+    pub output_native: bool,
+    /// The least that must reach the owner, after the fee.
+    pub minimum: u64,
+}
+
+/// What a swap did.
+pub struct Swapped {
+    pub fee: u64,
+    /// What reached the owner.
+    pub delivered: u64,
+    /// What the owner paid, the fee included, when the input is a base asset (wrapped SOL, USDC, USDT): what the venue
+    /// used plus the fee. Zero when the input isn't one.
+    pub paid: u64,
+}
+
+/// The accounts a swap uses: the same in a fill (Fill) and a budget buy (BudgetBuy).
+pub struct Swap<'a, 'info> {
+    pub executor: AccountInfo<'info>,
+    pub owner: &'a UncheckedAccount<'info>,
+    pub delegate: &'a UncheckedAccount<'info>,
+    pub transit: &'a UncheckedAccount<'info>,
+    pub source: &'a InterfaceAccount<'info, TokenAccount>,
+    pub input_mint: &'a InterfaceAccount<'info, Mint>,
+    pub transit_in: &'a InterfaceAccount<'info, TokenAccount>,
+    pub input_token_program: &'a Interface<'info, TokenInterface>,
+    pub output_mint: Option<&'a InterfaceAccount<'info, Mint>>,
+    pub transit_out: Option<&'a InterfaceAccount<'info, TokenAccount>>,
+    pub owner_out: Option<&'a InterfaceAccount<'info, TokenAccount>>,
+    pub output_token_program: Option<&'a Interface<'info, TokenInterface>>,
+    pub fee_wallet: &'a UncheckedAccount<'info>,
+    pub fee_in: Option<&'a InterfaceAccount<'info, TokenAccount>>,
+    pub fee_out: Option<&'a InterfaceAccount<'info, TokenAccount>>,
+    pub venue: &'a UncheckedAccount<'info>,
+    pub system_program: &'a Program<'info, System>,
+    pub transit_bump: u8,
+    pub delegate_bump: u8,
+}
+
+/// A Swap from a Fill's or a BudgetBuy's accounts (their swap accounts have the same names).
+macro_rules! swap_of {
+    ($a:expr, $bumps:expr) => {
+        Swap {
+            executor: $a.executor.to_account_info(),
+            owner: &$a.owner,
+            delegate: &$a.delegate,
+            transit: &$a.transit,
+            source: &$a.source,
+            input_mint: &$a.input_mint,
+            transit_in: &$a.transit_in,
+            input_token_program: &$a.input_token_program,
+            output_mint: $a.output_mint.as_deref(),
+            transit_out: $a.transit_out.as_deref(),
+            owner_out: $a.owner_out.as_deref(),
+            output_token_program: $a.output_token_program.as_ref(),
+            fee_wallet: &$a.fee_wallet,
+            fee_in: $a.fee_in.as_deref(),
+            fee_out: $a.fee_out.as_deref(),
+            venue: &$a.venue,
+            system_program: &$a.system_program,
+            transit_bump: $bumps.transit,
+            delegate_bump: $bumps.delegate,
+        }
+    };
+}
+
+/// One swap through a venue the caller has already checked: `amount_in` from the owner's `source` (through the
+/// delegate) to transit, the venue's call signed by transit only, the fee, the output to the owner only, unused input
+/// back, and at least `t.minimum` delivered. Transit holds nothing afterwards.
+/// `unwrap_in`: the input is wrapped SOL, sent to the venue as native SOL (pump.fun's curve is bought
+/// with SOL); unused SOL goes back to the owner as native SOL. For output paid as native SOL through an
+/// exchange that pays wrapped SOL (PumpSwap, Jupiter), `transit_out` is transit's wrapped-SOL account: it is
+/// unwrapped after the exchange call.
+fn swap<'a, 'info>(
+    a: &Swap<'a, 'info>,
+    remaining: &[AccountInfo<'info>],
+    t: &Terms,
+    amount_in: u64,
+    unwrap_in: bool,
+    venue_data: Vec<u8>,
+) -> Result<Swapped> {
+    require_keys_eq!(a.owner.key(), t.owner, OrderError::BadFill);
+    // The owner never signs a fill: their signature must never be anywhere a venue could see it (second AI
+    // audit, L-1).
+    require!(!a.owner.is_signer, OrderError::BadFill);
+    require!(a.venue.executable, OrderError::VenueNotAllowed);
+    require!(!unwrap_in || (t.input_mint == WSOL_MINT && !t.output_native), OrderError::BadFill);
+    let output_native = t.output_native;
+    let fee_on_input = is_base(&t.input_mint);
+    let fee_on_output = !fee_on_input && (output_native || is_base(&t.output_mint));
+
+    let owner_key = a.owner.key();
+    let transit_bump = [a.transit_bump];
+    let delegate_bump = [a.delegate_bump];
+    let transit_seeds: &[&[u8]] = &[TRANSIT_SEED, owner_key.as_ref(), &transit_bump];
+    let delegate_seeds: &[&[u8]] = &[DELEGATE_SEED, &delegate_bump];
+
+    // What has reached the owner so far: measured again at the end.
+    let owner_lamports_before = a.owner.lamports();
+    let owner_out_before = match a.owner_out {
+        Some(acc) => acc.amount,
+        None => 0,
+    };
+    // Output accounts must match the terms.
+    if output_native {
+        // Native SOL out. An exchange that pays wrapped SOL (PumpSwap, Jupiter) pays it into transit's
+        // wrapped-SOL account, passed as transit_out; it is unwrapped after the exchange call.
+        require!(a.owner_out.is_none(), OrderError::BadFill);
+        if let Some(transit_out) = a.transit_out {
+            require_keys_eq!(transit_out.mint, WSOL_MINT, OrderError::BadFill);
+            require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
+            require!(a.output_token_program.is_some(), OrderError::BadFill);
+        }
+    } else {
+        let (Some(owner_out), Some(transit_out), Some(mint)) = (a.owner_out, a.transit_out, a.output_mint) else {
+            return err!(OrderError::BadFill);
+        };
+        require_keys_eq!(mint.key(), t.output_mint, OrderError::BadFill);
+        require_keys_eq!(owner_out.mint, t.output_mint, OrderError::BadFill);
+        require_keys_eq!(owner_out.owner, t.owner, OrderError::BadFill);
+        require_keys_eq!(transit_out.mint, t.output_mint, OrderError::BadFill);
+        require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
+    }
+
+    // 1. The input, from the owner only (the delegate's one job).
+    token_interface::transfer_checked(
+        CpiContext::new_with_signer(
+            a.input_token_program.to_account_info(),
+            TransferChecked {
+                from: a.source.to_account_info(),
+                mint: a.input_mint.to_account_info(),
+                to: a.transit_in.to_account_info(),
+                authority: a.delegate.to_account_info(),
+            },
+            &[delegate_seeds],
+        ),
+        amount_in,
+        a.input_mint.decimals,
+    )?;
+
+    // 2. Unwrapping (the fee on the input side is charged after the venue call, on what the venue used).
+    let mut fee: u64 = 0;
+    let mut paid: u64 = 0;
+    if unwrap_in {
+        // Unwrap: close transit's wrapped-SOL account into transit; the account's rent goes back to the
+        // executor who opened it, the SOL stays for the venue.
+        let before = a.transit.lamports();
+        token_interface::close_account(CpiContext::new_with_signer(
+            a.input_token_program.to_account_info(),
+            CloseAccount {
+                account: a.transit_in.to_account_info(),
+                destination: a.transit.to_account_info(),
+                authority: a.transit.to_account_info(),
+            },
+            &[transit_seeds],
+        ))?;
+        let got = a.transit.lamports().checked_sub(before).ok_or(OrderError::Math)?;
+        let rent = got.checked_sub(amount_in).ok_or(OrderError::Math)?;
+        send_lamports(a.transit, &a.executor, a.system_program, rent, transit_seeds)?;
+    }
+    // What the venue may use: transit's SOL (unwrapped) or transit's input tokens, measured before the call.
+    let sol_before = a.transit.lamports();
+    let mut t_in = a.transit_in.clone();
+    if !unwrap_in {
+        t_in.reload()?;
+    }
+    let in_before = if unwrap_in { 0 } else { t_in.amount };
+
+    // 3. The venue, with transit as the trader, and only transit's signature: nothing else this program
+    //    controls signs, and no signer of this transaction (the executor) is passed on.
+    let metas: Vec<AccountMeta> = remaining
+        .iter()
+        .map(|acc| {
+            require_keys_neq!(*acc.key, a.delegate.key(), OrderError::BadFill);
+            Ok(AccountMeta {
+                pubkey: *acc.key,
+                is_signer: *acc.key == a.transit.key(),
+                is_writable: acc.is_writable,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut infos: Vec<AccountInfo<'info>> = remaining.to_vec();
+    infos.push(a.transit.to_account_info());
+    infos.push(a.venue.to_account_info());
+    invoke_signed(
+        &Instruction { program_id: a.venue.key(), accounts: metas, data: venue_data },
+        &infos,
+        &[transit_seeds],
+    )?;
+
+    // The fee on the input side (SOL, USDC, USDT): FEE_BPS of what the venue used plus the fee, taken from what
+    // it left (second AI audit, L-2: unused input pays no fee).
+    if unwrap_in {
+        let left = a.transit.lamports();
+        let used = sol_before.saturating_sub(left);
+        fee = fee_on_used(used);
+        // The fill must leave room for the fee: a venue that used everything can't make it fee-free (re-review, N-2).
+        require!(fee <= left, OrderError::NoRoomForFee);
+        send_lamports(a.transit, &a.fee_wallet.to_account_info(), a.system_program, fee, transit_seeds)?;
+        paid = used + fee;
+    } else if fee_on_input {
+        t_in.reload()?;
+        let used = in_before.saturating_sub(t_in.amount);
+        fee = fee_on_used(used);
+        require!(fee <= t_in.amount, OrderError::NoRoomForFee);
+        let fee_in = a.fee_in.ok_or(OrderError::BadFill)?;
+        require_keys_eq!(fee_in.mint, t.input_mint, OrderError::BadFill);
+        require_keys_eq!(fee_in.owner, FEE_WALLET, OrderError::BadFill);
+        if fee > 0 {
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    a.input_token_program.to_account_info(),
+                    TransferChecked {
+                        from: a.transit_in.to_account_info(),
+                        mint: a.input_mint.to_account_info(),
+                        to: fee_in.to_account_info(),
+                        authority: a.transit.to_account_info(),
+                    },
+                    &[transit_seeds],
+                ),
+                fee,
+                a.input_mint.decimals,
+            )?;
+        }
+        paid = used + fee;
+    }
+
+    // 4. The output to the owner (less the fee on the output side), and unused input back.
+    if output_native {
+        if let Some(transit_out) = a.transit_out {
+            // Unwrap: close transit's wrapped-SOL account into transit. Its rent goes back to the executor
+            // who opened it; the wrapped SOL it held is this fill's proceeds.
+            let mut tw = transit_out.clone();
+            tw.reload()?;
+            let before = a.transit.lamports();
+            token_interface::close_account(CpiContext::new_with_signer(
+                a.output_token_program.ok_or(OrderError::BadFill)?.to_account_info(),
+                CloseAccount {
+                    account: transit_out.to_account_info(),
+                    destination: a.transit.to_account_info(),
+                    authority: a.transit.to_account_info(),
+                },
+                &[transit_seeds],
+            ))?;
+            let got = a.transit.lamports().checked_sub(before).ok_or(OrderError::Math)?;
+            let rent = got.checked_sub(tw.amount).ok_or(OrderError::Math)?;
+            send_lamports(a.transit, &a.executor, a.system_program, rent, transit_seeds)?;
+        }
+        // Everything transit now holds is this fill's proceeds.
+        let out = a.transit.lamports();
+        if fee_on_output {
+            fee = fee_of(out);
+            send_lamports(a.transit, &a.fee_wallet.to_account_info(), a.system_program, fee, transit_seeds)?;
+        }
+        send_lamports(a.transit, &a.owner.to_account_info(), a.system_program, a.transit.lamports(), transit_seeds)?;
+    } else {
+        let transit_out = a.transit_out.unwrap();
+        let owner_out = a.owner_out.unwrap();
+        let out_mint = a.output_mint.unwrap();
+        let out_program = a.output_token_program.ok_or(OrderError::BadFill)?;
+        let mut transit_out_info = transit_out.clone();
+        transit_out_info.reload()?;
+        let mut out = transit_out_info.amount;
+        if fee_on_output && out > 0 {
+            fee = fee_of(out);
+            let fee_out = a.fee_out.ok_or(OrderError::BadFill)?;
+            require_keys_eq!(fee_out.mint, t.output_mint, OrderError::BadFill);
+            require_keys_eq!(fee_out.owner, FEE_WALLET, OrderError::BadFill);
+            if fee > 0 {
+                token_interface::transfer_checked(
+                    CpiContext::new_with_signer(
+                        out_program.to_account_info(),
+                        TransferChecked { from: transit_out.to_account_info(), mint: out_mint.to_account_info(), to: fee_out.to_account_info(), authority: a.transit.to_account_info() },
+                        &[transit_seeds],
+                    ),
+                    fee,
+                    out_mint.decimals,
+                )?;
+            }
+            out -= fee;
+        }
+        if out > 0 {
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    out_program.to_account_info(),
+                    TransferChecked { from: transit_out.to_account_info(), mint: out_mint.to_account_info(), to: owner_out.to_account_info(), authority: a.transit.to_account_info() },
+                    &[transit_seeds],
+                ),
+                out,
+                out_mint.decimals,
+            )?;
+        }
+        // Transit's account for the output is empty now: its rent goes back to the executor who opened it
+        // (re-review, N-1), when the token program lets it close.
+        close_if_empty(transit_out, out_program, &a.executor, a.transit, transit_seeds)?;
+        // Unused native input (a curve buy that spent less) goes back to the owner as SOL.
+        let rest = a.transit.lamports();
+        if rest > 0 {
+            send_lamports(a.transit, &a.owner.to_account_info(), a.system_program, rest, transit_seeds)?;
+        }
+    }
+    if !unwrap_in {
+        // Unused token input goes back to the account it came from.
+        let mut t_in = a.transit_in.clone();
+        t_in.reload()?;
+        if t_in.amount > 0 {
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    a.input_token_program.to_account_info(),
+                    TransferChecked { from: a.transit_in.to_account_info(), mint: a.input_mint.to_account_info(), to: a.source.to_account_info(), authority: a.transit.to_account_info() },
+                    &[transit_seeds],
+                ),
+                t_in.amount,
+                a.input_mint.decimals,
+            )?;
+        }
+        // Empty now: its rent goes back to the executor who opened it (re-review, N-1).
+        close_if_empty(a.transit_in, a.input_token_program, &a.executor, a.transit, transit_seeds)?;
+    }
+
+    // 5. The minimum, on what actually reached the owner (a token that taxes transfers can't leave
+    //    them short).
+    let delivered = if output_native {
+        a.owner.lamports().checked_sub(owner_lamports_before).ok_or(OrderError::Math)?
+    } else {
+        let mut owner_out = a.owner_out.unwrap().clone();
+        owner_out.reload()?;
+        owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?
+    };
+    require!(delivered >= t.minimum, OrderError::BelowLimit);
+    // Transit holds nothing between transactions.
+    require!(a.transit.lamports() == 0, OrderError::Leftover);
+    Ok(Swapped { fee, delivered, paid })
+}
+
+// ── Budgets: automatic buys within limits the user set (docs/BUDGET_ORDERS.md) ──
+
+/// The venues a budget may buy on: pump.fun's curve and PumpSwap. Not Jupiter: a budget buys new coins, and those
+/// trade on these two.
+pub const BUDGET_VENUES: [Pubkey; 2] = [PUMP_FUN, PUMP_AMM];
+/// The buys among pump.fun's swaps (never a sale).
+pub const PUMP_FUN_BUYS: [[u8; 8]; 6] = [
+    [102, 6, 61, 18, 1, 218, 235, 234],      // buy
+    [56, 252, 116, 8, 158, 223, 205, 95],    // buy_exact_sol_in
+    [184, 23, 238, 97, 103, 197, 211, 61],   // buy_v2
+    [7, 5, 29, 196, 245, 23, 101, 80],       // buy_v3
+    [194, 171, 28, 70, 104, 77, 91, 47],     // buy_exact_quote_in_v2
+    [225, 247, 80, 30, 213, 179, 132, 136],  // buy_exact_quote_in_v3
+];
+/// The buys among PumpSwap's swaps.
+pub const PUMP_AMM_BUYS: [[u8; 8]; 4] = [
+    [102, 6, 61, 18, 1, 218, 235, 234],      // buy
+    [198, 46, 21, 82, 180, 217, 232, 112],   // buy_exact_quote_in
+    [184, 23, 238, 97, 103, 197, 211, 61],   // buy_v2
+    [194, 171, 28, 70, 104, 77, 91, 47],     // buy_exact_quote_in_v2
+];
+
+/// Whether `data` is one of a budget venue's buys.
+pub fn is_buy(venue: &Pubkey, data: &[u8]) -> bool {
+    let Some(id) = data.get(..8) else { return false };
+    let list: &[[u8; 8]] = if *venue == PUMP_FUN {
+        &PUMP_FUN_BUYS
+    } else if *venue == PUMP_AMM {
+        &PUMP_AMM_BUYS
+    } else {
+        return false;
+    };
+    list.iter().any(|d| d[..] == id[..])
+}
+
+pub const BUDGET_SEED: &[u8] = b"budget";
+/// The most buys a budget can allow in one period (the buys it remembers).
+pub const MAX_BUYS: usize = 32;
+/// The longest a budget can last: 30 days.
+pub const MAX_TERM: i64 = 30 * 86_400;
+/// A budget's period: from an hour to a week.
+pub const MIN_PERIOD: i64 = 3_600;
+pub const MAX_PERIOD: i64 = 7 * 86_400;
+
+/// A budget's room for a buy of `amount` at `now`: fewer than `max_buys` buys, and at most `period_max` with this
+/// one, in the last `period_secs` (counting a buy exactly `period_secs` ago), so no span of `period_secs` ever holds
+/// more. Returns the slot to remember this buy in (one no longer in the window).
+pub fn window_slot(recent: &[BuyMark; MAX_BUYS], now: i64, period_secs: i64, max_buys: u8, period_max: u64, amount: u64) -> std::result::Result<usize, OrderError> {
+    let since = now.saturating_sub(period_secs);
+    let (mut used, mut count, mut slot) = (0u64, 0usize, None);
+    for (i, m) in recent.iter().enumerate() {
+        if m.amount > 0 && m.at >= since {
+            used = used.saturating_add(m.amount);
+            count += 1;
+        } else if slot.is_none() {
+            slot = Some(i);
+        }
+    }
+    if count >= max_buys as usize {
+        return Err(OrderError::TooManyBuys);
+    }
+    if used.checked_add(amount).is_none_or(|u| u > period_max) {
+        return Err(OrderError::OverPeriod);
+    }
+    slot.ok_or(OrderError::TooManyBuys)
+}
+
+/// A coin a budget may buy: its mint has no mint authority (nobody can print more) and no freeze authority (nobody
+/// can freeze the owner's coins), and no Token-2022 extension but metadata (no transfer hook, permanent delegate,
+/// transfer fee, default frozen state, …). pump.fun's coins are like this. Returns the coin's supply.
+pub fn mint_allowed(info: &AccountInfo) -> Result<u64> {
+    let data = info.try_borrow_data()?;
+    let m = StateWithExtensions::<SplMint>::unpack(&data).map_err(|_| OrderError::BadFill)?;
+    require!(m.base.mint_authority.is_none() && m.base.freeze_authority.is_none(), OrderError::MintNotAllowed);
+    let types = m.get_extension_types().map_err(|_| OrderError::MintNotAllowed)?;
+    require!(types.iter().all(|t| matches!(t, ExtensionType::MetadataPointer | ExtensionType::TokenMetadata)), OrderError::MintNotAllowed);
+    Ok(m.base.supply)
+}
+
 #[program]
 pub mod rektbull_orders {
     use super::*;
@@ -192,264 +612,103 @@ pub mod rektbull_orders {
         require!(amount_in > 0 && amount_in <= left, OrderError::OverSize);
         require!(VENUES.contains(ctx.accounts.venue.key), OrderError::VenueNotAllowed);
         require!(is_swap(ctx.accounts.venue.key, &venue_data), OrderError::VenueNotAllowed);
-        // The owner never signs a fill: their signature must never be anywhere a venue could see it (second AI
-        // audit, L-1).
-        require!(!ctx.accounts.owner.is_signer, OrderError::BadFill);
-        require!(ctx.accounts.venue.executable, OrderError::VenueNotAllowed);
-        require!(!unwrap_in || (order.input_mint == WSOL_MINT && !order.output_native), OrderError::BadFill);
         // The user's price for this part: ceil(min_amount_out * amount_in / amount_in_total).
         let minimum = mul_div_ceil(order.min_amount_out, amount_in, order.amount_in).ok_or(OrderError::Math)?;
-        let output_native = order.output_native;
-        let fee_on_input = is_base(&order.input_mint);
-        let fee_on_output = !fee_on_input && (output_native || is_base(&order.output_mint));
-
-        let a = &ctx.accounts;
-        let transit_bump = ctx.bumps.transit;
-        let owner_key = a.owner.key();
-        let transit_seeds: &[&[u8]] = &[TRANSIT_SEED, owner_key.as_ref(), &[transit_bump]];
-        let delegate_seeds: &[&[u8]] = &[DELEGATE_SEED, &[ctx.bumps.delegate]];
-
-        // What has reached the owner so far: measured again at the end.
-        let owner_lamports_before = a.owner.lamports();
-        let owner_out_before = match &a.owner_out {
-            Some(acc) => acc.amount,
-            None => 0,
-        };
-        // Output accounts must match the order.
-        if output_native {
-            // Native SOL out. An exchange that pays wrapped SOL (PumpSwap, Jupiter) pays it into transit's
-            // wrapped-SOL account, passed as transit_out; it is unwrapped after the exchange call.
-            require!(a.owner_out.is_none(), OrderError::BadFill);
-            if let Some(transit_out) = &a.transit_out {
-                require_keys_eq!(transit_out.mint, WSOL_MINT, OrderError::BadFill);
-                require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
-                require!(a.output_token_program.is_some(), OrderError::BadFill);
-            }
-        } else {
-            let (Some(owner_out), Some(transit_out), Some(mint)) = (&a.owner_out, &a.transit_out, &a.output_mint) else {
-                return err!(OrderError::BadFill);
-            };
-            require_keys_eq!(mint.key(), order.output_mint, OrderError::BadFill);
-            require_keys_eq!(owner_out.mint, order.output_mint, OrderError::BadFill);
-            require_keys_eq!(owner_out.owner, order.owner, OrderError::BadFill);
-            require_keys_eq!(transit_out.mint, order.output_mint, OrderError::BadFill);
-            require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
-        }
-
-        // 1. The input, from the order's owner only (the delegate's one job).
-        token_interface::transfer_checked(
-            CpiContext::new_with_signer(
-                a.input_token_program.to_account_info(),
-                TransferChecked {
-                    from: a.source.to_account_info(),
-                    mint: a.input_mint.to_account_info(),
-                    to: a.transit_in.to_account_info(),
-                    authority: a.delegate.to_account_info(),
-                },
-                &[delegate_seeds],
-            ),
-            amount_in,
-            a.input_mint.decimals,
-        )?;
-
-        // 2. Unwrapping (the fee on the input side is charged after the venue call, on what the venue used).
-        let mut fee: u64 = 0;
-        if unwrap_in {
-            // Unwrap: close transit's wrapped-SOL account into transit; the account's rent goes back to the
-            // executor who opened it, the SOL stays for the venue.
-            let before = a.transit.lamports();
-            token_interface::close_account(CpiContext::new_with_signer(
-                a.input_token_program.to_account_info(),
-                CloseAccount {
-                    account: a.transit_in.to_account_info(),
-                    destination: a.transit.to_account_info(),
-                    authority: a.transit.to_account_info(),
-                },
-                &[transit_seeds],
-            ))?;
-            let got = a.transit.lamports().checked_sub(before).ok_or(OrderError::Math)?;
-            let rent = got.checked_sub(amount_in).ok_or(OrderError::Math)?;
-            send_lamports(&a.transit, &a.executor.to_account_info(), &a.system_program, rent, transit_seeds)?;
-        }
-        // What the venue may use: transit's SOL (unwrapped) or transit's input tokens, measured before the call.
-        let sol_before = a.transit.lamports();
-        let mut t_in = a.transit_in.clone();
-        if !unwrap_in {
-            t_in.reload()?;
-        }
-        let in_before = if unwrap_in { 0 } else { t_in.amount };
-
-        // 3. The venue, with transit as the trader, and only transit's signature: nothing else this program
-        //    controls signs, and no signer of this transaction (the executor) is passed on.
-        let metas: Vec<AccountMeta> = ctx
-            .remaining_accounts
-            .iter()
-            .map(|acc| {
-                require_keys_neq!(*acc.key, a.delegate.key(), OrderError::BadFill);
-                Ok(AccountMeta {
-                    pubkey: *acc.key,
-                    is_signer: *acc.key == a.transit.key(),
-                    is_writable: acc.is_writable,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let mut infos: Vec<AccountInfo<'info>> = ctx.remaining_accounts.to_vec();
-        infos.push(a.transit.to_account_info());
-        infos.push(a.venue.to_account_info());
-        invoke_signed(
-            &Instruction { program_id: a.venue.key(), accounts: metas, data: venue_data },
-            &infos,
-            &[transit_seeds],
-        )?;
-
-        // The fee on the input side (SOL, USDC, USDT): FEE_BPS of what the venue used plus the fee, taken from what
-        // it left (second AI audit, L-2: unused input pays no fee).
-        if unwrap_in {
-            let left = a.transit.lamports();
-            let used = sol_before.saturating_sub(left);
-            fee = fee_on_used(used);
-            // The fill must leave room for the fee: a venue that used everything can't make it fee-free (re-review, N-2).
-            require!(fee <= left, OrderError::NoRoomForFee);
-            send_lamports(&a.transit, &a.fee_wallet.to_account_info(), &a.system_program, fee, transit_seeds)?;
-        } else if fee_on_input {
-            t_in.reload()?;
-            let used = in_before.saturating_sub(t_in.amount);
-            fee = fee_on_used(used);
-            require!(fee <= t_in.amount, OrderError::NoRoomForFee);
-            let fee_in = a.fee_in.as_ref().ok_or(OrderError::BadFill)?;
-            require_keys_eq!(fee_in.mint, order.input_mint, OrderError::BadFill);
-            require_keys_eq!(fee_in.owner, FEE_WALLET, OrderError::BadFill);
-            if fee > 0 {
-                token_interface::transfer_checked(
-                    CpiContext::new_with_signer(
-                        a.input_token_program.to_account_info(),
-                        TransferChecked {
-                            from: a.transit_in.to_account_info(),
-                            mint: a.input_mint.to_account_info(),
-                            to: fee_in.to_account_info(),
-                            authority: a.transit.to_account_info(),
-                        },
-                        &[transit_seeds],
-                    ),
-                    fee,
-                    a.input_mint.decimals,
-                )?;
-            }
-        }
-
-        // 4. The output to the owner (less the fee on the output side), and unused input back.
-        if output_native {
-            if let Some(transit_out) = &a.transit_out {
-                // Unwrap: close transit's wrapped-SOL account into transit. Its rent goes back to the executor
-                // who opened it; the wrapped SOL it held is this fill's proceeds.
-                let mut t = transit_out.clone();
-                t.reload()?;
-                let before = a.transit.lamports();
-                token_interface::close_account(CpiContext::new_with_signer(
-                    a.output_token_program.as_ref().ok_or(OrderError::BadFill)?.to_account_info(),
-                    CloseAccount {
-                        account: transit_out.to_account_info(),
-                        destination: a.transit.to_account_info(),
-                        authority: a.transit.to_account_info(),
-                    },
-                    &[transit_seeds],
-                ))?;
-                let got = a.transit.lamports().checked_sub(before).ok_or(OrderError::Math)?;
-                let rent = got.checked_sub(t.amount).ok_or(OrderError::Math)?;
-                send_lamports(&a.transit, &a.executor.to_account_info(), &a.system_program, rent, transit_seeds)?;
-            }
-            // Everything transit now holds is this fill's proceeds.
-            let out = a.transit.lamports();
-            if fee_on_output {
-                fee = fee_of(out);
-                send_lamports(&a.transit, &a.fee_wallet.to_account_info(), &a.system_program, fee, transit_seeds)?;
-            }
-            send_lamports(&a.transit, &a.owner.to_account_info(), &a.system_program, a.transit.lamports(), transit_seeds)?;
-        } else {
-            let transit_out = a.transit_out.as_ref().unwrap();
-            let owner_out = a.owner_out.as_ref().unwrap();
-            let out_mint = a.output_mint.as_ref().unwrap();
-            let out_program = a.output_token_program.as_ref().ok_or(OrderError::BadFill)?;
-            let mut transit_out_info = transit_out.clone();
-            transit_out_info.reload()?;
-            let mut out = transit_out_info.amount;
-            if fee_on_output && out > 0 {
-                fee = fee_of(out);
-                let fee_out = a.fee_out.as_ref().ok_or(OrderError::BadFill)?;
-                require_keys_eq!(fee_out.mint, order.output_mint, OrderError::BadFill);
-                require_keys_eq!(fee_out.owner, FEE_WALLET, OrderError::BadFill);
-                if fee > 0 {
-                    token_interface::transfer_checked(
-                        CpiContext::new_with_signer(
-                            out_program.to_account_info(),
-                            TransferChecked { from: transit_out.to_account_info(), mint: out_mint.to_account_info(), to: fee_out.to_account_info(), authority: a.transit.to_account_info() },
-                            &[transit_seeds],
-                        ),
-                        fee,
-                        out_mint.decimals,
-                    )?;
-                }
-                out -= fee;
-            }
-            if out > 0 {
-                token_interface::transfer_checked(
-                    CpiContext::new_with_signer(
-                        out_program.to_account_info(),
-                        TransferChecked { from: transit_out.to_account_info(), mint: out_mint.to_account_info(), to: owner_out.to_account_info(), authority: a.transit.to_account_info() },
-                        &[transit_seeds],
-                    ),
-                    out,
-                    out_mint.decimals,
-                )?;
-            }
-            // Transit's account for the output is empty now: its rent goes back to the executor who opened it
-            // (re-review, N-1), when the token program lets it close.
-            close_if_empty(transit_out, out_program, &a.executor.to_account_info(), &a.transit, transit_seeds)?;
-            // Unused native input (a curve buy that spent less) goes back to the owner as SOL.
-            let rest = a.transit.lamports();
-            if rest > 0 {
-                send_lamports(&a.transit, &a.owner.to_account_info(), &a.system_program, rest, transit_seeds)?;
-            }
-        }
-        if !unwrap_in {
-            // Unused token input goes back to the account it came from.
-            let mut t_in = a.transit_in.clone();
-            t_in.reload()?;
-            if t_in.amount > 0 {
-                token_interface::transfer_checked(
-                    CpiContext::new_with_signer(
-                        a.input_token_program.to_account_info(),
-                        TransferChecked { from: a.transit_in.to_account_info(), mint: a.input_mint.to_account_info(), to: a.source.to_account_info(), authority: a.transit.to_account_info() },
-                        &[transit_seeds],
-                    ),
-                    t_in.amount,
-                    a.input_mint.decimals,
-                )?;
-            }
-            // Empty now: its rent goes back to the executor who opened it (re-review, N-1).
-            close_if_empty(&a.transit_in, &a.input_token_program, &a.executor.to_account_info(), &a.transit, transit_seeds)?;
-        }
-
-        // 5. The user's price, on what actually reached them (a token that taxes transfers can't leave
-        //    them short).
-        let delivered = if output_native {
-            a.owner.lamports().checked_sub(owner_lamports_before).ok_or(OrderError::Math)?
-        } else {
-            let mut owner_out = a.owner_out.as_ref().unwrap().clone();
-            owner_out.reload()?;
-            owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?
-        };
-        require!(delivered >= minimum, OrderError::BelowLimit);
-        // Transit holds nothing between transactions.
-        require!(a.transit.lamports() == 0, OrderError::Leftover);
+        let terms = Terms { owner: order.owner, input_mint: order.input_mint, output_mint: order.output_mint, output_native: order.output_native, minimum };
+        let done = swap(&swap_of!(ctx.accounts, ctx.bumps), ctx.remaining_accounts, &terms, amount_in, unwrap_in, venue_data)?;
 
         let order = &mut ctx.accounts.order;
         order.filled_in += amount_in;
-        emit!(Filled { order: order.key(), owner: order.owner, amount_in, fee, delivered, minimum });
+        emit!(Filled { order: order.key(), owner: order.owner, amount_in, fee: done.fee, delivered: done.delivered, minimum });
         if order.filled_in == order.amount_in {
             // Done: the order's rent goes back to the owner.
             order.close(ctx.accounts.owner.to_account_info())?;
         }
+        Ok(())
+    }
+
+    /// The owner places a budget: RektBull's executor may buy coins with the owner's wrapped SOL on its own
+    /// decision (automatic sniping and copy buys), within limits this program enforces on every buy: at most
+    /// `per_trade_max` a buy, `period_max` and `max_buys` in any `period_secs`, `total_max` over the budget's life,
+    /// never at a price implying a market cap above `max_mcap_lamports`, until `valid_until` (at most MAX_TERM away).
+    /// Only buys, only on pump.fun's curve and PumpSwap, the coins only to the owner. Only the owner can place or
+    /// cancel one; the owner also approves the delegate on their wrapped-SOL account, which caps it again.
+    pub fn place_budget(ctx: Context<PlaceBudget>, nonce: u64, p: BudgetParams) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        require!(p.executor != Pubkey::default(), OrderError::BadOrder);
+        require!(p.per_trade_max > 0 && p.per_trade_max <= p.period_max && p.period_max <= p.total_max, OrderError::BadOrder);
+        require!(p.period_secs >= MIN_PERIOD && p.period_secs <= MAX_PERIOD, OrderError::BadOrder);
+        require!(p.max_buys > 0 && (p.max_buys as usize) <= MAX_BUYS, OrderError::BadOrder);
+        // A budget with no price ceiling could buy at any price.
+        require!(p.max_mcap_lamports > 0, OrderError::NoMinimum);
+        require!(p.valid_until > now && p.valid_until <= now + MAX_TERM, OrderError::BadOrder);
+
+        let b = &mut ctx.accounts.budget;
+        b.owner = ctx.accounts.owner.key();
+        b.executor = p.executor;
+        b.per_trade_max = p.per_trade_max;
+        b.period_max = p.period_max;
+        b.period_secs = p.period_secs;
+        b.max_buys = p.max_buys;
+        b.total_max = p.total_max;
+        b.total_used = 0;
+        b.max_mcap_lamports = p.max_mcap_lamports;
+        b.valid_until = p.valid_until;
+        b.recent = [BuyMark::default(); MAX_BUYS];
+        b.nonce = nonce;
+        b.bump = ctx.bumps.budget;
+        emit!(BudgetPlaced {
+            budget: b.key(), owner: b.owner, executor: b.executor, per_trade_max: b.per_trade_max, period_max: b.period_max,
+            period_secs: b.period_secs, max_buys: b.max_buys, total_max: b.total_max, max_mcap_lamports: b.max_mcap_lamports, valid_until: b.valid_until,
+        });
+        Ok(())
+    }
+
+    /// The owner cancels a budget, at any time; its rent comes back to them. Nothing can stop it. (Revoking the
+    /// delegate on the wrapped-SOL account stops every budget at once.)
+    pub fn cancel_budget(ctx: Context<CancelBudget>) -> Result<()> {
+        emit!(BudgetCancelled { budget: ctx.accounts.budget.key(), owner: ctx.accounts.owner.key() });
+        Ok(())
+    }
+
+    /// The budget's executor buys a coin with `amount_in` of the owner's wrapped SOL (the fee included): only a
+    /// buy, on pump.fun's curve (`unwrap_in`: sent as native SOL) or PumpSwap (wrapped SOL), the coin to the owner's
+    /// own account for it, at least `min_out` of it, within every limit of the budget. The coin's mint must have no
+    /// mint or freeze authority and only metadata extensions. The price paid (what left the owner, the fee included)
+    /// must imply a market cap (price times the coin's supply) of at most the budget's `max_mcap_lamports`.
+    pub fn budget_buy<'info>(
+        ctx: Context<'_, '_, 'info, 'info, BudgetBuy<'info>>,
+        amount_in: u64,
+        min_out: u64,
+        unwrap_in: bool,
+        venue_data: Vec<u8>,
+    ) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let b = &ctx.accounts.budget;
+        require!(now <= b.valid_until, OrderError::Expired);
+        require!(amount_in > 0 && amount_in <= b.per_trade_max, OrderError::OverTrade);
+        require!(min_out > 0, OrderError::NoMinimum);
+        let total = b.total_used.checked_add(amount_in).ok_or(OrderError::Math)?;
+        require!(total <= b.total_max, OrderError::OverTotal);
+        let slot = window_slot(&b.recent, now, b.period_secs, b.max_buys, b.period_max, amount_in).map_err(Error::from)?;
+        require!(BUDGET_VENUES.contains(ctx.accounts.venue.key), OrderError::VenueNotAllowed);
+        require!(is_buy(ctx.accounts.venue.key, &venue_data), OrderError::VenueNotAllowed);
+        let mint = ctx.accounts.output_mint.as_ref().ok_or(OrderError::BadFill)?;
+        let output_mint = mint.key();
+        require!(output_mint != WSOL_MINT, OrderError::BadFill);
+        let supply = mint_allowed(&mint.to_account_info())?;
+        let terms = Terms { owner: b.owner, input_mint: WSOL_MINT, output_mint, output_native: false, minimum: min_out };
+        let done = swap(&swap_of!(ctx.accounts, ctx.bumps), ctx.remaining_accounts, &terms, amount_in, unwrap_in, venue_data)?;
+        // The price ceiling, on what was actually paid and delivered: paid / delivered * supply <= max_mcap_lamports.
+        // The supply was read before the swap: the mint has no mint authority, so it can only have shrunk since,
+        // which would only make this stricter.
+        let cap = (b.max_mcap_lamports as u128).checked_mul(done.delivered as u128).ok_or(OrderError::Math)?;
+        require!((done.paid as u128) * (supply as u128) <= cap, OrderError::AboveMcap);
+
+        let b = &mut ctx.accounts.budget;
+        b.total_used = total;
+        b.recent[slot] = BuyMark { at: now, amount: amount_in };
+        emit!(BudgetBought { budget: b.key(), owner: b.owner, mint: output_mint, amount_in, paid: done.paid, fee: done.fee, delivered: done.delivered, supply });
         Ok(())
     }
 
@@ -630,12 +889,128 @@ pub struct CloseVolume<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct BudgetParams {
+    /// The only key that may buy with it: RektBull's trade key.
+    pub executor: Pubkey,
+    /// The most one buy may take from the owner (wrapped SOL, lamports, the fee included).
+    pub per_trade_max: u64,
+    /// The most all buys may take in any `period_secs`.
+    pub period_max: u64,
+    pub period_secs: i64,
+    /// The most buys in any `period_secs` (at most MAX_BUYS).
+    pub max_buys: u8,
+    /// The most all buys may take over the budget's life.
+    pub total_max: u64,
+    /// The highest market cap, in lamports, a buy's price may imply (price paid per unit times the coin's supply).
+    pub max_mcap_lamports: u64,
+    pub valid_until: i64,
+}
+
+/// One buy a budget remembers, for its rolling period.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, InitSpace)]
+pub struct BuyMark {
+    pub at: i64,
+    pub amount: u64,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Budget {
+    /// Whose budget: the wrapped SOL comes only from them, the coins go only to them.
+    pub owner: Pubkey,
+    /// The only key that may buy with it: RektBull's trade key.
+    pub executor: Pubkey,
+    pub per_trade_max: u64,
+    pub period_max: u64,
+    pub period_secs: i64,
+    pub max_buys: u8,
+    pub total_max: u64,
+    pub total_used: u64,
+    pub max_mcap_lamports: u64,
+    pub valid_until: i64,
+    /// The latest buys (time and amount), for the rolling period.
+    pub recent: [BuyMark; MAX_BUYS],
+    pub nonce: u64,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+#[instruction(nonce: u64)]
+pub struct PlaceBudget<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(init, payer = owner, space = 8 + Budget::INIT_SPACE, seeds = [BUDGET_SEED, owner.key().as_ref(), &nonce.to_le_bytes()], bump)]
+    pub budget: Box<Account<'info, Budget>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CancelBudget<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(mut, has_one = owner @ OrderError::NotOwner, close = owner)]
+    pub budget: Box<Account<'info, Budget>>,
+}
+
+/// A budget's buy: the same accounts as a fill, with the budget in place of the order and wrapped SOL as the input.
+#[derive(Accounts)]
+pub struct BudgetBuy<'info> {
+    #[account(mut)]
+    pub executor: Signer<'info>,
+    #[account(mut, has_one = owner @ OrderError::BadFill, has_one = executor @ OrderError::NotExecutor)]
+    pub budget: Box<Account<'info, Budget>>,
+    /// CHECK: the budget's owner (has_one above). Receives unused SOL.
+    #[account(mut)]
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: this program's delegate address; holds nothing, signs only the input's move to transit.
+    #[account(seeds = [DELEGATE_SEED], bump)]
+    pub delegate: UncheckedAccount<'info>,
+    /// CHECK: this program's transit address, a system account that holds a buy's funds during the buy only.
+    #[account(mut, seeds = [TRANSIT_SEED, owner.key().as_ref()], bump)]
+    pub transit: UncheckedAccount<'info>,
+    /// The owner's wrapped-SOL account the input comes from.
+    #[account(mut, token::mint = input_mint, token::authority = owner, token::token_program = input_token_program)]
+    pub source: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(address = WSOL_MINT @ OrderError::BadFill, mint::token_program = input_token_program)]
+    pub input_mint: Box<InterfaceAccount<'info, Mint>>,
+    #[account(mut, token::mint = input_mint, token::authority = transit, token::token_program = input_token_program)]
+    pub transit_in: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub input_token_program: Interface<'info, TokenInterface>,
+    /// The coin: its mint, transit's account for it, the owner's account for it, its token program (all required).
+    pub output_mint: Option<Box<InterfaceAccount<'info, Mint>>>,
+    #[account(mut)]
+    pub transit_out: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
+    #[account(mut)]
+    pub owner_out: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
+    pub output_token_program: Option<Interface<'info, TokenInterface>>,
+    /// CHECK: the fixed fee wallet.
+    #[account(mut, address = FEE_WALLET @ OrderError::BadFill)]
+    pub fee_wallet: UncheckedAccount<'info>,
+    /// The fee wallet's wrapped-SOL account (a PumpSwap buy, paid in wrapped SOL).
+    #[account(mut)]
+    pub fee_in: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
+    /// Never used by a buy (the fee is on the SOL side); kept so the accounts match a fill's.
+    #[account(mut)]
+    pub fee_out: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
+    /// CHECK: one of BUDGET_VENUES, checked in the handler.
+    pub venue: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
 #[event]
 pub struct OrderPlaced { pub order: Pubkey, pub owner: Pubkey, pub input_mint: Pubkey, pub output_mint: Pubkey, pub amount_in: u64, pub min_amount_out: u64, pub valid_until: i64 }
 #[event]
 pub struct OrderCancelled { pub order: Pubkey, pub owner: Pubkey }
 #[event]
 pub struct Filled { pub order: Pubkey, pub owner: Pubkey, pub amount_in: u64, pub fee: u64, pub delivered: u64, pub minimum: u64 }
+
+#[event]
+pub struct BudgetPlaced { pub budget: Pubkey, pub owner: Pubkey, pub executor: Pubkey, pub per_trade_max: u64, pub period_max: u64, pub period_secs: i64, pub max_buys: u8, pub total_max: u64, pub max_mcap_lamports: u64, pub valid_until: i64 }
+#[event]
+pub struct BudgetCancelled { pub budget: Pubkey, pub owner: Pubkey }
+#[event]
+pub struct BudgetBought { pub budget: Pubkey, pub owner: Pubkey, pub mint: Pubkey, pub amount_in: u64, pub paid: u64, pub fee: u64, pub delivered: u64, pub supply: u64 }
 
 #[error_code]
 pub enum OrderError {
@@ -665,6 +1040,18 @@ pub enum OrderError {
     Math,
     #[msg("the venue used too much to leave room for the fee")]
     NoRoomForFee,
+    #[msg("more than the budget allows in one buy")]
+    OverTrade,
+    #[msg("more than the budget allows in its period")]
+    OverPeriod,
+    #[msg("more buys than the budget allows in its period")]
+    TooManyBuys,
+    #[msg("more than the budget allows in all")]
+    OverTotal,
+    #[msg("the price paid implies a market cap above the budget's ceiling")]
+    AboveMcap,
+    #[msg("a budget can't buy this coin: its mint has an authority or an extension it doesn't allow")]
+    MintNotAllowed,
 }
 
 #[cfg(test)]
@@ -716,6 +1103,49 @@ mod tests {
     fn base_assets() {
         assert!(is_base(&WSOL_MINT) && is_base(&USDC_MINT) && is_base(&USDT_MINT));
         assert!(!is_base(&Pubkey::new_unique()));
+    }
+
+    #[test]
+    fn budget_buys_are_the_venues_own_buys_and_never_a_sale() {
+        use sha2::{Digest, Sha256};
+        let id = |n: &str| -> [u8; 8] { Sha256::digest(format!("global:{n}").as_bytes())[..8].try_into().unwrap() };
+        let fun = ["buy", "buy_exact_sol_in", "buy_v2", "buy_v3", "buy_exact_quote_in_v2", "buy_exact_quote_in_v3"];
+        let amm = ["buy", "buy_exact_quote_in", "buy_v2", "buy_exact_quote_in_v2"];
+        assert_eq!(PUMP_FUN_BUYS.to_vec(), fun.iter().map(|n| id(n)).collect::<Vec<_>>());
+        assert_eq!(PUMP_AMM_BUYS.to_vec(), amm.iter().map(|n| id(n)).collect::<Vec<_>>());
+        for d in PUMP_FUN_BUYS { assert!(is_swap(&PUMP_FUN, &d) && is_buy(&PUMP_FUN, &d)); }
+        for d in PUMP_AMM_BUYS { assert!(is_swap(&PUMP_AMM, &d) && is_buy(&PUMP_AMM, &d)); }
+        for n in ["sell", "sell_v2", "sell_v3"] {
+            assert!(!is_buy(&PUMP_FUN, &id(n)) && !is_buy(&PUMP_AMM, &id(n)), "{n} is never a budget's");
+        }
+        assert!(!is_buy(&JUPITER_V6, &JUPITER_SWAPS[0]), "Jupiter isn't a budget venue");
+        assert!(!is_buy(&PUMP_FUN, &[102, 6, 61]), "too short");
+        assert!(BUDGET_VENUES.iter().all(|v| VENUES.contains(v)));
+    }
+
+    #[test]
+    fn the_budget_window_counts_a_buy_for_a_whole_period() {
+        let mut recent = [BuyMark::default(); MAX_BUYS];
+        let day = 86_400;
+        // Empty: room for the whole period, in the first slot.
+        assert_eq!(window_slot(&recent, 1_000_000, day, 4, 100, 100).unwrap(), 0);
+        assert!(matches!(window_slot(&recent, 1_000_000, day, 4, 100, 101), Err(OrderError::OverPeriod)));
+        recent[0] = BuyMark { at: 1_000_000, amount: 60 };
+        // Still counted exactly a period later; gone a second after.
+        assert!(matches!(window_slot(&recent, 1_000_000 + day, day, 4, 100, 41), Err(OrderError::OverPeriod)));
+        assert_eq!(window_slot(&recent, 1_000_000 + day, day, 4, 100, 40).unwrap(), 1);
+        assert_eq!(window_slot(&recent, 1_000_001 + day, day, 4, 100, 100).unwrap(), 0, "the old buy's slot is reused");
+        // The count limit.
+        for (i, m) in recent.iter_mut().enumerate().take(4) { *m = BuyMark { at: 1_000_000 + i as i64, amount: 1 }; }
+        assert!(matches!(window_slot(&recent, 1_000_010, day, 4, 100, 1), Err(OrderError::TooManyBuys)));
+        assert_eq!(window_slot(&recent, 1_000_010, day, 5, 100, 1).unwrap(), 4);
+        // Every slot in the window: no room, whatever max_buys says.
+        for m in recent.iter_mut() { *m = BuyMark { at: 1_000_000, amount: 1 }; }
+        assert!(matches!(window_slot(&recent, 1_000_010, day, 32, 1_000, 1), Err(OrderError::TooManyBuys)));
+        // No overflow from huge amounts.
+        recent = [BuyMark::default(); MAX_BUYS];
+        recent[0] = BuyMark { at: 5, amount: u64::MAX };
+        assert!(matches!(window_slot(&recent, 10, day, 4, u64::MAX, 1), Err(OrderError::OverPeriod)));
     }
 
     #[test]

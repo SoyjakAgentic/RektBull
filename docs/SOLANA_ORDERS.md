@@ -1,12 +1,19 @@
 # The Solana order program: automatic meme trades without holding keys
 
 *Status: the program and its tests are built
-(`solana/programs/rektbull-orders`, 28 break-it tests, a random-sequence
+(`solana/programs/rektbull-orders`, 28 break-it tests for orders and 22 for
+budgets, a random-sequence
 invariant test, and checks against pump.fun's, PumpSwap's and Jupiter's real
 programs on copies of mainnet). **Not audited, not deployed.** The trade
 service that uses it is built (24 November 2026, "The trade service" below) and
 stays off until then. Nothing may hold real funds through it until an external
 audit is done and every finding is fixed or explicitly accepted.*
+
+**Budgets** (28 November 2026, [BUDGET_ORDERS.md](BUDGET_ORDERS.md)) are the
+program's second kind of permission. With a budget, RektBull's executor
+chooses the buys (automatic sniping, copy buys), within per-trade, rolling-period,
+count and total limits and a market-cap ceiling that the program enforces.
+Budgets share the swap code with orders (`swap`, one function for both).
 
 It is the Solana twin of the EVM Meme Router ([MEME_ROUTER.md](MEME_ROUTER.md)):
 the same guarantee, built the way Solana works. Turnkey alone couldn't give
@@ -115,6 +122,7 @@ Jupiter v6 (`JUP6LkbZbj…`, any other token with a pool).
 | Fee at most 1% (`FEE_BPS`), only to the fixed `FEE_WALLET`, on the base-asset side | The program (constants) | Can't raise or redirect it |
 | Only the three exchanges are called; only transit signs for them | The program (constant list) | Can't call anything else, or use users' approvals there |
 | Which tokens and when to trade; the checks before a buy | RektBull's trade service (off-chain) | Could be bypassed, inside the user's orders |
+| A budget's buys: per trade, per rolling period, count, total, market-cap ceiling, only coins nobody can print or freeze, only buys on pump.fun and PumpSwap | The program ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)) | **Worst case: the budget spent on bad coins, inside its limits** |
 
 The program has no admin and no settings. **Its upgrade authority** (who can
 replace the code) is the one trust point Solana adds: until the audit it is the
@@ -652,7 +660,8 @@ most. Details, sources and settings: [PRIVATE_SEND.md](PRIVATE_SEND.md).
 
 ## What's next
 
-1. **The audit**, with the EVM contracts or on its own ([AUDIT_BRIEF.md](AUDIT_BRIEF.md)).
+1. **The audit**, with the EVM contracts or on its own ([AUDIT_BRIEF.md](AUDIT_BRIEF.md)),
+   budgets included ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).
    The trade service is in the repository for the auditors to read; it isn't
    trusted by the program.
 2. **Then, in the service:**

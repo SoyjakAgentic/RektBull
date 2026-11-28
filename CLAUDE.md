@@ -60,6 +60,14 @@
   the page must say so, and the term, and that the most a user can lose is their Polymarket wallet. It
   only buys, from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
   is never blocked. Its fee is charged to AI credits only on a fill.
+  **The third exception, approved by the owner: Solana budgets** (docs/BUDGET_ORDERS.md). RektBull's
+  executor chooses the buys (automatic sniping, copy buys) instead of the user, but the limits are
+  enforced **onchain** by the audited order program: per trade, per rolling period (amount and count),
+  total, at most 30 days, a market-cap ceiling checked on what was paid, only coins with no mint or
+  freeze authority, only buys on pump.fun and PumpSwap, the coins only to the user. Automatic buys buy
+  only coins that passed RektBull's checks; that is the trade service's rule, not the program's, and the
+  page must say so, and that the most a user can lose is the budget (in SOL and dollars). Cancelling
+  is never blocked.
 - **Charge only for work delivered.** Every paid run goes through
   `src/payments/gate.js`: validate input before charging, refund credits and
   free uses on failure, settle x402 only after the run succeeds. In-kind fees
