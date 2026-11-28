@@ -73,6 +73,7 @@ async function main() {
       await tradePositions.tick(); // approve-each trades the user's wallet sent
       await require('./trade/exits').tick(); // stop-loss / take-profit on automatic positions
       await require('./trade/solanaOrders').tick(); // Solana orders: triggers and fills through the order program (off until it's deployed)
+      await require('./trade/sniper').tick(); // the graduation sniper: checks, exits, and snipes the listener missed (off until SNIPER_ENABLED)
       await require('./trade/memeOrders').tick(); // orders on BNB Chain and Base, through the Meme Router (off until it's deployed)
       await require('./trade/autonomous').tick(); // send and confirm automatic trades
       await require('./yield/auto').tick(); // automatic yield rebalancing (does nothing unless YIELD_AUTO_ENABLED)
@@ -81,6 +82,8 @@ async function main() {
     }), env.tradeTickMs);
     // Their triggers over WebSocket (trade/memeStream.js): does nothing until its URLs are set and it's switched on in the admin panel.
     require('./trade/memeStream').start();
+    // The graduation sniper hears each checked coin's migration at once (Postgres NOTIFY from the stream's worker).
+    require('./trade/sniper').listen().catch(err => logger.warn('sniper: not listening; the trade tick fires migrations instead', { error: err.message }));
     logger.info('trade service started');
   }
   if (role === 'worker' || role === 'trade') {

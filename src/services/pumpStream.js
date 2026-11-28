@@ -282,10 +282,11 @@ async function lead() {
   const pumpFilter = { pumpfun: { accountInclude: [PUMP] } };
   const tracker = require('./solanaTracker');
   const rankings = require('./walletRankings'); // realised profit per wallet, from every trade on pump.fun's curves
+  const sniper = require('../trade/sniper'); // the graduation sniper: candidates near graduation, and their migrations
   rankings.reset();
   stop = await yellowstone.subscribe('pumpfun', pumpFilter, t => {
     const tx = yellowstone.readTransaction(t);
-    for (const e of eventsOf(tx)) { apply(e); rankings.onEvent(e); }
+    for (const e of eventsOf(tx)) { apply(e); rankings.onEvent(e); sniper.onEvent(e); }
     insiders.onTransaction(tx);
     tracker.onTransaction(tx);
   });

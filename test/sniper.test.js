@@ -1,0 +1,278 @@
+/**
+ * The graduation sniper (src/trade/sniper.js, docs/SNIPER.md), end to end on the real database with a stand-in
+ * chain: a budget placed and confirmed; a curve near graduation becoming a candidate; its checks (passed, and one
+ * that fails); its migration fired: re-checked, bought for the budget straight on PumpSwap (signed by the executor
+ * only, the coins to the user's hold); a coin above the budget's ceiling and one whose insiders sold, skipped; the buy
+ * confirmed from the program's event; a take-profit sold by the exit settings even with the emergency stop on; the
+ * exits changed without a signature, never below the onchain rule; cancelling and withdrawing.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const k = require('@solana/kit');
+
+const DB = process.env.TEST_DATABASE_URL;
+Object.assign(process.env, { DATABASE_URL: DB || '', JWT_SECRET: 'test-secret' });
+const env = require('../src/config/env');
+const op = require('../src/trade/solanaOrderProgram');
+const ps = require('../src/trade/pumpSwap');
+const ex = require('../src/trade/solanaExecutor');
+const { encode: b58 } = require('../src/lib/base58');
+
+const PROGRAM = 'CYiK4necGUc4CZZmGM9CALRAurATaE1qR3dc6UJoUAsZ';
+const FEE_WALLET = 'FeeWa11et1111111111111111111111111111111111';
+const SOL = 1_000_000_000n;
+const SUPPLY = 1_000_000_000_000_000n;
+const key = a => Buffer.from(k.getAddressEncoder().encode(k.address(a)));
+const u64 = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const i64 = n => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(n)); return b; };
+const addr = () => b58(crypto.randomBytes(32));
+
+function tokenAccountData({ mint, owner, amount, delegate = null, delegated = 0n }) {
+  const b = Buffer.alloc(165);
+  b.set(key(mint), 0); b.set(key(owner), 32); b.writeBigUInt64LE(BigInt(amount), 64);
+  if (delegate) { b.writeUInt32LE(1, 72); b.set(key(delegate), 76); }
+  b[108] = 1; b.writeBigUInt64LE(BigInt(delegated), 121);
+  return b;
+}
+function decodeTx(base64) {
+  const t = k.getTransactionDecoder().decode(Buffer.from(base64, 'base64'));
+  const m = k.getCompiledTransactionMessageDecoder().decode(t.messageBytes);
+  return { t, m, ixs: m.instructions.map(i => ({ program: m.staticAccounts[i.programAddressIndex], accounts: (i.accountIndices || []).map(x => m.staticAccounts[x]), data: Buffer.from(i.data || []) })) };
+}
+/** A budget account as the program writes it, from a place_budget instruction's data. */
+function budgetFromPlace(ix) {
+  const d = ix.data;
+  const [owner] = ix.accounts;
+  return Buffer.concat([op.DISC.budget, key(owner), d.subarray(16, 48), d.subarray(48, 72), d.subarray(72, 73), d.subarray(73, 81), u64(0), d.subarray(81, 97), d.subarray(97, 99), Buffer.alloc(512), d.subarray(8, 16), Buffer.from([255])]);
+}
+function positionData({ owner, budget, executor, mint, cost, amount, maxLossBps = 5000 }) {
+  return Buffer.concat([op.DISC.position, key(owner), key(budget), key(executor), key(executor), key(mint), Buffer.from([maxLossBps & 0xff, maxLossBps >> 8]), u64(cost), u64(amount), i64(Math.floor(Date.now() / 1000)), Buffer.from([254])]);
+}
+function poolData({ mint, poolBase, poolQuote, cashback = false }) {
+  return Buffer.concat([ps.DISC.pool, Buffer.from([254]), Buffer.alloc(2), key(addr()), key(mint), key(op.WSOL), key(addr()), key(poolBase), key(poolQuote), u64(1), key(addr()), Buffer.from([0, cashback ? 1 : 0]), Buffer.alloc(16), Buffer.alloc(40)]);
+}
+function mintData(supply) { const m = Buffer.alloc(82); m.writeBigUInt64LE(BigInt(supply), 36); m[44] = 6; m[45] = 1; return m; }
+
+test('the graduation sniper: a budget, a candidate checked, bought at migration for the budget, skipped above the ceiling or after insider sales, confirmed, sold by its exits, cancelled and withdrawn', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  const user = ex.fromSeed(Buffer.alloc(32, 7));
+  const exec = ex.fromSeed(Buffer.alloc(32, 9));
+  const saved = { ...env };
+  Object.assign(env, {
+    sniperEnabled: true, solanaOrdersEnabled: true, solanaOrdersProgramId: PROGRAM, solanaOrdersExecutor: exec.address, solanaOrdersFeeWallet: FEE_WALLET,
+    devSolanaExecutorKey: Buffer.alloc(32, 9).toString('hex'), kmsSolanaExecutorKeyVersion: '', nodeEnv: 'test', solanaJitoUrl: '',
+    sniperCheckAtPct: 85, sniperMinPoolSol: 20, sniperInsiderDropPct: 10, sniperSlippageBps: 1500, sniperMaxChecksPerHour: 60, sniperFreshMinutes: 180,
+  });
+  ex._reset();
+  const sniper = require('../src/trade/sniper');
+  const rpc = require('../src/providers/rpc');
+  const stubs = {
+    dd: require('../src/services/dueDiligence'), launches: require('../src/services/launches'), safety: require('../src/services/launchSafety'),
+    sl: require('../src/services/solanaLaunches'), dex: require('../src/providers/dexscreener'), prices: require('../src/providers/prices'),
+  };
+  const orig = { rpc: rpc.solanaRpc, qc: stubs.dd.quickCheck, ft: stubs.launches.forTrade, check: stubs.safety.check, holds: stubs.safety.holdingsNow, mf: stubs.sl.mintFlags, pg: stubs.sl.pumpGlobal, pairs: stubs.dex.pairs, usd: stubs.prices.usdPrice };
+  t.after(async () => {
+    rpc.solanaRpc = orig.rpc; stubs.dd.quickCheck = orig.qc; stubs.launches.forTrade = orig.ft; stubs.safety.check = orig.check; stubs.safety.holdingsNow = orig.holds;
+    stubs.sl.mintFlags = orig.mf; stubs.sl.pumpGlobal = orig.pg; stubs.dex.pairs = orig.pairs; stubs.prices.usdPrice = orig.usd;
+    Object.assign(env, saved); ex._reset();
+    await db.getPool().end();
+  });
+
+  const { rows: [{ id: acct }] } = await db.query(`INSERT INTO accounts (wallet, solana_wallet) VALUES ('0x${'ab'.repeat(20)}', $1) RETURNING id`, [user.address]);
+  const account = { id: acct, wallet: `0x${'ab'.repeat(20)}`, solana_wallet: user.address };
+  const delegate = await op.delegateOf(PROGRAM);
+  const transit = await op.transitOf(PROGRAM, user.address);
+  const hold = await op.holdOf(PROGRAM, user.address);
+  const wsol = await op.ataOf(user.address, op.P.token, op.WSOL);
+
+  // The stand-in chain.
+  const chain = new Map();
+  const put = (address, data, owner = op.P.token, lamports = 2_039_280) => chain.set(address, { data: [Buffer.from(data).toString('base64'), 'base64'], owner, lamports, executable: false });
+  chain.set(user.address, { data: ['', 'base64'], owner: op.P.system, lamports: Number(5n * SOL), executable: false });
+  const g = Buffer.alloc(949); const buyback = addr(); key(buyback).copy(g, ps.BUYBACK_AT);
+  put((await ps.fixed()).globalConfig, g, ps.AMM);
+  const sent = [];
+  let landedLogs = [];
+  rpc.solanaRpc = async (method, params) => {
+    switch (method) {
+      case 'getAccountInfo': return { value: params[0] === PROGRAM ? { executable: true, data: { parsed: { info: { programData: 'PD' } } } } : { data: { parsed: { info: { authority: null } } } } };
+      case 'getGenesisHash': return 'devnet-genesis';
+      case 'getMultipleAccounts': return { value: params[0].map(a => chain.get(a) || null) };
+      case 'getLatestBlockhash': return { value: { blockhash: 'GHtXQBsoZHVnNFa9YevAzFr17DJjgHXk3ycTKD5xD3Zi', lastValidBlockHeight: 500 } };
+      case 'getBlockHeight': return 400;
+      case 'getRecentPrioritizationFees': return [{ prioritizationFee: 1000 }];
+      case 'simulateTransaction': {
+        const { ixs } = decodeTx(params[0]);
+        const place = ixs.find(i => i.program === PROGRAM && i.data.subarray(0, 8).equals(op.DISC.placeBudget));
+        return { value: { err: null, unitsConsumed: 50_000, logs: [], accounts: place ? [{ data: [budgetFromPlace(place).toString('base64'), 'base64'] }] : [] } };
+      }
+      case 'sendTransaction': sent.push(params[0]); return 'ok';
+      case 'getSignatureStatuses': return { value: params[0].map(() => ({ confirmationStatus: 'confirmed', err: null })) };
+      case 'getTransaction': return { meta: { err: null, logMessages: landedLogs } };
+      default: throw new Error(`unexpected RPC ${method}`);
+    }
+  };
+  stubs.prices.usdPrice = async () => 150;
+  stubs.dex.pairs = async (_c, mints) => Object.fromEntries(mints.map(m => [m, { symbol: 'GRAD' }]));
+  stubs.sl.pumpGlobal = async () => ({ initial_real_token_reserves: '793100000000000' });
+  stubs.sl.mintFlags = async mints => Object.fromEntries(mints.map(m => [m, { flags: [{ level: 'ok', text: 'No mint or freeze authority left', source: 'Solana RPC (the mint)' }] }]));
+  const groupWallet = addr();
+  stubs.safety.check = async () => ({ groups: [{ funder: 'F1', wallets: [{ address: groupWallet }], holds_pct: 4 }] });
+  let holdsNow = 4;
+  stubs.safety.holdingsNow = async () => ({ F1: holdsNow });
+  const bad = new Set();
+  stubs.dd.quickCheck = async ({ token }) => ({ verdict: bad.has(token) ? 'high' : 'low', flags: bad.has(token) ? [{ severity: 'high', title: 'Its top wallet holds 40%' }] : [] });
+  stubs.launches.forTrade = async () => ({ young: true, risk: 'ok', detail: 'no bundled launch found' });
+
+  // 1. The budget: the defaults, a ceiling (no graduations measured yet to suggest one), the worst case in SOL and dollars.
+  const d = await sniper.defaults();
+  assert.deepEqual([d.buy_sol, d.day_sol, d.buys_per_day, d.total_sol, d.days, d.max_loss_pct, d.take_profit_x, d.max_hold_hours], [0.1, 0.5, 5, 1, 7, 50, 2, 24], 'the defaults agreed with the owner');
+  assert.equal(d.ceiling_sol, null);
+  await assert.rejects(sniper.prepare(account, {}), /Enter a market-cap ceiling/);
+  const p = await sniper.prepare(account, { ceiling_sol: 600 });
+  assert.match(p.disclosure.worst_case, /The most you can lose is your budget: 1 SOL \(about \$150\) in all, at most 0\.5 SOL \(about \$75\) in any 24 hours, 0\.1 SOL a buy\./);
+  assert.match(p.disclosure.checks_rule, /only buy coins that passed RektBull's checks.*That rule is RektBull's service, not the contract/s);
+  assert.match(p.disclosure.contract, /no sale for less than what the coins cost less 50%/);
+  const placed = decodeTx(p.solana.transaction);
+  assert.deepEqual(Object.keys(placed.t.signatures), [user.address], 'only the user signs it');
+  const approve = placed.ixs.find(i => i.program === op.P.token && i.data[0] === 13);
+  assert.equal(approve.data.readBigUInt64LE(1), SOL, 'the delegate approved for the budget\'s total');
+  assert.equal(approve.accounts[2], delegate);
+  const place = placed.ixs.find(i => i.program === PROGRAM);
+  assert.ok(placed.ixs.some(i => i.program === op.P.pumpAmm && i.data.equals(op.DISC.initVolume)), 'PumpSwap\'s volume account for their order address, once, paid by them');
+  // Only one sniper budget at a time.
+  put(p.budget.address, budgetFromPlace(place), PROGRAM);
+  assert.equal((await sniper.confirm(account, p.budget.id)).state, 'open');
+  await assert.rejects(sniper.prepare(account, { ceiling_sol: 600 }), /already have a graduation sniper budget/);
+  put(wsol, tokenAccountData({ mint: op.WSOL, owner: user.address, amount: SOL, delegate, delegated: SOL }));
+
+  // 2. A curve 90% sold becomes a candidate; one 50% sold doesn't. The checks: one passes, one has a high risk.
+  const [mint, risky, pricey, sold] = [addr(), addr(), addr(), addr()];
+  bad.add(risky);
+  for (const m of [mint, risky, pricey, sold]) await sniper.onEvent({ type: 'trade', mint: m, real_token_reserves: 79_310_000_000_000n });
+  await sniper.onEvent({ type: 'trade', mint: addr(), real_token_reserves: 396_550_000_000_000n });
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM snipe_candidates')).rows[0].n, 4);
+  await sniper.tick();
+  const cand = async m => (await db.query('SELECT * FROM snipe_candidates WHERE mint = $1', [m])).rows[0];
+  assert.equal((await cand(mint)).state, 'passed');
+  assert.ok((await cand(mint)).checks.every(c => c.ok && c.source), 'each check passed and names its source');
+  assert.equal((await cand(risky)).state, 'failed');
+  assert.match((await cand(risky)).reason, /The token check found a high risk: Its top wallet holds 40%/);
+
+  // 3. It graduates: the pool (100 SOL against 20% of the supply: a 500 SOL market cap, under the 600 ceiling).
+  const graduate = async (m, quoteSol) => {
+    const [pool, poolBase, poolQuote] = [addr(), addr(), addr()];
+    put(pool, poolData({ mint: m, poolBase, poolQuote }), ps.AMM);
+    put(poolBase, tokenAccountData({ mint: m, owner: pool, amount: SUPPLY / 5n }));
+    put(poolQuote, tokenAccountData({ mint: op.WSOL, owner: pool, amount: BigInt(quoteSol) * SOL }));
+    put(m, mintData(SUPPLY));
+    await sniper.onEvent({ type: 'migrate', mint: m, pool });
+    return { pool, poolBase, poolQuote };
+  };
+  const g1 = await graduate(mint, 100);
+  assert.ok((await cand(mint)).migrated_at, 'the stream recorded its migration');
+  const r = await sniper.fire(mint);
+  assert.equal(r.sent, 1, JSON.stringify(r.results));
+  assert.equal((await cand(mint)).state, 'sniped');
+  assert.equal((await cand(mint)).mcap_at_migration, String(500n * SOL));
+  const buy = decodeTx(sent.at(-1));
+  assert.deepEqual(Object.keys(buy.t.signatures), [exec.address], 'only RektBull\'s executor signs a buy');
+  const bb = buy.ixs.find(i => i.program === PROGRAM);
+  assert.deepEqual(bb.data.subarray(0, 8), op.DISC.budgetBuy);
+  assert.equal(bb.data.readBigUInt64LE(8), SOL / 10n, 'the budget\'s per-buy amount');
+  assert.equal(bb.accounts[1], p.budget.address);
+  assert.equal(bb.accounts[12], await op.ataOf(hold, op.P.token, mint), 'the coins to the user\'s hold');
+  assert.equal(bb.accounts[17], op.P.pumpAmm, 'straight on PumpSwap');
+  assert.equal(await sniper.fire(mint).then(x => x.skipped), 'not a passed candidate that migrated, or already taken', 'each graduation fires once');
+
+  // 4. Above the budget's ceiling (250 SOL against 20%: 1,250 SOL), and after insider sales: nothing sent.
+  for (const m of [pricey, sold]) await db.query(`UPDATE snipe_candidates SET state = 'passed', checked_at = now(), groups = $2 WHERE mint = $1`, [m, JSON.stringify([{ funder: 'F1', wallets: [{ address: groupWallet }], holds_pct: 4 }])]);
+  await graduate(pricey, 250);
+  const before = sent.length;
+  const r2 = await sniper.fire(pricey);
+  assert.match(r2.results[0].skipped, /above the budget's ceiling/);
+  holdsNow = 2; // the group sold half
+  await graduate(sold, 100);
+  const r3 = await sniper.fire(sold);
+  assert.match(r3.skipped, /Launch-bundle wallets sold since the coin was checked/);
+  assert.match((await cand(sold)).recheck.checks.find(c => c.check === 'insiders').detail, /holds? at least 10% less than at the check/);
+  assert.equal(sent.length, before, 'nothing sent for either');
+
+  // 5. The buy lands: the program's event, and the position read back from the chain.
+  const position = await op.positionOf(PROGRAM, user.address, mint);
+  const ev = Buffer.concat([op.DISC.budgetBought, key(p.budget.address), key(user.address), key(mint), key(position), u64(SOL / 10n), u64(SOL / 10n), u64(SOL / 1000n), u64(190_000_000_000n), u64(SUPPLY)]);
+  landedLogs = [`Program data: ${ev.toString('base64')}`];
+  put(position, positionData({ owner: user.address, budget: p.budget.address, executor: exec.address, mint, cost: SOL / 10n, amount: 190_000_000_000n }), PROGRAM);
+  await sniper.tick();
+  const [pos] = (await db.query('SELECT * FROM sol_budget_positions')).rows;
+  assert.deepEqual([pos.amount, pos.cost, pos.state], ['190000000000', String(SOL / 10n), 'open']);
+  assert.equal((await db.query(`SELECT result->>'delivered' AS d FROM sol_budget_trades WHERE side = 'buy'`)).rows[0].d, '190000000000');
+
+  // 6. The exits can be changed without a signature, never below the onchain rule.
+  await assert.rejects(sniper.setExits(account, p.budget.id, { stop_loss_pct: 60 }), /stop_loss_pct must be between 1 and 50/);
+  assert.equal((await sniper.setExits(account, p.budget.id, { take_profit_x: 3, max_hold_hours: 'off' })).budget.max_hold_hours, null);
+  await sniper.setExits(account, p.budget.id, { take_profit_x: 2, max_hold_hours: 24 });
+
+  // 7. The coin doubles (the pool's SOL from 100 to 400 against the same coins): a take-profit, sold even with the
+  //    emergency stop for automatic trading on (exits are never blocked).
+  put(g1.poolQuote, tokenAccountData({ mint: op.WSOL, owner: g1.pool, amount: 400n * SOL }));
+  await require('../src/admin/stops').set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
+  const n = sent.length;
+  await sniper.tick();
+  assert.equal(sent.length, n + 1, 'the exit was sent');
+  const sale = decodeTx(sent.at(-1));
+  assert.deepEqual(Object.keys(sale.t.signatures), [exec.address]);
+  const bs = sale.ixs.find(i => i.program === PROGRAM);
+  assert.deepEqual(bs.data.subarray(0, 8), op.DISC.budgetSell);
+  assert.equal(bs.data.readBigUInt64LE(8), 190_000_000_000n, 'all of the position');
+  assert.ok(bs.data.readBigUInt64LE(16) >= SOL / 20n, 'never below the rule\'s floor (half the cost)');
+  assert.equal(bs.accounts[2], user.address, 'the SOL to the user');
+  assert.equal((await db.query('SELECT exit_reason FROM sol_budget_positions')).rows[0].exit_reason, 'take_profit');
+  // It lands: the position is gone from the chain, so it's closed.
+  chain.delete(position);
+  landedLogs = [];
+  await sniper.tick();
+  assert.deepEqual((await db.query('SELECT state, exit_reason FROM sol_budget_positions')).rows[0], { state: 'closed', exit_reason: 'take_profit' });
+  // With the stop on, no new snipes: a passed migrated candidate is left for later.
+  const later = addr();
+  await db.query(`INSERT INTO snipe_candidates (mint, state, checked_at, groups) VALUES ($1, 'passed', now(), '[]')`, [later]);
+  await graduate(later, 100);
+  assert.match((await sniper.fire(later)).skipped, /emergency stop/);
+  await require('../src/admin/stops').set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
+
+  // 8. Cancelling and withdrawing: transactions only the user signs, never blocked.
+  const c = await sniper.cancel(account, p.budget.id);
+  const cancelTx = decodeTx(c.solana.transaction);
+  assert.deepEqual(Object.keys(cancelTx.t.signatures), [user.address]);
+  assert.deepEqual(cancelTx.ixs[0].data, op.DISC.cancelBudget);
+  const w = await sniper.withdraw(account, pos.id);
+  const wtx = decodeTx(w.solana.transaction);
+  assert.deepEqual(Object.keys(wtx.t.signatures), [user.address]);
+  assert.ok(wtx.ixs.some(i => i.program === PROGRAM && i.data.equals(op.DISC.withdrawPosition)));
+  // The budget gone from the chain: cancelled.
+  chain.delete(p.budget.address);
+  await sniper.tick();
+  assert.equal((await db.query('SELECT state FROM sol_budgets WHERE id = $1', [p.budget.id])).rows[0].state, 'cancelled');
+  // Measured every 10 minutes, and read empty at the start: forgotten, so it's measured again now.
+  require('../src/lib/cache')._memory.delete('sniper:migration-mcap');
+  await db.query(`DELETE FROM cache WHERE key = 'sniper:migration-mcap'`);
+  const listed = await sniper.list(account);
+  assert.equal(listed.positions[0].state, 'closed');
+  // Two graduations read (500 and 1,250 SOL; the third's checks failed first): their median, and 1.5× it as the suggested ceiling.
+  assert.equal(listed.defaults.migration_mcap.median_sol, 875, 'the migration market cap it measured');
+  assert.equal(listed.defaults.ceiling_sol, 1312.5);
+});
+
+test('the sniper is off until it is switched on, with a plain reason', async () => {
+  const sniper = require('../src/trade/sniper');
+  const was = env.sniperEnabled;
+  env.sniperEnabled = false;
+  try {
+    assert.match(sniper.config().off, /audited and deployed/);
+    assert.deepEqual(await sniper.tick(), { skipped: sniper.config().off });
+    await sniper.onEvent({ type: 'trade', mint: 'x', real_token_reserves: 1n }); // does nothing, throws nothing
+  } finally { env.sniperEnabled = was; }
+});
