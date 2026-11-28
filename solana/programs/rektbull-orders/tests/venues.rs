@@ -15,7 +15,7 @@ use anchor_spl::token::spl_token;
 use anchor_spl::token_2022::spl_token_2022;
 use base64::Engine;
 use litesvm::LiteSVM;
-use rektbull_orders::{BudgetParams, OrderParams, BUDGET_SEED, DELEGATE_SEED, FEE_WALLET, JUPITER_V6, ORDER_SEED, PUMP_AMM, TRANSIT_SEED, USDC_MINT, WSOL_MINT};
+use rektbull_orders::{BudgetParams, OrderParams, BUDGET_SEED, DELEGATE_SEED, FEE_WALLET, HOLD_SEED, JUPITER_V6, ORDER_SEED, POSITION_SEED, PUMP_AMM, TRANSIT_SEED, USDC_MINT, WSOL_MINT};
 use serde_json::Value;
 use solana_account::Account;
 use solana_address::Address;
@@ -39,6 +39,8 @@ fn delegate() -> Pubkey { Pubkey::find_program_address(&[DELEGATE_SEED], &rektbu
 /// The user's own transit (each owner has one: second AI audit, M-1); the test user has a fixed key.
 fn user_keypair() -> Keypair { Keypair::new_from_array([7u8; 32]) }
 fn transit() -> Pubkey { Pubkey::find_program_address(&[TRANSIT_SEED, key(&user_keypair()).as_ref()], &rektbull_orders::ID).0 }
+fn hold() -> Pubkey { Pubkey::find_program_address(&[HOLD_SEED, key(&user_keypair()).as_ref()], &rektbull_orders::ID).0 }
+fn position(mint: Pubkey) -> Pubkey { Pubkey::find_program_address(&[POSITION_SEED, key(&user_keypair()).as_ref(), mint.as_ref()], &rektbull_orders::ID).0 }
 fn ix(program: Pubkey, metas: Vec<AnchorMeta>, data: Vec<u8>) -> Instruction {
     Instruction {
         program_id: a(&program),
@@ -168,7 +170,7 @@ impl Chain {
         let user = self.user.insecure_clone();
         let budget = Pubkey::find_program_address(&[BUDGET_SEED, key(&user).as_ref(), &nonce.to_le_bytes()], &rektbull_orders::ID).0;
         let now = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
-        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400 };
+        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400, max_loss_bps: 5_000 };
         let metas = rektbull_orders::accounts::PlaceBudget { owner: key(&user), budget, system_program: system_program::ID }.to_account_metas(None);
         self.send(&[ix(rektbull_orders::ID, metas, rektbull_orders::instruction::PlaceBudget { nonce, p }.data())], &[&user], &[]).unwrap();
         budget
@@ -290,7 +292,7 @@ fn pumpswap_buy_and_sell_through_the_order_program() {
 }
 
 /// A budget's automatic buy (docs/BUDGET_ORDERS.md) on PumpSwap's real pool: refused with a market-cap ceiling under
-/// the pool's price, made with one above it.
+/// the pool's price, made with one above it, into the user's hold; then its exit, sold back by the budget's exit rule.
 #[test]
 #[ignore = "needs mainnet copies: python3 -I scripts/venue_fixtures.py"]
 fn a_budget_buys_on_pumpswap_never_above_its_ceiling() {
@@ -300,7 +302,7 @@ fn a_budget_buys_on_pumpswap_never_above_its_ceiling() {
     let user = key(&c.user);
     let transit_coin = c.ata_of(transit(), coin);
     let transit_wsol = c.ata_of(transit(), WSOL_MINT);
-    let user_coin = c.ata_of(user, coin);
+    let hold_coin = c.ata_of(hold(), coin);
     let fee_wsol = c.ata_of(FEE_WALLET, WSOL_MINT);
     let uva = Pubkey::find_program_address(&[b"user_volume_accumulator", transit().as_ref()], &PUMP_AMM).0;
     let payer = c.user.insecure_clone();
@@ -321,17 +323,17 @@ fn a_budget_buys_on_pumpswap_never_above_its_ceiling() {
         if !c.exists(transit_wsol) { c.ata_of(transit(), WSOL_MINT); }
         if !c.exists(transit_coin) { c.ata_of(transit(), coin); }
         let mut metas = rektbull_orders::accounts::BudgetBuy {
-            executor: key(&c.exec), budget, owner: user, delegate: delegate(), transit: transit(),
+            executor: key(&c.exec), budget, owner: user, delegate: delegate(), transit: transit(), hold: hold(),
             source: user_wsol, input_mint: WSOL_MINT, transit_in: transit_wsol, input_token_program: spl_token::ID,
-            output_mint: Some(coin), transit_out: Some(transit_coin), owner_out: Some(user_coin), output_token_program: Some(c.mint_program(coin)),
-            fee_wallet: FEE_WALLET, fee_in: Some(fee_wsol), fee_out: None, venue: PUMP_AMM, system_program: system_program::ID,
+            output_mint: coin, transit_out: transit_coin, hold_out: hold_coin, output_token_program: c.mint_program(coin),
+            position: position(coin), fee_wallet: FEE_WALLET, fee_in: Some(fee_wsol), venue: PUMP_AMM, system_program: system_program::ID,
         }
         .to_account_metas(None);
         metas.extend(pumpswap_accounts(c, transit_coin, transit_wsol, false).into_iter().map(|m| AnchorMeta { is_signer: false, ..m }));
         let ixd = rektbull_orders::instruction::BudgetBuy { amount_in: SOL / 10, min_out: 1, unwrap_in: false, venue_data: data.clone() }.data();
         let exec = c.exec.insecure_clone();
         let mut fixed: Vec<Pubkey> = pumpswap_accounts(c, transit_coin, transit_wsol, false).iter().map(|m| m.pubkey).collect();
-        fixed.extend([rektbull_orders::ID, delegate(), transit(), FEE_WALLET, fee_wsol, WSOL_MINT, coin, spl_token::ID, system_program::ID]);
+        fixed.extend([rektbull_orders::ID, delegate(), transit(), hold(), FEE_WALLET, fee_wsol, WSOL_MINT, coin, spl_token::ID, system_program::ID]);
         fixed.sort();
         fixed.dedup();
         let table = c.local_table(&fixed);
@@ -342,11 +344,39 @@ fn a_budget_buys_on_pumpswap_never_above_its_ceiling() {
     assert!(err.contains("AboveMcap"), "refused for the price: {err}");
     let high = c.place_budget(2, spot * 11 / 10);
     let size = send(&mut c, high).expect("the budget's buy on PumpSwap");
-    let bought = c.token_balance(user_coin);
+    let bought = c.token_balance(hold_coin);
     println!("a budget bought {bought} units of {coin} on PumpSwap for 0.1 wrapped SOL; transaction {size} bytes");
     assert!(bought > 0);
     let fee = c.token_balance(fee_wsol);
     assert!(fee > 0 && fee <= SOL / 1000, "1% in wrapped SOL: {fee}");
+    assert_eq!(c.lamports(transit()), 0, "transit holds nothing");
+
+    // The exit: all of it sold back on PumpSwap, paid in wrapped SOL, unwrapped to the user as native SOL.
+    if !c.exists(transit_wsol) { c.ata_of(transit(), WSOL_MINT); }
+    if !c.exists(transit_coin) { c.ata_of(transit(), coin); }
+    let mut data = disc("sell");
+    data.extend_from_slice(&bought.to_le_bytes());
+    data.extend_from_slice(&1u64.to_le_bytes());
+    let mut metas = rektbull_orders::accounts::BudgetSell {
+        executor: key(&c.exec), position: position(coin), owner: user, hold: hold(), transit: transit(), mint: coin,
+        hold_in: hold_coin, transit_in: transit_coin, token_program: c.mint_program(coin), transit_wsol: Some(transit_wsol), wsol_token_program: Some(spl_token::ID),
+        fee_wallet: FEE_WALLET, payer: key(&c.exec), venue: PUMP_AMM, system_program: system_program::ID,
+    }
+    .to_account_metas(None);
+    metas.extend(pumpswap_accounts(&c, transit_coin, transit_wsol, true).into_iter().map(|m| AnchorMeta { is_signer: false, ..m }));
+    let ixd = rektbull_orders::instruction::BudgetSell { amount: bought, min_out: 1, venue_data: data }.data();
+    let mut fixed: Vec<Pubkey> = pumpswap_accounts(&c, transit_coin, transit_wsol, true).iter().map(|m| m.pubkey).collect();
+    fixed.extend([rektbull_orders::ID, transit(), hold(), FEE_WALLET, WSOL_MINT, coin, spl_token::ID, system_program::ID]);
+    fixed.sort();
+    fixed.dedup();
+    let table = c.local_table(&fixed);
+    let (sol0, fee0) = (c.lamports(user), c.lamports(FEE_WALLET));
+    let exec = c.exec.insecure_clone();
+    let size = c.send(&[ix(rektbull_orders::ID, metas, ixd)], &[&exec], &[table]).expect("the budget's exit on PumpSwap");
+    let (got, fee) = (c.lamports(user) - sol0, c.lamports(FEE_WALLET) - fee0);
+    println!("its exit: {got} lamports to the user as native SOL, {fee} to the fee wallet; transaction {size} bytes");
+    assert!(got > SOL / 20 && fee > 0 && fee * 99 <= got);
+    assert_eq!(c.token_balance(hold_coin), 0, "the hold sold out");
     assert_eq!(c.lamports(transit()), 0, "transit holds nothing");
 }
 
