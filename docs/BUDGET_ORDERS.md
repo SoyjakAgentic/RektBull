@@ -329,8 +329,8 @@ fixed accounts (as order fills do), so a priority fee and a Jito tip fit.
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
    section 8).
 2. **The trade service:**
-   - the graduation sniper: coins checked while still on the curve, bought on
-     PumpSwap at migration, once insider sells and liquidity are checked again;
+   - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
+     off until the program is deployed;
    - automatic copy buys of coins that passed the checks;
    - exits by the user's take-profit and stop-loss (inside the rule), and
      selling when a followed wallet sells;

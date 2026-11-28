@@ -1060,4 +1060,6 @@ module.exports = {
   KINDS, ORDER_RENT, VOLUME_RENT, FILL_SLIPPAGE_BPS,
   config, ready, programCheck, prepare, confirm, cancel, refresh, list, memeWatchSignal, copySellSignal, tick, terms, worstCase, tokenAccount, exitsForBuy, recordExits, setup,
   _attempt: attempt, _reconcile: reconcile, _triggers: triggers, _confirmFills: confirmFills,
+  // Shared with the graduation sniper (trade/sniper.js), which sends budget buys and sales the same way.
+  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, jitoTip, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
 };

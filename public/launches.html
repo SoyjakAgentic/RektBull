@@ -15,7 +15,7 @@
       <h1>New tokens, <em>checked before you trade them</em></h1>
       <p>The newest tokens on Base, Ethereum, Arbitrum and BNB Chain, with the warning signs their own trading shows and GoPlus's flags. Buying runs RektBull's full token check and, for a token under a week old, the bundle and insider check, and stops the trade on a critical finding. Your wallet signs every trade; RektBull's fee is 1%.</p>
       <p class="notice" role="note">Most new tokens go to zero, and many are scams. Nothing here is a recommendation or financial advice, and that includes the AI picks: they are what stated rules found, with a public scorecard.</p>
-      <nav class="jump" aria-label="On this page"><a href="#live-card">Live</a><a href="#picks-card">AI picks</a><a href="#feed-card">New tokens</a><a href="#curve-card">On a bonding curve</a><a href="#token-card">A token</a><a href="#top-card">Top wallets</a><a href="#follow-card">Wallets you follow</a><a href="#watch-card">Meme Watch</a></nav>
+      <nav class="jump" aria-label="On this page"><a href="#live-card">Live</a><a href="#sniper">Sniper</a><a href="#picks-card">AI picks</a><a href="#feed-card">New tokens</a><a href="#curve-card">On a bonding curve</a><a href="#token-card">A token</a><a href="#top-card">Top wallets</a><a href="#follow-card">Wallets you follow</a><a href="#watch-card">Meme Watch</a></nav>
     </div>
   </section>
 
@@ -36,6 +36,37 @@
         <div class="live-col"><h3>Just graduated</h3><ol class="live-list" id="v-grad"></ol></div>
       </div>
       <p id="v-src" class="source"></p>
+    </section>
+
+    <section class="card" id="sniper">
+      <h2>Graduation sniper <span class="tag">Solana</span></h2>
+      <p class="small">Buys pump.fun coins automatically the moment they graduate to PumpSwap, with a budget you place in RektBull's order program, and sells them by your exits. <strong>It only buys coins that passed RektBull's checks</strong> (the token check, the bundle and insider check, the mint), run before the coin graduates and checked again at graduation for insider sales and the pool's liquidity. That rule is RektBull's service, not the contract.</p>
+      <p id="sn-off" class="msg warn" hidden></p>
+      <div id="sn-mine" class="stack" hidden></div>
+      <div id="sn-form" hidden>
+        <h3>Your budget</h3>
+        <div class="row">
+          <label>Each buy (SOL)<input id="sn-buy" type="number" min="0.01" step="0.01"></label>
+          <label>At most a day (SOL)<input id="sn-day" type="number" min="0.01" step="0.01"></label>
+          <label>Buys a day<input id="sn-buys" type="number" min="1" max="32" step="1"></label>
+          <label>In all (SOL)<input id="sn-total" type="number" min="0.01" step="0.01"></label>
+          <label>For (days)<input id="sn-days" type="number" min="1" max="30" step="1"></label>
+          <label>Never above a market cap of (SOL)<input id="sn-ceiling" type="number" min="1" step="1"></label>
+        </div>
+        <p id="sn-ceiling-note" class="small muted"></p>
+        <h3>Exits</h3>
+        <div class="row">
+          <label>Sell at (× what it cost)<input id="sn-tp" type="number" min="1.01" step="0.1"></label>
+          <label>Or after (hours; blank for no limit)<input id="sn-hold" type="number" min="0.1" step="1"></label>
+          <label>Never sell for less than: down (%)<select id="sn-loss"><option value="50">50% (recommended)</option><option value="30">30%</option><option value="70">70%</option><option value="100">Any price</option></select></label>
+        </div>
+        <p id="sn-any" class="msg warn small" hidden>"Any price" means exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.</p>
+        <p id="sn-worst" class="notice small" role="note"></p>
+        <p class="small muted">The contract enforces your limits even if RektBull were hacked: the amounts, the ceiling, buying only on pump.fun and PumpSwap, the coins only to your own hold, and no sale below your floor. When to sell is RektBull's service, never below that floor; you can change the exits at any time without signing. You can withdraw any coin to your wallet, and cancel the budget, at any time.</p>
+        <div class="row"><button class="btn primary" id="sn-place" type="button">Review and place the budget</button></div>
+      </div>
+      <p id="sn-msg" class="msg"></p>
+      <details class="small"><summary>What it checked and bought lately</summary><div class="tablewrap"><table class="rank"><thead><tr><th>Coin</th><th>Checked</th><th>Result</th><th class="num">Market cap at graduation</th></tr></thead><tbody id="sn-recent"></tbody></table></div></details>
     </section>
 
     <section class="card" id="picks-card">
@@ -137,6 +168,7 @@
   <script src="/vendor/ethers.umd.min.js"></script>
   <script src="/common.js"></script>
   <script src="/launches.js"></script>
+  <script src="/sniper.js"></script>
   <script src="/memes.js"></script>
   <script src="/follow.js"></script>
   <script src="/top-wallets.js"></script>

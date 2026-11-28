@@ -80,6 +80,15 @@ const env = {
   solanaOrdersLookupTable: (process.env.SOLANA_ORDERS_LOOKUP_TABLE || '').trim(),
   // Off mainnet only, for a program whose upgrade authority is still set (devnet). Refused in production.
   solanaOrdersAllowUpgradeable: process.env.SOLANA_ORDERS_ALLOW_UPGRADEABLE === 'true',
+  // The graduation sniper (src/trade/sniper.js, docs/SNIPER.md) on budgets in the order program: off until the program,
+  // with budgets, is audited and deployed (it also needs the SOLANA_ORDERS_* settings above).
+  sniperEnabled: process.env.SNIPER_ENABLED === 'true',
+  sniperCheckAtPct: Number(process.env.SNIPER_CHECK_AT_PCT || 85), // a curve this far sold is checked before it graduates
+  sniperMaxChecksPerHour: int(process.env.SNIPER_MAX_CHECKS_PER_HOUR, 60), // free data plans: the checks' own limit
+  sniperFreshMinutes: int(process.env.SNIPER_FRESH_MINUTES, 180), // a check older than this at migration doesn't count
+  sniperMinPoolSol: Number(process.env.SNIPER_MIN_POOL_SOL || 20), // the pool's SOL at migration, at least
+  sniperInsiderDropPct: Number(process.env.SNIPER_INSIDER_DROP_PCT || 10), // a launch-bundle group holding this much less: skipped
+  sniperSlippageBps: int(process.env.SNIPER_SLIPPAGE_BPS, 1500), // a buy's minimum below the pool's price (PumpSwap's fees included)
   kmsSolanaExecutorKeyVersion: process.env.KMS_SOLANA_EXECUTOR_KEY_VERSION || '',
   // Devnet or a local validator only, never mainnet or production: a throwaway seed instead of KMS.
   devSolanaExecutorKey: process.env.DEV_SOLANA_EXECUTOR_KEY || '',
