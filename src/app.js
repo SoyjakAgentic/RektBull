@@ -89,6 +89,18 @@ function createApp() {
   app.get('/token', send(render('token.html', '/launches', '/token')));
   // The admin panel: not in the menu or the sitemap, noindex; its API checks the wallet (src/routes/admin.js).
   app.get('/admin', send(render('admin.html', '/admin', '/admin')));
+  // The Telegram Mini App (telegram/webapp.js): its own page, with Telegram's script, and shown inside Telegram's
+  // web clients (which frame it). Not in the menu or the sitemap; noindex.
+  const tgPage = fs.readFileSync(path.join(pub, 'tg.html'), 'utf8');
+  app.get('/tg', (_req, res) => {
+    res.removeHeader('X-Frame-Options');
+    res.set('Content-Security-Policy', [
+      "default-src 'self'", "base-uri 'self'", "object-src 'none'", "img-src 'self' data:", "font-src 'self'", "style-src 'self' 'unsafe-inline'",
+      "script-src 'self' https://telegram.org", "connect-src 'self'", "form-action 'self'",
+      "frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org",
+    ].join('; '));
+    res.type('html').send(tgPage);
+  });
   // One address per page: /safety.html and the like go to /safety (the files are templates, not pages).
   for (const [route, file] of Object.entries(PAGES)) {
     app.get(`/${file}`, (_req, res) => res.redirect(301, route));

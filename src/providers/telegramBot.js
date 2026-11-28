@@ -31,5 +31,7 @@ module.exports = {
   /** A message with one row of buttons: [{ text, data }] (callback buttons) or [{ text, url }]. */
   buttons: (chatId, text, row) => call('sendMessage', { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: { inline_keyboard: [row.map(b => (b.url ? { text: b.text, url: b.url } : { text: b.text, callback_data: b.data }))] } }),
   edit: (chatId, messageId, text) => call('editMessageText', { chat_id: chatId, message_id: messageId, text, disable_web_page_preview: true }),
+  /** A message with one button that opens a Mini App (private chats only). */
+  webApp: (chatId, text, label, url) => call('sendMessage', { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: label, web_app: { url } }]] } }),
   answer: (callbackId, text) => call('answerCallbackQuery', { callback_query_id: callbackId, ...(text ? { text } : {}) }),
 };

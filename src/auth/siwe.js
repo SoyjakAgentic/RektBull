@@ -210,7 +210,7 @@ function readToken(token) {
   if (!env.jwtSecret) return null;
   try {
     const p = jwt.verify(token, env.jwtSecret);
-    return { id: Number(p.sub), wallet: p.wallet || null, solana_wallet: p.sol || null, iat: p.iat, ...(p.scope ? { scope: p.scope, jti: p.jti } : {}) };
+    return { id: Number(p.sub), wallet: p.wallet || null, solana_wallet: p.sol || null, iat: p.iat, ...(p.scope ? { scope: p.scope, jti: p.jti } : {}), ...(p.tg ? { tg: p.tg } : {}) };
   } catch {
     return null;
   }

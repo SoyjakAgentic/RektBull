@@ -10,7 +10,10 @@ async function optionalAuth(req, _res, next) {
   try {
     const m = /^Bearer (.+)$/.exec(req.get('authorization') || '');
     let account = m ? readToken(m[1]) : null;
-    if (account?.scope) {
+    if (account?.scope === 'telegram') {
+      // The Telegram Mini App's token (telegram/webapp.js): its own routes only.
+      if (!require('../telegram/webapp').allowed(req.method, req.path)) account = null;
+    } else if (account?.scope) {
       const ext = require('../auth/extensionTokens');
       if (account.scope !== 'extension' || !ext.allowed(req.method, req.path) || !(await ext.isActive(account.jti))) account = null;
     }

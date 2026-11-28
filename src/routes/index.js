@@ -770,6 +770,7 @@ router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Wat
 router.use(require('./memeOrders')); // the same on BNB Chain and Base (the Meme Router)
 router.use(require('./polymarket'));
 router.use(require('./hyperliquid'));
+router.use(require('./telegramApp')); // the Telegram Mini App (telegram/webapp.js)
 
 // ── Admin ───────────────────────────────────────────────────────────────────
 router.get('/v1/admin/provider-usage', requireAuth, requireAdmin, async (_req, res) => res.json({ usage: await usage.report(), ai: await claude.usageReport() }));
