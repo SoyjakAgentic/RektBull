@@ -12,7 +12,7 @@ fixed or explicitly accepted.*
 | `contracts/contracts/RektBullSafeModule.sol` | 46 | 81 |
 | `contracts/contracts/RektBullYieldRouter.sol` (automatic yield rebalancing; [YIELD_ROUTER.md](YIELD_ROUTER.md) states its guarantees, `contracts/test/yieldRouter.test.js` tries to break them on a Base mainnet fork; the pre-audit fixes of 12 November 2026, the best-venue rule for deposits, the fee-free redeposit window and the Aave health-factor floor, and the accepted rate-manipulation risk are in YIELD_ROUTER.md) | — | ~310 |
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
-| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | 549 |
+| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | **Total** | **273 + the Yield and Meme Routers** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
@@ -254,7 +254,25 @@ was not covered. Before any deployment, the next engagement should cover:
   floor), and the accepted rate-manipulation risk in YIELD_ROUTER.md.
 - **Meme Router:** the whole contract, new.
 - **Solana order program:** the whole program, new (SOLANA_ORDERS.md), if
-  the same firm covers Solana.
+  the same firm covers Solana, **with budgets** (BUDGET_ORDERS.md, added 28
+  November 2026). Budgets are the one place where RektBull, not the user,
+  chooses the trade, so please look hard at these:
+  - Can the rolling window (the last 32 buys in `Budget.recent`, `window_slot`)
+    be made to forget a buy that is still inside the period, or to allow more
+    than `period_max` in any span of `period_secs`?
+  - The market-cap ceiling, `paid × supply ≤ max_mcap_lamports × delivered`.
+    Is `paid` (what the venue used plus the fee) what really left the user, on
+    both the unwrapped (pump.fun curve) and wrapped-SOL (PumpSwap) paths? Can
+    `supply` or `delivered` be inflated within the transaction?
+  - The mint check (`mint_allowed`): no mint or freeze authority, only the
+    MetadataPointer and TokenMetadata extensions. Is anything missing that lets
+    a coin's creator take, freeze or tax the user's coins?
+  - The buy-only lists (`PUMP_FUN_BUYS`, `PUMP_AMM_BUYS`). Can a "buy" on a pool
+    with wrapped SOL as its base, or a pump.fun buy with unusual accounts, do
+    something other than turn the owner's wrapped SOL into coins for the owner?
+  - Order fills now run through the same `swap` function. Please confirm the
+    move changed nothing for orders (their 28 tests and the venue tests pass
+    unchanged).
 - **Below the bar on the Trade Router, for your view:** `setLimits` resets
   what was spent this period (only the user can call it); for a token that
   taxes transfers, the price is checked before the tax.
