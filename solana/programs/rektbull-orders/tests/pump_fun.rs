@@ -11,7 +11,8 @@
 //! - a signed stop-loss sale back for native SOL, 1% to the fee wallet;
 //! - transit left holding nothing;
 //! - a budget's automatic buy on the curve, refused with a market-cap ceiling under the curve's price and made with
-//!   one above it (docs/BUDGET_ORDERS.md).
+//!   one above it, into the user's hold; then its exit, sold back on the curve by the budget's exit rule, the SOL to
+//!   the user (docs/BUDGET_ORDERS.md).
 
 use anchor_lang::prelude::{AccountMeta as AnchorMeta, Pubkey};
 use anchor_lang::solana_program::{program_option::COption, program_pack::Pack, system_program};
@@ -21,7 +22,7 @@ use anchor_spl::token::spl_token;
 use anchor_spl::token_2022::spl_token_2022;
 use base64::Engine;
 use litesvm::LiteSVM;
-use rektbull_orders::{BudgetParams, OrderParams, BUDGET_SEED, DELEGATE_SEED, FEE_WALLET, ORDER_SEED, PUMP_FUN, TRANSIT_SEED, WSOL_MINT};
+use rektbull_orders::{BudgetParams, OrderParams, BUDGET_SEED, DELEGATE_SEED, FEE_WALLET, HOLD_SEED, ORDER_SEED, POSITION_SEED, PUMP_FUN, TRANSIT_SEED, WSOL_MINT};
 use solana_account::Account;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -43,6 +44,8 @@ fn delegate() -> Pubkey { Pubkey::find_program_address(&[DELEGATE_SEED], &rektbu
 /// The user's own transit (each owner has one: second AI audit, M-1); the test user has a fixed key.
 fn user_keypair() -> Keypair { Keypair::new_from_array([7u8; 32]) }
 fn transit() -> Pubkey { Pubkey::find_program_address(&[TRANSIT_SEED, key(&user_keypair()).as_ref()], &rektbull_orders::ID).0 }
+fn hold() -> Pubkey { Pubkey::find_program_address(&[HOLD_SEED, key(&user_keypair()).as_ref()], &rektbull_orders::ID).0 }
+fn position(mint: Pubkey) -> Pubkey { Pubkey::find_program_address(&[POSITION_SEED, key(&user_keypair()).as_ref(), mint.as_ref()], &rektbull_orders::ID).0 }
 fn ix(program: Pubkey, metas: Vec<AnchorMeta>, data: Vec<u8>) -> Instruction {
     Instruction {
         program_id: a(&program),
@@ -182,22 +185,35 @@ impl Pump {
         let user = self.user.insecure_clone();
         let budget = Pubkey::find_program_address(&[BUDGET_SEED, key(&user).as_ref(), &nonce.to_le_bytes()], &rektbull_orders::ID).0;
         let now = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
-        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400 };
+        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400, max_loss_bps: 5_000 };
         let metas = rektbull_orders::accounts::PlaceBudget { owner: key(&user), budget, system_program: system_program::ID }.to_account_metas(None);
         self.send(&[ix(rektbull_orders::ID, metas, rektbull_orders::instruction::PlaceBudget { nonce, p }.data())], &[&user]).unwrap();
         budget
     }
     #[allow(clippy::too_many_arguments)]
-    fn budget_buy(&mut self, budget: Pubkey, source: Pubkey, transit_in: Pubkey, transit_coin: Pubkey, user_coin: Pubkey, amount_in: u64, venue_data: Vec<u8>) -> Result<(), String> {
+    fn budget_buy(&mut self, budget: Pubkey, source: Pubkey, transit_in: Pubkey, transit_coin: Pubkey, hold_coin: Pubkey, amount_in: u64, venue_data: Vec<u8>) -> Result<(), String> {
         let mut metas = rektbull_orders::accounts::BudgetBuy {
-            executor: key(&self.exec), budget, owner: key(&self.user), delegate: delegate(), transit: transit(),
+            executor: key(&self.exec), budget, owner: key(&self.user), delegate: delegate(), transit: transit(), hold: hold(),
             source, input_mint: WSOL_MINT, transit_in, input_token_program: spl_token::ID,
-            output_mint: Some(self.mint), transit_out: Some(transit_coin), owner_out: Some(user_coin), output_token_program: Some(self.mint_program),
-            fee_wallet: FEE_WALLET, fee_in: None, fee_out: None, venue: PUMP_FUN, system_program: system_program::ID,
+            output_mint: self.mint, transit_out: transit_coin, hold_out: hold_coin, output_token_program: self.mint_program,
+            position: position(self.mint), fee_wallet: FEE_WALLET, fee_in: None, venue: PUMP_FUN, system_program: system_program::ID,
         }
         .to_account_metas(None);
         metas.extend(self.pump_accounts(transit_coin));
         let data = rektbull_orders::instruction::BudgetBuy { amount_in, min_out: 1, unwrap_in: true, venue_data }.data();
+        let exec = self.exec.insecure_clone();
+        self.send(&[ix(rektbull_orders::ID, metas, data)], &[&exec])
+    }
+    /// A budget's exit on the curve: the coins from the hold, native SOL to the user.
+    fn budget_sell(&mut self, hold_coin: Pubkey, transit_coin: Pubkey, amount: u64, venue_data: Vec<u8>) -> Result<(), String> {
+        let mut metas = rektbull_orders::accounts::BudgetSell {
+            executor: key(&self.exec), position: position(self.mint), owner: key(&self.user), hold: hold(), transit: transit(), mint: self.mint,
+            hold_in: hold_coin, transit_in: transit_coin, token_program: self.mint_program, transit_wsol: None, wsol_token_program: None,
+            fee_wallet: FEE_WALLET, payer: key(&self.exec), venue: PUMP_FUN, system_program: system_program::ID,
+        }
+        .to_account_metas(None);
+        metas.extend(self.pump_accounts(transit_coin));
+        let data = rektbull_orders::instruction::BudgetSell { amount, min_out: 1, venue_data }.data();
         let exec = self.exec.insecure_clone();
         self.send(&[ix(rektbull_orders::ID, metas, data)], &[&exec])
     }
@@ -372,7 +388,7 @@ fn a_budget_buys_on_pump_funs_real_curve_never_above_its_ceiling() {
     let mut p = Pump::new();
     let user = p.user.insecure_clone();
     let transit_coin = p.coin_ata(transit());
-    let user_coin = p.coin_ata(key(&user));
+    let hold_coin = p.coin_ata(hold());
     let uva = Pubkey::find_program_address(&[b"user_volume_accumulator", transit().as_ref()], &PUMP_FUN).0;
     let init = ix(PUMP_FUN, vec![AnchorMeta::new(key(&user), true), r(transit()), w(uva), r(system_program::ID), r(p.acct("event_authority")), r(PUMP_FUN)], disc("init_user_volume_accumulator"));
     p.send(&[init], &[&user]).unwrap();
@@ -390,18 +406,29 @@ fn a_budget_buys_on_pump_funs_real_curve_never_above_its_ceiling() {
     // A ceiling 10% under the curve's price: refused, on what the buy actually paid.
     let low = p.place_budget(1, spot * 9 / 10);
     let transit_wsol = p.wsol_account(transit(), 0);
-    let err = p.budget_buy(low, user_wsol, transit_wsol, transit_coin, user_coin, SOL / 10, pump_buy(spend, 1)).expect_err("above the ceiling");
+    let err = p.budget_buy(low, user_wsol, transit_wsol, transit_coin, hold_coin, SOL / 10, pump_buy(spend, 1)).expect_err("above the ceiling");
     assert!(err.contains("AboveMcap"), "refused for the price: {err}");
 
-    // 10% over it: bought, the coins to the user, 1% to the fee wallet, the budget's use recorded.
+    // 10% over it: bought, the coins to the user's hold, 1% to the fee wallet, the budget's use recorded.
     let high = p.place_budget(2, spot * 11 / 10);
     let (fee0, wsol0) = (p.lamports(FEE_WALLET), p.token_balance(user_wsol));
-    p.budget_buy(high, user_wsol, transit_wsol, transit_coin, user_coin, SOL / 10, pump_buy(spend, 1)).expect("the budget's buy on pump.fun");
-    let bought = p.token_balance(user_coin);
+    p.budget_buy(high, user_wsol, transit_wsol, transit_coin, hold_coin, SOL / 10, pump_buy(spend, 1)).expect("the budget's buy on pump.fun");
+    let bought = p.token_balance(hold_coin);
     let fee = p.lamports(FEE_WALLET) - fee0;
     println!("a budget bought {bought} units for 0.1 SOL of wrapped SOL; {fee} lamports to the fee wallet");
     assert!(bought > 0);
     assert!(fee > 0 && fee <= SOL / 1000);
     assert_eq!(wsol0 - p.token_balance(user_wsol), SOL / 10);
+    assert_eq!(p.lamports(transit()), 0, "transit holds nothing");
+
+    // The exit: all of it sold back on the curve, the SOL to the user. Straight after the buy it comes back at about
+    // 95% of the cost (pump.fun's fees both ways and RektBull's), inside the budget's 50% rule.
+    p.coin_ata(transit());
+    let (user0, fee0) = (p.lamports(key(&user)), p.lamports(FEE_WALLET));
+    p.budget_sell(hold_coin, transit_coin, bought, pump_sell(bought, 1)).expect("the budget's exit on pump.fun");
+    let (got, fee) = (p.lamports(key(&user)) - user0, p.lamports(FEE_WALLET) - fee0);
+    println!("its exit: {got} lamports to the user, {fee} to the fee wallet");
+    assert!(got > SOL / 20 && fee > 0 && fee * 99 <= got, "the SOL to the user, 1% to the fee wallet");
+    assert!(p.svm.get_account(&a(&position(p.mint))).map(|x| x.lamports == 0).unwrap_or(true), "sold out: the position closed");
     assert_eq!(p.lamports(transit()), 0, "transit holds nothing");
 }

@@ -1,7 +1,8 @@
-# Budgets: automatic meme buys within limits the program enforces
+# Budgets: automatic meme buys and exits within limits the program enforces
 
 *Status: built in the Solana order program (`solana/programs/rektbull-orders`,
-28 November 2026) with its tests. **Not audited, not deployed, and nothing uses
+28 November 2026) with its tests; automatic exits (the exit rule, the hold and
+positions) added the same day, after the owner chose exit rules in the budget. **Not audited, not deployed, and nothing uses
 it yet**: the graduation sniper and automatic copy buys (the trade service's
 next step) will. Nothing may hold real funds through it until the external
 audit covers it ([AUDIT_BRIEF.md](AUDIT_BRIEF.md)) and every finding is fixed
@@ -20,10 +21,17 @@ itself, not by RektBull's service.
 
 A hacked RektBull can spend a budget badly, but never more than the budget
 allows, never at a price above the user's ceiling, and never anywhere but into
-coins delivered to the user. **The most a user can lose is what the budget
-allows**: its total (`total_max`), and no more than its period limit in any
-period. The budget screen says so in SOL and in dollars before the user
+coins held for the user. It can sell those coins only for SOL paid to the user,
+and never for less than the exit rule allows. **The most a user can lose is what
+the budget allows**: its total (`total_max`), and no more than its period limit
+in any period. The budget screen says so in SOL and in dollars before the user
 signs.
+
+The coins a budget buys are kept in the user's **hold**. That is an address of
+the program derived from the user's key, like transit. RektBull controls no part
+of it. The user can withdraw from it at any time, and nothing can stop that. The
+coins are on chain under the user's own derived address, and RektBull never
+holds them (CLAUDE.md, "Never hold user funds").
 
 ## What RektBull's service decides, and what the program enforces
 
@@ -36,7 +44,10 @@ signs.
 | At most `total_max` over the budget's life, which is at most 30 days | The program | **Worst case: `total_max` spent in all** |
 | Never more than the user approved on their wrapped SOL | The token program (the delegate's approved amount) | |
 | Only buys, only on pump.fun's curve and PumpSwap | The program (a fixed list of those two programs' buy instructions; no sale, no Jupiter, nothing else) | |
-| The coins go only to the owner's own account for that coin; unused SOL back to the owner | The program (the same swap code as an order's fill; transit holds nothing afterwards) | An exchange paying anyone else fails the minimum |
+| The coins go only to the owner's hold; unused SOL back to the owner | The program (the same swap code as an order's fill; transit holds nothing afterwards) | An exchange paying anyone else fails the minimum |
+| Only the owner withdraws from the hold, at any time; nothing can stop it | The program (`withdraw_position`; the hold's address comes from the signer's key) | Can't keep the user's coins from them |
+| **Exits:** a position sells only through pump.fun's or PumpSwap's own sale instructions, for native SOL to the owner only, and never for less than what those coins cost less `max_loss_bps` (the exit rule) | The program (`budget_sell`; the cost is recorded at each buy, in the coin's position) | **Worst case: a position sold at the floor of the exit rule** |
+| **When to sell:** the take-profit, the stop-loss inside the rule, a time limit, selling when the followed wallet sells | **RektBull's trade service, not the program** | Could sell at a bad moment, never below the floor |
 | **A price ceiling:** what the buy paid (the fee included) for what reached the user must imply a market cap of at most `max_mcap_lamports` | The program, on what actually happened, not on a quote | A sandwich or a hacked RektBull can't buy above the ceiling |
 | Only coins nobody can print or freeze: no mint authority, no freeze authority, no Token-2022 extension but metadata (no transfer hook, permanent delegate, transfer fee, default frozen state, …) | The program (reads the coin's mint) | Can't buy a coin whose creator can take or freeze the user's coins |
 | Fee at most 1% (`FEE_BPS`), only to `FEE_WALLET` | The program (constants) | |
@@ -91,20 +102,20 @@ In one transaction the user signs:
 | `max_buys` | The most buys in any period (1 to 32) |
 | `total_max` | The most all buys may take over the budget's life |
 | `max_mcap_lamports` | The highest market cap a buy's price may imply. A budget with none is refused |
-| `valid_until` | When it ends: at most 30 days away |
+| `valid_until` | When its buying ends: at most 30 days away. Its positions still sell by the rule, until the user withdraws them |
+| `max_loss_bps` | The exit rule: a sale must bring back at least what the coins cost, less this. 0 sells only at cost or better; 5,000 (a 50% stop-loss) is the default; 10,000 sells at any price, the only way to always get out of a coin that crashes |
 
 The program refuses a budget whose limits don't nest (`per_trade_max ≤
 period_max ≤ total_max`).
 
-**Stopping:** `cancel_budget` closes it at once (the user's own transaction;
-nothing can block it). Revoking the delegate on the wrapped-SOL account stops
-every budget and every limit buy at once.
-
-**Exits are not automatic yet.** A coin a budget bought sits in the user's own
-token account for it. Only the user can approve the delegate on that account,
-and it doesn't exist before the buy. So the program can't sell it until the
-user signs a stop-loss or take-profit order (one tap, from the buy's alert).
-Selling automatically too needs a decision ("What's next").
+**Stopping:**
+- `cancel_budget` closes a budget at once, in the user's own transaction, and
+  nothing can block it. That stops buying; its open positions still sell by
+  their rule.
+- `withdraw_position` takes a coin out of the hold to the user's own wallet,
+  which stops its exits.
+- Revoking the delegate on the wrapped-SOL account stops every budget and every
+  limit buy at once.
 
 ## How a buy works
 
@@ -119,20 +130,71 @@ Selling automatically too needs a decision ("What's next").
      pump.fun's curve, which takes native SOL);
    - the exchange is called with only transit's signature;
    - 1% of what it used goes to the fee wallet;
-   - the coins go to the owner, unused SOL back to them;
-   - at least `min_out` must reach the owner, and transit is left holding
+   - the coins go to the owner's hold, unused SOL back to the owner;
+   - at least `min_out` must reach the hold, and transit is left holding
      nothing.
 5. The market-cap ceiling, on what was paid and delivered.
-6. The buy is recorded (time and amount) for the rolling period, and an event
-   (`BudgetBought`) logs it.
+6. The buy is recorded (time and amount) for the rolling period. What was paid
+   and delivered is added to the coin's **position** (`[POSITION_SEED, owner,
+   mint]`), opened by the first buy. The executor pays the position's rent and
+   the hold account's, and gets them back when the position closes. An event
+   (`BudgetBought`) logs the buy.
 
 Any failure undoes the whole transaction, so nothing counts against the budget
-unless a buy went through.
+unless a buy went through. A coin the user holds under one budget can't be
+bought by another of theirs (`PositionElsewhere`), so one position never mixes
+two exit rules.
+
+## How an exit works
+
+`budget_sell(amount, min_out, venue_data)`, sent by the position's executor:
+
+1. At most what the position holds. Coins anyone else sends to the hold don't
+   count; the user can withdraw those.
+2. The venue is pump.fun or PumpSwap, and `venue_data` is one of its sales.
+3. **The same swap again:**
+   - the hold moves the coins to transit (the hold signs only that);
+   - the exchange is called with only transit's signature;
+   - the SOL goes to the owner as native SOL (PumpSwap's wrapped SOL is
+     unwrapped), 1% to the fee wallet;
+   - what the exchange didn't use goes back to the hold.
+4. **The exit rule**, on what was sold and what reached the owner:
+
+       delivered ≥ cost of the coins sold × (1 − max_loss_bps / 10,000)
+
+   The cost is the position's, pro rata.
+5. The position keeps the rest of the coins at the rest of the cost. When it
+   sells out, the position and the hold's emptied account close, and their rent
+   goes back to the executor.
+
+When to sell is the service's call: the take-profit, a stop-loss inside the
+rule, a time limit, or the followed wallet selling. The program enforces only
+the floor, so the stop-loss the service runs can never sell lower than the
+rule. A cancelled or expired budget's positions still sell by their rule.
+
+**What the floor means in a crash:** a coin that falls through the floor before
+the service sells it can't be sold automatically until it recovers. The user
+can still withdraw it and sell it themselves. With `max_loss_bps` at 10,000 the
+program allows any price, so exits never get stuck, but then a hacked RektBull
+could sell a position for almost nothing. Either way, the most at stake is
+still the budget.
+
+## Withdrawing
+
+`withdraw_position()`, signed by the owner only:
+- everything the hold has of the coin goes to the owner's own account for it;
+- the coin's position closes if one is open, so none is left behind with a cost
+  for coins no longer held;
+- the hold account's rent and the position's go back to the executor who paid
+  them.
+
+It needs no budget, no executor and no RektBull service, so a user can always
+get their coins out, even if RektBull disappeared.
 
 ## Tests
 
 `tests/budgets.rs` runs the compiled program on LiteSVM with the stand-in
-exchange loaded at pump.fun's, PumpSwap's and Jupiter's addresses. Its 22
+exchange loaded at pump.fun's, PumpSwap's and Jupiter's addresses. Its 33
 break-it tests:
 
 - **honest buys:**
@@ -167,20 +229,40 @@ break-it tests:
   - ten kinds of bad budget are refused;
   - an exchange that takes more than the buy moved, or leaves no room for the
     fee, is refused.
+- **exits:**
+  - a sale through PumpSwap (SOL to the user, 1% fee, the sold-out position
+    and the hold's account closed, the rent back) and one on the curve;
+  - never below the floor (just under refused, just over allowed);
+  - a partial sale measured pro rata, the rest keeping its cost, and never
+    more than the position;
+  - the rule from "never at a loss" (0) to "any price" (10,000);
+  - only sales, only on the two venues;
+  - only the position's executor sells; the SOL reaches only the owner; the
+    coins only from the hold;
+  - stray coins in the hold can't be sold but can be withdrawn;
+  - positions still sell after the budget is cancelled;
+  - buys add up in one position, from one budget only.
+- **withdrawals:**
+  - only the owner, only to their own account;
+  - an open position closes with the withdrawal and can't be left behind;
+  - the rent goes back to who paid it.
 
 Unit tests (in `src/lib.rs`):
 
-- every buy instruction id is checked against its name's hash;
-- no sale is ever a budget's;
+- every buy and sale instruction id is checked against its name's hash;
+- no sale is ever a budget's buy, and no buy its sale;
 - the rolling window's edges, the slot reuse, the count limit and overflow.
 
 **Against the real programs**, on copies of mainnet (ignored by default, like
 the order program's other venue tests):
 
 - `tests/pump_fun.rs`: a budget's buy on pump.fun's real curve, refused with a
-  ceiling 10% under the curve's market cap and made with one 10% over it.
+  ceiling 10% under the curve's market cap and made with one 10% over it, into
+  the hold. Then its exit back on the curve: 0.0946 SOL reached the user for the
+  0.1 SOL buy, after pump.fun's fees both ways and RektBull's.
 - `tests/venues.rs`: the same on a real PumpSwap pool (a Token-2022 coin with
-  metadata, which the mint check allows), in a 460-byte transaction.
+  metadata, which the mint check allows). The buy took 494 bytes; the exit, in
+  418 bytes, brought back 0.0964 SOL.
 
 The order program's 28 break-it tests and its venue tests pass unchanged on
 the shared swap code.
@@ -193,16 +275,7 @@ the shared swap code.
    - the graduation sniper: coins checked while still on the curve, bought on
      PumpSwap at migration, once insider sells and liquidity are checked again;
    - automatic copy buys of coins that passed the checks;
-   - the budget screen, with the worst case in SOL and dollars.
-3. **A decision for the owner: automatic exits.** Snipers sell on their own
-   (take-profit, stop-loss), and right now a budget's coins wait for the user
-   to sign an exit. There are two ways to close the gap:
-   - **One tap:** the buy's alert carries the exit order to sign. Nothing
-     changes in the program, but it's not automatic.
-   - **Exit rules in the budget:** a stop-loss and a take-profit set when the
-     budget is placed. The coins a budget buys stay in a program account of
-     the user's (an address derived from their key, as transit is), which only
-     the user can withdraw from at any time. The program sells them only by
-     those rules, and the SOL goes only to the user. This means more program
-     code and a larger audit, and the coins sit outside the user's wallet
-     until they withdraw them or a rule sells them.
+   - exits by the user's take-profit and stop-loss (inside the rule), and
+     selling when a followed wallet sells;
+   - the budget screen, with the worst case in SOL and dollars, and the hold's
+     coins with a withdraw button.

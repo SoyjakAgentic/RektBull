@@ -21,7 +21,8 @@ custom-heap = []
 custom-panic = []
 
 [dependencies]
-anchor-lang = "=0.32.3"
+# init-if-needed: a budget's first buy of a coin opens its position (BudgetBuy.position).
+anchor-lang = { version = "=0.32.3", features = ["init-if-needed"] }
 anchor-spl = { version = "=0.32.3", default-features = false, features = ["token", "token_2022", "associated_token"] }
 
 [lints.rust]

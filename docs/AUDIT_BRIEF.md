@@ -272,7 +272,22 @@ was not covered. Before any deployment, the next engagement should cover:
     something other than turn the owner's wrapped SOL into coins for the owner?
   - Order fills now run through the same `swap` function. Please confirm the
     move changed nothing for orders (their 28 tests and the venue tests pass
-    unchanged).
+    unchanged). The input's mover is now a parameter (the delegate, or the
+    owner's hold for exits), with a list of addresses never passed to the
+    exchange.
+  - **Exits** (`budget_sell`, `withdraw_position`, the hold and `Position`):
+    - Can the hold sign anything but moving a position's coins to the owner's
+      transit, or the owner's withdrawal?
+    - Can a sale's floor be met with SOL that wasn't the sale's (lamports sent
+      to the owner during the transaction)? `delivered` is the owner's lamport
+      increase, as in an order's fill.
+    - Can `sold` (the hold's balance drop) or the pro-rata cost be gamed, for
+      example with coins sent to the hold?
+    - `BudgetBuy.position` uses `init_if_needed`. A fresh account is told apart
+      by its zero owner, and an existing one must belong to the same budget. Is
+      a re-initialisation or substitution possible?
+    - Does `withdraw_position` always close an open position (it reads the
+      position's address itself) and send every coin to the owner only?
 - **Below the bar on the Trade Router, for your view:** `setLimits` resets
   what was spent this period (only the user can call it); for a token that
   taxes transfers, the price is checked before the tax.
