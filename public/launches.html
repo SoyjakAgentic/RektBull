@@ -39,13 +39,15 @@
     </section>
 
     <section class="card" id="sniper">
-      <h2>Graduation sniper <span class="tag">Solana</span></h2>
+      <h2>Graduation sniper and automatic copies <span class="tag">Solana</span></h2>
       <p class="small">Buys pump.fun coins automatically the moment they graduate to PumpSwap, with a budget you place in RektBull's order program, and sells them by your exits. <strong>It only buys coins that passed RektBull's checks</strong> (the token check, the bundle and insider check, the mint), run before the coin graduates and checked again at graduation for insider sales and the pool's liquidity. That rule is RektBull's service, not the contract.</p>
+      <p class="small">A copy budget buys what the Solana wallets you follow buy, for each wallet you switch "Copy automatically" on (under Wallets you follow): each buy checked the same way the moment the wallet makes it, and sold by your exits or when that wallet sells.</p>
       <p id="sn-off" class="msg warn" hidden></p>
       <div id="sn-mine" class="stack" hidden></div>
       <div id="sn-form" hidden>
         <h3>Your budget</h3>
         <div class="row">
+          <label>For<select id="sn-kind"><option value="snipe">The graduation sniper</option><option value="copy">Copying wallets I follow</option></select></label>
           <label>Each buy (SOL)<input id="sn-buy" type="number" min="0.01" step="0.01"></label>
           <label>At most a day (SOL)<input id="sn-day" type="number" min="0.01" step="0.01"></label>
           <label>Buys a day<input id="sn-buys" type="number" min="1" max="32" step="1"></label>

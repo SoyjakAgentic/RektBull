@@ -147,6 +147,9 @@ async function handle(tx, t) {
     [d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]);
   if (!rows.length) return 0; // seen already
   if (d.side === 'sell') await wt.copySold(d); // the copies' stop-losses that sell with this wallet, alerted or not
+  // A buy someone copies automatically (copy budgets, trade/sniper.js): the trade service checks and buys it at once,
+  // whatever the alerts' own limit below.
+  if (d.side === 'buy') await require('../trade/sniper').onFollowedBuy(d.wallet, d.token, d.tx);
   const now = Date.now();
   if (now - window.at > 60000) { window.at = now; window.sent = 0; }
   if (window.sent >= ALERTS_PER_MINUTE) { logger.warn('solana tracker: too many trades at once; recorded, not alerted', { wallet: d.wallet }); return 0; }

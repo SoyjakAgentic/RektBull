@@ -86,6 +86,34 @@ The defaults were agreed with the owner on 28 November 2026. Every one is the us
 To change a limit the program enforces, the user cancels and places a new budget (one signature); their open
 positions stay as they are. There is one sniper budget per account at a time.
 
+## Copy buys (built 28 November 2026)
+
+A **copy budget** works like a sniper budget for the buys of the Solana wallets the user follows (the Wallet
+Tracker, docs/WALLET_TRACKER.md). For each followed wallet, the user switches "Copy automatically" on. The budget is
+placed on the same card, with "For: Copying wallets I follow". There is one copy budget per account, beside the
+sniper's.
+
+1. **The stream** (`solanaTracker.js`) sees a followed wallet buy a coin. When someone copies that wallet
+   automatically and has an open copy budget, the buy becomes a signal (`copy_signals`), and the trade service is
+   told at once (`NOTIFY rektbull_copy`). This happens before the alerts' own rate limit.
+2. **The trade service** checks the coin: the same token, bundle and insider, and mint checks as the sniper's, each
+   naming its source. A check that couldn't run, or a signal over 90 seconds old, is skipped: a late copy isn't a
+   copy. The emergency stop and the `sniper` pause stop copies too.
+3. **The buy**, for each follower who copies the wallet automatically, with their copy budget:
+   - on pump.fun's curve while the coin is still on it (`buy_exact_quote_in_v3`, paid in native SOL the program
+     unwraps), else on its PumpSwap pool (v2);
+   - within what the budget allows now and under its market-cap ceiling.
+
+   A copy budget's ceiling is the user's own (copies come at any stage of a coin), so the screen asks for one.
+4. **Exits**: the same as the sniper's.
+   - A position on the curve is valued and sold on the curve (`sell_v3`, native SOL to the user). Once its coin
+     graduates, it moves to its PumpSwap pool.
+   - The copy also sells **when the wallet it copied sells** (`copySellSignal`, from the same stream, `NOTIFY
+     rektbull_exit`), never below the budget's floor.
+
+Placing a copy budget also opens pump.fun's volume account for the user's order address (once, paid by them), since
+copies buy on the curve.
+
 ## Routes
 
 | Route | What |
@@ -97,6 +125,9 @@ positions stay as they are. There is one sniper budget per account at a time.
 | `POST /v1/solana/sniper/budgets/:id/cancel` | The transaction to cancel it (never refused) |
 | `PUT /v1/solana/sniper/budgets/:id/exits` | The service's exits, without a signature (never refused) |
 | `POST /v1/solana/sniper/positions/:id/withdraw` | The transaction to withdraw a coin to the user's wallet (never refused) |
+| `PUT /v1/wallet-tracker/wallets/:id/auto-copy` | `{ on }`: copy a followed Solana wallet's buys automatically |
+
+`POST /v1/solana/sniper/budgets` takes `kind`: `snipe` (the default) or `copy`.
 
 The admin panel's service switch `sniper` pauses new budgets and new buys. Exits, cancelling and withdrawing stay
 open. The emergency stop for automatic trading stops buys too, never exits.
@@ -121,7 +152,15 @@ open. The emergency stop for automatic trading stops buys too, never exits.
 - no new snipes while stopped;
 - cancelling and withdrawing, which only the user signs;
 - the budget read back as cancelled;
-- the migration market cap measured, and the ceiling it suggests.
+- the migration market cap measured, and the ceiling it suggests;
+- copies:
+  - a followed wallet set to copy automatically;
+  - a copy budget, which asks for its own ceiling and opens pump.fun's volume account too;
+  - the wallet's buy checked and bought on pump.fun's curve with the copy budget only, the coins to the hold, fired
+    once;
+  - a signal over 90 seconds old skipped;
+  - the buy confirmed;
+  - the wallet's sale selling the copy on the curve, with native SOL to the user and never below the floor.
 
 The program side of every transaction is tested in `solana/programs/rektbull-orders/tests/budget_client.rs` and,
 against PumpSwap's real program, `tests/pumpswap_js.rs`.

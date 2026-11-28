@@ -152,6 +152,18 @@ async function setCopy(accountId, id, body = {}) {
   return list(accountId);
 }
 
+/**
+ * Copying a followed Solana wallet's buys automatically, with the account's copy budget (trade/sniper.js, docs/SNIPER.md,
+ * "Copy buys"): on or off. Only Solana wallets: budgets are in the Solana order program.
+ */
+async function setAutoCopy(accountId, id, on) {
+  const { rows: [f] } = await db.query('SELECT address, family FROM followed_wallets WHERE id = $1 AND account_id = $2', [Number(id) || 0, accountId]);
+  if (!f) throw new TrackerRefused('not found', 404);
+  if (on && /^0x/i.test(f.address)) throw new TrackerRefused('Automatic copies are for Solana wallets: copy budgets are in RektBull\'s Solana order program.');
+  await db.query('UPDATE followed_wallets SET auto_copy = $3 WHERE id = $1 AND account_id = $2', [Number(id), accountId, !!on]);
+  return list(accountId);
+}
+
 /** A wallet this account follows, as stored (for a copy's exits): its address, or null. */
 async function followed(accountId, address) {
   if (!address) return null;
@@ -191,14 +203,14 @@ function presentTrade(t, label) {
 async function list(accountId) {
   const [{ pro, limit }, wallets] = await Promise.all([
     limitFor(accountId),
-    db.query(`SELECT id, address, family, label, created_at, ${COPY_FIELDS.join(', ')} FROM followed_wallets WHERE account_id = $1 ORDER BY created_at`, [accountId]),
+    db.query(`SELECT id, address, family, label, created_at, auto_copy, ${COPY_FIELDS.join(', ')} FROM followed_wallets WHERE account_id = $1 ORDER BY created_at`, [accountId]),
   ]);
   const { rows: trades } = await db.query(
     `SELECT t.*, f.label FROM wallet_trades t JOIN followed_wallets f ON f.address = t.wallet AND f.account_id = $1
      WHERE t.seen_at >= f.created_at ORDER BY t.seen_at DESC, t.id DESC LIMIT 50`, [accountId]);
   const on = await require('./myAgents').isOn(accountId, 'wallet_tracker');
   return {
-    wallets: wallets.rows.map(w => ({ id: w.id, address: w.address, family: w.family, label: w.label, created_at: w.created_at, copy: copyOf(w) })),
+    wallets: wallets.rows.map(w => ({ id: w.id, address: w.address, family: w.family, label: w.label, created_at: w.created_at, copy: copyOf(w), auto_copy: !!w.auto_copy })),
     copy_limits: { min_usd: COPY_USD.min, max_usd: COPY_USD.max }, limit, free_limit: FREE_WALLETS, pro_limit: PRO_WALLETS, safety_pro: pro, alerts_on: on,
     chains: [...CHAINS.map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
     trades: trades.map(t => presentTrade(t, t.label)),
@@ -465,7 +477,11 @@ async function tickChain(chain, wallets, budget) {
 async function copySold(d) {
   const reason = { copy: { wallet: d.wallet, tx: d.tx, tx_url: chainOf(d.chain)?.explorerTx(d.tx) || null }, text: `${short(d.wallet)} sold ${d.symbol || short(d.token)}` };
   try {
-    if (d.chain === 'solana') return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason);
+    if (d.chain === 'solana') {
+      // Automatic copies' positions (copy budgets) sell now too, never below their budget's floor.
+      await require('../trade/sniper').copySellSignal(d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
+      return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason);
+    }
     if (['base', 'bsc'].includes(d.chain)) return await require('../trade/memeOrders').copySellSignal(d.chain, d.wallet, d.token, reason);
   } catch (err) {
     logger.warn('wallet tracker: copy stop-losses not fired', { chain: d.chain, wallet: d.wallet, token: d.token, error: err.message });
@@ -487,6 +503,7 @@ async function tick() {
 }
 
 module.exports = {
+  setAutoCopy,
   follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
   TrackerRefused, CHAINS, QUOTE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
 };
