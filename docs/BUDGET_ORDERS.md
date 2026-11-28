@@ -267,6 +267,63 @@ the order program's other venue tests):
 The order program's 28 break-it tests and its venue tests pass unchanged on
 the shared swap code.
 
+## The service's client (built 28 November 2026)
+
+What the budget service will use to build its transactions. It is built, but no
+service uses it yet.
+
+- **`src/trade/solanaOrderProgram.js`** has:
+  - the budget instructions (`placeBudget`, `cancelBudget`, `budgetBuy`,
+    `budgetSell`, `withdrawPosition`);
+  - the budget, hold and position addresses;
+  - `decodeBudget` and `decodePosition`, and the BudgetBought and BudgetSold
+    events;
+  - `budgetRoom` (what a budget may still spend now, by the program's rolling
+    window) and `sellFloor` (the exit rule's floor, rounded as the program
+    rounds it).
+- **`src/trade/solanaBudgetTx.js`** builds the transactions:
+  - what the user signs to place a budget (wrap SOL, PumpSwap's volume account
+    for their transit once, place, approve) and to cancel or withdraw;
+  - what the executor signs to buy and to sell. The executor opens transit's
+    accounts and the hold's account for the coin.
+- **`src/trade/pumpSwap.js`** trades straight on PumpSwap with its v2
+  instructions (`buy_exact_quote_in_v2`, `sell_v2`), with transit as the
+  trader. A pool that has just migrated may not have a Jupiter route yet.
+  - The 17 accounts are those of PumpSwap's published IDL and docs
+    (pump-public-docs, read 28 November 2026). GlobalConfig and fee_config match
+    the addresses the docs give.
+  - The buyback fee recipient is read from GlobalConfig (byte 643, checked on a
+    copy of mainnet's).
+  - `canonicalPool` derives the pool PumpSwap's migration makes for a coin. It
+    matches a real pool's address.
+  - Cashback coins' pools don't take v2 trades (PumpSwap's error 6079), so they
+    are skipped.
+  - Prices count the signed virtual quote reserves, as PumpSwap's docs say.
+
+**Tested against the program:**
+- `tests/budget_client.rs` runs the service's own transactions, built and signed
+  in Node by `scripts/budget_client_fixture.js`, against the compiled program
+  with the stand-in exchange at PumpSwap's address. It covers:
+  - placing a budget;
+  - a buy above the ceiling, refused;
+  - a buy into the hold;
+  - a sale below the exit rule, refused;
+  - a sale by the rule;
+  - the withdrawal, then the cancel, after which the budget can't buy.
+- `test/solanaBudgets.test.js` checks the committed fixture is today's code.
+
+**Tested against PumpSwap's real program** (`tests/pumpswap_js.rs`, on copies of
+mainnet; ignored by default, like the other venue tests):
+- with the ceiling 10% under the pool's price, the JS-built v2 buy was refused;
+- with it 10% over, 0.1 SOL bought 45.9 million units into the hold;
+- most of them sold back by the exit rule, and 0.0928 SOL reached the user as
+  native SOL;
+- the user withdrew the rest.
+
+**Transaction size:** the buy is 1,204 bytes without a lookup table, close to
+Solana's 1,232. The service sends budget buys with its own lookup table for the
+fixed accounts (as order fills do), so a priority fee and a Jito tip fit.
+
 ## What's next
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
