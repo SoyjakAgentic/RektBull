@@ -1,0 +1,202 @@
+{
+  "about": "Built by solana/scripts/budget_client_fixture.js from src/trade/solanaBudgetTx.js; run by tests/budget_client.rs. Test keys only.",
+  "program": "CYiK4necGUc4CZZmGM9CALRAurATaE1qR3dc6UJoUAsZ",
+  "fee_wallet": "FeeWa11et1111111111111111111111111111111111",
+  "now": 1800000000,
+  "user": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+  "executor": "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf",
+  "coin": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+  "budget": "GNDhBaYR7anL4bPZLUqqtUbUDkUwWxfJSMA86Ba49NsZ",
+  "position": "211Z3AEh2mMJQ2un777zdHo4CQv6oyKKbs7EsVLtDpHP",
+  "hold": "98E8NNHhFpgWZuR3HefREmD5V9A9Jad2vmPnKJbANekL",
+  "vault": "DLBLx4xw2432JtMYDfgQAmM7YNrrJDnnsNjb1916AnKm",
+  "setup": {
+    "mints": [
+      {
+        "address": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+        "decimals": 6,
+        "supply": "1000000000000000"
+      },
+      {
+        "address": "So11111111111111111111111111111111111111112",
+        "decimals": 9,
+        "supply": "0"
+      }
+    ],
+    "token_accounts": [
+      {
+        "address": "Efct63mikmH249XwRkGAiqaJQp8iCAtqKH6FMaVqYjA",
+        "mint": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+        "owner": "DLBLx4xw2432JtMYDfgQAmM7YNrrJDnnsNjb1916AnKm",
+        "amount": "500000000000000"
+      },
+      {
+        "address": "F8N83fxm1brx95LKVHSkrjC3Q1VKLGtJ3QgGy35zBkcB",
+        "mint": "So11111111111111111111111111111111111111112",
+        "owner": "DLBLx4xw2432JtMYDfgQAmM7YNrrJDnnsNjb1916AnKm",
+        "amount": "100000000000"
+      }
+    ],
+    "lamports": [
+      {
+        "address": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+        "lamports": "10000000000"
+      },
+      {
+        "address": "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf",
+        "lamports": "10000000000"
+      },
+      {
+        "address": "FeeWa11et1111111111111111111111111111111111",
+        "lamports": "1000000000"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "the user places a budget: 1 SOL wrapped and approved, the limits, the ceiling and the exit rule",
+      "tx": "AbfmImAeK7uB9uGPgqqXR6GZDQ/BPOEj3FcStERKYbTz8iSj3r5HxuUaO+qtUAmGJvV57VwrDvMYrNVpGw99CACAAQAHCupKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsPaLXOxB16kQVVCj/4Sa0rRfHENAhBxESBz5RQGeDj8HkTtpJQSXaBkhtXsETI7TE+I89W7gmHavL/3F5nuIteAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZIVVLiJiQQ97STm3QQCF1ct6Z7orG2mWt90oyUPPSVGMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WQMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAq5BFtXJfT2xmelQb+2AhJh9itnfvP0wig0ww/l1W3LAGm4hX/quBhPtof2NGGMA12sQ53BrrO1WYoPAAAAAAAQbd9uHXZaGT2cvhRs7reawctIXtX1s3kTqM9YV+/wCp4zLa+S+r7Oi2P/ekQAXl/f2a+hWHVrYcWpX5BLO40IEGBgAFAqCGAQAFBgABAAgDCQEBAwIAAQwCAAAAAMqaOwAAAAAJAQEBEQcDAAIDY+6dlbIy8dipAQAAAAAAAAD9FyQ4WqDHW2T7eM1gL6HZkf3r92sTxY7XAurINen2GADC6wsAAAAAAGXNHQAAAACAUQEAAAAAAAQAypo7AAAAAABcsuwiAAAAgAxTawAAAACIEwkEAQgEAAoNAMqaOwAAAAAJAA==",
+      "bytes": 586,
+      "expect": "ok",
+      "checks": [
+        {
+          "budget": "GNDhBaYR7anL4bPZLUqqtUbUDkUwWxfJSMA86Ba49NsZ",
+          "exists": true
+        },
+        {
+          "address": "59btS1MqkxUBx9sHGorTuLAHMbCzzJmjagXiEac3Mtb2",
+          "token_delta": "1000000000",
+          "delegated": "1000000000"
+        }
+      ]
+    },
+    {
+      "name": "a buy at a price above the 150 SOL market-cap ceiling is refused onchain (0.1 SOL for 0.05% of the supply: 200 SOL)",
+      "tx": "AV8FbNVpd9l8hLWmvenPrsbAMfJChJDgaHafTo5mMecMQOk1MHp1+t5jC/Vze2DWzm7OOKz9F4dp4cSL4gTUKgeAAQALGP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYYDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2UIWor58E6qDAfhoRO+AwdiI6mRQtQR7G0kor3VamLEUlj2i1zsQdepEFVQo/+EmtK0XxxDQIQcREgc+UUBng4/BTGcOuT9vMsSQ0Yp8i0JSCHUzPrPRu3XA8fnpRilHzuWjUddACwuJHifMm+r2bec4VQvJqP2r/SXr3iTuXpMSJMCdDpxE7uj8+QiQV6XL6AZiShYMRG3qmurJ+Hvc3VRkA4A3fMISJljFaZt42lzkWvaLe0x5LJIikgyZRPEajMnRwrPCmy64wCqMDktcPztn1CGtyD3kTQLvP2uM6EOv/dHmkJTLLFUvHPbZzAUxVS0x13UosOPiz8d2rLRA+zskA8Cy2BtpWQpvhgNkjad1FhoiZqDKL9im7kZltAAAAADqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLORO2klBJdoGSG1ewRMjtMT4jz1buCYdq8v/cXme4i14AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABkhVUuImJBD3tJObdBAIXVy3pnuisbaZa33SjJQ89JUXi3Z2PY11C6rSiHfVEJH3E2KqfStT/3KYqE9AdJYMJdkaKKC3Q4FZOk2UaVeSCJJq/IrYLIg5t2RDWbnrqaSzqMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WQMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAq5BFtXJfT2xmelQb+2AhJh9itnfvP0wig0ww/l1W3LC3Nfl0tfCgVJjQbZQiPhTzeSgTEaCSySXb3WVWNWjMTAwU3vyCXsZ2lCUIGLtlQGX0KY0xVtVxtNT4CQwY6ahjBpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAEG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqeMy2vkvq+zotj/3pEAF5f39mvoVh1a2HFqV+QSzuNCBBxIABQKAGgYAEgAJA+gDAAAAAAAAEQYACAUWDRcBAREGAAIFEA0XAQERBgAGDxANFwEBEQYABAoWDRcBARMdAAwLDgUPAxYIFxACBhcBCgQVDQUIFgkHEAIUFxc2NwGNHHzorNUA4fUFAAAAAAEAAAAAAAAAABkAAADCqxxGaE1bLwDAnuYFAAAAAACIUmp0AAAAAA==",
+      "bytes": 1018,
+      "expect": "AboveMcap",
+      "checks": [
+        {
+          "address": "59btS1MqkxUBx9sHGorTuLAHMbCzzJmjagXiEac3Mtb2",
+          "token_delta": "0"
+        },
+        {
+          "position": "211Z3AEh2mMJQ2un777zdHo4CQv6oyKKbs7EsVLtDpHP",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "name": "the executor buys: 0.1 SOL for a million coins (a 100 SOL market cap), the coins to the user's hold, 1% to the fee wallet",
+      "tx": "Acqvy3/ifgVQCizsydLeTu7kaNbU+pvu0b8gNLHwY01Bb8D3oc2ebD2acmzbAZ86NZKF4XGXiU2iGdDCmFhANAmAAQALGP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYYDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2UIWor58E6qDAfhoRO+AwdiI6mRQtQR7G0kor3VamLEUlj2i1zsQdepEFVQo/+EmtK0XxxDQIQcREgc+UUBng4/BTGcOuT9vMsSQ0Yp8i0JSCHUzPrPRu3XA8fnpRilHzuWjUddACwuJHifMm+r2bec4VQvJqP2r/SXr3iTuXpMSJMCdDpxE7uj8+QiQV6XL6AZiShYMRG3qmurJ+Hvc3VRkA4A3fMISJljFaZt42lzkWvaLe0x5LJIikgyZRPEajMnRwrPCmy64wCqMDktcPztn1CGtyD3kTQLvP2uM6EOv/dHmkJTLLFUvHPbZzAUxVS0x13UosOPiz8d2rLRA+zskA8Cy2BtpWQpvhgNkjad1FhoiZqDKL9im7kZltAAAAADqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLORO2klBJdoGSG1ewRMjtMT4jz1buCYdq8v/cXme4i14AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABkhVUuImJBD3tJObdBAIXVy3pnuisbaZa33SjJQ89JUXi3Z2PY11C6rSiHfVEJH3E2KqfStT/3KYqE9AdJYMJdkaKKC3Q4FZOk2UaVeSCJJq/IrYLIg5t2RDWbnrqaSzqMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WQMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAq5BFtXJfT2xmelQb+2AhJh9itnfvP0wig0ww/l1W3LC3Nfl0tfCgVJjQbZQiPhTzeSgTEaCSySXb3WVWNWjMTAwU3vyCXsZ2lCUIGLtlQGX0KY0xVtVxtNT4CQwY6ahjBpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAEG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqeMy2vkvq+zotj/3pEAF5f39mvoVh1a2HFqV+QSzuNCBBxIABQKAGgYAEgAJA+gDAAAAAAAAEQYACAUWDRcBAREGAAIFEA0XAQERBgAGDxANFwEBEQYABAoWDRcBARMdAAwLDgUPAxYIFxACBhcBCgQVDQUIFgkHEAIUFxc2NwGNHHzorNUA4fUFAAAAAAEAAAAAAAAAABkAAADCqxxGaE1bLwDAnuYFAAAAAAAQpdToAAAAAA==",
+      "bytes": 1018,
+      "expect": "ok",
+      "checks": [
+        {
+          "address": "DxtBSf7zyvpedgcQsumnqFYzrkFkRV6FcWP4TJHDgAPD",
+          "token_delta": "1000000000000"
+        },
+        {
+          "address": "59btS1MqkxUBx9sHGorTuLAHMbCzzJmjagXiEac3Mtb2",
+          "token_delta": "-100000000"
+        },
+        {
+          "address": "69F8X2zTo9XAFRJ7pWePwB4jTKYRxvN2ag5jT3h1EEsv",
+          "token_delta": "1000000"
+        },
+        {
+          "position": "211Z3AEh2mMJQ2un777zdHo4CQv6oyKKbs7EsVLtDpHP",
+          "exists": true,
+          "amount": "1000000000000",
+          "cost": "100000000"
+        },
+        {
+          "address": "BzXqSX5xqFwSDzSVquo82jv25uytJP5s5N1BBA5kEpzf",
+          "lamports": "0"
+        }
+      ]
+    },
+    {
+      "name": "a sale below the exit rule is refused onchain (0.0495 SOL for coins that cost 0.1, a 50% rule)",
+      "tx": "ASdghJ3Hh09HwtB8SsjhQ2yYEDUGlw7Ytbb3lAj/Q05X8VXKIlPRW54223WBs/hDRZEFl4r9JBgoH3GN+rVqHguAAQAKFP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYYDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2UIWor58E6qDAfhoRO+AwdiI6mRQtQR7G0kor3VamLEUlqNR10ALC4keJ8yb6vZt5zhVC8mo/av9JeveJO5ekxIkwJ0OnETu6Pz5CJBXpcvoBmJKFgxEbeqa6sn4e9zdVGQDgDd8whImWMVpm3jaXORa9ot7THkskiKSDJlE8RqMydHCs8KbLrjAKowOS1w/O2fUIa3IPeRNAu8/a4zoQ6/90eaQlMssVS8c9tnMBTFVLTHXdSiw4+LPx3astED7OyQDwLLYG2lZCm+GA2SNp3UWGiJmoMov2KbuRmW0AAAAAOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4t2dj2NdQuq0oh31RCR9xNiqn0rU/9ymKhPQHSWDCXZGiigt0OBWTpNlGlXkgiSavyK2CyIObdkQ1m566mks6jJclj04kifG7PRApFI4NgwtaE5na/xCEBI572Nvp+FkDBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAKuQRbVyX09sZnpUG/tgISYfYrZ37z9MIoNMMP5dVtywtzX5dLXwoFSY0G2UIj4U83koExGgkskl291lVjVozEwMFN78gl7GdpQlCBi7ZUBl9CmNMVbVcbTU+AkMGOmoYwabiFf+q4GE+2h/Y0YYwDXaxDncGus7VZig8AAAAAABBt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKnjMtr5L6vs6LY/96RABeX9/Zr6FYdWthxalfkEs7jQgQQOAAUCgBoGAA0GAAIDDAoTAQENBgAGAxIKEwEBDxkAAQkLAwwEAhMGEwgAEQoDAgwFBxIGEBMTNW2tJKmkW9ACABCl1OgAAAABAAAAAAAAABkAAABd9oI85+lAsgAAEKXU6AAAAGBP8wIAAAAAAA==",
+      "bytes": 853,
+      "expect": "BelowFloor",
+      "checks": [
+        {
+          "address": "DxtBSf7zyvpedgcQsumnqFYzrkFkRV6FcWP4TJHDgAPD",
+          "token_delta": "0"
+        }
+      ]
+    },
+    {
+      "name": "the executor sells half for 0.1 SOL (a take-profit at 2x): the SOL to the user as native SOL, 1% to the fee wallet",
+      "tx": "AX0EigbnaRpHb2HgAlAyO4UaAP64DzmrHZeYbWU4f2BcneWVjrwlZW8f4nXHD72aAvaOQK5QAIgfcfCpdlTxXAOAAQAKFP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYYDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2UIWor58E6qDAfhoRO+AwdiI6mRQtQR7G0kor3VamLEUlqNR10ALC4keJ8yb6vZt5zhVC8mo/av9JeveJO5ekxIkwJ0OnETu6Pz5CJBXpcvoBmJKFgxEbeqa6sn4e9zdVGQDgDd8whImWMVpm3jaXORa9ot7THkskiKSDJlE8RqMydHCs8KbLrjAKowOS1w/O2fUIa3IPeRNAu8/a4zoQ6/90eaQlMssVS8c9tnMBTFVLTHXdSiw4+LPx3astED7OyQDwLLYG2lZCm+GA2SNp3UWGiJmoMov2KbuRmW0AAAAAOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4t2dj2NdQuq0oh31RCR9xNiqn0rU/9ymKhPQHSWDCXZGiigt0OBWTpNlGlXkgiSavyK2CyIObdkQ1m566mks6jJclj04kifG7PRApFI4NgwtaE5na/xCEBI572Nvp+FkDBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAKuQRbVyX09sZnpUG/tgISYfYrZ37z9MIoNMMP5dVtywtzX5dLXwoFSY0G2UIj4U83koExGgkskl291lVjVozEwMFN78gl7GdpQlCBi7ZUBl9CmNMVbVcbTU+AkMGOmoYwabiFf+q4GE+2h/Y0YYwDXaxDncGus7VZig8AAAAAABBt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKnjMtr5L6vs6LY/96RABeX9/Zr6FYdWthxalfkEs7jQgQQOAAUCgBoGAA0GAAIDDAoTAQENBgAGAxIKEwEBDxkAAQkLAwwEAhMGEwgAEQoDAgwFBxIGEBMTNW2tJKmkW9ACAIhSanQAAAABAAAAAAAAABkAAABd9oI85+lAsgAAiFJqdAAAAADh9QUAAAAAAA==",
+      "bytes": 853,
+      "expect": "ok",
+      "checks": [
+        {
+          "address": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+          "lamports_delta": "99000000"
+        },
+        {
+          "address": "DxtBSf7zyvpedgcQsumnqFYzrkFkRV6FcWP4TJHDgAPD",
+          "token_delta": "-500000000000"
+        },
+        {
+          "position": "211Z3AEh2mMJQ2un777zdHo4CQv6oyKKbs7EsVLtDpHP",
+          "exists": true,
+          "amount": "500000000000",
+          "cost": "50000000"
+        },
+        {
+          "address": "BzXqSX5xqFwSDzSVquo82jv25uytJP5s5N1BBA5kEpzf",
+          "lamports": "0"
+        }
+      ]
+    },
+    {
+      "name": "the user withdraws the rest to their own wallet: the position closes",
+      "tx": "Abv4RGFMM/EbeJ2jSXaK5ljf3YUekmBaJajuLgVySek/hngwhQOnVVi++fQm2vQEMI607ymYjHwq3+NfephkaAKAAQAGC+pKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2ULAnQ6cRO7o/PkIkFely+gGYkoWDERt6prqyfh73N1UZLqfUvyDQ0du9q+e/h66DRMyYWBeYwnKWGh2fK3czAJs/RckOFqgx1tk+3jNYC+h2ZH96/drE8WO1wLqyDXp9hgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHi3Z2PY11C6rSiHfVEJH3E2KqfStT/3KYqE9AdJYMJdkaKKC3Q4FZOk2UaVeSCJJq/IrYLIg5t2RDWbnrqaSzqMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WauQRbVyX09sZnpUG/tgISYfYrZ37z9MIoNMMP5dVtywBt324ddloZPZy+FGzut5rBy0he1fWzeROoz1hX7/AKnjMtr5L6vs6LY/96RABeX9/Zr6FYdWthxalfkEs7jQgQIIBgADAAcFCgEBCQgABgcCAwoBBAj+HqleIasnaAA=",
+      "bytes": 485,
+      "expect": "ok",
+      "checks": [
+        {
+          "address": "DZVjrbzZb5EHPJECk8XHafWhD6rYoMmCff5b3K54UL6w",
+          "token_delta": "500000000000"
+        },
+        {
+          "position": "211Z3AEh2mMJQ2un777zdHo4CQv6oyKKbs7EsVLtDpHP",
+          "exists": false
+        },
+        {
+          "address": "DxtBSf7zyvpedgcQsumnqFYzrkFkRV6FcWP4TJHDgAPD",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "name": "the user cancels the budget: it is gone",
+      "tx": "ATErV/9TMxvV5KjiKnCBOmEh1IURL6fJBI4eige6b3A3Ck4giYwIFcy09zX0XgqWR+7VbZomFLqoC41i1mboMwiAAQABA+pKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIs5E7aSUEl2gZIbV7BEyO0xPiPPVu4Jh2ry/9xeZ7iLXirkEW1cl9PbGZ6VBv7YCEmH2K2d+8/TCKDTDD+XVbcsOMy2vkvq+zotj/3pEAF5f39mvoVh1a2HFqV+QSzuNCBAQICAAEIXDriseMgYaAA",
+      "bytes": 213,
+      "expect": "ok",
+      "checks": [
+        {
+          "budget": "GNDhBaYR7anL4bPZLUqqtUbUDkUwWxfJSMA86Ba49NsZ",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "name": "a cancelled budget can't buy",
+      "tx": "Ad9xTwFQb67Of4sZ3LQR7aGb8Stu1YgbXWvoYHfqEhn6T0fTisr9ax2DFDdh/6AiqgZZlfjufZ9uh/Lc02osMgeAAQALGP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYYDtxPvbdI+AtqRWrtoNfMuMI70jHd1HK7W3TTiIlN2UIWor58E6qDAfhoRO+AwdiI6mRQtQR7G0kor3VamLEUlj2i1zsQdepEFVQo/+EmtK0XxxDQIQcREgc+UUBng4/BTGcOuT9vMsSQ0Yp8i0JSCHUzPrPRu3XA8fnpRilHzuWjUddACwuJHifMm+r2bec4VQvJqP2r/SXr3iTuXpMSJMCdDpxE7uj8+QiQV6XL6AZiShYMRG3qmurJ+Hvc3VRkA4A3fMISJljFaZt42lzkWvaLe0x5LJIikgyZRPEajMnRwrPCmy64wCqMDktcPztn1CGtyD3kTQLvP2uM6EOv/dHmkJTLLFUvHPbZzAUxVS0x13UosOPiz8d2rLRA+zskA8Cy2BtpWQpvhgNkjad1FhoiZqDKL9im7kZltAAAAADqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLORO2klBJdoGSG1ewRMjtMT4jz1buCYdq8v/cXme4i14AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABkhVUuImJBD3tJObdBAIXVy3pnuisbaZa33SjJQ89JUXi3Z2PY11C6rSiHfVEJH3E2KqfStT/3KYqE9AdJYMJdkaKKC3Q4FZOk2UaVeSCJJq/IrYLIg5t2RDWbnrqaSzqMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WQMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAAq5BFtXJfT2xmelQb+2AhJh9itnfvP0wig0ww/l1W3LC3Nfl0tfCgVJjQbZQiPhTzeSgTEaCSySXb3WVWNWjMTAwU3vyCXsZ2lCUIGLtlQGX0KY0xVtVxtNT4CQwY6ahjBpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAEG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqeMy2vkvq+zotj/3pEAF5f39mvoVh1a2HFqV+QSzuNCBBxIABQKAGgYAEgAJA+gDAAAAAAAAEQYACAUWDRcBAREGAAIFEA0XAQERBgAGDxANFwEBEQYABAoWDRcBARMdAAwLDgUPAxYIFxACBhcBCgQVDQUIFgkHEAIUFxc2NwGNHHzorNWA8PoCAAAAAAEAAAAAAAAAABkAAADCqxxGaE1bLwBgT/MCAAAAAACIUmp0AAAAAA==",
+      "bytes": 1018,
+      "expect": "AccountNotInitialized",
+      "checks": [
+        {
+          "address": "59btS1MqkxUBx9sHGorTuLAHMbCzzJmjagXiEac3Mtb2",
+          "token_delta": "0"
+        }
+      ]
+    }
+  ]
+}

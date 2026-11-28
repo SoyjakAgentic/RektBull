@@ -28,6 +28,10 @@ const WSOL = 'So11111111111111111111111111111111111111112';
 const TOKEN_PROGRAMS = new Set([P.token, P.token2022]);
 /** The order account's size: 8 + Order::INIT_SPACE (4 keys, a bool, 6 u64/i64, a u8). */
 const ORDER_SPACE = 8 + 32 * 4 + 1 + 8 * 6 + 1;
+/** A budget's size: 8 + Budget::INIT_SPACE (2 keys, 7 u64/i64, a u8, a u16, 32 remembered buys of 16 bytes, a u64, a u8). */
+const BUDGET_SPACE = 8 + 32 * 2 + 8 * 7 + 1 + 2 + 32 * 16 + 8 + 1;
+/** A position's size: 8 + Position::INIT_SPACE (5 keys, a u16, 3 u64/i64, a u8). */
+const POSITION_SPACE = 8 + 32 * 5 + 2 + 8 * 3 + 1;
 
 const sha = s => crypto.createHash('sha256').update(s).digest();
 const ix8 = name => sha(`global:${name}`).subarray(0, 8);
@@ -39,6 +43,16 @@ const DISC = {
   initVolume: ix8('init_user_volume_accumulator'), // pump.fun's and PumpSwap's own instruction
   order: sha('account:Order').subarray(0, 8),
   filled: sha('event:Filled').subarray(0, 8),
+  // Budgets (docs/BUDGET_ORDERS.md).
+  placeBudget: ix8('place_budget'),
+  cancelBudget: ix8('cancel_budget'),
+  budgetBuy: ix8('budget_buy'),
+  budgetSell: ix8('budget_sell'),
+  withdrawPosition: ix8('withdraw_position'),
+  budget: sha('account:Budget').subarray(0, 8),
+  position: sha('account:Position').subarray(0, 8),
+  budgetBought: sha('event:BudgetBought').subarray(0, 8),
+  budgetSold: sha('event:BudgetSold').subarray(0, 8),
 };
 
 const enc = () => k.getAddressEncoder();
@@ -46,6 +60,9 @@ const bytesOf = a => Buffer.from(enc().encode(k.address(a)));
 const b58 = bytes => k.getBase58Decoder().decode(Uint8Array.from(bytes));
 const u64le = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
 const i64le = n => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(n)); return b; };
+const u16le = n => { const b = Buffer.alloc(2); b.writeUInt16LE(Number(n)); return b; };
+/** Borsh's Vec<u8>: a u32 length, then the bytes. */
+const vecU8 = bytes => { const v = Buffer.from(bytes); const len = Buffer.alloc(4); len.writeUInt32LE(v.length); return Buffer.concat([len, v]); };
 
 async function pda(program, seeds) {
   const [addr] = await k.getProgramDerivedAddress({ programAddress: k.address(program), seeds });
@@ -56,6 +73,10 @@ async function pda(program, seeds) {
 const delegateOf = program => pda(program, [Buffer.from('delegate')]);
 const transitOf = (program, owner) => pda(program, [Buffer.from('transit'), bytesOf(owner)]);
 const orderOf = (program, owner, nonce) => pda(program, [Buffer.from('order'), bytesOf(owner), u64le(nonce)]);
+/** A budget, the owner's hold (the authority of the accounts a budget's coins are kept in), and a coin's position. */
+const budgetOf = (program, owner, nonce) => pda(program, [Buffer.from('budget'), bytesOf(owner), u64le(nonce)]);
+const holdOf = (program, owner) => pda(program, [Buffer.from('hold'), bytesOf(owner)]);
+const positionOf = (program, owner, mint) => pda(program, [Buffer.from('position'), bytesOf(owner), bytesOf(mint)]);
 /** pump.fun's and PumpSwap's per-trader volume account, and each one's Anchor event authority. */
 const volumeOf = (venue, user) => pda(venue, [Buffer.from('user_volume_accumulator'), bytesOf(user)]);
 const eventAuthorityOf = venue => pda(venue, [Buffer.from('__event_authority')]);
@@ -110,6 +131,68 @@ function fill({ program, executor, order, owner, delegate, transit, source, inpu
   return ix(program, accounts, Buffer.concat([DISC.fill, u64le(amountIn), Buffer.from([unwrapIn ? 1 : 0]), len, vd]));
 }
 
+/* ── Budgets (docs/BUDGET_ORDERS.md) ── */
+
+/**
+ * place_budget(nonce, BudgetParams). The owner signs and pays the budget's rent (returned when they cancel it).
+ * Amounts in lamports of wrapped SOL; `maxMcapLamports` is the highest market cap a buy's price may imply;
+ * `maxLossBps` is the exit rule (0 to 10,000).
+ */
+async function placeBudget({ program, owner, nonce, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, maxMcapLamports, validUntil, maxLossBps }) {
+  const budget = await budgetOf(program, owner, nonce);
+  const data = Buffer.concat([
+    DISC.placeBudget, u64le(nonce),
+    bytesOf(executor), u64le(perTradeMax), u64le(periodMax), i64le(periodSecs), Buffer.from([Number(maxBuys)]),
+    u64le(totalMax), u64le(maxMcapLamports), i64le(validUntil), u16le(maxLossBps),
+  ]);
+  return { budget, instruction: ix(program, [ws(owner), w(budget), r(P.system)], data) };
+}
+
+/** cancel_budget: the owner closes a budget; its rent comes back to them. Its positions stay. */
+const cancelBudget = ({ program, owner, budget }) => ix(program, [ws(owner), w(budget)], DISC.cancelBudget);
+
+/**
+ * budget_buy(amount_in, min_out, unwrap_in, venue_data), signed by the executor: the owner's wrapped SOL (through
+ * the delegate) for a coin, delivered to the owner's hold. Accounts in the program's order (BudgetBuy); the venue's
+ * own follow, none a signer.
+ */
+function budgetBuy({ program, executor, budget, owner, delegate, transit, hold, source, transitIn, outputMint, transitOut, holdOut,
+  outputTokenProgram, position, feeWallet, feeIn = null, venue, amountIn, minOut, unwrapIn = false, venueData, venueAccounts }) {
+  const accounts = [
+    ws(executor), w(budget), w(owner), r(delegate), w(transit), r(hold), w(source), r(WSOL), w(transitIn), r(P.token),
+    r(outputMint), w(transitOut), w(holdOut), r(outputTokenProgram), w(position), w(feeWallet), feeIn ? w(feeIn) : r(program), r(venue), r(P.system),
+    ...venueAccounts.map(a => ({ address: k.address(a.address), role: a.writable ? R.WRITABLE : R.READONLY })),
+  ];
+  return ix(program, accounts, Buffer.concat([DISC.budgetBuy, u64le(amountIn), u64le(minOut), Buffer.from([unwrapIn ? 1 : 0]), vecU8(venueData)]));
+}
+
+/**
+ * budget_sell(amount, min_out, venue_data), signed by the position's executor: the coins from the owner's hold,
+ * the SOL to the owner (at least the exit rule's floor, checked onchain). `transitWsol` for PumpSwap (it pays
+ * wrapped SOL, unwrapped for the owner); none for pump.fun's curve.
+ */
+function budgetSell({ program, executor, position, owner, hold, transit, mint, holdIn, transitIn, tokenProgram, transitWsol = null,
+  feeWallet, payer, venue, amount, minOut, venueData, venueAccounts }) {
+  const accounts = [
+    ws(executor), w(position), w(owner), r(hold), w(transit), r(mint), w(holdIn), w(transitIn), r(tokenProgram),
+    transitWsol ? w(transitWsol) : r(program), transitWsol ? r(P.token) : r(program), w(feeWallet), w(payer), r(venue), r(P.system),
+    ...venueAccounts.map(a => ({ address: k.address(a.address), role: a.writable ? R.WRITABLE : R.READONLY })),
+  ];
+  return ix(program, accounts, Buffer.concat([DISC.budgetSell, u64le(amount), u64le(minOut), vecU8(venueData)]));
+}
+
+/**
+ * withdraw_position, signed by the owner: everything the hold has of the coin to the owner's own account for it, the
+ * coin's position (when open) closed, its rent to `payer` (the position's payer; needed only when one is open).
+ */
+function withdrawPosition({ program, owner, hold, mint, holdAccount, ownerAccount, tokenProgram, position, payer = null }) {
+  const accounts = [
+    { address: k.address(owner), role: R.READONLY_SIGNER }, r(hold), r(mint), w(holdAccount), w(ownerAccount), r(tokenProgram), w(position),
+    payer ? w(payer) : r(program),
+  ];
+  return ix(program, accounts, DISC.withdrawPosition);
+}
+
 /** SPL ApproveChecked (13): the owner lets `delegate` move up to `amount` of `mint` from `source`. */
 function approveChecked({ tokenProgram, source, mint, delegate, owner, amount, decimals }) {
   return ix(tokenProgram, [w(source), r(mint), r(delegate), { address: k.address(owner), role: R.READONLY_SIGNER }], Buffer.concat([Buffer.from([13]), u64le(amount), Buffer.from([decimals])]));
@@ -159,6 +242,72 @@ function decodeOrder(data) {
   return { owner, executor, inputMint, outputMint, outputNative, amountIn, minAmountOut, filledIn, validAfter, validUntil, nonce, bump: b[o] };
 }
 
+/** A budget's fields from its data; null when it isn't one. `recent` is its remembered buys (time, amount). */
+function decodeBudget(data) {
+  const b = Buffer.isBuffer(data) ? data : Buffer.from(data, typeof data === 'string' ? 'base64' : undefined);
+  if (b.length < BUDGET_SPACE || !b.subarray(0, 8).equals(DISC.budget)) return null;
+  let o = 8;
+  const key = () => { const v = b58(b.subarray(o, o + 32)); o += 32; return v; };
+  const u = () => { const v = b.readBigUInt64LE(o); o += 8; return v; };
+  const i = () => { const v = b.readBigInt64LE(o); o += 8; return v; };
+  const owner = key(); const executor = key();
+  const perTradeMax = u(); const periodMax = u(); const periodSecs = i(); const maxBuys = b[o++];
+  const totalMax = u(); const totalUsed = u(); const maxMcapLamports = u(); const validUntil = i();
+  const maxLossBps = b.readUInt16LE(o); o += 2;
+  const recent = [];
+  for (let n = 0; n < 32; n++) { const at = i(); const amount = u(); if (amount > 0n) recent.push({ at, amount }); }
+  const nonce = u();
+  return { owner, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, totalUsed, maxMcapLamports, validUntil, maxLossBps, recent, nonce, bump: b[o] };
+}
+
+/** A position's fields from its data; null when it isn't one. */
+function decodePosition(data) {
+  const b = Buffer.isBuffer(data) ? data : Buffer.from(data, typeof data === 'string' ? 'base64' : undefined);
+  if (b.length < POSITION_SPACE || !b.subarray(0, 8).equals(DISC.position)) return null;
+  let o = 8;
+  const key = () => { const v = b58(b.subarray(o, o + 32)); o += 32; return v; };
+  const owner = key(); const budget = key(); const executor = key(); const payer = key(); const mint = key();
+  const maxLossBps = b.readUInt16LE(o); o += 2;
+  const cost = b.readBigUInt64LE(o); const amount = b.readBigUInt64LE(o + 8); const openedAt = b.readBigInt64LE(o + 16);
+  return { owner, budget, executor, payer, mint, maxLossBps, cost, amount, openedAt, bump: b[o + 24] };
+}
+
+/**
+ * What a budget may still spend now, as the program works it out: its per-trade limit, what's left of its rolling
+ * period and of its total, and how many buys are left in the period. `now` in seconds.
+ */
+function budgetRoom(bud, now) {
+  const since = BigInt(now) - bud.periodSecs;
+  const inWindow = bud.recent.filter(m => m.at >= since);
+  const used = inWindow.reduce((t, m) => t + m.amount, 0n);
+  const left = [bud.perTradeMax, bud.periodMax - used, bud.totalMax - bud.totalUsed].reduce((a, x) => (x < a ? x : a));
+  const buysLeft = Math.max(0, bud.maxBuys - inWindow.length);
+  return { amount: left > 0n && buysLeft > 0 && BigInt(now) <= bud.validUntil ? left : 0n, buysLeft, periodUsed: used };
+}
+
+/** The floor of a sale of `sold` of a position, as the program checks it: ceil(cost share × (10,000 − rule) / 10,000). */
+function sellFloor(pos, sold) {
+  const share = pos.cost * BigInt(sold) / pos.amount;
+  return (share * BigInt(10000 - pos.maxLossBps) + 9999n) / 10000n;
+}
+
+/** The program's BudgetBought and BudgetSold events in a transaction's logs. */
+function budgetEvents(logs) {
+  const out = [];
+  for (const l of logs || []) {
+    const m = /^Program data: (.+)$/.exec(l);
+    if (!m) continue;
+    const b = Buffer.from(m[1], 'base64');
+    const key = at => b58(b.subarray(at, at + 32));
+    if (b.length >= 8 + 128 + 40 && b.subarray(0, 8).equals(DISC.budgetBought)) {
+      out.push({ type: 'bought', budget: key(8), owner: key(40), mint: key(72), position: key(104), amountIn: b.readBigUInt64LE(136), paid: b.readBigUInt64LE(144), fee: b.readBigUInt64LE(152), delivered: b.readBigUInt64LE(160), supply: b.readBigUInt64LE(168) });
+    } else if (b.length >= 8 + 96 + 40 && b.subarray(0, 8).equals(DISC.budgetSold)) {
+      out.push({ type: 'sold', position: key(8), owner: key(40), mint: key(72), sold: b.readBigUInt64LE(104), delivered: b.readBigUInt64LE(112), fee: b.readBigUInt64LE(120), cost: b.readBigUInt64LE(128), floor: b.readBigUInt64LE(136) });
+    }
+  }
+  return out;
+}
+
 /** The program's Filled events in a transaction's logs ("Program data: <base64>"). */
 function filledEvents(logs) {
   const out = [];
@@ -178,8 +327,9 @@ const minimumFor = (minAmountOut, part, amountIn) => (BigInt(minAmountOut) * Big
 const feeOf = (amount, bps = 100n) => BigInt(amount) * BigInt(bps) / 10000n;
 
 module.exports = {
-  P, WSOL, TOKEN_PROGRAMS, ORDER_SPACE, DISC,
-  delegateOf, transitOf, orderOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
+  P, WSOL, TOKEN_PROGRAMS, ORDER_SPACE, BUDGET_SPACE, POSITION_SPACE, DISC,
+  delegateOf, transitOf, orderOf, budgetOf, holdOf, positionOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
   placeOrder, cancelOrder, fill, approveChecked, revoke, createAtaIdempotent, initVolume, cuLimit, cuPrice, syncNative, closeAccount, transfer,
-  decodeOrder, filledEvents, minimumFor, feeOf,
+  placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition,
+  decodeOrder, filledEvents, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
 };
