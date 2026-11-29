@@ -2,15 +2,18 @@
  * Drives the Launches desk's Live card in a real browser (Playwright's
  * Chromium) with the live feed as a stand-in: the three columns, a launch
  * arriving 10 seconds later and marked new, the network switch, and phone width.
+ * The page's other cards (the sniper, the AI picks, the top wallets) read the
+ * database, so it needs one; their prices are a stand-in:
  *
- *   node test/browser/launchesLive.js
+ *   TEST_DATABASE_URL=postgres://… node test/browser/launchesLive.js
  *
  * Not part of `npm test` (it needs a browser). Exits non-zero on failure.
  */
 const assert = require('node:assert/strict');
 
-process.env.JWT_SECRET = 'test';
-require('../../src/config/env').databaseUrl = '';
+const DB = process.env.TEST_DATABASE_URL;
+if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 const ago = s => new Date(Date.now() - s * 1000).toISOString();
 
@@ -50,6 +53,11 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
 };
 
 (async () => {
+  const db = require('../../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../../src/config/migrate').migrate();
+  // The sniper's and the top wallets' dollar figures: a stand-in SOL price, so nothing reaches DefiLlama.
+  require('../../src/providers/prices').usdPrice = async () => 150;
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -58,7 +66,7 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('console', m => { if (m.type() === 'error' && !/status of (400|401|402)/.test(m.text())) errors.push(m.text()); });
   await page.clock.install();
   try {
     await page.goto(`${url}/launches`);
@@ -104,7 +112,7 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.screenshot({ path: process.env.SCREENSHOT || '/tmp/rektbull-launches-live.png', fullPage: false });
     console.log('✔ phone width: the columns stack, no sideways scroll');
 
-    assert.deepEqual(errors.filter(e => !/Failed to load resource/.test(e)), [], 'no page errors');
+    assert.deepEqual(errors, [], 'no page errors');
     console.log('all passed');
   } catch (err) {
     console.error('FAILED:', err.message, errors);
