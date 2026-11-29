@@ -208,7 +208,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.click('#c-start');
     await page.locator('#copy-msg', { hasText: 'Copying' }).waitFor();
     assert.equal(sent.filter(s => s.action.type === 'approveBuilderFee').at(-1).action.maxFeeRate, '0.1%', 'the approval is for the most a copy may carry');
-    assert.match(await page.textContent('#copy-follows'), /\$50 a copy, up to 2x, stop 5%/);
+    // The page says "Copying" and then reloads the list, so wait for the row.
+    await page.locator('#copy-follows', { hasText: /\$50 a copy, up to 2x, stop 5%/ }).waitFor();
     page.once('dialog', d => d.accept());
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await page.locator('#copy-msg', { hasText: 'Stopped' }).waitFor();
