@@ -136,8 +136,14 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.match(await fix.textContent(), /RektBull's fee on this fix: 0\.05% of what fills.*your own orders carry 0\.01%/);
     assert.match(await fix.textContent(), /5%, as a typical move couldn't be read/, 'with no candles, the fallback, and it says so');
     const before = sent.length;
+    // After sending, the card checks the positions again (GET /v1/hyperliquid/protect); its result must stay shown.
+    const rechecked = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/hyperliquid/protect' && r.request().method() === 'GET');
     await fix.getByRole('button', { name: 'Review and sign with the trading key' }).click();
-    await page.locator('#protect-msg', { hasText: 'the stop-loss is on the book' }).or(page.locator('#protect-msg', { hasText: 'filled' })).waitFor();
+    const result = page.locator('#protect-msg', { hasText: 'the stop-loss is on the book' }).or(page.locator('#protect-msg', { hasText: 'filled' }));
+    await result.waitFor();
+    await rechecked;
+    await page.waitForTimeout(300); // the page draws the recheck once its body is read
+    assert.equal(await result.count(), 1, 'the fix\'s result is still shown after the recheck');
     const [feeUp, stopOrder] = sent.slice(before);
     assert.deepEqual([feeUp.action.type, feeUp.action.maxFeeRate], ['approveBuilderFee', '0.05%'], 'the wallet approved the proposal fee once');
     assert.deepEqual(stopOrder.action.builder, { b: BUILDER, f: 50 });
@@ -208,7 +214,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.click('#c-start');
     await page.locator('#copy-msg', { hasText: 'Copying' }).waitFor();
     assert.equal(sent.filter(s => s.action.type === 'approveBuilderFee').at(-1).action.maxFeeRate, '0.1%', 'the approval is for the most a copy may carry');
-    assert.match(await page.textContent('#copy-follows'), /\$50 a copy, up to 2x, stop 5%/);
+    // The page says "Copying" and then reloads the list, so wait for the row.
+    await page.locator('#copy-follows', { hasText: /\$50 a copy, up to 2x, stop 5%/ }).waitFor();
     page.once('dialog', d => d.accept());
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await page.locator('#copy-msg', { hasText: 'Stopped' }).waitFor();

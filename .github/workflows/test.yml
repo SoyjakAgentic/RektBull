@@ -25,6 +25,38 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
 
+  browser:
+    # The scripts in test/browser/ (npm run test:browser) in Playwright's Chromium: full Chromium, not only the
+    # headless shell, since extension.js loads the extension. One at a time; each rebuilds the test schema.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rb
+          POSTGRES_PASSWORD: rb
+          POSTGRES_DB: rektbull_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+        env:
+          TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-screenshots
+          path: /tmp/rektbull-*.png
+          if-no-files-found: ignore
+
   contracts:
     runs-on: ubuntu-latest
     defaults:

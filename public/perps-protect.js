@@ -19,7 +19,8 @@
     return `RektBull's fee on this fix: ${p.fee.rate} of what fills, taken by Hyperliquid only if it fills (your own orders carry ${b.max_fee_rate}). Prefer that? Place the same order yourself in the order form below.`;
   }
 
-  async function load() {
+  /** keepMessage: after a fix is sent, so its result stays on screen instead of "Checked …". */
+  async function load({ keepMessage = false } = {}) {
     const card = $('protect-card');
     if (!card || !RB.signedIn() || !hl().wallet) return;
     card.hidden = false;
@@ -44,7 +45,7 @@
         el('p', { class: 'small muted' }, feeLine(p)),
         el('button', { class: 'primary', onclick: e => act(p, e.target) }, 'Review and sign with the trading key'))
         : el('p', { class: 'small muted' }, p.no_action || ''))) : [el('p', { class: 'muted' }, last.positions ? `Your ${last.positions === 1 ? 'position passes' : `${last.positions} positions pass`} every rule right now.` : 'No open positions to check.')]));
-    say('protect-msg', last.not_checked.length ? `Not checked: ${last.not_checked.join('; ')}` : `Checked ${new Date(last.checked_at).toLocaleTimeString()}. Sources: ${last.sources.join(', ')}.`, last.not_checked.length ? 'bad' : '');
+    if (!keepMessage) say('protect-msg', last.not_checked.length ? `Not checked: ${last.not_checked.join('; ')}` : `Checked ${new Date(last.checked_at).toLocaleTimeString()}. Sources: ${last.sources.join(', ')}.`, last.not_checked.length ? 'bad' : '');
   }
 
   /** Approves the proposal fee as the most per fill, when the wallet hasn't yet: one signature from the wallet. */
@@ -70,7 +71,7 @@
       const bad = (r.results || []).some(x => x.error);
       say('protect-msg', `${p.coin}: ${(r.results || []).map(x => (x.filled ? `filled ${x.size} at ${x.avg_px}` : x.resting ? `the stop-loss is on the book (order ${x.oid})` : x.error ? `Hyperliquid refused it: ${x.error}` : x.status || 'done')).join('; ') || 'done'}.`, bad ? 'bad' : 'ok');
       await hl().loadAccount(true);
-      await load();
+      await load({ keepMessage: true });
     } catch (err) {
       say('protect-msg', err.message, 'bad');
       btn.disabled = false;
