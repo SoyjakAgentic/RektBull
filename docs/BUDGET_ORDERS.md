@@ -485,9 +485,11 @@ Virtuals) until it's reviewed.
   `npx hardhat run scripts/memeBudgetsBscCheck.js --network bscMainnetFork`, and the same for Base on
   `baseMainnetFork`, with `BASE_MAINNET_RPC_URL` set to an RPC that serves a fork.
 
-**Not built yet:** the trade service's side on these chains: the sniper and
-copy buys choosing coins and calling `buy`, exits calling `sell`, and the
-budget screen. That's the next step, as on Solana.
+**The trade service** (built 29 November 2026, `src/trade/memeBudgets.js`, [SNIPER.md](SNIPER.md) "BNB Chain and
+Base"): the sniper and copy buys choosing coins and calling `buy`, exits calling `sell`, and the budget screen. `buy`
+and `sell` return what they delivered, so the service prices a buy by simulating it. A sale is priced by simulating it
+with an impossible minimum: it reverts with what would reach the user. A buy can't be priced that way, because the
+executor's minimum also goes to four.meme and Virtuals as their own, and they refuse first.
 
 ## What's next
 

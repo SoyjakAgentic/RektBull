@@ -43,6 +43,7 @@ const SOURCES = {
   polymarket_profit: 'Polymarket profit share',
   order_fill: 'Order fill fee (BNB Chain, Base)',
   solana_order_fill: 'Order fill fee (Solana)',
+  budget_trade: 'Budget trade fee (BNB Chain, Base)',
   pass: 'Subscription bought with points',
   ai_topup: 'Safety Pro AI top-up bought with points',
 };

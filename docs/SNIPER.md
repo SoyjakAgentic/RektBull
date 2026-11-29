@@ -1,7 +1,9 @@
 # The graduation sniper
 
 *Status: built (28 November 2026), **off** (`SNIPER_ENABLED`). It runs on budgets in RektBull's order program
-([BUDGET_ORDERS.md](BUDGET_ORDERS.md)), which isn't audited or deployed yet. It stays off until that's done.*
+([BUDGET_ORDERS.md](BUDGET_ORDERS.md)), which isn't audited or deployed yet. It stays off until that's done. The same
+on BNB Chain and Base (built 29 November 2026, `MEME_BUDGETS_ENABLED`, off until the Meme Budgets contract is audited
+and deployed): "BNB Chain and Base" below.*
 
 The sniper buys pump.fun coins automatically the moment they graduate to PumpSwap, within a budget the user placed,
 and sells them by the user's exits. It is the owner's third exception to "the user signs every trade" (CLAUDE.md).
@@ -133,6 +135,141 @@ and no exception are involved.
 - **Then the checks run on their own** (`solana.checkAfterSnipe`), and their result comes to the user as an alert,
   once per coin a day. A critical or high risk says "consider selling" and carries a sell link. A check that couldn't
   run says so.
+
+## BNB Chain and Base (built 29 November 2026)
+
+The owner asked for it on 29 November 2026 ("go ahead"), after the Meme Budgets contract. It's the same sniper and the same copy buys,
+on budgets in RektBull's Meme Budgets contract ([BUDGET_ORDERS.md](BUDGET_ORDERS.md), "BNB Chain and Base"), built in
+`src/trade/memeBudgets.js`. It is off until the contract is audited and deployed (`MEME_BUDGETS_ENABLED`,
+`MEME_BUDGETS`, `MEME_BUDGETS_EXECUTOR`, `KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION`).
+
+**What it buys:**
+
+| | BNB Chain (in WBNB) | Base |
+|---|---|---|
+| Sniper (at graduation) | four.meme coins graduating to PancakeSwap | Virtuals coins graduating to Uniswap (in VIRTUAL) |
+| Copies (a followed wallet's buy) | four.meme coins, on the curve or PancakeSwap | Clanker coins (in WETH, Uniswap v4); Virtuals coins (in VIRTUAL, curve or Uniswap) |
+
+Few coins graduate on these chains: about one four.meme coin a day, and no Virtuals coins in the 30 days read before
+it was built. Most buys here are copies. Clanker coins trade on Uniswap from launch, so they never graduate. A Clanker coin is
+bought only as a copy, in WETH.
+
+**Checks: the same rule as on Solana, the service's, not the contract's.**
+- **What's checked:**
+  - the launchpad: the coin is one of the launchpad's own, on a venue the contract trades, priced in the budget's
+    asset;
+  - the token check (no critical or high risk, and it must have run);
+  - the bundle and insider check (no risk, and it must have run).
+- **For the sniper,** a coin is checked once it's `SNIPER_CHECK_AT_PCT` sold on its curve. Candidates come from the
+  Launches feed's "close to graduating" column, read every 10 seconds for everyone. At graduation (the feed's
+  "graduated" column), it checks again:
+  - its v2 pool, as the factory records it, holds at least `SNIPER_MIN_POOL_USD` of the quote asset;
+  - no launch-bundle wallet sold since the check (Meme Watch's `meme_insider_sells`).
+
+  The market cap at graduation (the pool's price times the supply) is recorded. It suggests the ceiling (1.5×), as on
+  Solana.
+- **For copies,** the Wallet Tracker, which reads BNB Chain and Base every few seconds, hands each buy by a followed
+  wallet with "Copy automatically" on to the service. It's checked at once, and skipped when over 5 minutes old.
+- Virtuals coins aren't bought while Virtuals' anti-sniper tax runs on them. Nothing is bought while Virtuals' code
+  differs from what was checked (it's upgradeable).
+
+**Prices come from the contract itself.**
+- **A buy:** the buy simulated as the executor returns the coins it would deliver to the hold, after every fee and tax.
+- **A sale:** the sale simulated with an impossible minimum reverts with what would reach the user (`BelowMinimum`, or
+  `BelowFloor` under the exit rule).
+
+So one call prices four.meme's curve, PancakeSwap, Virtuals' curve, Uniswap v2 and Clanker's v4 pools the same way,
+and needs no quoter: Uniswap's v4 Quoter reverted on a large Clanker sale when this was built. A trade's minimum is that
+price less `SNIPER_SLIPPAGE_BPS`. A buy is skipped when it would pay over the budget's ceiling. The contract checks
+the ceiling again on what was paid.
+
+**Exits are the same as on Solana:**
+- the take-profit;
+- the stop-loss, 5 points above the rule's floor;
+- the time limit;
+- Meme Watch seeing launch-bundle wallets sell;
+- the copied wallet selling.
+
+A position is valued on each pass (`last_value`). A sale is never sent under the floor; when the price is under it,
+the user is told once and RektBull keeps trying. A coin on four.meme's curve sells in whole multiples of 10^9 units, as
+four.meme takes them. A position follows the coin from its curve to its v2 pool when it graduates.
+
+**The executor:**
+- its own KMS key, not the Meme Router's, so their nonces never meet;
+- it pays every buy's and sale's network fee;
+- it sends one transaction at a time under a Postgres advisory lock;
+- each transaction is recorded before it's broadcast;
+- on BNB Chain, it sends to privacy RPCs first, as the Meme Router's fills do (PRIVATE_SEND.md);
+- each trade is confirmed from the contract's `BudgetBought` or `BudgetSold` event, and the position is read back from
+  the contract;
+- RektBull Points rebate the fee each trade paid (`budget_trade`).
+
+**The budget screen:** the Launches page's "BNB Chain and Base" card (`public/evm-budgets.js`).
+- **The settings:** the chain, sniper or copies, and the asset (on Base, VIRTUAL for Virtuals coins or WETH for
+  Clanker coins).
+- **The defaults:** the amounts are Solana's defaults in dollars (0.1 SOL a buy, 0.5 a day, 1 in all), in the asset at
+  today's prices. The rest are the same as Solana's: 5 buys a day, 7 days, 50%, 2×, 24 hours.
+- **What the screen shows:** the worst case in the asset and in dollars, the launchpads' own transfer controls, and
+  the "any price" warning.
+- **Opening a budget:** the user's wallet sends the calls: a wrap when the wallet holds too little WBNB or WETH, one
+  approval covering all the user's open budgets in that asset, and `openBudget`. The budget opens from that
+  transaction's `BudgetOpened` event, checked against what was prepared.
+- **Cancelling:** `cancelBudget`, and the approval lowered to what the user's other budgets still need.
+- **Withdrawing:** `withdraw(token)`.
+
+All of them are the user's own calls, and none can be refused.
+
+**Routes:**
+
+| Route | What |
+|---|---|
+| `GET /v1/evm/budgets/recent?chain=&kind=&quote_symbol=` | What was checked and sniped lately, and the screen's defaults (public) |
+| `GET /v1/evm/budgets` | The user's budgets (with their room from the contract), positions and trades |
+| `POST /v1/evm/budgets` | The calls to open a budget, simulated first (refused while the sniper is paused) |
+| `POST /v1/evm/budgets/:id/confirm` | `{ tx_hash }`: opened, from the transaction's `BudgetOpened` |
+| `POST /v1/evm/budgets/:id/cancel` | The calls to cancel it (never refused) |
+| `PUT /v1/evm/budgets/:id/exits` | The service's exits, without a signature (never refused) |
+| `POST /v1/evm/budgets/positions/:id/withdraw` | The call to withdraw a coin to the user's wallet (never refused) |
+
+**Tests:**
+- `test/memeBudgets.test.js`, on the real database with a stand-in chain (`test/helpers/budgetChain.js`):
+  - off until set up;
+  - a copy budget's defaults in dollars;
+  - the wrap, the approval and `openBudget`, decoded;
+  - the worst case and the launchpad's control;
+  - opened from its receipt, and refused when the receipt says something else;
+  - one budget a kind and asset;
+  - a followed wallet's buy: a signal once, checked, priced by the contract, the buy decoded (the room, the minimum
+    less the slippage), logged before signing, recorded, confirmed from `BudgetBought`, the position read back,
+    Points;
+  - a late signal, a coin the token check stops, and the emergency stop, none of them bought;
+  - exits:
+    - valued from a simulated sale;
+    - below the floor: nothing sent, the user told once;
+    - the take-profit selling in whole multiples of 10^9 units, never under the floor, confirmed from `BudgetSold`,
+      the position closed;
+    - the copied wallet selling;
+  - the sniper: a 91% sold coin a candidate (and a 40% one not), checked with its sources, graduated, bought in its
+    PancakeSwap pool after the liquidity and insider checks, the market cap recorded, fired once;
+  - a second budget's approval covering both;
+  - cancelling (the approval lowered), withdrawing, and a cancelled budget read back.
+- `contracts/test/memeBudgetsService.test.js`: the service's calls, reads, events, errors and its `room()` against the
+  contract itself.
+- `test/browser/evmBudgets.js`: the card in Chromium. It checks:
+  - the defaults in each chain's asset and the worst case in dollars;
+  - the launchpads' controls;
+  - the sniper on Base offered only in VIRTUAL;
+  - a copy budget's own ceiling;
+  - the "any price" warning;
+  - phone width;
+  - no page errors.
+
+**Before switching it on:**
+1. The Meme Budgets contract audited and deployed on each chain, with the settings in
+   `src/trade/memeBudgetParams.js`.
+2. Its executor's KMS key, funded with a little BNB and ETH.
+3. The Wallet Tracker running (copies) and the Launches feed read (the sniper).
+4. Meme Watch's stream on, for the insider checks and exits.
 
 ## Routes
 
