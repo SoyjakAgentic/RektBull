@@ -52,15 +52,29 @@
           el('div', { class: 'small muted' }, `Following since ${new Date(w.created_at).toLocaleDateString()}`),
           el('div', { class: 'small' }, w.copy
             ? `Copy button on its buys: $${w.copy.usd}, stop-loss down ${w.copy.stop_pct}%${w.copy.take_pct ? `, take-profit up ${w.copy.take_pct}%` : ''}${w.copy.sell_with ? ', and sells when it sells' : ''}.`
-            : 'No copy button on its buys.')),
+            : 'No copy button on its buys.'),
+          w.family !== 'evm' && !/^0x/i.test(w.address) ? el('div', { class: 'small' }, w.auto_copy
+            ? 'Copied automatically with your copy budget (the Graduation sniper card): each buy that passes RektBull\'s checks, and sold when it sells.'
+            : 'Not copied automatically.') : ''),
         el('div', { class: 'row' },
           el('button', { class: 'link', type: 'button', onclick: () => copySettings(w, r.copy_limits || { min_usd: 5, max_usd: 10000 }) }, w.copy ? 'Copy settings' : 'Add a copy button'),
+          !/^0x/i.test(w.address) ? el('button', { class: 'link', type: 'button', onclick: () => autoCopy(w) }, w.auto_copy ? 'Stop copying automatically' : 'Copy automatically') : '',
           el('button', { class: 'link', type: 'button', onclick: () => unfollow(w) }, 'Stop following')))));
       $('f-trades').replaceChildren(...(r.trades.length ? r.trades.map(tradeItem)
         : [el('li', { class: 'small muted' }, r.wallets.length ? 'No trades since you followed them. New ones show here, and in your alerts, within seconds.' : 'Follow a wallet to see its trades here.')]));
       first = false;
       $('f-src').textContent = `Source: ${r.source}. ${r.note}`;
     } catch (err) { if (err.status !== 401) say('f-msg', err.message, 'bad'); }
+  }
+
+  /** Copying a followed Solana wallet's buys automatically, with the copy budget (placed on the Graduation sniper card). */
+  async function autoCopy(w) {
+    try {
+      if (!w.auto_copy && !confirm(`Copy ${w.label || short(w.address)}'s buys automatically? Each buy that passes RektBull's checks is bought with your copy budget, within its limits (place one on the Graduation sniper card: "Copying wallets I follow"), and sold by its exits or when this wallet sells. The most you can lose is that budget.`)) return;
+      await api('PUT', `/v1/wallet-tracker/wallets/${w.id}/auto-copy`, { on: !w.auto_copy });
+      say('f-msg', w.auto_copy ? 'Stopped: its buys are no longer copied automatically. Coins already bought keep their exits.' : 'On: its buys that pass the checks are copied with your copy budget.', 'ok');
+      load();
+    } catch (err) { say('f-msg', err.message, 'bad'); }
   }
 
   /**

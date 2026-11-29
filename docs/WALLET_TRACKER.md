@@ -291,3 +291,11 @@ Test: `test/fourMemeRankings.test.js`, end to end with the order service off:
 - five coins ranked at 2.375 BNB;
 - the budget dropping the filter without touching the triggers' budget;
 - the health note, and off at 0.
+
+## Copying automatically (built 28 November 2026)
+
+On a followed **Solana** wallet, "Copy automatically" buys each of its buys that passes RektBull's checks with the
+user's copy budget, a budget in RektBull's order program whose limits the program enforces. It then sells by the
+budget's exits, or when that wallet sells. The user places the budget on the Launches page's Graduation sniper card
+("For: Copying wallets I follow"). The design, the checks and the worst case are in [SNIPER.md](SNIPER.md), "Copy buys".
+It is off until the order program, with budgets, is audited and deployed.

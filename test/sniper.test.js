@@ -243,6 +243,69 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   assert.match((await sniper.fire(later)).skipped, /emergency stop/);
   await require('../src/admin/stops').set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
 
+  // 7b. Automatic copies (docs/SNIPER.md, "Copy buys"): a followed Solana wallet set to copy automatically, a copy budget.
+  const followed = addr();
+  const { rows: [fw] } = await db.query(`INSERT INTO followed_wallets (account_id, address, family) VALUES ($1, $2, 'solana') RETURNING id`, [acct, followed]);
+  const wt = require('../src/services/walletTracker');
+  await assert.rejects(wt.setAutoCopy(acct, 999999, true), /not found/);
+  assert.equal((await wt.setAutoCopy(acct, fw.id, true)).wallets.find(w => w.address === followed).auto_copy, true);
+  assert.equal(await sniper.onFollowedBuy(followed, addr(), 'sig-before-budget'), null, 'no copy budget yet: no signal');
+  await assert.rejects(sniper.prepare(account, { kind: 'copy' }), /the highest market cap a copied buy may pay/);
+  const cp = await sniper.prepare(account, { kind: 'copy', ceiling_sol: 1000 });
+  assert.equal(cp.budget.kind, 'copy');
+  assert.match(cp.disclosure.checks_rule, /the moment the wallet you follow buys.*A copy also sells when that wallet sells/s);
+  const cplaced = decodeTx(cp.solana.transaction);
+  assert.deepEqual(cplaced.ixs.filter(i => i.data.equals(op.DISC.initVolume)).map(i => i.program).sort(), [op.P.pumpAmm, op.P.pumpFun].sort(), 'copies buy on the curve too: pump.fun\'s volume account as well');
+  put(cp.budget.address, budgetFromPlace(cplaced.ixs.find(i => i.program === PROGRAM)), PROGRAM);
+  await sniper.confirm(account, cp.budget.id);
+
+  // The wallet buys a coin still on pump.fun's curve (30 SOL against the whole supply: a 30 SOL market cap).
+  const pcurve = require('../src/trade/pumpCurve');
+  const origCurve = { live: pcurve.liveCurve, bb: pcurve.buybackRecipient };
+  t.after(() => { pcurve.liveCurve = origCurve.live; pcurve.buybackRecipient = origCurve.bb; });
+  const copied = addr();
+  put(copied, mintData(SUPPLY));
+  let curveLive = true;
+  pcurve.liveCurve = async m => (m === copied && curveLive ? { curve: addr(), virtualToken: SUPPLY, virtualQuote: 30n * SOL, realToken: 0n, realQuote: 0n, complete: false, quoteMint: op.WSOL } : null);
+  pcurve.buybackRecipient = async () => buyback;
+  const sigId = await sniper.onFollowedBuy(followed, copied, 'sig-copy-1');
+  assert.ok(sigId, 'a signal for the trade service');
+  const before2 = sent.length;
+  const cr = await sniper.fireCopy(sigId);
+  assert.equal(cr.sent, 1, JSON.stringify(cr.results));
+  const cbuy = decodeTx(sent.at(-1));
+  assert.deepEqual(Object.keys(cbuy.t.signatures), [exec.address]);
+  const cbb = cbuy.ixs.find(i => i.program === PROGRAM);
+  assert.equal(cbb.data[24], 1, 'paid in native SOL: pump.fun\'s curve (unwrap_in)');
+  assert.equal(cbb.accounts[17], op.P.pumpFun, 'straight on pump.fun\'s curve');
+  assert.equal(cbb.accounts[1], cp.budget.address, 'with the copy budget');
+  assert.equal(sent.length, before2 + 1, 'the sniper budget doesn\'t copy');
+  const { rows: [cpos] } = await db.query('SELECT * FROM sol_budget_positions WHERE mint = $1', [copied]);
+  assert.deepEqual([cpos.venue, cpos.copy_wallet, cpos.pool], ['curve', followed, null]);
+  assert.equal((await db.query('SELECT state FROM copy_signals WHERE id = $1', [sigId])).rows[0].state, 'bought');
+  assert.match((await sniper.fireCopy(sigId)).skipped, /already taken/, 'each signal fires once');
+  // A late signal is no copy.
+  const { rows: [late] } = await db.query(`INSERT INTO copy_signals (wallet, mint, signature, created_at) VALUES ($1, $2, 'sig-late', now() - interval '2 minutes') RETURNING id`, [followed, addr()]);
+  assert.match((await sniper.fireCopy(late.id)).skipped, /over 90 seconds old/);
+
+  // It lands; then the wallet sells: the copy sells too, on the curve, the SOL to the user, by the rule's floor.
+  const cposAddr = await op.positionOf(PROGRAM, user.address, copied);
+  put(cposAddr, positionData({ owner: user.address, budget: cp.budget.address, executor: exec.address, mint: copied, cost: SOL / 10n, amount: 3_200_000_000_000n }), PROGRAM);
+  landedLogs = [];
+  await sniper.tick();
+  assert.equal((await db.query('SELECT amount FROM sol_budget_positions WHERE mint = $1', [copied])).rows[0].amount, '3200000000000');
+  assert.equal(await sniper.copySellSignal(followed, copied), 1);
+  const before3 = sent.length;
+  await sniper.tick();
+  assert.equal(sent.length, before3 + 1, 'the copy\'s sale was sent');
+  const csale = decodeTx(sent.at(-1)).ixs.find(i => i.program === PROGRAM);
+  assert.deepEqual(csale.data.subarray(0, 8), op.DISC.budgetSell);
+  assert.equal(csale.accounts[13], op.P.pumpFun, 'sold on pump.fun\'s curve');
+  assert.equal(csale.accounts[9], PROGRAM, 'no wrapped-SOL account: the curve pays native SOL');
+  assert.ok(csale.data.readBigUInt64LE(16) >= SOL / 20n, 'never below the rule\'s floor');
+  assert.equal((await db.query('SELECT exit_reason FROM sol_budget_positions WHERE mint = $1', [copied])).rows[0].exit_reason, 'copy_sell');
+  curveLive = false;
+
   // 8. Cancelling and withdrawing: transactions only the user signs, never blocked.
   const c = await sniper.cancel(account, p.budget.id);
   const cancelTx = decodeTx(c.solana.transaction);
@@ -260,7 +323,8 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   require('../src/lib/cache')._memory.delete('sniper:migration-mcap');
   await db.query(`DELETE FROM cache WHERE key = 'sniper:migration-mcap'`);
   const listed = await sniper.list(account);
-  assert.equal(listed.positions[0].state, 'closed');
+  assert.equal(listed.positions.find(x => x.mint === mint).state, 'closed');
+  assert.deepEqual(listed.budgets.map(b => b.kind).sort(), ['copy', 'snipe'], 'both budgets listed, each with its kind');
   // Two graduations read (500 and 1,250 SOL; the third's checks failed first): their median, and 1.5× it as the suggested ceiling.
   assert.equal(listed.defaults.migration_mcap.median_sol, 875, 'the migration market cap it measured');
   assert.equal(listed.defaults.ceiling_sol, 1312.5);

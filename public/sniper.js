@@ -33,6 +33,11 @@
     $('sn-buy').value = d.buy_sol; $('sn-day').value = d.day_sol; $('sn-buys').value = d.buys_per_day; $('sn-total').value = d.total_sol; $('sn-days').value = d.days;
     $('sn-ceiling').value = d.ceiling_sol ?? '';
     $('sn-ceiling-note').textContent = d.migration_mcap ? `${d.note} Source: ${d.migration_mcap.source}.` : d.note;
+    $('sn-kind').onchange = () => {
+      const copy = $('sn-kind').value === 'copy';
+      $('sn-ceiling').value = copy ? '' : (d.ceiling_sol ?? '');
+      $('sn-ceiling-note').textContent = copy ? 'The highest market cap a copied buy may pay: copies come at any stage of a coin, so set your own.' : (d.migration_mcap ? `${d.note} Source: ${d.migration_mcap.source}.` : d.note);
+    };
     $('sn-tp').value = d.take_profit_x; $('sn-hold').value = d.max_hold_hours ?? '';
     $('sn-loss').value = String(d.max_loss_pct);
     worst();
@@ -50,7 +55,7 @@
   function budgetCard(b) {
     const room = b.room ? ` It can spend ${b.room.now_sol} SOL now (${b.room.buys_left_today} buys left today; ${b.room.used_in_all_sol} of ${b.total_sol} SOL used in all; ${b.room.source}).` : '';
     const card = el('div', { class: 'tile' },
-      el('strong', {}, `Budget: ${b.buy_sol} SOL a buy, ${b.day_sol} SOL a day, ${b.total_sol} SOL in all`),
+      el('strong', {}, `${b.kind === 'copy' ? 'Copy budget' : 'Sniper budget'}: ${b.buy_sol} SOL a buy, ${b.day_sol} SOL a day, ${b.total_sol} SOL in all`),
       el('p', { class: 'small' }, `Never above a ${b.ceiling_sol} SOL market cap; never sells for less than its cost less ${b.max_loss_pct}%. Until ${new Date(b.valid_until).toLocaleDateString()}.${room}`),
       el('p', { class: 'small notice' }, b.disclosure.worst_case),
       el('div', { class: 'row small' },
@@ -64,7 +69,7 @@
   function positionRow(p) {
     const pl = p.value_sol !== null && p.cost_sol ? ` · now ${p.value_sol} SOL (${p.value_sol >= p.cost_sol ? '+' : ''}${Math.round((p.value_sol / p.cost_sol - 1) * 100)}%)` : '';
     return el('div', { class: 'tile small' },
-      el('strong', {}, p.symbol || short(p.mint)), ` · ${p.state === 'open' ? 'held' : p.state === 'closed' ? `sold (${p.exit_reason || 'exit'})` : 'withdrawn'} · cost ${p.cost_sol} SOL${pl}`,
+      el('strong', {}, p.symbol || short(p.mint)), ` · ${p.state === 'open' ? 'held' : p.state === 'closed' ? `sold (${p.exit_reason || 'exit'})` : 'withdrawn'} · cost ${p.cost_sol} SOL${pl}${p.copy_wallet ? ` · copied ${short(p.copy_wallet)}` : ''}${p.venue === 'curve' ? ' · on pump.fun\'s curve' : ''}`,
       p.last_error ? el('div', { class: 'warn' }, p.last_error) : '',
       p.state === 'open' ? el('div', {}, el('button', { class: 'btn', type: 'button', onclick: () => withdraw(p.id) }, 'Withdraw to my wallet')) : '');
   }
@@ -82,14 +87,18 @@
       const open = mine.budgets.filter(b => b.state === 'open');
       $('sn-mine').hidden = !(open.length || mine.positions.length);
       $('sn-mine').replaceChildren(...open.map(budgetCard), ...(mine.positions.length ? [el('h3', {}, 'Coins it bought'), ...mine.positions.map(positionRow)] : []));
-      if (open.length) $('sn-form').hidden = true; // one budget at a time
+      // One budget of each kind: the form offers the kind the user hasn't placed yet.
+      const kinds = new Set(open.map(b => b.kind));
+      for (const o of $('sn-kind').options) o.disabled = kinds.has(o.value);
+      if (kinds.has($('sn-kind').value)) $('sn-kind').value = kinds.has('snipe') ? 'copy' : 'snipe';
+      if (kinds.size >= 2) $('sn-form').hidden = true;
     } catch (err) { say('sn-msg', err.message, 'bad'); }
   }
 
   async function place() {
     if (!RB.signedIn()) return say('sn-msg', 'Connect and sign in with your wallet first (top right): the budget is placed from your Solana wallet.', 'bad');
     const loss = Number($('sn-loss').value);
-    const body = { buy_sol: val('sn-buy'), day_sol: val('sn-day'), buys_per_day: val('sn-buys'), total_sol: val('sn-total'), days: val('sn-days'), ceiling_sol: val('sn-ceiling'), max_loss_pct: loss, take_profit_x: val('sn-tp'), max_hold_hours: val('sn-hold') || 'off' };
+    const body = { kind: $('sn-kind').value, buy_sol: val('sn-buy'), day_sol: val('sn-day'), buys_per_day: val('sn-buys'), total_sol: val('sn-total'), days: val('sn-days'), ceiling_sol: val('sn-ceiling'), max_loss_pct: loss, take_profit_x: val('sn-tp'), max_hold_hours: val('sn-hold') || 'off' };
     try {
       say('sn-msg', 'Preparing your budget and running it in a simulation…');
       const p = await api('POST', '/v1/solana/sniper/budgets', body);
