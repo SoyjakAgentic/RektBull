@@ -22,8 +22,9 @@ fee wallet are fixed at deployment. Funds are only pulled from `msg.sender`.
 **Audited in November 2026** (the owner reports it passed): the Trade Router,
 at commit `31c9c8c`, and the Yield Router. **Awaiting audit before any
 deployment:** the Trade Router's fix for finding H-1, the Safe Module (never
-audited), the Yield Router's pre-audit fixes, and the Meme Router
-(docs/AUDIT_BRIEF.md section 8).
+audited), the Yield Router's pre-audit fixes, the Meme Router, and the Meme
+Budgets contract with its holds (`RektBullMemeBudgets.sol`, `RektBullMemeHold.sol`,
+docs/BUDGET_ORDERS.md "BNB Chain and Base") (docs/AUDIT_BRIEF.md section 8).
 
 ## How a user grants a permission
 

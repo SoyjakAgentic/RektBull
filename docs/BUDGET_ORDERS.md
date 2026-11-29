@@ -324,10 +324,175 @@ mainnet; ignored by default, like the other venue tests):
 Solana's 1,232. The service sends budget buys with its own lookup table for the
 fixed accounts (as order fills do), so a priority fee and a Jito tip fit.
 
+## BNB Chain and Base (built 29 November 2026)
+
+Asked for by the owner on 29 November 2026, for both chains at once and before
+launch: "Lets's build for all chains now and I will get the audits done",
+because the contract can't be changed once deployed. Built as a contract of its
+own, `contracts/contracts/RektBullMemeBudgets.sol`, beside the Meme Router.
+The Meme Router fills only orders the user signed, and holds nothing between
+transactions. A budget lets RektBull choose the coin and keeps the coins in a
+hold, so it doesn't fit inside the router.
+
+**Volume, measured before building (24 hours to 29 November 2026):**
+
+| Launchpad | Launches | Graduations |
+|---|---|---|
+| four.meme (BNB Chain) | about 2,650 | 1 |
+| Virtuals, BondingV5 (Base) | 3 | none in 30 days |
+| Clanker (Base) | 204 | none: its coins trade on Uniswap v4 from launch |
+
+So on these chains a budget is mostly for copy buys and for coins already
+trading. The graduation sniper has far less to do there than on Solana.
+
+**The same promise as on Solana, enforced by the contract:**
+
+| | Enforced by |
+|---|---|
+| Only the owner opens or cancels a budget (`openBudget`, `cancelBudget`, from their own wallet); the budget can pull only from them | The contract (`owner = msg.sender`) |
+| Only the executor the budget names buys, and only the position's executor sells | The contract |
+| Per trade, per rolling period (amount and count, at most 32 buys), total, at most 30 days | The contract (the same rules as the program: `perTradeMax <= periodMax <= totalMax`, a period of 1 hour to 7 days) |
+| A market-cap ceiling on what was paid: `paid × supply <= maxMcap × delivered`, with `paid` what left the owner (fee included) and `delivered` what reached the hold | The contract |
+| Only the launchpads' own coins, on their own venues (below), with every venue call built by the contract | The contract (fixed at deployment) |
+| The coins only to the user's hold | The contract |
+| Exits: sold only on the same venues, for the budget's quote asset to the owner only, never below cost less `maxLossBps` | The contract |
+| Withdrawing: the owner takes any coin out at any time, through the contract (`withdraw`) or straight from the hold (`send`), so even a broken budget contract can't keep them | The hold |
+| The fee: at most 1% (`FEE_BPS`), only to the fee wallet, in the quote asset, on what a buy used and what a sale brought | The contract (immutable) |
+| Which coins pass RektBull's checks, and when to sell | RektBull's trade service, not the contract; the budget screen must say so |
+
+**The quote asset.** A budget is in one asset, the one the user approves the
+contract for: WBNB on BNB Chain, and WETH or VIRTUAL on Base. Virtuals' curve
+trades in VIRTUAL, and Clanker's pools in WETH. A user who wants both on Base opens two
+budgets. The user wraps the native coin and approves the contract for the
+budget's total. Only that budget's buys, within its limits, can use the
+approval. Revoking the approval stops every budget on that asset at once.
+
+**The hold** (`contracts/contracts/RektBullMemeHold.sol`) is the EVM version of
+the program's hold. Each user gets a clone at an address derived from their own
+address (CREATE2, with the address written into the clone's code), created when
+they open their first budget. It does one thing: send a token. Its owner can send
+only to themselves, and the budget contract only to the owner or to itself, to
+sell by the exit rule. It never approves anyone and can't receive native coin.
+
+**The venues, and which coins they take.** The contract checks each against the
+launchpad's own contracts, on every buy and sale:
+
+| Venue | Coins | How the contract knows it's the launchpad's coin |
+|---|---|---|
+| four.meme's curve (BNB Chain): `buyTokenAMAP(token, hold, …)` paid in BNB, `sellToken` | four.meme coins priced in BNB | The coin's code is an EIP-1167 clone of a four.meme token implementation fixed at deployment (every four.meme coin read is a clone of the same one), and its `quote()` is WBNB |
+| The coin's v2 pool with the quote asset: PancakeSwap v2 (BNB Chain, 0.25% fee), Uniswap v2 (Base, 0.3%) | Graduated four.meme coins; graduated Virtuals coins | The pool is the one the v2 factory records for the pair (never one the executor names), and the coin passes the check above (BNB Chain), or BondingV5 lists it as graduated (Base). The swap measures what reached the pool, as v2's fee-on-transfer swaps do, since four.meme coins charge their own fee on PancakeSwap trades (1% to buy and 3% to sell on the coin checked) |
+| Virtuals' BondingV5 curve (Base), approving FRouterV3 | Virtuals coins on its curve, in VIRTUAL | BondingV5's `tokenInfo` lists the coin, trading, not yet on Uniswap |
+| The coin's Uniswap v4 pool with WETH (Base) | Clanker coins | Clanker's factory lists the coin (`deploymentInfoForToken`), through one of the hooks fixed at deployment; the pool key (the coin and WETH, the dynamic-fee flag, tick spacing 200, that hook) is built by the contract. Clanker also lets anyone open another pool on its hook, so the key is never taken from the executor |
+
+**What isn't the same as on Solana: the launchpads' own controls.** The Solana
+program buys only coins with no mint or freeze authority. These chains have no
+such flags, so the contract buys only coins whose code or listing it can check:
+- **Clanker's coin** (verified source): a fixed supply minted once. Its only
+  other mint is the Superchain bridge, which burns the same amount on the
+  other chain. There's no blacklist and no transfer control.
+- **four.meme's coin** (an unverified implementation; its functions were read from its code): no
+  `mint` function. Before graduation its owner is four.meme's TokenManager2 (an
+  upgradeable proxy), which sets the coin's transfer mode. After graduation the
+  owner is renounced and the mode is normal. A stranger calling its
+  `sendToken` is refused ("Not allowed", checked on a copy of BNB Chain).
+- **Virtuals' coin**: before graduation, Virtuals' agent factory can blacklist
+  addresses for it (BondingV5's source).
+
+So on a curve, four.meme or Virtuals could stop the coins moving, as they can
+for every holder of those coins. The page must say so. A user's coins on a curve
+are only as transferable as the launchpad lets them be. Withdrawing still works
+whenever the coin itself allows a transfer.
+
+**Upgradeable venues.** four.meme's TokenManager2 and Virtuals' BondingV5 and
+FRouterV3 are proxies: their admins can change their code. The contract checks
+every buy's result: the coins that reached the hold, the minimum, and the
+ceiling. It checks every sale's: the floor on what reached the owner. An
+upgrade can't take more than a budget allows. The trade service should still
+stop using a venue whose code changed (as the Meme Router's service does for
+Virtuals) until it's reviewed.
+
+**Tests:**
+- `contracts/test/memeBudgets.test.js` (20 tests, on stand-ins for every venue), each something a hacked
+  executor or anyone else might try:
+  - deploying with a fee over 1%, without a fee wallet, a wrapped coin or a
+    launchpad, or with a v2 pool for both launchpads;
+  - budgets with no ceiling, over 30 days, limits out of order, 0 or 33 buys,
+    a period under an hour or over 7 days, a loss over 100%, or another quote;
+  - the hold: at the derived address, naming its owner. Nobody else can send
+    from it, and the owner sends only to themselves;
+  - an honest buy: coins to the hold, 1% to the fee wallet, the position at
+    what left the user, the contract left empty;
+  - another executor;
+  - after the budget ends, and after it's cancelled;
+  - the per-trade, period amount and count (and the period rolling on) and
+    total limits;
+  - the ceiling on what was paid, the fee included;
+  - the minimum;
+  - the fee only on what the venue used, with the rest refunded;
+  - coins the launchpad didn't make: a plain token, a clone of another
+    implementation, a four.meme coin priced in something else;
+  - the wrong venue for the chain or the quote;
+  - a graduated coin only in the factory's pool, its own fee measured;
+  - one position per coin;
+  - an attacker's budget can't spend another user's approval;
+  - the exit floor, with half sold and then the rest;
+  - sales after the budget is cancelled or ends;
+  - withdrawing through the contract and straight from the hold, the position
+    following, and a position emptied from the hold freeing the coin for the
+    owner's other budgets;
+  - Virtuals' curve and a graduated coin's v2 pool;
+  - a Clanker coin through a reviewed hook only;
+  - a pool paying less than it should, stopped by the minimum, the ceiling and
+    the floor;
+  - Uniswap v4's callback run from anywhere else, or outside the contract's
+    own swap.
+- `contracts/test/MemeBudgets.invariant.t.sol`: random sequences of budgets,
+  buys, sales at moving prices, an attacker's buys, sales and hold transfers,
+  withdrawals and cancels (256 runs each). The invariants:
+  - the contract holds nothing;
+  - no budget passes its total;
+  - no buy passes its period's amount or count;
+  - no sale pays under its floor;
+  - the fee is at most 1%;
+  - nothing unauthorised succeeds;
+  - a bystander who approved the contract loses nothing.
+- Slither in CI: 15 findings on the new contract, all reviewed in
+  `contracts/slither.triage.json`, 0 open.
+- **On copies of the real chains**, with the deployment's own settings
+  (`src/trade/memeBudgetParams.js`):
+  - `contracts/scripts/memeBudgetsBscCheck.js` (29 November 2026):
+    - a budget opened, its hold created;
+    - 0.1 WBNB on four.meme's real curve gave 4.54M coins to the hold, with
+      0.001 WBNB to the fee wallet;
+    - another key, over the per-trade limit, CAKE (not four.meme's), a coin
+      held under another budget, and a 1-wei ceiling were all refused;
+    - half sold back on the curve;
+    - a graduated coin bought in its PancakeSwap v2 pool and sold back for
+      93.7% of the cost, after its own buy and sell fees, the pool's and
+      RektBull's;
+    - with no loss allowed, the same sale was refused (`BelowFloor`);
+    - withdrawn straight from the hold and through the contract.
+  - `contracts/scripts/memeBudgetsBaseCheck.js` (29 November 2026):
+    - 0.01 WETH bought a Clanker coin through its real v4 pool (the key rebuilt
+      by the contract) and sold back for 97.98% of the cost;
+    - USDC as a Clanker coin was refused, and so was the Virtuals curve from a
+      WETH budget;
+    - 50 VIRTUAL on Virtuals' real curve, with 0.5 VIRTUAL to the fee wallet,
+      sold back for 96.05% after Virtuals' taxes and RektBull's fee;
+    - the contract kept nothing, and the hold sends only to its owner.
+
+  Run both again before deploying:
+  `npx hardhat run scripts/memeBudgetsBscCheck.js --network bscMainnetFork`, and the same for Base on
+  `baseMainnetFork`, with `BASE_MAINNET_RPC_URL` set to an RPC that serves a fork.
+
+**Not built yet:** the trade service's side on these chains: the sniper and
+copy buys choosing coins and calling `buy`, exits calling `sell`, and the
+budget screen. That's the next step, as on Solana.
+
 ## What's next
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
-   section 8).
+   section 8), and `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base.
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
