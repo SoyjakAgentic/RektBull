@@ -71,6 +71,17 @@
   passed RektBull's checks; that, and when to sell, is the trade service's rule, not the program's, and
   the page must say so, and that the most a user can lose is the budget (in SOL and dollars).
   Cancelling and withdrawing are never blocked.
+  **The same exception on BNB Chain and Base, approved by the owner (29 November 2026)**: the audited
+  `RektBullMemeBudgets` contract (docs/BUDGET_ORDERS.md, "BNB Chain and Base") enforces the same limits onchain
+  (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling on what was paid),
+  in WBNB, WETH or VIRTUAL. It buys only the launchpads' own coins on their own venues, fixed at deployment and checked
+  against the launchpads' contracts: four.meme's curve and its PancakeSwap v2 pool (four.meme's token code), Virtuals'
+  curve and its Uniswap v2 pool (BondingV5's listing), and Clanker coins in their Uniswap v4 pool with WETH (Clanker's
+  factory and a reviewed hook). The coins go only to the user's hold (a clone at an address derived from theirs; only
+  they withdraw, at any time, through the contract or the hold itself). Exits sell only there, for the quote asset
+  to the user, never below cost less `maxLossBps`. These chains have no mint or freeze flags: before graduation,
+  four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
+  say so.
 - **Charge only for work delivered.** Every paid run goes through
   `src/payments/gate.js`: validate input before charging, refund credits and
   free uses on failure, settle x402 only after the run succeeds. In-kind fees

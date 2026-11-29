@@ -64,10 +64,10 @@ be used to fill that account's own signed orders.
 - **Meme Watch exits** (insiders selling, liquidity pulled): a standing floor
   order the user signs when they buy, filled automatically if an alert fires.
 
-**Out of scope for now:** automatic buying of tokens RektBull's agents find.
-That would need orders for tokens the user hasn't seen, so the worst case
-would be the whole order spent on a worthless token. It may come later with
-small caps, and only if you decide it should.
+**Not in this router:** automatic buying of coins RektBull chooses. That needs
+budgets, not orders the user signed one by one, and the owner approved it as a
+separate contract with its own onchain limits: `RektBullMemeBudgets.sol`
+([BUDGET_ORDERS.md](BUDGET_ORDERS.md), "BNB Chain and Base").
 
 ## How a fill works
 

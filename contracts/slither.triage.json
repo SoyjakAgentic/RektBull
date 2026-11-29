@@ -1,6 +1,6 @@
 {
   "about": "Slither findings on RektBull's own contracts that were reviewed and accepted, each with the reason. scripts/slither.mjs fails CI on any Medium or High finding not listed here. A finding is matched by its detector, file and function (or variable). Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
-  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes",
+  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes; 2026-11-29 for RektBullMemeBudgets",
   "accepted": [
     {
       "check": "arbitrary-send-erc20", "file": "contracts/RektBullMemeRouter.sol", "where": "RektBullMemeRouter.fill",
@@ -73,6 +73,66 @@
     {
       "check": "unused-return", "file": "contracts/RektBullMemeRouter.sol", "where": "RektBullMemeRouter._checkOrder",
       "reason": "ECDSA.tryRecover's third return value is only the raw error argument describing a failure; the code checks the error kind (NoError) and that the recovered signer is the order's account, then falls back to EIP-1271. Covered by memeRouterAudit.test.js L-1 (a wrong signer is refused)."
+    },
+    {
+      "check": "arbitrary-send-erc20", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.buy",
+      "reason": "The quote asset is pulled only from b.owner, the address that opened the budget with its own transaction (openBudget sets owner = msg.sender), only by that budget's executor, and only within its per-trade, period, count and total limits. memeBudgets.test.js: an attacker's budget pulls only from the attacker, whoever else approved the contract."
+    },
+    {
+      "check": "arbitrary-send-eth", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._buyOn",
+      "reason": "Native coin goes only to FOURMEME_MANAGER (immutable, fixed at deployment), and only the wrapped native this buy pulled from the budget's owner, less the fee: four.meme's curve is paid in BNB."
+    },
+    {
+      "check": "arbitrary-send-eth", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._sellOn",
+      "reason": "The only native coin sent is to WRAPPED (immutable) to wrap a four.meme sale's BNB; the WBNB then goes to the position's owner and the fee wallet only."
+    },
+    {
+      "check": "arbitrary-send-eth", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._returnStrayNative",
+      "reason": "Stray native coin is wrapped (sent to WRAPPED, immutable) and the wrapped coin sent to the budget's or position's owner: the contract keeps nothing."
+    },
+    {
+      "check": "reentrancy-balance", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.buy",
+      "reason": "Every external entry point that moves funds is nonReentrant; the venues and the quote asset are immutable, and the coin must be a launchpad's own (four.meme's token code, Virtuals' BondingV5 listing, Clanker's factory and a reviewed hook). The balances read around the venue call measure what this buy delivered to the hold and used of the quote asset; extra coins arriving at the hold can only raise what the owner holds, and the ceiling and minimum are checked on what actually arrived."
+    },
+    {
+      "check": "reentrancy-balance", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.sell",
+      "reason": "As for buy: nonReentrant, immutable venues and quote asset, launchpad coins only. The balances measure what left the hold and what the sale brought; the exit floor and minimum are checked on what reached the owner."
+    },
+    {
+      "check": "reentrancy-eth", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.buy",
+      "reason": "Native coin moves only to four.meme's TokenManager2 (immutable) and the wrapped native contract; buy is nonReentrant and its state (totalUsed, the rolling period's mark, the position) is checked before and written after one venue call whose effect is measured by balances, all within one transaction that reverts as a whole."
+    },
+    {
+      "check": "reentrancy-eth", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.sell",
+      "reason": "As for buy: nonReentrant; native coin only from four.meme's sale, wrapped at once; the position is updated after the floor check on what reached the owner, within one transaction."
+    },
+    {
+      "check": "incorrect-equality", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.buy",
+      "reason": "The equalities are intended: delivered == 0 refuses a buy that delivered nothing; the pulled amount must equal amountIn exactly (the quote assets, WBNB, WETH and VIRTUAL, don't tax transfers); budgetId == 0 marks a fresh position (ids start at 1)."
+    },
+    {
+      "check": "incorrect-equality", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.sell",
+      "reason": "The equalities are intended: sold == p.amount closes the position when all of it was sold; sold == 0 refuses a sale that sold nothing; budgetId == 0 means no position."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.unlockCallback",
+      "reason": "settle() returns what was paid; the debt is the swap's own delta, paid in full by the transfer just before it, and the PoolManager itself refuses to end the unlock with a debt left."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._clankerHook",
+      "reason": "deploymentInfoForToken's third value is Clanker's LP locker, not needed: the token and its hook are what's checked."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._v4Swap",
+      "reason": "unlock() returns the callback's return value, which is empty; what the swap delivered is measured by balances afterwards."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets.openBudget",
+      "reason": "The clone's address is holdOf(msg.sender), computed before creating it and emitted; CREATE2 makes it that address or reverts."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._v2Swap",
+      "reason": "getReserves()'s third value is the pool's last-update timestamp, not needed for the swap's arithmetic."
     }
   ]
 }
