@@ -38,6 +38,13 @@
  * (critical stops a buy; no answer on whether it can be sold stops it too),
  * the bundle and insider check for a token under a week old, the per-trade
  * amount, and selling straight back (Jupiter's price). Sells skip them.
+ *
+ * "Snipe now" (`snipe`, docs/SNIPER.md, "Snipe now"): a buy the user chose to make before RektBull's checks
+ * finish, approved by the owner ("we can allow manual sniping, before the checks are completed, if the user wants
+ * to buy"). It skips the token check, the bundle check and selling straight back, and only after the user confirms a
+ * plain warning that it does. It keeps everything that protects the transaction itself: the per-trade amount, every
+ * instruction checked, the simulation. The user's wallet signs it, as every buy here. The skipped checks then run on
+ * their own, and their result comes to the user as an alert.
  */
 const k = require('@solana/kit');
 const env = require('../config/env');
@@ -294,7 +301,7 @@ async function mintProgram(mint) {
  * Every check, a firm route, and the transaction for the wallet to sign.
  * Throws TradeBlocked saying which check failed.
  */
-async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null }) {
+async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null, snipe = false }) {
   const rules = require('./rules');
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   if (!wallet) throw new TradeBlocked('Link a Solana wallet to your account to trade on Solana.');
@@ -321,12 +328,28 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     if (have < total + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus about 0.01 SOL for the network fee and new token accounts.`);
 
     const dd = require('../services/dueDiligence');
+    const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
+    if (snipe) {
+      // Snipe now: no waiting for the risk checks, once the user has read what that means.
+      if (!acknowledgeRisks) {
+        const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
+        err.needsAcknowledgement = true;
+        err.risks = [{
+          id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
+          evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
+          source: 'RektBull',
+        }];
+        throw err;
+      }
+      checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull' });
+      module.exports.checkAfterSnipe({ accountId, wallet, token }); // not awaited: the buy doesn't wait for it
+    }
     const [riskR, launchR, buildR] = await Promise.allSettled([
-      dd.quickCheck({ chain: 'solana', token }),
-      require('../services/launches').forTrade({ chain: 'solana', token }),
+      snipe ? Promise.resolve(null) : dd.quickCheck({ chain: 'solana', token }),
+      snipe ? Promise.resolve(null) : require('../services/launches').forTrade({ chain: 'solana', token }),
       jupiter.build({ inputMint: WSOL, outputMint: token, amount: swapIn, slippageBps, taker: wallet }),
     ]);
-    const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
+    if (!snipe) {
     const risk = take(riskR);
     if (risk.incomplete) throw new TradeBlocked(`RektBull couldn't check whether this token can be sold (${risk.incomplete}) Not buying.`);
     if (risk.verdict === 'critical') throw new TradeBlocked(`RektBull's token check found a critical risk: ${risk.flags.find(f => f.severity === 'critical')?.title}. Not buying.`);
@@ -349,18 +372,21 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
         ? { check: 'bundle', ok: false, detail: `the bundle check couldn't run (${launch.detail}); you confirmed going ahead without it`, flags: [] }
         : { check: 'bundle', ok: true, detail: `launch check: ${launch.detail}`, flags: launch.flags || [] });
     }
+    }
 
     let b = take(buildR);
     let terms = await checkInstructions(b, { wallet, inputMint: WSOL, outputMint: token, amount: swapIn, slippageBps });
     const routeCheck = { check: 'route', ok: true, detail: `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`, source: 'Jupiter Swap API v2' };
     checks.push(routeCheck);
 
-    // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included).
-    const back = await jupiter.quote({ inputMint: token, outputMint: WSOL, amount: terms.quotedOut }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
-    if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
-    const lossPct = Number((total - back) * 10000n / total) / 100;
-    if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax transfers, or its pool is thin.`);
-    checks.push({ check: 'sell_back', ok: true, detail: `selling straight back loses ${lossPct.toFixed(1)}% (fees included; limit ${settings.max_round_trip_loss_pct}%)`, source: 'Jupiter quote' });
+    // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included). Skipped by a snipe.
+    if (!snipe) {
+      const back = await jupiter.quote({ inputMint: token, outputMint: WSOL, amount: terms.quotedOut }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
+      if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
+      const lossPct = Number((total - back) * 10000n / total) / 100;
+      if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax transfers, or its pool is thin.`);
+      checks.push({ check: 'sell_back', ok: true, detail: `selling straight back loses ${lossPct.toFixed(1)}% (fees included; limit ${settings.max_round_trip_loss_pct}%)`, source: 'Jupiter quote' });
+    }
 
     const feeView = fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null;
     const [pre] = await accounts([tokenAta]);
@@ -482,4 +508,45 @@ async function moved(signature, owner, mint) {
   return { amount: sum(tx.meta?.postTokenBalances) - sum(tx.meta?.preTokenBalances) };
 }
 
-module.exports = { prepare, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };
+/**
+ * After a "Snipe now": the checks the buy skipped, run now, and their result sent to the user as an alert (once per
+ * coin a day). Never throws: a check that couldn't run says so in the alert.
+ */
+function checkAfterSnipe({ accountId, wallet, token }) {
+  if (!accountId || !env.databaseUrl) return Promise.resolve(null);
+  return (async () => {
+    const [riskR, launchR] = await Promise.allSettled([
+      require('../services/dueDiligence').quickCheck({ chain: 'solana', token }),
+      require('../services/launches').forTrade({ chain: 'solana', token }),
+    ]);
+    const reasons = [];
+    let worst = 'ok';
+    if (riskR.status === 'fulfilled' && !riskR.value.incomplete) {
+      const r = riskR.value;
+      const flag = r.flags.find(f => f.severity === 'critical') || r.flags.find(f => f.severity === 'high');
+      if (flag) worst = flag.severity;
+      reasons.push({ text: `RektBull's token check: ${r.verdict}${flag ? `. ${flag.title}` : ''}`, source: flag?.source || 'RektBull\'s token check' });
+    } else {
+      worst = worst === 'ok' ? 'unknown' : worst;
+      reasons.push({ text: `RektBull's token check couldn't run (${riskR.status === 'fulfilled' ? riskR.value.incomplete : riskR.reason.message}).`, source: 'RektBull' });
+    }
+    if (launchR.status === 'fulfilled') {
+      const l = launchR.value;
+      if (l.risk === 'block') worst = 'critical'; else if (l.risk === 'confirm' && worst !== 'critical') worst = 'high';
+      reasons.push({ text: `Bundle and insider check: ${l.detail || l.risk}`, source: 'Launch Safety' });
+    } else {
+      reasons.push({ text: `The bundle check couldn't run (${launchR.reason.message}).`, source: 'Launch Safety' });
+    }
+    const severity = worst === 'critical' ? 'critical' : worst === 'high' ? 'high' : worst === 'unknown' ? 'medium' : 'low';
+    const title = worst === 'critical' || worst === 'high'
+      ? `The checks on the coin you sniped found a ${worst} risk: consider selling`
+      : worst === 'unknown' ? 'The checks on the coin you sniped couldn\'t all run' : 'The checks on the coin you sniped found no critical or high risk';
+    await require('../services/myAgents').raise(accountId, [{
+      kind: 'snipe_check', severity, wallet, dedupe: `snipe-check:${token}:${new Date().toISOString().slice(0, 10)}`, title,
+      detail: { reasons, token: { chain: 'solana', token }, sell: `/trade?chain=solana&token=${token}&side=sell#trade-card` },
+    }]);
+    return { severity };
+  })().catch(err => { logger.warn('snipe now: the checks after it failed', { token, error: err.message }); return null; });
+}
+
+module.exports = { checkAfterSnipe, prepare, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };

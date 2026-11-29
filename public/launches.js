@@ -151,6 +151,10 @@
       body.push(el('div', { class: 'small muted' }, `Graduated ${ago(i.at)}`, i.agent_token ? '; it now trades as ' : '', i.agent_token ? el('a', { href: tokenLink(chain, i.agent_token) }, el('code', {}, `${i.agent_token.slice(0, 6)}…`)) : ''));
     }
     body.push(actions(chain, i, kind !== 'near' || i.tradable !== false));
+    // Snipe now (Solana's newest coins): the buy goes before RektBull's checks finish, after a warning the user confirms.
+    if (kind === 'new' && chain === 'solana') {
+      body.push(el('div', {}, el('a', { class: 'btn small-btn', href: `/trade?chain=solana&token=${i.token}&side=buy&snipe=1#trade-card`, title: 'Buy before RektBull\'s checks finish: you confirm a warning first, and the checks\' result comes as an alert' }, 'Snipe now (unchecked)')));
+    }
     return el('li', { class: fresh ? 'live-item fresh' : 'live-item' }, ...body);
   }
 

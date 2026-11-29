@@ -114,6 +114,26 @@ sniper's.
 Placing a copy budget also opens pump.fun's volume account for the user's order address (once, paid by them), since
 copies buy on the curve.
 
+## Snipe now (built 29 November 2026)
+
+"Snipe now" is a buy the user makes **from their own wallet, before RektBull's checks finish**. The owner approved
+it on 28 November 2026: "we can allow manual sniping, before the checks are completed, if the user wants to buy".
+Each of Solana's newest coins on the Launches page's live list has a "Snipe now (unchecked)" button. It opens the
+Trade desk with the buy ready (`snipe=1`). The user's wallet signs it, as every buy on the Trade desk, so no budget
+and no exception are involved.
+
+- **It skips** the risk checks the user chose not to wait for: the token check, the bundle and insider check, and
+  selling straight back (the honeypot check).
+- **It keeps** everything that protects the transaction itself: the per-trade amount, every instruction of
+  Jupiter's route checked, and the simulation, which must deliver at least the minimum.
+- **Nothing is prepared until the user confirms** a plain warning: "Bought before RektBull's checks: no token check,
+  no bundle or insider check, no check that it can be sold back". It goes on to say that most new coins go to zero,
+  many are scams, and some can't be sold at all. That is the Trade desk's usual "I've read these risks" step.
+  The plan lists the skipped checks as not passed, never as passed.
+- **Then the checks run on their own** (`solana.checkAfterSnipe`), and their result comes to the user as an alert,
+  once per coin a day. A critical or high risk says "consider selling" and carries a sell link. A check that couldn't
+  run says so.
+
 ## Routes
 
 | Route | What |
