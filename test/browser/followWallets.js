@@ -81,8 +81,9 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
     await page.fill('#f-label', 'Smart money');
     await page.click('#f-form button[type=submit]');
     await page.waitForFunction(() => /Following\./.test(document.getElementById('f-msg').textContent));
+    // The page says "Following" and then reloads the card, so wait for it.
+    await page.waitForFunction(() => document.getElementById('f-status').textContent === '1 of 5 wallets');
     assert.match(await page.textContent('#f-wallets'), /Smart money \(0x0000…aa01\)/);
-    assert.equal(await page.textContent('#f-status'), '1 of 5 wallets');
     assert.match(await page.textContent('#f-trades li:first-child'), /Smart money bought 1\.23M MEME for 1,500 USDC \(about \$1,500\).*Base · 2 min ago/s);
     assert.equal(await page.getAttribute('#f-trades li:first-child a.primary', 'href'), `/trade?chain=base&token=${MEME}&side=buy#trade-card`);
     assert.equal(await page.getAttribute('#f-trades li:first-child a.btn:not(.primary)', 'href'), `/token?chain=base&token=${MEME}`);

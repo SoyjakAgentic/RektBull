@@ -123,7 +123,8 @@ const SIGNATURE = '5'.repeat(88);
     await page.click('#so-list button:has-text("Cancel")');
     await page.waitForFunction(() => /Cancelled\./.test(document.getElementById('so-msg').textContent), null, { timeout: 15000 });
     assert.deepEqual((await page.evaluate(() => window.signed)).at(-1), [4, 5]);
-    assert.match(await page.textContent('#so-list'), /Cancelled/);
+    // The page says "Cancelled." and then refreshes the list, so wait for it.
+    await page.locator('#so-list', { hasText: 'Cancelled' }).waitFor();
     // A limit buy: its own fields; the buy checks' high risks shown first, then the worst case once the user has read them.
     await page.selectOption('#so-kind', 'limit_buy');
     assert.equal(await page.isVisible('#so-spend-wrap'), true);

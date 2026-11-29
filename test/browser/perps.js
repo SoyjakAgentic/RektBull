@@ -136,8 +136,14 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.match(await fix.textContent(), /RektBull's fee on this fix: 0\.05% of what fills.*your own orders carry 0\.01%/);
     assert.match(await fix.textContent(), /5%, as a typical move couldn't be read/, 'with no candles, the fallback, and it says so');
     const before = sent.length;
+    // After sending, the card checks the positions again (GET /v1/hyperliquid/protect); its result must stay shown.
+    const rechecked = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/hyperliquid/protect' && r.request().method() === 'GET');
     await fix.getByRole('button', { name: 'Review and sign with the trading key' }).click();
-    await page.locator('#protect-msg', { hasText: 'the stop-loss is on the book' }).or(page.locator('#protect-msg', { hasText: 'filled' })).waitFor();
+    const result = page.locator('#protect-msg', { hasText: 'the stop-loss is on the book' }).or(page.locator('#protect-msg', { hasText: 'filled' }));
+    await result.waitFor();
+    await rechecked;
+    await page.waitForTimeout(300); // the page draws the recheck once its body is read
+    assert.equal(await result.count(), 1, 'the fix\'s result is still shown after the recheck');
     const [feeUp, stopOrder] = sent.slice(before);
     assert.deepEqual([feeUp.action.type, feeUp.action.maxFeeRate], ['approveBuilderFee', '0.05%'], 'the wallet approved the proposal fee once');
     assert.deepEqual(stopOrder.action.builder, { b: BUILDER, f: 50 });

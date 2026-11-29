@@ -40,7 +40,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     await page.locator('#subs tr', { hasText: 'Safety Pro, 30 days' }).getByRole('button', { name: 'Buy with points' }).click();
     await page.locator('#spend-msg', { hasText: 'is active until' }).waitFor();
-    assert.match(await page.textContent('#balance'), /15 points/);
+    // The page says "is active until" and then reloads the balance, so wait for it.
+    await page.locator('#balance', { hasText: /(^|\D)15 points/ }).waitFor();
     const { rows } = await db.query("SELECT product FROM passes WHERE account_id = $1", [acct.id]);
     assert.deepEqual(rows.map(r => r.product), ['pro_30d']);
     assert.deepEqual(errors, []);
