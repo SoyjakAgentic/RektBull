@@ -8,6 +8,16 @@
  * Not part of `npm test` (it needs a browser). Exits non-zero on failure.
  */
 const assert = require('node:assert/strict');
+
+/**
+ * Run in the page: what sticks out past the right of the screen, leaving out what scrolls inside its own box
+ * (the top menu scrolls in one line on phones); that box is still checked itself.
+ */
+const sticksOut = () => [...document.querySelectorAll('body *')].filter(e => {
+  if (e.getBoundingClientRect().right <= window.innerWidth + 0.5) return false;
+  for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) if (/auto|scroll|hidden|clip/.test(getComputedStyle(p).overflowX)) return false;
+  return true;
+}).map(e => `${e.tagName.toLowerCase()}${e.id ? '#' + e.id : ''}${e.className ? '.' + String(e.className).replace(/ /g, '.') : ''}`);
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
@@ -344,7 +354,7 @@ Object.assign(process.env, {
     console.log('✔ your data: downloaded as one file; deleting needs DELETE typed, then removes channels and watched wallets, keeping payment records');
 
     await page.setViewportSize({ width: 375, height: 800 });
-    const wide = await page.evaluate(() => [...document.querySelectorAll('body *')].filter(e => e.getBoundingClientRect().right > window.innerWidth + 0.5).map(e => `${e.tagName.toLowerCase()}${e.id ? '#' + e.id : ''}${e.className ? '.' + String(e.className).replace(/ /g, '.') : ''}`));
+    const wide = await page.evaluate(sticksOut);
     assert.deepEqual(wide, [], 'no sideways scroll at phone width');
     await page.screenshot({ path: process.env.SCREENSHOT || '/tmp/rektbull-safety.png', fullPage: true });
     console.log('✔ phone width: no sideways scroll');
@@ -352,13 +362,13 @@ Object.assign(process.env, {
     // The sign-in carries over to /trade in the same tab.
     await page.goto(url + '/trade');
     await page.goto(url + '/safety');
-    await page.locator('#who', { hasText: 'Signed in' }).waitFor();
+    // Its text, not its visibility: at phone width the header shows Account instead of #who.
+    await page.waitForFunction(() => /Signed in/.test(document.getElementById('who')?.textContent || ''));
     console.log('✔ the sign-in carries over between pages');
 
     await page.goto(url + '/privacy');
     await page.getByRole('heading', { name: 'Privacy', level: 1 }).waitFor();
-    const privacyWide = await page.evaluate(() => [...document.querySelectorAll('body *')].filter(e => e.getBoundingClientRect().right > window.innerWidth + 0.5).length);
-    assert.equal(privacyWide, 0, 'the privacy page fits a phone');
+    assert.deepEqual(await page.evaluate(sticksOut), [], 'the privacy page fits a phone');
     console.log('✔ the privacy page reads on a phone');
 
     assert.deepEqual(errors.filter(e => !/Failed to load resource/.test(e)), [], 'no page errors');

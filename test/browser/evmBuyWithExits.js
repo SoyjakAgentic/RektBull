@@ -14,12 +14,14 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-const { standIn, ROUTER_BASE, ROUTER_BSC, AH, BULL } = require('../helpers/memeChain');
-const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+// Set before anything loads src/config/env, which reads process.env once (the helper below does).
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABLED: 'true', SWAP_FEE_WALLET_EVM: '0x' + 'fe'.repeat(20), ZEROEX_API_KEY: 'test',
-  MEME_ORDERS_ENABLED: 'true', MEME_ROUTERS: JSON.stringify({ base: ROUTER_BASE, bsc: ROUTER_BSC }), MEME_ORDERS_EXECUTOR: '0x' + 'e'.repeat(40),
+  MEME_ORDERS_ENABLED: 'true', MEME_ORDERS_EXECUTOR: '0x' + 'e'.repeat(40),
 });
+const { standIn, ROUTER_BASE, ROUTER_BSC, AH, BULL } = require('../helpers/memeChain');
+require('../../src/config/env').memeRouters = { base: ROUTER_BASE, bsc: ROUTER_BSC };
+const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 
 (async () => {
   const db = require('../../src/config/db');
