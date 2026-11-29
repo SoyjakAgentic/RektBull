@@ -125,6 +125,11 @@
     if (q.get('side') === 'buy' && (/^0x[0-9a-fA-F]{40}$/.test(copy) || SOL_MINT.test(copy))) {
       tradeState.copy = { wallet: copy, stop: Number(q.get('stop')) || null, take: Number(q.get('take')) || null, sellWith: q.get('sell_with') !== '0' };
     }
+    // "Snipe now" from the Launches page (Solana): the buy goes before RektBull's checks, after a plain warning to confirm.
+    if (q.get('snipe') === '1' && q.get('chain') === 'solana' && q.get('side') === 'buy') {
+      tradeState.snipe = true;
+      say('trade-msg', 'Snipe now: this buy goes before RektBull\'s checks finish (no token check, no bundle check, no check that it can be sold back). You\'ll be asked to confirm that. The checks run right after, and their result comes to you as an alert.', 'warn');
+    }
     if (q.get('token')) { $('trade-card').scrollIntoView({ block: 'start' }); changed(); }
   }
 
@@ -141,6 +146,7 @@
     chain: $('chain').value, side: $('side').value, base: $('base').value, token: $('token').value.trim(),
     ...(isSell() ? { sell_fraction: Number($('fraction').value) / 100 } : { amount_usd: Number($('amount').value) }),
     ...(tradeState.ack ? { acknowledge_risks: true } : {}),
+    ...(tradeState.snipe && isSolanaChain() && !isSell() ? { snipe: true } : {}),
     ...(exitsAsked() ? { exits: { stop_loss: $('x-stop').checked, take_profit: $('x-take').checked, stop_pct: Number($('x-stop-pct').value), take_pct: Number($('x-take-pct').value),
       ...($('x-stop').checked && $('x-trail').checked ? { trail_pct: Number($('x-stop-pct').value) } : {}),
       ...($('x-stop').checked && tradeState.copy && $('x-copy').checked ? { copy_wallet: tradeState.copy.wallet } : {}) } } : {}),

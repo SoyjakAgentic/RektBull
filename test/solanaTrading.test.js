@@ -234,6 +234,46 @@ test('a buy is refused on the checks, before anything reaches the wallet', async
   await t.test('not a mint, or SOL itself', async t2 => { stage(t2); await refused(buy({ token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' }), 'Solana mint address'); await refused(buy({ token: WSOL }), 'SOL itself'); await refused(buy({ base: 'USDC' }), 'base must be SOL'); });
 });
 
+test('Snipe now: before the risk checks once the user confirms, the transaction still checked and simulated, the checks after as an alert', async t => {
+  // A coin the checks would stop (a critical risk, no route back): a snipe doesn't wait for them.
+  stage(t, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] }, noRouteBack: true });
+  const after = [];
+  const real = solana.checkAfterSnipe;
+  solana.checkAfterSnipe = x => { after.push(x); return Promise.resolve(null); };
+  t.after(() => { solana.checkAfterSnipe = real; });
+  await assert.rejects(buy({ snipe: true }), err => err.needsAcknowledgement && err.risks[0].id === 'unchecked' && /no token check, no bundle or insider check, no check that it can be sold back/.test(err.risks[0].title));
+  assert.equal(after.length, 0, 'nothing runs before the user confirms');
+  const p = await buy({ snipe: true, acknowledgeRisks: true });
+  assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'unchecked', 'route', 'simulation'], 'the transaction is still checked and simulated');
+  const c = p.checks.find(x => x.check === 'unchecked');
+  assert.equal(c.ok, false, 'never shown as passed');
+  assert.match(c.detail, /bought before RektBull's checks, at your request/);
+  assert.deepEqual(after, [{ accountId: 1, wallet: USER, token: PUMP }], 'the skipped checks run after');
+  // Without snipe, the same coin is still stopped.
+  await refused(buy(), 'freeze');
+  // And a snipe still keeps the per-trade amount and the simulation.
+  await t.test('over the per-trade amount', async t2 => { stage(t2, { settings: { max_trade_usd: 0.5 } }); await refused(buy({ snipe: true, acknowledgeRisks: true }), 'over your per-trade amount'); });
+  await t.test('the simulation delivers less than the minimum', async t2 => { stage(t2, { delivered: 1000 }); await refused(buy({ snipe: true, acknowledgeRisks: true }), 'less than its minimum'); });
+});
+
+test('after a snipe, the checks it skipped run and their result is an alert', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate(); // the pool is closed by the file's last test
+  const { rows: [{ id }] } = await db.query(`INSERT INTO accounts (wallet, solana_wallet) VALUES ('0x${'cd'.repeat(20)}', $1) RETURNING id`, [USER]);
+  stage(t, { risk: { verdict: 'high', flags: [{ severity: 'high', title: 'Its top wallet holds 40%', source: 'Solana RPC' }] } });
+  assert.deepEqual(await solana.checkAfterSnipe({ accountId: id, wallet: USER, token: PUMP }), { severity: 'high' });
+  const { rows: [a] } = await db.query(`SELECT kind, severity, title, detail FROM monitor_alerts WHERE account_id = $1`, [id]);
+  assert.deepEqual([a.kind, a.severity], ['snipe_check', 'high']);
+  assert.match(a.title, /found a high risk: consider selling/);
+  assert.match(a.detail.reasons[0].text, /Its top wallet holds 40%/);
+  assert.equal(a.detail.reasons[0].source, 'Solana RPC', 'each reason names its source');
+  assert.match(a.detail.sell, /side=sell/);
+  // Once a coin a day.
+  await solana.checkAfterSnipe({ accountId: id, wallet: USER, token: PUMP });
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM monitor_alerts WHERE account_id = $1', [id])).rows[0].n, 1);
+});
+
 test('a sale: Jupiter\'s minimum, less 1% of it to the fee wallet, from the sale itself', async t => {
   const st = stage(t, { held: 353134691175 });
   const p = await solana.prepare({ accountId: 1, wallet: USER, side: 'sell', token: PUMP, sellFraction: 1 });
