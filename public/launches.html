@@ -71,6 +71,42 @@
       <details class="small"><summary>What it checked and bought lately</summary><div class="tablewrap"><table class="rank"><thead><tr><th>Coin</th><th>Checked</th><th>Result</th><th class="num">Market cap at graduation</th></tr></thead><tbody id="sn-recent"></tbody></table></div></details>
     </section>
 
+    <section class="card" id="evm-budgets">
+      <h2>Graduation sniper and automatic copies <span class="tag">BNB Chain and Base</span></h2>
+      <p class="small">The same on BNB Chain and Base, with a budget you open in RektBull's Meme Budgets contract. The sniper buys four.meme coins the moment they graduate to PancakeSwap (BNB Chain, in WBNB), and Virtuals coins the moment they graduate to Uniswap (Base, in VIRTUAL). A copy budget buys what the wallets you follow buy there: four.meme coins on BNB Chain, Clanker coins (in WETH) and Virtuals coins (in VIRTUAL) on Base. <strong>It only buys coins that passed RektBull's checks</strong> (the token check, the bundle and insider check). That rule is RektBull's service, not the contract.</p>
+      <p class="small muted">Few coins graduate on these chains (about one four.meme coin a day when this was built), so most buys here are copies.</p>
+      <p id="eb-off" class="msg warn" hidden></p>
+      <div id="eb-mine" class="stack" hidden></div>
+      <div id="eb-form" hidden>
+        <h3>Your budget</h3>
+        <div class="row">
+          <label>Chain<select id="eb-chain"><option value="bsc">BNB Chain</option><option value="base">Base</option></select></label>
+          <label>For<select id="eb-kind"><option value="snipe">The graduation sniper</option><option value="copy">Copying wallets I follow</option></select></label>
+          <label>In<select id="eb-quote"></select></label>
+          <label>Each buy<input id="eb-buy" type="number" min="0" step="any"></label>
+          <label>At most a day<input id="eb-day" type="number" min="0" step="any"></label>
+          <label>Buys a day<input id="eb-buys" type="number" min="1" max="32" step="1"></label>
+          <label>In all<input id="eb-total" type="number" min="0" step="any"></label>
+          <label>For (days)<input id="eb-days" type="number" min="1" max="30" step="1"></label>
+          <label>Never above a market cap of<input id="eb-ceiling" type="number" min="0" step="any"></label>
+        </div>
+        <p id="eb-note" class="small muted"></p>
+        <h3>Exits</h3>
+        <div class="row">
+          <label>Sell at (× what it cost)<input id="eb-tp" type="number" min="1.01" step="0.1"></label>
+          <label>Or after (hours; blank for no limit)<input id="eb-hold" type="number" min="0.1" step="1"></label>
+          <label>Never sell for less than: down (%)<select id="eb-loss"><option value="50">50% (recommended)</option><option value="30">30%</option><option value="70">70%</option><option value="100">Any price</option></select></label>
+        </div>
+        <p id="eb-any" class="msg warn small" hidden>"Any price" means exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.</p>
+        <p id="eb-worst" class="notice small" role="note"></p>
+        <p id="eb-pads" class="small muted"></p>
+        <p class="small muted">The contract enforces your limits even if RektBull were hacked: the amounts, the ceiling, buying only the launchpads' own coins on their own exchanges, the coins only to your own hold, and no sale below your floor. When to sell is RektBull's service, never below that floor; you can change the exits at any time without signing. You can withdraw any coin to your wallet, and cancel the budget, at any time.</p>
+        <div class="row"><button class="btn primary" id="eb-place" type="button">Review and open the budget</button></div>
+      </div>
+      <p id="eb-msg" class="msg"></p>
+      <details class="small"><summary>What it checked and bought lately</summary><div class="tablewrap"><table class="rank"><thead><tr><th>Coin</th><th>Checked</th><th>Result</th><th class="num">Market cap at graduation</th></tr></thead><tbody id="eb-recent"></tbody></table></div></details>
+    </section>
+
     <section class="card" id="picks-card">
       <h2>AI picks <span class="tag">Free</span></h2>
       <p id="p-about" class="small"></p>
@@ -171,6 +207,7 @@
   <script src="/common.js"></script>
   <script src="/launches.js"></script>
   <script src="/sniper.js"></script>
+  <script src="/evm-budgets.js"></script>
   <script src="/memes.js"></script>
   <script src="/follow.js"></script>
   <script src="/top-wallets.js"></script>

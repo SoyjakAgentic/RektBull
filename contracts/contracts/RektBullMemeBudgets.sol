@@ -360,8 +360,13 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     // ── The executor's buys and sales ─────────────────────────────────────
 
     /// @notice The budget's executor buys `token` on `venue` with `amountIn` of the owner's quote asset (the fee
-    ///         included), at least `minOut` of it to the owner's hold, within every limit of the budget.
-    function buy(uint256 id, address token, uint8 venue, uint256 amountIn, uint256 minOut) external nonReentrant {
+    ///         included), at least `minOut` of it to the owner's hold, within every limit of the budget. Returns the
+    ///         coins delivered (so the service can price a buy by simulating it).
+    function buy(uint256 id, address token, uint8 venue, uint256 amountIn, uint256 minOut)
+        external
+        nonReentrant
+        returns (uint256 delivered)
+    {
         Budget storage b = budgets[id];
         if (b.owner == address(0)) revert BadBudget();
         if (msg.sender != b.executor) revert NotExecutor();
@@ -404,7 +409,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         if (refund > 0) IERC20(quote).safeTransfer(owner, refund);
         uint256 paid = amountIn - refund;
 
-        uint256 delivered = IERC20(token).balanceOf(hold) - heldBefore;
+        delivered = IERC20(token).balanceOf(hold) - heldBefore;
         if (delivered == 0 || delivered < minOut) revert BelowMinimum(delivered, minOut);
         // The price ceiling, on what was paid and delivered: paid / delivered * supply <= maxMcap.
         if (paid * supply > b.maxMcap * delivered) revert AboveMcap();
@@ -427,7 +432,12 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     /// @notice The position's executor sells `amount` of the owner's `token` from their hold on `venue`, for the
     ///         quote asset to the owner only (at least `minOut`, after the fee), and never for less than those coins'
     ///         cost less the budget's maxLossBps. The budget may be cancelled or expired: positions still sell.
-    function sell(address owner, address token, uint8 venue, uint256 amount, uint256 minOut) external nonReentrant {
+    ///         Returns what reached the owner.
+    function sell(address owner, address token, uint8 venue, uint256 amount, uint256 minOut)
+        external
+        nonReentrant
+        returns (uint256 delivered)
+    {
         Position storage p = positions[owner][token];
         if (p.budgetId == 0) revert OverPosition();
         if (msg.sender != p.executor) revert NotExecutor();
@@ -455,7 +465,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         uint256 out = IERC20(quote).balanceOf(address(this)) - quoteBefore;
         uint256 fee = out * FEE_BPS / 10_000;
         if (fee > 0) IERC20(quote).safeTransfer(FEE_WALLET, fee);
-        uint256 delivered = out - fee;
+        delivered = out - fee;
         uint256 ownerBefore = IERC20(quote).balanceOf(owner);
         if (delivered > 0) IERC20(quote).safeTransfer(owner, delivered);
         delivered = IERC20(quote).balanceOf(owner) - ownerBefore;

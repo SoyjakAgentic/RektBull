@@ -99,6 +99,16 @@ const env = {
   memeOrdersEnabled: process.env.MEME_ORDERS_ENABLED === 'true',
   memeRouters: (() => { try { return JSON.parse(process.env.MEME_ROUTERS || '{}'); } catch { return {}; } })(),
   memeOrdersExecutor: (process.env.MEME_ORDERS_EXECUTOR || '').trim().toLowerCase(),
+  // Budgets on BNB Chain and Base (src/trade/memeBudgets.js, docs/BUDGET_ORDERS.md "BNB Chain and Base"): the graduation
+  // sniper and automatic copy buys within limits RektBull's Meme Budgets contract enforces. Off until it's audited and
+  // deployed. MEME_BUDGETS is JSON, chain to contract address. Its executor is its own key (KMS, secp256k1), not the
+  // Meme Router's, so their nonces never meet; the PUBLIC address is what users' budgets name. The sniper's other
+  // settings (SNIPER_CHECK_AT_PCT and the rest) are shared with Solana's.
+  memeBudgetsEnabled: process.env.MEME_BUDGETS_ENABLED === 'true',
+  memeBudgets: (() => { try { return JSON.parse(process.env.MEME_BUDGETS || '{}'); } catch { return {}; } })(),
+  memeBudgetsExecutor: (process.env.MEME_BUDGETS_EXECUTOR || '').trim().toLowerCase(),
+  kmsMemeBudgetExecutorKeyVersion: process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION || '',
+  sniperMinPoolUsd: Number(process.env.SNIPER_MIN_POOL_USD || 3000), // a graduated coin's pool, in dollars of its quote asset, at least
   // Their triggers over WebSocket (src/trade/memeStream.js): the provider's WebSocket URL per chain. The key is in
   // the URL, so these are secrets (the environment's secret settings, never the repo or chat). Off until set and
   // switched on in the admin panel.
