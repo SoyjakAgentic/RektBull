@@ -3,8 +3,20 @@ const env = require('./env');
 
 let pool = null;
 
+/**
+ * A route that needs the database on a server without one: a plain refusal (503, its message shown as is by
+ * app.errorHandler), not a crash reported as "Something went wrong on our side".
+ */
+class NoDatabaseError extends Error {
+  constructor() {
+    super('This needs RektBull\'s database, which isn\'t set up on this server (DATABASE_URL).');
+    this.status = 503;
+    this.isNoDatabase = true;
+  }
+}
+
 function getPool() {
-  if (!env.databaseUrl) throw new Error('DATABASE_URL is not set');
+  if (!env.databaseUrl) throw new NoDatabaseError();
   if (!pool) pool = new Pool({ connectionString: env.databaseUrl, max: 10 });
   return pool;
 }
@@ -27,4 +39,4 @@ async function tx(fn) {
   }
 }
 
-module.exports = { query, tx, getPool };
+module.exports = { query, tx, getPool, NoDatabaseError };

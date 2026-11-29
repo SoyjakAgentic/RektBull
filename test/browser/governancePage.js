@@ -97,8 +97,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await first.getByRole('button', { name: /What it would change/ }).click();
     await first.locator('.report', { hasText: 'It sends 500,000 USDC to the grants multisig' }).waitFor();
     assert.equal(await first.locator('.report strong').textContent(), '500,000 USDC', 'Markdown shown as text, safely');
-    assert.match(await first.textContent(), /Paid with 1 free point/);
-    console.log('✔ a summary of the proposal\'s own text, paid with a point');
+    assert.match(await first.textContent(), /Paid with 5 free points/);
+    console.log('✔ a summary of the proposal\'s own text, paid with 5 points');
 
     await first.getByLabel('For').check();
     await first.getByRole('button', { name: 'Sign my vote' }).click();

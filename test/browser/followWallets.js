@@ -2,16 +2,19 @@
  * Drives the Launches desk's "Wallets you follow" card in a real browser
  * (Playwright's Chromium), with the wallet tracker as a stand-in: signed out,
  * following a wallet, its trades with a checked buy, a new trade marked as it
- * arrives 10 seconds later, the free limit, stopping, and phone width.
+ * arrives 10 seconds later, the free limit, stopping, and phone width. The page's
+ * other cards (the sniper, the AI picks, the top wallets) read the database, so it
+ * needs one; their live feeds and prices are stand-ins:
  *
- *   node test/browser/followWallets.js
+ *   TEST_DATABASE_URL=postgres://… node test/browser/followWallets.js
  *
  * Not part of `npm test` (it needs a browser). Exits non-zero on failure.
  */
 const assert = require('node:assert/strict');
 
-process.env.JWT_SECRET = 'test';
-require('../../src/config/env').databaseUrl = '';
+const DB = process.env.TEST_DATABASE_URL;
+if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 const ago = s => new Date(Date.now() - s * 1000).toISOString();
 const W = addr(0xaa01), MEME = addr(0xee05), USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -41,6 +44,11 @@ wt.unfollow = async (_id, id) => { followed.splice(Number(id) - 1, 1); return wt
 wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { usd: b.usd, stop_pct: b.stop_pct, take_pct: b.take_pct, sell_with: b.sell_with } : null; return wt.list(); };
 
 (async () => {
+  const db = require('../../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../../src/config/migrate').migrate();
+  // The sniper's and the top wallets' dollar figures: a stand-in SOL price, so nothing reaches DefiLlama.
+  require('../../src/providers/prices').usdPrice = async () => 150;
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;
