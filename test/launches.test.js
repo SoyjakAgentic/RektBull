@@ -72,7 +72,9 @@ test('a buy of a young token gets the bundle check; an established one doesn\'t'
     result = { verdict: 'no_bundle_found', summary: 'No bundle.', groups: [], sources: [], flags: [] };
     r = await launches.forTrade({ chain: 'base', token: T(6) });
     assert.deepEqual([r.young, r.risk], [true, 'ok']);
-    assert.deepEqual(await launches.forTrade({ chain: 'polygon', token: T(7) }), { young: false, risk: 'ok', detail: 'not checked on this chain' });
+    // Every chain the bundle check reads gets it, not only the launch feed's (Polygon has no feed).
+    assert.deepEqual([(await launches.forTrade({ chain: 'polygon', token: T(7) })).young, checks > 0], [true, true]);
+    assert.deepEqual(await launches.forTrade({ chain: 'elysium', token: T(8) }), { young: false, risk: 'ok', detail: 'not checked on this chain' });
 
     const discover = require('../src/services/discover');
     const realFlags = discover.flags;

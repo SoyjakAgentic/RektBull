@@ -134,7 +134,7 @@ async function identify(query) {
   if (query.kind === 'solana') return cached(`home:id:sol:${query.address}`, 86400, () => identifySolana(query.address));
   const address = query.address;
   return cached(`home:id:${address}`, 86400, async () => {
-    const chains = Object.keys(EVM);
+    const chains = require('../providers/chains').WALLET_EVM;
     const reads = await Promise.allSettled(chains.map(c => module.exports.readChain(c, address)));
     const found = []; const notRead = [];
     reads.forEach((r, i) => (r.status === 'fulfilled' ? found.push(r.value) : notRead.push({ chain: chains[i], reason: r.reason.message })));

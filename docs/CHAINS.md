@@ -1,0 +1,53 @@
+# Trade desk chains: chosen by measured volume
+
+The Trade desk trades through 0x's Swap API (AllowanceHolder) on every EVM chain it offers, with the same checks and
+the same 1% fee (`SWAP_FEE_BPS`) on each: the token check, the bundle check for young tokens, the tax limit, the
+sale straight back, and the wallet signs every trade. Code: `src/trade/chains.js` (each chain's AllowanceHolder and
+bases), `src/providers/chains.js` (what token checks read), `src/trade/fees.js` (protected sending),
+`public/common.js` (`ADDABLE`, offered to a wallet that doesn't know the chain).
+
+## How the chains were chosen (30 November 2026)
+
+1. **0x's Swap API v2 chains** (docs.0x.org, supported chains): 23 EVM chains.
+2. **Measured volume:** each chain's DEX volume over 30 days, from DefiLlama (`/overview/dexs/{chain}`), counting
+   swaps only. Taken out: Polymarket on Polygon (prediction markets, not swaps), and on HyperEVM Hyperliquid's own
+   order book and Unit (HyperCore, not the EVM chain) and its prediction markets.
+3. **0x's AllowanceHolder checked onchain** on each: the code at `0x0000000000001ff3684f28c67538d4d072c22734`
+   has the same keccak hash as on Base (`0x99f5e8ed…`), including where 0x's contracts page lists no address
+   (Robinhood Chain, HyperEVM, Arc).
+4. **Every base read onchain** (symbol and decimals), with the addresses from Relay's chain list and DexScreener's
+   deepest pairs.
+
+| Chain | 30-day swap volume | GoPlus | Explorer (verified source) | Added |
+|---|---|---|---|---|
+| Robinhood Chain (4663) | about $17.4B | yes | Etherscan (key) | yes |
+| Polygon (137) | about $2.9B | yes | Etherscan (key), Blockscout | yes |
+| HyperEVM (999) | about $2.8B | **no** | Etherscan (key) | yes |
+| Avalanche (43114) | about $1.9B | yes | Etherscan (key) | yes |
+| Monad (143) | about $1.0B | yes | Etherscan (key) | yes |
+| Elysium (99901) | about $0.75B (a third launchpads) | no | none | **not yet** |
+| Arc (5042) | about $0.58B | yes | Etherscan (key) | yes |
+| Optimism (10) | about $0.55B | yes | Etherscan (key), Blockscout | yes |
+| Unichain (130) | about $0.44B | yes | Etherscan (key), Blockscout | yes |
+
+Below $0.4B a month (Ink, Plasma, Mantle, Sonic, Berachain, Linea, Scroll, World Chain, Abstract, Tempo): not added.
+**Elysium** is held back: neither GoPlus nor an explorer RektBull reads covers it, so its token check would be
+the 0x sale test alone. It's worth adding once one of them does.
+
+## What's different per chain
+
+- **Bases.** Robinhood Chain's dollar is Paxos's USDG (no USDC there yet). Arc's native coin is USDC, which also
+  pays the gas: trades use its ERC-20 side, `0x3600…0000`, with 6 decimals. HyperEVM and Monad offer USDT0.
+- **Token checks.** HyperEVM has no GoPlus: its check is the 0x sale test, the explorer's verified source and the
+  contract read over RPC; a token whose sale couldn't be tested is refused, as everywhere. Elsewhere GoPlus answers
+  too. The explorer reads need `ETHERSCAN_API_KEY` (Unichain, Polygon and Optimism also have a public Blockscout).
+- **Young tokens.** The bundle check runs on every chain it can read (`launchSafety`), not only the four with a
+  launch feed: a young token on these chains is checked before a buy too.
+- **Protected sending.** Optimism and Unichain (OP Stack) and Robinhood Chain (Arbitrum's stack) have no public
+  mempool. On Polygon, Avalanche, Monad, HyperEVM and Arc RektBull hasn't reviewed a private network yet, and the
+  page says so. Robinhood Chain orders by arrival, like Arbitrum, so no priority fee is offered there.
+- **Wallet-wide scans stay where they were.** The new chains are `tradeOnly`: the free checkup, portfolio,
+  approvals and claims keep reading Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain (`WALLET_EVM`), so the
+  free data plans aren't spent on eight more chains per scan.
+- **Orders and automatic trading** (the Meme Router, the Trade Router, budgets) stay on the chains their audited
+  contracts are deployed for; these chains are approve-each trading only.

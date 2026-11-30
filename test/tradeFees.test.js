@@ -49,7 +49,8 @@ test('protected sending', async t => {
     asked = [];
     assert.match((await fees.suggest('ethereum', 'standard')).none, /wallet chooses/);
     assert.match((await fees.suggest('arbitrum', 'fastest')).none, /Arbitrum orders transactions as they arrive/);
-    assert.equal(asked.length, 0, 'nothing read for either');
+    assert.match((await fees.suggest('robinhood', 'fast')).none, /Robinhood Chain orders transactions as they arrive/, 'Arbitrum\'s stack: the same');
+    assert.equal(asked.length, 0, 'nothing read for any of them');
     await assert.rejects(fees.suggest('base', 'warp'), e => e.status === 400 && /standard, fast, fastest/.test(e.message));
   });
 

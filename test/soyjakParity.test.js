@@ -76,7 +76,7 @@ test('Soyjak swap checks, on RektBull', { skip: !DB && 'set TEST_DATABASE_URL' }
     env.tradingEnabled = false;
     await assert.rejects(buy(), /switched off/);
     env.tradingEnabled = true;
-    await assert.rejects(buy({ chain: 'robinhood' }), /trading is available on: base/);
+    await assert.rejects(buy({ chain: 'elysium' }), /trading is available on: base/);
     await assert.rejects(buy({ side: 'hold' }), /side must be/);
     await assert.rejects(buy({ token: 'nope' }), /contract address/);
     await assert.rejects(buy({ base: 'DOGE' }), /base must be one of/);

@@ -75,18 +75,45 @@ test('a buy must be large enough that its fee covers the gas RektBull pays', asy
   }
 });
 
-test('trades the user signs are offered on Base, Ethereum, Arbitrum and BNB Chain', () => {
+test('trades the user signs are offered on twelve chains, the eight added by measured volume (docs/CHAINS.md)', () => {
   const { TRADE_CHAINS, tradeChain, NATIVE } = require('../src/trade/chains');
-  assert.deepEqual(Object.fromEntries(Object.entries(TRADE_CHAINS).map(([k, c]) => [k, c.chainId])), { base: 8453, ethereum: 1, arbitrum: 42161, bsc: 56 });
-  for (const c of Object.values(TRADE_CHAINS)) {
+  const { EVM, WALLET_EVM } = require('../src/providers/chains');
+  const { PROTECTED } = require('../src/trade/fees');
+  assert.deepEqual(Object.fromEntries(Object.entries(TRADE_CHAINS).map(([k, c]) => [k, c.chainId])), {
+    base: 8453, ethereum: 1, arbitrum: 42161, bsc: 56,
+    robinhood: 4663, polygon: 137, hyperevm: 999, avalanche: 43114, monad: 143, arc: 5042, optimism: 10, unichain: 130,
+  });
+  const BASES = {
+    base: ['USDC', 'ETH', 'WETH'], ethereum: ['USDC', 'ETH', 'WETH'], arbitrum: ['USDC', 'ETH', 'WETH'], bsc: ['USDT', 'USDC', 'BNB', 'WBNB'],
+    robinhood: ['USDG', 'ETH', 'WETH'], polygon: ['USDC', 'USDT', 'POL', 'WPOL'], hyperevm: ['USDC', 'USDT0', 'HYPE', 'WHYPE'],
+    avalanche: ['USDC', 'USDT', 'AVAX', 'WAVAX'], monad: ['USDC', 'USDT0', 'MON', 'WMON'], arc: ['USDC'],
+    optimism: ['USDC', 'USDT', 'ETH', 'WETH'], unichain: ['USDC', 'ETH', 'WETH'],
+  };
+  const common = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'common.js'), 'utf8');
+  for (const [key, c] of Object.entries(TRADE_CHAINS)) {
+    // The same AllowanceHolder on every chain (its code compared with Base's onchain, 30 November 2026).
     assert.equal(c.allowanceHolder, '0x0000000000001ff3684f28c67538d4d072c22734', `${c.label}: 0x's AllowanceHolder only`);
-    assert.deepEqual(Object.keys(c.bases), c.chainId === 56 ? ['USDT', 'USDC', 'BNB', 'WBNB'] : ['USDC', 'ETH', 'WETH']);
+    assert.deepEqual(Object.keys(c.bases), BASES[key], c.label);
+    assert.ok(c.bases[c.defaultBase], `${c.label}: its default base is one of its bases`);
+    for (const b of Object.values(c.bases)) assert.ok(b.usd === 1 || /^coingecko:/.test(b.priceId), `${c.label}: every base is priced`);
+    // Everything a trade needs: the token check reads the chain, the protected-sending card has a note, and a
+    // wallet that doesn't know the chain is offered it (Base, Ethereum and Arbitrum every wallet has).
+    assert.equal(EVM[key]?.chainId, c.chainId, `${c.label}: read for token checks`);
+    assert.ok(EVM[key].publicRpc && EVM[key].probe && EVM[key].dexscreener, `${c.label}: RPC, sell-test probe and DexScreener`);
+    assert.ok(PROTECTED[key], `${c.label}: a protected-sending note`);
+    if (!['base', 'ethereum', 'arbitrum'].includes(key)) assert.ok(common.includes(`'0x${c.chainId.toString(16)}': { chainId: '0x${c.chainId.toString(16)}'`), `${c.label}: the page can add it to a wallet`);
   }
+  // The wallet-wide scans (checkup, portfolio, approvals, claims) stay on the six chains they read before.
+  assert.deepEqual(WALLET_EVM, ['ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bsc']);
+  // HyperEVM isn't covered by GoPlus: its check is the 0x sell test, the explorer and RPC.
+  assert.equal(EVM.hyperevm.goplus, undefined);
+  // Arc's native coin is USDC: trades use its ERC-20 side, with 6 decimals.
+  assert.deepEqual([tradeChain('arc').bases.USDC.address, tradeChain('arc').bases.USDC.decimals], ['0x3600000000000000000000000000000000000000', 6]);
   assert.equal(tradeChain('Arbitrum').bases.USDC.address, '0xaf88d065e77c8cc2239327c5edb3a432268e5831');
   // BNB Chain's stablecoins use 18 decimals, unlike USDC elsewhere (read onchain, 11 November 2026).
   const bsc = tradeChain('bsc');
   assert.deepEqual([bsc.label, bsc.defaultBase, bsc.bases.USDT.decimals, bsc.bases.USDC.decimals, bsc.bases.BNB.address, bsc.bases.BNB.priceId], ['BNB Chain', 'USDT', 18, 18, NATIVE, 'coingecko:binancecoin']);
-  assert.throws(() => tradeChain('polygon'), /base, ethereum, arbitrum, bsc/);
+  assert.throws(() => tradeChain('elysium'), /base, ethereum, arbitrum, bsc, robinhood/);
 });
 
 const DB = process.env.TEST_DATABASE_URL;

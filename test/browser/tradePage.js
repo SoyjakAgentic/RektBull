@@ -126,6 +126,19 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     console.log('✔ BNB Chain: USDT, USDC, BNB and WBNB; a wallet without the chain is asked to add it; approve then swap');
 
+    // Monad, one of the chains added by measured volume (docs/CHAINS.md): its own bases, the same checked plan,
+    // and a protected-sending note that says what RektBull hasn't reviewed. Then back to BNB Chain for the presets.
+    await page.selectOption('#chain', 'monad');
+    assert.deepEqual(await page.$$eval('#base option', o => o.map(x => x.textContent)), ['USDC', 'USDT0', 'MON', 'WMON']);
+    await page.selectOption('#base', 'USDC');
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a.* with USDC on Monad/ }).waitFor();
+    await page.locator('#p-note', { hasText: 'hasn\'t reviewed a private network for Monad' }).waitFor();
+    assert.equal(sent.length, 4, 'nothing sent by looking');
+    await page.selectOption('#chain', 'bsc');
+    await page.selectOption('#base', 'USDT');
+    await page.locator('#plan', { hasText: /with USDT on BNB Chain/ }).waitFor();
+    console.log('✔ Monad: USDC, USDT0, MON and WMON; the checked plan; what protected sending there is and isn\'t');
+
     // A preset is one click too: the amount is set and the trade goes to the wallet on the preview just shown.
     await page.locator('#presets button', { hasText: 'Buy $50' }).click();
     await sentNow(6);
