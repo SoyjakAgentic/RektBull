@@ -195,6 +195,11 @@ function adminList(req) {
     note: env.geoCountryHeader
       ? `The country is read from the ${env.geoCountryHeader} header${env.geoSubdivisionHeader ? `, the region from ${env.geoSubdivisionHeader}` : ' (no region header is set, so a list naming regions of a country blocks that whole country)'}, set by the load balancer.`
       : 'GEO_COUNTRY_HEADER isn\'t set, so RektBull can\'t tell anyone\'s country: every venue with blocks is blocked for everyone. Set the load balancer to add a country header first (docs/ADMIN.md).',
+    // A proxy's header (Cloudflare's) can be trusted only when nothing reaches the app without going through it.
+    // Google's load balancer is the exception: Cloud Run's ingress setting keeps everything else out there.
+    warning: env.geoCountryHeader && !env.originSecret && !/^x-client-geo-/i.test(env.geoCountryHeader)
+      ? `ORIGIN_SECRET isn't set: anyone who finds the service's own run.app address can send their own ${env.geoCountryHeader} there and get past the blocks. Set the origin lock (docs/ADMIN.md, "Cloudflare in front").`
+      : null,
     venues: Object.entries(VENUES).map(([id, v]) => {
       const changed = Array.isArray(settings.get(key(id))?.countries);
       const d = defaultOf(id);

@@ -5,10 +5,10 @@
 #     --substitutions=_REGION=us-central1
 #
 # Separate from backend/cloudbuild.yaml: it changes only when Slither is
-# upgraded, and the API's build passes its address as _ANALYZER_URL.
+# upgraded, and ANALYZER_URL is set on the worker, which runs the audits.
 #
 # --no-allow-unauthenticated: only accounts granted roles/run.invoker on it
-# (the API's) can call it. --ingress=all because the API reaches it at its
+# (the worker's) can call it. --ingress=all because the worker reaches it at its
 # run.app address, outside the VPC connector (private-ranges-only egress).
 # --concurrency=1: one analysis per instance, with its 4GiB to itself.
 # --min-instances=0: nothing is paid between audits; the first call after a

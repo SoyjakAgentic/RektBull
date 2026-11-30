@@ -234,8 +234,8 @@ land where you can't reach them.
 |---|---|---|
 | `rektbull-database-url` | Postgres URL with `sslmode=require` | api, worker |
 | `rektbull-jwt-secret` | `openssl rand -hex 32` | api, worker |
-| `rektbull-anthropic-api-key` | Anthropic key | api |
-| `rektbull-cdp-api-key-id`, `rektbull-cdp-api-key-secret` | CDP key | api |
+| `rektbull-anthropic-api-key` | Anthropic key | api, worker (the digest, meme picks, forecasts and contract audits run there) |
+| `rektbull-cdp-api-key-id`, `rektbull-cdp-api-key-secret` | CDP key | api, worker (it settles an x402-paid audit once it succeeds) |
 | `rektbull-etherscan-api-key` | Etherscan key | api, worker |
 | `rektbull-blockscout-api-key` | Blockscout key | api, worker |
 | `rektbull-zeroex-api-key` | 0x key | api |
@@ -259,7 +259,7 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `PUBLIC_URL`, `SIWE_URI` | ✔ | ✔ | `https://rektbull.com` |
 | `SIWE_DOMAIN` | ✔ | | `rektbull.com` |
 | `OPERATOR_NAME`, `PRIVACY_CONTACT` | ✔ | | The person or company responsible; an address someone reads |
-| `ANALYZER_URL` | ✔ | | The contract analyzer's `run.app` address (DEPLOY.md, "The contract analyzer"). Unset, contract audits are refused and not charged |
+| `ANALYZER_URL` | | ✔ | The contract analyzer's `run.app` address (DEPLOY.md, "The contract analyzer"), on the worker: it runs the audits. Unset, every audit fails and is given back |
 | `INDEXNOW_KEY` | ✔ | | Optional: a random 32-character hex string (`openssl rand -hex 16`). Tells Bing, which feeds ChatGPT's and Copilot's search, when a digest is published |
 | `SAME_AS` | ✔ | | Optional: RektBull's official profile URLs, comma-separated (e.g. the X account), once they exist. Ties the brand together for search and AI answers |
 | `OPERATOR_POSTAL_ADDRESS` | ✔ | ✔ | A postal address for the newsletter's footer (a PO box is fine); without it no newsletter is sent |

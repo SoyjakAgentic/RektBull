@@ -1,7 +1,9 @@
 /**
- * The contract audit's PDF report, against a real Postgres: an audit paid
- * from credits ($99) is kept by its run id, and its PDF downloads from the
- * link in the result; an audit refused (the analyzer down) is not charged and
+ * The contract audit, against a real Postgres: it's charged and queued by the
+ * web service (202 and the run's id), run on the worker
+ * (payments/backgroundRuns.js), and read back at GET /v1/runs/:id. An audit
+ * paid from credits ($99) is kept by its run id, and its PDF downloads from the
+ * link in the result; an audit that fails (the analyzer down) is given back and
  * has no report; an unknown or malformed id has none. With the explorer,
  * Claude and the analyzer as stand-ins. Runs only when TEST_DATABASE_URL is set.
  */
@@ -35,24 +37,46 @@ test('contract audit: $99 from credits, the PDF report by its run id', { skip: !
   const token = require('../src/auth/siwe').issueToken(acct);
   await require('../src/payments/credits').add(acct.id, 15000, 'adjustment', 'test:topup');
   const post = body => fetch(base + '/v1/contracts/audit', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const poll = (id, who = token) => fetch(`${base}/v1/runs/${id}`, { headers: who ? { authorization: `Bearer ${who}` } : {} });
+  const bg = require('../src/payments/backgroundRuns');
+  const balance = () => require('../src/payments/credits').balance(acct.id);
 
-  /* ── the analyzer down: refused, not charged, no report ── */
+  /* ── the analyzer down: charged and queued, then given back on the worker, no report ── */
   analyzerUp = false;
   let r = await post({ chain: 'base', address: CONTRACT });
-  assert.equal(r.status, 503);
-  assert.equal(await require('../src/payments/credits').balance(acct.id), 15000, 'not charged');
+  assert.equal(r.status, 202, 'answered at once: it runs on the worker');
+  const queued = await r.json();
+  assert.deepEqual([queued.run.status, queued.run.poll, queued.run.paid_with, queued.run.price_cents], ['queued', `/v1/runs/${queued.run.id}`, 'credits', 9900]);
+  assert.equal(await balance(), 5100, 'charged while it waits');
+  assert.equal((await (await poll(queued.run.id)).json()).status, 'queued');
+  await bg.tick();
+  const down = await (await poll(queued.run.id)).json();
+  assert.equal(down.status, 'failed');
+  assert.match(down.error.message, /analyzer couldn't be reached.*you weren't charged/);
+  assert.equal(down.given_back, true);
+  assert.equal(await balance(), 15000, 'given back');
+  await bg.tick();
+  assert.equal(await balance(), 15000, 'given back once');
   assert.equal((await db.query('SELECT count(*)::int AS n FROM audit_reports')).rows[0].n, 0);
-  const { rows: [failed] } = await db.query(`SELECT id FROM runs WHERE product = 'contract_audit' AND status = 'failed'`);
-  assert.equal((await fetch(`${base}/v1/contracts/audit/${failed.id}/report.pdf`)).status, 404);
+  assert.equal((await fetch(`${base}/v1/contracts/audit/${queued.run.id}/report.pdf`)).status, 404);
 
-  /* ── a paid audit: $99 from credits, its report by run id ── */
+  /* ── a paid audit: $99 from credits, read back once the worker ran it, its report by run id ── */
   analyzerUp = true;
   r = await post({ chain: 'base', address: CONTRACT });
-  assert.equal(r.status, 200);
-  const out = await r.json();
+  assert.equal(r.status, 202);
+  const started = await r.json();
+  assert.equal(await balance(), 5100);
+  // Only its own account reads it.
+  const other = require('../src/auth/siwe').issueToken((await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', ['0x' + 'cd'.repeat(20)])).rows[0]);
+  assert.equal((await poll(started.run.id, other)).status, 404);
+  assert.equal((await poll(started.run.id, null)).status, 404);
+  await bg.tick();
+  const out = await (await poll(started.run.id)).json();
+  assert.equal(out.status, 'succeeded');
   assert.equal(out.run.paid_with, 'credits');
   assert.equal(out.run.price_cents, 9900);
-  assert.equal(await require('../src/payments/credits').balance(acct.id), 5100);
+  assert.equal(out.summary.written_by, 'claude-opus-5-5');
+  assert.equal(await balance(), 5100);
   assert.equal(out.report_pdf, `/v1/contracts/audit/${out.run.id}/report.pdf`);
 
   const pdf = await fetch(base + out.report_pdf);

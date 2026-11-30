@@ -172,8 +172,10 @@ Each change needs a reason and is logged (`regions:<venue>`).
     `X-Client-Geo-Subdivision: {client_region_subdivision}` to the backend
     service. Set `GEO_COUNTRY_HEADER=X-Client-Geo-Location` and
     `GEO_SUBDIVISION_HEADER=X-Client-Geo-Subdivision`.
-  - Cloudflare in front: `GEO_COUNTRY_HEADER=CF-IPCountry` and
-    `GEO_SUBDIVISION_HEADER=CF-Region-Code` (a managed transform).
+  - Cloudflare in front, through RektBull's Worker (below, "Cloudflare in
+    front"): `GEO_COUNTRY_HEADER=X-Client-Country` and
+    `GEO_SUBDIVISION_HEADER=X-Client-Region`, trusted only with the origin lock
+    (`ORIGIN_SECRET`); the panel warns when it's missing.
   - Cloud Run's own domain mapping adds no country header. **Until one is set
     up, every venue is blocked for everyone, because the venues' own lists are
     on from the start.** Set the header before switching trading on. The
@@ -185,6 +187,68 @@ Each change needs a reason and is logged (`regions:<venue>`).
   user's country and the region is unknown, it's refused too. Blocks fail
   closed.
 - Changes reach every server within a minute.
+
+## Cloudflare in front
+
+RektBull can sit behind Cloudflare's free plan instead of Google's load
+balancer (about $20 a month, $30–35 with Cloud Armor). Cloudflare adds DDoS
+protection, caching of the static files, DNS, and each visitor's country.
+
+**How it reaches Cloud Run.** Cloudflare's free plan can't point a proxied
+domain at the service's `run.app` address by itself (changing the Host header
+is an Enterprise feature), and Cloud Run's own domain mapping is a Preview
+Google doesn't recommend for production. So a small Cloudflare Worker,
+`deploy/cloudflare/worker.js`, forwards each request. Workers are free up to
+100,000 requests a day, then $5 a month for 10 million.
+
+**What the Worker adds,** dropping any copy a visitor sent:
+
+- `X-Origin-Secret`: the origin lock. With `ORIGIN_SECRET` set on
+  `rektbull-api`, a request without it is refused
+  (`src/middleware/origin.js`). Otherwise anyone who found the `run.app`
+  address could send a forged country and walk past the region blocks.
+- `X-Client-IP`: the visitor's own address (`CLIENT_IP_HEADER`). Without it,
+  every visitor would look like one of Cloudflare's addresses, and the limits
+  per address (free points, previews, the API's rate limit) would be shared by
+  everyone. RektBull reads it only with the origin lock on.
+- `X-Client-Country` and `X-Client-Region`: Cloudflare's country and region
+  code for the visitor, for the Perps and Predictions region blocks.
+
+**Long runs.** Cloudflare ends a request that gets no answer in about two
+minutes. The only run that takes longer, the contract audit, runs on the worker
+and the page checks back (`src/payments/backgroundRuns.js`).
+
+**Setting it up**
+
+1. Add `rektbull.com` to Cloudflare (free plan) and move its nameservers there.
+   SSL/TLS mode: **Full (strict)**.
+2. Make the secret: `openssl rand -hex 32`. Store it as the Secret Manager
+   secret `rektbull-origin-secret` and give it to `rektbull-api` as
+   `ORIGIN_SECRET` (`--update-secrets=ORIGIN_SECRET=rektbull-origin-secret:latest`).
+3. Deploy the Worker (`npx wrangler deploy deploy/cloudflare/worker.js --name rektbull-front`
+   or paste it in the dashboard), with the variable `ORIGIN_URL` = the
+   `rektbull-api` service's `https://…run.app` address, and the secret
+   `ORIGIN_SECRET` (`npx wrangler secret put ORIGIN_SECRET --name rektbull-front`),
+   the same value as step 2.
+4. Route `rektbull.com/*` and `www.rektbull.com/*` to the Worker, with proxied
+   (orange-cloud) DNS records for both (any placeholder target: the Worker
+   answers).
+5. On `rektbull-api` set: `GEO_COUNTRY_HEADER=X-Client-Country`,
+   `GEO_SUBDIVISION_HEADER=X-Client-Region`, `CLIENT_IP_HEADER=X-Client-IP`,
+   and `PUBLIC_URL=https://rektbull.com` (x402 payment links use it, since the
+   request's own host is the `run.app` address).
+6. Check: the admin panel's region card shows your own country and no warning;
+   the `run.app` address on its own answers "Open RektBull at its own address."
+   (403); the Telegram webhook and NOWPayments notifications still arrive (they
+   come through `rektbull.com`).
+
+Cloudflare sees the traffic it forwards, so it's listed on the privacy page as
+a provider.
+
+To move to Google's load balancer later: point the domain at it, set Cloud
+Run's ingress to internal and load balancing, switch the two `GEO_…` headers to
+Google's (above), and unset `ORIGIN_SECRET` and `CLIENT_IP_HEADER`. No code
+changes.
 
 ## Dashboard and health
 

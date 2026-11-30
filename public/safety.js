@@ -145,18 +145,47 @@
     if (!body.address) return say('audit-msg', 'Paste the contract\'s address first.', 'bad');
     $('audit').disabled = true;
     $('audit-result').hidden = true;
-    say('audit-msg', 'Reading the verified source, compiling it and running Slither, then writing the summary. This can take a few minutes…');
+    say('audit-msg', 'Starting the audit…');
     try {
-      showAudit(await api('POST', '/v1/contracts/audit', body));
-      say('audit-msg', '');
+      const started = await api('POST', '/v1/contracts/audit', body);
+      // It runs on RektBull's worker and takes a few minutes: the page checks back, and picks it up again after a
+      // reload (the run's id is kept in this browser until it's done).
+      if (started.run?.poll) await followAudit(started.run.id);
+      else { showAudit(started); say('audit-msg', ''); }
     } catch (err) {
-      say('audit-msg', explain(err, 'contract_audit'), 'bad');
+      say('audit-msg', err.final ? err.message : explain(err, 'contract_audit'), 'bad');
       if (err.status === 402) $('account-card').scrollIntoView({ behavior: 'smooth' });
     } finally {
       $('audit').disabled = false;
       if (window.RB.signedIn()) loadAccount();
     }
   });
+  const AUDIT_KEY = 'rb:audit-run';
+  const keep = id => { try { if (id) localStorage.setItem(AUDIT_KEY, id); else localStorage.removeItem(AUDIT_KEY); } catch { /* private mode: no resuming */ } };
+  async function followAudit(id) {
+    keep(id);
+    $('audit').disabled = true;
+    say('audit-msg', 'Reading the verified source, compiling it and running Slither, then writing the summary. This takes a few minutes; you can leave this page and come back.');
+    for (let i = 0; i < 240; i++) {
+      let r;
+      try { r = await api('GET', '/v1/runs/' + id); } catch (err) {
+        if (err.status === 404) { keep(null); throw err; }
+        await window.RB.sleep(5000); continue; // a blip: try again
+      }
+      if (r.status === 'succeeded') { keep(null); showAudit(r); say('audit-msg', ''); return; }
+      if (r.status === 'failed') { keep(null); throw Object.assign(new Error(`${r.error?.message || 'The audit failed.'} ${r.run?.paid_with === 'credits' ? 'Your credits were given back.' : 'You weren\'t charged.'}`), { final: true }); }
+      await window.RB.sleep(5000);
+    }
+    throw Object.assign(new Error('It\'s taking longer than usual. Reload this page in a few minutes: it picks the audit up again.'), { final: true });
+  }
+  // An audit started before a reload: pick it up once signed in (or at once, for one paid without an account).
+  (() => {
+    let id = null;
+    try { id = localStorage.getItem(AUDIT_KEY); } catch { /* none */ }
+    if (!id || !$('audit-card')) return;
+    const resume = () => followAudit(id).catch(err => say('audit-msg', err.final ? err.message : explain(err, 'contract_audit'), 'bad')).finally(() => { $('audit').disabled = false; });
+    window.RB.onSignedIn(resume);
+  })();
 
   const IMPACT = { High: 'high', Medium: 'medium', Low: 'low' };
   function showAudit(r) {
@@ -354,6 +383,7 @@
     box.replaceChildren(el('div', { class: 'send' },
       el('div', {}, 'Send ', el('strong', {}, `${inv.send.amount} ${inv.token}`), ' on ', CHAIN_NAMES[inv.chain] || inv.chain, ' to your deposit address'),
       el('code', { id: 'deposit-address' }, inv.send.to),
+      el('img', { id: 'deposit-qr', class: 'qr', src: `/v1/qr.svg?address=${encodeURIComponent(inv.send.to)}`, alt: 'QR code of the deposit address', width: '160', height: '160' }),
       el('div', { class: 'small muted' }, `${inv.token} contract: `, el('code', {}, inv.send.token_contract)),
       el('div', { class: 'small muted' }, inv.note),
       el('div', { class: 'small', id: 'invoice-status' }, statusText(inv)),

@@ -152,6 +152,12 @@ const env = {
   // Region blocks (src/compliance/regions.js): the ONE request header the load balancer sets to the
   // client's two-letter country, e.g. X-Client-Geo-Location (Google Cloud) or CF-IPCountry (Cloudflare).
   // Unset: no country is known, so a venue with blocked countries is blocked for everyone.
+  // The origin lock, behind a proxy such as Cloudflare (middleware/origin.js): the proxy adds ORIGIN_SECRET in
+  // ORIGIN_SECRET_HEADER to every request it forwards, and others are refused. Only then is the visitor's address
+  // read from CLIENT_IP_HEADER (Cloudflare: CF-Connecting-IP).
+  originSecret: (process.env.ORIGIN_SECRET || '').trim(),
+  originSecretHeader: /^[A-Za-z0-9-]{1,64}$/.test(process.env.ORIGIN_SECRET_HEADER || '') ? process.env.ORIGIN_SECRET_HEADER : 'X-Origin-Secret',
+  clientIpHeader: /^[A-Za-z0-9-]{1,64}$/.test(process.env.CLIENT_IP_HEADER || '') ? process.env.CLIENT_IP_HEADER : '',
   geoCountryHeader: /^[A-Za-z0-9-]{1,64}$/.test(process.env.GEO_COUNTRY_HEADER || '') ? process.env.GEO_COUNTRY_HEADER : '',
   // And the region within the country (for blocks such as CA-ON, Ontario): e.g. X-Client-Geo-Subdivision set to
   // Google Cloud's {client_region_subdivision}, or Cloudflare's CF-Region-Code. Unset: a list naming regions of a

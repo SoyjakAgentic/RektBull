@@ -153,6 +153,7 @@ td.status { white-space: nowrap; }
 .facts strong { display: block; font: 500 15.5px var(--mono); color: var(--text); margin-top: 2px; }
 .paid { font-size: 13px; color: var(--muted); margin-top: 10px; }
 .send { background: var(--soft); border-radius: 12px; padding: 12px; margin: 8px 0; font-size: 14px; display: grid; gap: 4px; }
+.send img.qr { width: 160px; height: 160px; background: #fff; padding: 6px; border-radius: 8px; }
 .chain-block { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
 .approval { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .approval:last-of-type { border-bottom: none; }
