@@ -37,6 +37,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     : { speed, max_priority_fee_per_gas: speed === 'fast' ? '0x3b9aca00' : '0x77359400', max_fee_per_gas: '0x2cb417800', base_fee_per_gas: '0x12a05f200', source: 'stand-in' });
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
+  require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const url = `http://127.0.0.1:${server.address().port}`;
 
   const wallet = ethers.Wallet.createRandom();
@@ -125,6 +126,19 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(sent[3].to.toLowerCase(), AH);
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     console.log('✔ BNB Chain: USDT, USDC, BNB and WBNB; a wallet without the chain is asked to add it; approve then swap');
+
+    // Monad, one of the chains added by measured volume (docs/CHAINS.md): its own bases, the same checked plan,
+    // and a protected-sending note that says what RektBull hasn't reviewed. Then back to BNB Chain for the presets.
+    await page.selectOption('#chain', 'monad');
+    assert.deepEqual(await page.$$eval('#base option', o => o.map(x => x.textContent)), ['USDC', 'USDT0', 'MON', 'WMON']);
+    await page.selectOption('#base', 'USDC');
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a.* with USDC on Monad/ }).waitFor();
+    await page.locator('#p-note', { hasText: 'hasn\'t reviewed a private network for Monad' }).waitFor();
+    assert.equal(sent.length, 4, 'nothing sent by looking');
+    await page.selectOption('#chain', 'bsc');
+    await page.selectOption('#base', 'USDT');
+    await page.locator('#plan', { hasText: /with USDT on BNB Chain/ }).waitFor();
+    console.log('✔ Monad: USDC, USDT0, MON and WMON; the checked plan; what protected sending there is and isn\'t');
 
     // A preset is one click too: the amount is set and the trade goes to the wallet on the preview just shown.
     await page.locator('#presets button', { hasText: 'Buy $50' }).click();

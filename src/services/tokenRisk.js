@@ -7,7 +7,8 @@
  * plan), keys come from env, and Robinhood Chain is not covered yet.
  *
  * The checks, each from a source it names:
- *   EVM (ethereum, base, arbitrum, optimism, polygon, bsc):
+ *   EVM (each chain in providers/chains.js: ethereum, base, arbitrum, optimism, polygon, bsc, and the Trade desk's
+ *   robinhood, hyperevm, avalanche, monad, arc, unichain; GoPlus doesn't cover hyperevm):
  *     - source: verified on the explorer, its name, whether it's a proxy;
  *     - owner: owner(), and whether ownership is renounced (RPC);
  *     - who holds the powers: the owner, a pending owner, and each

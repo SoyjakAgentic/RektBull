@@ -93,9 +93,9 @@ async function saveSettings(accountId, s) {
 
 const pick = (o, keys) => Object.fromEntries(keys.filter(k => o?.[k] !== undefined).map(k => [k, Number(o[k])]));
 
-function swapFee(base) {
-  if (!env.swapFeeWalletEvm) return null; // no fee wallet set: trade without the fee rather than refuse
-  return { bps: Math.min(env.swapFeeBps, MAX_FEE_BPS), recipient: env.swapFeeWalletEvm, token: base.address };
+function swapFee(base, feeTo = env.swapFeeWalletEvm) {
+  if (!feeTo) return null; // no fee wallet set (or not on this chain, for a sale): trade without the fee rather than refuse
+  return { bps: Math.min(env.swapFeeBps, MAX_FEE_BPS), recipient: feeTo, token: base.address };
 }
 
 const usdToUnits = (usd, price, decimals) => ethers.parseUnits((usd / price).toFixed(decimals), decimals);
@@ -124,13 +124,19 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
 
   const settings = await settingsFor(accountId);
   const price = await basePrice(base);
-  const fee = swapFee(base);
   const checks = [];
+  // The fee wallet must exist on this chain to receive the fee (trade/feeWallet.js): a Safe not deployed here would
+  // strand it. A buy waits until it is; a sale goes through without the fee, since a way out is never blocked.
+  const fw = await require('./feeWallet').status(chainName);
+  if (!fw.ready && side === 'buy') throw new TradeBlocked(`${fw.detail}, so buys on ${chain.label} are paused until it is: no fee is sent to an address RektBull can't spend from. Sales still work.`);
+  const feeTo = fw.ready && fw.kind !== 'none' ? env.swapFeeWalletEvm : null;
+  if (!fw.ready) checks.push({ check: 'fee_wallet', ok: true, detail: `${fw.detail}: this sale carries no RektBull fee`, source: 'RPC eth_getCode on each Trade desk chain' });
+  const fee = swapFee(base, feeTo);
 
   // A token a launchpad made: Virtuals' (Base) and four.meme's (BNB Chain) are traded on their bonding curves until they graduate.
   const pad = ['base', 'bsc'].includes(chainName) ? await require('../services/launchpads').identify(chainName, token).catch(() => ({ launchpad: null })) : { launchpad: null };
   if (pad.launchpad === 'fourmeme' && pad.state === 'curve') {
-    return fourMemeCurve({ chainName, chain, wallet, side, token, base, baseKey, price, settings, checks, amountUsd, sellFraction, acknowledgeRisks, pad });
+    return fourMemeCurve({ chainName, chain, wallet, side, token, base, baseKey, price, settings, checks, amountUsd, sellFraction, acknowledgeRisks, pad, feeTo });
   }
   if (pad.launchpad === 'fourmeme') checks.push({ check: 'launchpad', ok: true, detail: 'A four.meme token that graduated from its bonding curve: it trades on PancakeSwap, through 0x', source: pad.source });
   // On Virtuals' current curve a graduated token can be its own agent token ("single token model"): it then trades through 0x like any token.
@@ -334,7 +340,7 @@ async function curveBundleCheck({ chainName, token, checks, acknowledgeRisks }) 
  * sellToken checks its minimum before the integrator fee comes off (checked on a copy of BNB
  * Chain), so what the wallet is sure to get is that minimum less the most the fee can be.
  */
-async function fourMemeCurve({ chainName, chain, wallet, side, token, base, baseKey, price, settings, checks, amountUsd, sellFraction, acknowledgeRisks, pad }) {
+async function fourMemeCurve({ chainName, chain, wallet, side, token, base, baseKey, price, settings, checks, amountUsd, sellFraction, acknowledgeRisks, pad, feeTo = env.swapFeeWalletEvm }) {
   const lp = require('../services/launchpads');
   if (pad.token_manager !== lp.FOURMEME.tokenManager || pad.version !== 2) throw new TradeBlocked('This four.meme token is on an older four.meme contract, which RektBull doesn\'t trade. Trade it on four.meme itself.');
   if (pad.quote !== 'bnb') throw new TradeBlocked(`This four.meme token is priced in ${pad.quote_symbol}, not BNB. RektBull trades four.meme curves priced in BNB only, for now.`);
@@ -357,13 +363,13 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
       const total = ethers.parseUnits((usd / price).toFixed(12), 18); // 12 places: no float noise in the last digits
       const have = await tokenBalance(chainName, wallet, NATIVE);
       if (have < total) throw new TradeBlocked(`Your wallet holds ${ethers.formatEther(have)} BNB of the ${ethers.formatEther(total)} BNB this buy needs (and a little more for gas).`);
-      const feeBps = env.swapFeeWalletEvm ? BigInt(Math.min(env.swapFeeBps, MAX_FEE_BPS)) : 0n;
+      const feeBps = feeTo ? BigInt(Math.min(env.swapFeeBps, MAX_FEE_BPS)) : 0n;
       const fee = total * feeBps / 10000n;
       funds = total - fee;
       if (fee > 0n) payFee = { amount: fee, bps: Number(feeBps) };
       q = { sellAmount: total, buyAmount: funds, minBuyAmount: funds, taxBps: 0, fee: null, feeAmount: 0n, transaction: null, allowanceSpender: null };
     } else {
-      q = await zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: NATIVE, sellAmount: ethers.parseUnits(usd.toFixed(base.decimals), base.decimals), taker: wallet, slippageBps: settings.slippage_bps, fee: swapFee(base) });
+      q = await zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: NATIVE, sellAmount: ethers.parseUnits(usd.toFixed(base.decimals), base.decimals), taker: wallet, slippageBps: settings.slippage_bps, fee: swapFee(base, feeTo) });
       funds = q.minBuyAmount; // the least BNB the 0x swap delivers; any more stays in the wallet
     }
     const est = await lp.fourMemeBuyQuote(token, funds);
@@ -379,7 +385,7 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
     if (baseKey === 'BNB') {
       p.route.pay = 'bnb';
       if (payFee) {
-        Object.assign(p.route, { fee_bps: payFee.bps, fee_amount: payFee.amount.toString(), fee_recipient: env.swapFeeWalletEvm.toLowerCase() });
+        Object.assign(p.route, { fee_bps: payFee.bps, fee_amount: payFee.amount.toString(), fee_recipient: feeTo.toLowerCase() });
         p.summary.fee = { pct: payFee.bps / 100, asset: 'BNB', amount: ethers.formatEther(payFee.amount), usd: Math.round(unitsToUsd(payFee.amount, price, 18) * 100) / 100, taken_by: 'a separate transfer to RektBull, sent with the buy and after it' };
       }
     }
@@ -402,7 +408,7 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
   const minFunds = est.funds * (10000n - slip) / 10000n;
   if (minFunds === 0n) throw new TradeBlocked('The curve gives nothing for this amount.');
   // RektBull's 1%, taken by four.meme's contract from the sale (on the sale before four.meme's own fee).
-  const feeBps = env.swapFeeWalletEvm ? BigInt(Math.min(env.swapFeeBps, MAX_FEE_BPS, lp.FOURMEME_MAX_FEE_BPS)) : 0n;
+  const feeBps = feeTo ? BigInt(Math.min(env.swapFeeBps, MAX_FEE_BPS, lp.FOURMEME_MAX_FEE_BPS)) : 0n;
   // The sale before four.meme's fee, for a given amount after it: four.meme takes its rate, or its minimum fee if larger.
   const fmBps = BigInt(Math.round(fmFee * 100));
   const minFee = BigInt(pad.curve.min_fee_wei || 0);
@@ -413,7 +419,7 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
   const bnbPrice = await basePrice(chain.bases.BNB);
   const feeExpected = (est.funds + est.fee) * feeBps / 10000n;
   const feeView = feeBps ? { pct: Number(feeBps) / 100, asset: 'BNB', amount: ethers.formatEther(feeExpected), usd: Math.round(unitsToUsd(feeExpected, bnbPrice, 18) * 100) / 100, taken_by: 'paid by four.meme\'s contract from the sale, in the same transaction' } : null;
-  const r = { ...route, amount: amount.toString(), min_funds: minFunds.toString(), fee_bps: Number(feeBps), fee_recipient: feeBps ? env.swapFeeWalletEvm.toLowerCase() : null };
+  const r = { ...route, amount: amount.toString(), min_funds: minFunds.toString(), fee_bps: Number(feeBps), fee_recipient: feeBps ? feeTo.toLowerCase() : null };
   let p;
   if (baseKey === 'BNB') {
     const q = { sellAmount: amount, buyAmount: est.funds - feeExpected, minBuyAmount: sure, taxBps: 0, fee: null, feeAmount: 0n, transaction: null, allowanceSpender: null };

@@ -41,6 +41,7 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
     ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 10n ** 13n), minBuyAmount: String(BigInt(params.sellAmount) * 99n * 10n ** 11n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xbeef', value: '0' } }
     : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 97n / 10n ** 15n), minBuyAmount: '1' }));
   const server = require('../../src/app').createApp().listen(0);
+  require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const url = `http://127.0.0.1:${server.address().port}`;
 
   const wallet = ethers.Wallet.createRandom();

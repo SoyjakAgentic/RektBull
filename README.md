@@ -156,6 +156,7 @@ docs/                  scope, payments, free tier, deploy, migration from Soyjak
 - [docs/AI_PROPOSALS.md](docs/AI_PROPOSALS.md): AI forecasts, the public track record, and proposals paid from Safety Pro AI credits
 - [docs/POINTS.md](docs/POINTS.md): RektBull Points, a rebate of trading fees spendable on subscriptions
 - [docs/POLYMARKET.md](docs/POLYMARKET.md): prediction markets on Polymarket, from the user's own wallet
+- [docs/CHAINS.md](docs/CHAINS.md): the Trade desk's chains, added by measured DEX volume, and what differs on each
 - [docs/CROSSCHAIN.md](docs/CROSSCHAIN.md): cross-chain swaps through Relay and LI.FI, the 0.5% fee and how it's claimed
 - [docs/HYPERLIQUID.md](docs/HYPERLIQUID.md): perps on Hyperliquid, manual and automatic, and what's enforced where
 - [docs/TRADE_DESK_STATUS.md](docs/TRADE_DESK_STATUS.md): where the trade desk was paused, and how to pick it back up

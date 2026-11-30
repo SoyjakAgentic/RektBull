@@ -368,6 +368,9 @@ async function tryRelay(x) {
 }
 async function tryLifi(x) {
   if (!CHAINS[x.fromChain].evm) return { ok: false, why: 'RektBull uses LI.FI only from EVM chains for now' };
+  // LI.FI pays the fee onchain, on the chain the swap starts from: the fee wallet must exist there (trade/feeWallet.js).
+  const fw = await require('./feeWallet').status(x.fromChain).catch(err => ({ ready: false, detail: `the fee wallet couldn't be checked (${err.message})` }));
+  if (!fw.ready) return { ok: false, why: `${fw.detail}, so LI.FI isn't used from ${CHAINS[x.fromChain].label} until it is` };
   try { return { ok: true, plan: checkLifi(await lifi.quote(lifiParams(x)), x) }; } catch (err) { return { ok: false, why: err.isTradeBlocked ? err.message : `LI.FI couldn't quote it (${err.response?.data?.message || err.message})` }; }
 }
 

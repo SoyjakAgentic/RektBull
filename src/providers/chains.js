@@ -14,7 +14,18 @@ const EVM = {
   optimism: { chainId: 10, goplus: '10', dexscreener: 'optimism', blockscout: 'optimism.blockscout.com', publicRpc: 'https://mainnet.optimism.io', probe: '50000000000000000', probeLabel: '0.05 ETH' },
   polygon:  { chainId: 137, goplus: '137', dexscreener: 'polygon', blockscout: 'polygon.blockscout.com', publicRpc: 'https://polygon-bor-rpc.publicnode.com', probe: '200000000000000000000', probeLabel: '200 POL' },
   bsc:      { chainId: 56, goplus: '56', dexscreener: 'bsc', publicRpc: 'https://bsc-dataseed.bnbchain.org', probe: '200000000000000000', probeLabel: '0.2 BNB' },
+  // Trade desk chains added by measured DEX volume (docs/CHAINS.md, 30 November 2026). tradeOnly: read for token
+  // checks and trades, not by the wallet-wide scans (checkup, portfolio, approvals, claims), which stay on the six above.
+  robinhood: { chainId: 4663, goplus: '4663', dexscreener: 'robinhood', publicRpc: 'https://rpc.mainnet.chain.robinhood.com', probe: '50000000000000000', probeLabel: '0.05 ETH', tradeOnly: true },
+  hyperevm:  { chainId: 999, dexscreener: 'hyperevm', publicRpc: 'https://rpc.hyperliquid.xyz/evm', probe: '1500000000000000000', probeLabel: '1.5 HYPE', tradeOnly: true }, // GoPlus doesn't cover HyperEVM
+  avalanche: { chainId: 43114, goplus: '43114', dexscreener: 'avalanche', publicRpc: 'https://api.avax.network/ext/bc/C/rpc', probe: '15000000000000000000', probeLabel: '15 AVAX', tradeOnly: true },
+  monad:     { chainId: 143, goplus: '143', dexscreener: 'monad', publicRpc: 'https://rpc.monad.xyz', probe: '10000000000000000000000', probeLabel: '10,000 MON', tradeOnly: true },
+  arc:       { chainId: 5042, goplus: '5042', dexscreener: 'arc', publicRpc: 'https://rpc.mainnet.arc.io', probe: '100000000000000000000', probeLabel: '100 USDC', tradeOnly: true }, // Arc's native coin is USDC (18 decimals)
+  unichain:  { chainId: 130, goplus: '130', dexscreener: 'unichain', blockscout: 'unichain.blockscout.com', publicRpc: 'https://mainnet.unichain.org', probe: '50000000000000000', probeLabel: '0.05 ETH', tradeOnly: true },
 };
+
+// The chains a wallet-wide scan reads (the free checkup, portfolio, approvals, claims): free data plans first.
+const WALLET_EVM = Object.keys(EVM).filter(c => !EVM[c].tradeOnly);
 
 const SOLANA = { dexscreener: 'solana', publicRpc: 'https://api.mainnet-beta.solana.com' };
 
@@ -56,4 +67,4 @@ function topicLogsRpcUrls(chain) {
   return [...new Set([...own, ...(TOPIC_LOGS_RPC[chain] || [])])];
 }
 
-module.exports = { EVM, SOLANA, ALL, rpcUrls, logsRpcUrls, topicLogsRpcUrls, LOGS_RPC, TOPIC_LOGS_RPC };
+module.exports = { EVM, WALLET_EVM, SOLANA, ALL, rpcUrls, logsRpcUrls, topicLogsRpcUrls, LOGS_RPC, TOPIC_LOGS_RPC };

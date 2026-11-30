@@ -30,7 +30,7 @@ const prices = require('../providers/prices');
 const { cached, set: cacheSet } = require('../lib/cache');
 const env = require('../config/env');
 
-const CHAINS = (env.approvalChains || Object.keys(EVM)).filter(c => EVM[c]);
+const CHAINS = (env.approvalChains || require('../providers/chains').WALLET_EVM).filter(c => EVM[c]);
 const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 const TOPIC = {

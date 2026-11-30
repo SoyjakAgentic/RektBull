@@ -159,6 +159,7 @@ test('trading', async t => {
     await require('../src/config/migrate').migrate();
     const proposals = require('../src/trade/proposals');
     const rules = require('../src/trade/rules');
+    require('./helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
     const wallet = '0x' + '11'.repeat(20);
     const { rows } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [wallet]);
     const account = { id: Number(rows[0].id), wallet };

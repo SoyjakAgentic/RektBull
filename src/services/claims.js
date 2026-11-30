@@ -39,7 +39,7 @@ const tokenRisk = require('./tokenRisk');
 const { product } = require('../payments/catalog');
 const passes = require('../payments/passes');
 
-const CHAINS = Object.keys(EVM);
+const CHAINS = require('../providers/chains').WALLET_EVM;
 const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain' };
 const nameOf = chain => CHAIN_NAMES[chain] || chain;
 const chainById = Object.fromEntries(Object.entries(EVM).map(([k, v]) => [v.chainId, k]));

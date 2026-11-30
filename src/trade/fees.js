@@ -25,6 +25,8 @@ const { cached } = require('../lib/cache');
 const rpc = require('../providers/rpc');
 
 const SPEEDS = { standard: null, fast: 75, fastest: 95 };
+// Chains whose sequencer orders transactions as they arrive: a priority fee buys nothing there.
+const FIRST_COME = { arbitrum: 'Arbitrum', robinhood: 'Robinhood Chain' };
 const BLOCKS = 20;
 
 const PROTECTED = {
@@ -45,6 +47,16 @@ const PROTECTED = {
   },
   base: { networks: [], note: 'Base has no public mempool: trades go straight to its sequencer, so sandwich bots can\'t see them coming. Nothing to add.' },
   arbitrum: { networks: [], note: 'Arbitrum has no public mempool: trades go straight to its sequencer in the order they arrive. Nothing to add.' },
+  // Added 30 November 2026 (docs/CHAINS.md). Sequencer chains (OP Stack, Arbitrum's stack) have no public mempool;
+  // on the others RektBull hasn't reviewed a private network yet, and says so.
+  optimism: { networks: [], note: 'Optimism has no public mempool: trades go straight to its sequencer, so sandwich bots can\'t see them coming. Nothing to add.' },
+  unichain: { networks: [], note: 'Unichain has no public mempool: trades go straight to its sequencer, so sandwich bots can\'t see them coming. Nothing to add.' },
+  robinhood: { networks: [], note: 'Robinhood Chain runs on Arbitrum\'s stack: no public mempool, trades go straight to its sequencer in the order they arrive. Nothing to add.' },
+  polygon: { networks: [], note: 'RektBull hasn\'t reviewed a private network for Polygon yet, so trades go out the way your wallet sends them. Your slippage limit bounds the price you get.' },
+  avalanche: { networks: [], note: 'RektBull hasn\'t reviewed a private network for Avalanche yet, so trades go out the way your wallet sends them. Your slippage limit bounds the price you get.' },
+  monad: { networks: [], note: 'RektBull hasn\'t reviewed a private network for Monad yet, so trades go out the way your wallet sends them. Your slippage limit bounds the price you get.' },
+  hyperevm: { networks: [], note: 'RektBull hasn\'t reviewed a private network for HyperEVM yet, so trades go out the way your wallet sends them. Your slippage limit bounds the price you get.' },
+  arc: { networks: [], note: 'RektBull hasn\'t reviewed a private network for Arc yet, so trades go out the way your wallet sends them. Your slippage limit bounds the price you get. Gas on Arc is paid in USDC.' },
   solana: { networks: [], note: 'Solana has no public mempool to add a network for. Your speed setting sets the priority fee inside the transaction itself: Standard takes Jupiter\'s suggestion, Fast and Fastest what the swap\'s accounts paid lately (75th and 95th percentile), at most 0.005 SOL. Your wallet may add its own protection.' },
 };
 
@@ -57,7 +69,7 @@ const median = xs => { const s = [...xs].sort((a, b) => (a < b ? -1 : a > b ? 1 
 async function suggest(chain, speed) {
   if (!(speed in SPEEDS)) throw Object.assign(new Error(`send_speed must be one of: ${Object.keys(SPEEDS).join(', ')}`), { status: 400 });
   if (!SPEEDS[speed]) return { speed, none: 'Your wallet chooses the fee.' };
-  if (chain === 'arbitrum') return { speed, none: 'Arbitrum orders transactions as they arrive: a higher fee doesn\'t make a trade faster, so your wallet chooses the fee.' };
+  if (FIRST_COME[chain]) return { speed, none: `${FIRST_COME[chain]} orders transactions as they arrive: a higher fee doesn't make a trade faster, so your wallet chooses the fee.` };
   const h = await cached(`trade:fees:${chain}`, 6, () => rpc.evmRpc(chain, 'eth_feeHistory', ['0x' + BLOCKS.toString(16), 'latest', Object.values(SPEEDS).filter(Boolean)]));
   const col = Object.values(SPEEDS).filter(Boolean).indexOf(SPEEDS[speed]);
   const rewards = (h.reward || []).map(r => BigInt(r[col])).filter(r => r > 0n);

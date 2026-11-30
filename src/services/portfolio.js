@@ -22,7 +22,7 @@ const prices = require('../providers/prices');
 const approvals = require('./approvals');
 const { cached } = require('../lib/cache');
 
-const CHAINS = Object.keys(EVM);
+const CHAINS = require('../providers/chains').WALLET_EVM;
 const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain' };
 const NATIVE = {
   ethereum: { symbol: 'ETH', price: 'coingecko:ethereum' }, base: { symbol: 'ETH', price: 'coingecko:ethereum' },

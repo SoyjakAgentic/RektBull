@@ -79,6 +79,7 @@ function stage(t, { orders = true, volumes = false, curve = true } = {}) {
   };
   const prices = require('../src/providers/prices');
   const rules = require('../src/trade/rules');
+  require('./helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const dd = require('../src/services/dueDiligence');
   const launches = require('../src/services/launches');
   const real = { price: prices.basePrice, settings: rules.settingsFor, quick: dd.quickCheck, forTrade: launches.forTrade, pairs: require('../src/providers/dexscreener').pairs };

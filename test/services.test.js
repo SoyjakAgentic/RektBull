@@ -42,6 +42,7 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
   testApp.post('/test/report', paidRoute('token_report', { validate: () => ({ ok: true }), run: async () => { if (fail) throw new Error('provider down'); return { done: true }; } }));
   testApp.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
   const server = require('../src/app').createApp().listen(0);
+  require('./helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const testServer = testApp.listen(0);
   t.after(() => { server.close(); testServer.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
