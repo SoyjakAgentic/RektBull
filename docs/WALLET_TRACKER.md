@@ -299,3 +299,9 @@ user's copy budget, a budget in RektBull's order program whose limits the progra
 budget's exits, or when that wallet sells. The user places the budget on the Launches page's Graduation sniper card
 ("For: Copying wallets I follow"). The design, the checks and the worst case are in [SNIPER.md](SNIPER.md), "Copy buys".
 It is off until the order program, with budgets, is audited and deployed.
+
+On BNB Chain and Base (built 29 November 2026), "Copy automatically" works the same on a followed EVM wallet, with a
+copy budget in RektBull's Meme Budgets contract (the Launches page's "BNB Chain and Base" card). Each buy the tracker
+sees there is handed to the budget service (`memeBudgets.onFollowedBuy`), and each sale sells the copies
+(`memeBudgets.copySellSignal`). See [SNIPER.md](SNIPER.md), "BNB Chain and Base". It is off until that contract is
+audited and deployed.

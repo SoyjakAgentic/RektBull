@@ -153,13 +153,12 @@ async function setCopy(accountId, id, body = {}) {
 }
 
 /**
- * Copying a followed Solana wallet's buys automatically, with the account's copy budget (trade/sniper.js, docs/SNIPER.md,
- * "Copy buys"): on or off. Only Solana wallets: budgets are in the Solana order program.
+ * Copying a followed wallet's buys automatically, with the account's copy budget: on Solana in the order program
+ * (trade/sniper.js), on BNB Chain and Base in the Meme Budgets contract (trade/memeBudgets.js). On or off.
  */
 async function setAutoCopy(accountId, id, on) {
   const { rows: [f] } = await db.query('SELECT address, family FROM followed_wallets WHERE id = $1 AND account_id = $2', [Number(id) || 0, accountId]);
   if (!f) throw new TrackerRefused('not found', 404);
-  if (on && /^0x/i.test(f.address)) throw new TrackerRefused('Automatic copies are for Solana wallets: copy budgets are in RektBull\'s Solana order program.');
   await db.query('UPDATE followed_wallets SET auto_copy = $3 WHERE id = $1 AND account_id = $2', [Number(id), accountId, !!on]);
   return list(accountId);
 }
@@ -455,6 +454,8 @@ async function tickChain(chain, wallets, budget) {
   }
   // Every sale fires the copies' stop-losses that sell with this wallet, alerted or not.
   for (const d of fresh.filter(x => x.side === 'sell')) await copySold(d);
+  // Every buy on BNB Chain or Base that someone copies automatically, with a copy budget (trade/memeBudgets.js).
+  if (['base', 'bsc'].includes(chain)) for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
   if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, not_alerted: fresh.length - toAlert.length });
@@ -482,7 +483,10 @@ async function copySold(d) {
       await require('../trade/sniper').copySellSignal(d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
       return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason);
     }
-    if (['base', 'bsc'].includes(d.chain)) return await require('../trade/memeOrders').copySellSignal(d.chain, d.wallet, d.token, reason);
+    if (['base', 'bsc'].includes(d.chain)) {
+      await require('../trade/memeBudgets').copySellSignal(d.chain, d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
+      return await require('../trade/memeOrders').copySellSignal(d.chain, d.wallet, d.token, reason);
+    }
   } catch (err) {
     logger.warn('wallet tracker: copy stop-losses not fired', { chain: d.chain, wallet: d.wallet, token: d.token, error: err.message });
   }
