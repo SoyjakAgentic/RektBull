@@ -772,6 +772,7 @@ router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Wat
 router.use(require('./sniper')); // the graduation sniper: budgets in the order program, automatic buys at graduation and exits
 router.use(require('./memeOrders')); // the same on BNB Chain and Base (the Meme Router)
 router.use(require('./memeBudgets')); // budgets on BNB Chain and Base (the Meme Budgets contract): the sniper and copy buys
+router.use(require('./crosschain')); // cross-chain swaps: Relay first, then LI.FI
 router.use(require('./polymarket'));
 router.use(require('./hyperliquid'));
 router.use(require('./telegramApp')); // the Telegram Mini App (telegram/webapp.js)

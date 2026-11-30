@@ -26,7 +26,12 @@
   entry) carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
   maker by default), charged by Polymarket on fills only; until then they carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
   Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits. Meme coin picks
-  are free (docs/MEME_PROPOSALS.md): the trade's 1% fee pays for them. RektBull Points (docs/POINTS.md),
+  are free (docs/MEME_PROPOSALS.md): the trade's 1% fee pays for them. Cross-chain swaps (docs/CROSSCHAIN.md) carry
+  `CROSSCHAIN_FEE_BPS` (0.5%) on top of the provider's own, shown in every quote (a quote without it is refused):
+  through Relay (first) an app fee, a balance at Relay that only the fee wallet's own signature claims, to itself;
+  through LI.FI (when Relay can't, or gives over `CROSSCHAIN_LIFI_MARGIN_BPS` less) an integrator fee paid onchain in
+  the same transaction. Each quote goes only to the provider's own pinned contracts, delivers only to the user's own
+  wallet, uses only reviewed bridges, and is simulated before the user signs. RektBull Points (docs/POINTS.md),
   a rebate of trading fees capped at 1,000,000,000 points, can buy prepaid
   passes. No recurring pulls and no token approvals asked of users for billing.
 - **Never hold user funds or user keys.** Agents may prepare transactions; the

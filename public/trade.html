@@ -66,6 +66,40 @@
       <p id="trade-msg" class="msg"></p>
     </section>
 
+    <section class="card" id="xc-card" hidden>
+      <h2>Cross-chain swap <span class="tag">Relay · LI.FI</span></h2>
+      <p class="small muted">Send from one chain and receive on another, in one go. RektBull asks Relay first and LI.FI when Relay can't quote it or gives clearly less, checks the quote, and your wallet sends it. What arrives always goes to your own wallet on the other chain.</p>
+      <div class="grid">
+        <label>From
+          <select id="xc-from-chain" aria-label="Chain you send from"></select>
+        </label>
+        <label>Send
+          <select id="xc-from-token" aria-label="Token you send"></select>
+        </label>
+        <label id="xc-from-addr-wrap" class="wide" hidden>Its address
+          <input id="xc-from-addr" placeholder="The token's address" autocomplete="off" spellcheck="false">
+        </label>
+        <label>Amount
+          <input id="xc-amount" type="number" min="0" step="any" value="100">
+        </label>
+        <label>To
+          <select id="xc-to-chain" aria-label="Chain you receive on"></select>
+        </label>
+        <label>Receive
+          <select id="xc-to-token" aria-label="Token you receive"></select>
+        </label>
+        <label id="xc-to-addr-wrap" class="wide" hidden>Its address
+          <input id="xc-to-addr" placeholder="The token's address" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <p class="small muted" id="xc-fee-note"></p>
+      <div class="row"><button id="xc-quote" class="btn">Get a quote</button></div>
+      <div id="xc-plan" class="plan" hidden></div>
+      <div class="row"><button id="xc-go" class="primary" hidden>Swap</button></div>
+      <p id="xc-msg" class="msg" style="overflow-wrap:anywhere"></p>
+      <div id="xc-history"></div>
+    </section>
+
     <section class="card" id="protect-card" hidden>
       <h2>Protected sending on <span id="p-chain">Base</span></h2>
       <p id="p-note" class="small muted"></p>
@@ -257,5 +291,6 @@
   <script src="/trade.js"></script>
   <script src="/solana-orders.js"></script>
   <script src="/evm-orders.js"></script>
+  <script src="/crosschain.js"></script>
 </body>
 </html>

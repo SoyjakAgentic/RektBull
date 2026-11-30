@@ -44,6 +44,7 @@ const SOURCES = {
   order_fill: 'Order fill fee (BNB Chain, Base)',
   solana_order_fill: 'Order fill fee (Solana)',
   budget_trade: 'Budget trade fee (BNB Chain, Base)',
+  crosschain: 'Cross-chain swap fee',
   pass: 'Subscription bought with points',
   ai_topup: 'Safety Pro AI top-up bought with points',
 };

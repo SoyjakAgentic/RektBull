@@ -22,7 +22,7 @@
     state.config = await api('GET', '/v1/trading/config');
     state.ordersOn = !!state.config.solana_orders; // exits with a Solana buy need the order program (off until it's deployed)
     state.evmOrdersOn = !!state.config.evm_orders; // and on BNB Chain and Base, the Meme Router (off until it's deployed)
-    for (const id of ['trade-card', 'protect-card', 'history-card', 'settings-card', 'limits-card']) $(id).hidden = false;
+    for (const id of ['trade-card', 'protect-card', 'history-card', 'settings-card']) $(id).hidden = false; // the automatic-trading card waits for the account (below): only an EVM wallet sees it
     if (!state.config.enabled) say('trade-msg', 'Trading is switched off on this server for now.', 'bad');
     showChains();
     prefill();
