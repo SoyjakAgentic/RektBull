@@ -135,7 +135,8 @@
           <label>Coin<select id="t-coin"></select></label>
           <label>Amount (USD)<input id="t-amount" type="number" min="5" step="1" value="10"></label>
         </div>
-        <div class="row"><button id="t-create">Get a deposit address</button><button id="t-np" hidden>Pay with any coin (NOWPayments)</button></div>
+        <div class="row"><button id="t-direct" class="primary" hidden>Pay from this wallet</button><button id="t-create">Get a deposit address</button><button id="t-np" hidden>Pay with any coin (NOWPayments)</button></div>
+        <p id="t-how" class="small muted" hidden><strong>Pay from this wallet</strong> sends it straight from the wallet you signed in with, and it's matched to your account by that wallet. <strong>From an exchange or another wallet</strong>, get your deposit address and send it there.</p>
         <p id="t-np-note" class="small muted" hidden>NOWPayments takes many coins and networks on its own payment page, and charges a fee per payment; USDT and USDC sent here have none.</p>
         <div id="invoice" hidden></div>
         <p id="topup-msg" class="msg"></p>

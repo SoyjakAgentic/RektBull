@@ -236,6 +236,12 @@ and is logged:
 - **Block:** the wallet can't sign in, and its sessions stop working within a
   minute. Admin wallets can't be blocked here.
 
+**Unmatched top-ups** (same tab): transfers to the treasury that look like a direct top-up but weren't credited by
+themselves (docs/PAYMENTS.md, "Direct top-ups"): a waiting top-up's exact amount from a wallet that isn't the
+account's, or a reported transaction that doesn't pay it. **Credit** adds what arrived to the account the top-up was
+made for, once (a transfer already credited can't be credited again); **Dismiss** when it isn't a top-up or you
+refunded it from the treasury yourself. Both need a reason and are logged. No money moves here.
+
 ## Tools and banner
 
 - **Site banner:** one notice on every page, plain text (escaped), up to 200

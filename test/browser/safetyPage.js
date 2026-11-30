@@ -24,6 +24,7 @@ const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const TOKEN = '0x' + '7a'.repeat(20);
 const USDC_BASE = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+const TREASURY = '0x' + 'ee'.repeat(20);
 const MNEMONIC = ethers.Mnemonic.fromPhrase('test test test test test test test test test test test junk');
 
 Object.assign(process.env, {
@@ -31,6 +32,7 @@ Object.assign(process.env, {
   TELEGRAM_BOT_TOKEN: '1:x', TELEGRAM_BOT_USERNAME: 'RektBullTestBot', TELEGRAM_WEBHOOK_SECRET: 'hook', RESEND_API_KEY: 're_x',
   VAPID_PUBLIC_KEY: 'BNbxGYNMhEIi9zrneh7mqV4oUanjLUK3m-mYZBc62frMKrEoMk88r3Lk596T0ck9xlT-4AxH6aGoN4zbHk1cAPw', VAPID_PRIVATE_KEY: 'test-only',
   CRYPTO_DEPOSIT_XPUB: ethers.HDNodeWallet.fromMnemonic(MNEMONIC, "m/44'/60'/0'/0").neuter().extendedKey,
+  TOPUP_TREASURY_EVM: TREASURY,
 });
 
 (async () => {
@@ -223,6 +225,22 @@ Object.assign(process.env, {
     assert.equal(to.toLowerCase(), depositTo);
     assert.equal(amount, 10_000_000n, '10 USDC');
     console.log('✔ top up: a deposit address, and the wallet is asked to send exactly 10 USDC to it on Base');
+
+    // Or pay from this wallet: a tagged amount straight to the treasury, reported, and followed.
+    assert.equal(await page.locator('#t-how').isVisible(), true, 'the card says which way is which');
+    await page.fill('#t-amount', '12');
+    await page.getByRole('button', { name: 'Pay from this wallet' }).click();
+    await page.locator('#topup-msg', { hasText: 'Sent' }).waitFor();
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].to.toLowerCase(), USDC_BASE);
+    const [to2, amount2] = new ethers.Interface(['function transfer(address,uint256)']).decodeFunctionData('transfer', sent[1].data);
+    assert.equal(to2.toLowerCase(), TREASURY, 'straight to the treasury');
+    assert.ok(amount2 > 12_000_000n && amount2 < 12_010_000n, `12 USDC and a tag under a cent: ${amount2}`);
+    assert.equal((await page.textContent('#direct-amount')).trim(), `${ethers.formatUnits(amount2, 6)} USDC`, 'the page shows the exact amount');
+    await page.locator('#direct-status', { hasText: 'Sent. Waiting for the chain to confirm it' }).waitFor();
+    const { rows: [tu] } = await db.query('SELECT status, tx_hash, amount_raw FROM direct_topups ORDER BY created_at DESC LIMIT 1');
+    assert.deepEqual([tu.status, tu.tx_hash, BigInt(tu.amount_raw)], ['sent', '0x' + '2'.padStart(64, '0'), amount2], 'the transaction was reported');
+    console.log('✔ top up: pay from this wallet sends a tagged 12 USDC straight to the treasury, and reports the transaction');
 
     // Credits arrive (the watcher's job, tested elsewhere), then the report.
     const { rows } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);

@@ -246,29 +246,99 @@
     } catch (err) { if (err.status !== 401) say('topup-msg', err.message, 'bad'); }
   }
 
+  // Each chain the card offers: its coins, and which of the two ways it takes (a deposit address, or paying
+  // straight from the signed-in wallet to the treasury).
   let methods = [];
   let npEnabled = false;
   async function loadPaymentMethods() {
     const pm = await api('GET', '/v1/payment-methods');
     const top = pm.stablecoin_top_ups;
+    const direct = pm.direct_top_ups || { enabled: false, chains: [] };
+    const any = top.enabled || direct.enabled;
     npEnabled = !!pm.nowpayments?.enabled;
     $('t-np').hidden = $('t-np-note').hidden = !npEnabled;
-    $('topup-form').hidden = !top.enabled && !npEnabled;
-    $('t-create').hidden = !top.enabled;
-    for (const id of ['t-chain', 't-coin']) $(id).closest('label').hidden = !top.enabled;
-    $('topup-off').hidden = top.enabled || npEnabled;
+    $('topup-form').hidden = !any && !npEnabled;
+    for (const id of ['t-chain', 't-coin']) $(id).closest('label').hidden = !any;
+    $('topup-off').hidden = any || npEnabled;
     renderPasses();
-    if (!top.enabled) { if (!npEnabled) $('topup-off').textContent = 'Top-ups aren\'t switched on on this server yet.'; return; }
-    methods = top.chains;
-    $('t-amount').min = Math.ceil(top.min_cents / 100);
+    if (!any) { $('t-create').hidden = $('t-direct').hidden = true; if (!npEnabled) $('topup-off').textContent = 'Top-ups aren\'t switched on on this server yet.'; return; }
+    const byChain = new Map();
+    for (const m of top.enabled ? top.chains : []) byChain.set(m.chain, { chain: m.chain, tokens: m.tokens, deposit: true, direct: false });
+    for (const m of direct.chains) {
+      const c = byChain.get(m.chain) || { chain: m.chain, tokens: [], deposit: false };
+      byChain.set(m.chain, { ...c, tokens: [...new Set([...c.tokens, ...m.tokens])], direct: true });
+    }
+    methods = [...byChain.values()];
+    $('t-amount').min = Math.ceil(Math.max(top.min_cents || 0, direct.min_cents || 0) / 100);
+    $('t-how').hidden = !(top.enabled && direct.enabled);
     $('t-chain').replaceChildren(...methods.map(m => el('option', { value: m.chain }, CHAIN_NAMES[m.chain] || m.chain)));
     fillCoins();
   }
   function fillCoins() {
     const m = methods.find(x => x.chain === $('t-chain').value);
     $('t-coin').replaceChildren(...(m?.tokens || []).map(t => el('option', { value: t }, t)));
+    $('t-direct').hidden = !m?.direct;
+    $('t-create').hidden = !m?.deposit;
   }
   $('t-chain').addEventListener('change', fillCoins);
+
+  /* Pay from this wallet: a tagged amount straight to the treasury, from the wallet the account signs in with. */
+  const DIRECT_STATUS = {
+    open: 'Waiting for your wallet to send it.',
+    sent: 'Sent. Waiting for the chain to confirm it: about a minute on Base and Solana, a few minutes on Ethereum and BNB Chain.',
+    seen: 'Found onchain. Confirming it…',
+    expired: 'No payment arrived for this top-up, so it has expired. Nothing was charged.',
+    failed: 'Not sent.',
+  };
+  const directText = t => (t.status === 'credited' ? `Paid: ${usd(t.amount_cents)} added to your credits.` : DIRECT_STATUS[t.status] || t.status) + (t.note ? ` (${t.note})` : '');
+  $('t-direct').addEventListener('click', async () => {
+    if (!window.RB.signedIn()) return say('topup-msg', 'Sign in first.', 'bad');
+    const chain = $('t-chain').value;
+    if (chain === 'solana' ? !state.sol : !state.provider) return say('topup-msg', chain === 'solana' ? 'Connect your Solana wallet first (above).' : 'Connect your wallet first (above).', 'bad');
+    $('t-direct').disabled = true;
+    try {
+      say('topup-msg', 'Preparing the transfer…');
+      const t = await api('POST', '/v1/topups', { chain, token: $('t-coin').value, amount_cents: Math.round(Number($('t-amount').value) * 100) });
+      const connected = chain === 'solana' ? state.sol?.address : String(state.address || '').toLowerCase();
+      if (connected !== t.from) throw new Error(`Switch your wallet to ${t.from}, the one this account signs in with: a payment is matched by the wallet it comes from. Or get a deposit address to pay from any wallet.`);
+      showDirect(t);
+      say('topup-msg', 'Confirm the transfer in your wallet…');
+      let hash;
+      if (chain === 'solana') {
+        const send = state.sol.wallet.features['solana:signAndSendTransaction'];
+        if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
+        const transaction = Uint8Array.from(atob(t.pay.transaction), ch => ch.charCodeAt(0));
+        const [out] = await send.signAndSendTransaction({ account: state.sol.account, chain: window.RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
+        hash = window.RB.base58(out.signature);
+      } else {
+        await switchChain(t.pay.chain_id);
+        const c = t.pay.calls[0];
+        hash = await request('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value }]);
+      }
+      const now = await api('POST', `/v1/topups/${t.id}/sent`, { tx_hash: hash });
+      $('direct-status').textContent = directText(now);
+      say('topup-msg', `Sent (${hash.slice(0, 10)}…). Credits appear after the chain confirms it.`, 'ok');
+      followDirect(t.id);
+    } catch (err) { say('topup-msg', err.message, 'bad'); } finally { $('t-direct').disabled = false; }
+  });
+  function showDirect(t) {
+    clearInterval(pollTimer);
+    $('invoice').replaceChildren(el('div', { class: 'send' },
+      el('div', {}, 'Paying ', el('strong', { id: 'direct-amount' }, `${t.amount} ${t.token}`), ' on ', CHAIN_NAMES[t.chain] || t.chain, ' from ', el('code', {}, t.from)),
+      el('div', { class: 'small muted' }, t.explain),
+      el('div', { class: 'small', id: 'direct-status' }, directText(t))));
+    $('invoice').hidden = false;
+  }
+  function followDirect(id) {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(async () => {
+      try {
+        const now = await api('GET', '/v1/topups/' + id);
+        $('direct-status').textContent = directText(now);
+        if (['credited', 'expired', 'failed'].includes(now.status)) { clearInterval(pollTimer); loadAccount(); document.dispatchEvent(new Event('rb:account-changed')); }
+      } catch { /* try again next time */ }
+    }, 10000);
+  }
 
   $('t-create').addEventListener('click', async () => {
     try {
@@ -282,7 +352,7 @@
     const box = $('invoice');
     const canSend = !!state.provider && CHAIN_IDS[inv.chain];
     box.replaceChildren(el('div', { class: 'send' },
-      el('div', {}, 'Send ', el('strong', {}, `${inv.send.amount} ${inv.token}`), ' on ', CHAIN_NAMES[inv.chain] || inv.chain, ' to'),
+      el('div', {}, 'Send ', el('strong', {}, `${inv.send.amount} ${inv.token}`), ' on ', CHAIN_NAMES[inv.chain] || inv.chain, ' to your deposit address'),
       el('code', { id: 'deposit-address' }, inv.send.to),
       el('div', { class: 'small muted' }, `${inv.token} contract: `, el('code', {}, inv.send.token_contract)),
       el('div', { class: 'small muted' }, inv.note),

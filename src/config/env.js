@@ -251,6 +251,14 @@ const env = {
   nowpaymentsIpnSecret: process.env.NOWPAYMENTS_IPN_SECRET || '',
   nowpaymentsApiBase: process.env.NOWPAYMENTS_API_BASE || 'https://api.nowpayments.io/v1',
 
+  // Payments: direct top-ups (src/payments/directTopups.js): USDT/USDC sent from the account's own wallet straight to
+  // one treasury, so nothing is swept. EVM: TOPUP_TREASURY_EVM, or X402_PAY_TO when unset. Solana (USDC): its own.
+  topupTreasuryEvm: (process.env.TOPUP_TREASURY_EVM || process.env.X402_PAY_TO || '').trim().toLowerCase(),
+  topupTreasurySolana: (process.env.TOPUP_TREASURY_SOLANA || '').trim(),
+  // How long a direct top-up is watched for its transfer (its tagged amount is kept for it until then).
+  directTopupWatchHours: int(process.env.DIRECT_TOPUP_WATCH_HOURS, 24),
+  maxTopUpCents: int(process.env.MAX_TOP_UP_CENTS, 1000000),
+
   // Payments: stablecoin deposits (credits top-ups)
   depositXpub: process.env.CRYPTO_DEPOSIT_XPUB || '',
   paymentChains: list(process.env.PAYMENT_CHAINS || 'ethereum,bsc,base'),

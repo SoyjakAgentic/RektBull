@@ -13,6 +13,9 @@
  *
  * Watched addresses are those of accounts with an invoice in the last
  * WATCH_ADDRESS_DAYS days, which keeps the log filter small.
+ *
+ * Each pass also runs the direct top-ups' own checks (directTopups.js): USDT/USDC
+ * sent from an account's wallet straight to the treasury.
  */
 const { ethers } = require('ethers');
 const db = require('../config/db');
@@ -128,6 +131,8 @@ async function tick() {
       logger.error('watcher pass failed', { chain, error: err.message });
     }
   }
+  // Direct top-ups to the treasury (directTopups.js): no calls at all while none is waiting.
+  await require('./directTopups').tick();
 }
 
 let running = false;

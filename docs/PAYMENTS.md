@@ -87,6 +87,61 @@ Platform.
 
 ## Credits and top-ups
 
+There are two ways to top up with USDT or USDC, told apart by where the money goes:
+
+| | Pay from this wallet (direct) | From an exchange or another wallet |
+|---|---|---|
+| Where it goes | One treasury (`TOPUP_TREASURY_EVM`, `TOPUP_TREASURY_SOLANA`) | The account's own deposit address |
+| Matched by | The wallet it comes from (the one the account signs in with) and a tagged amount | The address it arrives at |
+| Chains | Ethereum, BNB Chain, Base (USDT/USDC as below); Solana (USDC) | Ethereum, BNB Chain, Base |
+| Sweeping | None: it's already in the treasury | Each address swept offline |
+
+The card offers "Pay from this wallet" first and "Get a deposit address" for everything else. The treasury's
+address is never shown to copy: it only appears inside the transfer the wallet signs, so nobody sends to it by hand
+from an exchange (which couldn't be matched).
+
+### Direct top-ups
+
+`src/payments/directTopups.js`, `migrations/054_direct_topups.sql`.
+
+1. `POST /v1/topups { chain, token, amount_cents }` makes a top-up and returns the transfer to sign: on EVM a plain
+   `transfer(treasury, amount)` on the coin's own contract; on Solana one `transferChecked` from the user's USDC
+   account to the treasury's, with the user paying the network fee, simulated first (a wallet without the USDC is
+   told so before anything is signed).
+2. The amount carries a **tag**: 1 to 9,999 millionths of a dollar on top (10 USDC is sent as 10.000137), unique among
+   the top-ups waiting on that chain and coin (a database index), kept for `DIRECT_TOPUP_WATCH_HOURS` (24). The tag
+   is under a cent, so the credit is exactly the dollars and cents asked for.
+3. The page sends it from the connected wallet, which must be the account's own (the page checks, and the worker
+   checks again onchain), then reports the transaction: `POST /v1/topups/:id/sent { tx_hash }`.
+4. The worker (the watcher's pass) checks it. A top-up is credited only when a transfer **from the account's own
+   wallet, of exactly the tagged amount, to the treasury, in that coin** is onchain:
+   - EVM: the reported receipt is read; the worker also scans the treasury's incoming `Transfer` logs, so a closed
+     tab or a sped-up transaction (a new hash) still lands. After the chain's confirmations (as below) the receipt
+     is read again (a reorg sends it back to waiting), then credited.
+   - Solana: the transaction is read at `finalized` (it can't be rolled back), and the USDC balance changes must show
+     the treasury up and the user's wallet down by the tagged amount. The treasury's USDC account's recent
+     transactions are scanned the same way.
+5. Each transfer is credited **once**: the ledger ref is `topup:<chain>:<tx>:<log>`, and a database index ties each
+   transfer to one top-up.
+
+What is never credited by itself:
+
+- **Every other transfer to the treasury** (an x402 payment, a fee, anything sent by hand): it isn't a waiting
+  top-up's tagged amount, so it's ignored. That's why the treasury can be the x402 wallet (`TOPUP_TREASURY_EVM`
+  falls back to `X402_PAY_TO`).
+- **A waiting top-up's tagged amount from another wallet**, or a reported transaction that pays the treasury from the
+  account's wallet but not the amount asked: it goes to the admin panel's **Unmatched top-ups** list
+  (`treasury_unmatched`), where it can be credited to the account the top-up was made for (once: the same ledger
+  ref) or dismissed. Someone reporting another account's transfer gets nothing: it isn't from their wallet.
+
+Costs: nothing is read while no top-up is waiting. While one is, each pass reads the block number, the treasury's
+logs for that coin and the reported receipt (Solana: the transaction and the treasury's recent signatures).
+
+A top-up nobody pays expires after `DIRECT_TOPUP_WATCH_HOURS`. Up to 10 can wait per account. Largest:
+`MAX_TOP_UP_CENTS` ($10,000).
+
+### Deposit addresses (from an exchange or another wallet)
+
 - Each account gets **one deposit address**, the same on every EVM chain:
   child *n* of `CRYPTO_DEPOSIT_XPUB` (`m/44'/60'/0'/0/n`). The server only
   ever has the public key.
@@ -120,7 +175,7 @@ two projects' funds and records apart, which is the point of the split.
 
 ### Moving funds out
 
-RektBull has no code that sends funds. Deposits stay on their addresses until
+Direct top-ups are already in the treasury. RektBull has no code that sends funds. Deposits stay on their addresses until
 you sweep them offline with the mnemonic (soyjak-agentic's sweeper pattern
 can be adapted as an offline script later). Gas for the sweep comes from you,
 not the user.
