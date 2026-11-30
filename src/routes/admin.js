@@ -2,7 +2,8 @@
  * The admin panel's API (/admin). Only wallets in ADMIN_WALLETS; every change
  * needs a sign-in from the last 15 minutes and a reason, and is logged with
  * what it was before (admin_log). Nothing here can move money, read or set a
- * key, or change a contract.
+ * key, or change a contract. The one claim it starts is RektBull's own cross-chain fee balance at Relay, paid
+ * only to the fee wallet and only on that wallet's own signature (trade/crosschainFees.js).
  */
 const express = require('express');
 const { requireAuth, requireAdmin, requireFreshAdmin } = require('../middleware/auth');
@@ -148,6 +149,23 @@ router.put('/v1/admin/rewards', change, async (req, res) => {
   await settings.set('rewards', value, { wallet: who(req), action: value ? 'rewards' : 'rewards_default', reason });
   res.json({ ...rewardPoints.config(), supply: await rewardPoints.supply() });
 });
+
+/* ── Cross-chain swaps: RektBull's fee per provider, and Relay's balance (claimed with the fee wallet's own signature) ── */
+
+const xcFees = require('../trade/crosschainFees');
+const xcHandle = fn => async (req, res, next) => {
+  try { await fn(req, res); } catch (err) {
+    if (err.isTradeBlocked) return res.status(422).json({ error: 'claim_refused', message: err.message });
+    next(err);
+  }
+};
+router.get('/v1/admin/crosschain', admin, xcHandle(async (_req, res) => res.json(await xcFees.summary())));
+router.post('/v1/admin/crosschain/relay-claim', change, xcHandle(async (req, res) => res.json(await xcFees.claimStart(who(req), req.body || {}))));
+router.post('/v1/admin/crosschain/relay-claim/:id/signed', change, xcHandle(async (req, res) => {
+  const out = await xcFees.claimFinish({ request_id: req.params.id, signature: req.body?.signature });
+  await settings.note({ wallet: who(req), action: 'relay_fee_claim', key: req.params.id, after: { to: out.to }, reason: 'claim of RektBull\'s cross-chain fee balance at Relay, to the fee wallet' });
+  res.json(out);
+}));
 
 /* ── Order triggers over WebSocket on BNB Chain and Base (trade/memeStream.js): a switch and its limits ── */
 

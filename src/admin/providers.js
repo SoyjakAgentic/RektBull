@@ -41,6 +41,8 @@ const KNOWN = {
   goplus: { what: 'Token and address security flags', keys: [], fallback: 'RektBull\'s own checks only, and the report says GoPlus couldn\'t be read' },
   '0x': { what: 'Swap quotes, sell simulation (taxes), the Trade desk', keys: ['ZEROEX_API_KEY'], fallback: 'None for quotes' },
   jupiter: { what: 'Solana swap quotes', keys: ['JUPITER_API_KEY'], fallback: 'None' },
+  relay: { what: 'Cross-chain swaps (first choice), their status, RektBull\'s fee balance at Relay', keys: ['RELAY_API_KEY'], fallback: 'LI.FI, from EVM chains' },
+  lifi: { what: 'Cross-chain swaps (when Relay can\'t quote, or gives less), their status', keys: ['LIFI_API_KEY'], fallback: 'Relay' },
   hyperliquid: { what: 'Perps: markets, positions and orders (Hyperliquid\'s info API)', keys: [], fallback: 'None: the Perps page says what couldn\'t be read',
     test: () => require('../providers/hyperliquid').info({ type: 'allMids' }) },
   'hyperliquid-exchange': { what: 'Perps: sending signed orders to Hyperliquid', keys: [], fallback: 'None: nothing is sent, and the page says so' },

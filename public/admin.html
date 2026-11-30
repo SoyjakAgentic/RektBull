@@ -30,6 +30,12 @@
           <div class="chart-head"><h2>Dashboard</h2><label class="inline">Last <select id="dash-days"><option value="1">day</option><option value="7">7 days</option><option value="30" selected>30 days</option><option value="365">year</option></select></label></div>
           <div id="dash"></div>
         </section>
+        <section class="card" id="xc-card">
+          <h2>Cross-chain swap fees</h2>
+          <p class="muted small">RektBull's fee on cross-chain swaps, per provider (swaps that arrived). Relay keeps it as a balance at Relay until the fee wallet claims it: Claim starts it here, and Relay pays only on a signature from the fee wallet itself, so connect that wallet (your hardware wallet) to sign. The payout always goes to the fee wallet. LI.FI pays its fee onchain as each swap runs.</p>
+          <div id="xc-fees"></div>
+          <p id="xc-fees-msg" class="msg"></p>
+        </section>
       </div>
 
       <div data-pane="controls">

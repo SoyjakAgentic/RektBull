@@ -42,6 +42,7 @@ const SERVICES = {
   approval_cleanup: { name: 'Approval cleanup', group: 'Checks', stops: 'New cleanups. Revokes the wallet already signed still go through.', shown: 'its card on the Safety page' },
   // Desks.
   trade: { name: 'Trade desk (swaps, including Launches buys)', group: 'Trading', stops: 'Buys, and new automatic-trading permissions and intents.', open: 'Sells, cancels and revokes.', page: '/trade', shown: 'the Trade menu link, its tiles and links' },
+  crosschain: { name: 'Cross-chain swaps (Relay, LI.FI)', group: 'Trading', stops: 'New quotes.', open: 'Swaps already sent: their status is still checked, and refunds are Relay\'s and LI.FI\'s own.', shown: 'its card on the Trade page' },
   perps: { name: 'Perps (Hyperliquid)', group: 'Trading', stops: 'Opening or adding to positions, leverage and margin changes, and new agent approvals.', open: 'Closing, cancelling and revoking.', page: '/perps', shown: 'links to the Perps page' },
   sniper: { name: 'Graduation sniper and automatic copies (budgets on Solana, BNB Chain and Base)', group: 'Trading', stops: 'Automatic buys (at graduation and copies), new candidates\' checks, and new budgets.', open: 'Automatic exits, cancelling a budget and withdrawing its coins.', shown: 'its cards on the Launches page' },
   perps_copy: { name: 'Perps copy trading', group: 'Trading', stops: 'New copies of a trader\'s opens, and new follows.', open: 'Closing copies when the trader closes, and stopping a copy (with or without closing its positions).', shown: 'its card on the Perps page' },

@@ -13,7 +13,9 @@ For RektBull's owners. Open `/admin` and sign in with a wallet listed in
 - **Limits:** each value has bounds, so a typo can't set an audit to $0.
 - **What it can't do:** move money, show or change an API key, or change a
   contract. The 1% trade fee and the 0.1% yield fee are fixed in the audited
-  contracts.
+  contracts. The one claim it can start is RektBull's own cross-chain fee
+  balance at Relay, paid only to the fee wallet and only on that wallet's own
+  signature (below, and docs/CROSSCHAIN.md).
 - **Cost:** no new service. Settings are a few rows in the existing database,
   read again at most once a minute; nothing runs on a timer for the web service.
 
@@ -196,6 +198,14 @@ Each change needs a reason and is logged (`regions:<venue>`).
   intervals), alert delivery by channel (sent, failed, overdue), and services
   that errored today or are switched off. Nothing here calls an outside
   service.
+- **Cross-chain swap fees:** RektBull's fee per provider (Relay, LI.FI) on swaps
+  that arrived, with their volume, those still on their way, and those refunded
+  or failed (`crosschain_swaps`); Relay's balance waiting for the fee wallet
+  (Relay's API), and LI.FI's older fees in its FeeCollector. **Claim to the fee
+  wallet** starts a claim of Relay's balance: the recipient is always the fee
+  wallet, and Relay pays only once the fee wallet itself (the owner's hardware
+  wallet) signs Relay's message, which the server checks before passing it on.
+  Logged in the change log.
 
 ## External services
 

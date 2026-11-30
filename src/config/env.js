@@ -62,6 +62,17 @@ const env = {
   tradingEnabled: process.env.TRADING_ENABLED === 'true',
   swapFeeBps: int(process.env.SWAP_FEE_BPS, 100), // 1%; the Trade Router caps it at 1% onchain
   swapFeeWalletEvm: (process.env.SWAP_FEE_WALLET_EVM || '').toLowerCase(),
+  // Cross-chain swaps (trade/crosschain.js, docs/CROSSCHAIN.md): Relay first, LI.FI when Relay can't quote or delivers
+  // over CROSSCHAIN_LIFI_MARGIN_BPS less. The fee goes to SWAP_FEE_WALLET_EVM (Relay's app fee recipient; LI.FI's
+  // fee wallet is set on its partner portal and must be the same). Relay needs an API key; LI.FI works without one.
+  crosschainFeeBps: Math.min(100, Math.max(0, int(process.env.CROSSCHAIN_FEE_BPS, 50))), // 0.5%; never above 1%
+  crosschainLifiMarginBps: Math.max(0, int(process.env.CROSSCHAIN_LIFI_MARGIN_BPS, 50)),
+  relayApiKey: (process.env.RELAY_API_KEY || '').trim(),
+  lifiApiKey: (process.env.LIFI_API_KEY || '').trim(),
+  lifiIntegrator: (process.env.LIFI_INTEGRATOR || 'rektbull').trim(),
+  // The bridges LI.FI may use (its tool keys, /v1/tools): reviewed ones only. A route through any other is refused.
+  lifiBridges: (process.env.LIFI_BRIDGES ?? 'across,stargateV2,cctp,cctpFast,relaydepository,mayan,mayanMCTP,mayanFastMCTP,arbitrum,polygon,near')
+    .split(',').map(s => s.trim()).filter(s => /^[a-zA-Z0-9]{1,32}$/.test(s)),
   // RektBull's Solana fee wallet (a public address; Solana addresses are case-sensitive). Unset: Solana trades carry no fee.
   swapFeeWalletSolana: (process.env.SWAP_FEE_WALLET_SOLANA || '').trim(),
   // Solana's Yellowstone gRPC stream (providers/yellowstone.js): Chainstack's add-on, or any Yellowstone provider.

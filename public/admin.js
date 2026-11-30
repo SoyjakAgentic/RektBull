@@ -289,7 +289,47 @@
   }
 
   /* ── tabs ── */
-  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash()]), services: loadServices, tools: loadTools, accounts: async () => {}, controls: async () => {}, log: async () => {} };
+  /* ── Cross-chain swap fees: per provider, Relay's balance and its claim (signed by the fee wallet itself) ── */
+  async function loadCrosschain() {
+    const x = await api('GET', '/v1/admin/crosschain');
+    const NAME = { relay: 'Relay', lifi: 'LI.FI' };
+    const usd = v => `$${Number(v || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    const rows = Object.entries(x.providers || {}).map(([p, s]) => el('tr', {}, el('td', {}, NAME[p] || p),
+      el('td', { class: 'num' }, String(s.success?.swaps || 0)), el('td', { class: 'num' }, usd(s.success?.fee_usd)), el('td', { class: 'num' }, usd(s.success?.volume_usd)),
+      el('td', { class: 'num' }, String(s.submitted?.swaps || 0)), el('td', { class: 'num' }, String((s.refunded?.swaps || 0) + (s.failed?.swaps || 0)))));
+    const rb = x.relay_balance || {};
+    const balances = rb.error ? [el('p', { class: 'small muted' }, `Relay balance: ${rb.error}.`)] : [
+      el('p', { class: 'small' }, `Waiting at Relay: ${usd(rb.total_usd)}${rb.available_usd !== null && rb.available_usd !== undefined ? ` (${usd(rb.available_usd)} available to claim)` : ''}. `, el('span', { class: 'muted' }, `(${rb.source})`)),
+      ...(rb.balances || []).map(b => el('div', { class: 'row small' }, `${b.amount} ${b.symbol || ''} on chain ${b.chain_id}${b.usd !== null ? ` (${usd(b.usd)})` : ''} `,
+        el('button', { class: 'btn', type: 'button', onclick: () => claim(b, x.fee_wallet) }, 'Claim to the fee wallet'))),
+    ];
+    const lf = x.lifi_legacy || {};
+    $('xc-fees').replaceChildren(
+      el('p', { class: 'small' }, `Fee: ${x.fee_bps / 100}% · fee wallet ${x.fee_wallet || 'not set (SWAP_FEE_WALLET_EVM)'}`),
+      el('div', { class: 'tablewrap' }, el('table', { class: 'rank' }, el('thead', {}, el('tr', {}, ...['Provider', 'Arrived', 'Fee earned', 'Volume', 'On their way', 'Refunded or failed'].map((h, i) => el('th', i ? { class: 'num' } : {}, h)))), el('tbody', {}, ...rows))),
+      ...balances,
+      el('p', { class: 'small muted' }, lf.error ? `LI.FI: ${lf.error}.` : `LI.FI, older fees in its FeeCollector: ${(lf.balances || []).map(b => `${b.amount} ${b.symbol} on chain ${b.chain_id}`).join(', ') || 'none'}. ${lf.note}`),
+    );
+  }
+  async function claim(b, feeWallet) {
+    const reason = window.prompt(`Claim ${b.amount} ${b.symbol || ''} from Relay to the fee wallet ${feeWallet}.\n\nWhy? (kept in the change log)`);
+    if (reason === null) return;
+    try {
+      const c = await api('POST', '/v1/admin/crosschain/relay-claim', { chain_id: b.chain_id, currency: b.currency, reason });
+      const accounts = (await window.RB.request('eth_requestAccounts')).map(a => a.toLowerCase());
+      if (!accounts.includes(c.fee_wallet)) return say('xc-fees-msg', `Switch your wallet to the fee wallet ${c.fee_wallet}, then click Claim again: Relay pays only on its signature.`, 'bad');
+      say('xc-fees-msg', 'Sign Relay\'s claim message with the fee wallet…');
+      const message = c.sign_raw ? c.message : window.ethers.hexlify(window.ethers.toUtf8Bytes(c.message));
+      const signature = await window.RB.request('personal_sign', [message, c.fee_wallet]);
+      const done = await api('POST', `/v1/admin/crosschain/relay-claim/${encodeURIComponent(c.request_id)}/signed`, { signature, reason });
+      say('xc-fees-msg', `Sent to Relay. ${done.detail}`, 'ok');
+      await loadCrosschain();
+    } catch (err) {
+      say('xc-fees-msg', err.status === 401 ? 'Your sign-in is older than 15 minutes, or ended. Sign in again, then claim again.' : err.message, 'bad');
+    }
+  }
+
+  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: async () => {}, controls: async () => {}, log: async () => {} };
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
     tab = LOADERS[name] ? name : 'dash';

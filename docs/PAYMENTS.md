@@ -17,6 +17,7 @@ Crypto only. Every paid run goes through the same payment gate
 | **Automation fee** (Polymarket) | Each automatic entry RektBull's Session Key places that fills: 1% of what filled, at least $0.25, from Safety Pro AI credits, on top of the AI builder fee | Yes (wallet sign-in; Safety Pro) | `polymarket/auto.js` |
 | **Predictions fee** (a Polymarket builder code) | Each order prepared on `/predictions`: 0.1% of what fills, charged by Polymarket on the fill | Yes (wallet sign-in) | `polymarket/desk.js`, `polymarket/orders.js` |
 | **Perps fee** (a Hyperliquid builder code) | Each perp order RektBull sends to Hyperliquid, placed by the user or by their agent: 0.01% of what fills, taken by Hyperliquid on the fill. A fix from a RektBull proposal (a stop-loss, reducing by half): 0.05% | Yes (wallet sign-in) | `hyperliquid/relay.js`, `routes/hyperliquid.js`, `hyperliquid/protect.js` |
+| **Cross-chain swap fee** (Relay app fee, LI.FI integrator fee) | Each cross-chain swap: 0.5% of what's sent, on top of the provider's own, shown in the quote. Relay keeps it as a balance at Relay that the fee wallet claims (its own signature); LI.FI pays it onchain in the same transaction (docs/CROSSCHAIN.md) | Yes (wallet sign-in) | `trade/crosschain.js`, `trade/crosschainFees.js` |
 | **Claim fee** | Airdrops and rewards claimed through RektBull: 5% of what arrives, in the claimed tokens | No | `services/claims.js` |
 
 ## Order a run is paid in

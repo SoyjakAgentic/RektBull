@@ -66,6 +66,8 @@ async function main() {
     job('wallet_tracker', 5 * 1000, () => require('./services/walletTracker').tick());
     // Alerts out to Telegram, email and browser push, every 5 seconds (a followed wallet's trade is only a signal while it's fresh).
     job('alerts', 5 * 1000, () => require('./alerts/dispatch').tick());
+    // Cross-chain swaps on their way: their status from Relay or LI.FI, every 30 seconds (the fee counts once one succeeds).
+    job('crosschain', 30 * 1000, () => require('./trade/crosschain').refreshOpen());
     logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
   }
   if ((role === 'trade' || role === 'all') && env.databaseUrl) {

@@ -35,6 +35,7 @@ payments.
 | `GET /v1/trading/auto/delegation`, `GET /v1/trading/auto/allowances` | The exact permission to sign, and the approvals the router needs |
 | `POST/GET /v1/trading/auto/intents` | Automatic trades (Base Sepolia until the audit): simulated, then sent by RektBull's session key through the user's permission |
 | `GET /perps`, `GET /v1/hyperliquid/markets`, `…/account`, `…/approvals` | Hyperliquid perps: markets for everyone; the signed-in wallet's own margin, positions, orders and approvals (docs/HYPERLIQUID.md) |
+| `GET /v1/crosschain/config`, `POST /v1/crosschain/quotes`, `…/swaps/:id/submitted`, `GET …/swaps` | Cross-chain swaps: Relay first, then LI.FI; each quote checked (RektBull's 0.5%, the provider's own contracts, the user's own wallet, a simulation), sent by the user's wallet (docs/CROSSCHAIN.md) |
 | `POST /v1/hyperliquid/exchange` | Passes on an order, cancel, leverage change or approval signed in the browser; never a transfer or withdrawal |
 | `GET /points`, `GET /v1/points`, `POST /v1/points/passes/:product` | RektBull Points: a rebate of trading fees (25%, $0.10 a point, at most 1 billion), spent on subscriptions (docs/POINTS.md) |
 | `GET /predictions`, `GET /v1/polymarket/events`, `…/markets/:slug`, `…/books/:assetId`, `…/positions` | Polymarket: markets, order books, resolution notes and positions (docs/POLYMARKET.md) |
@@ -155,6 +156,7 @@ docs/                  scope, payments, free tier, deploy, migration from Soyjak
 - [docs/AI_PROPOSALS.md](docs/AI_PROPOSALS.md): AI forecasts, the public track record, and proposals paid from Safety Pro AI credits
 - [docs/POINTS.md](docs/POINTS.md): RektBull Points, a rebate of trading fees spendable on subscriptions
 - [docs/POLYMARKET.md](docs/POLYMARKET.md): prediction markets on Polymarket, from the user's own wallet
+- [docs/CROSSCHAIN.md](docs/CROSSCHAIN.md): cross-chain swaps through Relay and LI.FI, the 0.5% fee and how it's claimed
 - [docs/HYPERLIQUID.md](docs/HYPERLIQUID.md): perps on Hyperliquid, manual and automatic, and what's enforced where
 - [docs/TRADE_DESK_STATUS.md](docs/TRADE_DESK_STATUS.md): where the trade desk was paused, and how to pick it back up
 - [docs/AUDIT_BRIEF.md](docs/AUDIT_BRIEF.md): scope, guarantees and questions for the contract audit
