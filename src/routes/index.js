@@ -114,6 +114,13 @@ router.get('/v1/credits', requireAuth, async (req, res) => {
 router.post('/v1/invoices', requireAuth, async (req, res) => {
   res.status(201).json(await invoices.create(req.account.id, req.body || {}));
 });
+// A QR code of a deposit address, for an exchange's app to scan (an address only: nothing else is drawn).
+router.get('/v1/qr.svg', async (req, res) => {
+  const text = String(req.query.address || '');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(text)) return res.status(400).json({ error: 'bad_request', message: 'address must be an EVM address.' });
+  const svg = await require('qrcode').toString(text, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#000000', light: '#ffffff' } });
+  res.set('content-type', 'image/svg+xml').set('cache-control', 'public, max-age=86400').send(svg);
+});
 router.get('/v1/invoices', requireAuth, async (req, res) => res.json({ invoices: await invoices.list(req.account.id) }));
 router.get('/v1/invoices/:id', requireAuth, async (req, res) => res.json(await invoices.get(req.account.id, req.params.id)));
 
@@ -243,7 +250,10 @@ router.post('/v1/tokens/report', paidRoute('token_report', {
 
 // ── Contract Audit: a first-pass review of a verified contract, with Slither in the analyzer service ──
 const contractAudit = require('../services/contractAudit');
+// It takes minutes, so it runs on the worker (payments/backgroundRuns.js): charged and queued here, answered at once
+// with 202 and the run's id, read back at GET /v1/runs/:id. `run` below is used only for a charge that can't be queued.
 router.post('/v1/contracts/audit', paidRoute('contract_audit', {
+  background: true,
   validate: req => contractAudit.parse(req.body),
   // Kept by run id, so the PDF report can be downloaded later by whoever holds the run id (the buyer).
   run: async (input, req, { runId }) => {
@@ -252,6 +262,12 @@ router.post('/v1/contracts/audit', paidRoute('contract_audit', {
     return { ...result, report_pdf: `/v1/contracts/audit/${runId}/report.pdf` };
   },
 }));
+// A paid run that runs on the worker: queued, running, then its result (or why it failed, and that it was given back).
+router.get('/v1/runs/:id', async (req, res) => {
+  const r = await require('../payments/backgroundRuns').read(req.params.id, req.account);
+  if (!r) return res.status(404).json({ error: 'not_found', message: 'No run with that id for this account.' });
+  res.json(r);
+});
 router.get('/v1/contracts/audit/:runId/report.pdf', async (req, res, next) => {
   try {
     const r = await contractAudit.report(req.params.runId);

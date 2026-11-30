@@ -216,6 +216,9 @@ Object.assign(process.env, {
     await page.getByText('Waiting for your payment').waitFor();
     const depositTo = (await page.textContent('#deposit-address')).trim();
     assert.equal(depositTo, ethers.HDNodeWallet.fromMnemonic(MNEMONIC, "m/44'/60'/0'/0/1").address.toLowerCase());
+    // Its QR code, for an exchange's app to scan: drawn (it loaded), and of this address.
+    assert.equal(await page.getAttribute('#deposit-qr', 'src'), `/v1/qr.svg?address=${depositTo}`);
+    assert.ok(await page.evaluate(() => document.getElementById('deposit-qr').complete && document.getElementById('deposit-qr').naturalWidth > 0), 'the QR code loaded');
     await page.getByRole('button', { name: 'Send from my wallet' }).click();
     await page.locator('#topup-msg', { hasText: 'Sent' }).waitFor();
     assert.equal(sent.length, 1);
@@ -224,7 +227,7 @@ Object.assign(process.env, {
     const [to, amount] = new ethers.Interface(['function transfer(address,uint256)']).decodeFunctionData('transfer', sent[0].data);
     assert.equal(to.toLowerCase(), depositTo);
     assert.equal(amount, 10_000_000n, '10 USDC');
-    console.log('✔ top up: a deposit address, and the wallet is asked to send exactly 10 USDC to it on Base');
+    console.log('✔ top up: a deposit address with its QR code, and the wallet is asked to send exactly 10 USDC to it on Base');
 
     // Or pay from this wallet: a tagged amount straight to the treasury, reported, and followed.
     assert.equal(await page.locator('#t-how').isVisible(), true, 'the card says which way is which');
@@ -271,6 +274,30 @@ Object.assign(process.env, {
     await page.getByRole('button', { name: /Quick check/ }).click();
     await page.getByText('Paid with your Safety Pro pass').first().waitFor();
     console.log('✔ Safety Pro: refused without enough credits; bought from credits; shows the AI allowance as a percentage left; then checks use the pass');
+
+    // The contract audit runs on the worker: the page starts it, survives a reload, and shows it once it's done.
+    const bg = require('../../src/payments/backgroundRuns');
+    bg.RUNNERS.contract_audit = async input => ({
+      chain: input.chain, address: input.address, contract: { name: 'Vault', proxy: false }, units: [],
+      slither: [], leads: [], compiler: [], note: 'Flags for a person to confirm.', checked_at: new Date().toISOString(), sources: ['Slither (test)'],
+      summary: { markdown: '## What this contract is\nA vault.', written_by: 'test-model' }, report_pdf: '/v1/contracts/audit/x/report.pdf',
+    });
+    const acctRow = (await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()])).rows[0];
+    await credits.add(acctRow.id, 9900, 'adjustment', 'test:audit');
+    const beforeAudit = await credits.balance(acctRow.id);
+    await page.fill('#audit-address', '0x' + '6'.repeat(40));
+    await page.getByRole('button', { name: /Run the audit/ }).click();
+    await page.locator('#audit-msg', { hasText: 'you can leave this page and come back' }).waitFor();
+    assert.equal(await credits.balance(acctRow.id), beforeAudit - 9900, '$99 from credits when it starts');
+    await page.reload();
+    await page.locator('#audit-msg', { hasText: 'you can leave this page and come back' }).waitFor();
+    assert.equal(await page.locator('#audit').isDisabled(), true, 'picked up again after the reload');
+    await bg.tick();
+    await page.locator('#audit-result h3', { hasText: 'Vault' }).waitFor({ timeout: 15000 });
+    assert.match(await page.textContent('#audit-result'), /Written by test-model/);
+    assert.equal(await page.getByRole('link', { name: 'Download the PDF report' }).count(), 1);
+    assert.equal(await page.evaluate(() => localStorage.getItem('rb:audit-run')), null, 'forgotten once shown');
+    console.log('✔ contract audit: started, charged, picked up again after a reload, shown when the worker has run it');
 
     // Approval cleanup: a free preview, then the paid list, then revoking from the wallet.
     assert.equal((await page.inputValue('#a-wallet')).toLowerCase(), wallet.address.toLowerCase(), 'the signed-in wallet is filled in');

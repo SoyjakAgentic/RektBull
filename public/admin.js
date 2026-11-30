@@ -109,7 +109,7 @@
   }
 
   function regions(r) {
-    $('regions-header').replaceChildren(el('span', { class: r.header ? 'muted' : 'bad' }, r.note), r.header ? ` Your request: ${r.your_region || r.your_country || 'no country'}.` : '');
+    $('regions-header').replaceChildren(el('span', { class: r.header ? 'muted' : 'bad' }, r.note), r.header ? ` Your request: ${r.your_region || r.your_country || 'no country'}.` : '', ...(r.warning ? [el('br'), el('span', { class: 'bad' }, r.warning)] : []));
     $('regions').replaceChildren(...r.venues.map(v => {
       const input = el('textarea', { rows: '2', cols: '60', 'aria-label': `${v.name}: blocked countries` }, v.countries.join(', '));
       return el('div', { class: 'row' },

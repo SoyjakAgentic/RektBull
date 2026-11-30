@@ -79,6 +79,7 @@ const PRODUCTS = {
     price_cents: 9900,
     points: null,
     x402: true,
+    x402_timeout_seconds: 900, // it runs for minutes on the worker, then settles (payments/backgroundRuns.js)
   },
   presign_check: {
     kind: 'run',

@@ -46,8 +46,14 @@ async function takeAllowance(subject, key, limit) {
 const giveBackAllowance = (subject, key) =>
   db.query('UPDATE free_usage SET count = GREATEST(count - 1, 0) WHERE subject = $1 AND product = $2 AND day = $3', [subject, key, today()]);
 
+/**
+ * The URL a payment is for: under PUBLIC_URL when it's set, since behind a proxy (a Cloudflare Worker) the request's
+ * own Host is the service's run.app address; else as the request came in.
+ */
+const resourceOf = req => `${process.env.PUBLIC_URL ? require('../config/env').publicUrl : `${req.protocol}://${req.get('host')}`}${req.originalUrl}`;
+
 function paymentRequired(p, req, extra = {}) {
-  const resource = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+  const resource = resourceOf(req);
   const accepts = p.x402 && x402.enabled() ? [x402.requirements(p, resource)] : [];
   return {
     x402Version: x402.X402_VERSION,
@@ -70,9 +76,10 @@ async function acquire(p, req, runId) {
   const header = req.get('x-payment');
   if (header) {
     if (!p.x402 || !x402.enabled()) throw Object.assign(new Error('This product does not take x402 payments'), { status: 400 });
-    const resource = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
-    const accepted = await x402.accept(header, x402.requirements(p, resource));
-    return { method: 'x402', payer: accepted.payer, commit: accepted.settle, rollback: async () => {} };
+    const resource = resourceOf(req);
+    const reqs = x402.requirements(p, resource);
+    const accepted = await x402.accept(header, reqs);
+    return { method: 'x402', payer: accepted.payer, commit: accepted.settle, rollback: async () => {}, undo: { kind: 'x402', requirements: reqs }, payment: header };
   }
   const acct = req.account;
   if (!acct) return null;
@@ -108,7 +115,7 @@ async function acquire(p, req, runId) {
     } else if (rail === 'credits') {
       try {
         await credits.spend(acct.id, p.price_cents, 'run', `run:${runId}`);
-        return { method: 'credits', commit: async () => {}, rollback: () => credits.refund(acct.id, p.price_cents, runId) };
+        return { method: 'credits', commit: async () => {}, rollback: () => credits.refund(acct.id, p.price_cents, runId), undo: { kind: 'credits', account: acct.id, cents: p.price_cents } };
       } catch (err) {
         if (!(err instanceof credits.InsufficientCredits)) throw err;
       }
@@ -125,7 +132,14 @@ async function acquire(p, req, runId) {
 /** Paid runs that are an AI agent of their own: refused, before any charge, while an admin has it switched off. */
 const AGENT_OF = { contract_audit: 'contract_audit' };
 
-function paidRoute(productId, { validate, run, record = input => input }) {
+/**
+ * background: true for a run that takes minutes (the contract audit). It's charged and queued here, answered at
+ * once (202, with the run's id), run on the worker (payments/backgroundRuns.js, its runner named there), and read
+ * back with GET /v1/runs/:id. A failed run is given back there, the same as here; an x402 payment is settled there,
+ * only after the run succeeds. Only a charge that says how to give itself back (undo) can be queued; any other is
+ * run here as before.
+ */
+function paidRoute(productId, { validate, run, record = input => input, background = false }) {
   product(productId); // an unknown product fails when the route is made, not on its first request
   return async (req, res) => {
     const p = product(productId); // read on each request: an admin may have changed the price
@@ -156,7 +170,7 @@ function paidRoute(productId, { validate, run, record = input => input }) {
         await giveBackAllowance(subject, k);
         return res.status(429).json({ error: 'free_limit', message: `${p.title} is free up to ${FREE_RUNS.per_ip_per_day} a day from one connection. Try again tomorrow.` });
       }
-      charge = { method: 'free', commit: async () => {}, rollback: async () => { await giveBackAllowance(subject, k); await giveBackAllowance(ip, k); } };
+      charge = { method: 'free', commit: async () => {}, rollback: async () => { await giveBackAllowance(subject, k); await giveBackAllowance(ip, k); }, undo: { kind: 'free', subjects: [subject, ip], key: k } };
     }
     try {
       if (!charge) charge = await acquire(p, req, runId);
@@ -169,9 +183,22 @@ function paidRoute(productId, { validate, run, record = input => input }) {
       return res.status(402).json(paymentRequired(p, req, balance === null ? {} : { credits_balance_cents: balance }));
     }
 
+    const priced = charge.method === 'credits' || charge.method === 'x402';
+    if (background && charge.undo) {
+      await db.query(
+        `INSERT INTO runs (id, account_id, product, payment_method, price_cents, input, x402_payer, status, undo, x402_payment)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8, $9)`,
+        [runId, req.account?.id || null, p.id, charge.method, priced ? p.price_cents : 0, JSON.stringify(input), charge.payer || null, JSON.stringify(charge.undo), charge.payment || null],
+      );
+      return res.status(202).json({
+        status: 'queued',
+        message: `${p.title} started. It takes a few minutes: read it back at the poll address. ${charge.method === 'x402' ? 'Your payment is settled only if it succeeds.' : 'If it fails, it is given back.'}`,
+        run: { id: runId, status: 'queued', poll: `/v1/runs/${runId}`, paid_with: charge.method, ...(priced ? { price_cents: p.price_cents } : {}) },
+      });
+    }
     await db.query(
       'INSERT INTO runs (id, account_id, product, payment_method, price_cents, input, x402_payer) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-      [runId, req.account?.id || null, p.id, charge.method, charge.method === 'credits' || charge.method === 'x402' ? p.price_cents : 0, JSON.stringify(record(input)), charge.payer || null],
+      [runId, req.account?.id || null, p.id, charge.method, priced ? p.price_cents : 0, JSON.stringify(record(input)), charge.payer || null],
     );
 
     let result, aiUsd = 0;
@@ -197,4 +224,4 @@ function paidRoute(productId, { validate, run, record = input => input }) {
   };
 }
 
-module.exports = { paidRoute, acquire, paymentRequired, takeAllowance, FREE_RUNS };
+module.exports = { paidRoute, acquire, paymentRequired, takeAllowance, giveBackAllowance, FREE_RUNS };

@@ -27,7 +27,9 @@ function requirements(p, resource) {
     description: `RektBull: ${p.title}`,
     mimeType: 'application/json',
     payTo: env.x402PayTo,
-    maxTimeoutSeconds: TIMEOUT_SECONDS,
+    // A run that takes minutes (the contract audit) gets a window long enough to settle after it: the signed
+    // authorization expires after this, and an expired one can't be settled (the run then isn't charged).
+    maxTimeoutSeconds: p.x402_timeout_seconds || TIMEOUT_SECONDS,
     asset: X402_ASSET.address,
     extra: { name: X402_ASSET.name, version: X402_ASSET.version },
   };
@@ -56,13 +58,14 @@ const payerOf = payload => String(payload?.payload?.authorization?.from || '').t
 async function accept(header, reqs) {
   const paymentPayload = decodeHeader(header);
   await facilitator.verifyX402Payment({ paymentPayload, paymentRequirements: reqs });
-  return {
-    payer: payerOf(paymentPayload),
-    settle: async () => {
-      const { txHash } = await facilitator.settleX402Payment({ paymentPayload, paymentRequirements: reqs });
-      return { txHash, header: encodeResponse({ success: true, transaction: txHash, network: reqs.network, payer: payerOf(paymentPayload) }) };
-    },
-  };
+  return { payer: payerOf(paymentPayload), settle: () => settle(header, reqs) };
 }
 
-module.exports = { X402_VERSION, enabled, requirements, decodeHeader, encodeResponse, payerOf, accept };
+/** Moves the USDC of a payment verified earlier (by accept); for a run finished on the worker, from what was kept. */
+async function settle(header, reqs) {
+  const paymentPayload = decodeHeader(header);
+  const { txHash } = await facilitator.settleX402Payment({ paymentPayload, paymentRequirements: reqs });
+  return { txHash, header: encodeResponse({ success: true, transaction: txHash, network: reqs.network, payer: payerOf(paymentPayload) }) };
+}
+
+module.exports = { X402_VERSION, enabled, requirements, decodeHeader, encodeResponse, payerOf, accept, settle, TIMEOUT_SECONDS };

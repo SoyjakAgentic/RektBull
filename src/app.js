@@ -10,6 +10,8 @@ const routes = require('./routes');
 function createApp() {
   const app = express();
   app.set('trust proxy', 1); // behind Cloud Run's load balancer
+  // Behind Cloudflare: only requests carrying its secret header, and the visitor's address from it (middleware/origin.js).
+  app.use(require('./middleware/origin').originLock);
   // The Predictions page sends the user's signed orders from the browser straight to Polymarket's order
   // book, and asks Polymarket's geoblock check first: those two hosts only, on top of helmet's defaults.
   app.use(helmet({ contentSecurityPolicy: { directives: { connectSrc: ["'self'", 'https://clob.polymarket.com', 'https://polymarket.com'] } } }));

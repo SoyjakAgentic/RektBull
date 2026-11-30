@@ -1,7 +1,8 @@
 # Builds one image and deploys it as Cloud Run services:
 #   rektbull-api     SERVICE_ROLE=web     (scales with traffic; serves rektbull.com and /v1; no KMS access)
 #   rektbull-worker  SERVICE_ROLE=worker  (one always-on instance: deposit watcher, risk monitor,
-#                                          alert delivery, data retention)
+#                                          alert delivery, data retention, the AI digest and picks,
+#                                          and paid runs that take minutes: the contract audit)
 #   rektbull-trade   SERVICE_ROLE=trade   (one always-on instance, its own service account:
 #                                          the only identity allowed to sign with RektBull's KMS keys)
 #                    Deployed only when _DEPLOY_TRADE=true: it runs automatic trading, which
@@ -47,7 +48,7 @@ steps:
       - --no-cpu-throttling
       - --service-account=rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com
       - --update-env-vars=SERVICE_ROLE=worker
-      - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
+      - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
     args:

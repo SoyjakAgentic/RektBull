@@ -102,18 +102,21 @@ published hash) and runs Slither's detectors; nothing in a contract is run.
    It deploys `rektbull-analyzer`: private (`--no-allow-unauthenticated`),
    2 CPU and 4 GiB, one analysis per instance, scaled to zero between audits
    (the first audit after a quiet spell waits a few seconds to start).
-2. Let the API call it, and only the API:
+2. Let the worker call it, and only the worker (it runs the audits):
    ```bash
    gcloud run services add-iam-policy-binding rektbull-analyzer --region=<region> \
-     --member=serviceAccount:rektbull-api@<project>.iam.gserviceaccount.com --role=roles/run.invoker
+     --member=serviceAccount:rektbull-worker@<project>.iam.gserviceaccount.com --role=roles/run.invoker
    ```
    On Cloud Run each call carries an ID token for that account
    (`src/services/contractAudit.js`).
-3. Set `ANALYZER_URL` on `rektbull-api` to the service's `run.app` address.
-   Unset, or if it's down, audits are refused and nobody is charged.
+3. Set `ANALYZER_URL` on `rektbull-worker` to the service's `run.app` address.
+   Unset, or if it's down, each audit fails and is given back: nobody is charged.
 
-An audit can take a few minutes, so `rektbull-api` is deployed with a
-10-minute request timeout (`cloudbuild.yaml`). CI builds the image, checks
+An audit can take a few minutes, longer than a proxy in front of the site
+(Cloudflare) lets one request run, so it runs on the worker
+(`src/payments/backgroundRuns.js`): the API charges and queues it and answers
+at once with its id, and the page reads it back from `GET /v1/runs/:id`. A
+failed audit is given back; an x402 payment is settled only after it succeeds. CI builds the image, checks
 it finds the bugs planted in `analyzer/test/vulnerable.json`, and runs
 `test/contractAudit.test.js` against it.
 
