@@ -96,6 +96,7 @@
   `MEME_PROPOSAL_MODEL`), called only from `src/ai/claude.js`. AI proposals are suggestions the user approves and signs
   (docs/AI_PROPOSALS.md); meme picks are made by stated rules, and the AI only explains their facts (docs/MEME_PROPOSALS.md).
 - Plain CommonJS on Node 22 (Hardhat 3 in `contracts/` needs 22.13+), no build step. Run `npm test` (and with
-  `TEST_DATABASE_URL` for the end-to-end test) before pushing. The Solana program in `solana/` is Rust
+  `TEST_DATABASE_URL` for the end-to-end test) and `TEST_DATABASE_URL=… npm run test:browser` (the scripts in
+  `test/browser/`, in Playwright's Chromium; `-- name` runs one) before pushing. The Solana program in `solana/` is Rust
   (Anchor 0.32): `cargo build-sbf --arch v0` then `cargo test -p rektbull-orders` there before pushing it.
 - Schema changes are new files in `migrations/`, never edits to applied ones.

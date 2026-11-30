@@ -102,6 +102,7 @@ Etherscan or Blockscout key, and reports need `ANTHROPIC_API_KEY`.
 ```bash
 npm test                                                            # unit tests
 TEST_DATABASE_URL=postgres://user:pass@localhost/rektbull_test npm test   # + end-to-end
+TEST_DATABASE_URL=postgres://user:pass@localhost/rektbull_test npm run test:browser   # the pages, in Chromium
 ```
 
 The autonomous end-to-end test (`TEST_DATABASE_URL=… node --test test/autonomous.e2e.js`,
@@ -110,10 +111,13 @@ trading on a local copy of Base Sepolia against MetaMask's real contracts.
 `test/approvals.e2e.js` (same setup) makes real approvals of every kind on that
 copy, runs approval cleanup on them, and sends the revokes it prepares.
 
-The browser tests drive the pages in Chromium with a stand-in wallet
-(`TEST_DATABASE_URL=… node test/browser/safetyPage.js`, `tradePage.js`, and
-`extension.js`, which loads the extension into Chromium);
-they aren't part of `npm test`. Contract tests are in `contracts/` (`cd contracts && npm test`).
+The browser tests (`test/browser/`) drive the pages in Playwright's Chromium with a
+stand-in wallet; `extension.js` loads the extension into Chromium. `npm run test:browser`
+runs them one at a time (each rebuilds the schema) and prints a summary;
+`npm run test:browser -- safetyPage tradePage` runs only those. They aren't part of
+`npm test`, but CI runs them (the `browser` job). Locally they need Chromium for
+Playwright (`npx playwright install chromium`). Contract tests are in `contracts/`
+(`cd contracts && npm test`).
 
 The end-to-end test drops and recreates the schema in that database, runs a
 fake Base node, and covers sign-in, the free allowance, credits, refunds on
