@@ -23,6 +23,10 @@
     try {
       const out = await api('GET', '/v1/hyperliquid/markets');
       hl.markets = out.markets;
+      hl.hip3 = out.hip3 || { dexes: [] };
+      const listed = (hl.hip3.dexes || []).filter(d => d.tradable);
+      $('m-hip3-note').hidden = !listed.length && !hl.hip3.error;
+      $('m-hip3-note').textContent = hl.hip3.error || `HIP-3 markets (${listed.map(d => d.full_name).join(', ')}) are run by their deployer, who sets their prices, not by Hyperliquid's validators. Each has its own margin, and its fees carry the deployer's share. RektBull's automatic trading stays on Hyperliquid's own markets.`;
       showMarkets();
       say('markets-msg', `Source: ${out.source} (${out.network}), read at ${new Date(out.as_of).toLocaleTimeString()}. Funding is paid every hour; a positive rate is paid by longs.`);
       if (!hl.coin) pick(new URLSearchParams(location.search).get('coin') || 'BTC');
@@ -35,10 +39,12 @@
   function showMarkets() {
     const q = $('m-filter').value.trim().toUpperCase();
     const autoOnly = $('m-auto-only').checked;
-    const rows = hl.markets.filter(m => (!q || m.coin.toUpperCase().includes(q)) && (!autoOnly || m.auto))
+    const group = $('m-group').value;
+    const rows = hl.markets.filter(m => (!q || m.coin.toUpperCase().includes(q)) && (!autoOnly || m.auto) && (group === 'all' || (group === 'hip3') === !!m.hip3))
       .sort((a, b) => (b.day_volume_usd || 0) - (a.day_volume_usd || 0));
     $('markets').replaceChildren(...(rows.length ? rows : [null]).map(m => (m ? el('tr', { class: m.coin === hl.coin ? 'sel' : '' },
-      el('td', {}, el('button', { class: 'link', onclick: () => pick(m.coin) }, m.coin), m.only_isolated ? el('span', { class: 'tag', title: 'Hyperliquid allows only isolated margin here' }, 'isolated only') : null),
+      el('td', {}, el('button', { class: 'link', onclick: () => pick(m.coin) }, m.coin), m.only_isolated ? el('span', { class: 'tag', title: 'Hyperliquid allows only isolated margin here' }, 'isolated only') : null,
+        m.hip3 ? el('span', { class: 'tag', title: `Run by ${m.hip3.dex_name}, who sets its prices. Fees here are ${m.hip3.fee_multiplier}× Hyperliquid's usual.` }, `HIP-3 · ${m.hip3.dex_name}`) : null),
       el('td', { class: 'num' }, px(m.mark_px)),
       el('td', { class: 'num ' + (m.change_24h_pct > 0 ? 'up' : m.change_24h_pct < 0 ? 'down' : '') }, pct(m.change_24h_pct)),
       el('td', { class: 'num' }, m.funding_hourly_pct === null ? '—' : pct(m.funding_hourly_pct, 4)),
@@ -69,7 +75,9 @@
   function showFacts() {
     const m = market(hl.coin);
     if (!m) return;
-    $('o-market-facts').textContent = `${m.coin}: mark ${px(m.mark_px)}, oracle ${px(m.oracle_px)}, funding ${m.funding_hourly_pct === null ? '—' : pct(m.funding_hourly_pct, 4)} an hour, up to ${m.max_leverage}x. Source: Hyperliquid's info API.`;
+    const h = m.hip3;
+    $('o-market-facts').textContent = `${m.coin}: mark ${px(m.mark_px)}, oracle ${px(m.oracle_px)}, funding ${m.funding_hourly_pct === null ? '—' : pct(m.funding_hourly_pct, 4)} an hour, up to ${m.max_leverage}x. Source: Hyperliquid's info API.`
+      + (h ? ` A HIP-3 market run by ${h.dex_name} (deployer ${short(h.deployer)}), who sets its prices: Hyperliquid's validators don't. Its fees are ${h.fee_multiplier}× Hyperliquid's usual (the deployer's share${h.growth_mode ? ', less growth mode\'s 90% discount' : ''}), plus RektBull's ${hl.config?.builder?.max_fee_rate || 'fee'}. It uses ${h.dex_name}'s own margin: move USDC there under "Margin on HIP-3 exchanges" first. RektBull's automatic trading doesn't trade it.` : '');
   }
 
   /* ── the account: positions, margin, liquidation prices, open orders ── */
@@ -100,10 +108,46 @@
         el('td', { class: 'num' }, px(o.px)), el('td', { class: 'num' }, o.size),
         el('td', {}, el('button', { onclick: e => cancelOrder(o, e.target) }, 'Cancel')))) : [el('tr', {}, el('td', { colspan: 5, class: 'muted' }, a.open_orders_error ? '—' : 'No open orders.'))]));
       $('account-source').textContent = `Source: ${a.source} (${a.network})${a.as_of ? ', as of ' + new Date(a.as_of).toLocaleTimeString() : ''}.`;
+      showDexMargins(a);
     } catch (err) {
       say('positions-msg', `Your account couldn't be read: ${err.message}`, 'bad');
     }
   }
+
+  /* ── margin on HIP-3 exchanges: each its own; the user's wallet moves their USDC between them ── */
+
+  function showDexMargins(a) {
+    const dexes = a.dexes || [];
+    $('dex-margins').hidden = !dexes.length && !a.dexes_error;
+    $('dex-list').replaceChildren(...(a.dexes_error ? [el('p', { class: 'small bad' }, a.dexes_error)] : dexes.map(d => el('div', { class: 'tile small' },
+      el('strong', {}, d.name), d.error ? ` · ${d.error}` : ` · ${fmtUsd(d.account_value_usd)} in its margin, ${fmtUsd(d.margin_used_usd)} in use, ${fmtUsd(d.withdrawable_usd)} free to move back`))));
+    const opts = [['', 'Main Hyperliquid account'], ...dexes.map(d => [d.dex, d.name])];
+    for (const id of ['mv-from', 'mv-to']) {
+      const sel = $(id);
+      if (sel.options.length === opts.length) continue;
+      sel.replaceChildren(...opts.map(([v, label]) => el('option', { value: v }, label)));
+    }
+    if ($('mv-to').value === $('mv-from').value && opts.length > 1) $('mv-to').value = opts[1][0];
+  }
+  async function moveUsdc() {
+    const btn = $('mv-send');
+    btn.disabled = true;
+    try {
+      const amount = Number($('mv-amount').value);
+      if (!(amount > 0)) throw new Error('Enter how much USDC to move.');
+      const from = $('mv-from').value; const to = $('mv-to').value;
+      if (from === to) throw new Error('Pick two different accounts.');
+      const name = v => (v === '' ? 'your main Hyperliquid account' : (hl.hip3.dexes.find(d => d.name === v)?.full_name || v));
+      say('mv-msg', `Your wallet will show the move: ${amount} USDC from ${name(from)} to ${name(to)}, to your own address.`);
+      const signed = await walletSign(chainId => H.sendAssetAction({ mainnet: mainnet(), signatureChainId: chainId, user: RB.state.address, sourceDex: from, destinationDex: to, token: hl.hip3.usdc, amount: String(amount), nonce: nonce() }));
+      await api('POST', '/v1/hyperliquid/exchange', signed);
+      say('mv-msg', `Moved ${amount} USDC to ${name(to)}.`, 'ok');
+      await loadAccount(true);
+    } catch (err) {
+      say('mv-msg', err.message, 'bad');
+    } finally { btn.disabled = false; }
+  }
+  $('mv-send').addEventListener('click', moveUsdc);
 
   /* ── the trading key: made here, kept here, approved by the wallet ── */
 
@@ -417,6 +461,7 @@
   }
   $('m-filter').addEventListener('input', showMarkets);
   $('m-auto-only').addEventListener('change', showMarkets);
+  $('m-group').addEventListener('change', showMarkets);
   $('o-coin').addEventListener('change', () => pick($('o-coin').value));
   for (const id of ['o-side', 'o-type', 'o-usd', 'o-px', 'o-trigger', 'o-slip', 'o-reduce']) $(id).addEventListener('input', showPlan);
   $('agent-approve').addEventListener('click', approveAgent);

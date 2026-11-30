@@ -192,6 +192,7 @@ async function review(wallet, { ms = 4000 } = {}) {
   if (acct.open_orders_error) out.not_checked.push(`${acct.open_orders_error}: a stop-loss already on the book may be missed`);
   out.positions = acct.positions.length;
   for (const p of acct.positions) {
+    if (p.dex) { out.not_checked.push(`${p.coin}: a HIP-3 market. These checks cover Hyperliquid's own markets only; set its stop-loss on the Trade card`); continue; }
     const m = list.find(x => x.coin === p.coin);
     if (!m || !(m.mark_px > 0)) { out.not_checked.push(`${p.coin}: Hyperliquid shows no price for it`); continue; }
     let mv;

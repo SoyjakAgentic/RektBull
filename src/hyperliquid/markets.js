@@ -19,6 +19,7 @@ const isAddress = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
  * user's margin away to an accomplice, so automatic trading keeps to deep ones.
  */
 function autoRefusal(m) {
+  if (m.hip3) return `a HIP-3 market: its prices are set by its deployer (${m.hip3.dex_name}), not Hyperliquid's validators`;
   if (m.delisted) return 'delisted';
   if (m.only_isolated) return 'isolated-only market';
   if (!(m.open_interest_usd >= env.hlAutoMinOpenInterestUsd)) return `open interest under $${env.hlAutoMinOpenInterestUsd.toLocaleString('en-US')}`;
@@ -26,23 +27,87 @@ function autoRefusal(m) {
   return null;
 }
 
-function shape([meta, ctxs]) {
+function shape([meta, ctxs], dex = null) {
   if (!Array.isArray(meta?.universe) || !Array.isArray(ctxs)) throw new hl.HyperliquidError('Hyperliquid\'s market list came back in a shape RektBull doesn\'t know');
   return meta.universe.map((u, i) => {
     const c = ctxs[i] || {};
     const mark = num(c.markPx);
     const prev = num(c.prevDayPx);
     const m = {
-      asset: i, coin: u.name, sz_decimals: u.szDecimals, max_leverage: u.maxLeverage, only_isolated: !!u.onlyIsolated, delisted: !!u.isDelisted,
+      asset: dex ? hip3Asset(dex.index, i) : i, coin: u.name, sz_decimals: u.szDecimals, max_leverage: u.maxLeverage, only_isolated: !!u.onlyIsolated, delisted: !!u.isDelisted,
       mark_px: mark, oracle_px: num(c.oraclePx), mid_px: num(c.midPx), prev_day_px: prev,
       change_24h_pct: mark && prev ? Math.round((mark - prev) / prev * 10000) / 100 : null,
       funding_hourly_pct: c.funding === undefined ? null : Number(c.funding) * 100,
       open_interest: num(c.openInterest), open_interest_usd: mark !== null && c.openInterest !== undefined ? Math.round(Number(c.openInterest) * mark) : null,
       day_volume_usd: c.dayNtlVlm === undefined ? null : Math.round(Number(c.dayNtlVlm)),
     };
+    if (dex) {
+      // A HIP-3 market: its deployer runs it and sets its prices, and its fees carry the deployer's share
+      // (Hyperliquid's fee formula: docs/HYPERLIQUID.md "HIP-3 markets"). RektBull's automatic trading stays off it.
+      const scale = Number(u.deployerFeeScale ?? 0);
+      const growth = u.growthMode === 'enabled';
+      m.hip3 = {
+        dex: dex.name, dex_name: dex.full_name, deployer: dex.deployer, growth_mode: growth, deployer_fee_scale: scale,
+        fee_multiplier: Math.round(feeMultiplier(scale, growth) * 1000) / 1000,
+      };
+      return { ...m, auto: false, auto_refusal: autoRefusal(m) };
+    }
     const refusal = autoRefusal(m);
     return { ...m, auto: refusal === null, ...(refusal ? { auto_refusal: refusal } : {}) };
   });
+}
+
+/** A HIP-3 market's asset id, as orders name it: 100000 + the dex's index × 10000 + the market's index in its dex. */
+const hip3Asset = (dexIndex, i) => 100000 + dexIndex * 10000 + i;
+/** Which dex an asset id belongs to: 0 for Hyperliquid's own perps, the HIP-3 dex's index otherwise; null for spot. */
+const dexOfAsset = a => (a >= 100000 ? Math.floor((a - 100000) / 10000) : a < 10000 ? 0 : null);
+
+/**
+ * What a HIP-3 market's fees are, as a multiple of the usual (Hyperliquid's "Fee formula for developers"): the
+ * deployer's share scales them (scale + 1 under 1, scale × 2 from 1), and growth mode cuts them by 90%.
+ */
+const feeMultiplier = (scale, growth) => (scale < 1 ? scale + 1 : scale * 2) * (growth ? 0.1 : 1);
+
+const USDC_TOKEN = 0; // the collateral token index of a dex margined in USDC (spotMeta)
+/** USDC as sendAsset names it ("name:tokenId"), per network (spotMeta, read 30 November 2026). */
+const USDC_SEND = { mainnet: 'USDC:0x6d1e7cde53ba9467b783cb7c530ce054', testnet: 'USDC:0xeb62eee3685fc4c43992febcd9e75443' };
+
+/**
+ * The HIP-3 dexes RektBull lists (HL_HIP3_DEXES, reviewed one by one), read from Hyperliquid: { dexes, markets }.
+ * A dex is traded only when it's margined in USDC, like Hyperliquid's own perps. Each part that couldn't be read
+ * says why. Kept 10 seconds in this process (the markets) and 5 minutes in the shared cache (the dex list).
+ */
+async function hip3({ ms = 10000 } = {}) {
+  const allowed = new Set(env.hlHip3Dexes);
+  if (!allowed.size) return { dexes: [], markets: [] };
+  const list = await hl.info({ type: 'perpDexs' }, { ttl: 300 });
+  const dexes = [];
+  (Array.isArray(list) ? list : []).forEach((d, index) => {
+    if (!d || !index || !allowed.has(d.name)) return;
+    dexes.push({ index, name: d.name, full_name: d.fullName || d.name, deployer: String(d.deployer || '').toLowerCase(), oracle_updater: d.oracleUpdater ? String(d.oracleUpdater).toLowerCase() : null });
+  });
+  const markets = [];
+  await Promise.all(dexes.map(async d => {
+    try {
+      const answer = await hl.info({ type: 'metaAndAssetCtxs', dex: d.name }, { ms });
+      if (answer?.[0]?.collateralToken !== USDC_TOKEN) {
+        Object.assign(d, { tradable: false, why: 'its margin is in a token other than USDC, which RektBull doesn\'t trade yet' });
+        return;
+      }
+      d.tradable = true;
+      d.collateral = 'USDC';
+      markets.push(...shape(answer, d));
+    } catch (err) {
+      Object.assign(d, { tradable: false, why: `its markets couldn't be read: ${err.message}` });
+    }
+  }));
+  return { dexes, markets, source: `${hl.SOURCE}: perpDexs and each dex's metaAndAssetCtxs` };
+}
+
+/** The HIP-3 dexes orders may name, by index, as the relay checks them: Map(index -> name). */
+async function hip3Dexes() {
+  const { dexes } = await hip3();
+  return new Map(dexes.filter(d => d.tradable).map(d => [d.index, d.name]));
 }
 
 /** Every perp market on Hyperliquid's first perp dex, with its asset id (its index, as orders name it). */
@@ -50,7 +115,7 @@ async function markets({ ms = 3000 } = {}) {
   return shape(await hl.info({ type: 'metaAndAssetCtxs' }, { ms }));
 }
 async function market(coin, opts) {
-  const m = (await markets(opts)).find(x => x.coin === coin);
+  const m = String(coin).includes(':') ? (await hip3(opts)).markets.find(x => x.coin === coin) : (await markets(opts)).find(x => x.coin === coin);
   if (!m) throw Object.assign(new Error(`Hyperliquid has no perp market called ${coin}`), { status: 404 });
   return m;
 }
@@ -84,9 +149,17 @@ async function part(fn) {
 async function account(user, { ms = 4000 } = {}) {
   if (!isAddress(user)) throw Object.assign(new Error('user must be a wallet address (0x and 40 hex characters)'), { status: 400 });
   user = user.toLowerCase();
-  const [state, orders] = await Promise.all([
+  const [state, orders, extra] = await Promise.all([
     part(() => hl.info({ type: 'clearinghouseState', user }, { ms })),
     part(() => hl.info({ type: 'frontendOpenOrders', user }, { ms: ms && Math.max(ms, 8000) })),
+    // The HIP-3 dexes RektBull lists: each has its own margin, positions and orders.
+    part(async () => {
+      const { dexes } = await hip3({ ms: Math.max(ms, 10000) });
+      return Promise.all(dexes.filter(d => d.tradable).map(async d => ({
+        dex: d, state: await part(() => hl.info({ type: 'clearinghouseState', user, dex: d.name }, { ms })),
+        orders: await part(() => hl.info({ type: 'frontendOpenOrders', user, dex: d.name }, { ms: ms && Math.max(ms, 8000) })),
+      })));
+    }),
   ]);
   const out = { user, network: hl.network(), source: hl.SOURCE };
   if (state.ok) {
@@ -99,6 +172,22 @@ async function account(user, { ms = 4000 } = {}) {
   } else out.positions_error = `Positions and margin couldn't be read: ${state.error}`;
   if (orders.ok) out.open_orders = (orders.value || []).map(order);
   else out.open_orders_error = `Open orders couldn't be read: ${orders.error}`;
+  // HIP-3 dexes: their positions and orders join the lists (their coins name the dex, as in "xyz:TSLA"); each dex's
+  // margin is shown on its own, since it's separate from the main account's.
+  if (extra.ok) {
+    out.dexes = [];
+    for (const x of extra.value) {
+      const d = { dex: x.dex.name, name: x.dex.full_name };
+      if (x.state.ok) {
+        const s = x.state.value;
+        Object.assign(d, { account_value_usd: num(s.marginSummary?.accountValue), margin_used_usd: num(s.marginSummary?.totalMarginUsed), withdrawable_usd: num(s.withdrawable) });
+        if (out.positions) out.positions.push(...(s.assetPositions || []).map(p => ({ ...position(p), dex: x.dex.name })));
+      } else d.error = `Its margin and positions couldn't be read: ${x.state.error}`;
+      if (x.orders.ok && out.open_orders) out.open_orders.push(...(x.orders.value || []).map(o => ({ ...order(o), dex: x.dex.name })));
+      else if (!x.orders.ok) d.orders_error = `Its open orders couldn't be read: ${x.orders.error}`;
+      out.dexes.push(d);
+    }
+  } else out.dexes_error = `The HIP-3 markets couldn't be read: ${extra.error}`;
   return out;
 }
 
@@ -129,4 +218,4 @@ async function approvals(user, { ms = 5000 } = {}) {
   return out;
 }
 
-module.exports = { markets, market, account, approvals, shape, position, order, autoRefusal, isAddress };
+module.exports = { markets, market, account, approvals, shape, position, order, autoRefusal, isAddress, hip3, hip3Dexes, hip3Asset, dexOfAsset, feeMultiplier, USDC_SEND };

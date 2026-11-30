@@ -9,8 +9,17 @@
  *     agent key that lives in the user's browser;
  *   - approveAgent and approveBuilderFee, signed by the user's own wallet,
  *     and only when that wallet is the one signed in here.
- * What it refuses, whatever is signed: withdrawals, transfers and every other
- * action. Deposits and withdrawals are made on Hyperliquid itself.
+ *   - sendAsset, signed by the user's own wallet, only to move their own USDC
+ *     between their own perp dexes (Hyperliquid's and a HIP-3 dex RektBull
+ *     lists, each with its own margin): to the signer's own address, never
+ *     to spot, a subaccount or anyone else.
+ * What it refuses, whatever is signed: withdrawals, transfers to anyone else
+ * and every other action. Deposits and withdrawals are made on Hyperliquid itself.
+ *
+ * HIP-3 markets (docs/HYPERLIQUID.md "HIP-3 markets"): orders, cancels and
+ * leverage changes may name a HIP-3 market (asset 100000 + dex × 10000 + i)
+ * only on a dex RektBull lists and trades (ctx.hip3), and never from the
+ * trade service ({ auto: true }): automatic trading stays on Hyperliquid's own perps.
  *
  * Trigger orders (take-profit and stop-loss) must be reduce-only, so they can
  * close a position but never open one.
@@ -38,7 +47,7 @@ const hl = require('../providers/hyperliquid');
 const H = require('../../public/hl-core.js');
 
 const L1 = ['order', 'cancel', 'cancelByCloid', 'updateLeverage', 'updateIsolatedMargin'];
-const USER = ['approveAgent', 'approveBuilderFee'];
+const USER = ['approveAgent', 'approveBuilderFee', 'sendAsset'];
 const MAX_ORDERS = 20;
 const DAY = 86400000;
 
@@ -52,11 +61,23 @@ const isAddr = v => isHex(v, 20);
 const isNum = v => typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) && Number(v) > 0;
 const only = (obj, keys, what) => { for (const k of Object.keys(obj)) if (!keys.includes(k)) bad(`${what} has a field RektBull doesn't relay: ${k}`); };
 
-function checkOrder(o, i) {
+/**
+ * Whether `a` is a perp market an action may name: one of Hyperliquid's own (0 to 9999; 10000 and up are spot pairs),
+ * or a HIP-3 market on a dex RektBull lists and trades (hip3: Map(index -> name)), never for the trade service.
+ */
+function checkAsset(a, what, hip3, auto) {
+  if (!Number.isInteger(a) || a < 0) bad(`${what}: the asset must be a perp market's id`);
+  if (a < 10000) return;
+  const dex = a >= 100000 ? Math.floor((a - 100000) / 10000) : null;
+  if (dex === null || !hip3 || !hip3.has(dex)) throw new RelayRefused(`${what}: this isn't a perp market RektBull trades (spot pairs, and HIP-3 dexes RektBull doesn't list, aren't relayed).`, 422, 'market_not_relayed');
+  if (auto) throw new RelayRefused(`${what}: RektBull's automatic trading stays on Hyperliquid's own perps, never a HIP-3 market.`, 422, 'hip3_not_automatic');
+}
+
+function checkOrder(o, i, hip3, auto) {
   const what = `order ${i + 1}`;
   if (!o || typeof o !== 'object') bad(`${what} isn't an order`);
   only(o, ['a', 'b', 'p', 's', 'r', 't', 'c'], what);
-  if (!Number.isInteger(o.a) || o.a < 0 || o.a >= 10000) bad(`${what}: a must be a perp market's index`); // 10000 and up are spot pairs
+  checkAsset(o.a, what, hip3, auto);
   if (typeof o.b !== 'boolean' || typeof o.r !== 'boolean') bad(`${what}: b and r must be true or false`);
   if (!isNum(o.p) || !isNum(o.s)) bad(`${what}: price and size must be positive numbers, as strings`);
   if (o.c !== undefined && !isHex(o.c, 16)) bad(`${what}: c must be a 16-byte hex id`);
@@ -114,7 +135,7 @@ function checkBuilder(action, opens, proposal, auto = false) {
  * opens: it can open or add to a position (an order that isn't reduce-only).
  * approves: it approves an agent or a builder fee.
  */
-function check(body, { wallet, now = Date.now(), proposal = null, auto = false }) {
+function check(body, { wallet, now = Date.now(), proposal = null, auto = false, hip3 = new Map() }) {
   const { action, nonce, signature } = body || {};
   if (!action || typeof action !== 'object' || typeof action.type !== 'string') bad('action is missing');
   if (!Number.isSafeInteger(nonce)) bad('nonce must be the time in milliseconds');
@@ -133,6 +154,20 @@ function check(body, { wallet, now = Date.now(), proposal = null, auto = false }
       if (typeof action.agentName !== 'string' || action.agentName.length > 64) bad('agentName must be a short name');
       const until = / valid_until (\d+)$/.exec(action.agentName);
       if (until && Number(until[1]) > now + H.MAX_AGENT_DAYS * DAY) bad(`an agent can be approved for at most ${H.MAX_AGENT_DAYS} days`);
+    } else if (action.type === 'sendAsset') {
+      // Only the user's own USDC, between their own perp dexes, to themselves.
+      only(action, ['type', 'hyperliquidChain', 'signatureChainId', 'destination', 'sourceDex', 'destinationDex', 'token', 'amount', 'fromSubAccount', 'nonce'], 'sendAsset');
+      if (auto) bad('RektBull\'s trade service never moves money');
+      if (!isAddr(action.destination) || action.destination.toLowerCase() !== String(wallet).toLowerCase()) {
+        throw new RelayRefused('RektBull only relays moving your USDC between your own Hyperliquid margin accounts, to your own address. Transfers to anyone else are made on Hyperliquid itself.', 422, 'not_to_self');
+      }
+      const dexes = new Set(['', ...hip3.values()]);
+      if (!dexes.has(action.sourceDex) || !dexes.has(action.destinationDex) || action.sourceDex === action.destinationDex) {
+        throw new RelayRefused('RektBull only relays moving USDC between Hyperliquid\'s own perps and a HIP-3 dex it lists (never to or from spot).', 422, 'not_between_perp_dexes');
+      }
+      if (action.token !== require('./markets').USDC_SEND[hl.network()]) throw new RelayRefused('Only USDC moves between margin accounts.', 422, 'not_usdc');
+      if (!isNum(action.amount)) bad('amount must be a positive number of USDC, as a string');
+      if (action.fromSubAccount !== '') bad('RektBull doesn\'t relay actions for subaccounts');
     } else {
       only(action, ['type', 'hyperliquidChain', 'signatureChainId', 'maxFeeRate', 'builder', 'nonce'], 'approveBuilderFee');
       if (!isAddr(action.builder) || typeof action.maxFeeRate !== 'string' || !/^\d+(\.\d+)?%$/.test(action.maxFeeRate)) bad('approveBuilderFee needs a builder address and a maxFeeRate such as "0.01%"');
@@ -145,11 +180,11 @@ function check(body, { wallet, now = Date.now(), proposal = null, auto = false }
     let signer;
     try { signer = H.recoverUser(action, payload.signature); } catch { bad('the signature couldn\'t be read'); }
     if (signer !== String(wallet).toLowerCase()) throw new RelayRefused('This approval isn\'t signed by the wallet you\'re signed in with. Switch your wallet to that account and sign again.', 403, 'wrong_signer');
-    return { type: action.type, opens: false, approves: true, payload };
+    return { type: action.type, opens: false, approves: action.type !== 'sendAsset', moves: action.type === 'sendAsset', payload };
   }
 
   if (!L1.includes(action.type)) {
-    throw new RelayRefused(`RektBull only relays orders, cancels, leverage changes and the two approvals. It never relays "${action.type}": deposits, withdrawals and transfers are made on Hyperliquid itself, from your own wallet.`, 422, 'action_not_relayed');
+    throw new RelayRefused(`RektBull only relays orders, cancels, leverage changes, the two approvals and moving your own USDC between your own margin accounts. It never relays "${action.type}": deposits, withdrawals and transfers are made on Hyperliquid itself, from your own wallet.`, 422, 'action_not_relayed');
   }
   if (body.expiresAfter !== undefined && body.expiresAfter !== null) {
     if (!Number.isSafeInteger(body.expiresAfter)) bad('expiresAfter must be a time in milliseconds');
@@ -160,21 +195,25 @@ function check(body, { wallet, now = Date.now(), proposal = null, auto = false }
     only(action, ['type', 'orders', 'grouping', 'builder'], 'the order action');
     if (!Array.isArray(action.orders) || !action.orders.length || action.orders.length > MAX_ORDERS) bad(`orders must hold 1 to ${MAX_ORDERS} orders`);
     if (!['na', 'normalTpsl', 'positionTpsl'].includes(action.grouping)) bad('grouping must be na, normalTpsl or positionTpsl');
-    action.orders.forEach(checkOrder);
+    action.orders.forEach((o, i) => checkOrder(o, i, hip3, auto));
     opens = action.orders.some(o => !o.r);
     checkBuilder(action, opens, proposal, auto);
   } else if (action.type === 'cancel') {
     only(action, ['type', 'cancels'], 'the cancel action');
     if (!Array.isArray(action.cancels) || !action.cancels.length || action.cancels.length > MAX_ORDERS || action.cancels.some(c => !Number.isInteger(c?.a) || !Number.isSafeInteger(c?.o))) bad('cancels must hold 1 to 20 { a, o } pairs');
+    action.cancels.forEach((c, i) => checkAsset(c.a, `cancel ${i + 1}`, hip3, false)); // a cancel can only take an order away
   } else if (action.type === 'cancelByCloid') {
     only(action, ['type', 'cancels'], 'the cancel action');
     if (!Array.isArray(action.cancels) || !action.cancels.length || action.cancels.length > MAX_ORDERS || action.cancels.some(c => !Number.isInteger(c?.asset) || !isHex(c?.cloid, 16))) bad('cancels must hold 1 to 20 { asset, cloid } pairs');
+    action.cancels.forEach((c, i) => checkAsset(c.asset, `cancel ${i + 1}`, hip3, false));
   } else if (action.type === 'updateLeverage') {
     only(action, ['type', 'asset', 'isCross', 'leverage'], 'updateLeverage');
     if (!Number.isInteger(action.asset) || typeof action.isCross !== 'boolean' || !Number.isInteger(action.leverage) || action.leverage < 1 || action.leverage > 100) bad('updateLeverage needs asset, isCross and a whole leverage from 1');
+    checkAsset(action.asset, 'updateLeverage', hip3, auto);
   } else {
     only(action, ['type', 'asset', 'isBuy', 'ntli'], 'updateIsolatedMargin');
     if (!Number.isInteger(action.asset) || typeof action.isBuy !== 'boolean' || !Number.isSafeInteger(action.ntli)) bad('updateIsolatedMargin needs asset, isBuy and ntli');
+    checkAsset(action.asset, 'updateIsolatedMargin', hip3, auto);
   }
   return { type: action.type, opens, approves: false, payload };
 }

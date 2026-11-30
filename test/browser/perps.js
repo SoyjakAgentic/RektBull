@@ -21,7 +21,7 @@ const agentKey = ethers.Wallet.createRandom();
 const BUILDER = '0x' + 'b1'.repeat(20);
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', HL_ENABLED: 'true', HL_NETWORK: 'testnet',
-  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10',
+  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: 'xyz',
 });
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 
@@ -54,7 +54,17 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
       if (a.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: a.orders.map(() => ({ filled: { totalSz: '0.00076', avgPx: '65400', oid: 7 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
+    if (body.dex === 'xyz') {
+      // A HIP-3 dex (XYZ, margined in USDC): one stock market, its own margin.
+      return {
+        metaAndAssetCtxs: [{ collateralToken: 0, marginTables: [], universe: [{ name: 'xyz:XYZ100', szDecimals: 4, maxLeverage: 30, growthMode: 'enabled', deployerFeeScale: '1.0' }, { name: 'xyz:TSLA', szDecimals: 3, maxLeverage: 10, deployerFeeScale: '1.0' }] },
+          [{ markPx: '20000', oraclePx: '20001', prevDayPx: '19800', funding: '0.00001', openInterest: '1000', dayNtlVlm: '30000000' }, { markPx: '400', oraclePx: '400.2', prevDayPx: '395', funding: '0.00001', openInterest: '90000', dayNtlVlm: '40000000' }]],
+        clearinghouseState: { marginSummary: { accountValue: '0', totalMarginUsed: '0' }, withdrawable: '0', assetPositions: [] },
+        frontendOpenOrders: [],
+      }[body.type];
+    }
     return {
+      perpDexs: [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x' + '88'.repeat(20), oracleUpdater: null }],
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), clearinghouseState: fixture('clearinghouseState'), frontendOpenOrders: fixture('frontendOpenOrders'),
       extraAgents: agents, maxBuilderFee: feeApproved, candleSnapshot: [],
       portfolio: [['perpMonth', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '1234.5']], vlm: '50000' }]],
@@ -127,6 +137,37 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     const agent = await page.evaluate(k => JSON.parse(localStorage.getItem(k)).address, stored[0]);
     assert.equal(H.recoverL1(order.action, order.signature, { nonce: order.nonce, mainnet: false, expiresAfter: order.expiresAfter }), agent.toLowerCase(), 'signed by the browser\'s key');
     console.log('✔ market order signed in the browser and sent with the fee');
+
+    // HIP-3: XYZ's markets in the list with their tag and facts; its own margin; USDC moved there by the wallet, to itself;
+    // an order on xyz:TSLA with RektBull's fee.
+    await page.selectOption('#m-group', 'hip3');
+    await page.locator('#markets tr', { hasText: 'xyz:TSLA' }).waitFor();
+    assert.equal(await page.locator('#markets tr', { hasText: 'BTC' }).count(), 0, 'only HIP-3 markets');
+    assert.match(await page.textContent('#markets tr:has-text("xyz:TSLA")'), /HIP-3 · XYZ/);
+    assert.match(await page.textContent('#m-hip3-note'), /run by their deployer, who sets their prices/);
+    await page.locator('#markets tr', { hasText: 'xyz:TSLA' }).getByRole('button', { name: 'xyz:TSLA' }).click();
+    assert.match(await page.textContent('#o-market-facts'), /A HIP-3 market run by XYZ.*sets its prices.*2× Hyperliquid's usual.*automatic trading doesn't trade it/);
+    await page.locator('#dex-margins').waitFor({ state: 'visible' });
+    assert.match(await page.textContent('#dex-list'), /XYZ · \$0\.00 in its margin/);
+    await page.fill('#mv-amount', '25');
+    await page.selectOption('#mv-from', '');
+    await page.selectOption('#mv-to', 'xyz');
+    await page.click('#mv-send');
+    await page.locator('#mv-msg', { hasText: 'Moved 25 USDC to XYZ' }).waitFor();
+    const mv = sent.find(s => s.action.type === 'sendAsset');
+    assert.deepEqual([mv.action.destination, mv.action.sourceDex, mv.action.destinationDex, mv.action.amount, mv.action.fromSubAccount], [wallet.address.toLowerCase(), '', 'xyz', '25', '']);
+    assert.equal(H.recoverUser(mv.action, mv.signature), wallet.address.toLowerCase(), 'the wallet signed the move');
+    await page.fill('#o-usd', '50');
+    await page.locator('#o-plan', { hasText: 'RektBull\'s fee' }).waitFor();
+    const beforeHip3 = sent.length;
+    await page.click('#o-go');
+    await page.waitForFunction(() => { const t = document.getElementById('order-msg').textContent; return t && !/^Signing/.test(t); });
+    const hip3Order = sent.slice(beforeHip3).find(s => s.action.type === 'order');
+    assert.equal(hip3Order.action.orders[0].a, 110001, 'xyz:TSLA: 100000 + dex 1 × 10000 + index 1');
+    assert.deepEqual(hip3Order.action.builder, { b: BUILDER, f: 10 });
+    await page.selectOption('#m-group', 'all');
+    await page.locator('#markets tr', { hasText: 'BTC' }).first().getByRole('button', { name: 'BTC' }).click();
+    console.log('✔ HIP-3: XYZ\'s markets and facts, USDC moved to its margin by the wallet to itself, an order on xyz:TSLA with the fee');
 
     // Market alerts, for everyone; and the positions checked against the rules, with a fix to sign.
     await page.locator('#alerts-msg', { hasText: 'As of' }).waitFor();
@@ -231,7 +272,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.equal(g.status, 'revoked');
     console.log('✔ automatic trading stopped, and the agent replaced on Hyperliquid');
 
-    assert.ok(sent.every(s => ['approveAgent', 'approveBuilderFee', 'order', 'updateLeverage'].includes(s.action.type)), 'nothing else was ever sent');
+    assert.ok(sent.every(s => ['approveAgent', 'approveBuilderFee', 'order', 'updateLeverage'].includes(s.action.type)
+      || (s.action.type === 'sendAsset' && s.action.destination === wallet.address.toLowerCase())), 'nothing else was ever sent (the one move: the user\'s own USDC, to themselves)');
     assert.deepEqual(errors, []);
     console.log('ok: the Perps page, manual and automatic');
   } finally {

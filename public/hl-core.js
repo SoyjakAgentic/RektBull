@@ -131,6 +131,11 @@
       { name: 'hyperliquidChain', type: 'string' }, { name: 'agentAddress', type: 'address' }, { name: 'agentName', type: 'string' }, { name: 'nonce', type: 'uint64' }]],
     approveBuilderFee: ['HyperliquidTransaction:ApproveBuilderFee', [
       { name: 'hyperliquidChain', type: 'string' }, { name: 'maxFeeRate', type: 'string' }, { name: 'builder', type: 'address' }, { name: 'nonce', type: 'uint64' }]],
+    // Moving the user's own USDC between their own perp dexes (Hyperliquid's and a HIP-3 dex): the relay carries it only
+    // to the user's own address (hyperliquid/relay.js). The types are Hyperliquid's own (its Python SDK, SEND_ASSET_SIGN_TYPES).
+    sendAsset: ['HyperliquidTransaction:SendAsset', [
+      { name: 'hyperliquidChain', type: 'string' }, { name: 'destination', type: 'string' }, { name: 'sourceDex', type: 'string' }, { name: 'destinationDex', type: 'string' },
+      { name: 'token', type: 'string' }, { name: 'amount', type: 'string' }, { name: 'fromSubAccount', type: 'string' }, { name: 'nonce', type: 'uint64' }]],
   };
   /** The EIP-712 typed data for a user-signed action; its chain id is the action's signatureChainId. */
   function userTypedData(action) {
@@ -166,6 +171,13 @@
   function approveBuilderFeeAction({ mainnet, signatureChainId, builder, tenthsBps, nonce }) {
     return { type: 'approveBuilderFee', hyperliquidChain: chainName(mainnet), signatureChainId: chainHex(signatureChainId), maxFeeRate: feeRate(tenthsBps), builder: builder.toLowerCase(), nonce };
   }
+
+  /** Moves `amount` USDC (a string) of the user's own between two of their perp dexes ("" is Hyperliquid's own). */
+  function sendAssetAction({ mainnet, signatureChainId, user, sourceDex, destinationDex, token, amount, nonce }) {
+    return { type: 'sendAsset', hyperliquidChain: chainName(mainnet), signatureChainId: chainHex(signatureChainId), destination: user.toLowerCase(), sourceDex, destinationDex, token, amount: String(amount), fromSubAccount: '', nonce };
+  }
+  /** A HIP-3 market's asset id: 100000 + the dex's index × 10000 + its index in the dex. */
+  const hip3Asset = (dexIndex, i) => 100000 + dexIndex * 10000 + i;
 
   /* ── prices and sizes (Hyperliquid's tick and lot size rules) ── */
 
@@ -248,7 +260,7 @@
 
   return {
     msgpack, actionHash, l1TypedData, l1Digest, signL1, recoverL1, wireSignature,
-    userTypedData, recoverUser, approveAgentAction, approveBuilderFeeAction, agentName, feeRate, chainHex, MAX_AGENT_DAYS,
+    userTypedData, recoverUser, approveAgentAction, approveBuilderFeeAction, sendAssetAction, hip3Asset, agentName, feeRate, chainHex, MAX_AGENT_DAYS,
     stripZeros, priceDecimals, formatPrice, formatSize, slippagePrice,
     orderWire, orderAction, cancelAction, updateLeverageAction, cloid, TIFS, L1_DOMAIN, L1_TYPES, USER_TYPES,
   };
