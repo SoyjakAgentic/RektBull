@@ -48,6 +48,9 @@ const settings = require('../admin/settings');
  * sanctioned jurisdictions without naming them; the sanctioned list here is the
  * places under comprehensive US sanctions (OFAC): Cuba, Iran, North Korea,
  * Syria, and Crimea, Donetsk and Luhansk.
+ * Aster: its Terms & Conditions (docs.asterdex.com/resources/terms-and-conditions, read 30 November 2026) name the
+ * United States, Canada, the United Kingdom, China, North Korea, Russia, Ukraine, Cuba, Iran, Venezuela and Syria,
+ * and places under comprehensive sanctions.
  * Polymarket: docs.polymarket.com/api-reference/geoblock, blocked and
  * close-only alike (close-only matches what a block here does: no new
  * positions, closing allowed), including the countries its own site limits.
@@ -57,6 +60,10 @@ const DEFAULTS = {
   hyperliquid: {
     countries: ['US', 'CA-ON', ...SANCTIONED],
     source: 'Hyperliquid Terms of Use (United States, Ontario, sanctioned jurisdictions); sanctioned places per OFAC comprehensive sanctions',
+  },
+  aster: {
+    countries: ['US', 'CA', 'GB', 'CN', 'KP', 'RU', 'UA', 'CU', 'IR', 'VE', 'SY'],
+    source: 'Aster Terms & Conditions, docs.asterdex.com/resources/terms-and-conditions (read 30 November 2026)',
   },
   polymarket: {
     countries: [...SANCTIONED,
@@ -72,6 +79,7 @@ const AUTO_OUT = 'You can still stop automatic trading, close positions and take
 const VENUES = {
   hyperliquid: { name: 'Hyperliquid perps', what: 'Hyperliquid perps trading', venue: 'hyperliquid', still: OUT },
   hyperliquid_auto: { name: 'Hyperliquid automatic and copy trading', what: 'Automatic Hyperliquid trading (RektBull trading for you)', venue: 'hyperliquid', still: AUTO_OUT },
+  aster: { name: 'Aster perps', what: 'Aster perps trading', venue: 'aster', still: OUT },
   polymarket: { name: 'Polymarket', what: 'Polymarket trading', venue: 'polymarket', still: OUT },
   polymarket_auto: { name: 'Polymarket automatic entries', what: 'Automatic Polymarket entries (RektBull trading for you)', venue: 'polymarket', still: AUTO_OUT },
   telegram: { name: 'Telegram (connecting it, and trading from it)', what: 'RektBull on Telegram', still: 'Everything on the website stays open.' },

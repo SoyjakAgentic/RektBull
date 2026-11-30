@@ -164,6 +164,18 @@ const env = {
   // country blocks that whole country.
   geoSubdivisionHeader: /^[A-Za-z0-9-]{1,64}$/.test(process.env.GEO_SUBDIVISION_HEADER || '') ? process.env.GEO_SUBDIVISION_HEADER : '',
 
+  // Aster perps (docs/ASTER.md). Off until switched on. Manual trading only: the trading key lives in the user's browser.
+  asterEnabled: process.env.ASTER_ENABLED === 'true',
+  asterNetwork: process.env.ASTER_NETWORK === 'testnet' ? 'testnet' : 'mainnet',
+  asterApiBase: /^https:\/\/[a-z0-9.-]+$/.test(process.env.ASTER_API_BASE || '') ? process.env.ASTER_API_BASE : '',
+  // RektBull's share of Aster's 2,400 weight a minute per IP; requests are refused past it.
+  asterWeightPerMinute: int(process.env.ASTER_WEIGHT_PER_MINUTE, 1800),
+  // Aster Code: RektBull's PUBLIC builder address (registered on Aster, holding at least 100 ASTER in its futures
+  // account) and its rate per fill, as Aster takes it ("0.0001" = 0.01%; Aster's cap is 0.001 = 0.1%). Unset address:
+  // orders carry no builder and no RektBull fee.
+  asterBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_BUILDER_ADDRESS || '') ? process.env.ASTER_BUILDER_ADDRESS.toLowerCase() : '',
+  asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.0001',
+
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',
   hlNetwork: process.env.HL_NETWORK === 'testnet' ? 'testnet' : 'mainnet',

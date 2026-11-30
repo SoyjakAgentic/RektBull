@@ -800,6 +800,7 @@ router.use(require('./memeBudgets')); // budgets on BNB Chain and Base (the Meme
 router.use(require('./crosschain')); // cross-chain swaps: Relay first, then LI.FI
 router.use(require('./polymarket'));
 router.use(require('./hyperliquid'));
+router.use(require('./aster'));
 router.use(require('./telegramApp')); // the Telegram Mini App (telegram/webapp.js)
 
 // ── Admin ───────────────────────────────────────────────────────────────────

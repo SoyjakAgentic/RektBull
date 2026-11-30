@@ -344,6 +344,21 @@ transaction", docs.axiom.trade/perpetuals/deposit, read 16 November 2026).
 - Fees collected show in Hyperliquid's `referral` info for the builder
   address, and each fill's `builderFee` in the user's fills.
 
+## Aster perps fees (Aster Code)
+
+Orders through RektBull on Aster ([ASTER.md](ASTER.md)) carry **Aster Code**, Aster's builder fee: each order names
+RektBull's builder address (`ASTER_BUILDER_ADDRESS`, a public address registered on Aster) and its rate
+(`ASTER_BUILDER_FEE_RATE`, 0.01% by default, the same as Hyperliquid's; Aster's cap is 0.1%).
+
+- **The user approves it once**: their wallet signs Aster's `ApproveBuilder` for RektBull's builder with a most-per-fill
+  rate. Aster refuses an order whose rate is above it. It isn't a token approval and can't be raised without a new
+  signature; "Remove the fee approval" (`DelBuilder`) ends it.
+- **Taken on fills only**, by Aster, from the user's Aster account. Nothing is taken unless an order fills.
+- **Closing never needs it**: an order that can only close may go without the fee, so a position can always be closed.
+- The relay (`src/aster/relay.js`) carries an order only with RektBull's builder at exactly its rate (or none on a
+  close), and a fee approval only for that builder at that rate.
+- Aster requires the builder to hold at least 100 ASTER in its futures account. Points on Aster fills aren't credited yet.
+
 ## Polymarket fees (builder code)
 
 Orders prepared on `/predictions` ([POLYMARKET.md](POLYMARKET.md)) carry
