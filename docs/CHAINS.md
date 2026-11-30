@@ -21,14 +21,14 @@ bases), `src/providers/chains.js` (what token checks read), `src/trade/fees.js` 
 | Chain | 30-day swap volume | GoPlus | Explorer (verified source) | Added |
 |---|---|---|---|---|
 | Robinhood Chain (4663) | about $17.4B | yes | Etherscan (key) | yes |
-| Polygon (137) | about $2.9B | yes | Etherscan (key), Blockscout | yes |
+| Polygon (137) | about $2.9B | yes | Etherscan (key) | yes |
 | HyperEVM (999) | about $2.8B | **no** | Etherscan (key) | yes |
 | Avalanche (43114) | about $1.9B | yes | Etherscan (key) | yes |
 | Monad (143) | about $1.0B | yes | Etherscan (key) | yes |
 | Elysium (99901) | about $0.75B (a third launchpads) | no | none | **not yet** |
 | Arc (5042) | about $0.58B | yes | Etherscan (key) | yes |
-| Optimism (10) | about $0.55B | yes | Etherscan (key), Blockscout | yes |
-| Unichain (130) | about $0.44B | yes | Etherscan (key), Blockscout | yes |
+| Optimism (10) | about $0.55B | yes | Etherscan (key), public Blockscout | yes |
+| Unichain (130) | about $0.44B | yes | Etherscan (key), public Blockscout | yes |
 
 Below $0.4B a month (Ink, Plasma, Mantle, Sonic, Berachain, Linea, Scroll, World Chain, Abstract, Tempo): not added.
 **Elysium** is held back: neither GoPlus nor an explorer RektBull reads covers it, so its token check would be
@@ -40,7 +40,8 @@ the 0x sale test alone. It's worth adding once one of them does.
   pays the gas: trades use its ERC-20 side, `0x3600…0000`, with 6 decimals. HyperEVM and Monad offer USDT0.
 - **Token checks.** HyperEVM has no GoPlus: its check is the 0x sale test, the explorer's verified source and the
   contract read over RPC; a token whose sale couldn't be tested is refused, as everywhere. Elsewhere GoPlus answers
-  too. The explorer reads need `ETHERSCAN_API_KEY` (Unichain, Polygon and Optimism also have a public Blockscout).
+  too. The explorer reads need `ETHERSCAN_API_KEY` (see "The explorer plan" below); Optimism and Unichain also have a
+  public Blockscout that answers without a key.
 - **Young tokens.** The bundle check runs on every chain it can read (`launchSafety`), not only the four with a
   launch feed: a young token on these chains is checked before a buy too.
 - **Protected sending.** Optimism and Unichain (OP Stack) and Robinhood Chain (Arbitrum's stack) have no public
@@ -51,3 +52,20 @@ the 0x sale test alone. It's worth adding once one of them does.
   free data plans aren't spent on eight more chains per scan.
 - **Orders and automatic trading** (the Meme Router, the Trade Router, budgets) stay on the chains their audited
   contracts are deployed for; these chains are approve-each trading only.
+
+## The explorer plan (owner's decision, 30 November 2026)
+
+An RPC node (Chainstack) answers about the chain now and one block or transaction at a time; it keeps no index of a
+wallet's history or a token's transfers, and verified source isn't onchain at all. Those come from an explorer's
+indexer, which the token check, the bundle check, approvals, portfolio and Contract Audit read (`providers/explorer.js`).
+
+- **Etherscan Lite** ($49 a month, $41.65 billed yearly; 5 calls a second, 100,000 a day): the cheapest plan that
+  covers all twelve chains. Etherscan's free plan serves verified source everywhere, but history (transfers,
+  transactions, logs) only on Ethereum, Arbitrum, Polygon, Monad and Unichain: not Base, BNB Chain, Optimism,
+  Avalanche, Robinhood Chain or Arc, nor HyperEVM from 1 December 2026. Start on Lite, with overage switched on
+  ($3 per 100,000 calls) and a monthly cap; move to a commercial plan (Advanced, $299) with demand, or at once if
+  Etherscan's terms don't allow Lite for a commercial app (to confirm with Etherscan before relying on it).
+- **Blockscout** can't replace it: its API covers Ethereum, Base, Arbitrum, Optimism, Polygon, Unichain, Robinhood
+  Chain and Arc, but not BNB Chain, Monad or Avalanche (its chain list, checked 30 November 2026). Base and Polygon
+  need its paid plan (Builder, $49). Its public explorers now refuse automated calls, except Optimism's and
+  Unichain's. `BLOCKSCOUT_API_KEY` stays an optional second source.
