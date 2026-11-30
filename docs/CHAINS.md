@@ -69,3 +69,25 @@ indexer, which the token check, the bundle check, approvals, portfolio and Contr
   Chain and Arc, but not BNB Chain, Monad or Avalanche (its chain list, checked 30 November 2026). Base and Polygon
   need its paid plan (Builder, $49). Its public explorers now refuse automated calls, except Optimism's and
   Unichain's. `BLOCKSCOUT_API_KEY` stays an optional second source.
+
+## The fee wallet (owner's decision, 30 November 2026)
+
+`SWAP_FEE_WALLET_EVM` starts as a Ledger: an ordinary account, which exists on every EVM chain at once, so the fee
+lands safely on all twelve. It may later become a Safe multi-sig. A Safe is a contract: it exists only on the chains
+it's deployed to, even at the same address, and a fee sent where it isn't lands at an address nobody can spend from.
+
+- **Same address on every chain:** a Safe's address comes from its factory, version, setup (owners, threshold,
+  fallback handler) and a salt. Deployed with the same four on each chain, it gets the same address (Safe's app:
+  "Add another network"). Safe's v1.4.1 and v1.3.0 contracts, and the CREATE2 deployer, are at their standard
+  addresses on all twelve chains (checked onchain, 30 November 2026), Robinhood Chain, HyperEVM, Monad and Arc
+  included.
+- **Signers** change per chain: each chain's Safe is its own contract. A Safe added on a new chain later starts with
+  the original owners (its address depends on them), then gets the current ones.
+- **The guard** (`src/trade/feeWallet.js`): when the fee wallet has contract code on any Trade desk chain, a chain
+  where it has none, or whose code couldn't be read, isn't ready. Buys there are refused, saying why; sales go
+  through without the fee (a way out is never blocked); LI.FI, which pays its fee onchain, isn't used from there.
+  On the Ledger it never refuses anything. Each chain's code is read over RPC and kept for 10 minutes.
+- **Switching to the Safe:** deploy it on all twelve chains first; claim any Relay balance with the Ledger (Relay's
+  balance belongs to the address it was earned by); then set `SWAP_FEE_WALLET_EVM` and the fee wallet on LI.FI's
+  portal. The Hyperliquid builder address stays the Ledger: users approve it once, and a Safe can't sign
+  Hyperliquid's own actions. On Solana the same role is a Squads vault (`SWAP_FEE_WALLET_SOLANA`).

@@ -42,6 +42,7 @@ const SIGNATURE = '5'.repeat(88);
   const { rows: [acct] } = await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet, solana_wallet', [USER]);
   const token = require('../../src/auth/siwe').issueToken(acct);
   const app = require('../../src/app').createApp().listen(0);
+  require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const base = `http://127.0.0.1:${app.address().port}`;
   const { chromium } = require('playwright');
   const browser = await chromium.launch();

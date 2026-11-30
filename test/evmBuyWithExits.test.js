@@ -59,6 +59,7 @@ test('exits with a buy on Base: valued at the buy\'s price, approved in its batc
   prices.usdPrice = async () => 3000; // ETH
 
   const proposals = require('../src/trade/proposals');
+  require('./helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const { rows: [{ id: acct }] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [owner]);
   const account = { id: acct, wallet: owner };
   chain.hold(BULL, owner, 0n); // the token the stand-in chain answers for (balance, allowance, decimals)

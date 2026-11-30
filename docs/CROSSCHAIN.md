@@ -14,7 +14,8 @@ chain's native coin, USDC and USDT, or any token by its address.
 
 1. **Relay** (relay.link) first, and by default: its fee to RektBull is the clearest. It's an app fee in basis
    points that Relay adds to the quote and shows in it (`fees.app`).
-2. **LI.FI** (li.quest) only when Relay can't quote the swap, or Relay would deliver more than
+2. **LI.FI** (li.quest) only when Relay can't quote the swap (or, since it pays the fee onchain, not from a chain
+   where a contract fee wallet isn't deployed: docs/CHAINS.md, "The fee wallet"), or Relay would deliver more than
    `CROSSCHAIN_LIFI_MARGIN_BPS` (0.5%) less than LI.FI. LI.FI is used from EVM chains only, for now.
 
 Both are asked at once; the page says which was used and why, and what the other one quoted (or why it couldn't).

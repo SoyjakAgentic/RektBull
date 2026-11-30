@@ -37,6 +37,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     : { speed, max_priority_fee_per_gas: speed === 'fast' ? '0x3b9aca00' : '0x77359400', max_fee_per_gas: '0x2cb417800', base_fee_per_gas: '0x12a05f200', source: 'stand-in' });
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
+  require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const url = `http://127.0.0.1:${server.address().port}`;
 
   const wallet = ethers.Wallet.createRandom();

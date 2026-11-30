@@ -42,6 +42,7 @@ test('Soyjak swap checks, on RektBull', { skip: !DB && 'set TEST_DATABASE_URL' }
   await require('../src/config/migrate').migrate();
   t.after(async () => { rpc.close(); await db.getPool().end(); });
   const rules = require('../src/trade/rules');
+  require('./helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const proposals = require('../src/trade/proposals');
   const positions = require('../src/trade/positions');
   const { walletCalls } = require('../src/trade/calls');
