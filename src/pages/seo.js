@@ -31,6 +31,7 @@ const PAGES = {
   '/points': ['RektBull Points: Rebates on Trading Fees | RektBull', 'Earn RektBull Points back on the trading fees you pay RektBull, and spend them on subscriptions. See your balance and history.'],
   '/predictions': ['Polymarket Predictions From Your Own Wallet | RektBull', 'Browse Polymarket prediction markets and trade them from your own wallet: order books, resolution sources and your positions. Your wallet signs every order.'],
   '/perps': ['Hyperliquid Perps From Your Own Account | RektBull', 'Trade Hyperliquid perpetuals from your own account: live markets, positions and liquidation prices. Trading keys can trade but never withdraw.'],
+  '/aster': ['Aster Perps From Your Own Account | RektBull', 'Trade Aster perpetuals from your own Aster account: live markets, mark prices and funding. A trading key you approve can trade but never withdraw.'],
   '/developers': ['Crypto Safety API and MCP Server for Agents | RektBull', 'Give your app or AI agent RektBull\'s checks: a remote MCP server, a REST API with every fact sourced, and pay-per-call with x402 in USDC.'],
   '/about': ['About RektBull: How the Checks Work and Our Sources', 'Who runs RektBull, how each check works, every data source it uses, how the weekly digest is written and reviewed, and what RektBull never does.'],
   '/privacy': ['Privacy Policy | RektBull', 'What RektBull collects, why, how long it keeps it, who else sees it, and how to download or delete your data. RektBull never holds your keys.'],
@@ -40,10 +41,10 @@ const PAGES = {
 const NAMES = {
   '/': 'Home', '/safety': 'Safety', '/extension': 'Extension', '/discover': 'Discover', '/agents': 'AI agents', '/markets': 'Markets',
   '/opportunities': 'Opportunities', '/portfolio': 'Portfolio', '/research': 'Research', '/find': 'Find money', '/governance': 'Governance',
-  '/trade': 'Trade', '/perps': 'Perps', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy',
+  '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy',
 };
 /** Pages that sit under another in the menu, for breadcrumbs. */
-const PARENT = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/predictions': '/trade' };
+const PARENT = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/predictions': '/trade' };
 
 // Pages that are served but not listed or indexed.
 const UNLISTED = {
@@ -125,6 +126,10 @@ const FAQ = {
     ['Can RektBull move my money?', 'No. Your wallet signs each trade, or gives a limited permission written onchain: a most-per-trade and most-per-day, for up to 30 days, that only lets trades go back into your own wallet. RektBull can never withdraw, and you can revoke the permission at any time.'],
     ['What is checked before a trade?', 'The token you\'re buying (sellability, taxes, owner powers, holders) and the trade against your limits, such as the most slippage you accept.'],
     ['What does a trade cost?', 'A fee that can never exceed 1% of the trade, a cap enforced by the Trade Router contract itself, plus the network\'s own fee.'],
+  ],
+  '/aster': [
+    ['Can RektBull withdraw from my Aster account?', 'No. Orders are signed by a trading key (Aster calls it an agent or API wallet) that lives in your browser and that your own wallet approves for perps trading only, with withdrawals off. RektBull\'s relay carries no withdrawal or transfer. Deposits and withdrawals are made on Aster itself.'],
+    ['What does RektBull charge on Aster?', 'A builder fee through Aster Code: a rate per fill you approve once, taken by Aster from fills only. Nothing is taken unless an order fills.'],
   ],
   '/perps': [
     ['Can RektBull withdraw from my Hyperliquid account?', 'No. Orders are signed by a trading key (Hyperliquid calls it an agent wallet) that your own wallet approves. Hyperliquid lets such a key place and cancel orders and set leverage, and never withdraw or transfer. Deposits and withdrawals are made on Hyperliquid itself, from your own wallet.'],
@@ -280,7 +285,7 @@ function llms(base, digests = []) {
     '- Data sources include GoPlus, Etherscan and Blockscout, DefiLlama, Merkl, Snapshot, GeckoTerminal, CoinGecko, Coinbase\'s x402 Bazaar and the chains themselves.',
     '',
     '## Checks and tools',
-    ...['/', '/safety', '/extension', '/portfolio', '/find', '/governance', '/trade', '/perps', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
+    ...['/', '/safety', '/extension', '/portfolio', '/find', '/governance', '/trade', '/perps', '/aster', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
     '',
     '## Data and research',
     ...['/research', '/discover', '/markets', '/opportunities', '/agents'].map(line),

@@ -23,6 +23,7 @@ payments.
 | `POST /v1/auth/nonce`, `POST /v1/auth/verify` | Sign in with your wallet: an EVM wallet (EIP-4361) or a Solana wallet (Sign In With Solana, `kind: "solana"`) |
 | `POST /v1/auth/link/nonce`, `POST /v1/auth/link/verify`, `POST /v1/auth/unlink` | Link the other kind of wallet to your account, or unlink one (never the only one). Accounts are never merged |
 | `GET /v1/me`, `GET /v1/credits` | Account, credits balance and history, active passes |
+| `GET /v1/aster/config`, `GET /v1/aster/markets`, `POST /v1/aster/relay` | Aster perps (docs/ASTER.md): markets, and passing on requests signed in the browser by the user's trading key or wallet (never withdrawals) |
 | `POST /v1/topups`, `POST /v1/topups/:id/sent`, `GET /v1/topups[/:id]` | Top up credits straight from the signed-in wallet to the treasury: USDT/USDC on Ethereum, BNB Chain or Base, USDC on Solana (docs/PAYMENTS.md, "Direct top-ups") |
 | `POST /v1/invoices`, `GET /v1/invoices[/:id]` | Top up credits at the account's own deposit address (from an exchange or another wallet): USDT/USDC on Ethereum, BNB Chain or Base, optionally buying a pass |
 | `POST /v1/passes/:product` | Buy a prepaid pass from credits |
