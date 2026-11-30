@@ -353,6 +353,65 @@ volume of $5M or more each), once an hour, after the hourly candle closes:
   is refused, and each proposal is used once.
 - **Opening a position** means region blocks and a paused Perps desk refuse it.
 
+## HIP-3 markets (built 30 November 2026)
+
+The owner agreed on 30 November 2026 to "finish dexes and chains" before referrals, starting with this. HIP-3 markets are
+perps that someone other than Hyperliquid deploys on Hyperliquid's own order books: stocks (TSLA, NVDA), gold,
+indices, currencies. On 30 November 2026 Hyperliquid listed 10 HIP-3 dexes; the largest, XYZ, had 150 markets.
+
+**What's different about them** (Hyperliquid's docs: HIP-3, asset IDs, fees):
+- **Who runs them:** each dex is run by its deployer, who sets its prices (its oracle), not Hyperliquid's validators.
+  The deployer stakes HYPE that can be taken if it misbehaves.
+- **Margin:** each dex has its own margin, apart from the main Hyperliquid account. It can be in another token.
+  XYZ, ABCDEx, Paragon, Markets by Kinetiq and EntropyIO use USDC. Felix, Ventuals and the other Kinetiq dex use USDH,
+  HyENA uses USDe, and dreamcash uses USDT0.
+- **Fees:** each market carries its deployer's share. Hyperliquid's formula gives the multiple of the usual fee:
+  `scale + 1` when the deployer's `deployerFeeScale` is under 1, and `scale × 2` from 1 up. Growth mode
+  (`growthMode`) cuts it by 90%. RektBull's builder fee comes on top, as on every perp.
+- **Asset ids:** an order names a HIP-3 market as `100000 + dex index × 10000 + its index in the dex`.
+
+**Our builder fee works there.** On 30 November 2026, 824 of 13,962 recent fills sampled on `xyz:` markets carried a
+builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
+
+**What RektBull does:**
+- **Which dexes:** only those listed in `HL_HIP3_DEXES`, after review (default `xyz`), and only those margined in USDC.
+  A listed dex margined in anything else shows why it isn't traded.
+- **Markets** (`markets.hip3`) come from `perpDexs` and each dex's `metaAndAssetCtxs`, kept 10 seconds. They join
+  the Perps page's list with a "HIP-3 · XYZ" tag and their facts: the deployer, the fee multiple, growth mode, and
+  that the deployer sets the prices.
+- **The account:** positions and open orders on each listed dex are read (`clearinghouseState` and
+  `frontendOpenOrders` with `dex`) and join the lists. Each dex's margin is shown on its own.
+- **Moving margin:** "Margin on HIP-3 exchanges" moves the user's own USDC between their main account and a dex, both
+  ways, with `sendAsset`, which the user's wallet signs. The relay carries a `sendAsset` only when:
+  - its destination is the signed-in wallet's own address;
+  - both ends are Hyperliquid's own perps (`""`) or a listed dex, never spot;
+  - the token is USDC;
+  - it isn't from a subaccount;
+  - it's signed by that wallet.
+
+  It's the one money move the relay carries. The trade service never sends one.
+- **Orders, cancels and leverage** may name a HIP-3 market only on a listed dex (the relay's `checkAsset`).
+- **Automatic trading never trades a HIP-3 market:** AI entries, copy trading and Telegram all keep to Hyperliquid's
+  own deep markets.
+  - `autoRefusal` refuses HIP-3 markets whatever their depth, because a deployer sets their prices.
+  - The relay refuses a HIP-3 order from the trade service (`hip3_not_automatic`).
+  - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
+
+**Tests:**
+- `test/hyperliquid.test.js`:
+  - the listed dexes and only those read;
+  - a dex margined in another token not traded;
+  - the asset ids and the fee multiple;
+  - closed to automatic trading;
+  - `market()` finding a HIP-3 coin;
+  - the account reading each dex's positions, orders and margin.
+- `test/hyperliquidApi.test.js`:
+  - HIP-3 orders, cancels and leverage on a listed dex only, never from the trade service;
+  - `sendAsset` signed as Hyperliquid's SDK signs it (`SEND_ASSET_SIGN_TYPES`);
+  - carried between the user's own accounts both ways;
+  - refused to anyone else, to or from spot, to an unlisted dex, in another token, from a subaccount, signed by
+    someone else, or from the trade service.
+
 ## The fee
 
 This is a Hyperliquid builder code: 0.01% of each fill by default, which is

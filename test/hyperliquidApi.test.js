@@ -53,8 +53,9 @@ test('the relay: what it carries and what it refuses', async () => {
     assert.deepEqual([c.type, c.opens, c.approves], [a.type, false, false]);
   }
 
-  // Whatever is signed, nothing that moves money is carried.
-  for (const type of ['withdraw3', 'usdSend', 'spotSend', 'usdClassTransfer', 'sendAsset', 'vaultTransfer', 'subAccountTransfer', 'createSubAccount', 'twapOrder', 'setReferrer']) {
+  // Whatever is signed, nothing that moves money to anyone else is carried. (sendAsset, the user's own USDC between their
+  // own margin accounts, has its own test below.)
+  for (const type of ['withdraw3', 'usdSend', 'spotSend', 'usdClassTransfer', 'vaultTransfer', 'subAccountTransfer', 'createSubAccount', 'twapOrder', 'setReferrer']) {
     refused(() => relay.check({ action: { type, destination: wallet, amount: '100', time: Date.now() }, nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, ctx), 'action_not_relayed', /never relays/);
   }
   const base = await l1(H.orderAction([order()]));
@@ -239,7 +240,8 @@ test('signed in: the account, approvals and the relay through the app', { skip: 
   const a = await call('GET', '/v1/hyperliquid/account');
   assert.equal(a.status, 200);
   assert.equal(a.body.user, wallet, 'always the signed-in wallet\'s own account');
-  assert.ok(asked.every(q => q.user === wallet));
+  // Every account read names the signed-in wallet; the one read without a user is the public list of HIP-3 dexes.
+  assert.ok(asked.every(q => q.user === wallet || (q.type === 'perpDexs' && !('user' in q))), JSON.stringify(asked));
   assert.equal(a.body.positions.length, 3); assert.equal(a.body.open_orders.length, 3);
   const ap = await call('GET', '/v1/hyperliquid/approvals');
   assert.equal(ap.body.agents[0].address, agent.address.toLowerCase());
@@ -282,3 +284,46 @@ test('signed in: the account, approvals and the relay through the app', { skip: 
   await regions.set('hyperliquid', [], { wallet: '0xadmin', reason: 'test' });
   assert.deepEqual(regions.countries('hyperliquid'), []);
 });
+
+test('HIP-3 markets: orders only on a dex RektBull lists, never automatic; USDC moved only to the user\'s own address, between their own margin accounts', async () => {
+  const hip3 = new Map([[1, 'xyz']]); // xyz is perp dex 1
+  const ctx = { wallet, hip3 };
+  const tsla = H.hip3Asset(1, 1); // xyz:TSLA
+  assert.equal(tsla, 110001);
+  // An order, a cancel and a leverage change on a listed HIP-3 market: carried for the page.
+  const o = relay.check(await l1(H.orderAction([order({ asset: tsla })])), ctx);
+  assert.deepEqual([o.type, o.opens], ['order', true]);
+  relay.check(await l1(H.cancelAction([{ asset: tsla, oid: 5 }])), ctx);
+  relay.check(await l1(H.updateLeverageAction({ asset: tsla, isCross: false, leverage: 3 })), ctx);
+  // A dex RektBull doesn't list, a spot pair, or no list at all: refused.
+  refused(() => relay.check({ action: H.orderAction([order({ asset: H.hip3Asset(2, 0) })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, ctx), 'market_not_relayed', /HIP-3 dexes RektBull doesn't list/);
+  refused(() => relay.check({ action: H.orderAction([order({ asset: 10001 })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, ctx), 'market_not_relayed');
+  refused(() => relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { wallet }), 'market_not_relayed');
+  // RektBull's own trade service never trades a HIP-3 market.
+  refused(() => relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { ...ctx, auto: true }), 'hip3_not_automatic', /stays on Hyperliquid's own perps/);
+
+  // Moving USDC: signed by the user's own wallet, to their own address, between Hyperliquid's perps ("") and xyz.
+  const usdc = require('../src/hyperliquid/markets').USDC_SEND.testnet;
+  const move = over => H.sendAssetAction({ mainnet: false, signatureChainId: 42161, user: wallet, sourceDex: '', destinationDex: 'xyz', token: usdc, amount: '25', nonce: Date.now(), ...over });
+  const ok = relay.check(await approval(move()), ctx);
+  assert.deepEqual([ok.type, ok.opens, ok.approves, ok.moves], ['sendAsset', false, false, true]);
+  assert.equal(relay.check(await approval(move({ sourceDex: 'xyz', destinationDex: '' })), ctx).type, 'sendAsset', 'and back');
+  const t = H.userTypedData(move());
+  assert.equal(t.primaryType, 'HyperliquidTransaction:SendAsset');
+  assert.deepEqual(t.types[t.primaryType].map(f => `${f.type} ${f.name}`), ['string hyperliquidChain', 'string destination', 'string sourceDex', 'string destinationDex', 'string token', 'string amount', 'string fromSubAccount', 'uint64 nonce'], 'Hyperliquid\'s own SEND_ASSET_SIGN_TYPES');
+  // To anyone else, to or from spot, a dex RektBull doesn't list, another token, a subaccount, or signed by someone else: refused.
+  const other = '0x' + '77'.repeat(20);
+  const signedMove = async over => approval({ ...move(), ...over });
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, destination: other } }, ctx), 'not_to_self', /to your own address/);
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, destinationDex: 'spot' } }, ctx), 'not_between_perp_dexes', /never to or from spot/);
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, destinationDex: 'flx' } }, ctx), 'not_between_perp_dexes');
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, sourceDex: 'xyz' } }, ctx), 'not_between_perp_dexes', /RektBull only relays moving USDC between/);
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, token: 'PURR:0xc4bf3f870c0e9465323c0b6ed28096c2' } }, ctx), 'not_usdc');
+  refused(() => relay.check({ ...ok.payload, action: { ...ok.payload.action, fromSubAccount: other } }, ctx), null, /subaccounts/);
+  const mine = await signedMove({ amount: '25' });
+  refused(() => relay.check(mine, { wallet: other, hip3 }), 'not_to_self', /to your own address/); // the user's move, sent by another signed-in account
+  const forged = await approval(move(), ethers.Wallet.createRandom());
+  refused(() => relay.check(forged, ctx), 'wrong_signer', /isn't signed by the wallet you're signed in with/);
+  refused(() => relay.check(ok.payload, { ...ctx, auto: true }), null, /never moves money/);
+});
+

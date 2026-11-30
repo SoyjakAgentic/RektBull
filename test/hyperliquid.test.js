@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
 
-Object.assign(process.env, { HL_NETWORK: 'mainnet', HL_BUILDER_ADDRESS: '0x' + 'B1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10' });
+Object.assign(process.env, { HL_NETWORK: 'mainnet', HL_BUILDER_ADDRESS: '0x' + 'B1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: '' });
 delete process.env.DATABASE_URL;
 const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
@@ -211,3 +211,59 @@ test('the weight budget: reads are refused before Hyperliquid would block the se
   hl.setTransport(async () => { throw Object.assign(new Error('Request failed'), { response: { status: 429, data: 'rate limited' } }); });
   await assert.rejects(hl.exchange(payload), /rate-limiting RektBull just now\. Nothing was sent/);
 });
+
+test('HIP-3 markets: the listed dexes, their asset ids, the deployer\'s fee and growth mode, closed to automatic trading; the account reads each dex', async () => {
+  const env = require('../src/config/env');
+  const saved = env.hlHip3Dexes;
+  env.hlHip3Dexes = ['xyz', 'flx'];
+  const user = '0x' + 'Ef'.repeat(20);
+  const meta = (collateralToken, universe) => [{ universe, marginTables: [], collateralToken }, universe.map(() => ({ markPx: '400', oraclePx: '400.5', prevDayPx: '390', funding: '0.00001', openInterest: '100000', dayNtlVlm: '20000000' }))];
+  const answers = {
+    perpDexs: [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x' + '88'.repeat(20), oracleUpdater: null }, { name: 'flx', fullName: 'Felix Exchange', deployer: '0x' + '2f'.repeat(20) }, { name: 'abcd', fullName: 'ABCDEx', deployer: '0x' + '37'.repeat(20) }],
+    'metaAndAssetCtxs:xyz': meta(0, [
+      { name: 'xyz:XYZ100', szDecimals: 4, maxLeverage: 30, growthMode: 'enabled', deployerFeeScale: '1.0' },
+      { name: 'xyz:TSLA', szDecimals: 3, maxLeverage: 10, deployerFeeScale: '0.5' },
+    ]),
+    'metaAndAssetCtxs:flx': meta(360, [{ name: 'flx:TSLA', szDecimals: 3, maxLeverage: 10 }]), // margined in USDH
+    'clearinghouseState:': fixture('clearinghouseState'),
+    'clearinghouseState:xyz': { marginSummary: { accountValue: '120.5', totalMarginUsed: '40' }, withdrawable: '80.5', assetPositions: [{ position: { coin: 'xyz:TSLA', szi: '0.5', entryPx: '398', positionValue: '200', unrealizedPnl: '1', returnOnEquity: '0.02', leverage: { type: 'isolated', value: 5 }, marginUsed: '40', cumFunding: { sinceOpen: '0' } } }] },
+    'frontendOpenOrders:': [],
+    'frontendOpenOrders:xyz': [{ coin: 'xyz:TSLA', oid: 9, side: 'A', limitPx: '450', sz: '0.5', origSz: '0.5', orderType: 'Limit', tif: 'Gtc', reduceOnly: true, timestamp: 1 }],
+  };
+  const calls = [];
+  hl.setTransport(async (p, body) => {
+    calls.push(body);
+    const k = body.type === 'perpDexs' ? 'perpDexs' : `${body.type}:${body.dex || ''}`;
+    if (!(k in answers)) throw new Error(`unexpected ${k}`);
+    return answers[k];
+  });
+  hl._reset();
+  try {
+    const h = await markets.hip3();
+    assert.deepEqual(h.dexes.map(d => [d.index, d.name, d.tradable]), [[1, 'xyz', true], [2, 'flx', false]], 'only the listed dexes, and only those margined in USDC are traded');
+    assert.match(h.dexes[1].why, /a token other than USDC/);
+    assert.ok(!calls.some(c => c.dex === 'abcd'), 'a dex RektBull doesn\'t list isn\'t read');
+    const [x100, tsla] = h.markets;
+    assert.deepEqual([x100.coin, x100.asset, tsla.coin, tsla.asset], ['xyz:XYZ100', 110000, 'xyz:TSLA', 110001], 'asset = 100000 + dex index × 10000 + index');
+    assert.equal(x100.hip3.dex_name, 'XYZ');
+    assert.equal(x100.hip3.fee_multiplier, 0.2, 'a scale of 1 doubles the fees; growth mode cuts them by 90%');
+    assert.equal(tsla.hip3.fee_multiplier, 1.5, 'a scale under 1 adds itself');
+    assert.equal(tsla.auto, false);
+    assert.match(tsla.auto_refusal, /a HIP-3 market: its prices are set by its deployer \(XYZ\)/);
+    assert.match(markets.autoRefusal(tsla), /HIP-3/, 'whoever asks, automatic trading refuses it, deep or not');
+    assert.equal((await markets.market('xyz:TSLA')).asset, 110001);
+    assert.deepEqual([...(await markets.hip3Dexes())], [[1, 'xyz']]);
+    assert.equal(markets.feeMultiplier(2, false), 4, 'from 1 up, the protocol fee rises to match: twice the scale');
+
+    const acct = await markets.account(user);
+    const p = acct.positions.find(x => x.coin === 'xyz:TSLA');
+    assert.deepEqual([p.dex, p.side, p.size, p.margin_mode], ['xyz', 'long', 0.5, 'isolated']);
+    assert.ok(acct.positions.some(x => x.coin === 'BTC'), 'the main account\'s positions are still there');
+    assert.deepEqual(acct.open_orders.map(o => [o.coin, o.dex]), [['xyz:TSLA', 'xyz']]);
+    assert.deepEqual(acct.dexes, [{ dex: 'xyz', name: 'XYZ', account_value_usd: 120.5, margin_used_usd: 40, withdrawable_usd: 80.5 }], 'each dex\'s margin on its own');
+  } finally {
+    env.hlHip3Dexes = saved;
+    hl._reset();
+  }
+});
+

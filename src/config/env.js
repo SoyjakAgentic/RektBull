@@ -166,6 +166,9 @@ const env = {
   hlAutoFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_FEE_TENTHS_BPS, 50))),
   hlAutoProfitCloseFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS, 100))),
   // Automatic trading only opens positions in markets at least this deep (both must hold).
+  // HIP-3 (builder-deployed) perp dexes the Perps page lists, by name (docs/HYPERLIQUID.md "HIP-3 markets"). Each is run by
+  // its deployer, who sets its prices: add one only after reviewing it. Only dexes margined in USDC are traded.
+  hlHip3Dexes: (process.env.HL_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
   hlAutoMinOpenInterestUsd: int(process.env.HL_AUTO_MIN_OPEN_INTEREST_USD, 5000000),
   hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 5000000),
   // Automatic trading (src/hyperliquid/auto.js): off until switched on. RektBull's agent wallet key lives in

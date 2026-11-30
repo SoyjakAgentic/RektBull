@@ -23,9 +23,11 @@
     <section class="card" id="markets-card">
       <h2>Markets <span class="tag" id="net-tag" hidden>Test network</span></h2>
       <div class="row">
-        <input id="m-filter" placeholder="Find a market, e.g. BTC" autocomplete="off" spellcheck="false" aria-label="Find a market">
+        <input id="m-filter" placeholder="Find a market, e.g. BTC or TSLA" autocomplete="off" spellcheck="false" aria-label="Find a market">
+        <label class="inline small">Show <select id="m-group" aria-label="Which markets"><option value="all">All markets</option><option value="crypto">Hyperliquid's own (crypto)</option><option value="hip3">Stocks, commodities and more (HIP-3)</option></select></label>
         <label class="inline small"><input type="checkbox" id="m-auto-only"> Only markets open to automatic trading</label>
       </div>
+      <p id="m-hip3-note" class="small muted" hidden></p>
       <div class="tablewrap"><table class="rank" id="m-table">
         <thead><tr><th>Market</th><th class="num">Mark price</th><th class="num">24 h</th><th class="num">Funding / hour</th><th class="num">Open interest</th><th class="num">24 h volume</th><th class="num">Max leverage</th></tr></thead>
         <tbody id="markets"><tr><td colspan="7" class="muted">Reading Hyperliquid's markets…</td></tr></tbody>
@@ -62,7 +64,19 @@
     <section class="card" id="account-card" hidden>
       <h2>Your Hyperliquid account</h2>
       <div id="acct-tiles" class="grid"></div>
-      <p class="small muted">To add or take out money, use <a id="deposit-link" href="https://app.hyperliquid.xyz/trade" rel="noopener" target="_blank">Hyperliquid's own app</a> with this wallet. RektBull never sends a deposit, a withdrawal or a transfer, and its trading keys can't.</p>
+      <p class="small muted">To add or take out money, use <a id="deposit-link" href="https://app.hyperliquid.xyz/trade" rel="noopener" target="_blank">Hyperliquid's own app</a> with this wallet. RektBull never sends a deposit, a withdrawal or a transfer to anyone else, and its trading keys can't move money at all. The one move it relays is your own USDC between your own margin accounts (below), which your wallet signs.</p>
+      <div id="dex-margins" hidden>
+        <h3>Margin on HIP-3 exchanges</h3>
+        <p class="small muted">Each HIP-3 exchange keeps its own margin, apart from your main Hyperliquid account. Move USDC to it before trading its markets, and back when you're done. Your wallet signs each move, and RektBull only relays one to your own address.</p>
+        <div id="dex-list" class="stack"></div>
+        <div class="row">
+          <label>Move<input id="mv-amount" type="number" min="1" step="any" placeholder="USDC"></label>
+          <label>From<select id="mv-from"></select></label>
+          <label>To<select id="mv-to"></select></label>
+          <button id="mv-send" type="button">Move USDC</button>
+        </div>
+        <p id="mv-msg" class="msg small"></p>
+      </div>
       <h3>Positions</h3>
       <div class="tablewrap"><table class="rank"><thead><tr><th>Market</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Value</th><th class="num">Unrealized PnL</th><th class="num">Liquidation price</th><th class="num">Margin</th><th></th></tr></thead><tbody id="positions"></tbody></table></div>
       <p id="positions-msg" class="msg small"></p>

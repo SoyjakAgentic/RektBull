@@ -91,9 +91,14 @@ function regionMatters({ type, opens, payload }, now = Date.now()) {
 }
 
 router.get('/v1/hyperliquid/markets', refusal(async (_req, res) => {
-  const list = await markets.markets();
+  const [list, h3] = await Promise.all([markets.markets(), markets.hip3().catch(err => ({ dexes: [], markets: [], error: err.message }))]);
   res.set('cache-control', 'public, max-age=3');
-  res.json({ network: hl.network(), source: hl.SOURCE, as_of: new Date().toISOString(), markets: list.filter(m => !m.delisted) });
+  res.json({
+    network: hl.network(), source: hl.SOURCE, as_of: new Date().toISOString(),
+    markets: [...list, ...h3.markets].filter(m => !m.delisted),
+    // HIP-3 dexes RektBull lists (docs/HYPERLIQUID.md "HIP-3 markets"): each run by its deployer, with its own margin.
+    hip3: { dexes: h3.dexes, source: h3.source || null, ...(h3.error ? { error: `HIP-3 markets couldn't be read: ${h3.error}` } : {}), usdc: markets.USDC_SEND[hl.network()] },
+  });
 }));
 
 router.get('/v1/hyperliquid/account', requireEvmWallet, refusal(async (req, res) => {
@@ -112,9 +117,13 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
     proposal = await protect.live(req.account.id, req.body.proposal_id);
     if (!proposal) throw new relay.RelayRefused('This proposal has expired or was already used. Proposals are good for 10 minutes: refresh for one made from the prices now.', 409, 'proposal_expired');
   }
+  // The HIP-3 dexes orders may name (read only when the request names one: most don't).
+  const a = req.body?.action || {};
+  const namesHip3 = [...(a.orders || []).map(o => o?.a), ...(a.cancels || []).map(c => c?.a ?? c?.asset), a.asset].some(x => Number.isInteger(x) && x >= 100000) || a.type === 'sendAsset';
   const out = await relay.send(req.body, {
     wallet: req.account.wallet,
     proposal,
+    hip3: namesHip3 ? await markets.hip3Dexes() : new Map(),
     before: checked => {
       // RektBull's own agent is approved only through /auto/grant, so its limits are always recorded with it.
       const a = checked.payload.action;
