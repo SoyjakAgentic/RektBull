@@ -127,6 +127,10 @@ router.get('/v1/admin/accounts/:q', admin, async (req, res) => res.json(await ac
 router.post('/v1/admin/accounts/:q/credits', change, async (req, res) => res.json(await accounts.addCredits(req.params.q, Number(req.body?.cents), { wallet: who(req), reason: reasonOf(req) })));
 router.post('/v1/admin/accounts/:q/refund', change, async (req, res) => res.json(await accounts.refundRun(req.params.q, req.body?.run_id, { wallet: who(req), reason: reasonOf(req) })));
 router.post('/v1/admin/accounts/:q/pass', change, async (req, res) => res.json(await accounts.extendPass(req.params.q, Number(req.body?.days), { wallet: who(req), reason: reasonOf(req) })));
+
+/* ── direct top-ups that couldn't be matched to an account by themselves (payments/directTopups.js) ── */
+router.get('/v1/admin/topups/unmatched', admin, async (req, res) => res.json({ unmatched: await require('../payments/directTopups').listUnmatched({ all: req.query.all === '1' }) }));
+router.post('/v1/admin/topups/unmatched/:id', change, async (req, res) => res.json(await require('../payments/directTopups').resolveUnmatched(req.params.id, req.body?.action, { wallet: who(req), reason: reasonOf(req) })));
 router.put('/v1/admin/accounts/:q/blocked', change, async (req, res) => res.json(await accounts.setBlocked(req.params.q, req.body?.blocked, { wallet: who(req), reason: reasonOf(req) })));
 
 /* ── region blocks per trading venue: a country list, never a key or money ── */

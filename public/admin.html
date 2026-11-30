@@ -117,6 +117,12 @@
           <p id="acct-msg" class="msg"></p>
           <div id="acct"></div>
         </section>
+        <section class="card" id="unmatched-card">
+          <h2>Unmatched top-ups</h2>
+          <p class="muted small">Transfers to the treasury that look like a direct top-up but weren't credited by themselves: a waiting top-up's exact amount from a wallet that isn't the account's, or a reported transaction that doesn't pay it. Credit adds what arrived to the account the top-up was made for, once (a transfer already credited can't be credited again). Dismiss when it isn't a top-up, or you refunded it from the treasury yourself. No money moves here.</p>
+          <div id="unmatched"></div>
+          <p id="unmatched-msg" class="msg"></p>
+        </section>
       </div>
 
       <div data-pane="tools">

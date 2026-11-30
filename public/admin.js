@@ -329,7 +329,34 @@
     }
   }
 
-  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: async () => {}, controls: async () => {}, log: async () => {} };
+  /* ── Unmatched top-ups: credit one to the account it was made for, or dismiss it ── */
+  async function loadUnmatched() {
+    const { unmatched } = await api('GET', '/v1/admin/topups/unmatched');
+    if (!unmatched.length) return $('unmatched').replaceChildren(el('p', { class: 'small muted' }, 'None waiting.'));
+    $('unmatched').replaceChildren(el('div', { class: 'tablewrap' }, el('table', { class: 'rank' },
+      el('thead', {}, el('tr', {}, ...['Seen', 'Chain', 'Amount', 'From', 'Top-up for', 'Why', ''].map(h => el('th', {}, h)))),
+      el('tbody', {}, ...unmatched.map(u => el('tr', {},
+        el('td', {}, new Date(u.seen_at).toLocaleString('en-GB')),
+        el('td', {}, u.chain),
+        el('td', {}, `${u.amount} ${u.token}`),
+        el('td', {}, el('code', {}, u.from)),
+        el('td', {}, u.topup ? `account ${u.topup.account_id} (${u.topup.wallet}), $${(u.topup.amount_cents / 100).toFixed(2)}, ${u.topup.status}` : '-'),
+        el('td', { class: 'small' }, u.reason, el('br'), el('code', { class: 'small' }, u.tx_hash)),
+        el('td', {}, ...(u.topup ? [el('button', { class: 'btn', type: 'button', onclick: () => resolveUnmatched(u, 'credit') }, 'Credit')] : []),
+          el('button', { class: 'btn', type: 'button', onclick: () => resolveUnmatched(u, 'dismiss') }, 'Dismiss'))))))));
+  }
+  async function resolveUnmatched(u, action) {
+    const what = action === 'credit' ? `Credit ${u.amount} ${u.token} to account ${u.topup.account_id}` : `Dismiss ${u.amount} ${u.token} from ${u.from}`;
+    const reason = window.prompt(`${what}.\n\nWhy? (kept in the change log)`);
+    if (reason === null) return;
+    try {
+      const out = await api('POST', `/v1/admin/topups/unmatched/${u.id}`, { action, reason });
+      say('unmatched-msg', out.resolution === 'credited' ? `Credited $${(out.credited_cents / 100).toFixed(2)}.` : 'Dismissed.', 'ok');
+      await loadUnmatched();
+    } catch (err) { say('unmatched-msg', err.message, 'bad'); }
+  }
+
+  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), controls: async () => {}, log: async () => {} };
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
     tab = LOADERS[name] ? name : 'dash';

@@ -19,11 +19,12 @@ payments.
 | Endpoint | What it does |
 |---|---|
 | `GET /v1/catalog` | Products, prices and how each can be paid for |
-| `GET /v1/payment-methods` | x402 and stablecoin top-up options |
+| `GET /v1/payment-methods` | x402, NOWPayments and the two kinds of stablecoin top-up |
 | `POST /v1/auth/nonce`, `POST /v1/auth/verify` | Sign in with your wallet: an EVM wallet (EIP-4361) or a Solana wallet (Sign In With Solana, `kind: "solana"`) |
 | `POST /v1/auth/link/nonce`, `POST /v1/auth/link/verify`, `POST /v1/auth/unlink` | Link the other kind of wallet to your account, or unlink one (never the only one). Accounts are never merged |
 | `GET /v1/me`, `GET /v1/credits` | Account, credits balance and history, active passes |
-| `POST /v1/invoices`, `GET /v1/invoices[/:id]` | Top up credits with USDT/USDC on Ethereum, BNB Chain or Base, optionally buying a pass |
+| `POST /v1/topups`, `POST /v1/topups/:id/sent`, `GET /v1/topups[/:id]` | Top up credits straight from the signed-in wallet to the treasury: USDT/USDC on Ethereum, BNB Chain or Base, USDC on Solana (docs/PAYMENTS.md, "Direct top-ups") |
+| `POST /v1/invoices`, `GET /v1/invoices[/:id]` | Top up credits at the account's own deposit address (from an exchange or another wallet): USDT/USDC on Ethereum, BNB Chain or Base, optionally buying a pass |
 | `POST /v1/passes/:product` | Buy a prepaid pass from credits |
 | `POST /v1/tokens/quick-check` | Token contract risk scan ($0.25; 5 free a day when signed in) |
 | `POST /v1/tokens/report` | Scan + market data + plain-English AI report ($3) |

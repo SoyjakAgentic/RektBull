@@ -46,6 +46,7 @@ router.get('/v1/payment-methods', (_req, res) => res.json({
   x402: { enabled: x402.enabled(), network: env.x402Network, asset: 'USDC' },
   nowpayments: { enabled: require('../payments/nowpayments').enabled(), note: 'Any coin NOWPayments takes, on its own payment page; it charges a fee per payment. USDT/USDC top-ups here have none.' },
   stablecoin_top_ups: { enabled: !!env.depositXpub, min_cents: env.minTopUpCents, chains: methods(env.paymentChains) },
+  direct_top_ups: require('../payments/directTopups').methods(),
 }));
 
 // ── Sign in with your wallet ────────────────────────────────────────────────
@@ -115,6 +116,14 @@ router.post('/v1/invoices', requireAuth, async (req, res) => {
 });
 router.get('/v1/invoices', requireAuth, async (req, res) => res.json({ invoices: await invoices.list(req.account.id) }));
 router.get('/v1/invoices/:id', requireAuth, async (req, res) => res.json(await invoices.get(req.account.id, req.params.id)));
+
+// Direct top-ups: USDT/USDC from the signed-in wallet straight to the treasury, matched by that wallet and a tagged
+// amount (payments/directTopups.js). The page makes one, the wallet sends it, the page reports the transaction.
+const directTopups = require('../payments/directTopups');
+router.post('/v1/topups', requireAuth, async (req, res) => res.status(201).json(await directTopups.create(req.account.id, req.body || {})));
+router.get('/v1/topups', requireAuth, async (req, res) => res.json({ topups: await directTopups.list(req.account.id) }));
+router.get('/v1/topups/:id', requireAuth, async (req, res) => res.json(await directTopups.read(req.account.id, req.params.id)));
+router.post('/v1/topups/:id/sent', requireAuth, async (req, res) => res.json(await directTopups.reportSent(req.account.id, req.params.id, req.body?.tx_hash)));
 
 // NOWPayments: a hosted checkout for credits or a pass; its notifications are signed, and every payment is read back before crediting.
 const nowpayments = require('../payments/nowpayments');
