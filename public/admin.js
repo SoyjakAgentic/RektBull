@@ -356,7 +356,54 @@
     } catch (err) { say('unmatched-msg', err.message, 'bad'); }
   }
 
-  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), controls: async () => {}, log: async () => {} };
+  /* ── Referrals: totals, the payout float, withdrawals waiting, top referrers (freeze, partner rate) ── */
+  const dollars = v => `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  async function loadReferrals() {
+    const r = await api('GET', '/v1/admin/referrals');
+    const t = r.totals;
+    const table = (heads, rows) => el('div', { class: 'tablewrap' }, el('table', { class: 'rank' }, el('thead', {}, el('tr', {}, ...heads.map(h => el('th', {}, h)))), el('tbody', {}, ...rows)));
+    $('referrals').replaceChildren(
+      el('p', {}, `${t.referrals} referred users. Earned ${dollars(t.earned_usd)}, paid ${dollars(t.paid_usd)}, owed ${dollars(t.owed_usd)} (${dollars(t.pending_usd)} being sent or waiting). Sent in the last 24 hours: ${dollars(t.sent_24h_usd)} of the ${dollars(r.limits.payout_daily_usd)} daily limit.`),
+      el('h3', {}, 'Payout float'),
+      table(['Asset', 'Wallet', 'Balance', 'Gas'], r.floats.map(f => el('tr', {},
+        el('td', {}, f.label, f.configured ? '' : el('div', { class: 'sub' }, 'not set up')),
+        el('td', {}, f.wallet ? el('code', { class: 'small' }, f.wallet) : '-'),
+        el('td', {}, f.error ? `couldn't read: ${f.error}` : (f.balance ?? '-')),
+        el('td', {}, f.gas ?? '-')))),
+      el('h3', {}, 'Withdrawals waiting'),
+      r.open.length ? table(['Asked', 'Account', 'Amount', 'To', 'Status', ''], r.open.map(w => el('tr', {},
+        el('td', {}, w.requested_at ? new Date(w.requested_at).toLocaleString('en-GB') : '-'),
+        el('td', {}, String(w.account_id)),
+        el('td', {}, `${dollars(w.amount_usd)} in ${w.label}`),
+        el('td', {}, el('code', { class: 'small' }, w.to_address)),
+        el('td', { class: 'small' }, w.status, el('br'), w.status_detail || ''),
+        el('td', {}, ...(w.status === 'review' ? [
+          el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, true) }, 'Release'),
+          el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, false) }, 'Refuse')] : []))))) : el('p', { class: 'small muted' }, 'None.'),
+      el('h3', {}, 'Top referrers'),
+      r.top_referrers.length ? table(['Account', 'Code', 'Referred', 'Earned', 'Partner rate', ''], r.top_referrers.map(x => el('tr', {},
+        el('td', {}, String(x.account_id)), el('td', {}, x.code), el('td', {}, String(x.referees)), el('td', {}, dollars(x.earned_usd)),
+        el('td', {}, x.partner_pct === null ? '-' : `${x.partner_pct}%`),
+        el('td', {},
+          el('button', { class: 'btn', type: 'button', onclick: () => partnerRate(x, r.limits.partner_max_pct) }, 'Partner rate'),
+          el('button', { class: 'btn', type: 'button', onclick: () => freeze(x) }, x.frozen ? 'Unfreeze' : 'Freeze'),
+          x.frozen ? el('div', { class: 'sub' }, `frozen: ${x.frozen_reason || ''}`) : '')))) : el('p', { class: 'small muted' }, 'No referral earnings yet.'),
+    );
+  }
+  async function refChange(what, method, path, body) {
+    const reason = window.prompt(`${what}.\n\nWhy? (kept in the change log)`);
+    if (reason === null) return;
+    try { await api(method, path, { ...body, reason }); say('referrals-msg', `${what}: done.`, 'ok'); await loadReferrals(); } catch (err) { say('referrals-msg', err.status === 401 ? 'Your sign-in is older than 15 minutes, or ended. Sign in again.' : err.message, 'bad'); }
+  }
+  const reviewWithdrawal = (w, approve) => refChange(`${approve ? 'Release' : 'Refuse'} ${dollars(w.amount_usd)} in ${w.label} to ${w.to_address}`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/review`, { approve });
+  const freeze = x => refChange(`${x.frozen ? 'Unfreeze' : 'Freeze'} account ${x.account_id}'s referral earnings`, 'POST', `/v1/admin/referrals/${x.account_id}/frozen`, { frozen: !x.frozen });
+  function partnerRate(x, max) {
+    const pct = window.prompt(`Partner rate for ${x.code}, 0 to ${max}% (empty for the standard rate):`, x.partner_pct ?? '');
+    if (pct === null) return;
+    refChange(`Set ${x.code}'s partner rate to ${pct === '' ? 'standard' : `${pct}%`}`, 'PUT', `/v1/admin/referrals/${x.account_id}/partner`, { pct: pct === '' ? null : Number(pct) });
+  }
+
+  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} };
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
     tab = LOADERS[name] ? name : 'dash';
