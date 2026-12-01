@@ -818,6 +818,7 @@ router.use(require('./sniper')); // the graduation sniper: budgets in the order 
 router.use(require('./memeOrders')); // the same on BNB Chain and Base (the Meme Router)
 router.use(require('./memeBudgets')); // budgets on BNB Chain and Base (the Meme Budgets contract): the sniper and copy buys
 router.use(require('./crosschain')); // cross-chain swaps: Relay first, then LI.FI
+router.use(require('./cow')); // CoW Swap: swaps signed as orders, settled by CoW's solvers
 router.use(require('./polymarket'));
 router.use(require('./hyperliquid'));
 router.use(require('./aster'));

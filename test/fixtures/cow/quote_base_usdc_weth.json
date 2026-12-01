@@ -1,0 +1,26 @@
+{
+  "quote": {
+    "sellToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "buyToken": "0x4200000000000000000000000000000000000006",
+    "receiver": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "sellAmount": "99997229",
+    "buyAmount": "59417758484107390",
+    "validTo": 1796144249,
+    "appData": "{\"appCode\":\"RektBull\",\"metadata\":{\"orderClass\":{\"orderClass\":\"market\"},\"partnerFee\":{\"recipient\":\"0x999999cf1046e68e36e1aa2e0e07105eddd1f08e\",\"volumeBps\":100},\"quote\":{\"slippageBips\":100}},\"version\":\"1.16.0\"}",
+    "appDataHash": "0x5ddd0b42497ae9067612887e784fcfca855e67f61373548331540f248518e116",
+    "feeAmount": "2771",
+    "gasAmount": "268568",
+    "gasPrice": "6110925",
+    "sellTokenPrice": "592402008.87939894199371337890625",
+    "kind": "sell",
+    "partiallyFillable": false,
+    "sellTokenBalance": "erc20",
+    "buyTokenBalance": "erc20",
+    "signingScheme": "eip712"
+  },
+  "from": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+  "expiration": "2026-12-01T16:39:29.613851868Z",
+  "id": 847192781,
+  "verified": true,
+  "protocolFeeBps": "2"
+}

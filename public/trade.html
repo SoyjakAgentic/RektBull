@@ -66,6 +66,38 @@
       <p id="trade-msg" class="msg"></p>
     </section>
 
+    <!--svc:cow--><section class="card" id="cow-card" hidden>
+      <h2>Protected swap <span class="tag">CoW Swap</span></h2>
+      <p class="small muted">Your wallet signs an order, not a transaction: there's no gas to pay (the network cost comes out of what you sell), and CoW's solvers compete to fill it at the best price in one settlement, so it can't be sandwiched. RektBull runs the same checks before a buy as the Trade card, and what you buy always goes to your own wallet.</p>
+      <div class="grid">
+        <label>Network
+          <select id="cow-chain" aria-label="Network for the CoW swap"></select>
+        </label>
+        <label>Side
+          <select id="cow-side" aria-label="Buy or sell"><option value="buy">Buy</option><option value="sell">Sell</option></select>
+        </label>
+        <label>Pay with / receive
+          <select id="cow-base" aria-label="Token you pay with or receive"></select>
+        </label>
+        <label class="wide">Token address
+          <input id="cow-token" placeholder="0x…" autocomplete="off" spellcheck="false">
+        </label>
+        <label id="cow-amount-wrap">Amount (USD)
+          <input id="cow-amount" type="number" min="1" step="1" value="100">
+        </label>
+        <label id="cow-fraction-wrap" hidden>Share of your holding to sell (%)
+          <input id="cow-fraction" type="number" min="1" max="100" step="1" value="100">
+        </label>
+      </div>
+      <p class="small muted" id="cow-fee-note"></p>
+      <div class="row"><button id="cow-quote" class="btn">Get a quote</button></div>
+      <div id="cow-risks" class="plan" hidden></div>
+      <div id="cow-plan" class="plan" hidden></div>
+      <div class="row"><button id="cow-go" class="primary" hidden>Sign the order</button></div>
+      <p id="cow-msg" class="msg" style="overflow-wrap:anywhere"></p>
+      <div id="cow-history"></div>
+    </section><!--/svc:cow-->
+
     <section class="card" id="xc-card" hidden>
       <h2>Cross-chain swap <span class="tag">Relay · LI.FI</span></h2>
       <p class="small muted">Send from one chain and receive on another, in one go. RektBull asks Relay first and LI.FI when Relay can't quote it or gives clearly less, checks the quote, and your wallet sends it. What arrives always goes to your own wallet on the other chain.</p>
@@ -292,5 +324,6 @@
   <script src="/solana-orders.js"></script>
   <script src="/evm-orders.js"></script>
   <script src="/crosschain.js"></script>
+  <script src="/cow.js"></script>
 </body>
 </html>

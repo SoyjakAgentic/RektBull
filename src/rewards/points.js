@@ -46,6 +46,7 @@ const SOURCES = {
   budget_trade: 'Budget trade fee (BNB Chain, Base)',
   crosschain: 'Cross-chain swap fee',
   referral: 'Your referral\'s trading fee',
+  cow_swap: 'CoW Swap fee (partner fee, after CoW DAO\'s share)',
   pass: 'Subscription bought with points',
   ai_topup: 'Safety Pro AI top-up bought with points',
 };

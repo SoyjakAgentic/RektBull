@@ -1,0 +1,42 @@
+[
+    {
+        "blockNumber": 64763092,
+        "logIndex": 447,
+        "orderUid": "0x1d45e4d3c93792fac544dd3e1546f77edb6ae47e23c70ae5116848e7fb4e04e10498e5588065ed6d3e9573f1051a848675fb792b6b0efe78",
+        "buyAmount": "92673",
+        "sellAmount": "250000000000000000000000",
+        "sellAmountBeforeFees": "250000000000000000000000",
+        "owner": "0x0498e5588065ed6d3e9573f1051a848675fb792b",
+        "buyToken": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+        "sellToken": "0xe0023e73aab4fe9a22f059a9d27e857e027ee3dc",
+        "txHash": "0xfd4aacb099d84a983b9cb3f0fe16f4ec86eacfa2ccacdb0b33cbcaafa7286e7b",
+        "executedProtocolFees": [
+            {
+                "policy": {
+                    "priceImprovement": {
+                        "factor": 0.5,
+                        "maxVolumeFactor": 0.0098,
+                        "quote": {
+                            "sellAmount": "250000000000000000000000",
+                            "buyAmount": "92724",
+                            "fee": "99458428960951610261"
+                        }
+                    }
+                },
+                "amount": "3",
+                "token": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            },
+            {
+                "policy": {
+                    "volume": {
+                        "factor": 0.0002
+                    }
+                },
+                "amount": "18",
+                "token": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            }
+        ],
+        "gasCost": "6545971000000",
+        "penaltyCapNative": "3395680237250"
+    }
+]
