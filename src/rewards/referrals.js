@@ -25,6 +25,45 @@ const usd = n => Math.round(Number(n) * 1e6) / 1e6;
 const money = n => `$${Number(n).toFixed(2)}`;
 const refused = (msg, status = 400, code = 'referral_refused') => Object.assign(new Error(msg), { status, code });
 
+/* ── Limits ───────────────────────────────────────────────────────────── */
+
+const LIMIT_KEYS = ['user_daily_usd', 'payout_daily_usd', 'review_usd', 'flag_daily_usd'];
+/** The withdrawal limits: the admin panel's (`referrals` setting) over the environment's defaults. */
+function limits() {
+  const s = require('../admin/settings').get('referrals') || {};
+  const pick = (k, d) => (Number(s[k]) > 0 ? Number(s[k]) : d);
+  return {
+    user_daily_usd: pick('user_daily_usd', env.referralUserDailyUsd),
+    payout_daily_usd: pick('payout_daily_usd', env.referralPayoutDailyUsd),
+    review_usd: pick('review_usd', env.referralReviewUsd),
+    flag_daily_usd: pick('flag_daily_usd', env.referralFlagDailyUsd),
+  };
+}
+
+/** Checks a change to the limits: each a dollar amount over 0 (at most $10,000,000). */
+function checkLimits(input = {}) {
+  const out = {};
+  for (const k of LIMIT_KEYS) {
+    if (input[k] === undefined || input[k] === null || input[k] === '') continue;
+    const v = Number(input[k]);
+    if (!(v > 0 && v <= 10_000_000)) throw refused(`${k} must be a dollar amount over 0.`);
+    out[k] = Math.round(v * 100) / 100;
+  }
+  return out;
+}
+
+/**
+ * An account's daily withdrawal limit, in dollars, or null for none: the owner's own setting for it (a limit, or none),
+ * else none for a partner (a partner rate is set), else the default. A partner is also exempt from the size and
+ * earnings-spike reviews; every other check still applies.
+ */
+function accountLimit(code, l = limits()) {
+  if (code?.no_daily_limit) return { daily: null, partner: code.partner_bps !== null && code.partner_bps !== undefined };
+  const partner = code?.partner_bps !== null && code?.partner_bps !== undefined;
+  if (code?.daily_limit_usd !== null && code?.daily_limit_usd !== undefined) return { daily: Number(code.daily_limit_usd), partner };
+  return { daily: partner ? null : l.user_daily_usd, partner };
+}
+
 /* ── Codes ────────────────────────────────────────────────────────────── */
 
 const randomCode = () => Array.from(crypto.randomBytes(8), b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
@@ -205,7 +244,7 @@ async function confirmWithdrawal(account, id, signature) {
 
   return db.tx(async c => {
     await c.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [account.id]); // one withdrawal at a time per account
-    const { rows: [code] } = await c.query('SELECT frozen_at FROM referral_codes WHERE account_id = $1', [account.id]);
+    const { rows: [code] } = await c.query('SELECT frozen_at, partner_bps, daily_limit_usd, no_daily_limit FROM referral_codes WHERE account_id = $1', [account.id]);
     if (code?.frozen_at) throw refused('Withdrawals from this account are paused while it\'s reviewed. Contact support.', 403, 'frozen');
     const { to } = await destination(account.id, w.asset);
     if (to !== w.to_address) throw refused('Your linked wallet changed since this was asked for: start again.', 409);
@@ -214,12 +253,15 @@ async function confirmWithdrawal(account, id, signature) {
     const { rows: [day] } = await c.query(
       `SELECT COALESCE(SUM(amount_usd), 0) AS n FROM referral_withdrawals WHERE account_id = $1 AND status IN ('review', 'queued', 'sending', 'sent') AND requested_at > now() - interval '24 hours'`, [account.id],
     );
-    const left = env.referralUserDailyUsd - Number(day.n);
-    if (Number(w.amount_usd) > left + 1e-6) throw refused(`You can withdraw up to ${money(env.referralUserDailyUsd)} a day; ${money(Math.max(0, left))} is left today.`, 409, 'daily_limit');
-    // Held for the owner's review: a large withdrawal, or an account whose referral earnings jumped today.
+    // Held for the owner's review, never refused: over the account's daily limit (none for partners), or, for anyone
+    // but a partner, a large withdrawal or referral earnings that jumped today.
+    const l = limits();
+    const lim = accountLimit(code, l);
     const { rows: [today] } = await c.query(`SELECT COALESCE(SUM(amount_usd), 0) AS n FROM referral_cash WHERE account_id = $1 AND created_at > now() - interval '24 hours'`, [account.id]);
-    const why = Number(w.amount_usd) > env.referralReviewUsd ? `over ${money(env.referralReviewUsd)}: checked by the team before it's sent`
-      : Number(today.n) > env.referralFlagDailyUsd ? 'your referral earnings rose sharply today: checked by the team before it\'s sent' : null;
+    const amount = Number(w.amount_usd);
+    const why = lim.daily !== null && Number(day.n) + amount > lim.daily + 1e-6 ? `over your daily limit of ${money(lim.daily)}: checked by the team before it's sent`
+      : !lim.partner && amount > l.review_usd ? `over ${money(l.review_usd)}: checked by the team before it's sent`
+        : !lim.partner && Number(today.n) > l.flag_daily_usd ? 'your referral earnings rose sharply today: checked by the team before it\'s sent' : null;
     const { rows: [done] } = await c.query(
       `UPDATE referral_withdrawals SET status = $2, status_detail = $3, signature = $4, requested_at = now() WHERE id = $1 AND status = 'unsigned' RETURNING *`,
       [id, why ? 'review' : 'queued', why || 'queued: it goes out within a minute or two', signature],
@@ -245,7 +287,7 @@ function terms() {
     referrer_cash_pct: env.referralReferrerCashBps / 100, referrer_points_pct: env.referralReferrerPointsBps / 100,
     referee_cash_pct: env.referralRefereeCashBps / 100, referee_points_pct: env.referralRefereePointsBps / 100,
     months: env.referralMonths, attach_days: env.referralAttachDays, hold_hours: env.referralCashHoldHours, new_wallet_hours: env.referralNewWalletHours,
-    daily_limit_usd: env.referralUserDailyUsd, review_over_usd: env.referralReviewUsd,
+    daily_limit_usd: limits().user_daily_usd, review_over_usd: limits().review_usd,
     assets: Object.entries(payouts.ASSETS).map(([id, a]) => ({ id, label: a.label, min_usd: payouts.minFor(id), open: payouts.configured(id), wallet_kind: a.kind })),
   };
 }
@@ -270,6 +312,8 @@ async function overview(account) {
     earned_as_referrer_usd: usd(stats.as_referrer), earned_as_referee_usd: usd(stats.as_referee), points_from_referrals: Number(pts[0].p),
     referred_by: mine[0] ? { code: mine[0].code, since: mine[0].created_at, ends_at: mine[0].ends_at, active: new Date(mine[0].ends_at) > new Date() } : null,
     balance: b, withdrawals: ws.map(present), terms: terms(),
+    // This account's own limit (null: none) and whether large withdrawals are reviewed.
+    daily_limit_usd: accountLimit(code).daily, reviewed_over_usd: accountLimit(code).partner ? null : limits().review_usd,
   };
 }
 
@@ -283,16 +327,17 @@ async function adminOverview() {
                      (SELECT COALESCE(SUM(amount_usd), 0) FROM referral_withdrawals WHERE status IN ('sending', 'sent') AND sent_at > now() - interval '24 hours') AS sent_24h,
                      (SELECT COUNT(*)::int FROM referrals) AS referrals`),
     db.query(`SELECT w.*, a.wallet, a.solana_wallet FROM referral_withdrawals w JOIN accounts a ON a.id = w.account_id WHERE w.status IN ('review', 'queued', 'sending') ORDER BY w.requested_at`),
-    db.query(`SELECT c.account_id, rc.code, rc.partner_bps, rc.frozen_at, rc.frozen_reason, COUNT(DISTINCT c.referee_id)::int AS referees, SUM(c.amount_usd) AS earned
+    db.query(`SELECT c.account_id, rc.code, rc.partner_bps, rc.frozen_at, rc.frozen_reason, rc.daily_limit_usd, rc.no_daily_limit,
+                     COUNT(DISTINCT c.referee_id)::int AS referees, SUM(c.amount_usd) AS earned
                 FROM referral_cash c JOIN referral_codes rc ON rc.account_id = c.account_id WHERE c.role = 'referrer'
-               GROUP BY c.account_id, rc.code, rc.partner_bps, rc.frozen_at, rc.frozen_reason ORDER BY earned DESC LIMIT 50`),
+               GROUP BY c.account_id, rc.code, rc.partner_bps, rc.frozen_at, rc.frozen_reason, rc.daily_limit_usd, rc.no_daily_limit ORDER BY earned DESC LIMIT 50`),
     payouts.floats(),
   ]);
   return {
     totals: { earned_usd: usd(t.earned), paid_usd: usd(t.paid), owed_usd: usd(Number(t.earned) - Number(t.paid)), pending_usd: usd(t.pending), sent_24h_usd: usd(t.sent_24h), referrals: t.referrals },
-    limits: { payout_daily_usd: env.referralPayoutDailyUsd, user_daily_usd: env.referralUserDailyUsd, review_over_usd: env.referralReviewUsd, flag_daily_usd: env.referralFlagDailyUsd, partner_max_pct: env.referralPartnerMaxBps / 100 },
+    limits: { ...limits(), partner_max_pct: env.referralPartnerMaxBps / 100 },
     open: review.map(w => ({ ...present(w), account_id: w.account_id })),
-    top_referrers: top.map(r => ({ account_id: r.account_id, code: r.code, referees: r.referees, earned_usd: usd(r.earned), partner_pct: r.partner_bps === null ? null : r.partner_bps / 100, frozen: !!r.frozen_at, frozen_reason: r.frozen_reason })),
+    top_referrers: top.map(r => ({ account_id: r.account_id, code: r.code, referees: r.referees, earned_usd: usd(r.earned), partner_pct: r.partner_bps === null ? null : r.partner_bps / 100, frozen: !!r.frozen_at, frozen_reason: r.frozen_reason, daily_limit_usd: accountLimit(r).daily, custom_limit: r.no_daily_limit || r.daily_limit_usd !== null })),
     floats,
   };
 }
@@ -316,6 +361,21 @@ async function setPartner(accountId, pct, { wallet, reason }) {
   return { account_id: r.account_id, code: r.code, partner_pct: bps === null ? null : bps / 100 };
 }
 
+/** The owner sets an account's daily withdrawal limit: a dollar amount, `unlimited`, or back to the default (null). */
+async function setAccountLimit(accountId, { daily_limit_usd: v, unlimited }, { wallet, reason }) {
+  await codeFor(accountId);
+  let limit = null;
+  if (!unlimited && v !== null && v !== undefined && v !== '') {
+    limit = Number(v);
+    if (!(limit > 0 && limit <= 10_000_000)) throw refused('daily_limit_usd must be a dollar amount over 0.');
+  }
+  const { rows: [r] } = await db.query(
+    'UPDATE referral_codes SET daily_limit_usd = $2, no_daily_limit = $3 WHERE account_id = $1 RETURNING *', [accountId, limit, !!unlimited],
+  );
+  await require('../admin/settings').note({ wallet, action: 'referral_limit', key: `referrals:${accountId}`, after: { daily_limit_usd: limit, unlimited: !!unlimited }, reason });
+  return { account_id: r.account_id, code: r.code, daily_limit_usd: accountLimit(r).daily };
+}
+
 /** Releases a held withdrawal (to the wallet it was signed for, unchanged) or refuses it (the amount is available again). */
 async function review(id, approve, { wallet, reason }) {
   const { rows: [w] } = await db.query(
@@ -330,5 +390,5 @@ async function review(id, approve, { wallet, reason }) {
 
 module.exports = {
   codeFor, setCode, attach, onFee, balance, prepareWithdrawal, confirmWithdrawal, overview, terms, present,
-  adminOverview, setFrozen, setPartner, review, CODE_RE,
+  adminOverview, setFrozen, setPartner, setAccountLimit, review, limits, checkLimits, accountLimit, CODE_RE,
 };

@@ -82,8 +82,9 @@
   keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
   (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is
   that float. They send only a withdrawal the receiving wallet signed itself, to the account's own linked wallet (linked
-  for 48 hours), within what the account earned after a 24-hour hold, within the per-account and all-accounts daily
-  limits, and held for the owner's review over the review threshold. Each payout is signed and recorded before it's
+  for 48 hours), within what the account earned after a 24-hour hold, and within an all-accounts daily limit (over it, payouts
+  wait and the owner is alerted); over an account's daily limit (none for partners) or the review threshold, a
+  withdrawal waits for the owner's review, never refused. The limits are admin settings. Each payout is signed and recorded before it's
   broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
   account and release or refuse a held withdrawal, never send or name a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The

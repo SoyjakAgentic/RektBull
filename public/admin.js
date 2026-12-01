@@ -364,6 +364,12 @@
     const table = (heads, rows) => el('div', { class: 'tablewrap' }, el('table', { class: 'rank' }, el('thead', {}, el('tr', {}, ...heads.map(h => el('th', {}, h)))), el('tbody', {}, ...rows)));
     $('referrals').replaceChildren(
       el('p', {}, `${t.referrals} referred users. Earned ${dollars(t.earned_usd)}, paid ${dollars(t.paid_usd)}, owed ${dollars(t.owed_usd)} (${dollars(t.pending_usd)} being sent or waiting). Sent in the last 24 hours: ${dollars(t.sent_24h_usd)} of the ${dollars(r.limits.payout_daily_usd)} daily limit.`),
+      el('h3', {}, 'Limits'),
+      el('p', { class: 'small muted' }, 'All accounts a day: payouts over it wait in the queue, and you get an alert (size it to about a day of normal payouts; the float is the real cap). Per account a day: over it, a withdrawal waits for your review, never refused; partners have none unless you set one. Review size and earnings spike: what sends a withdrawal to your review (not for partners).'),
+      el('form', { id: 'ref-limits', class: 'row small', onsubmit: e => { e.preventDefault(); saveRefLimits(); } },
+        ...[['payout_daily_usd', 'All accounts a day'], ['user_daily_usd', 'Per account a day'], ['review_usd', 'Review over'], ['flag_daily_usd', 'Earnings spike over']].map(([k, label]) =>
+          el('label', { class: 'inline' }, `${label} $`, el('input', { name: k, type: 'number', min: '1', step: '1', value: String(r.limits[k]), style: 'width:7em' }))),
+        el('button', { class: 'btn', type: 'submit' }, 'Save limits')),
       el('h3', {}, 'Payout float'),
       table(['Asset', 'Wallet', 'Balance', 'Gas'], r.floats.map(f => el('tr', {},
         el('td', {}, f.label, f.configured ? '' : el('div', { class: 'sub' }, 'not set up')),
@@ -381,11 +387,13 @@
           el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, true) }, 'Release'),
           el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, false) }, 'Refuse')] : []))))) : el('p', { class: 'small muted' }, 'None.'),
       el('h3', {}, 'Top referrers'),
-      r.top_referrers.length ? table(['Account', 'Code', 'Referred', 'Earned', 'Partner rate', ''], r.top_referrers.map(x => el('tr', {},
+      r.top_referrers.length ? table(['Account', 'Code', 'Referred', 'Earned', 'Partner rate', 'Daily limit', ''], r.top_referrers.map(x => el('tr', {},
         el('td', {}, String(x.account_id)), el('td', {}, x.code), el('td', {}, String(x.referees)), el('td', {}, dollars(x.earned_usd)),
         el('td', {}, x.partner_pct === null ? '-' : `${x.partner_pct}%`),
+        el('td', {}, x.daily_limit_usd === null ? 'none' : dollars(x.daily_limit_usd), x.custom_limit ? el('div', { class: 'sub' }, 'set for this account') : ''),
         el('td', {},
           el('button', { class: 'btn', type: 'button', onclick: () => partnerRate(x, r.limits.partner_max_pct) }, 'Partner rate'),
+          el('button', { class: 'btn', type: 'button', onclick: () => accountLimit(x) }, 'Daily limit'),
           el('button', { class: 'btn', type: 'button', onclick: () => freeze(x) }, x.frozen ? 'Unfreeze' : 'Freeze'),
           x.frozen ? el('div', { class: 'sub' }, `frozen: ${x.frozen_reason || ''}`) : '')))) : el('p', { class: 'small muted' }, 'No referral earnings yet.'),
     );
@@ -397,6 +405,18 @@
   }
   const reviewWithdrawal = (w, approve) => refChange(`${approve ? 'Release' : 'Refuse'} ${dollars(w.amount_usd)} in ${w.label} to ${w.to_address}`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/review`, { approve });
   const freeze = x => refChange(`${x.frozen ? 'Unfreeze' : 'Freeze'} account ${x.account_id}'s referral earnings`, 'POST', `/v1/admin/referrals/${x.account_id}/frozen`, { frozen: !x.frozen });
+  function saveRefLimits() {
+    const f = $('ref-limits');
+    const body = Object.fromEntries(['payout_daily_usd', 'user_daily_usd', 'review_usd', 'flag_daily_usd'].map(k => [k, Number(f.elements[k].value)]));
+    refChange('Set the referral withdrawal limits', 'PUT', '/v1/admin/referrals/limits', body);
+  }
+  function accountLimit(x) {
+    const v = window.prompt(`Daily withdrawal limit for ${x.code} in dollars: a number, "none" for no limit, or empty for the default (none for partners):`, x.custom_limit ? (x.daily_limit_usd === null ? 'none' : String(x.daily_limit_usd)) : '');
+    if (v === null) return;
+    const t = v.trim().toLowerCase();
+    const body = t === 'none' ? { unlimited: true } : t === '' ? { daily_limit_usd: null } : { daily_limit_usd: Number(t) };
+    refChange(`Set ${x.code}'s daily limit to ${t === 'none' ? 'none' : t === '' ? 'the default' : `$${t}`}`, 'PUT', `/v1/admin/referrals/${x.account_id}/limit`, body);
+  }
   function partnerRate(x, max) {
     const pct = window.prompt(`Partner rate for ${x.code}, 0 to ${max}% (empty for the standard rate):`, x.partner_pct ?? '');
     if (pct === null) return;

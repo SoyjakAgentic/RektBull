@@ -11,7 +11,7 @@ const crypto = require('crypto');
 
 const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '',
+  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: '0x00000000000000000000000000000000000ad417',
   REFERRAL_USER_DAILY_USD: '60', REFERRAL_REVIEW_USD: '45', REFERRAL_PAYOUT_DAILY_USD: '100', REFERRAL_FLAG_DAILY_USD: '1000',
 });
 const { ethers } = require('ethers');
@@ -61,6 +61,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   const R = await ins(refW.address.toLowerCase());
   const E = await ins(eeW.address.toLowerCase(), eeSol.address);
   const S = await ins('0x' + '33'.repeat(20));
+  await ins('0x00000000000000000000000000000000000ad417'); // the owner (ADMIN_WALLETS), who gets the alerts
   const late = await ins('0x' + '44'.repeat(20));
   await db.query(`UPDATE accounts SET created_at = now() - interval '8 days' WHERE id = $1`, [late.id]);
 
@@ -142,10 +143,16 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   await assert.rejects(referrals.confirmWithdrawal(R, p1.id, await refW.signMessage(p1.message)), /is queued/);
   assert.strictEqual((await referrals.balance(R.id)).withdrawable, 30);
 
-  // Over the review threshold ($45 here): held for review. The day's limit ($60 here): refused past it.
+  // A partner has no daily limit and no size review: back to the standard rules for R first.
+  await referrals.setPartner(R.id, null, { wallet: '0xadmin', reason: 'test' });
+  // Over the account's daily limit ($60 here): held for the owner's review, never refused.
   await db.query(`INSERT INTO referral_cash (account_id, role, referee_id, source, ref, fee_usd, bps, amount_usd, available_at) VALUES ($1, 'referrer', $2, 'swap', 'big', 200, 3000, 60, now() - interval '1 hour')`, [R.id, E.id]);
-  const p2 = await referrals.prepareWithdrawal(R, { asset: 'usdt_bsc', amount_usd: 50 });
-  await assert.rejects(referrals.confirmWithdrawal(R, p2.id, await refW.signMessage(p2.message)), /up to \$60\.00 a day; \$40\.00 is left today/);
+  const p2 = await referrals.prepareWithdrawal(R, { asset: 'usdt_bsc', amount_usd: 41 });
+  const q2 = await referrals.confirmWithdrawal(R, p2.id, await refW.signMessage(p2.message));
+  assert.strictEqual(q2.status, 'review');
+  assert.match(q2.status_detail, /over your daily limit of \$60\.00/);
+  await referrals.review(p2.id, false, { wallet: '0xadmin', reason: 'test: back to the balance' });
+  // Over the review size ($45 here), within the limit: held for review too.
   await db.query(`UPDATE referral_withdrawals SET requested_at = now() - interval '25 hours' WHERE id = $1`, [p1.id]);
   const p3 = await referrals.prepareWithdrawal(R, { asset: 'usdt_bsc', amount_usd: 50 });
   const q3 = await referrals.confirmWithdrawal(R, p3.id, await refW.signMessage(p3.message));
@@ -200,7 +207,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   const message = wire.subarray(65);
   assert.ok(crypto.verify(null, message, crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(b58decode(payoutSol.address))]), format: 'der', type: 'spki' }), wire.subarray(1, 65)));
   assert.deepStrictEqual(message, payouts.solTransferMessage(payoutSol.address, eeSol.address, 100000000n, b58encode(Buffer.alloc(32, 5))), '$15 at $150 = 0.1 SOL, to the user\'s own Solana wallet');
-  assert.strictEqual(ws.find(w => w.asset === 'usdt_bsc').status, 'review', 'held for review: not sent');
+  assert.strictEqual(ws.find(w => w.id === p3.id).status, 'review', 'held for review: not sent');
   const sigs = (await db.query(`SELECT purpose FROM key_signatures`)).rows.map(r => r.purpose);
   assert.strictEqual(sigs.filter(s => s.startsWith('referral_payout:')).length, 2, 'each signature logged before it was made');
 
@@ -211,7 +218,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   receipt = { status: '0x1' }; solStatus = { confirmationStatus: 'confirmed', err: null };
   await payouts.tick();
   ws = await rows();
-  assert.deepStrictEqual(ws.map(w => w.status).sort(), ['review', 'sent', 'sent']);
+  assert.deepStrictEqual(ws.map(w => w.status).sort(), ['rejected', 'review', 'sent', 'sent']);
   assert.strictEqual((await referrals.balance(R.id)).withdrawn, 20);
 
   // Released after review: within today's payout limit ($100 here: $35 sent) it goes; over it, it waits.
@@ -242,4 +249,36 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   assert.match(page.link, /\?ref=alpha_desk$/);
   const mine = await referrals.overview(E);
   assert.strictEqual(mine.referred_by.code, 'alpha_desk');
+
+  // Reaching the all-accounts limit told the owners (once a day): an alert on their account.
+  const { rows: alerts } = await db.query(`SELECT title FROM monitor_alerts WHERE kind = 'referral_payouts'`);
+  assert.strictEqual(alerts.length, 1);
+  assert.match(alerts[0].title, /reached today's limit of \$100/);
+
+  // A partner (a partner rate set): no daily limit and no size review, so a large withdrawal is queued at once.
+  await referrals.setPartner(R.id, 30, { wallet: '0xadmin', reason: 'KOL' });
+  await db.query(`INSERT INTO referral_cash (account_id, role, referee_id, source, ref, fee_usd, bps, amount_usd, available_at) VALUES ($1, 'referrer', $2, 'swap', 'kol', 1000, 3000, 300, now() - interval '1 hour')`, [R.id, E.id]);
+  assert.strictEqual((await referrals.overview(R)).daily_limit_usd, null, 'no daily limit');
+  const pk = await referrals.prepareWithdrawal(R, { asset: 'usdc_base', amount_usd: 200 });
+  assert.strictEqual((await referrals.confirmWithdrawal(R, pk.id, await refW.signMessage(pk.message))).status, 'queued');
+  // The owner can still set a partner's own limit: over it, review.
+  await referrals.setAccountLimit(R.id, { daily_limit_usd: 50 }, { wallet: '0xadmin', reason: 'test' });
+  assert.strictEqual((await referrals.overview(R)).daily_limit_usd, 50);
+  const pl = await referrals.prepareWithdrawal(R, { asset: 'usdc_base', amount_usd: 10 });
+  assert.strictEqual((await referrals.confirmWithdrawal(R, pl.id, await refW.signMessage(pl.message))).status, 'review');
+  // And lift every limit for an account that isn't a partner.
+  await referrals.setPartner(R.id, null, { wallet: '0xadmin', reason: 'test' });
+  await referrals.setAccountLimit(R.id, { unlimited: true }, { wallet: '0xadmin', reason: 'test' });
+  assert.strictEqual((await referrals.overview(R)).daily_limit_usd, null);
+  await assert.rejects(referrals.setAccountLimit(R.id, { daily_limit_usd: -5 }, { wallet: '0xadmin', reason: 'test' }), /dollar amount over 0/);
+
+  // The admin panel's limits replace the defaults, without a deploy.
+  const settings = require('../src/admin/settings');
+  assert.deepStrictEqual(referrals.checkLimits({ payout_daily_usd: '25000', review_usd: 1000 }), { payout_daily_usd: 25000, review_usd: 1000 });
+  assert.throws(() => referrals.checkLimits({ user_daily_usd: 0 }), /over 0/);
+  await settings.set('referrals', { payout_daily_usd: 25000, user_daily_usd: 2500 }, { wallet: '0xadmin', action: 'referral_limits', reason: 'test' });
+  await settings.reload();
+  assert.strictEqual(referrals.limits().payout_daily_usd, 25000);
+  assert.strictEqual(referrals.limits().user_daily_usd, 2500);
+  assert.strictEqual(referrals.limits().review_usd, 45, 'the rest keep their defaults');
 });

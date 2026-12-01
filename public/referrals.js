@@ -62,7 +62,9 @@
     if (!data) return;
     const a = data.terms.assets.find(x => x.id === $('ref-asset').value);
     if (!a) return;
-    $('ref-withdraw-note').textContent = `It goes to your own ${a.wallet_kind === 'solana' ? 'Solana' : 'EVM'} wallet, which signs the request (a signature only). Up to ${usd(data.terms.daily_limit_usd)} a day; over ${usd(data.terms.review_over_usd)}, the team checks it first. A wallet linked in the last ${data.terms.new_wallet_hours} hours can't receive one yet.`;
+    const limit = data.daily_limit_usd === null || data.daily_limit_usd === undefined ? 'No daily limit on your account' : `Up to ${usd(data.daily_limit_usd)} a day goes out at once; more waits for the team to check it`;
+    const review = data.reviewed_over_usd ? `; over ${usd(data.reviewed_over_usd)}, the team checks it first` : '';
+    $('ref-withdraw-note').textContent = `It goes to your own ${a.wallet_kind === 'solana' ? 'Solana' : 'EVM'} wallet, which signs the request (a signature only). ${limit}${review}. A wallet linked in the last ${data.terms.new_wallet_hours} hours can't receive one yet.`;
   }
 
   async function copy() {

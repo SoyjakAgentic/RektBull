@@ -138,6 +138,23 @@ async function floats() {
 
 /* ── Sending ──────────────────────────────────────────────────────────── */
 
+/** An alert to the owners (ADMIN_WALLETS' accounts), at most once a day per kind: an email, Telegram or push, as set. */
+async function alertOwners(kind, title, text) {
+  const day = new Date().toISOString().slice(0, 10);
+  const { rows } = await db.query('SELECT id, wallet FROM accounts WHERE wallet = ANY($1::text[])', [env.adminWallets]);
+  const raised = [];
+  for (const a of rows) {
+    const { rows: ins } = await db.query(
+      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
+       VALUES ($1, $2, 'referral_payouts', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
+      [a.id, a.wallet, title, JSON.stringify({ reasons: [{ text, source: 'RektBull referral payouts' }] }), `${kind}:${day}`],
+    );
+    if (ins.length) raised.push(ins[0].id);
+  }
+  if (raised.length) await require('../alerts/dispatch').enqueue(raised);
+  return raised.length;
+}
+
 const note = (id, detail) => db.query(`UPDATE referral_withdrawals SET status_detail = $2 WHERE id = $1`, [id, detail]);
 
 /** Fails a withdrawal that never happened onchain: its amount counts as available again. */
@@ -163,7 +180,12 @@ async function send(w) {
     return;
   }
   const { rows: [day] } = await db.query(`SELECT COALESCE(SUM(amount_usd), 0) AS sent FROM referral_withdrawals WHERE status IN ('sending', 'sent') AND sent_at > now() - interval '24 hours'`);
-  if (Number(day.sent) + Number(w.amount_usd) > env.referralPayoutDailyUsd) return note(w.id, 'waiting: today\'s payout limit is reached; it goes out as the limit frees up');
+  const cap = require('./referrals').limits().payout_daily_usd;
+  if (Number(day.sent) + Number(w.amount_usd) > cap) {
+    await alertOwners('payout_cap', `Referral payouts reached today's limit of $${cap.toLocaleString('en-US')}`,
+      'Withdrawals are waiting in the queue and go out as the 24-hour total frees up. If payouts are normal, raise the limit in the admin panel (Referrals); if not, pause referral payouts and look.').catch(err => logger.warn('referral payouts: the owner alert failed', { error: err.message }));
+    return note(w.id, 'waiting: today\'s payout limit is reached; it goes out as the limit frees up');
+  }
 
   if (a.kind === 'solana') {
     const price = await require('../providers/prices').usdPrice(a.priceId);
