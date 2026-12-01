@@ -360,6 +360,33 @@ PumpSwap fill is 1,317 bytes without one), and each user pays the rent of
 pump.fun's and PumpSwap's volume accounts for their own transit (about 0.0018
 SOL each, once) in their first order transaction (SOLANA_ORDERS.md).
 
+### Third AI audit: budgets (Fable 5.2, 1 December 2026)
+
+The same AI reviewer, one per area, on everything no AI audit had covered: `RektBullMemeBudgets.sol` and
+`RektBullMemeHold.sol` (new), the Solana program's budgets (`lib.rs`, changed since the re-review: the diff
+`9af100b..75dacd6`), and `SignInCheck6492.sol`. The executor key was assumed stolen. Every finding came with a proof
+test; every proof was re-run here and reproduced before anything was changed, and each is now a regression test that
+asserts the safe behaviour. No Critical or High finding. Please review each fix.
+
+| Area | Finding | What changed | Regression test |
+|---|---|---|---|
+| Meme Budgets | **M-1** A stranger's EIP-1167 clone of four.meme's token code, initialised by them (its `init` has no caller check), passed as a four.meme coin: a stolen key bought it into the stranger's pool, who took 99% of each buy, the ceiling met by a supply they chose | four.meme's TokenManager2 must list the coin as its own (`_tokenInfos(token).base == token`; zero for a clone it never made, checked on a copy of BNB Chain, where a real coin still buys) | `memeBudgetsFable2.test.js` M-1 (stand-ins and BNB Chain fork) |
+| | **M-2** Anyone can open the v4 pool the contract builds for a Clanker coin (`initializePoolOpen` on Clanker's hook) at their own price: a buy went there at 10 times the market | The hook must record Clanker's locker for that very pool (`hook.locker(poolId) == factory locker`; zero for an opened pool, read on Base) | M-2 (Base fork); `memeBudgetsBaseCheck.js` still buys and sells a real Clanker coin |
+| | L-1 The executor's right to sell a position never ended (a stolen key could sell at the floor a year later, keeping the gain) | `Position.sellUntil` = the budget's end + `SELL_GRACE` (30 days), after which sales are refused (`SellEnded`); `endPosition(token)` lets the owner end it at once, the coins left in the hold | L-1 |
+| | I-1 A position emptied straight from the hold stayed alive with one unit sent to the hold, blocking the owner's new budget | A position past `sellUntil`, or whose budget was cancelled, gives way to the owner's new budget | I-1 |
+| | I-2 A "no ceiling" budget (`maxMcap` = max uint) could never buy: the check overflowed | `openBudget` refuses `maxMcap` above `MAX_MCAP` (2^128 − 1), which the check can always multiply | I-2 |
+| | I-3 Unchecked casts of cost and amount | `SafeCast` | (covered by the suite) |
+| | I-4, I-5, I-6 Limits count `amountIn`, not what was paid; Virtuals' graduated path not yet seen live; SignInCheck6492's factory is the signer's | Accepted and documented; the server treats a failed `eth_call` as an invalid signature (already) | — |
+| Solana budgets | **F-1** (Medium) A stolen key bought into a hold token account it had made and kept the close authority of; the owner's `withdraw_position` then failed every time (its close was refused) | A buy delivers only to the hold's associated token account; `close_if_empty` leaves alone an account with a close authority or one closed into itself, so no withdrawal or sale depends on a close | `fable2_budgets.rs` f1 |
+| | F-2 (Low) Transit's whole output balance counted: one unit of a junk mint sent to transit first met the minimum and the ceiling while the exchange paid the real coins elsewhere | Transit's output account must be empty when a swap starts (orders too) | f2 (both) |
+| | I-1 A coin the executor made itself passed the mint check; on PumpSwap anyone can open a pool | A budget's PumpSwap buy must go through the coin's canonical pool (`canonical_pool`: pump.fun's pool authority, index 0, with wrapped SOL), checked against a mainnet pool | i1 (both) |
+| | I-2, I-4 A hacked executor can sell at exactly the floor; a position keeps the executor it was bought with | Documented in BUDGET_ORDERS.md, for the page | — |
+| | I-3, I-5 One hold account per withdrawal; rent of a hold account to the payer | Solved by the associated-token-account rule | — |
+
+Not run here: the 9 Solana tests against copies of pump.fun's and PumpSwap's mainnet accounts (they need fixtures
+that aren't committed; docs/SOLANA_ORDERS.md says how to fetch them). Everything that depends on those programs'
+own behaviour was marked unverified by the reviewer.
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.

@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {RektBullMemeHold} from "./RektBullMemeHold.sol";
 
 interface IWrappedNativeB {
@@ -43,6 +44,12 @@ interface IVirtualsBonding {
 /// @dev Clanker's v4 factory (Base): the public getter of deploymentInfoForToken (the struct's array is left out).
 interface IClankerFactory {
     function deploymentInfoForToken(address token) external view returns (address token_, address hook, address locker);
+}
+
+/// @dev A Clanker hook: the locker Clanker's factory recorded for a pool it made (zero for any other pool on the hook,
+///      including one opened with initializePoolOpen). Read on Base, 1 December 2026.
+interface IClankerHook {
+    function locker(bytes32 poolId) external view returns (address);
 }
 
 /// @dev Uniswap v4's PoolManager, the part used here (v4-core's IPoolManager).
@@ -87,14 +94,16 @@ interface IPoolManagerB {
  *             address), never to an address RektBull controls.
  *         Each coin bought becomes a position. The position's executor can sell it, on the same venues, for the
  *         budget's quote asset to the user only, never for less than what those coins cost less the budget's
- *         `maxLossBps` (the exit rule); when to sell is the trade service's choice. The user withdraws any coin from
+ *         `maxLossBps` (the exit rule), until SELL_GRACE after the budget's end or until the user ends the
+ *         position; when to sell is the trade service's choice. The user withdraws any coin from
  *         their hold at any time, here or on the hold itself, and nothing can stop that.
  *
  *         The fee is FEE_BPS (at most 1%), paid only to FEE_WALLET, in the quote asset: on what a buy used, and on
  *         what a sale brought.
  *
  *         The worst a hacked RektBull can do with a budget is spend it, within its limits, on coins of those
- *         launchpads at prices under the ceiling, and sell positions at their floor.
+ *         launchpads at prices under the ceiling, and sell positions at their floor while they may be sold (which
+ *         gives away any gain above the floor).
  *
  *         There is no owner, no admin and no upgrade path: every setting is fixed at deployment.
  */
@@ -108,6 +117,11 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     uint256 public constant MAX_TERM = 30 days;
     uint256 public constant MIN_PERIOD = 1 hours;
     uint256 public constant MAX_PERIOD = 7 days;
+    /// @notice How long after its budget ends a position may still be sold by the executor (its exit rule), unless the
+    ///         owner ends it sooner (endPosition). After that only the owner moves the coins (second AI audit L-1).
+    uint256 public constant SELL_GRACE = 30 days;
+    /// @notice The highest market-cap ceiling a budget may set: the ceiling check multiplies it by what was delivered.
+    uint256 public constant MAX_MCAP = type(uint128).max;
 
     uint8 public constant VENUE_FOURMEME_CURVE = 1; // four.meme's bonding curve (BNB Chain)
     uint8 public constant VENUE_V2 = 2; // the coin's v2 pool with the quote asset: PancakeSwap (BNB Chain), Uniswap (Base)
@@ -199,6 +213,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         uint64 openedAt;
         uint16 maxLossBps;
         address quote;
+        uint64 sellUntil; // the executor may sell until then: the budget's end plus SELL_GRACE
         uint128 cost;
         uint128 amount;
     }
@@ -225,6 +240,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         uint256 cost, uint256 floor
     );
     event PositionWithdrawn(address indexed owner, address indexed token, uint256 amount);
+    event PositionEnded(address indexed owner, address indexed token);
 
     error BadConfig();
     error BadBudget();
@@ -244,6 +260,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     error BelowMinimum(uint256 delivered, uint256 minimum);
     error BelowFloor(uint256 delivered, uint256 floor);
     error NotAllowed();
+    error SellEnded();
 
     constructor(Config memory c) {
         if (c.feeWallet == address(0) || c.feeBps > MAX_FEE_BPS || c.wrapped == address(0)) revert BadConfig();
@@ -308,6 +325,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         if (p.maxBuys == 0 || p.maxBuys > MAX_BUYS) revert BadBudget();
         // A budget with no price ceiling could buy at any price.
         if (p.maxMcap == 0) revert NoMinimum();
+        if (p.maxMcap > MAX_MCAP) revert BadBudget(); // "no ceiling" must still be a number the check can multiply
         if (p.validUntil <= block.timestamp || p.validUntil > block.timestamp + MAX_TERM) revert BadBudget();
         if (p.maxLossBps > 10_000) revert BadBudget();
 
@@ -338,12 +356,21 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     }
 
     /// @notice Cancels one of the caller's budgets: no more buys. Its positions still sell by their exit rule until
-    ///         the caller withdraws them. (Revoking the quote asset's approval stops every budget at once.)
+    ///         SELL_GRACE after the budget's end, unless the caller ends them (endPosition) or withdraws them.
+    ///         (Revoking the quote asset's approval stops every budget's buys at once.)
     function cancelBudget(uint256 id) external nonReentrant {
         if (budgets[id].owner != msg.sender) revert NotOwner();
         delete budgets[id];
         delete _recent[id];
         emit BudgetCancelled(id, msg.sender);
+    }
+
+    /// @notice Ends the caller's position in `token` without moving the coins: the executor can't sell them any more,
+    ///         and they stay in the hold, the caller's to withdraw at any time. Only the owner, at any time.
+    function endPosition(address token) external nonReentrant {
+        if (positions[msg.sender][token].budgetId == 0) revert OverPosition();
+        delete positions[msg.sender][token];
+        emit PositionEnded(msg.sender, token);
     }
 
     /// @notice Withdraws everything the caller's hold has of `token` to the caller, closing its position if there
@@ -385,8 +412,11 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         uint256 heldBefore = IERC20(token).balanceOf(hold);
         if (p.budgetId != 0) {
             _sync(p, heldBefore);
-            // Emptied straight from the hold: the position is gone, and any of the owner's budgets may buy the coin.
-            if (p.amount == 0) delete positions[owner][token];
+            // Emptied straight from the hold, past its selling time, or its budget cancelled: the position is gone, and any of the owner's
+            // budgets may buy the coin (second AI audit I-1). Coins left in the hold stay the owner's to withdraw.
+            if (p.amount == 0 || block.timestamp > p.sellUntil || budgets[p.budgetId].owner == address(0)) {
+                delete positions[owner][token];
+            }
         }
         bool fresh = p.budgetId == 0;
         if (!fresh && p.budgetId != id) revert PositionElsewhere();
@@ -423,15 +453,17 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         }
         p.executor = b.executor;
         p.maxLossBps = b.maxLossBps;
-        p.cost = uint128(uint256(p.cost) + paid);
-        p.amount = uint128(uint256(p.amount) + delivered);
+        p.sellUntil = SafeCast.toUint64(uint256(b.validUntil) + SELL_GRACE);
+        p.cost = SafeCast.toUint128(uint256(p.cost) + paid);
+        p.amount = SafeCast.toUint128(uint256(p.amount) + delivered);
         _returnStrayNative(owner);
         emit BudgetBought(id, owner, token, venue, amountIn, paid, fee, delivered, supply);
     }
 
     /// @notice The position's executor sells `amount` of the owner's `token` from their hold on `venue`, for the
     ///         quote asset to the owner only (at least `minOut`, after the fee), and never for less than those coins'
-    ///         cost less the budget's maxLossBps. The budget may be cancelled or expired: positions still sell.
+    ///         cost less the budget's maxLossBps. The budget may be cancelled or expired: positions still sell, until
+    ///         the position's sellUntil (the budget's end plus SELL_GRACE) or the owner ends the position.
     ///         Returns what reached the owner.
     function sell(address owner, address token, uint8 venue, uint256 amount, uint256 minOut)
         external
@@ -441,6 +473,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         Position storage p = positions[owner][token];
         if (p.budgetId == 0) revert OverPosition();
         if (msg.sender != p.executor) revert NotExecutor();
+        if (block.timestamp > p.sellUntil) revert SellEnded();
         if (minOut == 0) revert NoMinimum();
         address quote = p.quote;
         _checkCoin(venue, quote, token);
@@ -479,8 +512,8 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         if (sold == p.amount) {
             delete positions[owner][token];
         } else {
-            p.amount -= uint128(sold);
-            p.cost -= uint128(costShare);
+            p.amount -= SafeCast.toUint128(sold);
+            p.cost -= SafeCast.toUint128(costShare);
         }
         _returnStrayNative(owner);
         emit BudgetSold(owner, token, venue, sold, delivered, fee, costShare, floor);
@@ -534,17 +567,20 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         } else if (venue == VENUE_CLANKER_V4) {
             if (CLANKER_FACTORY == address(0)) revert VenueNotAllowed();
             if (quote != WRAPPED) revert CoinNotAllowed();
-            _clankerHook(token);
+            _clankerKey(token);
         } else {
             revert VenueNotAllowed();
         }
         return IERC20(token).totalSupply();
     }
 
-    /// @dev A four.meme token priced in BNB: an EIP-1167 clone of a token implementation fixed at deployment (the
-    ///      code, not the deployer, is what's checked: four.meme's own tokens share it), whose quote is WBNB.
+    /// @dev A four.meme token priced in BNB: one four.meme's TokenManager2 lists as its own (`_tokenInfos(token).base`
+    ///      is the token itself; zero for a coin it never made, such as a stranger's clone of its token code: second
+    ///      AI audit M-1), an EIP-1167 clone of a token implementation fixed at deployment, whose quote is WBNB.
     function _isFourMeme(address token) internal view returns (bool) {
         if (!isFourMemeCode[token.codehash]) return false;
+        (bool ok, bytes memory out) = FOURMEME_MANAGER.staticcall(abi.encodeWithSignature("_tokenInfos(address)", token));
+        if (!ok || out.length < 32 || abi.decode(out, (address)) != token) return false;
         try IFourMemeToken(token).quote() returns (address q) {
             return q == WRAPPED;
         } catch {
@@ -570,18 +606,22 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         return (trading == 1 && uniswap == 0, uniswap == 1);
     }
 
-    /// @dev A Clanker coin: Clanker's factory lists it, through a hook reviewed at deployment. Returns the hook.
-    function _clankerHook(address token) internal view returns (address hook) {
-        address listed;
-        (listed, hook,) = IClankerFactory(CLANKER_FACTORY).deploymentInfoForToken(token);
-        if (listed != token || !isClankerHook[hook]) revert CoinNotAllowed();
+    /// @dev A Clanker coin's own v4 pool with WETH: Clanker's factory lists the coin, through a hook reviewed at
+    ///      deployment, and the hook records Clanker's locker for this very pool, so it is the pool Clanker's factory
+    ///      made, never one anyone opened on the hook at their own price (second AI audit M-2).
+    function _clankerKey(address token) internal view returns (IPoolManagerB.PoolKey memory key) {
+        (address listed, address hook, address locker) = IClankerFactory(CLANKER_FACTORY).deploymentInfoForToken(token);
+        if (listed != token || !isClankerHook[hook] || locker == address(0)) revert CoinNotAllowed();
+        (address c0, address c1) = token < WRAPPED ? (token, WRAPPED) : (WRAPPED, token);
+        key = IPoolManagerB.PoolKey(c0, c1, CLANKER_FEE, CLANKER_TICK_SPACING, hook);
+        if (IClankerHook(hook).locker(keccak256(abi.encode(key))) != locker) revert CoinNotAllowed();
     }
 
     /// @dev Brings a position in line with its hold, when the owner took coins out through the hold directly.
     function _sync(Position storage p, uint256 held) internal {
         if (held < p.amount) {
-            p.cost = uint128(Math.mulDiv(p.cost, held, p.amount));
-            p.amount = uint128(held);
+            p.cost = SafeCast.toUint128(Math.mulDiv(p.cost, held, p.amount));
+            p.amount = SafeCast.toUint128(held);
         }
     }
 
@@ -650,14 +690,12 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         IV2Pair(pair).swap(o0, o1, to, "");
     }
 
-    /// @dev An exact-input swap on the Clanker coin's own v4 pool with WETH (its key rebuilt here from Clanker's
-    ///      factory), paying `to`.
+    /// @dev An exact-input swap on the Clanker coin's own v4 pool with WETH (its key rebuilt and checked here from
+    ///      Clanker's factory and hook), paying `to`.
     function _v4Swap(address token, address tokenIn, address tokenOut, uint256 amountIn, address to) internal {
-        address hook = _clankerHook(token);
-        (address c0, address c1) = token < WRAPPED ? (token, WRAPPED) : (WRAPPED, token);
-        IPoolManagerB.PoolKey memory key = IPoolManagerB.PoolKey(c0, c1, CLANKER_FEE, CLANKER_TICK_SPACING, hook);
+        IPoolManagerB.PoolKey memory key = _clankerKey(token);
         _v4Swapping = true;
-        IPoolManagerB(POOL_MANAGER).unlock(abi.encode(key, tokenIn == c0, tokenIn, tokenOut, amountIn, to));
+        IPoolManagerB(POOL_MANAGER).unlock(abi.encode(key, tokenIn == key.currency0, tokenIn, tokenOut, amountIn, to));
         _v4Swapping = false;
     }
 

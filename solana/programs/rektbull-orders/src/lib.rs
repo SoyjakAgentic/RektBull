@@ -257,6 +257,8 @@ fn swap<'a, 'info>(
             require_keys_eq!(transit_out.mint, WSOL_MINT, OrderError::BadFill);
             require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
             require!(a.output_token_program.is_some(), OrderError::BadFill);
+            // Empty to start: what it holds at the end is all the exchange's (second AI audit, F-2).
+            require!(transit_out.amount == 0, OrderError::BadFill);
         }
     } else {
         let (Some(owner_out), Some(transit_out), Some(mint)) = (a.owner_out, a.transit_out, a.output_mint) else {
@@ -267,6 +269,9 @@ fn swap<'a, 'info>(
         require_keys_eq!(owner_out.owner, t.recipient, OrderError::BadFill);
         require_keys_eq!(transit_out.mint, t.output_mint, OrderError::BadFill);
         require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
+        // Empty to start: what it holds at the end is all the exchange paid in, never coins sent to it beforehand to
+        // meet the minimum or the ceiling while the exchange pays someone else (second AI audit, F-2).
+        require!(transit_out.amount == 0, OrderError::BadFill);
     }
 
     // 1. The input, from the owner only (the delegate's one job, or the hold's).
@@ -501,6 +506,13 @@ pub const PUMP_AMM_BUYS: [[u8; 8]; 4] = [
     [184, 23, 238, 97, 103, 197, 211, 61],   // buy_v2
     [194, 171, 28, 70, 104, 77, 91, 47],     // buy_exact_quote_in_v2
 ];
+
+/// A pump.fun coin's canonical PumpSwap pool: the one pump.fun's migration creates, index 0, its creator pump.fun's
+/// pool authority for the coin, paired with wrapped SOL (as pump.fun's SDK derives it).
+pub fn canonical_pool(mint: &Pubkey) -> Pubkey {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool-authority", mint.as_ref()], &PUMP_FUN);
+    Pubkey::find_program_address(&[b"pool", &0u16.to_le_bytes(), authority.as_ref(), mint.as_ref(), WSOL_MINT.as_ref()], &PUMP_AMM).0
+}
 
 /// Whether `data` is one of a budget venue's buys.
 pub fn is_buy(venue: &Pubkey, data: &[u8]) -> bool {
@@ -744,6 +756,13 @@ pub mod rektbull_orders {
         let output_mint = a.output_mint.key();
         require!(output_mint != WSOL_MINT, OrderError::BadFill);
         let supply = mint_allowed(&a.output_mint.to_account_info())?;
+        // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
+        // pool anyone opened for a coin of their own (second AI audit, I-1). PumpSwap's swaps take the pool first.
+        // (pump.fun's curve trades only pump.fun's own coins.)
+        if *a.venue.key == PUMP_AMM {
+            let pool = ctx.remaining_accounts.first().ok_or(OrderError::VenueNotAllowed)?;
+            require_keys_eq!(*pool.key, canonical_pool(&output_mint), OrderError::VenueNotAllowed);
+        }
         // One position per coin: a coin held under another of the owner's budgets isn't bought by this one (its exit
         // rule and its cost would mix).
         let fresh = a.position.owner == Pubkey::default();
@@ -939,8 +958,10 @@ pub mod rektbull_orders {
     }
 }
 
-/// Closes an empty transit token account, sending its rent to `to`, when the token program allows it: a Token-2022
-/// account holding withheld transfer fees can't be closed, and is left open rather than failing the fill.
+/// Closes an empty token account (transit's, or the hold's), sending its rent to `to`, when the token program allows
+/// it: a Token-2022 account holding withheld transfer fees can't be closed, and neither can one whose close authority
+/// is someone else (second AI audit, F-1: a hacked executor could otherwise make the owner's withdrawal fail), so
+/// such an account is left open rather than failing the fill, the sale or the withdrawal.
 fn close_if_empty<'info>(
     acc: &InterfaceAccount<'info, TokenAccount>,
     token_program: &Interface<'info, TokenInterface>,
@@ -952,7 +973,12 @@ fn close_if_empty<'info>(
     let closable = {
         let data = info.try_borrow_data()?;
         match StateWithExtensions::<SplAccount>::unpack(&data) {
-            Ok(s) => s.base.amount == 0 && s.get_extension::<TransferFeeAmount>().map(|t| u64::from(t.withheld_amount) == 0).unwrap_or(true),
+            Ok(s) => {
+                s.base.amount == 0
+                    && s.base.close_authority.is_none()
+                    && info.key != to.key
+                    && s.get_extension::<TransferFeeAmount>().map(|t| u64::from(t.withheld_amount) == 0).unwrap_or(true)
+            }
             Err(_) => false,
         }
     };
@@ -1225,8 +1251,9 @@ pub struct BudgetBuy<'info> {
     /// Transit's account for the coin (the exchange pays into it).
     #[account(mut, token::mint = output_mint, token::authority = transit, token::token_program = output_token_program)]
     pub transit_out: Box<InterfaceAccount<'info, TokenAccount>>,
-    /// The hold's account for the coin: where the coins are kept.
-    #[account(mut, token::mint = output_mint, token::authority = hold, token::token_program = output_token_program)]
+    /// The hold's associated token account for the coin: where the coins are kept, and the only account they may go to
+    /// (second AI audit, F-1: never one the executor made and kept the close authority of).
+    #[account(mut, associated_token::mint = output_mint, associated_token::authority = hold, associated_token::token_program = output_token_program)]
     pub hold_out: Box<InterfaceAccount<'info, TokenAccount>>,
     pub output_token_program: Interface<'info, TokenInterface>,
     /// The coin's position: opened by the first buy (its rent paid by the executor, back to them when it closes).

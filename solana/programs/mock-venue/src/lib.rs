@@ -50,12 +50,17 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         return Err(ProgramError::InvalidInstructionData);
     }
     let data = &data[8..];
-    let op = data[0];
+    let mut op = data[0];
     let a = u64::from_le_bytes(data[1..9].try_into().unwrap());
     let b = u64::from_le_bytes(data[9..17].try_into().unwrap());
     let (vault, bump) = Pubkey::find_program_address(&[b"vault"], program_id);
     let vault_seeds: &[&[u8]] = &[b"vault", &[bump]];
     let it = &mut accounts.iter();
+    // PumpSwap's layout: the pool first (ignored by the stand-in).
+    if op & 0x80 != 0 {
+        next_account_info(it)?;
+        op &= 0x7f;
+    }
     match op {
         // Tokens in, tokens out: [trader (signer), from, in_mint, vault_in, vault_out, out_mint, to, vault, token_in_program, token_out_program]
         0 => {

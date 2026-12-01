@@ -167,10 +167,32 @@ two exit rules.
    sells out, the position and the hold's emptied account close, and their rent
    goes back to the executor.
 
+**Where the coins are kept, and what a buy counts** (second AI audit, F-1, F-2
+and I-1):
+- A buy delivers only to the hold's associated token account for the coin,
+  never to another account the executor made (one whose close authority it kept
+  could otherwise make a withdrawal fail).
+- A withdrawal or a sale never depends on closing an account: one the token
+  program won't let the hold close is left open.
+- Transit's account for the coin must be empty when a buy starts. So only what
+  the exchange paid in reaches the hold and counts for the minimum and the
+  ceiling, never coins sent there beforehand.
+- On PumpSwap a buy goes only through the coin's canonical pool, the one
+  pump.fun's migration made (`canonical_pool`, checked against a mainnet pool).
+  A pool anyone opened for a coin of their own is refused. pump.fun's curve
+  trades only pump.fun's own coins.
+
 When to sell is the service's call: the take-profit, a stop-loss inside the
 rule, a time limit, or the followed wallet selling. The program enforces only
 the floor, so the stop-loss the service runs can never sell lower than the
 rule. A cancelled or expired budget's positions still sell by their rule.
+
+**What a hacked RektBull could do with a position:** sell it at exactly its
+floor, into a price it pushed down, and keep everything above the floor
+(second AI audit, I-2). A position keeps the executor it was bought with, so
+after a key is replaced the old key can still sell old positions by their rule
+(I-4). The page says so. After a compromise, users should withdraw their coins,
+not only cancel.
 
 **What the floor means in a crash:** a coin that falls through the floor before
 the service sells it can't be sold automatically until it recovers. The user
@@ -355,8 +377,9 @@ trading. The graduation sniper has far less to do there than on Solana.
 | A market-cap ceiling on what was paid: `paid × supply <= maxMcap × delivered`, with `paid` what left the owner (fee included) and `delivered` what reached the hold | The contract |
 | Only the launchpads' own coins, on their own venues (below), with every venue call built by the contract | The contract (fixed at deployment) |
 | The coins only to the user's hold | The contract |
-| Exits: sold only on the same venues, for the budget's quote asset to the owner only, never below cost less `maxLossBps` | The contract |
+| Exits: sold only on the same venues, for the budget's quote asset to the owner only, never below cost less `maxLossBps`, and only until `SELL_GRACE` (30 days) after the budget's end or until the owner ends the position (`endPosition`, which leaves the coins in the hold) | The contract |
 | Withdrawing: the owner takes any coin out at any time, through the contract (`withdraw`) or straight from the hold (`send`), so even a broken budget contract can't keep them | The hold |
+| A ceiling the check can multiply: `maxMcap` at most 2^128 − 1 (a "no ceiling" budget is that number) | The contract |
 | The fee: at most 1% (`FEE_BPS`), only to the fee wallet, in the quote asset, on what a buy used and what a sale brought | The contract (immutable) |
 | Which coins pass RektBull's checks, and when to sell | RektBull's trade service, not the contract; the budget screen must say so |
 
@@ -379,10 +402,10 @@ launchpad's own contracts, on every buy and sale:
 
 | Venue | Coins | How the contract knows it's the launchpad's coin |
 |---|---|---|
-| four.meme's curve (BNB Chain): `buyTokenAMAP(token, hold, …)` paid in BNB, `sellToken` | four.meme coins priced in BNB | The coin's code is an EIP-1167 clone of a four.meme token implementation fixed at deployment (every four.meme coin read is a clone of the same one), and its `quote()` is WBNB |
+| four.meme's curve (BNB Chain): `buyTokenAMAP(token, hold, …)` paid in BNB, `sellToken` | four.meme coins priced in BNB | four.meme's TokenManager2 lists the coin as its own (`_tokenInfos(token).base` is the coin; zero for any coin it didn't make, such as a stranger's clone of its token code: second AI audit, M-1), its code is an EIP-1167 clone of a four.meme token implementation fixed at deployment, and its `quote()` is WBNB |
 | The coin's v2 pool with the quote asset: PancakeSwap v2 (BNB Chain, 0.25% fee), Uniswap v2 (Base, 0.3%) | Graduated four.meme coins; graduated Virtuals coins | The pool is the one the v2 factory records for the pair (never one the executor names), and the coin passes the check above (BNB Chain), or BondingV5 lists it as graduated (Base). The swap measures what reached the pool, as v2's fee-on-transfer swaps do, since four.meme coins charge their own fee on PancakeSwap trades (1% to buy and 3% to sell on the coin checked) |
 | Virtuals' BondingV5 curve (Base), approving FRouterV3 | Virtuals coins on its curve, in VIRTUAL | BondingV5's `tokenInfo` lists the coin, trading, not yet on Uniswap |
-| The coin's Uniswap v4 pool with WETH (Base) | Clanker coins | Clanker's factory lists the coin (`deploymentInfoForToken`), through one of the hooks fixed at deployment; the pool key (the coin and WETH, the dynamic-fee flag, tick spacing 200, that hook) is built by the contract. Clanker also lets anyone open another pool on its hook, so the key is never taken from the executor |
+| The coin's Uniswap v4 pool with WETH (Base) | Clanker coins | Clanker's factory lists the coin (`deploymentInfoForToken`), through one of the hooks fixed at deployment; the pool key (the coin and WETH, the dynamic-fee flag, tick spacing 200, that hook) is built by the contract, and the hook must record Clanker's locker for that very pool (`hook.locker(poolId)`, the factory's locker for the coin). Clanker lets anyone open another pool on its hook (`initializePoolOpen`), at any price: such a pool has no locker and is refused (second AI audit, M-2) |
 
 **What isn't the same as on Solana: the launchpads' own controls.** The Solana
 program buys only coins with no mint or freeze authority. These chains have no

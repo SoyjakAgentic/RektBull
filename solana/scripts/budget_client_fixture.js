@@ -29,7 +29,8 @@ const BLOCKHASH = 'GHtXQBsoZHVnNFa9YevAzFr17DJjgHXk3ycTKD5xD3Zi';
 const BUY = Buffer.from([194, 171, 28, 70, 104, 77, 91, 47]);
 const SELL = Buffer.from([93, 246, 130, 60, 231, 233, 64, 178]);
 
-const mockData = (id, x, y) => { const b = Buffer.alloc(17); b[0] = 0; b.writeBigUInt64LE(BigInt(x), 1); b.writeBigUInt64LE(BigInt(y), 9); return Buffer.concat([id, b]).toString('base64'); };
+// op 0x80: PumpSwap's layout, the pool first (the stand-in ignores it; the program checks it's the coin's canonical pool).
+const mockData = (id, x, y, op = 0) => { const b = Buffer.alloc(17); b[0] = op; b.writeBigUInt64LE(BigInt(x), 1); b.writeBigUInt64LE(BigInt(y), 9); return Buffer.concat([id, b]).toString('base64'); };
 const m = (pubkey, isWritable = false, isSigner = false) => ({ pubkey, isSigner, isWritable });
 
 async function build() {
@@ -70,8 +71,8 @@ async function build() {
   const buy = async (amountIn, coins) => {
     const spend = btx.buySwapAmount(amountIn);
     const swap = {
-      programId: op.P.pumpAmm, data: mockData(BUY, spend, coins),
-      accounts: [m(transit, true, true), m(transitWsol, true), m(op.WSOL), m(vaultWsol, true), m(vaultCoin, true), m(coin), m(transitCoin, true), m(vault), m(op.P.token), m(op.P.token)],
+      programId: op.P.pumpAmm, data: mockData(BUY, spend, coins, 0x80),
+      accounts: [m(await require('../../src/trade/pumpSwap').canonicalPool(coin), true), m(transit, true, true), m(transitWsol, true), m(op.WSOL), m(vaultWsol, true), m(vaultCoin, true), m(coin), m(transitCoin, true), m(vault), m(op.P.token), m(op.P.token)],
     };
     const b = await btx.buyInstructions({ program: PROGRAM, executor: exec.address, owner: user.address, budget, token: coin, tokenProgram: op.P.token, feeWallet: FEE_WALLET, swap, amountIn, minOut: 1n, units: 400_000, microLamports: 1000 });
     return signed(exec.address, b.instructions, ['exec']);

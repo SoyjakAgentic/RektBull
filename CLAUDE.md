@@ -87,7 +87,7 @@
   executor chooses the buys (automatic sniping, copy buys) instead of the user, but the limits are
   enforced **onchain** by the audited order program: per trade, per rolling period (amount and count),
   total, at most 30 days, a market-cap ceiling checked on what was paid, only coins with no mint or
-  freeze authority, only buys on pump.fun and PumpSwap, the coins only to the user's hold (a program
+  freeze authority, only buys on pump.fun and PumpSwap (on PumpSwap only in the coin's canonical pool), the coins only to the user's hold (its associated token account; the hold is a program
   address derived from their key, never one RektBull controls; only the user withdraws from it, at any
   time, and nothing can stop that). Exits sell a position only on those two venues, for SOL to the user
   only, never for less than its cost less the user's `max_loss_bps`. Automatic buys buy only coins that
@@ -102,7 +102,8 @@
   curve and its Uniswap v2 pool (BondingV5's listing), and Clanker coins in their Uniswap v4 pool with WETH (Clanker's
   factory and a reviewed hook). The coins go only to the user's hold (a clone at an address derived from theirs; only
   they withdraw, at any time, through the contract or the hold itself). Exits sell only there, for the quote asset
-  to the user, never below cost less `maxLossBps`. These chains have no mint or freeze flags: before graduation,
+  to the user, never below cost less `maxLossBps`, and only until 30 days after the budget ends (or the user ends the position). Coins count as
+  four.meme's only if four.meme's manager lists them, and a Clanker pool only if Clanker's hook records Clanker's locker for it. These chains have no mint or freeze flags: before graduation,
   four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
   say so.
 - **Charge only for work delivered.** Every paid run goes through

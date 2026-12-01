@@ -41,6 +41,10 @@ fn delegate() -> Pubkey { Pubkey::find_program_address(&[DELEGATE_SEED], &rektbu
 fn transit_of(owner: &Pubkey) -> Pubkey { Pubkey::find_program_address(&[TRANSIT_SEED, owner.as_ref()], &rektbull_orders::ID).0 }
 fn vault(venue: &Pubkey) -> Pubkey { Pubkey::find_program_address(&[b"vault"], venue).0 }
 fn hold_of(owner: &Pubkey) -> Pubkey { Pubkey::find_program_address(&[HOLD_SEED, owner.as_ref()], &rektbull_orders::ID).0 }
+/// An associated token account (the hold's account for a coin must be this one).
+fn ata(owner: &Pubkey, mint: &Pubkey, program: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[owner.as_ref(), program.as_ref(), mint.as_ref()], &anchor_spl::associated_token::ID).0
+}
 fn position_of(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[POSITION_SEED, owner.as_ref(), mint.as_ref()], &rektbull_orders::ID).0
 }
@@ -124,7 +128,8 @@ impl World {
         }
         let u = key(&wd.user);
         wd.user_coin = wd.token_account(coin, u, 0);
-        wd.hold_coin = wd.token_account(coin, hold_of(&u), 0);
+        wd.hold_coin = ata(&hold_of(&u), &coin, &TOKEN);
+        wd.token_account_at(wd.hold_coin, coin, hold_of(&u), 0);
         wd.user_wsol = wd.token_account(WSOL_MINT, u, 5 * SOL);
         wd.fee_wsol = wd.token_account(WSOL_MINT, FEE_WALLET, 0);
         wd
@@ -239,8 +244,8 @@ impl World {
         Buy {
             budget, owner: key(&self.user), source: self.user_wsol, input_mint: WSOL_MINT, transit_in: transit_wsol,
             coin: self.coin, coin_program: TOKEN, transit_out: transit_coin, hold_out: self.hold_coin, fee_in: Some(self.fee_wsol),
-            venue: PUMP_AMM, amount_in, min_out: 1, unwrap_in: false, venue_data: venue_data(AMM_BUY, 0, spend, coins),
-            venue_accounts: vec![w(t), w(transit_wsol), r(WSOL_MINT), w(vault_wsol), w(vault_coin), r(self.coin), w(transit_coin), r(v), r(TOKEN), r(TOKEN)],
+            venue: PUMP_AMM, amount_in, min_out: 1, unwrap_in: false, venue_data: venue_data(AMM_BUY, 0x80, spend, coins),
+            venue_accounts: vec![w(rektbull_orders::canonical_pool(&self.coin)), w(t), w(transit_wsol), r(WSOL_MINT), w(vault_wsol), w(vault_coin), r(self.coin), w(transit_coin), r(v), r(TOKEN), r(TOKEN)],
         }
     }
     /// A pump.fun curve buy (paid in native SOL, unwrapped from the user's wrapped SOL).
@@ -545,7 +550,7 @@ fn no_coin_with_a_dangerous_token_2022_extension() {
         let mut b = wd.amm_buy(budget, SOL / 10, 99 * SOL / 1000, 1_000_000_000_000);
         b.coin = coin;
         b.coin_program = spl_token_2022::ID;
-        b.hold_out = Pubkey::new_unique();
+        b.hold_out = ata(&hold_of(&b.owner), &coin, &spl_token_2022::ID);
         fails(wd.buy(&b), "MintNotAllowed");
     }
 }
@@ -556,7 +561,7 @@ fn never_wrapped_sol_as_the_coin() {
     let budget = wd.place(1);
     let mut b = wd.amm_buy(budget, SOL / 10, 99 * SOL / 1000, 1_000_000_000_000);
     b.coin = WSOL_MINT;
-    b.hold_out = Pubkey::new_unique();
+    b.hold_out = ata(&hold_of(&b.owner), &WSOL_MINT, &TOKEN);
     fails(wd.buy(&b), "BadFill");
 }
 
@@ -600,10 +605,10 @@ fn the_coins_only_go_to_the_owner() {
     let thief_coin = wd.token_account(wd.coin, thief, 0);
     let mut b = wd.amm_buy(budget, SOL / 10, 99 * SOL / 1000, 1_000_000_000_000);
     b.hold_out = thief_coin;
-    fails(wd.buy(&b), "ConstraintTokenOwner|2015");
+    fails(wd.buy(&b), "ConstraintTokenOwner|2015|ConstraintAssociated|2009");
     // Nor can the exchange pay them anywhere but transit: then nothing reaches the owner.
     let mut b = wd.amm_buy(budget, SOL / 10, 99 * SOL / 1000, 1_000_000_000_000);
-    b.venue_accounts[6] = w(thief_coin);
+    b.venue_accounts[7] = w(thief_coin); // transit's account for the coin (PumpSwap's pool comes first)
     fails(wd.buy(&b), "BelowLimit");
     assert_eq!(wd.balance(thief_coin), 0);
 }

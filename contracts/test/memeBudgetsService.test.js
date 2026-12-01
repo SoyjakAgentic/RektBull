@@ -41,6 +41,7 @@ describe('the budget service\'s calls, against the Meme Budgets contract', () =>
     const r = await (await cloner.clone(impl.target)).wait();
     coin = await ethers.getContractAt('MockFourToken', cloner.interface.parseLog(r.logs[0]).args.clone);
     await (await coin.init(manager.target, 10n ** 27n, WBNB.target)).wait();
+    await (await manager.list(coin.target)).wait(); // four.meme's manager made it
     budgets = await ethers.deployContract('RektBullMemeBudgets', [{
       feeWallet: feeWallet.address, feeBps: 100, wrapped: WBNB.target, fourMemeManager: manager.target, fourMemeTokenImplementations: [impl.target],
       v2Factory: ZERO, v2FeeBps: 0, virtualsBonding: ZERO, virtualsRouter: ZERO, virtualToken: ZERO, clankerFactory: ZERO, clankerHooks: [], clankerTickSpacing: 0, poolManager: ZERO,

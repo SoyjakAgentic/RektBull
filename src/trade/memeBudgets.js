@@ -540,7 +540,13 @@ async function exits(cfg) {
       if (market.venue !== p.venue) await db.query('UPDATE meme_budget_positions SET venue = $2 WHERE id = $1', [p.id, market.venue]);
       const onchain = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
       let amount = BigInt(onchain.amount);
-      if (amount === 0n) continue; // withdrawn or sold: reconcile settles it
+      if (amount === 0n) continue; // withdrawn, sold or ended by the owner: reconcile settles it
+      // Past its selling time (30 days after its budget ended): the contract refuses any sale now; the coins are the
+      // user's to withdraw (second AI audit, L-1).
+      if (Number(onchain.sellUntil) * 1000 < Date.now()) {
+        await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 day' WHERE id = $1`, [p.id, 'its selling time has ended (30 days after its budget): RektBull can\'t sell it any more; withdraw the coins on the Launches page']);
+        continue;
+      }
       if (market.venue === tx.VENUE.fourmeme_curve) amount -= amount % lp().FOURMEME_SELL_UNIT; // four.meme sells whole multiples of 10^9 units
       if (amount === 0n) continue;
       const exec = await execOf(p.chain);
