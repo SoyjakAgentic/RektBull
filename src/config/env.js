@@ -68,6 +68,13 @@ const env = {
   crosschainFeeBps: Math.min(100, Math.max(0, int(process.env.CROSSCHAIN_FEE_BPS, 50))), // 0.5%; never above 1%
   crosschainLifiMarginBps: Math.max(0, int(process.env.CROSSCHAIN_LIFI_MARGIN_BPS, 50)),
   relayApiKey: (process.env.RELAY_API_KEY || '').trim(),
+  // CoW Swap (trade/cow.js, docs/COWSWAP.md): MEV-protected swaps the user signs as an order. RektBull's fee is a CoW
+  // partner fee at the Trade desk's rate (SWAP_FEE_BPS, never above CoW's 1% cap) to SWAP_FEE_WALLET_EVM, which CoW
+  // pays out weekly in WETH on Ethereum, keeping COW_DAO_SHARE_BPS of it (25% by default).
+  cowApiUrl: (process.env.COW_API_URL || 'https://api.cow.fi').replace(/\/+$/, ''),
+  cowAppCode: (process.env.COW_APP_CODE || 'RektBull').trim(),
+  cowOrderValidSeconds: Math.min(3600, Math.max(120, int(process.env.COW_ORDER_VALID_SECONDS, 1200))), // 20 minutes
+  cowDaoShareBps: Math.min(10000, Math.max(0, int(process.env.COW_DAO_SHARE_BPS, 2500))),
   lifiApiKey: (process.env.LIFI_API_KEY || '').trim(),
   lifiIntegrator: (process.env.LIFI_INTEGRATOR || 'rektbull').trim(),
   // The bridges LI.FI may use (its tool keys, /v1/tools): reviewed ones only. A route through any other is refused.

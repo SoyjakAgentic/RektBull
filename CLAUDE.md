@@ -35,7 +35,10 @@
   through Relay (first) an app fee, a balance at Relay that only the fee wallet's own signature claims, to itself;
   through LI.FI (when Relay can't, or gives over `CROSSCHAIN_LIFI_MARGIN_BPS` less) an integrator fee paid onchain in
   the same transaction. Each quote goes only to the provider's own pinned contracts, delivers only to the user's own
-  wallet, uses only reviewed bridges, and is simulated before the user signs. RektBull Points (docs/POINTS.md),
+  wallet, uses only reviewed bridges, and is simulated before the user signs. CoW Swap orders (docs/COWSWAP.md), which the user's wallet signs
+  as a message, carry the Trade desk's `SWAP_FEE_BPS` (1%) as a CoW partner fee in the order's appData, taken by CoW
+  only on a fill and paid out weekly in WETH on Ethereum (CoW DAO keeps 25%); the order pays only the user's own wallet,
+  and the only approval is to CoW's vault relayer, for exactly what's sold. RektBull Points (docs/POINTS.md),
   a rebate of trading fees capped at 1,000,000,000 points, can buy prepaid
   passes. No recurring pulls and no token approvals asked of users for billing.
 - **Never hold user funds or user keys.** Agents may prepare transactions; the
