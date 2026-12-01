@@ -28,7 +28,7 @@ function standIn() {
   const k = (...a) => a.map(x => String(x).toLowerCase()).join(':');
   const bal = (token, who) => s.tokens.get(token.toLowerCase())?.get(who.toLowerCase()) ?? 0n;
   const emptyBudget = [ethers.ZeroAddress, 0n, 0, 0, ethers.ZeroAddress, 0, ethers.ZeroAddress, 0n, 0n, 0n, 0n, 0n];
-  const emptyPos = [0n, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n];
+  const emptyPos = [0n, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n, 0n];
   s.holdOf = owner => ethers.getAddress('0x' + ethers.keccak256(ethers.toUtf8Bytes(`hold:${owner.toLowerCase()}`)).slice(-40)).toLowerCase();
 
   s.provider = chainId => {
@@ -68,10 +68,11 @@ function standIn() {
             const pos = s.positions.get(k(chain, owner, token));
             if (!pos || pos[0] === 0n) throw revert('OverPosition');
             if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
-            if (amount > pos[6]) throw revert('OverPosition');
+            if (BigInt(Math.floor(Date.now() / 1000)) > pos[5]) throw revert('SellEnded');
+            if (amount > pos[7]) throw revert('OverPosition');
             const gross = amount / (s.sellRate.get(token.toLowerCase()) ?? 1n);
             const delivered = gross - gross / 100n;
-            const floor = tx.floorOf({ cost: pos[5], amount: pos[6], maxLossBps: pos[3] }, amount);
+            const floor = tx.floorOf({ cost: pos[6], amount: pos[7], maxLossBps: pos[3] }, amount);
             if (delivered < floor) throw revert('BelowFloor', [delivered, floor]);
             if (delivered < minOut) throw revert('BelowMinimum', [delivered, minOut]);
             return out(delivered);
@@ -123,7 +124,7 @@ function standIn() {
   s.hold = (token, owner, amount) => { const t = token.toLowerCase(); if (!s.tokens.has(t)) s.tokens.set(t, new Map()); s.tokens.get(t).set(owner.toLowerCase(), amount); };
   s.approve = (token, owner, spender, amount) => s.allowances.set(k(token, owner, spender), amount);
   s.setBudget = (chain, id, b) => s.budgets.set(k(chain, id), [b.owner, b.validUntil, b.maxLossBps, b.maxBuys, b.executor, b.periodSecs, b.quote, b.perTradeMax, b.periodMax, b.totalMax, b.totalUsed || 0n, b.maxMcap]);
-  s.setPosition = (chain, owner, token, p) => s.positions.set(k(chain, owner, token), p ? [p.budgetId, p.executor, p.openedAt || 0n, p.maxLossBps, p.quote, p.cost, p.amount] : null);
+  s.setPosition = (chain, owner, token, p) => s.positions.set(k(chain, owner, token), p ? [p.budgetId, p.executor, p.openedAt || 0n, p.maxLossBps, p.quote, p.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), p.cost, p.amount] : null);
   /** A receipt for a sent transaction, with the contract's events in it. */
   s.land = (chain, hash, events, status = 1) => s.receipts.set(hash, {
     status, logs: events.map(([name, values]) => ({ address: CONTRACT[chain], ...tx.BUDGETS.encodeEventLog(name, values) })),

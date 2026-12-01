@@ -51,7 +51,7 @@ contract BudgetHandler is Test {
         RektBullMemeBudgets.BudgetParams memory p = RektBullMemeBudgets.BudgetParams({
             executor: address(this), quote: address(wbnb), perTradeMax: uint128(perTrade), periodMax: uint128(perTrade * 3),
             periodSecs: 1 hours, maxBuys: uint8(bound(buysMax, 1, 32)), totalMax: uint128(perTrade * 10),
-            maxMcap: 1e40, validUntil: uint64(block.timestamp + 10 days), maxLossBps: uint16(bound(lossBps, 0, 10_000))
+            maxMcap: 1e38, validUntil: uint64(block.timestamp + 10 days), maxLossBps: uint16(bound(lossBps, 0, 10_000))
         });
         vm.prank(users[who]);
         ids.push(budgets.openBudget(p));
@@ -84,7 +84,7 @@ contract BudgetHandler is Test {
     function sell(uint256 who, uint256 coin, uint256 part, uint256 priceMove) external {
         address owner = users[bound(who, 0, 2)];
         address token = coins[bound(coin, 0, 2)];
-        (uint256 budgetId,,, uint16 lossBps,, uint128 cost, uint128 amount) = budgets.positions(owner, token);
+        (uint256 budgetId,,, uint16 lossBps,,, uint128 cost, uint128 amount) = budgets.positions(owner, token);
         if (budgetId == 0) return;
         manager.setRate(bound(priceMove, 200, 5000)); // coins per wei: from 5x the opening price to a fifth of it
         uint256 held = MockFourToken(token).balanceOf(budgets.holdOf(owner));
@@ -114,7 +114,7 @@ contract BudgetHandler is Test {
     function attackerSell(uint256 who, uint256 coin) external {
         address owner = users[bound(who, 0, 2)];
         address token = coins[bound(coin, 0, 2)];
-        (,,,,,, uint128 amount) = budgets.positions(owner, token);
+        (,,,,,,, uint128 amount) = budgets.positions(owner, token);
         if (amount == 0) return;
         vm.prank(attacker);
         try budgets.sell(owner, token, 1, amount, 1) { ++unauthorizedSuccesses; } catch {}
@@ -173,6 +173,7 @@ contract MemeBudgetsInvariantTest is Test {
         for (uint256 i; i < 3; ++i) {
             address c = cloner.clone(address(impl));
             MockFourToken(c).init(address(manager), 1e36, address(wbnb));
+            manager.list(c); // four.meme's manager made it
             coins[i] = c;
         }
         address[] memory impls = new address[](1);

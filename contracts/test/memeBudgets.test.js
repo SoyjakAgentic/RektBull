@@ -62,6 +62,7 @@ describe('RektBull Meme Budgets: break-it tests', function () {
     const addr = cloner.interface.parseLog(r.logs[0]).args.clone;
     const t = await ethers.getContractAt('MockFourToken', addr);
     await (await t.init(holder, supply, quote)).wait();
+    await (await fourManager.list(t.target)).wait(); // four.meme's manager made it
     return t;
   }
   async function empty(c, tokens) {
@@ -115,7 +116,8 @@ describe('RektBull Meme Budgets: break-it tests', function () {
     clankerF = await ethers.deployContract('MockClankerFactory');
     pm = await ethers.deployContract('MockPoolManager');
     ccoin = await ethers.deployContract('MockPlainCoin');
-    hook = ethers.Wallet.createRandom().address;
+    const hookC = await ethers.deployContract('MockClankerHook');
+    hook = hookC.target;
     await (await clankerF.set(ccoin.target, hook)).wait();
     await (await ccoin.mint(pm.target, 10n ** 27n)).wait();
     await (await WETH.deposit({ value: 100n * E18 })).wait();
@@ -123,7 +125,11 @@ describe('RektBull Meme Budgets: break-it tests', function () {
     // 5,000 coins per WETH, whichever side of the pool WETH is on.
     const wethIs0 = WETH.target.toLowerCase() < ccoin.target.toLowerCase();
     const [c0, c1] = wethIs0 ? [WETH.target, ccoin.target] : [ccoin.target, WETH.target];
-    await (await pm.setPool({ currency0: c0, currency1: c1, fee: 0x800000, tickSpacing: 200, hooks: hook }, wethIs0 ? 5000n * E18 : E18 / 5000n)).wait();
+    const ckey = { currency0: c0, currency1: c1, fee: 0x800000, tickSpacing: 200, hooks: hook };
+    await (await pm.setPool(ckey, wethIs0 ? 5000n * E18 : E18 / 5000n)).wait();
+    // Clanker's factory made this pool: the hook records its locker for it (MockClankerFactory's locker is address(3)).
+    const poolId = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [c0, c1, 0x800000, 200, hook]));
+    await (await hookC.setLocker(poolId, '0x0000000000000000000000000000000000000003')).wait();
     base = await ethers.deployContract('RektBullMemeBudgets', [{
       feeWallet: feeWallet.address, feeBps: 100, wrapped: WETH.target, fourMemeManager: ZERO, fourMemeTokenImplementations: [],
       v2Factory: v2fBase.target, v2FeeBps: 30, virtualsBonding: bonding.target, virtualsRouter: vrouter.target, virtualToken: VIRTUAL.target,
