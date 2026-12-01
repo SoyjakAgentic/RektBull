@@ -7,6 +7,7 @@ for safety checks (`src/payments/points.js`), which are a different allowance.
 | | Default | Where it's set |
 | --- | --- | --- |
 | Rebate | 25% of each trading fee | Admin panel, "RektBull Points" |
+| A referred user's rate (12 months) | 20% of each fee, plus 10% in cash; the referrer gets 10% (source `referral`) plus 30% in cash (docs/REFERRALS.md) | `REFERRAL_*` settings |
 | A point is worth | $0.10 of subscriptions | Admin panel |
 | Most ever issued | 1,000,000,000 points | Fixed in the code (`CAP`) |
 | Token wording on the page | "RektBull Points will be convertible 1:1 for a RektBull utility token at its token generation event (TGE)." | Admin panel |

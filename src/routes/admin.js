@@ -133,6 +133,21 @@ router.get('/v1/admin/topups/unmatched', admin, async (req, res) => res.json({ u
 router.post('/v1/admin/topups/unmatched/:id', change, async (req, res) => res.json(await require('../payments/directTopups').resolveUnmatched(req.params.id, req.body?.action, { wallet: who(req), reason: reasonOf(req) })));
 router.put('/v1/admin/accounts/:q/blocked', change, async (req, res) => res.json(await accounts.setBlocked(req.params.q, req.body?.blocked, { wallet: who(req), reason: reasonOf(req) })));
 
+/* ── referrals: freeze an account's referral earnings, partner rates, and withdrawals held for review. None of these
+   sends money or changes where it goes: a released withdrawal goes to the wallet that signed for it. ── */
+const referrals = require('../rewards/referrals');
+const refAdmin = fn => async (req, res) => {
+  try { await fn(req, res); } catch (err) {
+    if (err.status && err.status < 500) return res.status(err.status).json({ error: err.code || 'refused', message: err.message });
+    throw err;
+  }
+};
+const accountIdOf = v => { if (!/^\d{1,18}$/.test(String(v))) throw Object.assign(new Error('account must be an account number'), { status: 400 }); return Number(v); };
+router.get('/v1/admin/referrals', admin, refAdmin(async (_req, res) => res.json(await referrals.adminOverview())));
+router.post('/v1/admin/referrals/:account/frozen', change, refAdmin(async (req, res) => res.json(await referrals.setFrozen(accountIdOf(req.params.account), !!req.body?.frozen, { wallet: who(req), reason: reasonOf(req) }))));
+router.put('/v1/admin/referrals/:account/partner', change, refAdmin(async (req, res) => res.json(await referrals.setPartner(accountIdOf(req.params.account), req.body?.pct ?? null, { wallet: who(req), reason: reasonOf(req) }))));
+router.post('/v1/admin/referrals/withdrawals/:id/review', change, refAdmin(async (req, res) => res.json(await referrals.review(req.params.id, !!req.body?.approve, { wallet: who(req), reason: reasonOf(req) }))));
+
 /* ── region blocks per trading venue: a country list, never a key or money ── */
 
 const regions = require('../compliance/regions');

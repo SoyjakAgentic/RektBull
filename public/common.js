@@ -244,8 +244,43 @@
       remember(out, kind, address);
       render();
       tell('Signed in.', 'ok');
+      await attachReferral();
       notify();
     } catch (err) { tell(cancelled(err) ? 'You cancelled in your wallet. Nothing was signed.' : err.message, 'bad'); }
+  }
+
+  /* Referrals (docs/REFERRALS.md): a ?ref= link is kept for 30 days, and added to the account at its first sign-in. */
+  const REF_KEY = 'rb_ref';
+  const REF_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
+  function keepReferral() {
+    const code = String(new URLSearchParams(location.search).get('ref') || '').trim().toLowerCase();
+    if (!REF_RE.test(code)) return;
+    try { localStorage.setItem(REF_KEY, JSON.stringify({ code, at: Date.now() })); } catch { /* fine: it applies only to this visit */ }
+    state.ref = code;
+    api('GET', `/v1/referrals/codes/${code}`).then(r => {
+      if (!r.valid) return;
+      toast(`Invited with code ${code}: sign up to get ${r.terms.referee_cash_pct}% of your fees back in cash and ${r.terms.referee_points_pct}% in RektBull Points, for ${r.terms.months} months.`);
+    }).catch(() => {});
+  }
+  function keptReferral() {
+    if (state.ref) return state.ref;
+    try {
+      const r = JSON.parse(localStorage.getItem(REF_KEY) || 'null');
+      if (r && REF_RE.test(r.code) && Date.now() - r.at < 30 * 86400e3) return r.code;
+    } catch { /* fine */ }
+    return null;
+  }
+  const dropReferral = () => { state.ref = null; try { localStorage.removeItem(REF_KEY); } catch { /* fine */ } };
+  async function attachReferral() {
+    const code = keptReferral();
+    if (!code) return;
+    try {
+      const r = await api('POST', '/v1/referrals/attach', { code });
+      dropReferral();
+      if (!r.already) toast(`Signed up with referral code ${code}: cash back and extra RektBull Points on your fees until ${new Date(r.ends_at).toLocaleDateString()}.`);
+    } catch (err) {
+      if (err.status && err.status < 500) dropReferral(); // not for this account (its own, too late, or another code): forget it
+    }
   }
 
   /** Links a wallet of the other kind to the signed-in account: it signs a link message, like a sign-in. */
@@ -310,6 +345,7 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    keepReferral();
     const btn = $('signin');
     if (btn) btn.addEventListener('click', () => signIn());
     const head = $('hdr-connect');
@@ -464,5 +500,7 @@
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
     connect, signIn, link, SOL_CHAIN, base58,
+    // Signs a plain message with the connected wallet of a kind ('evm' or 'solana'): a referral withdrawal.
+    signText: (kind, message) => signChallenge({ kind, message }),
   };
 })();

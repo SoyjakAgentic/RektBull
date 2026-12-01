@@ -68,6 +68,28 @@ const env = {
   crosschainFeeBps: Math.min(100, Math.max(0, int(process.env.CROSSCHAIN_FEE_BPS, 50))), // 0.5%; never above 1%
   crosschainLifiMarginBps: Math.max(0, int(process.env.CROSSCHAIN_LIFI_MARGIN_BPS, 50)),
   relayApiKey: (process.env.RELAY_API_KEY || '').trim(),
+  // Referrals (rewards/referrals.js, docs/REFERRALS.md): one level, for REFERRAL_MONTHS after each sign-up. Shares are
+  // of the fee RektBull earns from the referred user. Cash is withdrawn from RektBull's payout wallet (rewards/payouts.js).
+  referralReferrerCashBps: Math.min(5000, Math.max(0, int(process.env.REFERRAL_REFERRER_CASH_BPS, 3000))),
+  referralReferrerPointsBps: Math.min(5000, Math.max(0, int(process.env.REFERRAL_REFERRER_POINTS_BPS, 1000))),
+  referralRefereeCashBps: Math.min(5000, Math.max(0, int(process.env.REFERRAL_REFEREE_CASH_BPS, 1000))),
+  referralRefereePointsBps: Math.min(5000, Math.max(0, int(process.env.REFERRAL_REFEREE_POINTS_BPS, 2000))),
+  referralPartnerMaxBps: Math.min(6000, Math.max(0, int(process.env.REFERRAL_PARTNER_MAX_BPS, 4000))),
+  referralMonths: Math.min(60, Math.max(1, int(process.env.REFERRAL_MONTHS, 12))),
+  referralAttachDays: Math.min(30, Math.max(0, int(process.env.REFERRAL_ATTACH_DAYS, 7))),
+  referralCashHoldHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_CASH_HOLD_HOURS, 24))),
+  referralNewWalletHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_NEW_WALLET_HOURS, 48))),
+  referralWithdrawMinUsd: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD || 5)),
+  referralWithdrawMinUsdEthereum: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD_ETHEREUM || 25)),
+  referralUserDailyUsd: Math.max(1, Number(process.env.REFERRAL_USER_DAILY_USD || 500)),
+  referralPayoutDailyUsd: Math.max(1, Number(process.env.REFERRAL_PAYOUT_DAILY_USD || 2000)),
+  referralReviewUsd: Math.max(1, Number(process.env.REFERRAL_REVIEW_USD || 500)),
+  referralFlagDailyUsd: Math.max(1, Number(process.env.REFERRAL_FLAG_DAILY_USD || 1000)),
+  // RektBull's payout wallets: KMS keys used only by the trade service, holding only the float the owner tops up.
+  kmsPayoutKeyVersion: process.env.KMS_PAYOUT_KEY_VERSION || '', // secp256k1: USDT on BNB Chain, USDC on Base, USDT on Ethereum
+  payoutWalletEvm: (process.env.PAYOUT_WALLET_EVM || '').toLowerCase(),
+  kmsSolanaPayoutKeyVersion: process.env.KMS_SOLANA_PAYOUT_KEY_VERSION || '', // Ed25519: SOL
+  payoutWalletSolana: (process.env.PAYOUT_WALLET_SOLANA || '').trim(),
   lifiApiKey: (process.env.LIFI_API_KEY || '').trim(),
   lifiIntegrator: (process.env.LIFI_INTEGRATOR || 'rektbull').trim(),
   // The bridges LI.FI may use (its tool keys, /v1/tools): reviewed ones only. A route through any other is refused.

@@ -172,6 +172,26 @@ router.post('/v1/points/passes/:product', requireAuth, async (req, res) => {
   }
 });
 
+/* ── Referrals (rewards/referrals.js): codes, earnings, and withdrawals the receiving wallet signs ── */
+const referrals = require('../rewards/referrals');
+const refHandle = fn => async (req, res) => {
+  try { await fn(req, res); } catch (err) {
+    if (err.status && err.status < 500) return res.status(err.status).json({ error: err.code || 'referral_refused', message: err.message });
+    throw err;
+  }
+};
+router.get('/v1/referrals/terms', (_req, res) => res.json(referrals.terms()));
+router.get('/v1/referrals/codes/:code', refHandle(async (req, res) => {
+  const code = String(req.params.code || '').toLowerCase();
+  const { rows } = referrals.CODE_RE.test(code) ? await db.query('SELECT 1 FROM referral_codes WHERE code = $1', [code]) : { rows: [] };
+  res.json({ code, valid: rows.length > 0, terms: referrals.terms() });
+}));
+router.get('/v1/referrals', requireAuth, refHandle(async (req, res) => res.json(await referrals.overview(req.account))));
+router.put('/v1/referrals/code', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.setCode(req.account.id, req.body?.code).then(r => ({ code: r.code, custom: r.custom })))));
+router.post('/v1/referrals/attach', requireAuth, refHandle(async (req, res) => res.json(await referrals.attach(req.account, req.body?.code))));
+router.post('/v1/referrals/withdrawals', requireAuth, fullSession, refHandle(async (req, res) => res.status(201).json(await referrals.prepareWithdrawal(req.account, req.body || {}))));
+router.post('/v1/referrals/withdrawals/:id/sign', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.confirmWithdrawal(req.account, req.params.id, req.body?.signature))));
+
 /* ── AI forecasts and proposals (forecasts/): a public track record; proposals for Safety Pro users who ask ── */
 const aiProposals = require('../forecasts/proposals');
 router.get('/v1/forecasts/track-record', async (req, res) => {
