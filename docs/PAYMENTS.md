@@ -357,6 +357,10 @@ RektBull's builder address (`ASTER_BUILDER_ADDRESS`, a public address registered
 - **Closing never needs it**: an order that can only close may go without the fee, so a position can always be closed.
 - The relay (`src/aster/relay.js`) carries an order only with RektBull's builder at exactly its rate (or none on a
   close), and a fee approval only for that builder at that rate.
+- **Trades RektBull decides** (copy trading onto Aster, [ASTER.md](ASTER.md)) carry `ASTER_AUTO_FEE_RATE` (0.05%) to open
+  and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit, nothing at a loss, the same as Hyperliquid's; the
+  user approves up to 0.10% once to use them. Orders the user queues carry their own 0.01%. The relay accepts the higher
+  rates only from the trade service.
 - Aster requires the builder to hold at least 100 ASTER in its futures account. Points on Aster fills aren't credited yet.
 
 ## Polymarket fees (builder code)

@@ -1,0 +1,414 @@
+/**
+ * Automatic trading on Aster perps (docs/ASTER.md, "Automatic and copy trading"). The owner's exception to the
+ * session-key rule, approved 30 November 2026 (CLAUDE.md).
+ *
+ * The permission: the user's own wallet approves RektBull's Aster key (ApproveAgent, name "rektbull-auto"): perps
+ * only, never spot, never withdrawals, locked to the trade service's own outbound addresses (ASTER_AGENT_IP_WHITELIST,
+ * so the key is useless from anywhere else), for an hour to 30 days, and revocable at any time (DelAgent, or simply
+ * stopping here). Aster enforces the permissions and the IP lock. Its key is in Google Cloud KMS
+ * (KMS_ASTER_AGENT_KEY_VERSION) and only the trade service uses it.
+ *
+ * The user's limits (per trade, per 24 hours, leverage, markets) are enforced HERE, by RektBull's trade service, not
+ * onchain and not by Aster. The page says so, and that the most a user can lose is the margin in their Aster account.
+ *
+ * Every automatic order is checked here before it's signed:
+ *   - opens only in deep markets (24-hour volume of at least ASTER_AUTO_MIN_DAY_VOLUME_USD);
+ *   - a limit order, immediate-or-cancel, priced within ASTER_AUTO_PRICE_BAND_BPS of the mark price, and refused when
+ *     the mark and the index disagree by more;
+ *   - isolated margin, at most ASTER_AUTO_MAX_LEVERAGE (and the user's own cap);
+ *   - the relay's rules (relay.check, { auto: true }): no transfer or withdrawal is ever signed, and the fee is
+ *     RektBull's builder only, at its own rate on orders the user queued, and on trades RektBull decides (copy
+ *     trading) ASTER_AUTO_FEE_RATE to open and ASTER_AUTO_PROFIT_CLOSE_FEE_RATE to close at a profit, nothing at a loss.
+ * Every signature is written to key_signatures first, to match KMS's audit log. One trade service sends at a time.
+ */
+const crypto = require('crypto');
+const { ethers } = require('ethers');
+const db = require('../config/db');
+const env = require('../config/env');
+const logger = require('../config/logger');
+const stops = require('../admin/stops');
+const aster = require('../providers/aster');
+const markets = require('./markets');
+const relay = require('./relay');
+const A = require('../../public/aster-core.js');
+const { KmsSigner } = require('../trade/kmsSigner');
+const { logSignature } = require('../trade/signers');
+
+const DAY = 86400000;
+const MIN_ORDER_USD = 5;
+const STALE_MS = 2 * 60 * 1000;
+const LOCK_ID = 727004; // hyperliquid/auto.js is 727002, its copy watcher 727003
+
+class AutoRefused extends Error {
+  constructor(message, status = 422, code = 'auto_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }
+}
+const no = (m, status, code, extra) => { throw new AutoRefused(m, status, code, extra); };
+const pctOf = rate => `${Number(rate) * 100}%`;
+
+/* ── RektBull's key ── */
+
+let signerOverride = null;
+const setSignerForTests = s => { signerOverride = s; };
+
+async function agentSigner() {
+  let signer = signerOverride;
+  if (!signer) {
+    if (env.kmsAsterAgentKeyVersion) signer = new KmsSigner({ keyVersion: env.kmsAsterAgentKeyVersion });
+    else if (env.devAsterAgentKey) {
+      if (env.nodeEnv === 'production') no('DEV_ASTER_AGENT_KEY is refused in production: use KMS_ASTER_AGENT_KEY_VERSION.', 503, 'no_agent_key');
+      if (aster.network() !== 'testnet') no('DEV_ASTER_AGENT_KEY may only sign on Aster\'s test network.', 503, 'no_agent_key');
+      signer = new ethers.Wallet(env.devAsterAgentKey);
+    } else no('No Aster key is set up (KMS_ASTER_AGENT_KEY_VERSION).', 503, 'no_agent_key');
+  }
+  const address = (await signer.getAddress()).toLowerCase();
+  if (address !== env.asterAgentAddress) no(`The Aster key is ${address}, but ASTER_AGENT_ADDRESS says ${env.asterAgentAddress || 'nothing'}: users approve the latter.`, 503, 'agent_key_mismatch');
+  return signer;
+}
+
+/** Signs one request for the user's account with RektBull's key (logged first), checks it against the relay's rules, sends it. */
+async function call(action, params, wallet, purpose, symbols = null) {
+  const signer = await agentSigner();
+  const { msg } = A.agentRequest(params, { user: wallet, signer: env.asterAgentAddress, network: aster.network() });
+  const t = A.agentTypedData(msg, aster.network());
+  await logSignature(env.asterAgentAddress, ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), `aster:${purpose}:${action}`);
+  const signed = `${msg}&signature=${await signer.signTypedData(t.domain, t.types, t.message)}`;
+  const c = relay.check(action, signed, { wallet, markets: symbols || new Set(), auto: true }); // the page's rules: nothing that moves money, RektBull's fees only
+  return aster.send({ method: c.method, path: c.path, signed, kind: c.kind });
+}
+
+/** The user's open position in symbol (or null), read with RektBull's key. */
+async function positionOf(wallet, symbol, purpose) {
+  const list = await call('positions', { symbol }, wallet, purpose);
+  const p = (Array.isArray(list) ? list : []).find(x => x.symbol === symbol && Number(x.positionAmt) !== 0);
+  return p || null;
+}
+/** The most-per-fill rate the user approved for RektBull's builder (0 when none). */
+async function approvedRate(wallet, purpose) {
+  const b = relay.builder();
+  if (!b) return 0;
+  const list = await call('builders', {}, wallet, purpose);
+  const mine = (Array.isArray(list) ? list : list ? [list] : []).find(x => String(x.builderAddress).toLowerCase() === b.address);
+  return mine ? Number(mine.maxFeeRate) : 0;
+}
+
+/* ── what's on ── */
+
+function whyOff() {
+  if (!env.asterEnabled) return 'Aster perps are switched off on this server (ASTER_ENABLED).';
+  if (!env.asterAutoEnabled) return 'Automatic trading on Aster isn\'t switched on yet (ASTER_AUTO_ENABLED).';
+  if (!env.asterAgentAddress) return 'RektBull\'s Aster key isn\'t set (ASTER_AGENT_ADDRESS).';
+  if (!env.asterAgentIpWhitelist) return 'RektBull\'s Aster key is approved only locked to the trade service\'s own addresses, and those aren\'t set (ASTER_AGENT_IP_WHITELIST).';
+  return null;
+}
+
+function status() {
+  const off = whyOff();
+  const b = relay.builder();
+  const r = relay.decidedRates();
+  return {
+    enabled: !off, why_off: off,
+    agent_address: env.asterAgentAddress || null, agent_name: A.AUTO_AGENT_NAME, ip_whitelist: env.asterAgentIpWhitelist || null, max_days: A.MAX_AUTO_DAYS,
+    fee: b ? { builder: b.address, own_orders_rate: b.rate, decided: { open_rate: r.open, profit_close_rate: r.profitClose, loss_close_rate: '0' }, approve_rate: r.profitClose } : null,
+    max_leverage: env.asterAutoMaxLeverage, price_band_pct: env.asterAutoPriceBandBps / 100, min_day_volume_usd: env.asterAutoMinDayVolumeUsd,
+    enforced_by_aster: `RektBull's key can trade perps for your account and can never withdraw or trade spot. Aster accepts it only from RektBull's trade service's own addresses (${env.asterAgentIpWhitelist || 'not set'}), and it ends when you revoke it or at the expiry you signed.`,
+    enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets, isolated margin, deep markets only, and prices within a small band of the mark price. These are checked by RektBull\'s trade service, not onchain and not by Aster.',
+    most_you_can_lose: 'The margin in your Aster account. Keep there only what you are willing to let RektBull\'s key trade.',
+  };
+}
+
+const SYMBOL = /^[A-Z0-9]{2,20}$/;
+function checkLimits(l) {
+  const n = k => Number(l?.[k]);
+  const out = { max_trade_usd: n('max_trade_usd'), max_day_usd: n('max_day_usd'), max_leverage: n('max_leverage'), markets: l?.markets ?? null };
+  if (!(out.max_trade_usd >= MIN_ORDER_USD && out.max_trade_usd <= 1e6)) no(`max_trade_usd must be $${MIN_ORDER_USD} to $1,000,000.`, 400, 'bad_request');
+  if (!(out.max_day_usd >= out.max_trade_usd && out.max_day_usd <= 1e7)) no('max_day_usd must be at least max_trade_usd and at most $10,000,000.', 400, 'bad_request');
+  if (!(Number.isInteger(out.max_leverage) && out.max_leverage >= 1 && out.max_leverage <= env.asterAutoMaxLeverage)) no(`max_leverage must be a whole number from 1 to ${env.asterAutoMaxLeverage}.`, 400, 'bad_request');
+  if (out.markets !== null) {
+    if (!Array.isArray(out.markets) || !out.markets.length || out.markets.length > 50 || !out.markets.every(c => typeof c === 'string' && SYMBOL.test(c))) no('markets must be null (any deep market) or a list of 1 to 50 Aster markets, such as ["BTCUSDT", "ETHUSDT"].', 400, 'bad_request');
+    out.markets = [...new Set(out.markets)];
+  }
+  return out;
+}
+
+const presentGrant = g => g && ({
+  id: g.id, status: g.status, agent_address: g.agent_address, ip_whitelist: g.ip_whitelist, valid_until: g.valid_until,
+  max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
+  created_at: g.created_at, ended_at: g.ended_at,
+});
+const presentIntent = r => ({
+  id: r.id, symbol: r.symbol, side: r.side, size_usd: r.size_usd === null ? null : Number(r.size_usd), leverage: r.leverage,
+  stop_loss_pct: r.stop_loss_pct === null ? null : Number(r.stop_loss_pct), take_profit_pct: r.take_profit_pct === null ? null : Number(r.take_profit_pct),
+  source: r.source, reason: r.reason, follow_id: r.follow_id || null, status: r.status, result: r.result, filled_usd: r.filled_usd === null ? null : Number(r.filled_usd), error: r.error,
+  created_at: r.created_at, finished_at: r.finished_at,
+});
+
+async function activeGrant(accountId) {
+  const { rows } = await db.query(`SELECT * FROM aster_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now() LIMIT 1`, [accountId]);
+  return rows[0] || null;
+}
+
+/* ── grant and revoke ── */
+
+/**
+ * The user's wallet approved RektBull's key (`signed`: their ApproveAgent, as the relay takes it): checked by the
+ * relay's rules for RektBull's key (perps only, the IP lock, 30 days), passed on to Aster, and the limits recorded.
+ * `before` runs after the checks and before anything is sent (the route's region check).
+ */
+async function grant(account, body, { before, place = null } = {}) {
+  const off = whyOff();
+  if (off) no(off, 503, 'not_enabled');
+  if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now.', 503, 'stopped');
+  const limits = checkLimits(body?.limits);
+  const c = relay.check('approveAgent', body?.signed, { wallet: account.wallet, autoGrant: true });
+  const p = relay.parse(body.signed);
+  if (p.agentAddress !== env.asterAgentAddress) no('This approval names a key that isn\'t RektBull\'s.', 422, 'wrong_agent');
+  if (before) await before();
+  await aster.send({ method: c.method, path: c.path, signed: body.signed, kind: 'user' });
+  const g = await db.tx(async t => {
+    await t.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
+    const { rows } = await t.query(
+      `INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at)
+       VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10, $11, now()) RETURNING *`,
+      [crypto.randomUUID(), account.id, account.wallet.toLowerCase(), env.asterAgentAddress, p.ipWhitelist, Number(p.expired), limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
+    );
+    return rows[0];
+  });
+  return presentGrant(g);
+}
+
+/**
+ * Ends the grant: RektBull stops using its key at once and cancels what's queued. With `signed` (the user's DelAgent
+ * for RektBull's key), Aster removes the key too. Never blocked.
+ */
+async function revoke(account, body = {}) {
+  const { rows } = await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active' RETURNING *`, [account.id]);
+  await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', error = 'The automatic-trading grant was revoked.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
+  let onAster = 'RektBull stopped using its key. To remove it on Aster too, sign the removal on the Aster page.';
+  if (body.signed) {
+    const p = relay.parse(body.signed);
+    if (p.agentAddress !== env.asterAgentAddress) no('That removal names a key that isn\'t RektBull\'s.', 400, 'bad_request');
+    await relay.relay('delAgent', body.signed, { wallet: account.wallet });
+    onAster = 'RektBull\'s key is removed from your Aster account.';
+  }
+  return { revoked: rows.length > 0, grant: presentGrant(rows[0]) || null, on_aster: onAster };
+}
+
+/* ── queueing an order ── */
+
+async function usedToday(accountId) {
+  const { rows } = await db.query(
+    `SELECT COALESCE(SUM(COALESCE(filled_usd, size_usd)), 0) AS used FROM aster_auto_intents
+     WHERE account_id = $1 AND side <> 'close' AND status IN ('queued', 'sending', 'done') AND created_at > now() - interval '24 hours'`,
+    [accountId],
+  );
+  return Number(rows[0].used);
+}
+
+const deepRefusal = m => (!m ? 'it isn\'t listed' : !(m.volume_usd >= env.asterAutoMinDayVolumeUsd) ? `its 24-hour volume ($${Math.round(m.volume_usd || 0).toLocaleString('en-US')}) is under $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')}` : null);
+async function market(symbol, { fresh = false } = {}) { return (await markets.list({ fresh })).markets.find(m => m.symbol === symbol) || null; }
+
+/**
+ * Queues an automatic order: { symbol, side: long|short|close, size_usd, leverage, stop_loss_pct?, take_profit_pct? }.
+ * Checked now against the grant; checked again against the market just before it's signed.
+ */
+async function queue(account, input, { source = 'user', reason = null, followId = null } = {}) {
+  const off = whyOff();
+  if (off) no(off, 503, 'not_enabled');
+  if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. You can still trade on the Aster page yourself.', 503, 'stopped');
+  const g = await activeGrant(account.id);
+  if (!g) no('There is no active automatic-trading grant for this account on Aster. Approve RektBull\'s key on the Aster page first.', 409, 'no_grant');
+  const symbol = String(input?.symbol || '');
+  if (!SYMBOL.test(symbol)) no('symbol must be an Aster market, such as BTCUSDT.', 400, 'bad_request');
+  const side = input?.side;
+  if (!['long', 'short', 'close'].includes(side)) no('side must be long, short or close.', 400, 'bad_request');
+  if (g.markets && !g.markets.includes(symbol)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
+  let size = null; let lev = null; let sl = null; let tp = null;
+  if (side !== 'close') {
+    const refusal = deepRefusal(await market(symbol));
+    if (refusal) no(`Automatic trading doesn't open positions in ${symbol}: ${refusal}.`, 422, 'market_not_deep');
+    size = Number(input.size_usd);
+    if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}.`, 400, 'bad_request');
+    if (size > Number(g.max_trade_usd)) no(`$${size} is over your per-trade amount of $${Number(g.max_trade_usd)}.`, 422, 'over_trade_limit');
+    const used = await usedToday(account.id);
+    if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
+    lev = Number(input.leverage ?? 1);
+    const cap = Math.min(g.max_leverage, env.asterAutoMaxLeverage);
+    if (!(Number.isInteger(lev) && lev >= 1 && lev <= cap)) no(`leverage must be a whole number from 1 to ${cap}.`, 422, 'over_leverage');
+    if (input.stop_loss_pct !== undefined && input.stop_loss_pct !== null) {
+      sl = Number(input.stop_loss_pct);
+      if (!(sl >= 0.5 && sl < 100 / lev)) no(`stop_loss_pct must be at least 0.5 and under ${Math.floor(10000 / lev) / 100} at ${lev}x.`, 400, 'bad_request');
+    }
+    if (input.take_profit_pct !== undefined && input.take_profit_pct !== null) {
+      tp = Number(input.take_profit_pct);
+      if (!(tp >= 0.5 && tp <= 500)) no('take_profit_pct must be 0.5 to 500.', 400, 'bad_request');
+    }
+  }
+  const { rows } = await db.query(
+    `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, stop_loss_pct, take_profit_pct, source, reason, follow_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+    [crypto.randomUUID(), account.id, g.id, symbol, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId],
+  );
+  return presentIntent(rows[0]);
+}
+
+/* ── the fee on each order ── */
+
+const decided = intent => intent.source === 'agent';
+/**
+ * { builder, feeRate } for an automatic order, or null for none:
+ *   - an order the user queued: their own rate (0.01%), on a close only where it's approved;
+ *   - one RektBull decided: 0.05% to open; to close, 0.10% at a profit, nothing at a loss, never above what's approved.
+ */
+function feeFor(intent, { close, profit = false, approved = Infinity }) {
+  const b = relay.builder();
+  if (!b) return null;
+  const r = relay.decidedRates();
+  const at = rate => ({ builder: b.address, feeRate: rate });
+  if (!decided(intent)) return !close || approved >= Number(b.rate) ? at(b.rate) : null;
+  if (!close) return at(r.open);
+  if (!profit) return null;
+  return approved >= Number(r.profitClose) ? at(r.profitClose) : approved >= Number(r.open) ? at(r.open) : approved >= Number(b.rate) ? at(b.rate) : null;
+}
+
+/* ── sending ── */
+
+async function fail(intent, message) {
+  await db.query(`UPDATE aster_auto_intents SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [intent.id, message]);
+  logger.info('automatic Aster order refused', { intent: intent.id, reason: message });
+}
+
+const band = () => env.asterAutoPriceBandBps / 10000;
+const limitPx = (mark, buy, tick) => A.toStep(mark * (1 + (buy ? 1 : -1) * band()), tick);
+const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
+
+/** Signs and sends one queued order. Every check is made again against the market as it is now. */
+async function execute(row) {
+  const { rows: [intent] } = await db.query(`UPDATE aster_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
+  if (!intent) return;
+  const results = [];
+  try {
+    const { rows: [g] } = await db.query(`SELECT * FROM aster_auto_grants WHERE id = $1`, [intent.grant_id]);
+    if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
+    if (Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
+    const m = await market(intent.symbol, { fresh: true }); // the prices as they are now, not a shared copy
+    if (!m) return fail(intent, `${intent.symbol} isn't an Aster perp trading now. Nothing was sent.`);
+    if (!(m.mark > 0) || !(m.index > 0)) return fail(intent, `Aster shows no mark or index price for ${intent.symbol} right now. Nothing was sent.`);
+    if (Math.abs(m.mark - m.index) / m.index > band()) return fail(intent, `${intent.symbol}'s mark price (${m.mark}) and index price (${m.index}) are more than ${band() * 100}% apart, so the market may be off. Nothing was sent.`);
+    const symbols = new Set([intent.symbol]);
+    const purpose = intent.id;
+    const pos = await positionOf(g.wallet, intent.symbol, purpose);
+    let feeCharged = null;
+
+    if (intent.side === 'close') {
+      if (!pos) return fail(intent, `There is no ${intent.symbol} position to close.`);
+      const amt = Number(pos.positionAmt);
+      const buy = amt < 0;
+      // A position can always be closed, whatever is approved (relay.js): the fee only where it's due and approved.
+      const fee = feeFor(intent, { close: true, profit: Number(pos.unRealizedProfit) > 0, approved: await approvedRate(g.wallet, purpose) });
+      feeCharged = fee;
+      const o = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: String(Math.abs(amt)), price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', reduceOnly: 'true', ...(fee || {}) }, g.wallet, purpose, symbols);
+      results.push(o);
+    } else {
+      const refusal = deepRefusal(m);
+      if (refusal) return fail(intent, `Not opened: ${intent.symbol} is no longer deep enough for automatic trading (${refusal}).`);
+      // Where the user was last seen: RektBull's servers send this, so the venue can't check it. Closing always works.
+      const where = require('../compliance/regions').placeBlocked(g.country, ['aster', 'aster_auto']);
+      if (where) return fail(intent, `Not opened: ${where}. Nothing was sent; closing positions still works.`);
+      const buy = intent.side === 'long';
+      if (pos && (Number(pos.positionAmt) > 0) !== buy) return fail(intent, `You hold a ${Number(pos.positionAmt) > 0 ? 'long' : 'short'} in ${intent.symbol}; an automatic ${intent.side} would close or flip it. Close it first. Nothing was sent.`);
+      if (pos && String(pos.marginType).toLowerCase() !== 'isolated') return fail(intent, `You hold a cross-margin ${intent.symbol} position; automatic trading only uses isolated margin. Nothing was sent.`);
+      if (pos && Number(pos.leverage) > g.max_leverage) return fail(intent, `Your ${intent.symbol} position uses ${pos.leverage}x, over your grant's ${g.max_leverage}x. Nothing was sent.`);
+      const fee = feeFor(intent, { close: false });
+      if (fee) {
+        const approved = await approvedRate(g.wallet, purpose);
+        const need = decided(intent) ? Number(relay.decidedRates().profitClose) : Number(relay.builder().rate);
+        if (approved < need) {
+          return fail(intent, decided(intent)
+            ? `RektBull's fees on the trades it decides (${pctOf(relay.decidedRates().open)} to open, ${pctOf(relay.decidedRates().profitClose)} to close at a profit) aren't approved on this Aster account. Approve them on the Aster page. Nothing was sent.`
+            : `RektBull's ${pctOf(relay.builder().rate)} fee isn't approved on this Aster account. Approve it on the Aster page. Nothing was sent.`);
+        }
+      }
+      feeCharged = fee;
+      if (!pos) {
+        await call('marginType', { symbol: intent.symbol, marginType: 'ISOLATED' }, g.wallet, purpose, symbols).catch(err => { if (err.asterCode !== -4046) throw err; }); // -4046: already isolated
+        await call('leverage', { symbol: intent.symbol, leverage: String(intent.leverage) }, g.wallet, purpose, symbols);
+      }
+      const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
+      if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
+      const o = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', ...(fee || {}) }, g.wallet, purpose, symbols);
+      results.push(o);
+      const got = Number(o?.executedQty || 0); const avg = Number(o?.avgPrice || 0);
+      if (got > 0 && avg > 0 && (intent.stop_loss_pct || intent.take_profit_pct)) {
+        // The stop and the take-profit: reduce-only, so they can only close what was opened.
+        const exit = async (type, pct, up, exitFee) => {
+          const stopPrice = A.toStep(avg * (1 + (up ? 1 : -1) * Number(pct) / 100), m.tick);
+          results.push({ exit: type, ...(await call('order', { symbol: intent.symbol, side: buy ? 'SELL' : 'BUY', type, quantity: String(got), stopPrice, reduceOnly: 'true', workingType: 'MARK_PRICE', ...(exitFee || {}) }, g.wallet, purpose, symbols)) });
+        };
+        try {
+          if (intent.stop_loss_pct) await exit('STOP_MARKET', intent.stop_loss_pct, !buy, null); // a stop closes at a loss: no fee
+          // On a trade RektBull decided, the take-profit closes at a profit and carries that fee.
+          if (intent.take_profit_pct) await exit('TAKE_PROFIT_MARKET', intent.take_profit_pct, buy, decided(intent) ? { builder: relay.builder()?.address, feeRate: relay.decidedRates().profitClose } : null);
+        } catch (err) {
+          results.push({ exit: true, error: `The position opened, but the stop or take-profit couldn't be placed: ${err.message}. Set one on the Aster page.` });
+        }
+      }
+    }
+    const filled = filledOf(results.find(x => !x.exit));
+    await db.query(`UPDATE aster_auto_intents SET status = 'done', result = $2, filled_usd = $3, finished_at = now() WHERE id = $1`,
+      [intent.id, JSON.stringify(results), Math.round(filled * 100) / 100]);
+    logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
+  } catch (err) {
+    await fail(intent, err instanceof AutoRefused || err.isAster || err instanceof relay.RelayRefused ? err.message : `Not sent: ${err.message}`);
+  }
+}
+
+/** One pass of the trade service: end lapsed grants, honour the emergency stop, send what's queued. */
+async function tick() {
+  if (!env.asterAutoEnabled) return;
+  const client = await db.getPool().connect();
+  try {
+    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
+    if (!lock.ok) return;
+    try {
+      await db.query(`UPDATE aster_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
+      await db.query(`UPDATE aster_auto_intents SET status = 'failed', error = 'The trade service stopped while sending this; check your positions on the Aster page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      if (await stops.isStopped('auto_trading')) {
+        await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
+        return;
+      }
+      const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' ORDER BY created_at LIMIT 10`);
+      for (const i of rows) await execute(i).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+async function overview(account, { place } = {}) {
+  if (place !== undefined) await db.query(`UPDATE aster_auto_grants SET country = $2, seen_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id, place]);
+  const [g, { rows }] = await Promise.all([
+    db.query(`SELECT * FROM aster_auto_grants WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, [account.id]),
+    db.query(`SELECT * FROM aster_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 50`, [account.id]),
+  ]);
+  const grantRow = g.rows[0] || null;
+  let fee = null;
+  if (grantRow?.status === 'active' && relay.builder() && !whyOff()) {
+    // What's approved for RektBull's builder, read with RektBull's key (it can read the account it's approved for).
+    fee = await approvedRate(grantRow.wallet, 'overview').then(rate => ({ approved_rate: String(rate), decided_approved: rate >= Number(relay.decidedRates().profitClose) }))
+      .catch(err => ({ error: `What's approved couldn't be read: ${err.message}` }));
+  }
+  return { ...status(), grant: presentGrant(grantRow), used_24h_usd: grantRow ? await usedToday(account.id) : 0, fee_approval: fee, intents: rows.map(presentIntent) };
+}
+
+async function cancel(account, id) {
+  const { rows } = await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', finished_at = now() WHERE id = $1 AND account_id = $2 AND status = 'queued' RETURNING *`, [id, account.id]);
+  if (!rows.length) no('Only a queued order can be cancelled.', 409, 'not_queued');
+  return presentIntent(rows[0]);
+}
+
+module.exports = {
+  MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
+  positionOf, approvedRate, market, deepRefusal, setSignerForTests,
+};

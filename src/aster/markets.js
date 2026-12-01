@@ -7,8 +7,8 @@ const aster = require('../providers/aster');
 const filter = (s, type) => (s.filters || []).find(f => f.filterType === type) || {};
 const num = v => (v === undefined || v === null || v === '' ? null : Number(v));
 
-async function list() {
-  const [info, tick, prem] = await Promise.all([aster.exchangeInfo(), aster.tickers().catch(() => []), aster.premium().catch(() => [])]);
+async function list({ fresh = false } = {}) {
+  const [info, tick, prem] = await Promise.all([aster.exchangeInfo(), aster.tickers().catch(() => []), fresh ? aster.premium({ fresh }) : aster.premium().catch(() => [])]);
   const t = new Map((Array.isArray(tick) ? tick : []).map(x => [x.symbol, x]));
   const m = new Map((Array.isArray(prem) ? prem : []).map(x => [x.symbol, x]));
   const out = (info.symbols || [])

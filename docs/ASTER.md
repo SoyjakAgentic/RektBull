@@ -5,9 +5,8 @@ account**. RektBull never holds the account's money or the user's keys: orders a
 and kept in the user's browser**, which the user's own wallet approves for perps trading only, never withdrawals.
 RektBull earns through **Aster Code**, Aster's builder fee, taken by Aster from fills only.
 
-This is manual trading only: the user decides every order. Automatic trading on Aster (RektBull's own key placing
-orders, like Hyperliquid's "rektbull-auto") isn't built: it would need the owner's approval as an exception to the
-session-key rule (CLAUDE.md), like Hyperliquid's.
+Manual trading: the user decides every order. **Automatic and copy trading** (below) use RektBull's own key, the
+owner's exception to the session-key rule of 30 November 2026 (CLAUDE.md).
 
 Sources, read 30 November 2026: Aster's API docs (asterdex.github.io/aster-api-website: General Info, Futures
 Account & Trading, Aster Code integration flow and endpoints) and Aster's own demo
@@ -85,8 +84,52 @@ cancelling, revoking and reading never stop.
   another wallet that owns the same account, or trade on Aster directly.
 - The trading key lives in this browser; another browser needs its own.
 
+## Automatic and copy trading (`src/aster/auto.js`, `src/aster/copy.js`)
+
+The owner's exception of 30 November 2026 (CLAUDE.md): RektBull's own Aster key places orders for the user, within
+their limits.
+
+- **The approval.** The user's wallet signs `ApproveAgent` for RektBull's key (`ASTER_AGENT_ADDRESS`, name
+  `rektbull-auto`, key in Cloud KMS, used only by the trade service): `canPerpTrade` true, `canSpotTrade` and
+  `canWithdraw` false, **`ipWhitelist` set to the trade service's own outbound addresses**
+  (`ASTER_AGENT_IP_WHITELIST`), for up to 30 days. Aster enforces all of that: the key can't withdraw or trade spot,
+  and Aster accepts it from nowhere but RektBull's trade service, so a leaked key would be useless. The relay accepts
+  this approval only through the grant (`POST /v1/aster/auto/grant`, with the limits), never from the manual page.
+  Automatic trading stays off until the IP list is set.
+- **The limits** (per trade, per 24 hours, leverage, markets) are enforced by RektBull's trade service, **not onchain
+  and not by Aster**. The page says so, and that the most a user can lose is the margin in their Aster account.
+- **Every order** is checked just before it's signed, against prices read then: deep markets only (24-hour volume of
+  at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
+  (0.5%) of the mark, and refused when the mark and index disagree by more; isolated margin, at most
+  `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
+  from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
+  Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
+- **The fees.** Orders the user queues carry their own rate (0.01%). Trades RektBull decides (copy trading) carry
+  `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
+  take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
+  raise an earlier approval). The relay accepts those rates only from the trade service.
+- **Stopping** is never blocked: "Stop automatic trading" ends it at once (queued orders cancelled), and with the
+  wallet's `DelAgent` Aster removes the key too. Copies stop with it.
+- **Copy trading.** Aster doesn't publish other traders' positions or fills, so the traders copied are Hyperliquid's:
+  a follow with venue `aster` (`POST /v1/aster/copy`) is watched by the same watcher as Hyperliquid copies
+  (`src/hyperliquid/copy.js`), and its copies are placed in the user's Aster account: the trader's coin as its USDT
+  perpetual (BTC to BTCUSDT) when Aster lists it and it's deep enough; HIP-3 markets aren't copied. The same rules as
+  on Hyperliquid: new positions and their closes only, never added to a position copying didn't open, not chased past
+  `HL_COPY_MAX_DRIFT_BPS` (measured on Aster's price), and every copy carries the user's own stop-loss.
+
+### Setting it up
+
+1. **RektBull's key in KMS** (docs/DEPLOY.md, "RektBull's own keys"): an HSM secp256k1 key `aster-agent`, signer role
+   for `rektbull-trade` only. Set `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its public address as
+   `ASTER_AGENT_ADDRESS` on the API and the trade service.
+2. **A fixed outbound address for the trade service** (docs/DEPLOY.md, "A fixed outbound address"): about $5 a month.
+   Set it as `ASTER_AGENT_IP_WHITELIST` on the API and the trade service.
+3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on both.
+4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a
+   $10 size, stop. Check Aster refuses the key from any other address.
+
 ## Not yet
 
 - RektBull Points on Aster fills (needs reading the builder's fills).
 - Take-profit and stop-loss orders from the page (the relay already carries them, close-only).
-- Automatic or copy trading (needs the owner's approval, above).
+- Telegram commands for Aster.

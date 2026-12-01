@@ -28,11 +28,15 @@
   };
   const USER_CHAIN_ID = 56; // the user's own wallet signs account changes on BNB Chain's id
   const AGENT_NAME = 'rektbull-web';
+  const AUTO_AGENT_NAME = 'rektbull-auto'; // RektBull's own key, for automatic and copy trading (src/aster/auto.js)
+  const MAX_AUTO_DAYS = 30;
   const MAX_AGENT_DAYS = 180;
   const MAX_BUILDER_FEE_RATE = '0.001'; // Aster's cap on a futures builder's rate (0.1%)
 
-  /** What may appear in a value: Aster's demo joins values without URL-encoding, so only plain characters. */
-  const SAFE = /^[A-Za-z0-9._-]*$/;
+  /** What may appear in a key or value: Aster's demo joins values without URL-encoding, so only plain characters
+   * (commas and slashes for an IP list such as 203.0.113.7,198.51.100.0/24). */
+  const SAFE_KEY = /^[A-Za-z0-9._-]*$/;
+  const SAFE = /^[A-Za-z0-9._,/-]*$/;
   const net = name => NETWORKS[name === 'testnet' ? 'testnet' : 'mainnet'];
 
   let last = 0;
@@ -48,7 +52,7 @@
   function query(params) {
     return Object.entries(params).map(([k, v]) => {
       const s = String(v);
-      if (!SAFE.test(k) || !SAFE.test(s)) throw new Error(`Aster: "${k}" holds characters that can't be sent as they are`);
+      if (!SAFE_KEY.test(k) || !SAFE.test(s)) throw new Error(`Aster: "${k}" holds characters that can't be sent as they are`);
       return `${k}=${s}`;
     }).join('&');
   }
@@ -82,7 +86,7 @@
   /** The parameters as sent (the action's own, then asterChain, user, nonce) and the EIP-712 data the wallet signs. */
   function userRequest(action, params, { user, network, at } = {}) {
     const all = { ...params, asterChain: net(network).asterChain, user: String(user).toLowerCase(), nonce: at || nonce() };
-    for (const [k, v] of Object.entries(all)) if (!SAFE.test(k) || !SAFE.test(String(v))) throw new Error(`Aster: "${k}" holds characters that can't be sent as they are`);
+    for (const [k, v] of Object.entries(all)) if (!SAFE_KEY.test(k) || !SAFE.test(String(v))) throw new Error(`Aster: "${k}" holds characters that can't be sent as they are`);
     const typed = {
       domain: { name: 'AsterSignTransaction', version: '1', chainId: USER_CHAIN_ID, verifyingContract: ZERO },
       types: { [action]: Object.entries(all).map(([k, v]) => ({ name: cap(k), type: typeOf(v) })) },
@@ -116,13 +120,14 @@
   /* ── the account changes RektBull asks a wallet to sign ── */
 
   /** A trading key that can trade perps and nothing else: no spot, never withdraw, no IP list (the browser's address changes). */
-  const approveAgentParams = ({ agentAddress, expired, name = AGENT_NAME }) => ({
-    agentName: name, agentAddress: String(agentAddress).toLowerCase(), ipWhitelist: '', expired: Number(expired),
+  const approveAgentParams = ({ agentAddress, expired, name = AGENT_NAME, ipWhitelist = '' }) => ({
+    agentName: name, agentAddress: String(agentAddress).toLowerCase(), ipWhitelist: String(ipWhitelist), expired: Number(expired),
     canSpotTrade: false, canPerpTrade: true, canWithdraw: false,
   });
   const approveBuilderParams = ({ builder, maxFeeRate, builderName = 'RektBull' }) => ({ builder: String(builder).toLowerCase(), maxFeeRate: String(maxFeeRate), builderName });
   const delAgentParams = ({ agentAddress }) => ({ agentAddress: String(agentAddress).toLowerCase() });
   const delBuilderParams = ({ builder }) => ({ builder: String(builder).toLowerCase() });
+  const updateBuilderParams = ({ builder, maxFeeRate }) => ({ builder: String(builder).toLowerCase(), maxFeeRate: String(maxFeeRate) });
 
   /* ── numbers as Aster takes them ── */
 
@@ -138,8 +143,8 @@
   }
 
   return {
-    NETWORKS, USER_CHAIN_ID, AGENT_NAME, MAX_AGENT_DAYS, MAX_BUILDER_FEE_RATE, ZERO,
+    NETWORKS, USER_CHAIN_ID, AGENT_NAME, AUTO_AGENT_NAME, MAX_AUTO_DAYS, MAX_AGENT_DAYS, MAX_BUILDER_FEE_RATE, ZERO,
     nonce, query, agentRequest, agentTypedData, signAgent, userRequest, forWallet, userBody, recoverUser,
-    approveAgentParams, approveBuilderParams, delAgentParams, delBuilderParams, toStep, decimalsOf,
+    approveAgentParams, approveBuilderParams, updateBuilderParams, delAgentParams, delBuilderParams, toStep, decimalsOf,
   };
 });

@@ -176,6 +176,23 @@ const env = {
   asterBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_BUILDER_ADDRESS || '') ? process.env.ASTER_BUILDER_ADDRESS.toLowerCase() : '',
   asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.0001',
 
+  // Automatic and copy trading on Aster (src/aster/auto.js; the owner's exception of 30 November 2026, CLAUDE.md).
+  // RektBull's own Aster key: its PUBLIC address, and its key in Cloud KMS (a throwaway DEV key on Aster's test network
+  // only). The key is approved only locked to the trade service's own outbound IPs (ASTER_AGENT_IP_WHITELIST,
+  // comma-separated IPv4 addresses or ranges): automatic trading stays off until that's set.
+  asterAutoEnabled: process.env.ASTER_AUTO_ENABLED === 'true',
+  asterAgentAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_AGENT_ADDRESS || '') ? process.env.ASTER_AGENT_ADDRESS.toLowerCase() : '',
+  kmsAsterAgentKeyVersion: process.env.KMS_ASTER_AGENT_KEY_VERSION || '',
+  devAsterAgentKey: process.env.DEV_ASTER_AGENT_KEY || '',
+  asterAgentIpWhitelist: /^(\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)(,\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)*$/.test(process.env.ASTER_AGENT_IP_WHITELIST || '') ? process.env.ASTER_AGENT_IP_WHITELIST : '',
+  // The fees on trades RektBull decides (the owner's call: the same as Hyperliquid's): 0.05% to open, 0.10% to close at a
+  // profit, nothing at a loss. Aster's cap is 0.1%.
+  asterAutoFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_AUTO_FEE_RATE || '') && Number(process.env.ASTER_AUTO_FEE_RATE) <= 0.001 ? process.env.ASTER_AUTO_FEE_RATE : '0.0005',
+  asterAutoProfitCloseFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_AUTO_PROFIT_CLOSE_FEE_RATE || '') && Number(process.env.ASTER_AUTO_PROFIT_CLOSE_FEE_RATE) <= 0.001 ? process.env.ASTER_AUTO_PROFIT_CLOSE_FEE_RATE : '0.001',
+  asterAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.ASTER_AUTO_MAX_LEVERAGE, 10))),
+  asterAutoPriceBandBps: Math.min(500, Math.max(5, int(process.env.ASTER_AUTO_PRICE_BAND_BPS, 50))),
+  asterAutoMinDayVolumeUsd: int(process.env.ASTER_AUTO_MIN_DAY_VOLUME_USD, 5000000),
+
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',
   hlNetwork: process.env.HL_NETWORK === 'testnet' ? 'testnet' : 'mainnet',

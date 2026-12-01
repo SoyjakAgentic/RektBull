@@ -27,6 +27,9 @@
  * Every copy carries the follower's own stop-loss, so it's protected even if
  * the trader's close is missed or comes late.
  *
+ * Onto Aster (aster/copy.js): a follow with venue 'aster' copies the same Hyperliquid trader into the user's own Aster
+ * account, through Aster automatic trading (the owner's exception of 30 November 2026), with the same rules.
+ *
  * How the trader is watched: their positions from Hyperliquid's info API
  * (clearinghouseState, weight 2), every HL_COPY_POLL_MS. Hyperliquid's
  * WebSocket allows only 10 users per IP, so it isn't used. A read that fails
@@ -55,13 +58,16 @@ const no = (m, status, code, extra) => { throw new CopyRefused(m, status, code, 
 const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const pct = x => Math.round(x * 10000) / 100;
 
-function whyOff() {
-  return auto.whyOff() || (env.hlCopyEnabled ? null : 'Copy trading isn\'t switched on yet (HL_COPY_ENABLED).');
+/** Why copying into a venue is off (null when on): Hyperliquid's automatic trading, or Aster's. */
+function whyOff(venue = 'hyperliquid') {
+  const v = venue === 'aster' ? require('../aster/auto').whyOff() : auto.whyOff();
+  return v || (env.hlCopyEnabled ? null : 'Copy trading isn\'t switched on yet (HL_COPY_ENABLED).');
 }
+const venueOf = v => (v === 'aster' ? 'aster' : 'hyperliquid');
 
-function status() {
-  const off = whyOff();
-  const a = auto.status();
+function status(venue = 'hyperliquid') {
+  const off = whyOff(venue);
+  const a = venue === 'aster' ? require('../aster/auto').status() : auto.status();
   return {
     enabled: !off, why_off: off, max_follows: MAX_FOLLOWS,
     poll_seconds: env.hlCopyPollMs / 1000, max_drift_pct: env.hlCopyMaxDriftBps / 100,
@@ -69,7 +75,7 @@ function status() {
     copies: 'A new position the trader opens (or a flip to the other side), at your trade size and up to your leverage cap, with your stop-loss; and its close, when the trader closes.',
     doesnt_copy: 'Adds and partial reductions, positions the trader held before you started, anything in a market where you hold a position copying didn\'t open, and an open once the price has moved past the limit since the trader\'s entry.',
     delay: `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
-    enforced_by_hyperliquid: a.enforced_by_hyperliquid,
+    ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' } : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
     enforced_by_rektbull: `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`,
     most_you_can_lose: a.most_you_can_lose,
     not_advice: 'RektBull doesn\'t vet traders: any address can be copied. Past results don\'t predict future ones.',
@@ -77,14 +83,14 @@ function status() {
 }
 
 const presentFollow = f => f && ({
-  id: f.id, leader: f.leader, trade_usd: Number(f.trade_usd), max_leverage: f.max_leverage,
+  id: f.id, leader: f.leader, venue: f.venue || 'hyperliquid', trade_usd: Number(f.trade_usd), max_leverage: f.max_leverage,
   stop_loss_pct: Number(f.stop_loss_pct), take_profit_pct: f.take_profit_pct === null ? null : Number(f.take_profit_pct),
   status: f.status, stop_reason: f.stop_reason, created_at: f.created_at, stopped_at: f.stopped_at,
 });
 const presentTrade = t => ({
   id: t.id, follow_id: t.follow_id, leader: t.leader, coin: t.coin, side: t.side,
   leader_entry_px: t.leader_entry_px === null ? null : Number(t.leader_entry_px), status: t.status, reason: t.reason,
-  open_intent: t.open_intent, close_intent: t.close_intent, created_at: t.created_at, closed_at: t.closed_at,
+  open_intent: t.open_intent || t.aster_open_intent || null, close_intent: t.close_intent || t.aster_close_intent || null, created_at: t.created_at, closed_at: t.closed_at,
 });
 
 /* ── reading traders ── */
@@ -156,16 +162,29 @@ async function saveSnapshot(c, leader, positions) {
  * before anything is written (the route's region check).
  */
 async function follow(account, body, { before } = {}) {
-  const off = whyOff();
+  const venue = venueOf(body.venue);
+  const off = whyOff(venue);
   if (off) no(off, 503, 'not_enabled');
-  const g = await auto.activeGrant(account.id);
-  if (!g) no('Copy trading runs on automatic trading: approve RektBull\'s agent, with your limits, in the Automatic trading section first.', 409, 'no_grant');
+  const asterAuto = venue === 'aster' ? require('../aster/auto') : null;
+  const g = asterAuto ? await asterAuto.activeGrant(account.id) : await auto.activeGrant(account.id);
+  if (!g) no(`Copy trading runs on automatic trading: approve RektBull's ${asterAuto ? 'Aster key' : 'agent'}, with your limits, in the Automatic trading section first.`, 409, 'no_grant');
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
-  if (leader === env.hlAgentAddress || leader === relay.builder()?.b) no('That address is RektBull\'s own.', 400, 'bad_request');
+  if (leader === env.hlAgentAddress || leader === relay.builder()?.b || leader === env.asterAgentAddress) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
-  if (relay.builder()) {
+  if (asterAuto && require('../aster/relay').builder()) {
+    // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).
+    const r = require('../aster/relay').decidedRates();
+    let approved = 0;
+    try { approved = await asterAuto.approvedRate(account.wallet, 'follow'); } catch (err) {
+      no(`What's approved on your Aster account couldn't be read (${err.message}), so copying can't start yet.`, 503, 'aster_unavailable');
+    }
+    if (approved < Number(r.profitClose)) {
+      no(`Copies are trades RektBull decides, so they carry its fees on those: ${Number(r.open) * 100}% to open, ${Number(r.profitClose) * 100}% to close at a profit, nothing at a loss. Approve them on your Aster account first (at most ${Number(r.profitClose) * 100}% of a fill).`,
+        409, 'fee_not_approved', { fee: { builder: require('../aster/relay').builder().address, rate: r.profitClose } });
+    }
+  } else if (!asterAuto && relay.builder()) {
     const ap = await markets.approvals(account.wallet, { ms: 0 });
     if (!ap.builder_fee?.auto_approved) {
       const r = relay.decidedRates();
@@ -173,8 +192,8 @@ async function follow(account, body, { before } = {}) {
         409, 'fee_not_approved', { fee: { builder: relay.builder().b, tenths_bps: r.profitClose, rate: H.feeRate(r.profitClose) } });
     }
   }
-  const { rows: mine } = await db.query(`SELECT leader FROM hl_copy_follows WHERE account_id = $1 AND status = 'active'`, [account.id]);
-  if (mine.some(f => f.leader === leader)) no('You already copy this trader.', 409, 'already_following');
+  const { rows: mine } = await db.query(`SELECT leader, venue FROM hl_copy_follows WHERE account_id = $1 AND status = 'active'`, [account.id]);
+  if (mine.some(f => f.leader === leader && f.venue === venue)) no(`You already copy this trader${venue === 'aster' ? ' onto Aster' : ''}.`, 409, 'already_following');
   if (mine.length >= MAX_FOLLOWS) no(`You can copy up to ${MAX_FOLLOWS} traders at once. Stop one first.`, 409, 'too_many_follows');
   const { rows: watched } = await db.query(`SELECT DISTINCT leader FROM hl_copy_follows WHERE status = 'active'`);
   if (!watched.some(w => w.leader === leader) && watched.length >= env.hlCopyMaxLeaders) {
@@ -191,9 +210,9 @@ async function follow(account, body, { before } = {}) {
     const { rows: [known] } = await c.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
     if (fresh || !known.read_at) await saveSnapshot(c, leader, now);
     const { rows } = await c.query(
-      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp],
+      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue],
     );
     return rows[0];
   });
@@ -213,6 +232,7 @@ async function stop(account, id, { close = false } = {}) {
     ({ rows: [row] } = await db.query(`UPDATE hl_copy_follows SET status = 'stopped', stop_reason = 'Stopped by you.', stopped_at = now() WHERE id = $1 RETURNING *`, [id]));
   }
   const closes = [];
+  if (close && f.venue === 'aster') return { follow: presentFollow(row), closes: await require('../aster/copy').closeAll(account, f) };
   if (close) {
     const { rows: open } = await db.query(`SELECT * FROM hl_copy_trades WHERE follow_id = $1 AND status = 'open'`, [id]);
     for (const t of open) {
@@ -320,9 +340,10 @@ async function watch(leader) {
       const { rows: follows } = await db.query(
         `SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.leader = $1 AND f.status = 'active' ORDER BY f.created_at`, [leader]);
       for (const f of follows) {
-        // Closes first, so a flip closes the old side before the new one opens.
-        for (const p of closed) await copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
-        for (const p of opened) await copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+        // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
+        const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
+        for (const p of closed) await into.copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
+        for (const p of opened) await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
       }
       logger.info('copied a trader', { leader, opened: opened.map(p => p.coin), closed: closed.map(p => p.coin), follows: follows.length });
     }
@@ -334,7 +355,7 @@ async function watch(leader) {
 
 /** One pass: end copies whose automatic trading ended, then read the traders that are due. Run before auto.tick(). */
 async function tick() {
-  if (whyOff()) return;
+  if (whyOff('hyperliquid') && whyOff('aster')) return;
   const client = await db.getPool().connect();
   try {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
@@ -342,7 +363,10 @@ async function tick() {
     try {
       await db.query(
         `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval ended.'
-         WHERE f.status = 'active' AND NOT EXISTS (SELECT 1 FROM hl_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
+         WHERE f.status = 'active' AND f.venue = 'hyperliquid' AND NOT EXISTS (SELECT 1 FROM hl_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
+      await db.query(
+        `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval on Aster ended.'
+         WHERE f.status = 'active' AND f.venue = 'aster' AND NOT EXISTS (SELECT 1 FROM aster_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
       const { rows } = await db.query(
         `SELECT DISTINCT ON (f.leader) f.leader, l.checked_at FROM hl_copy_follows f JOIN hl_copy_leaders l ON l.leader = f.leader
          WHERE f.status = 'active' AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1))`,
@@ -357,12 +381,13 @@ async function tick() {
   }
 }
 
-async function overview(account) {
+async function overview(account, { venue = 'hyperliquid' } = {}) {
+  const v = venueOf(venue);
   const [{ rows: follows }, { rows: trades }] = await Promise.all([
-    db.query(`SELECT * FROM hl_copy_follows WHERE account_id = $1 ORDER BY status = 'active' DESC, created_at DESC LIMIT 20`, [account.id]),
-    db.query(`SELECT t.*, f.leader FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id WHERE f.account_id = $1 ORDER BY t.created_at DESC LIMIT 50`, [account.id]),
+    db.query(`SELECT * FROM hl_copy_follows WHERE account_id = $1 AND venue = $2 ORDER BY status = 'active' DESC, created_at DESC LIMIT 20`, [account.id, v]),
+    db.query(`SELECT t.*, f.leader FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id WHERE f.account_id = $1 AND f.venue = $2 ORDER BY t.created_at DESC LIMIT 50`, [account.id, v]),
   ]);
-  return { ...status(), follows: follows.map(presentFollow), trades: trades.map(presentTrade) };
+  return { ...status(v), follows: follows.map(presentFollow), trades: trades.map(presentTrade) };
 }
 
 module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview };

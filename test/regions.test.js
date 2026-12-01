@@ -85,7 +85,7 @@ test('the admin\'s list: country and region codes, de-duplicated and sorted', ()
   try {
     const list = withSettings({}, () => regions.adminList(req()));
     assert.match(list.note, /blocked for everyone/, 'the panel warns when no country header is set');
-    assert.deepEqual(list.venues.map(v => v.id), ['hyperliquid', 'hyperliquid_auto', 'aster', 'polymarket', 'polymarket_auto', 'telegram']);
+    assert.deepEqual(list.venues.map(v => v.id), ['hyperliquid', 'hyperliquid_auto', 'aster', 'aster_auto', 'polymarket', 'polymarket_auto', 'telegram']);
     assert.deepEqual(list.venues.find(v => v.id === 'polymarket_auto').venue_list, regions.DEFAULTS.polymarket.countries, 'automatic: the venue\'s own list by default');
     assert.match(list.venues.find(v => v.id === 'hyperliquid_auto').note, /only check/);
     assert.deepEqual([list.venues.find(v => v.id === 'telegram').countries, list.venues.find(v => v.id === 'telegram').default_label], [[], 'no blocks']);

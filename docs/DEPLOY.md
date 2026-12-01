@@ -165,3 +165,29 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (digest and purpose), so any KMS signature without a matching row is an alarm.
 - Emergency stop: remove `rektbull-trade`'s binding on `session-key`. Automatic
   trading stops at once; no user funds are at risk either way.
+- The same for each venue key: `hl-agent` (Hyperliquid), `polymarket-session` (Polymarket) and **`aster-agent`**
+  (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
+  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`.
+
+## A fixed outbound address for the trade service
+
+Aster accepts RektBull's key only from the trade service's own addresses (the owner's condition, docs/ASTER.md). Cloud
+Run sends from a shared pool of addresses by default, so the trade service goes out through Cloud NAT with a reserved
+address (Google's way: Direct VPC egress, all traffic). About $5 a month: the address $0.005 an hour, the NAT gateway
+$0.0014 an hour for the one instance, and $0.045 per GB through it (cloud.google.com/vpc/network-pricing, read
+1 December 2026).
+
+```bash
+REGION=us-central1
+gcloud compute networks create rektbull-vpc --subnet-mode=custom
+gcloud compute networks subnets create rektbull-trade --network=rektbull-vpc --region=$REGION --range=10.8.0.0/26 --enable-private-ip-google-access
+gcloud compute addresses create rektbull-trade-egress --region=$REGION
+gcloud compute routers create rektbull-router --network=rektbull-vpc --region=$REGION
+gcloud compute routers nats create rektbull-nat --router=rektbull-router --region=$REGION \
+  --nat-custom-subnet-ip-ranges=rektbull-trade --nat-external-ip-pool=rektbull-trade-egress
+gcloud compute addresses describe rektbull-trade-egress --region=$REGION --format='value(address)'   # -> ASTER_AGENT_IP_WHITELIST
+```
+
+Then deploy the trade service with `_TRADE_NETWORK=rektbull-vpc` and `_TRADE_SUBNET=rektbull-trade`
+(`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic`). Private Google Access on the subnet
+keeps KMS and the other Google APIs reachable. Check: from the trade service, Aster sees the reserved address.
