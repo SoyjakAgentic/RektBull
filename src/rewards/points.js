@@ -45,6 +45,7 @@ const SOURCES = {
   solana_order_fill: 'Order fill fee (Solana)',
   budget_trade: 'Budget trade fee (BNB Chain, Base)',
   crosschain: 'Cross-chain swap fee',
+  cow_swap: 'CoW Swap fee (partner fee, after CoW DAO\'s share)',
   pass: 'Subscription bought with points',
   ai_topup: 'Safety Pro AI top-up bought with points',
 };

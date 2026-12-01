@@ -43,6 +43,8 @@ const KNOWN = {
   jupiter: { what: 'Solana swap quotes', keys: ['JUPITER_API_KEY'], fallback: 'None' },
   relay: { what: 'Cross-chain swaps (first choice), their status, RektBull\'s fee balance at Relay', keys: ['RELAY_API_KEY'], fallback: 'LI.FI, from EVM chains' },
   lifi: { what: 'Cross-chain swaps (when Relay can\'t quote, or gives less), their status', keys: ['LIFI_API_KEY'], fallback: 'Relay' },
+  cow: { what: 'CoW Swap: quotes, placing the orders users sign, their status and cancels', keys: [], fallback: 'The Trade card\'s own swap (0x)',
+    test: () => usage.track('cow', () => axios.get(`${require('../config/env').cowApiUrl}/mainnet/api/v1/version`, { timeout: 10000 })) },
   hyperliquid: { what: 'Perps: markets, positions and orders (Hyperliquid\'s info API)', keys: [], fallback: 'None: the Perps page says what couldn\'t be read',
     test: () => require('../providers/hyperliquid').info({ type: 'allMids' }) },
   aster: { what: 'Aster perps: markets, mark prices and funding (Aster\'s futures API)', keys: [], fallback: 'None: the Aster page says what couldn\'t be read',

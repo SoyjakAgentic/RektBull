@@ -68,6 +68,8 @@ async function main() {
     job('alerts', 5 * 1000, () => require('./alerts/dispatch').tick());
     // Cross-chain swaps on their way: their status from Relay or LI.FI, every 30 seconds (the fee counts once one succeeds).
     job('crosschain', 30 * 1000, () => require('./trade/crosschain').refreshOpen());
+    // CoW Swap orders waiting for a solver: their status from CoW's order book, every 15 seconds (a fill counts the fee).
+    job('cow', 15 * 1000, () => require('./trade/cow').refreshOpen());
     job('background_runs', 5 * 1000, () => require('./payments/backgroundRuns').tick()); // paid runs that take minutes (the contract audit)
     logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
   }

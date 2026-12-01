@@ -47,6 +47,28 @@ async function settleSolana(row, seen) {
   await record(row, amount > 0n ? amount : 0n);
 }
 
+/**
+ * A confirmed trade's effect on the position (in a transaction's client `c`): a buy adds the tokens and what they cost,
+ * a sale shrinks both in proportion. Shared with CoW Swap orders (trade/cow.js).
+ */
+async function adjust(c, { accountId, chain, token, side, amount, costUsd }) {
+  if (side === 'buy') {
+    await c.query(
+      `INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (account_id, chain, token) DO UPDATE SET amount_raw = positions.amount_raw + $4, cost_usd = positions.cost_usd + $5, updated_at = now()`,
+      [accountId, chain, token, amount.toString(), costUsd],
+    );
+  } else {
+    await c.query(
+      `UPDATE positions SET
+         cost_usd = CASE WHEN amount_raw <= $4 THEN 0 ELSE cost_usd * (amount_raw - $4) / amount_raw END,
+         amount_raw = GREATEST(amount_raw - $4, 0), updated_at = now()
+       WHERE account_id = $1 AND chain = $2 AND token = $3`,
+      [accountId, chain, token, amount.toString()],
+    );
+  }
+}
+
 /** Records what a confirmed trade moved: a buy adds to the position, a sale shrinks it. */
 async function record(row, amount) {
   if (amount === 0n) {
@@ -54,22 +76,7 @@ async function record(row, amount) {
     return;
   }
   await db.tx(async c => {
-    if (row.side === 'buy') {
-      await c.query(
-        `INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (account_id, chain, token) DO UPDATE SET amount_raw = positions.amount_raw + $4, cost_usd = positions.cost_usd + $5, updated_at = now()`,
-        [row.account_id, row.chain, row.token, amount.toString(), Number(row.amount_usd)],
-      );
-    } else {
-      // A sale shrinks the position, and its cost, in proportion.
-      await c.query(
-        `UPDATE positions SET
-           cost_usd = CASE WHEN amount_raw <= $4 THEN 0 ELSE cost_usd * (amount_raw - $4) / amount_raw END,
-           amount_raw = GREATEST(amount_raw - $4, 0), updated_at = now()
-         WHERE account_id = $1 AND chain = $2 AND token = $3`,
-        [row.account_id, row.chain, row.token, amount.toString()],
-      );
-    }
+    await adjust(c, { accountId: row.account_id, chain: row.chain, token: row.token, side: row.side, amount, costUsd: Number(row.amount_usd) });
     await c.query(`UPDATE trade_proposals SET status = 'confirmed', finished_at = now() WHERE id = $1`, [row.id]);
   });
   logger.info('trade confirmed', { proposal: row.id, side: row.side, chain: row.chain });
@@ -99,4 +106,4 @@ async function list(accountId) {
   return rows.map(r => ({ chain: r.chain, token: r.token, amount_raw: r.amount_raw, cost_usd: Number(r.cost_usd), updated_at: r.updated_at }));
 }
 
-module.exports = { tick, settle, settleSolana, moved, list };
+module.exports = { tick, settle, settleSolana, moved, list, adjust };
