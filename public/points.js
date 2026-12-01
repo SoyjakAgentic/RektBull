@@ -31,6 +31,7 @@
     $('how').textContent = `${info.rebate_pct}% of the trading fees you pay RektBull comes back to you as RektBull Points, at $${info.point_usd} a point: swaps you sign or automate, Hyperliquid perps, Polymarket trading fees and the Polymarket profit share. Spend them on subscriptions. At most ${num(info.cap, 0)} points will ever be issued.`;
     if (!RB.signedIn()) return subs(info.subscriptions);
     const p = await api('GET', '/v1/points');
+    $('how').textContent = p.how; // a referred user's own rate, with their cash back
     $('balance').replaceChildren(
       el('div', { class: 'tile' }, el('span', { class: 'small muted' }, 'Balance'), el('h3', {}, `${num(p.balance)} points`)),
       el('div', { class: 'tile' }, el('span', { class: 'small muted' }, 'Worth in subscriptions'), el('h3', {}, usd(p.value_usd))));

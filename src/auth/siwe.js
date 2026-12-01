@@ -93,6 +93,7 @@ const challengeError = msg => Object.assign(new Error(msg), { status: 400 });
 const KINDS = ['evm', 'solana'];
 /** The account's column for a kind of wallet. */
 const COLUMN = { evm: 'wallet', solana: 'solana_wallet' };
+const LINKED = { evm: 'wallet_linked_at', solana: 'solana_linked_at' };
 
 /**
  * A message to sign: to sign in (no linkAccountId) or to link this wallet to
@@ -154,7 +155,7 @@ async function verifyChallenge({ challengeId, signature: sig }) {
     const ch = await useChallenge(c, challengeId, null, sig);
     const col = COLUMN[ch.kind];
     const { rows: [account] } = await c.query(
-      `INSERT INTO accounts (${col}) VALUES ($1) ON CONFLICT (${col}) DO UPDATE SET ${col} = EXCLUDED.${col} RETURNING id, wallet, solana_wallet`,
+      `INSERT INTO accounts (${col}, ${LINKED[ch.kind]}) VALUES ($1, now()) ON CONFLICT (${col}) DO UPDATE SET ${col} = EXCLUDED.${col} RETURNING id, wallet, solana_wallet`,
       [ch.wallet],
     );
     // Blocking either of an account's wallets blocks the account.
@@ -180,7 +181,8 @@ async function linkWallet({ accountId, challengeId, signature: sig }) {
     const { rows: other } = await c.query(`SELECT id FROM accounts WHERE ${col} = $1`, [ch.wallet]);
     if (other.length) throw Object.assign(new Error(`That wallet already has its own RektBull account. Sign in with it to use that account; accounts aren't merged.`), { status: 409, code: 'wallet_has_account' });
     if (await blocked({ [col]: ch.wallet })) throw Object.assign(new Error('This wallet can\'t be used on RektBull.'), { status: 403 });
-    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2 WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId, ch.wallet]);
+    // When it was linked: a wallet linked in the last REFERRAL_NEW_WALLET_HOURS can't receive a referral withdrawal.
+    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${LINKED[ch.kind]} = now() WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId, ch.wallet]);
     return { token: issueToken(account), account: present(account) };
   });
 }

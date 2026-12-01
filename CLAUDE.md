@@ -40,7 +40,9 @@
   only on a fill and paid out weekly in WETH on Ethereum (CoW DAO keeps 25%); the order pays only the user's own wallet,
   and the only approval is to CoW's vault relayer, for exactly what's sold. RektBull Points (docs/POINTS.md),
   a rebate of trading fees capped at 1,000,000,000 points, can buy prepaid
-  passes. No recurring pulls and no token approvals asked of users for billing.
+  passes. Referrals (docs/REFERRALS.md): for 12 months after a sign-up, of each fee RektBull earns
+  from the referred user, the referrer gets 30% in cash and 10% in Points and the referred user 10% in cash and 20% in
+  Points (instead of the usual rebate); one level only; never more than the fee RektBull earned. No recurring pulls and no token approvals asked of users for billing.
 - **Never hold user funds or user keys.** Agents may prepare transactions; the
   user signs. Deposit addresses derive from `CRYPTO_DEPOSIT_XPUB` (public); the
   server must never receive an xprv or mnemonic.
@@ -76,6 +78,14 @@
   (`relay.check`, `{ auto: true }`): no transfer or withdrawal is ever signed. Copy trading onto Aster
   (`src/aster/auto.js` with `src/aster/copy.js`) copies Hyperliquid traders (Aster doesn't publish other traders'
   activity), with the same approval and limits.
+  **Referral payouts, approved by the owner (1 December 2026)** (docs/REFERRALS.md). RektBull's payout wallets are KMS
+  keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
+  (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is
+  that float. They send only a withdrawal the receiving wallet signed itself, to the account's own linked wallet (linked
+  for 48 hours), within what the account earned after a 24-hour hold, within the per-account and all-accounts daily
+  limits, and held for the owner's review over the review threshold. Each payout is signed and recorded before it's
+  broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
+  account and release or refuse a held withdrawal, never send or name a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

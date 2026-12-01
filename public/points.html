@@ -25,6 +25,38 @@
       <p id="supply" class="small muted"></p>
     </section>
 
+    <section class="card" id="ref-card">
+      <h2>Refer friends <span class="tag">cash + points</span></h2>
+      <p id="ref-terms" class="small muted"></p>
+      <div id="ref-signedout"><p class="muted">Sign in (the button at the top right) to get your referral link.</p></div>
+      <div id="ref-body" hidden>
+        <div class="row">
+          <input id="ref-link" readonly aria-label="Your referral link" style="flex:1;min-width:0">
+          <button id="ref-copy" class="btn">Copy link</button>
+        </div>
+        <div id="ref-custom" class="row small" hidden>
+          <label class="inline">Choose your own code (once): <input id="ref-code" placeholder="yourname" maxlength="24" autocomplete="off" spellcheck="false" style="width:12em"></label>
+          <button id="ref-code-save" class="btn small">Save</button>
+        </div>
+        <p id="ref-by" class="msg ok" hidden></p>
+        <div id="ref-stats" class="tiles"></div>
+        <h3>Your referral cash</h3>
+        <div id="ref-balance" class="tiles"></div>
+        <div class="grid" id="ref-withdraw">
+          <label>Withdraw as
+            <select id="ref-asset" aria-label="Asset to withdraw"></select>
+          </label>
+          <label>Amount (USD)
+            <input id="ref-amount" type="number" min="1" step="0.01" placeholder="all of it">
+          </label>
+        </div>
+        <p id="ref-withdraw-note" class="small muted"></p>
+        <div class="row"><!--svc-inline:referral_payouts--><button id="ref-go" class="primary">Withdraw</button><!--/svc-inline:referral_payouts--></div>
+        <p id="ref-msg" class="msg" style="overflow-wrap:anywhere"></p>
+        <div id="ref-history"></div>
+      </div>
+    </section>
+
     <section class="card" id="spend-card">
       <h2>Spend them on a subscription</h2>
       <div class="tablewrap"><table class="rank"><thead><tr><th>Subscription</th><th class="num">Price</th><th class="num">Points</th><th></th></tr></thead><tbody id="subs"></tbody></table></div>
@@ -40,5 +72,6 @@
   <!--#footer:RektBull Points are a rebate of trading fees, spendable on subscriptions. Not financial advice.-->
   <script src="/common.js"></script>
   <script src="/points.js"></script>
+  <script src="/referrals.js"></script>
 </body>
 </html>
