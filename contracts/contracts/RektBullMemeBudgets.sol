@@ -118,7 +118,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     uint256 public constant MIN_PERIOD = 1 hours;
     uint256 public constant MAX_PERIOD = 7 days;
     /// @notice How long after its budget ends a position may still be sold by the executor (its exit rule), unless the
-    ///         owner ends it sooner (endPosition). After that only the owner moves the coins (second AI audit L-1).
+    ///         owner ends it sooner (endPosition). After that only the owner moves the coins (third AI audit L-1).
     uint256 public constant SELL_GRACE = 30 days;
     /// @notice The highest market-cap ceiling a budget may set: the ceiling check multiplies it by what was delivered.
     uint256 public constant MAX_MCAP = type(uint128).max;
@@ -240,6 +240,8 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         uint256 cost, uint256 floor
     );
     event PositionWithdrawn(address indexed owner, address indexed token, uint256 amount);
+    /// @notice A position ended without its coins moving: by its owner (endPosition), or when it gave way to a new
+    ///         budget's buy (past its selling time, or its budget cancelled). The coins stay in the hold.
     event PositionEnded(address indexed owner, address indexed token);
 
     error BadConfig();
@@ -413,9 +415,10 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         if (p.budgetId != 0) {
             _sync(p, heldBefore);
             // Emptied straight from the hold, past its selling time, or its budget cancelled: the position is gone, and any of the owner's
-            // budgets may buy the coin (second AI audit I-1). Coins left in the hold stay the owner's to withdraw.
+            // budgets may buy the coin (third AI audit I-1). Coins left in the hold stay the owner's to withdraw.
             if (p.amount == 0 || block.timestamp > p.sellUntil || budgets[p.budgetId].owner == address(0)) {
                 delete positions[owner][token];
+                emit PositionEnded(owner, token); // its coins stay in the hold, outside any position (re-review, RR-1)
             }
         }
         bool fresh = p.budgetId == 0;
@@ -608,7 +611,7 @@ contract RektBullMemeBudgets is ReentrancyGuard {
 
     /// @dev A Clanker coin's own v4 pool with WETH: Clanker's factory lists the coin, through a hook reviewed at
     ///      deployment, and the hook records Clanker's locker for this very pool, so it is the pool Clanker's factory
-    ///      made, never one anyone opened on the hook at their own price (second AI audit M-2).
+    ///      made, never one anyone opened on the hook at their own price (third AI audit M-2).
     function _clankerKey(address token) internal view returns (IPoolManagerB.PoolKey memory key) {
         (address listed, address hook, address locker) = IClankerFactory(CLANKER_FACTORY).deploymentInfoForToken(token);
         if (listed != token || !isClankerHook[hook] || locker == address(0)) revert CoinNotAllowed();

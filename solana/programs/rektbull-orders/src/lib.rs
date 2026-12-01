@@ -155,6 +155,9 @@ pub struct Swapped {
     /// What the owner paid, the fee included, when the input is a base asset (wrapped SOL, USDC, USDT): what the venue
     /// used plus the fee. Zero when the input isn't one.
     pub paid: u64,
+    /// What transit's input account held before the swap (anyone can send to it), returned to the source with the
+    /// unused input.
+    pub in_entry: u64,
 }
 
 /// The accounts a swap uses, from a fill (Fill), a budget's buy (BudgetBuy) or a budget's sale (BudgetSell).
@@ -242,6 +245,10 @@ fn swap<'a, 'info>(
     let transit_bump = [a.transit_bump];
     let transit_seeds: &[&[u8]] = &[TRANSIT_SEED, owner_key.as_ref(), &transit_bump];
 
+    // What transit's input account already holds (anyone can send to it). It goes to the source with the unused input
+    // at the end, like everything left there; a budget sale counts it so it can't hide what was sold (third AI audit
+    // re-review, N-1).
+    let in_entry = if unwrap_in { 0 } else { a.transit_in.amount };
     // What has reached the owner so far: measured again at the end.
     let owner_lamports_before = a.owner.lamports();
     let owner_out_before = match a.owner_out {
@@ -269,7 +276,7 @@ fn swap<'a, 'info>(
         require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
     }
     // What transit's account for the output already holds (anyone can send to it): never forwarded or counted, so only
-    // what the exchange pays in reaches the owner and meets the minimum and the ceiling (second AI audit, F-2). It
+    // what the exchange pays in reaches the owner and meets the minimum and the ceiling (third AI audit, F-2). It
     // stays in the account, which then isn't closed; nobody can block a fill or an exit by sending to it.
     let out_before = match a.transit_out {
         Some(acc) if !output_native => acc.amount,
@@ -380,6 +387,7 @@ fn swap<'a, 'info>(
     }
 
     // 4. The output to the owner (less the fee on the output side), and unused input back.
+    let mut forwarded: u64 = u64::MAX;
     if output_native {
         if let Some(transit_out) = a.transit_out {
             // Unwrap: close transit's wrapped-SOL account into transit. Its rent goes back to the executor
@@ -433,6 +441,7 @@ fn swap<'a, 'info>(
             }
             out -= fee;
         }
+        forwarded = out;
         if out > 0 {
             token_interface::transfer_checked(
                 CpiContext::new_with_signer(
@@ -457,14 +466,15 @@ fn swap<'a, 'info>(
         // Unused token input goes back to the account it came from.
         let mut t_in = a.transit_in.clone();
         t_in.reload()?;
-        if t_in.amount > 0 {
+        let back = t_in.amount;
+        if back > 0 {
             token_interface::transfer_checked(
                 CpiContext::new_with_signer(
                     a.input_token_program.to_account_info(),
                     TransferChecked { from: a.transit_in.to_account_info(), mint: a.input_mint.to_account_info(), to: a.source.to_account_info(), authority: a.transit.to_account_info() },
                     &[transit_seeds],
                 ),
-                t_in.amount,
+                back,
                 a.input_mint.decimals,
             )?;
         }
@@ -479,12 +489,14 @@ fn swap<'a, 'info>(
     } else {
         let mut owner_out = a.owner_out.unwrap().clone();
         owner_out.reload()?;
-        owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?
+        // Never more than came through transit's output account: coins reaching the owner's account another way
+        // (in the venue call) don't count (third AI audit re-review, N-2).
+        owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?.min(forwarded)
     };
     require!(delivered >= t.minimum, OrderError::BelowLimit);
     // Transit holds nothing between transactions.
     require!(a.transit.lamports() == 0, OrderError::Leftover);
-    Ok(Swapped { fee, delivered, paid })
+    Ok(Swapped { fee, delivered, paid, in_entry })
 }
 
 // ── Budgets: automatic buys within limits the user set (docs/BUDGET_ORDERS.md) ──
@@ -759,7 +771,7 @@ pub mod rektbull_orders {
         require!(output_mint != WSOL_MINT, OrderError::BadFill);
         let supply = mint_allowed(&a.output_mint.to_account_info())?;
         // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
-        // pool anyone opened for a coin of their own (second AI audit, I-1). PumpSwap's swaps take the pool first.
+        // pool anyone opened for a coin of their own (third AI audit, I-1). PumpSwap's swaps take the pool first.
         // (pump.fun's curve trades only pump.fun's own coins.)
         if *a.venue.key == PUMP_AMM {
             let pool = ctx.remaining_accounts.first().ok_or(OrderError::VenueNotAllowed)?;
@@ -874,7 +886,14 @@ pub mod rektbull_orders {
         // What was sold: what left the hold (what the exchange didn't use came back to it).
         let mut hold_in = a.hold_in.clone();
         hold_in.reload()?;
-        let sold = held_before.checked_sub(hold_in.amount).ok_or(OrderError::Math)?;
+        // What was sold: what left the hold, plus what transit's account held before the swap, which came "back" to the
+        // hold with the unused coins. Coins parked there by anyone can't make a sale look like it sold nothing and block
+        // it (third AI audit re-review, N-1); they end up in the owner's hold, outside the position.
+        let sold = held_before
+            .checked_sub(hold_in.amount)
+            .ok_or(OrderError::Math)?
+            .checked_add(done.in_entry)
+            .ok_or(OrderError::Math)?;
         require!(sold > 0 && sold <= amount, OrderError::BadFill);
         // The exit rule: the SOL that reached the owner (after the fee) is at least what those coins cost, less
         // max_loss_bps. The cost is the position's, pro rata.
@@ -962,7 +981,7 @@ pub mod rektbull_orders {
 
 /// Closes an empty token account (transit's, or the hold's), sending its rent to `to`, when the token program allows
 /// it: a Token-2022 account holding withheld transfer fees can't be closed, and neither can one whose close authority
-/// is someone else (second AI audit, F-1: a hacked executor could otherwise make the owner's withdrawal fail), so
+/// is someone else (third AI audit, F-1: a hacked executor could otherwise make the owner's withdrawal fail), so
 /// such an account is left open rather than failing the fill, the sale or the withdrawal.
 fn close_if_empty<'info>(
     acc: &InterfaceAccount<'info, TokenAccount>,
@@ -1254,7 +1273,7 @@ pub struct BudgetBuy<'info> {
     #[account(mut, token::mint = output_mint, token::authority = transit, token::token_program = output_token_program)]
     pub transit_out: Box<InterfaceAccount<'info, TokenAccount>>,
     /// The hold's associated token account for the coin: where the coins are kept, and the only account they may go to
-    /// (second AI audit, F-1: never one the executor made and kept the close authority of).
+    /// (third AI audit, F-1: never one the executor made and kept the close authority of).
     #[account(mut, associated_token::mint = output_mint, associated_token::authority = hold, associated_token::token_program = output_token_program)]
     pub hold_out: Box<InterfaceAccount<'info, TokenAccount>>,
     pub output_token_program: Interface<'info, TokenInterface>,

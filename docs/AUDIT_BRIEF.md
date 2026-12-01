@@ -381,11 +381,30 @@ asserts the safe behaviour. No Critical or High finding. Please review each fix.
 | | F-2 (Low) Transit's whole output balance counted: one unit of a junk mint sent to transit first met the minimum and the ceiling while the exchange paid the real coins elsewhere | Only what the exchange pays in during the swap is forwarded and counted (transit's output balance at the start is left in the account). A first version required the account to be empty, but transit's accounts are anyone's to send to, so dust would have blocked fills and exits; caught here before the re-review (orders too) | f2 (three) |
 | | I-1 A coin the executor made itself passed the mint check; on PumpSwap anyone can open a pool | A budget's PumpSwap buy must go through the coin's canonical pool (`canonical_pool`: pump.fun's pool authority, index 0, with wrapped SOL), checked against a mainnet pool | i1 (both) |
 | | I-2, I-4 A hacked executor can sell at exactly the floor; a position keeps the executor it was bought with | Documented in BUDGET_ORDERS.md, for the page | — |
-| | I-3, I-5 One hold account per withdrawal; rent of a hold account to the payer | Solved by the associated-token-account rule | — |
+| | I-3, I-5 One hold account per withdrawal; rent of a hold account to the payer | I-3 solved, I-5 reduced, by the associated-token-account rule | — |
 
 Not run here: the 9 Solana tests against copies of pump.fun's and PumpSwap's mainnet accounts (they need fixtures
 that aren't committed; docs/SOLANA_ORDERS.md says how to fetch them). Everything that depends on those programs'
 own behaviour was marked unverified by the reviewer.
+
+### Re-review of the budget fixes (Fable 5.2, 2 December 2026)
+
+The same reviewer, one per area, on the fixes above. Every fix held; nothing Critical, High or Medium. Each proof was
+re-run here before anything changed; each fix has a regression test (`memeBudgetsFable2ReReview.test.js`,
+`fable2_rereview.rs`, which also keep the variants that held).
+
+| Area | Finding | What changed | Regression test |
+|---|---|---|---|
+| Solana budgets | N-1 (Low, before the fixes too) Coins parked in transit's account for a sale (anyone can send to it) came "back" to the hold, so the sale looked like it sold nothing and was refused, every time | A budget sale counts what transit's input account held at entry as sold-and-returned (`Swapped.in_entry`): the sale goes through; the parked coins end up in the owner's hold, outside the position. Orders are unchanged (transit still ends empty) | `n1_` |
+| | N-2 (Info) `delivered` was the hold's rise, whatever path the coins took | Never more than what came through transit's output account | `n2_` |
+| | N-3 (Info) The pool check assumes PumpSwap's four buy instructions all take the pool first; only `buy_exact_quote_in_v2` is exercised by the client | Accepted: PumpSwap's IDL puts `pool` first in every swap (the client's v2 builder follows it); the real-venue tests (`pumpswap_js.rs`) must be run with mainnet fixtures before deployment | — |
+| | N-4 (Info) Stale wording | Corrected (comments name this the third AI audit; I-5 is reduced, not solved: the rent of a hold account someone else opened still goes to the position's payer, about 0.002 SOL) | — |
+| Meme Budgets | RR-1 (Info) A position that gave way to a new budget ended silently | `PositionEnded` is emitted; the trade service ends its record when the contract's position belongs to another budget | RR-1 |
+| | RR-2 (Info) A budget that ended but wasn't cancelled keeps its coin from the owner's new budget for SELL_GRACE | Accepted: the way out is to cancel the ended budget or end the position; the app should cancel an ended budget when the user renews | RR-2 |
+
+Not confirmed: that a pool opened on Clanker's second listed hook (`0xd60d…68cc`) gets no locker (the reviewer's
+`initializePoolOpen` call on it reverted, so it's proven on the first hook only), and whether four.meme's manager (an
+unverified upgradeable proxy) can be made to list a coin it didn't create.
 
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new

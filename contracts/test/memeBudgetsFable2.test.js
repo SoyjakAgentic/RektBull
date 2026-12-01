@@ -1,5 +1,5 @@
 /**
- * RektBull Meme Budgets: the second AI audit's findings (Fable 5.2, 1 December 2026), as regression tests.
+ * RektBull Meme Budgets: the third AI audit's findings (Fable 5.2, 1 December 2026), as regression tests.
  *
  * Each test began as the auditor's proof of a finding (it passed while the weakness existed). With the fixes, each
  * now asserts the safe behaviour, and that the honest path still works (docs/AUDIT_BRIEF.md, section 8).
@@ -41,7 +41,7 @@ async function failsWith(promise, pattern, iface) {
 // Local proofs, on the repository's own stand-ins
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('Meme Budgets, second AI audit: regression tests on stand-ins', function () {
+describe('Meme Budgets, third AI audit: regression tests on stand-ins', function () {
   let ethers, deployer, user, executor, attacker, feeWallet, stranger;
   let WBNB, impl, fourManager, v2f, bsc, grad, pairGrad;
 
@@ -196,7 +196,7 @@ async function fork(name) {
   }
 }
 
-describe("Meme Budgets, second AI audit: M-1 on a copy of BNB Chain (four.meme's real token code and manager)", function () {
+describe("Meme Budgets, third AI audit: M-1 on a copy of BNB Chain (four.meme's real token code and manager)", function () {
   const P = { // src/trade/memeBudgetParams.js, bsc
     wrapped: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c',
     manager: '0x5c952063c7fc8610ffdb798152d69f0b9550762b',
@@ -280,7 +280,7 @@ describe("Meme Budgets, second AI audit: M-1 on a copy of BNB Chain (four.meme's
 // M-2 against Clanker's real factory and hook and Uniswap v4, on a local copy of Base
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe("Meme Budgets, second AI audit: M-2 on a copy of Base (Clanker's real hook and Uniswap v4)", function () {
+describe("Meme Budgets, third AI audit: M-2 on a copy of Base (Clanker's real hook and Uniswap v4)", function () {
   const P = { // src/trade/memeBudgetParams.js, base
     wrapped: '0x4200000000000000000000000000000000000006',
     v2Factory: '0x8909dc15e40173ff4699343b6eb8132c65e18ec6',

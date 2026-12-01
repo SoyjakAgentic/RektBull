@@ -441,8 +441,8 @@ fn f1_a_hacked_executor_cant_block_the_owners_withdrawal_with_a_close_authority(
     assert_eq!(wd.balance(to), 1_000_000_000_005);
 }
 
-// ── F-2 (Low), fixed: transit's account for the coin must be empty when the buy starts, so only what the exchange
-//    paid in reaches the hold and counts for the minimum and the ceiling ──
+// ── F-2 (Low), fixed: only what the exchange pays into transit during the buy reaches the hold and counts for the
+//    minimum and the ceiling (what transit's account held before stays there) ──
 
 /// Was: one unit of a worthless mint sent to transit beforehand met the minimum and the ceiling while the exchange
 /// paid the real coins to the executor. Now only what the exchange pays in counts: the buy is refused, and nothing
