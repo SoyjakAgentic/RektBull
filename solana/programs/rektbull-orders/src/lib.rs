@@ -257,8 +257,6 @@ fn swap<'a, 'info>(
             require_keys_eq!(transit_out.mint, WSOL_MINT, OrderError::BadFill);
             require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
             require!(a.output_token_program.is_some(), OrderError::BadFill);
-            // Empty to start: what it holds at the end is all the exchange's (second AI audit, F-2).
-            require!(transit_out.amount == 0, OrderError::BadFill);
         }
     } else {
         let (Some(owner_out), Some(transit_out), Some(mint)) = (a.owner_out, a.transit_out, a.output_mint) else {
@@ -269,10 +267,14 @@ fn swap<'a, 'info>(
         require_keys_eq!(owner_out.owner, t.recipient, OrderError::BadFill);
         require_keys_eq!(transit_out.mint, t.output_mint, OrderError::BadFill);
         require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
-        // Empty to start: what it holds at the end is all the exchange paid in, never coins sent to it beforehand to
-        // meet the minimum or the ceiling while the exchange pays someone else (second AI audit, F-2).
-        require!(transit_out.amount == 0, OrderError::BadFill);
     }
+    // What transit's account for the output already holds (anyone can send to it): never forwarded or counted, so only
+    // what the exchange pays in reaches the owner and meets the minimum and the ceiling (second AI audit, F-2). It
+    // stays in the account, which then isn't closed; nobody can block a fill or an exit by sending to it.
+    let out_before = match a.transit_out {
+        Some(acc) if !output_native => acc.amount,
+        _ => 0,
+    };
 
     // 1. The input, from the owner only (the delegate's one job, or the hold's).
     token_interface::transfer_checked(
@@ -412,7 +414,7 @@ fn swap<'a, 'info>(
         let out_program = a.output_token_program.ok_or(OrderError::BadFill)?;
         let mut transit_out_info = transit_out.clone();
         transit_out_info.reload()?;
-        let mut out = transit_out_info.amount;
+        let mut out = transit_out_info.amount.checked_sub(out_before).ok_or(OrderError::Math)?;
         if fee_on_output && out > 0 {
             fee = fee_of(out);
             let fee_out = a.fee_out.ok_or(OrderError::BadFill)?;

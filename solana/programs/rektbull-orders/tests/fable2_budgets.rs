@@ -445,7 +445,8 @@ fn f1_a_hacked_executor_cant_block_the_owners_withdrawal_with_a_close_authority(
 //    paid in reaches the hold and counts for the minimum and the ceiling ──
 
 /// Was: one unit of a worthless mint sent to transit beforehand met the minimum and the ceiling while the exchange
-/// paid the real coins to the executor. Now the buy is refused, and nothing leaves the user.
+/// paid the real coins to the executor. Now only what the exchange pays in counts: the buy is refused, and nothing
+/// leaves the user.
 #[test]
 fn f2_a_prefunded_unit_of_junk_cant_meet_the_minimum_and_the_ceiling() {
     let mut wd = World::new();
@@ -478,7 +479,8 @@ fn f2_a_prefunded_unit_of_junk_cant_meet_the_minimum_and_the_ceiling() {
     let data = rektbull_orders::instruction::BudgetBuy { amount_in: b.amount_in, min_out: 1, unwrap_in: false, venue_data: b.venue_data.clone() }.data();
     let prefund = conv(spl_token::instruction::transfer(&TOKEN, &exec_junk, &transit_junk, &key(&exec), &[], 1).unwrap());
     let wsol0 = wd.balance(wd.user_wsol);
-    fails(wd.send(&[prefund, ix(rektbull_orders::ID, metas, data)], &[&exec]), "BadFill");
+    // The unit sent first is never counted: the exchange paid transit nothing, so the minimum isn't met.
+    fails(wd.send(&[prefund, ix(rektbull_orders::ID, metas, data)], &[&exec]), "BelowLimit");
     assert_eq!(wd.balance(thief_coin), 0, "nothing reached the executor");
     assert_eq!(wd.balance(wd.user_wsol), wsol0, "nothing left the user");
 }
@@ -507,8 +509,29 @@ fn f2_delivered_counts_only_what_the_exchange_sold() {
     metas.extend(b.venue_accounts.iter().cloned());
     let data = rektbull_orders::instruction::BudgetBuy { amount_in: b.amount_in, min_out: 1, unwrap_in: false, venue_data: b.venue_data.clone() }.data();
     let top_up = conv(spl_token::instruction::transfer(&TOKEN, &exec_coin, &b.transit_out, &key(&exec), &[], 200_000_000_000).unwrap());
-    fails(wd.send(&[top_up, ix(rektbull_orders::ID, metas, data)], &[&exec]), "BadFill");
+    fails(wd.send(&[top_up, ix(rektbull_orders::ID, metas, data)], &[&exec]), "AboveMcap");
     assert!(wd.position(position_of(&b.owner, &wd.coin)).is_none());
+}
+
+/// Transit's accounts are anyone's to send to: coins sent there first block nothing. The buy goes through, the gift
+/// is neither forwarded nor counted (it stays in transit's account, which isn't closed), and the position is only
+/// what the exchange sold.
+#[test]
+fn f2_a_gift_to_transit_blocks_nothing_and_counts_for_nothing() {
+    let mut wd = World::new();
+    let budget = wd.place(1);
+    let stranger = Keypair::new();
+    wd.set_lamports(key(&stranger), SOL);
+    let transit = transit_of(&key(&wd.user));
+    let gift = wd.token_account(wd.coin, key(&stranger), 7);
+    let b = wd.amm_buy(budget, SOL / 10, 99 * SOL / 1000, 1_000_000_000_000);
+    wd.token_account_at(b.transit_out, wd.coin, transit, 0);
+    let send = conv(spl_token::instruction::transfer(&TOKEN, &gift, &b.transit_out, &key(&stranger), &[], 7).unwrap());
+    wd.send(&[send], &[&stranger]).unwrap();
+    wd.buy(&b).unwrap();
+    assert_eq!(wd.balance(wd.hold_coin), 1_000_000_000_000, "only what the exchange sold reached the hold");
+    assert_eq!(wd.balance(b.transit_out), 7, "the gift stays in transit's account");
+    assert_eq!(wd.position(position_of(&b.owner, &wd.coin)).unwrap().amount, 1_000_000_000_000);
 }
 
 // ── I-1, fixed: on PumpSwap, a budget buys only in the coin's canonical pool ──

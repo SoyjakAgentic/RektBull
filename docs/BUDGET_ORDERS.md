@@ -174,9 +174,10 @@ and I-1):
   could otherwise make a withdrawal fail).
 - A withdrawal or a sale never depends on closing an account: one the token
   program won't let the hold close is left open.
-- Transit's account for the coin must be empty when a buy starts. So only what
-  the exchange paid in reaches the hold and counts for the minimum and the
-  ceiling, never coins sent there beforehand.
+- Only what the exchange pays into transit during the buy reaches the hold and
+  counts for the minimum and the ceiling. Coins sent to transit's account
+  beforehand (anyone can send to it) are neither forwarded nor counted, and
+  block nothing: they stay in that account.
 - On PumpSwap a buy goes only through the coin's canonical pool, the one
   pump.fun's migration made (`canonical_pool`, checked against a mainnet pool).
   A pool anyone opened for a coin of their own is refused. pump.fun's curve
