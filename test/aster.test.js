@@ -99,7 +99,7 @@ test('the relay: what it refuses, whatever is signed', async () => {
   await refuses('order', await agentSigned({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '1', builder: BUILDER, feeRate: '0.0001' }, { user: other.address.toLowerCase() }), /different wallet/);
   // Another builder, another rate, or none on an opening order.
   await refuses('approveBuilder', await userSigned('ApproveBuilder', A.approveBuilderParams({ builder: other.address, maxFeeRate: '0.0001' })), /only for RektBull's builder/);
-  await refuses('approveBuilder', await userSigned('ApproveBuilder', A.approveBuilderParams({ builder: BUILDER, maxFeeRate: '0.001' })), /only for RektBull's builder/);
+  await refuses('approveBuilder', await userSigned('ApproveBuilder', A.approveBuilderParams({ builder: BUILDER, maxFeeRate: '0.0005' })), /only for RektBull's builder/);
   await refuses('order', await agentSigned({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '1' }), /carry its builder fee/);
   await refuses('order', await agentSigned({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '1', builder: other.address.toLowerCase(), feeRate: '0.0001' }), /only RektBull's builder/);
   await refuses('order', await agentSigned({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '1', builder: BUILDER, feeRate: '0.001' }), /only RektBull's builder/);

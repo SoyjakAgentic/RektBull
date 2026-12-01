@@ -128,6 +128,7 @@ the user is.
 |---|---|---|
 | Hyperliquid perps (`hyperliquid`) | Manual trading: the user's own wallet signs, from their own device | Hyperliquid's own list |
 | Aster perps (`aster`) | Manual trading: the trading key in the user's browser signs; opening, leverage and margin changes, and approving a key or the fee | Aster's own list (its Terms & Conditions) |
+| Aster automatic and copy trading (`aster_auto`) | Switching it on, and every automatic open, which RektBull's trade service sends (checked against where the user was last seen) | Aster's own list |
 | Hyperliquid automatic and copy trading (`hyperliquid_auto`) | Switching it on, and every automatic open, which RektBull's servers send | Hyperliquid's own list |
 | Polymarket (`polymarket`) | Manual trading, wallet set-up, funding and approvals | Polymarket's own list |
 | Polymarket automatic entries (`polymarket_auto`) | Switching them on, and every entry, which RektBull's servers send | Polymarket's own list |

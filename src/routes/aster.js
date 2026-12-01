@@ -12,13 +12,15 @@ const relay = require('../aster/relay');
 const A = require('../../public/aster-core.js');
 const regions = require('../compliance/regions');
 const services = require('../admin/services');
+const auto = require('../aster/auto');
+const copy = require('../hyperliquid/copy');
 
 const router = express.Router();
 const APP = 'https://www.asterdex.com/en/futures';
 
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked) return res.status(err.status).json({ error: err.code, message: err.message });
+    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked || err instanceof auto.AutoRefused || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
     if (err.code === 'service_paused') return res.status(503).json({ error: 'service_paused', message: err.message });
     if (err.isAster || err.isProviderLimit) return res.status(err.status || 503).json({ error: 'aster_unavailable', message: err.isProviderLimit ? `Aster couldn't be reached: ${err.message}.` : err.message, aster_code: err.asterCode ?? null });
     throw err;
@@ -42,6 +44,7 @@ function config(req) {
       ? { address: b.address, fee_rate: b.rate, fee_pct: Number(b.rate) * 100, name: 'RektBull', note: `RektBull's fee is ${Number(b.rate) * 100}% of each fill, taken by Aster when an order fills and never otherwise. You approve it once, as a most-per-fill rate: it isn't a token approval, and it can't be raised without a new signature from your wallet.` }
       : { address: null, note: 'No builder address is set (ASTER_BUILDER_ADDRESS), so orders carry no builder and RektBull takes no fee on them.' },
     region: { blocked: r.blocked, country: r.country, message: r.reason },
+    auto: auto.status(),
   };
 }
 
@@ -67,5 +70,36 @@ router.post('/v1/aster/relay', requireEvmWallet, refusal(async (req, res) => {
   });
   res.json({ action: out.checked.action, result: out.result });
 }));
+
+/* ── automatic trading: RektBull's own Aster key, with the user's limits (aster/auto.js) ── */
+
+router.get('/v1/aster/auto', requireEvmWallet, refusal(async (req, res) => res.json(await auto.overview(req.account, { place: regions.placeOf(req) }))));
+
+/** { limits, signed }: the user's wallet approved RektBull's key; refused in a blocked region or while paused. */
+router.post('/v1/aster/auto/grant', requireEvmWallet, refusal(async (req, res) => {
+  res.status(201).json(await auto.grant(req.account, req.body || {}, {
+    place: regions.placeOf(req),
+    before: async () => { regions.refuseAutoIfBlocked(req, 'aster'); await services.refuseIfPaused('aster'); },
+  }));
+}));
+/** Stopping is never blocked. With { signed } (the wallet's removal of RektBull's key), Aster removes it too. */
+router.post('/v1/aster/auto/revoke', requireEvmWallet, refusal(async (req, res) => res.json(await auto.revoke(req.account, req.body || {}))));
+
+/** An automatic order the user queues: opens are held to the region and the switch; closes never are. */
+router.post('/v1/aster/auto/orders', requireEvmWallet, refusal(async (req, res) => {
+  if (req.body?.side !== 'close') { regions.refuseAutoIfBlocked(req, 'aster'); await services.refuseIfPaused('aster'); }
+  res.status(201).json(await auto.queue(req.account, req.body || {}));
+}));
+router.delete('/v1/aster/auto/orders/:id', requireEvmWallet, refusal(async (req, res) => res.json(await auto.cancel(req.account, req.params.id))));
+
+/* ── copying Hyperliquid traders onto Aster (aster/copy.js, through hyperliquid/copy.js's watcher) ── */
+
+router.get('/v1/aster/copy', requireEvmWallet, refusal(async (req, res) => res.json(await copy.overview(req.account, { venue: 'aster' }))));
+router.post('/v1/aster/copy', requireEvmWallet, refusal(async (req, res) => {
+  res.status(201).json(await copy.follow(req.account, { ...(req.body || {}), venue: 'aster' }, {
+    before: async () => { regions.refuseAutoIfBlocked(req, 'aster'); await services.refuseIfPaused('aster'); await services.refuseIfPaused('perps_copy'); },
+  }));
+}));
+router.post('/v1/aster/copy/:id/stop', requireEvmWallet, refusal(async (req, res) => res.json(await copy.stop(req.account, req.params.id, { close: !!req.body?.close }))));
 
 module.exports = router;

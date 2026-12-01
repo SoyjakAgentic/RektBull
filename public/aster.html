@@ -85,11 +85,47 @@
       <div class="row"><button id="o-go" class="primary">Sign and send</button></div>
       <p id="order-msg" class="msg"></p>
     </section>
+    <section class="card" id="auto-card" hidden>
+      <h2>Automatic trading</h2>
+      <p class="muted">Let RektBull's own Aster key trade for you, within limits you set: copy trading (below) runs on it. Your wallet approves the key once, for up to 30 days, and you can stop it at any time.</p>
+      <ul class="small" id="auto-terms"></ul>
+      <div id="auto-off" class="msg bad" hidden></div>
+      <div id="auto-setup">
+        <div class="grid">
+          <label>Most per trade (USD)<input id="a-trade" type="number" min="5" step="1" value="50"></label>
+          <label>Most in 24 hours (USD)<input id="a-day" type="number" min="5" step="1" value="200"></label>
+          <label>Leverage cap<input id="a-lev" type="number" min="1" step="1" value="3"></label>
+          <label>Markets (optional)<input id="a-markets" placeholder="BTCUSDT, ETHUSDT (empty: any deep market)"></label>
+        </div>
+        <div class="row"><button id="a-grant" class="primary">Approve RektBull's key with these limits</button></div>
+      </div>
+      <p id="a-status" class="msg"></p>
+      <div class="row"><button id="a-fee" hidden>Approve RektBull's fees on the trades it decides</button><button id="a-revoke" hidden>Stop automatic trading</button></div>
+      <div class="tablewrap"><table class="rank"><thead><tr><th>When</th><th>Market</th><th>Side</th><th class="num">Size</th><th>Status</th></tr></thead><tbody id="a-intents"></tbody></table></div>
+      <p id="a-msg" class="msg"></p>
+    </section>
+
+    <section class="card" id="copy-card" hidden>
+      <h2>Copy a Hyperliquid trader onto Aster</h2>
+      <p class="muted">Aster doesn't publish other traders' positions, so the traders you can copy are Hyperliquid's (their trades are public). When the trader opens a position, RektBull opens the same side in your Aster account, at your size and leverage cap, with your stop-loss; when they close it, your copy closes.</p>
+      <ul class="small" id="c-terms"></ul>
+      <div class="grid">
+        <label>Trader's Hyperliquid address<input id="c-leader" placeholder="0x…" autocomplete="off" spellcheck="false"></label>
+        <label>Size of each copy (USD)<input id="c-trade" type="number" min="5" step="1" value="50"></label>
+        <label>Leverage cap<input id="c-lev" type="number" min="1" step="1" value="3"></label>
+        <label>Stop-loss (%)<input id="c-sl" type="number" min="0.5" step="0.5" value="10"></label>
+        <label>Take-profit (%, optional)<input id="c-tp" type="number" min="0.5" step="0.5"></label>
+      </div>
+      <div class="row"><button id="c-go" class="primary">Start copying</button></div>
+      <div id="c-follows"></div>
+      <p id="c-msg" class="msg"></p>
+    </section>
   </main>
   <!--#footer:Figures from Aster's futures API. Perpetuals can lose all the margin in a position. Not financial advice.-->
   <script src="/vendor/ethers.umd.min.js"></script>
   <script src="/common.js"></script>
   <script src="/aster-core.js"></script>
   <script src="/aster.js"></script>
+  <script src="/aster-auto.js"></script>
 </body>
 </html>

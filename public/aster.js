@@ -240,6 +240,9 @@
     } catch (err) { say('account-msg', err.message, 'bad'); }
   }
 
+  // For the automatic-trading and copy sections (aster-auto.js).
+  RB.state.aster = { st, walletCall };
+
   /* ── start ── */
 
   (async () => {
@@ -259,6 +262,7 @@
     if (!st.wallet) return say('setup-msg', 'Aster accounts belong to EVM wallets. Link one to your account (the Account menu at the top right) to trade here.', 'bad');
     $('setup-card').hidden = false;
     await loadAccount();
+    if (RB.state.asterAuto) await RB.state.asterAuto.load();
     clearInterval(st.timer);
     st.timer = setInterval(() => { if (!document.hidden && agentWallet()) loadAccount(); }, 30000);
   });

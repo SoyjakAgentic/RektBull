@@ -14,14 +14,22 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BUILDER = '0x' + 'b1'.repeat(20);
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ASTER_ENABLED: 'true', ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001' });
+const rektbullKey = ethers.Wallet.createRandom();
+const IPS = '203.0.113.7';
+Object.assign(process.env, {
+  DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ASTER_ENABLED: 'true', ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001',
+  ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_ADDRESS: rektbullKey.address, ASTER_AGENT_IP_WHITELIST: IPS, HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
+});
 
 (async () => {
   const db = require('../../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
   // The browser's requests carry no country, so Aster's own region list would refuse them: clear it here.
-  await require('../../src/compliance/regions').set('aster', [], { wallet: '0xtest', reason: 'tests run from no country' });
+  for (const v of ['aster', 'aster_auto']) await require('../../src/compliance/regions').set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
+  require('../../src/aster/auto').setSignerForTests(rektbullKey);
+  // The trader being copied, on the stand-in Hyperliquid: nothing open yet.
+  require('../../src/providers/hyperliquid').setTransport(async (_p, b) => (b.type === 'clearinghouseState' ? { marginSummary: { accountValue: '1000' }, assetPositions: [] } : null));
   const A = require('../../public/aster-core.js');
 
   // The stand-in Aster.
@@ -38,7 +46,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     sent.push({ method, path, p, signed: query || body });
     if (path === '/fapi/v3/approveAgent') { agents.push({ agentAddress: p.agentAddress, agentName: p.agentName, canWithdraw: false }); return ok({ code: 200, msg: 'success' }); }
     if (path === '/fapi/v3/approveBuilder') { builders.push({ builderAddress: p.builder, maxFeeRate: p.maxFeeRate }); return ok({ code: 200, msg: 'success' }); }
-    if (path === '/fapi/v3/agent' && method === 'DELETE') { agents.splice(0); return ok({ code: 200, msg: 'success' }); }
+    if (path === '/fapi/v3/updateBuilder') { builders.forEach(b => { if (b.builderAddress === p.builder) b.maxFeeRate = p.maxFeeRate; }); return ok({ code: 200, msg: 'success' }); }
+    if (path === '/fapi/v3/agent' && method === 'DELETE') { agents.splice(0, agents.length, ...agents.filter(a => a.agentAddress !== p.agentAddress)); return ok({ code: 200, msg: 'success' }); }
     if (path === '/fapi/v3/agent') return agents.some(a => a.agentAddress === p.signer) ? ok(agents) : { status: 400, data: { code: -1000, msg: 'signer not authorized' } };
     if (path === '/fapi/v3/builder') return ok(builders);
     if (path === '/fapi/v3/balance') return ok([{ asset: 'USDT', balance: '500', availableBalance: '450', crossUnPnl: '0' }]);
@@ -139,6 +148,40 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     const closeOrder = sent.filter(s => s.path === '/fapi/v3/order').at(-1);
     assert.deepEqual([closeOrder.p.side, closeOrder.p.reduceOnly, closeOrder.p.quantity], ['SELL', 'true', '0.003']);
     console.log('✔ position closed with a reduce-only order');
+
+    // Automatic trading: RektBull's key, approved with limits, locked to the trade service's address; what's enforced where.
+    await page.locator('#auto-card').waitFor();
+    assert.match(await page.textContent('#auto-terms'), /not onchain and not by Aster/);
+    assert.match(await page.textContent('#auto-terms'), /margin in your Aster account/);
+    await page.fill('#a-trade', '100'); await page.fill('#a-day', '300'); await page.fill('#a-lev', '3');
+    await page.click('#a-grant');
+    await page.locator('#a-status', { hasText: 'On until' }).waitFor();
+    const grantReq = sent.filter(s => s.path === '/fapi/v3/approveAgent').at(-1);
+    assert.deepEqual([grantReq.p.agentAddress, grantReq.p.agentName, grantReq.p.ipWhitelist, grantReq.p.canWithdraw], [rektbullKey.address.toLowerCase(), 'rektbull-auto', IPS, 'false']);
+    assert.equal(A.recoverUser('ApproveAgent', grantReq.p), wallet.address.toLowerCase(), 'the wallet signed it');
+    // The fees on the trades RektBull decides: the earlier 0.01% approval raised to 0.10% (UpdateBuilder).
+    await page.click('#a-fee');
+    await page.locator('#a-msg', { hasText: 'Fees approved.' }).waitFor();
+    assert.equal(sent.filter(s => s.path === '/fapi/v3/updateBuilder').at(-1).p.maxFeeRate, '0.001');
+    console.log('✔ automatic trading approved: RektBull\'s key, perps only, locked to the trade service\'s address; its fees approved');
+
+    // Copying a Hyperliquid trader onto Aster.
+    await page.locator('#copy-card').waitFor();
+    const leaderAddr = ethers.Wallet.createRandom().address;
+    await page.fill('#c-leader', leaderAddr);
+    await page.click('#c-go');
+    await page.locator('#c-msg', { hasText: 'onto Aster' }).waitFor();
+    await page.locator('#c-follows', { hasText: 'Copying' }).waitFor();
+    assert.match(await page.textContent('#c-terms'), /USDT perpetual on Aster/);
+    await page.locator('#c-follows button', { hasText: 'Stop' }).first().click();
+    await page.locator('#c-msg', { hasText: 'Stopped copying' }).waitFor();
+    console.log('✔ a Hyperliquid trader copied onto Aster, then stopped');
+
+    // Stopping automatic trading, with the wallet's removal of RektBull's key.
+    await page.click('#a-revoke');
+    await page.locator('#a-msg', { hasText: 'removed from your Aster account' }).waitFor();
+    assert.equal(sent.at(-1).p.agentAddress, rektbullKey.address.toLowerCase());
+    console.log('✔ automatic trading stopped, RektBull\'s key removed');
 
     // Ended: revoked by the wallet, and gone from the browser.
     await page.click('#agent-revoke');

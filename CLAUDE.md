@@ -18,7 +18,9 @@
   a recurring pull: nothing is taken unless an order the user or their agent
   placed fills. Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
   once for RektBull's builder at `ASTER_BUILDER_FEE_RATE` (0.01% by default), taken by Aster from fills only; the
-  trading key lives in the user's browser (manual trading only, never withdrawals). A Polymarket builder code works the same way
+  manual trading key lives in the user's browser (never withdrawals). A trade RektBull decides on Aster (copy trading)
+  carries `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit,
+  nothing at a loss, accepted only from the trade service. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the
   user's wallet signs, and Polymarket charges the builder fee (0.1% by
   default, the rates set on RektBull's builder profile) on fills only and pays
@@ -60,6 +62,17 @@
   only, and passes the relay's rules (`relay.check`): no transfer or withdrawal is ever signed. Copy trading
   (`src/hyperliquid/copy.js`) and Telegram commands (`src/telegram/perps.js`, opt-in, each open confirmed) run on
   it, with the same approval and limits.
+  **The same exception on Aster perps, approved by the owner (30 November 2026)** (docs/ASTER.md). The permission is
+  the user's `ApproveAgent` of RektBull's Aster key ("rektbull-auto", KMS key, used only by the trade service):
+  perps only, never spot, never withdrawals, **locked to the trade service's own outbound IP addresses**
+  (`ASTER_AGENT_IP_WHITELIST`; automatic trading stays off until it's set), at most 30 days, revocable. Aster enforces
+  the permissions and the IP lock. The user's per-trade, 24-hour, leverage and market limits are enforced by the trade
+  service (`src/aster/auto.js`), **not onchain**, and the page must say so, and that the most a user can lose is the
+  margin in their Aster account. Every automatic order is a limit order, immediate-or-cancel within
+  `ASTER_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, deep markets only, and passes the relay's rules
+  (`relay.check`, `{ auto: true }`): no transfer or withdrawal is ever signed. Copy trading onto Aster
+  (`src/aster/auto.js` with `src/aster/copy.js`) copies Hyperliquid traders (Aster doesn't publish other traders'
+  activity), with the same approval and limits.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

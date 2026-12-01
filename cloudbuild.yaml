@@ -16,6 +16,9 @@ substitutions:
   _REGION: us-central1
   _REPO: rektbull
   _DEPLOY_TRADE: 'false'
+  # The trade service's fixed outbound address (docs/DEPLOY.md): its VPC and subnet, routed through Cloud NAT. Empty: none.
+  _TRADE_NETWORK: ''
+  _TRADE_SUBNET: ''
 steps:
   - name: gcr.io/cloud-builders/docker
     args: ['build', '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA', '.']
@@ -55,7 +58,9 @@ steps:
       - -c
       - |
         if [ "${_DEPLOY_TRADE}" != "true" ]; then echo "rektbull-trade not deployed (_DEPLOY_TRADE=${_DEPLOY_TRADE})"; exit 0; fi
-        gcloud run deploy rektbull-trade \
+        NET=""
+        if [ -n "${_TRADE_NETWORK}" ]; then NET="--network=${_TRADE_NETWORK} --subnet=${_TRADE_SUBNET} --vpc-egress=all-traffic"; fi
+        gcloud run deploy rektbull-trade $$NET \
           --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA \
           --region=${_REGION} \
           --no-allow-unauthenticated \

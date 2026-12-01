@@ -15,6 +15,14 @@
  * RektBull's rate (ASTER_BUILDER_FEE_RATE); one that can only close (reduceOnly or closePosition) may go without, so
  * a position can always be closed. With none set, orders carry no builder. Stop and take-profit orders must be
  * reduce-only or close the position, so they can close it but never open one.
+ * The rates on trades RektBull decides (automatic and copy trading, src/aster/auto.js: ASTER_AUTO_FEE_RATE, 0.05%, on
+ * any of them; ASTER_AUTO_PROFIT_CLOSE_FEE_RATE, 0.10%, only on one that can only close) are accepted only when the
+ * trade service itself checks its orders ({ auto: true }), never from the page. A fee approval may be for RektBull's
+ * own rate, or for the highest of these (so automatic closes at a profit can carry theirs).
+ *
+ * RektBull's own automatic key (ASTER_AGENT_ADDRESS, "rektbull-auto"; the owner's exception, CLAUDE.md) may be
+ * approved only through the automatic-trading grant ({ autoGrant: true }): perps only, never withdrawals, locked to the
+ * trade service's own IP addresses (ASTER_AGENT_IP_WHITELIST), for an hour to 30 days.
  *
  * Region blocks and the service switch stop what opens or adds risk (opening orders, leverage and margin changes,
  * approving a trading key), never closing, cancelling, revoking or reading.
@@ -26,6 +34,7 @@ const A = require('../../public/aster-core.js');
 const DAY = 86400000;
 const SIG = /^0x[0-9a-fA-F]{130}$/;
 const ADDR = /^0x[0-9a-f]{40}$/;
+const HOUR = 3600000;
 const NUM = /^\d+(\.\d+)?$/;
 
 class RelayRefused extends Error {
@@ -46,13 +55,18 @@ const ACTIONS = {
   builders: { method: 'GET', path: '/fapi/v3/builder', kind: 'read', keys: [] },
   approveAgent: { method: 'POST', path: '/fapi/v3/approveAgent', kind: 'user', primary: 'ApproveAgent', keys: ['agentName', 'agentAddress', 'ipWhitelist', 'expired', 'canSpotTrade', 'canPerpTrade', 'canWithdraw'] },
   approveBuilder: { method: 'POST', path: '/fapi/v3/approveBuilder', kind: 'user', primary: 'ApproveBuilder', keys: ['builder', 'maxFeeRate', 'builderName'] },
+  updateBuilder: { method: 'POST', path: '/fapi/v3/updateBuilder', kind: 'user', primary: 'UpdateBuilder', keys: ['builder', 'maxFeeRate'] },
   delAgent: { method: 'DELETE', path: '/fapi/v3/agent', kind: 'user', primary: 'DelAgent', keys: ['agentAddress'] },
   delBuilder: { method: 'DELETE', path: '/fapi/v3/builder', kind: 'user', primary: 'DelBuilder', keys: ['builder'] },
 };
 /** What may open or add risk: stopped by a region block or the service switch. */
-const RISKY = new Set(['leverage', 'marginType', 'approveAgent', 'approveBuilder']);
+const RISKY = new Set(['leverage', 'marginType', 'approveAgent', 'approveBuilder', 'updateBuilder']);
 
 const builder = () => (env.asterBuilderAddress ? { address: env.asterBuilderAddress, rate: env.asterBuilderFeeRate } : null);
+/** The rates on trades RektBull decides: to open (any of them), and to close at a profit. */
+const decidedRates = () => ({ open: env.asterAutoFeeRate, profitClose: env.asterAutoProfitCloseFeeRate });
+/** What a fee approval may be for: RektBull's own rate, or the highest of its rates (for automatic trading). */
+const approvableRates = () => [...new Set([env.asterBuilderFeeRate, env.asterAutoProfitCloseFeeRate])];
 
 /** The request as sent, its parameters in order (duplicates refused: what Aster reads must be what was checked). */
 function parse(signed) {
@@ -61,7 +75,7 @@ function parse(signed) {
   const params = {};
   for (const [k, v] of pairs) {
     if (Object.prototype.hasOwnProperty.call(params, k)) bad(`"${k}" appears twice`);
-    if (!/^[A-Za-z0-9._-]*$/.test(k) || !/^[A-Za-z0-9._-]*$/.test(v)) bad('That request holds characters RektBull doesn\'t relay');
+    if (!/^[A-Za-z0-9._-]*$/.test(k) || !/^[A-Za-z0-9._,/-]*$/.test(v)) bad('That request holds characters RektBull doesn\'t relay');
     params[k] = v;
   }
   return params;
@@ -77,7 +91,7 @@ function checkShape(params, a, tail) {
 }
 
 /** The order's rules: listed market, known types, stops that only close, RektBull's fee or none. */
-function checkOrder(p, markets) {
+function checkOrder(p, markets, auto = false) {
   if (!markets.has(p.symbol)) throw new RelayRefused(`${p.symbol || 'That market'} isn't an Aster perp RektBull lists.`, 422, 'market_not_relayed');
   if (!['BUY', 'SELL'].includes(p.side)) bad('side is BUY or SELL');
   const TYPES = ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'];
@@ -101,7 +115,7 @@ function checkOrder(p, markets) {
     if (p.builder !== undefined || p.feeRate !== undefined) throw new RelayRefused('No builder is set on this server, so orders carry none.', 422, 'wrong_builder');
   } else if (p.builder === undefined && p.feeRate === undefined) {
     if (!closes) throw new RelayRefused(`Orders through RektBull carry its builder fee (${b.rate} of each fill). Only an order that can only close may go without.`, 422, 'builder_required');
-  } else if (p.builder !== b.address || p.feeRate !== b.rate) {
+  } else if (p.builder !== b.address || !(p.feeRate === b.rate || (auto && (p.feeRate === decidedRates().open || (closes && p.feeRate === decidedRates().profitClose))))) {
     throw new RelayRefused(`An order may name only RektBull's builder (${b.address}) at exactly its rate (${b.rate}).`, 422, 'wrong_builder');
   }
   return { opens: !closes };
@@ -128,16 +142,25 @@ function check(action, signed, ctx) {
     if (signer !== p.user) throw new RelayRefused('The signature isn\'t from the wallet the request names.', 403, 'wrong_signer');
     if (action === 'approveAgent') {
       if (p.canWithdraw !== 'false' || p.canSpotTrade !== 'false' || p.canPerpTrade !== 'true') throw new RelayRefused('A trading key RektBull carries trades perps and nothing else: never spot, never withdrawals.', 422, 'agent_too_broad');
-      if (p.ipWhitelist !== '') bad('No IP list: the browser\'s address changes');
       if (!/^[A-Za-z0-9-]{1,32}$/.test(p.agentName)) bad('agentName is up to 32 letters, numbers and dashes');
       if (!ADDR.test(p.agentAddress)) bad('agentAddress is an address');
       const exp = Number(p.expired);
-      if (!(exp > Date.now() && exp <= Date.now() + A.MAX_AGENT_DAYS * DAY)) throw new RelayRefused(`A trading key lasts at most ${A.MAX_AGENT_DAYS} days.`, 422, 'agent_too_long');
+      if (env.asterAgentAddress && p.agentAddress === env.asterAgentAddress) {
+        // RektBull's own key: only through the automatic-trading grant, locked to the trade service's addresses, 30 days at most.
+        if (!ctx.autoGrant) throw new RelayRefused('RektBull\'s automatic-trading key is approved from the Automatic trading section, with your limits.', 422, 'use_auto_grant');
+        if (p.agentName !== A.AUTO_AGENT_NAME) bad(`RektBull's key is approved under the name ${A.AUTO_AGENT_NAME}`);
+        if (!env.asterAgentIpWhitelist || p.ipWhitelist !== env.asterAgentIpWhitelist) throw new RelayRefused('RektBull\'s key is approved only locked to its trade service\'s own addresses.', 422, 'ip_lock_required');
+        if (!(exp >= Date.now() + HOUR && exp <= Date.now() + A.MAX_AUTO_DAYS * DAY + 10 * 60000)) throw new RelayRefused(`RektBull's key is approved for an hour to ${A.MAX_AUTO_DAYS} days.`, 422, 'agent_too_long');
+      } else {
+        if (p.agentName === A.AUTO_AGENT_NAME) bad(`${A.AUTO_AGENT_NAME} is the name of RektBull's own key`);
+        if (p.ipWhitelist !== '') bad('No IP list: the browser\'s address changes');
+        if (!(exp > Date.now() && exp <= Date.now() + A.MAX_AGENT_DAYS * DAY)) throw new RelayRefused(`A trading key lasts at most ${A.MAX_AGENT_DAYS} days.`, 422, 'agent_too_long');
+      }
     }
-    if (action === 'approveBuilder') {
+    if (action === 'approveBuilder' || action === 'updateBuilder') {
       const b = builder();
       if (!b) throw new RelayRefused('No builder is set on this server.', 422, 'wrong_builder');
-      if (p.builder !== b.address || p.maxFeeRate !== b.rate) throw new RelayRefused(`A fee approval is carried only for RektBull's builder (${b.address}) at its rate (${b.rate}).`, 422, 'wrong_builder');
+      if (p.builder !== b.address || !approvableRates().includes(p.maxFeeRate)) throw new RelayRefused(`A fee approval is carried only for RektBull's builder (${b.address}) at its rate (${approvableRates().join(' or ')}).`, 422, 'wrong_builder');
     }
     if ((action === 'delAgent' && !ADDR.test(p.agentAddress)) || (action === 'delBuilder' && !ADDR.test(p.builder))) bad('That isn\'t an address');
   } else {
@@ -145,7 +168,7 @@ function check(action, signed, ctx) {
     if (!ADDR.test(p.signer)) bad('signer is the trading key\'s address');
     if (!SIG.test(p.signature)) bad('That isn\'t a signature');
     for (const k of own) if (p[k] === '') bad(`${k} is empty`);
-    if (action === 'order') ({ opens } = checkOrder(p, ctx.markets));
+    if (action === 'order') ({ opens } = checkOrder(p, ctx.markets, !!ctx.auto));
     if (action === 'cancel' && !(p.symbol && (/^\d+$/.test(p.orderId || '') || p.origClientOrderId))) bad('A cancel names the market and the order');
     if (action === 'leverage' && !(ctx.markets.has(p.symbol) && /^\d+$/.test(p.leverage) && Number(p.leverage) >= 1 && Number(p.leverage) <= 125)) bad('leverage is a listed market and a whole number from 1 to 125');
     if (action === 'marginType' && !(ctx.markets.has(p.symbol) && ['ISOLATED', 'CROSSED'].includes(p.marginType))) bad('marginType is ISOLATED or CROSSED, on a listed market');
@@ -163,4 +186,4 @@ async function relay(action, signed, ctx) {
   return { checked: c, result: await aster.send({ method: c.method, path: c.path, signed, kind: c.kind === 'user' ? 'user' : c.kind }) };
 }
 
-module.exports = { check, relay, parse, builder, ACTIONS, RISKY, RelayRefused };
+module.exports = { check, relay, parse, builder, decidedRates, approvableRates, ACTIONS, RISKY, RelayRefused };

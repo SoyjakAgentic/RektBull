@@ -81,7 +81,8 @@ async function pub(path, { weight = 1, ms = 15000, ttl = 0 } = {}) {
 
 const exchangeInfo = () => pub('/fapi/v3/exchangeInfo', { ttl: 600 });
 const tickers = () => pub('/fapi/v3/ticker/24hr', { weight: 40 });
-const premium = () => pub('/fapi/v3/premiumIndex', { weight: 10 });
+/** Mark and index prices; `fresh` reads them now (just before an automatic order is signed). */
+const premium = ({ fresh = false } = {}) => pub('/fapi/v3/premiumIndex', { weight: 10, ms: fresh ? 0 : 15000 });
 
 /**
  * Sends a signed request on, as Aster's own demo does: a user's (account change) in the form body, signature and
