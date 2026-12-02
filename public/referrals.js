@@ -108,12 +108,20 @@
     }
   }
 
-  const STATUS = { review: 'checked by the team first', queued: 'queued', sending: 'sent, confirming', sent: 'paid', failed: 'failed, back in your balance', rejected: 'refused, back in your balance' };
+  const STATUS = { review: 'checked by the team first', queued: 'queued', sending: 'sent, confirming', sent: 'paid', failed: 'failed, back in your balance', rejected: 'refused, back in your balance', cancelled: 'cancelled, back in your balance' };
+  async function cancel(w) {
+    try {
+      await api('POST', `/v1/referrals/withdrawals/${w.id}/cancel`);
+      say('ref-msg', `Cancelled: ${usd(w.amount_usd)} is back in your balance.`, 'ok');
+      await load();
+    } catch (err) { say('ref-msg', err.message || String(err), 'bad'); }
+  }
   function history(list) {
     if (!list.length) return $('ref-history').replaceChildren();
     $('ref-history').replaceChildren(el('h3', {}, 'Withdrawals'), el('ul', { class: 'small' }, ...list.map(w => el('li', {},
       `${new Date(w.created_at).toLocaleDateString()}: ${usd(w.amount_usd)} in ${w.label}${w.amount ? ` (${Number(w.amount).toLocaleString('en-US', { maximumSignificantDigits: 6 })} ${w.symbol})` : ''} to ${short(w.to_address)}, ${STATUS[w.status] || w.status}`,
       w.tx_url ? el('span', {}, ' · ', el('a', { href: w.tx_url, target: '_blank', rel: 'noopener' }, 'transaction')) : '',
+      w.status === 'queued' || w.status === 'review' ? el('span', {}, ' · ', el('button', { class: 'btn linkish', type: 'button', onclick: () => cancel(w) }, 'Cancel')) : '',
     ))));
   }
 })();

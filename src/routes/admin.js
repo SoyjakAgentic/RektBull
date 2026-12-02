@@ -154,6 +154,9 @@ router.put('/v1/admin/referrals/limits', change, refAdmin(async (req, res) => {
 router.put('/v1/admin/referrals/:account/limit', change, refAdmin(async (req, res) => res.json(await referrals.setAccountLimit(accountIdOf(req.params.account), req.body || {}, { wallet: who(req), reason: reasonOf(req) }))));
 router.post('/v1/admin/referrals/:account/frozen', change, refAdmin(async (req, res) => res.json(await referrals.setFrozen(accountIdOf(req.params.account), !!req.body?.frozen, { wallet: who(req), reason: reasonOf(req) }))));
 router.put('/v1/admin/referrals/:account/partner', change, refAdmin(async (req, res) => res.json(await referrals.setPartner(accountIdOf(req.params.account), req.body?.pct ?? null, { wallet: who(req), reason: reasonOf(req) }))));
+// A stuck payout (unconfirmed for 30 minutes) the owner checked on an explorer: never landed, its amount available again.
+// It sends nothing (rewards/payouts.js neverLanded; re-review RR-B5).
+router.post('/v1/admin/referrals/withdrawals/:id/never-landed', change, refAdmin(async (req, res) => res.json(referrals.present(await require('../rewards/payouts').neverLanded(req.params.id, { wallet: who(req), reason: reasonOf(req) })))));
 router.post('/v1/admin/referrals/withdrawals/:id/review', change, refAdmin(async (req, res) => res.json(await referrals.review(req.params.id, !!req.body?.approve, { wallet: who(req), reason: reasonOf(req) }))));
 
 /* ── region blocks per trading venue: a country list, never a key or money ── */

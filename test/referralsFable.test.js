@@ -175,7 +175,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     // The same hash for another proposal: refused.
     const s3 = await sendAs(await approved(), paidHash, { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(USDC, p.E.wallet, FEE, 500_000000n), log(WETH, AH, p.E.wallet, 10n ** 18n)]);
     assert.strictEqual(s3.status, 'failed');
-    assert.match(s3.error, /already confirmed another trade/);
+    assert.match(s3.error, /already confirmed this wallet's other trade/);
     assert.strictEqual(await cash(p.R.id), 150);
 
     // A native fee (ETH), paid inside 0x's swap: counts when the swap is the transaction's own call from the wallet...
@@ -187,11 +187,12 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     const s5 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
       { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [log(WETH, AH, p.E.wallet, 1n)]);
     assert.deepStrictEqual([s5.status, Number(s5.fee_paid_usd)], ['confirmed', 0]);
-    // ...but a Safe fee wallet's SafeReceived event shows it, in a batch too.
+    // ...nor from a Safe fee wallet's SafeReceived event alone: it could be anyone's payment in the same transaction
+    // (re-review RR-A2). Traced, the wallet's own call shows what it paid (test/feeProofReReview.test.js).
     const safeReceived = { address: FEE, topics: [ethers.id('SafeReceived(address,uint256)'), pad(AH)], data: ethers.toBeHex(10n ** 16n, 32) };
     const s6 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
       { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [safeReceived, log(WETH, AH, p.E.wallet, 1n)]);
-    assert.deepStrictEqual([s6.status, Number(s6.fee_paid_usd)], ['confirmed', 30]);
+    assert.deepStrictEqual([s6.status, Number(s6.fee_paid_usd)], ['confirmed', 0]);
     // A four.meme buy paid in BNB, sent one step at a time: the fee is its own transfer, found by its step's hash.
     const curve = '0x87f27655' + crypto.randomBytes(96).toString('hex');
     const feeHash = ethers.hexlify(crypto.randomBytes(32));
@@ -249,9 +250,16 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     assert.match(crosschain.lifiMismatch(row, { ...ok, sending: { ...ok.sending, token: { address: '0x' + '12'.repeat(20) } } }), /sending 0x1212/);
     assert.match(crosschain.lifiMismatch(row, { ...ok, toAddress: '0x' + '98'.repeat(20) }), /delivered to/);
     assert.strictEqual(crosschain.lifiMismatch(row, { ...ok, status: 'PENDING', fromAddress: null }), null, 'on its way: nothing to judge yet');
-    // The real one: delivered, and its fee counts.
+    // The real one: the quoted call, sent by the wallet: delivered, and its fee counts.
     const mine = await make();
     const real = ethers.hexlify(crypto.randomBytes(32));
+    const quoted = '0x' + crypto.randomBytes(120).toString('hex');
+    await db.query('UPDATE crosschain_swaps SET calls = $2 WHERE id = $1', [mine.id, JSON.stringify({ calls: [{ step: 'swap', to: crosschain.LIFI_DIAMOND, data: quoted, value: '0x0' }] })]);
+    evm = async (c, method, params) => {
+      if (method === 'eth_getTransactionReceipt' && params[0] === real) return { status: '0x1', logs: [] };
+      if (method === 'eth_getTransactionByHash' && params[0] === real) return { from: p.E.wallet, to: crosschain.LIFI_DIAMOND, input: quoted, value: '0x0' };
+      return chainRpc(c, method, params);
+    };
     record = { ...ok, sending: { ...ok.sending, txHash: real } };
     await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, mine.id, real);
     assert.strictEqual((await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, mine.id)).status, 'success');
@@ -262,7 +270,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     await reset();
     const { rows: [admin] } = await db.query('SELECT * FROM accounts WHERE wallet = $1', [ADMIN]);
     const now = Math.floor(Date.now() / 1000);
-    const stolen = jwt.sign({ sub: String(admin.id), wallet: ADMIN, iat: now - 2 * 86400 }, 'test-secret', { expiresIn: '7d' }); // signed in two days ago
+    const stolen = jwt.sign({ sub: String(admin.id), wallet: ADMIN, sw: ADMIN, sat: now - 2 * 86400, iat: now - 2 * 86400 }, 'test-secret', { expiresIn: '7d' }); // signed in two days ago
     const change = { payout_daily_usd: 10000000, user_daily_usd: 10000000, review_usd: 10000000, flag_daily_usd: 10000000, reason: 'raised' };
     assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', stolen, change)).status, 401);
     const unlinked = await call('POST', '/v1/auth/unlink', stolen, { kind: 'solana' });
@@ -282,7 +290,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     await require('../src/admin/settings').set('referrals', null, { wallet: ADMIN, action: 'referral_limits_default', reason: 'test: back to the defaults' });
   });
 
-  await t.test('F4 (Medium, fixed) a SOL payout that landed stays paid when a lagging node can\'t see it; one that never landed fails only after repeated empty answers', async () => {
+  await t.test('F4 (Medium, fixed) a SOL payout that landed stays paid when a lagging node can\'t see it; one that never landed is failed only by the owner, after the stuck alert (re-review RR-B5)', async () => {
     await reset();
     const p = await pair({ solana: true });
     await earn(p, 30);
@@ -304,23 +312,26 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     assert.strictEqual((await wd(w1.id)).status, 'sending');
     lagging = true; height = 1200; // past its last valid height (1000) and the margin, and the node can't see it
     await payouts.tick();
-    const lag = await wd(w1.id);
-    assert.strictEqual(lag.status, 'sending', 'one empty answer settles nothing');
-    assert.strictEqual(lag.missing_checks, 1);
+    for (let i = 0; i < 3; i++) await payouts.tick();
+    assert.strictEqual((await wd(w1.id)).status, 'sending', 'empty answers settle nothing');
     lagging = false;
     await payouts.tick();
     assert.strictEqual((await wd(w1.id)).status, 'sent');
     assert.strictEqual((await referrals.balance(p.R.id)).withdrawn, 15);
 
-    // One that really never landed: failed after three empty answers over two minutes, and the amount is available again.
+    // One that really never landed: stuck after 30 minutes (the owners are alerted), and failed only when the owner,
+    // having checked an explorer, marks it never landed. Then its amount is available again.
     drop = true;
     const w2 = await ask(10);
     await payouts.tick();
     height = 1500;
     for (let i = 0; i < 3; i++) await payouts.tick();
-    assert.strictEqual((await wd(w2.id)).status, 'sending', 'three answers inside two minutes: not yet');
-    await db.query(`UPDATE referral_withdrawals SET missing_since = now() - interval '3 minutes' WHERE id = $1`, [w2.id]);
+    assert.strictEqual((await wd(w2.id)).status, 'sending');
+    await db.query(`UPDATE referral_withdrawals SET sent_at = now() - interval '31 minutes' WHERE id = $1`, [w2.id]);
     await payouts.tick();
+    assert.ok((await wd(w2.id)).stuck_at, 'stuck: the owners are told');
+    assert.strictEqual((await wd(w2.id)).status, 'sending', 'never failed by itself');
+    await payouts.neverLanded(w2.id, { wallet: ADMIN, reason: 'solscan: signature not found' });
     const gone = await wd(w2.id);
     assert.strictEqual(gone.status, 'failed');
     assert.match(gone.status_detail, /never landed/);
@@ -365,7 +376,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     chain.tokenBalance = () => 10n ** 30n;
   });
 
-  await t.test('F7 (Low, fixed) after a dropped broadcast, the next payout gets the next nonce; a payout whose nonce another transaction took fails and its amount comes back', async () => {
+  await t.test('F7 (Low, fixed) after a dropped broadcast, the next payout gets the next nonce; a payout whose nonce another transaction took is stuck, and the owner marks it never landed (re-review RR-B5)', async () => {
     await reset();
     evm = chainRpc;
     const a = await pair(); await earn(a, 30);
@@ -380,8 +391,8 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     assert.strictEqual((await wd(qa.id)).status, 'sent');
     assert.strictEqual((await wd(qb.id)).status, 'sent');
 
-    // Another transaction takes a payout's nonce (an owner's manual send from the payout wallet): it fails, after
-    // repeated checks, and the user's amount is available again.
+    // Another transaction takes a payout's nonce (an owner's manual send from the payout wallet): it can never be mined.
+    // It isn't failed by itself; after 30 minutes the owners are alerted, and the owner marks it never landed.
     const c = await pair(); await earn(c, 30);
     const qc = await withdrawEvm(c, 30);
     chain.failSends = 1;
@@ -389,11 +400,12 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     const rc = await wd(qc.id);
     chain.minedCount = Number(rc.nonce) + 1; // the nonce is used up by something else
     for (let i = 0; i < 3; i++) await payouts.tick();
-    await db.query(`UPDATE referral_withdrawals SET missing_since = now() - interval '3 minutes' WHERE id = $1`, [qc.id]);
+    await db.query(`UPDATE referral_withdrawals SET sent_at = now() - interval '31 minutes' WHERE id = $1`, [qc.id]);
     await payouts.tick();
     const stuck = await wd(qc.id);
-    assert.strictEqual(stuck.status, 'failed');
-    assert.match(stuck.status_detail, /nonce was used by another transaction/);
+    assert.deepStrictEqual([stuck.status, !!stuck.stuck_at], ['sending', true]);
+    await payouts.neverLanded(qc.id, { wallet: ADMIN, reason: 'basescan: its nonce was used by another transaction' });
+    assert.strictEqual((await wd(qc.id)).status, 'failed');
     assert.strictEqual((await referrals.balance(c.R.id)).withdrawable, 30);
   });
 

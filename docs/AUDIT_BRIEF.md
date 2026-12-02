@@ -423,6 +423,32 @@ code; each proof was re-run here, then turned into a regression test asserting t
 | F7 (Low) After a dropped broadcast, the next payout was signed with the same nonce: one could never confirm, and never failed | Each payout's nonce is kept, and the next is past every payout still on its way; one whose nonce another transaction took fails after repeated checks, and its amount is available again |
 | F8 (Low) Freezing an account didn't stop a withdrawal it had already queued | Freezing moves its queued withdrawals to review, the payout job checks the freeze before signing, and a frozen account's withdrawal can't be released |
 
+### Re-review of the referral payout fixes (Opus, 2 December 2026)
+
+The Fable credits ran out as this started, so two Opus reviewers (extra-high effort) re-reviewed the fixes above, one on
+the fee paths (F1, F2) and one on sign-in and the payout job (F3 to F8). They found 16 issues, each with a proof that
+passed against the code; each proof was re-run here, then turned into a regression test asserting the fix
+(`test/feeProofReReview.test.js`, `test/payoutsReReview.test.js`, which also keep the variants that held).
+
+| Finding | What changed |
+|---|---|
+| RR-A1 (Critical) One paid fee credited again for any number of fake trades: a step hash could name any transaction the wallet ever sent, and only the first fee transaction was checked for reuse | A step's transaction counts only if it is exactly that step's prepared call, from the wallet. A fee counts only from a prepared call the wallet itself ran (`trade/txProof.js`): the transaction is the call, or `debug_traceTransaction` finds the wallet's own call frame in a batch; only what that frame paid the fee wallet counts. Every transaction a fee is counted from is recorded once for any product (`fee_txs`, migration 060) |
+| RR-A2 (High) A stranger's fee claimed by wrapping their smart-wallet call in the attacker's transaction (and the victim's trade then failed) | Fees only from the wallet's own call frame; one confirmation per wallet per transaction (`trade_proposals_confirmed_tx` on chain, hash, wallet) |
+| RR-A3 (Medium) Two honest smart-wallet trades in one ERC-4337 bundle: the first took both fees, the second never confirmed | The same: each confirms, with its own fee |
+| RR-A4 (High) A LI.FI transfer built under RektBull's integrator name, paying no fee, counted as delivered with its fee | The fee counts only when the transaction is the quoted call, sent by the swap's wallet (or traced in its batch); otherwise the swap shows delivered with no Points or referral cash |
+| RR-A5 (Low) A cross-chain hash could be squatted by reporting it first | A hash is held only by a swap that succeeded with it (migration 062); a Relay swap records the deposit Relay saw |
+| RR-A6 (Low) A native fee paid inside a call was credited in full | Measured from the trace; untraced, the fee on the least the trade was sure to deliver (`min_raw`) |
+| RR-B1 (Medium) The wallet-link alert (F5) was queued before the link was saved, so it was never delivered | Queued after the link commits |
+| RR-B2 (Medium) Seven older admin routes (airdrops, sponsored links, the research digest) accepted an old admin session | All need a fresh admin signature; a test walks every non-GET `/v1/admin` route |
+| RR-B3 (Medium) Admin rights followed the account: a wallet linked to the admin's account could sign in as admin | Tokens carry the signing wallet (`sw`); admin rights need it in `ADMIN_WALLETS`. Linking or unlinking keeps the session's signing time, signer and expiry |
+| RR-B4 (Low) A lagging nonce count could hand a payout a nonce already used by one marked sent | The next nonce is past every payout signed (sending or sent) and the mined count |
+| RR-B5 (Low) A payout that landed could be failed, and paid again, when RPC nodes lagged or lacked history | Never failed for not being found: marked stuck after 30 minutes, the owners alerted, and the owner marks it never landed (owner's decision, 2 December 2026) |
+| RR-B6 (Low) A payout could go to a wallet since unlinked, or one the owner blocked | Held for review; the user can cancel a queued or held withdrawal |
+| RR-B7 (Low) Payouts signed beyond the float or the gas; a wrong pending count could leave a nonce gap | Payouts on their way count against the float and the gas; the nonce comes from the mined count and RektBull's own record |
+| RR-B8 (Info) A receipt status other than "0x1" counted as a revert | Only 1 is paid and 0 reverted; anything else waits |
+| RR-B9 (Info) A 0% partner rate lifted every limit | A partner is a rate above 0% |
+| RR-B10 (Info) Freezing doesn't recall a payout already signed | Accepted and documented: its transaction is the payout |
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.

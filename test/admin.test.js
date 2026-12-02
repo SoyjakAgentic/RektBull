@@ -31,7 +31,7 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
 
   const { rows: [admin] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ADMIN]);
   const { rows: [user] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [USER]);
-  const stale = jwt.sign({ sub: String(admin.id), wallet: admin.wallet, iat: Math.floor(Date.now() / 1000) - 20 * 60 }, 'test-secret', { expiresIn: '30d' });
+  const stale = jwt.sign({ sub: String(admin.id), wallet: admin.wallet, sw: admin.wallet, sat: Math.floor(Date.now() / 1000) - 20 * 60, iat: Math.floor(Date.now() / 1000) - 20 * 60 }, 'test-secret', { expiresIn: '30d' });
   const call = async (method, p, body, token = issueToken(admin)) => {
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();

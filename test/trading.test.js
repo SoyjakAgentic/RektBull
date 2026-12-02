@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
 // A fake Base node (balances and receipts), started before the modules read env.
-const chain = { balances: {}, receipts: {}, txs: {} };
+const chain = { balances: {}, receipts: {}, txs: {}, traces: {} };
 const rpc = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => { body += c; });
@@ -20,6 +20,7 @@ const rpc = http.createServer((req, res) => {
     if (method === 'eth_getBalance') result = ethers.toBeHex(chain.native || 0n);
     if (method === 'eth_getTransactionReceipt') result = chain.receipts[params[0]] || null;
     if (method === 'eth_getTransactionByHash') result = chain.txs[params[0]] || null;
+    if (method === 'debug_traceTransaction') result = chain.traces[params[0]] || null;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   });
@@ -271,20 +272,24 @@ test('trading', async t => {
     await positions.tick();
     const again = await proposals.get(account, p4.id);
     assert.equal(again.status, 'failed');
-    assert.match(again.error, /already confirmed another trade/);
+    assert.match(again.error, /already confirmed this wallet's other trade/);
     assert.equal((await positions.list(account.id))[0].amount_raw, '1000000', 'counted once');
     await assert.rejects(proposals.submitted(account, p4.id, real, null, { nope: real }), /only an approved proposal|step_hashes/);
 
-    // Inside a batch (a smart wallet), with only part of the fee seen: the trade confirms, and only that part counts.
+    // Inside a batch (a smart wallet, sent by a bundler): the trace finds the wallet's own swap call, and only the fee
+    // paid inside it counts (here half of it).
     const p5 = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
     const batch = '0x' + 'bc'.repeat(32);
+    const half = delivered(FEE_WALLET, BigInt(p5.plan.summary.fee.raw) / 2n, USDC, wallet);
     chain.txs[batch] = { from: '0x' + '44'.repeat(20), to: '0x' + '55'.repeat(20), input: '0x34fcd5be' + '00'.repeat(40) + swapOf(p5).data.slice(2) + '00'.repeat(28), value: '0x0' };
-    chain.receipts[batch] = { status: '0x1', logs: [delivered(FEE_WALLET, BigInt(p5.plan.summary.fee.raw) / 2n, USDC, wallet), delivered(wallet, 5n)] };
+    chain.receipts[batch] = { status: '0x1', logs: [half, delivered(wallet, 5n)] };
+    chain.traces[batch] = { type: 'CALL', from: '0x' + '44'.repeat(20), to: '0x' + '55'.repeat(20), value: '0x0', input: chain.txs[batch].input, calls: [
+      { type: 'CALL', from: wallet, to: AH, value: '0x0', input: swapOf(p5).data, logs: [half, delivered(wallet, 5n)] }] };
     await proposals.submitted(account, p5.id, batch);
     await positions.tick();
     assert.equal((await proposals.get(account, p5.id)).status, 'confirmed');
-    const { rows: [half] } = await db.query('SELECT fee_paid_usd FROM trade_proposals WHERE id = $1', [p5.id]);
-    assert.equal(Number(half.fee_paid_usd), Math.round(p5.plan.summary.fee.usd * 50) / 100);
+    const { rows: [halfPaid] } = await db.query('SELECT fee_paid_usd FROM trade_proposals WHERE id = $1', [p5.id]);
+    assert.equal(Number(halfPaid.fee_paid_usd), Math.round(p5.plan.summary.fee.usd * 50) / 100);
 
     // A sell skips the buy checks, even with a critical token: it's how you get out.
     risk = { verdict: 'critical', flags: [{ severity: 'critical', title: 'honeypot' }] };

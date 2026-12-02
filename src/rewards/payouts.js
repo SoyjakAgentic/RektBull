@@ -161,11 +161,11 @@ const note = (id, detail, retryMinutes = 0) => db.query(
   [id, detail, retryMinutes],
 );
 const RETRY_MINUTES = 5;
-// A SOL payout counts as never landed only after this many empty answers, over at least this long, once its blockhash
-// is this far past its last valid height (finalized): one lagging RPC node can't make a paid transfer look unpaid (F4).
-const MISSING_CHECKS = 3;
-const MISSING_MINUTES = 2;
-const EXPIRY_MARGIN = 150;
+// A payout is never failed because it can't be found: a lagging or pruned RPC node could make a paid transfer look
+// unpaid, and it would be paid twice (F4, re-review RR-B5). One still unconfirmed after this long is "stuck": the owners
+// are alerted, and the owner marks it "never landed" from the admin panel after checking an explorer (`neverLanded`).
+const STUCK_MINUTES = 30;
+const EXPIRY_MARGIN = 150; // Solana: blocks past a payout's last valid height before it's no longer broadcast
 
 /** Fails a withdrawal that never happened onchain: its amount counts as available again. */
 const fail = (id, detail) => db.query(`UPDATE referral_withdrawals SET status = 'failed', status_detail = $2, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending')`, [id, detail]);
@@ -190,6 +190,16 @@ async function send(w) {
     await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = 'the account is frozen: held for review' WHERE id = $1 AND status = 'queued'`, [w.id]);
     return;
   }
+  // Only to the account's own wallet as it is now, and not one the owner blocked: a withdrawal signed before an unlink
+  // or a block waits for the owner (re-review RR-B6).
+  const { rows: [acct] } = await db.query('SELECT wallet, solana_wallet FROM accounts WHERE id = $1', [w.account_id]);
+  const current = a.kind === 'solana' ? acct?.solana_wallet : acct?.wallet;
+  const blocked = await require('../admin/settings').read(`blocked:${String(w.to_address).toLowerCase()}`).catch(() => null);
+  if (!current || (a.kind === 'solana' ? current !== w.to_address : current.toLowerCase() !== String(w.to_address).toLowerCase()) || blocked) {
+    await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = $2 WHERE id = $1 AND status = 'queued'`,
+      [w.id, blocked ? 'its wallet is blocked: held for review' : 'its wallet is no longer the account\'s: held for review']);
+    return;
+  }
   if (!(await withinEarned(w))) {
     logger.error('referral payout over what the account earned: not sent', { withdrawal: w.id, account: w.account_id });
     await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = 'over what the account has earned: held for review' WHERE id = $1 AND status = 'queued'`, [w.id]);
@@ -209,7 +219,9 @@ async function send(w) {
     const lamports = BigInt(Math.floor(Number(w.amount_usd) / price * 1e9));
     const signer = await solanaSigner();
     const have = BigInt((await rpc.solanaRpc('getBalance', [signer.address, { commitment: 'confirmed' }]))?.value || 0);
-    if (have < lamports + SOLANA_FEE_LAMPORTS + 890880n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
+    // What's already on its way counts against the float (re-review RR-B7).
+    const busy = await inFlight(w.asset, signer.address);
+    if (have < busy.raw + lamports + (busy.count + 1n) * SOLANA_FEE_LAMPORTS + 890880n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
     const r = await rpc.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
     const message = solTransferMessage(signer.address, w.to_address, lamports, r.value.blockhash);
     await logSignature(signer.address, `0x${crypto.createHash('sha256').update(message).digest('hex')}`, `referral_payout:${w.id}`);
@@ -233,15 +245,22 @@ async function send(w) {
     rpc.evmRpc(a.chain, 'eth_call', [{ to: a.token, data: ERC20.encodeFunctionData('balanceOf', [from]) }, 'latest']).then(BigInt),
     rpc.evmRpc(a.chain, 'eth_getBalance', [from, 'latest']).then(BigInt),
   ]);
-  if (bal < amount || gas === 0n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
-  // The nonce: the chain's pending count, or past every payout this wallet has signed that is still on its way,
-  // whichever is higher. A broadcast the RPC dropped can't hand its nonce to the next payout (referral audit, F7).
-  const pending = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [from, 'pending']));
-  const { rows: [mine] } = await db.query(`SELECT MAX(nonce) AS n FROM referral_withdrawals WHERE asset IN (SELECT unnest($1::text[])) AND from_address = $2 AND status = 'sending' AND nonce IS NOT NULL`,
-    [Object.keys(ASSETS).filter(k => ASSETS[k].chain === a.chain), from]);
-  const nonce = mine.n !== null && BigInt(mine.n) + 1n > pending ? BigInt(mine.n) + 1n : pending;
+  // What's already on its way counts against the float: a payout signed beyond it would revert (re-review RR-B7).
+  const busy = await inFlight(w.asset, from);
+  if (bal < busy.raw + amount) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
+  // The nonce: the chain's count of the wallet's mined transactions, or past every payout this wallet has signed (on its
+  // way or sent), whichever is higher (F7, re-review RR-B4). Nothing but payouts uses this wallet, so a node's lagging
+  // count can't hand a used nonce to a new payout, and a wrong "pending" count can't leave a gap no payout fills (RR-B7).
+  const chainAssets = Object.keys(ASSETS).filter(k => ASSETS[k].chain === a.chain);
+  const latest = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [from, 'latest']));
+  const { rows: [mine] } = await db.query(`SELECT MAX(nonce) AS n FROM referral_withdrawals WHERE asset = ANY($1::text[]) AND from_address = $2 AND status IN ('sending', 'sent') AND nonce IS NOT NULL`,
+    [chainAssets, from]);
+  const nonce = mine.n !== null && BigInt(mine.n) + 1n > latest ? BigInt(mine.n) + 1n : latest;
   const tx = await signer.populateTransaction({ to: a.token, data: ERC20.encodeFunctionData('transfer', [w.to_address, amount]), value: 0n, chainId: a.chainId, nonce: Number(nonce) });
   if (BigInt(tx.nonce) !== nonce) throw new Error(`the signer chose nonce ${tx.nonce}, not ${nonce}`);
+  // Gas for this payout and every one before it still on its way, at the fee it's signed with (RR-B7: 1 wei passed).
+  const perTx = BigInt(tx.gasLimit || 0) * BigInt(tx.maxFeePerGas || tx.gasPrice || 0);
+  if (perTx === 0n || gas < perTx * (busy.chainCount + 1n)) return note(w.id, 'waiting for the payout wallet to be topped up (gas)', RETRY_MINUTES);
   const unsigned = ethers.Transaction.from({ ...tx, from: undefined });
   await logSignature(from, unsigned.unsignedHash, `referral_payout:${w.id}`);
   const raw = await signer.signTransaction(tx);
@@ -259,47 +278,67 @@ async function send(w) {
 async function confirm(w) {
   const a = ASSETS[w.asset];
   const paid = () => db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id]);
-  /** Counts an empty answer; true once there have been enough, over long enough, to call it final. */
-  const missing = async () => {
-    const { rows: [m] } = await db.query(
-      `UPDATE referral_withdrawals SET missing_checks = missing_checks + 1, missing_since = COALESCE(missing_since, now()) WHERE id = $1 RETURNING missing_checks, missing_since`, [w.id]);
-    return m.missing_checks >= MISSING_CHECKS && Date.now() - new Date(m.missing_since).getTime() >= MISSING_MINUTES * 60 * 1000;
-  };
-  const seen = () => (w.missing_checks ? db.query('UPDATE referral_withdrawals SET missing_checks = 0, missing_since = NULL WHERE id = $1', [w.id]) : null);
   if (a.kind === 'solana') {
     const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }]))?.value?.[0];
     // An error counts only once finalized: on a fork that's dropped, the same transaction can still land (F4).
-    if (st && st.err) return st.confirmationStatus === 'finalized' ? fail(w.id, `failed onchain (${JSON.stringify(st.err)})`) : seen();
-    if (st && ['confirmed', 'finalized'].includes(st.confirmationStatus)) return paid();
-    if (st) { await seen(); return; } // processed: on its way
+    if (st && st.err && st.confirmationStatus === 'finalized') return fail(w.id, `failed onchain (${JSON.stringify(st.err)})`);
+    if (st && !st.err && ['confirmed', 'finalized'].includes(st.confirmationStatus)) return paid();
+    if (st) return; // processed, or an error not yet final: on its way
     const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }]));
-    if (height > Number(w.last_valid_block_height) + EXPIRY_MARGIN) {
-      // Past its last valid height, at finalized and with a margin: if it isn't on the chain now, it never will be.
-      // Asked again in full (getTransaction, finalized), and only after repeated empty answers (F4).
-      const tx = await rpc.solanaRpc('getTransaction', [w.tx_hash, { encoding: 'json', commitment: 'finalized', maxSupportedTransactionVersion: 0 }]);
-      if (tx) return tx.meta?.err ? fail(w.id, `failed onchain (${JSON.stringify(tx.meta.err)})`) : paid();
-      if (await missing()) return fail(w.id, 'it never landed (its blockhash expired): nothing was sent');
-      return;
-    }
-    await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
-    return;
+    // Past its last valid height it can't land any more, so it isn't broadcast again; but not being found isn't proof
+    // it never landed (a node without that history): it waits for the owner (RR-B5).
+    if (height <= Number(w.last_valid_block_height) + EXPIRY_MARGIN) await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
+    return stuck(w);
   }
   const receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [w.tx_hash]);
   if (receipt) {
-    if (receipt.status === '0x1') return paid();
-    return fail(w.id, 'the transfer reverted onchain: nothing was sent');
+    // Only a clear answer settles it: 1 paid, 0 reverted; anything else (a node's odd answer) waits (RR-B8).
+    let status = null;
+    try { status = receipt.status === undefined || receipt.status === null ? null : BigInt(receipt.status); } catch { status = null; }
+    if (status === 1n) return paid();
+    if (status === 0n) return fail(w.id, 'the transfer reverted onchain: nothing was sent');
+    return;
   }
-  // The wallet's nonce has moved past this payout's, and it has no receipt: another transaction took the nonce, so this
-  // one can never be mined (F7). Asked on repeated checks, so a lagging node's missing receipt doesn't fail a paid one.
-  if (w.nonce !== null && w.nonce !== undefined && w.from_address) {
-    const done = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [w.from_address, 'latest']));
-    if (done > BigInt(w.nonce)) {
-      if (await missing()) return fail(w.id, 'its nonce was used by another transaction, so it can never be mined: nothing was sent');
-      return;
-    }
-  }
-  await seen();
+  // No receipt: broadcast again (the same transaction, so it can be paid only once), and after a while tell the owner.
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [w.raw_tx]).catch(() => {});
+  return stuck(w);
+}
+
+/** What's on its way from a payout wallet: in this asset (smallest units), and how many on its chain. */
+async function inFlight(asset, from) {
+  const chain = ASSETS[asset].chain || 'solana';
+  const sameChain = Object.keys(ASSETS).filter(k => (ASSETS[k].chain || 'solana') === chain);
+  const { rows: [r] } = await db.query(
+    `SELECT COALESCE(SUM(amount_raw::numeric) FILTER (WHERE asset = $1), 0)::text AS raw, COUNT(*) FILTER (WHERE asset = $1) AS count, COUNT(*) AS chain_count
+     FROM referral_withdrawals WHERE status = 'sending' AND from_address = $2 AND asset = ANY($3::text[])`,
+    [asset, from, sameChain],
+  );
+  return { raw: BigInt(r.raw.split('.')[0]), count: BigInt(r.count), chainCount: BigInt(r.chain_count) };
+}
+
+/** A payout unconfirmed for STUCK_MINUTES: marked, and the owners alerted once (re-review RR-B5, RR-B7). */
+async function stuck(w) {
+  if (w.stuck_at || Date.now() - new Date(w.sent_at).getTime() < STUCK_MINUTES * 60 * 1000) return;
+  const { rowCount } = await db.query(`UPDATE referral_withdrawals SET stuck_at = now(), status_detail = 'sent; not confirmed yet, and the team is checking it' WHERE id = $1 AND status = 'sending' AND stuck_at IS NULL`, [w.id]);
+  if (!rowCount) return;
+  await alertOwners(`payout_stuck:${w.id}`, `A referral payout hasn't confirmed after ${STUCK_MINUTES} minutes`,
+    `Withdrawal ${w.id} (${ASSETS[w.asset].label}, $${Number(w.amount_usd).toFixed(2)}) was sent as ${w.tx_hash} and hasn't been seen confirmed. It's broadcast again on every check. Look it up on an explorer: if it landed, it will confirm by itself; if it can never land (an expired Solana blockhash, or an EVM nonce used by something else), mark it "never landed" in the admin panel (Referrals) so its amount is available again. Payouts behind it on the same chain wait until it settles.`)
+    .catch(err => logger.warn('referral payouts: the stuck-payout alert failed', { error: err.message }));
+}
+
+/**
+ * The owner's decision, after checking an explorer, that a stuck payout never landed (re-review RR-B5): failed, and its
+ * amount available again. Only a payout already stuck; never sends anything.
+ */
+async function neverLanded(id, { wallet, reason }) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) throw Object.assign(new PayoutRefused('No such withdrawal.'), { status: 404 });
+  if (!reason || String(reason).trim().length < 3) throw Object.assign(new PayoutRefused('Say what you checked (the explorer showed it never landed).'), { status: 400 });
+  const { rows: [w] } = await db.query(
+    `UPDATE referral_withdrawals SET status = 'failed', status_detail = 'never landed (checked by the team): nothing was sent', reviewed_by = $2, finished_at = now()
+     WHERE id = $1 AND status = 'sending' AND stuck_at IS NOT NULL RETURNING *`, [id, wallet]);
+  if (!w) throw Object.assign(new PayoutRefused('Only a payout marked stuck (unconfirmed for 30 minutes) can be marked never landed.'), { status: 409 });
+  await require('../admin/settings').note({ wallet, action: 'referral_payout_never_landed', key: `referral_withdrawals:${id}`, reason });
+  return w;
 }
 
 /** The trade service's payout job: confirms what was sent, then sends what's queued, oldest first. */
@@ -324,4 +363,4 @@ async function tick({ limit = 10 } = {}) {
   });
 }
 
-module.exports = { ASSETS, minFor, configured, floats, tick, send, confirm, setSigners, solTransferMessage, PayoutRefused, _reset: () => { signers = { evm: null, solana: null }; solanaCached = null; } };
+module.exports = { ASSETS, minFor, configured, floats, tick, send, confirm, neverLanded, setSigners, solTransferMessage, PayoutRefused, STUCK_MINUTES, _reset: () => { signers = { evm: null, solana: null }; solanaCached = null; } };

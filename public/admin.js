@@ -385,7 +385,10 @@
         el('td', { class: 'small' }, w.status, el('br'), w.status_detail || ''),
         el('td', {}, ...(w.status === 'review' ? [
           el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, true) }, 'Release'),
-          el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, false) }, 'Refuse')] : []))))) : el('p', { class: 'small muted' }, 'None.'),
+          el('button', { class: 'btn', type: 'button', onclick: () => reviewWithdrawal(w, false) }, 'Refuse')]
+          : w.status === 'sending' && w.stuck ? [
+            w.tx_url ? el('a', { href: w.tx_url, target: '_blank', rel: 'noopener', class: 'small' }, 'Check on the explorer') : '',
+            el('button', { class: 'btn', type: 'button', onclick: () => neverLanded(w) }, 'Never landed')] : []))))) : el('p', { class: 'small muted' }, 'None.'),
       el('h3', {}, 'Top referrers'),
       r.top_referrers.length ? table(['Account', 'Code', 'Referred', 'Earned', 'Partner rate', 'Daily limit', ''], r.top_referrers.map(x => el('tr', {},
         el('td', {}, String(x.account_id)), el('td', {}, x.code), el('td', {}, String(x.referees)), el('td', {}, dollars(x.earned_usd)),
@@ -403,6 +406,8 @@
     if (reason === null) return;
     try { await api(method, path, { ...body, reason }); say('referrals-msg', `${what}: done.`, 'ok'); await loadReferrals(); } catch (err) { say('referrals-msg', err.status === 401 ? 'Your sign-in is older than 15 minutes, or ended. Sign in again.' : err.message, 'bad'); }
   }
+  // Only after checking the explorer: if it did land, marking it would let the user withdraw the same amount again.
+  const neverLanded = w => refChange(`Mark ${dollars(w.amount_usd)} in ${w.label} (${w.tx_hash}) as never landed, so it's available to withdraw again. Only if the explorer shows it never landed`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/never-landed`, {});
   const reviewWithdrawal = (w, approve) => refChange(`${approve ? 'Release' : 'Refuse'} ${dollars(w.amount_usd)} in ${w.label} to ${w.to_address}`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/review`, { approve });
   const freeze = x => refChange(`${x.frozen ? 'Unfreeze' : 'Freeze'} account ${x.account_id}'s referral earnings`, 'POST', `/v1/admin/referrals/${x.account_id}/frozen`, { frozen: !x.frozen });
   function saveRefLimits() {

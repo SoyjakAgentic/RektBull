@@ -123,15 +123,20 @@ async function createChallenge({ address, chainId, kind = 'evm', linkAccountId =
 const present = a => ({ id: a.id, wallet: a.wallet || null, solana_wallet: a.solana_wallet || null });
 
 /**
- * A session token. `sat` is when a wallet last signed for it (a sign-in, or a link): only a fresh signature sets it,
- * and the admin panel's changes and linking or unlinking a wallet need it within 15 minutes (referral audit, F3, F5).
- * A token re-issued without a new signature (an unlink) keeps the old `sat` and expiry, so it can't renew a session.
+ * A session token. `sat` is when the account's wallet signed in, and `sw` is the wallet that signed: only a sign-in
+ * sets them. The admin panel's changes and linking or unlinking a wallet need `sat` within 15 minutes, and admin rights
+ * need `sw` to be one of ADMIN_WALLETS (referral audit F3, F5; re-review RR-B3: a wallet merely linked to an admin's
+ * account isn't an admin). A token re-issued after a link or an unlink keeps the caller's `sat`, `sw` and expiry, so
+ * neither can renew a session or make it fresh.
  */
-function issueToken(account, { signedAt = Math.floor(Date.now() / 1000), exp = null } = {}) {
+function issueToken(account, { signedAt = Math.floor(Date.now() / 1000), signer = null, exp = null } = {}) {
   if (!env.jwtSecret) throw new Error('JWT_SECRET is not set');
-  const payload = { sub: String(account.id), wallet: account.wallet || null, ...(account.solana_wallet ? { sol: account.solana_wallet } : {}), sat: signedAt };
+  const sw = signer || account.wallet || account.solana_wallet || null;
+  const payload = { sub: String(account.id), wallet: account.wallet || null, ...(account.solana_wallet ? { sol: account.solana_wallet } : {}), sat: signedAt, ...(sw ? { sw } : {}) };
   return exp ? jwt.sign({ ...payload, exp }, env.jwtSecret) : jwt.sign(payload, env.jwtSecret, { expiresIn: `${SESSION_DAYS}d` });
 }
+/** The caller's session, kept as it is on a token re-issued without a sign-in (a link or an unlink). */
+const kept = (session = {}) => ({ signedAt: session.sat || 0, signer: session.sw || null, exp: session.exp || null });
 
 const blocked = async a => {
   const settings = require('../admin/settings');
@@ -166,7 +171,7 @@ async function verifyChallenge({ challengeId, signature: sig }) {
     );
     // Blocking either of an account's wallets blocks the account.
     if (await blocked(account)) throw Object.assign(new Error('This wallet can\'t sign in to RektBull.'), { status: 403 });
-    return { token: issueToken(account), account: present(account) };
+    return { token: issueToken(account, { signer: ch.wallet }), account: present(account) };
   });
 }
 
@@ -175,28 +180,35 @@ async function verifyChallenge({ challengeId, signature: sig }) {
  * Refused if the account already has another wallet of that kind, or the
  * wallet is another account's (accounts aren't merged: sign in with it instead).
  */
-async function linkWallet({ accountId, challengeId, signature: sig }) {
-  return db.tx(async c => {
+async function linkWallet({ accountId, challengeId, signature: sig, session = {} }) {
+  const keep = kept(session);
+  const out = await db.tx(async c => {
     const ch = await useChallenge(c, challengeId, accountId, sig);
     const col = COLUMN[ch.kind];
     const { rows: [me] } = await c.query('SELECT id, wallet, solana_wallet FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
     if (!me) throw Object.assign(new Error('No such account'), { status: 404 });
     const label = ch.kind === 'solana' ? 'Solana' : 'EVM';
-    if (me[col] === ch.wallet) return { token: issueToken(me), account: present(me), already_linked: true }; // a fresh signature: the new wallet's
+    if (me[col] === ch.wallet) return { token: issueToken(me, keep), account: present(me), already_linked: true };
     if (me[col]) throw Object.assign(new Error(`This account already has a ${label} wallet (${me[col]}). Unlink it first to link another.`), { status: 409, code: 'already_linked' });
     const { rows: other } = await c.query(`SELECT id FROM accounts WHERE ${col} = $1`, [ch.wallet]);
     if (other.length) throw Object.assign(new Error(`That wallet already has its own RektBull account. Sign in with it to use that account; accounts aren't merged.`), { status: 409, code: 'wallet_has_account' });
     if (await blocked({ [col]: ch.wallet })) throw Object.assign(new Error('This wallet can\'t be used on RektBull.'), { status: 403 });
     // When it was linked: a wallet linked in the last REFERRAL_NEW_WALLET_HOURS can't receive a referral withdrawal.
     const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${LINKED[ch.kind]} = now() WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId, ch.wallet]);
-    // The owner is told, on every channel they set up (referral audit, F5: a stolen session linking its own wallet).
-    await linkedAlert(c, me, label, ch.wallet).catch(err => require('../config/logger').warn('a wallet-link alert failed', { account: accountId, error: err.message }));
-    return { token: issueToken(account), account: present(account) };
+    return { token: issueToken(account, keep), account: present(account), linked: { me, label, wallet: ch.wallet } };
   });
+  // The owner is told, on every channel they set up (referral audit, F5: a stolen session linking its own wallet),
+  // once the link is saved: the alert's deliveries are queued from another connection (re-review RR-B1).
+  if (out.linked) {
+    const { me, label, wallet } = out.linked;
+    delete out.linked;
+    await linkedAlert(me, label, wallet).catch(err => require('../config/logger').warn('a wallet-link alert failed', { account: accountId, error: err.message }));
+  }
+  return out;
 }
 
-async function linkedAlert(c, me, label, wallet) {
-  const { rows } = await c.query(
+async function linkedAlert(me, label, wallet) {
+  const { rows } = await db.query(
     `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
      VALUES ($1, $2, 'wallet_linked', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
     [me.id, me.wallet || me.solana_wallet, `A ${label} wallet was linked to your RektBull account`,
@@ -211,7 +223,7 @@ async function linkedAlert(c, me, label, wallet) {
  * unlink, so the token it returns keeps the caller's `sat` and expiry (`session`: { sat, exp }).
  */
 async function unlinkWallet({ accountId, kind, session = {} }) {
-  const keep = { signedAt: session.sat || 0, exp: session.exp || null };
+  const keep = kept(session);
   if (!KINDS.includes(kind)) throw challengeError("kind must be 'evm' or 'solana'");
   return db.tx(async c => {
     const { rows: [me] } = await c.query('SELECT id, wallet, solana_wallet FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
@@ -235,7 +247,7 @@ function readToken(token) {
   if (!env.jwtSecret) return null;
   try {
     const p = jwt.verify(token, env.jwtSecret);
-    return { id: Number(p.sub), wallet: p.wallet || null, solana_wallet: p.sol || null, iat: p.iat, sat: p.sat || null, exp: p.exp, ...(p.scope ? { scope: p.scope, jti: p.jti } : {}), ...(p.tg ? { tg: p.tg } : {}) };
+    return { id: Number(p.sub), wallet: p.wallet || null, solana_wallet: p.sol || null, iat: p.iat, sat: p.sat || null, sw: p.sw || null, exp: p.exp, ...(p.scope ? { scope: p.scope, jti: p.jti } : {}), ...(p.tg ? { tg: p.tg } : {}) };
   } catch {
     return null;
   }

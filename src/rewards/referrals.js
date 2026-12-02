@@ -58,8 +58,9 @@ function checkLimits(input = {}) {
  * earnings-spike reviews; every other check still applies.
  */
 function accountLimit(code, l = limits()) {
-  if (code?.no_daily_limit) return { daily: null, partner: code.partner_bps !== null && code.partner_bps !== undefined };
-  const partner = code?.partner_bps !== null && code?.partner_bps !== undefined;
+  // A partner: a partner rate above 0% (a 0% rate stops an account's referrer cash; it lifts no limit: re-review RR-B9).
+  const partner = Number(code?.partner_bps) > 0;
+  if (code?.no_daily_limit) return { daily: null, partner };
   if (code?.daily_limit_usd !== null && code?.daily_limit_usd !== undefined) return { daily: Number(code.daily_limit_usd), partner };
   return { daily: partner ? null : l.user_daily_usd, partner };
 }
@@ -271,6 +272,20 @@ async function confirmWithdrawal(account, id, signature) {
   });
 }
 
+/**
+ * The user cancels their own withdrawal while it's still queued or held for review (re-review RR-B6: a wallet they've
+ * since lost, say): its amount is available again. One the payout job is signing at that moment isn't sent: the job
+ * records a payout only while it's still queued.
+ */
+async function cancelWithdrawal(account, id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) throw refused('No such withdrawal.', 404);
+  const { rows: [w] } = await db.query(
+    `UPDATE referral_withdrawals SET status = 'cancelled', status_detail = 'cancelled by you', finished_at = now()
+     WHERE id = $1 AND account_id = $2 AND status IN ('unsigned', 'queued', 'review') RETURNING *`, [id, account.id]);
+  if (!w) throw refused('Only a withdrawal that is queued or waiting for review can be cancelled; one being sent can\'t be stopped.', 409);
+  return present(w);
+}
+
 function present(w) {
   const a = payouts.ASSETS[w.asset];
   return {
@@ -336,7 +351,7 @@ async function adminOverview() {
   return {
     totals: { earned_usd: usd(t.earned), paid_usd: usd(t.paid), owed_usd: usd(Number(t.earned) - Number(t.paid)), pending_usd: usd(t.pending), sent_24h_usd: usd(t.sent_24h), referrals: t.referrals },
     limits: { ...limits(), partner_max_pct: env.referralPartnerMaxBps / 100 },
-    open: review.map(w => ({ ...present(w), account_id: w.account_id })),
+    open: review.map(w => ({ ...present(w), account_id: w.account_id, stuck: !!w.stuck_at })),
     top_referrers: top.map(r => ({ account_id: r.account_id, code: r.code, referees: r.referees, earned_usd: usd(r.earned), partner_pct: r.partner_bps === null ? null : r.partner_bps / 100, frozen: !!r.frozen_at, frozen_reason: r.frozen_reason, daily_limit_usd: accountLimit(r).daily, custom_limit: r.no_daily_limit || r.daily_limit_usd !== null })),
     floats,
   };
@@ -396,6 +411,6 @@ async function review(id, approve, { wallet, reason }) {
 }
 
 module.exports = {
-  codeFor, setCode, attach, onFee, balance, prepareWithdrawal, confirmWithdrawal, overview, terms, present,
+  codeFor, setCode, attach, onFee, balance, prepareWithdrawal, confirmWithdrawal, cancelWithdrawal, overview, terms, present,
   adminOverview, setFrozen, setPartner, setAccountLimit, review, limits, checkLimits, accountLimit, CODE_RE,
 };

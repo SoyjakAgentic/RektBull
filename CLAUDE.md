@@ -86,7 +86,8 @@
   wait and the owner is alerted); over an account's daily limit (none for partners) or the review threshold, a
   withdrawal waits for the owner's review, never refused. The limits are admin settings. Each payout is signed and recorded before it's
   broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
-  account and release or refuse a held withdrawal, never send or name a destination.
+  account, release or refuse a held withdrawal, and mark a stuck payout never landed (a payout is never failed just
+  because it can't be found), never send or name a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

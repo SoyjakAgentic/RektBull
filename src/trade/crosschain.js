@@ -474,10 +474,18 @@ async function submitted(account, id, txHash) {
 /** Relay's or LI.FI's own status for a sent swap: { status, dest_tx_hash, detail } (status null while it's on its way). */
 async function providerStatus(row) {
   if (row.provider === 'relay') {
+    // Without a request id there is nothing to ask Relay: say so rather than ask for ever (re-review, Info).
+    if (!row.request_id) return { status: 'failed', detail: 'Relay gave this quote no request id, so its progress can\'t be followed: check your wallet, or Relay\'s explorer' };
     const s = await relay.status(row.request_id);
     const dest = (s.txHashes || [])[0] || null;
-    if (s.status === 'success') return { status: 'success', dest_tx_hash: dest, detail: 'delivered' };
-    if (s.status === 'refund') return { status: 'refunded', dest_tx_hash: dest, detail: `refunded to your wallet${s.failReason ? ` (${s.failReason})` : ''}` };
+    // The deposit's own hash, as Relay saw it: recorded instead of whatever hash was reported for this swap, so a hash
+    // someone else reported for their own request can't be held by it (re-review RR-A5).
+    const evm = CHAINS[row.from_chain].evm;
+    const ins = (s.inTxHashes || []).map(h => (evm ? String(h).toLowerCase() : String(h)));
+    const mine = evm ? String(row.tx_hash || '').toLowerCase() : row.tx_hash;
+    const deposit = ins.length ? (ins.includes(mine) ? mine : ins[0]) : null;
+    if (s.status === 'success') return { status: 'success', dest_tx_hash: dest, tx_hash: deposit, detail: 'delivered' };
+    if (s.status === 'refund') return { status: 'refunded', dest_tx_hash: dest, tx_hash: deposit, detail: `refunded to your wallet${s.failReason ? ` (${s.failReason})` : ''}` };
     if (s.status === 'failure' && s.refundFailReason) return { status: 'failed', dest_tx_hash: dest, detail: `failed and couldn't be refunded automatically (${s.refundFailReason}); Relay's support can help` };
     return { status: null, detail: s.status || 'on its way' };
   }
@@ -516,20 +524,70 @@ function lifiMismatch(row, s) {
 }
 
 /** Checks a sent swap with its provider (at most every 10 seconds); on success, the fee counts as earned and earns Points. */
+/**
+ * Whether the chain shows this swap's fee paid (referral audit re-review, RR-A4). Relay: its fee is RektBull's balance at
+ * Relay for this request, and the request's id came from RektBull's own quote, so Relay's "success" is the proof. LI.FI:
+ * the sender's own wallet ran exactly the quoted call, which carries RektBull's fee (the transaction is that call, or
+ * tracing finds it); a transfer under RektBull's name that the user built themselves pays nothing and counts nothing.
+ * { ok, why }; throws when the chain couldn't be read (asked again on the next check).
+ */
+async function feeShown(row) {
+  if (row.provider === 'relay') return { ok: true };
+  if (!CHAINS[row.from_chain].evm) return { ok: false, why: 'its transaction couldn\'t be checked' };
+  const call = (row.calls?.calls || []).find(c => c.step === 'swap');
+  if (!call) return { ok: false, why: 'it has no quoted call to check' };
+  const [receipt, tx] = await Promise.all([
+    rpc.evmRpc(row.from_chain, 'eth_getTransactionReceipt', [row.tx_hash]),
+    rpc.evmRpc(row.from_chain, 'eth_getTransactionByHash', [row.tx_hash]),
+  ]);
+  if (!receipt || !tx) throw new Error('its transaction isn\'t visible yet');
+  if (receipt.status !== '0x1') return { ok: false, why: 'its transaction reverted' };
+  const proof = require('./txProof');
+  if (proof.direct(tx, call, row.sender)) return { ok: true };
+  const traced = await proof.trace(row.from_chain, row.tx_hash);
+  if (traced && proof.findCall(traced, call, row.sender)) return { ok: true };
+  return { ok: false, why: traced ? 'your wallet didn\'t send the swap RektBull quoted in it' : 'the swap RektBull quoted couldn\'t be found in it' };
+}
+
+/** Checks a sent swap with its provider (at most every 10 seconds); on success with its fee shown, the fee counts and earns Points. */
 async function refresh(row) {
   if (row.status !== 'submitted') return row;
   if (row.checked_at && Date.now() - new Date(row.checked_at).getTime() < 10_000) return row;
   let s;
   try { s = await providerStatus(row); } catch (err) { s = { status: null, detail: `couldn't read its status (${err.message})` }; }
-  const { rows } = await db.query(
-    `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2,
-       status = COALESCE($3, status), dest_tx_hash = COALESCE($4, dest_tx_hash), finished_at = CASE WHEN $3::text IS NULL THEN finished_at ELSE now() END
-     WHERE id = $1 AND status = 'submitted' RETURNING *`,
-    [row.id, s.detail, s.status, s.dest_tx_hash || null],
-  );
+  let shown = null;
+  if (s.status === 'success' && row.fee_usd !== null) {
+    try { shown = await feeShown(row); } catch (err) { s = { status: null, detail: `delivered; confirming its transaction onchain (${err.message})` }; }
+    if (shown && !shown.ok) s.detail = `${s.detail}; no Points or referral cash: ${shown.why}`;
+  }
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2, tx_hash = COALESCE($5, tx_hash),
+         status = COALESCE($3, status), dest_tx_hash = COALESCE($4, dest_tx_hash), finished_at = CASE WHEN $3::text IS NULL THEN finished_at ELSE now() END
+       WHERE id = $1 AND status = 'submitted' RETURNING *`,
+      [row.id, s.detail, s.status, s.dest_tx_hash || null, s.tx_hash || null],
+    ));
+  } catch (err) {
+    if (err.code !== '23505') throw err; // its hash already belongs to a swap that succeeded with it
+    ({ rows } = await db.query(`UPDATE crosschain_swaps SET checked_at = now(), status = 'failed', status_detail = 'that transaction is already recorded for another swap', finished_at = now() WHERE id = $1 AND status = 'submitted' RETURNING *`, [row.id]));
+  }
   const now = rows[0] || row;
-  if (now.status === 'success' && now.fee_usd !== null) {
-    await require('../rewards/points').safeCredit({ accountId: now.account_id, source: 'crosschain', ref: now.id, feeUsd: Number(now.fee_usd) });
+  if (rows.length && now.status === 'success' && shown?.ok) {
+    // Each transaction a fee is counted from counts once, for any product (fee_txs, shared with Trade desk trades).
+    const counted = await db.tx(async c => {
+      try {
+        // Relay's fee belongs to its request (read by its id, whatever hash was reported); LI.FI's to its transaction.
+        const hash = now.provider === 'relay' && now.request_id ? `relay:${now.request_id}` : now.tx_hash;
+        await require('./positions').feeTx(c, { chain: now.from_chain, hash, wallet: now.sender, product: 'crosschain', ref: now.id, usd: Number(now.fee_usd) });
+      } catch (err) {
+        if (err.code === '23505') return false;
+        throw err;
+      }
+      await c.query('UPDATE crosschain_swaps SET fee_counted = true WHERE id = $1', [now.id]);
+      return true;
+    });
+    if (counted) await require('../rewards/points').safeCredit({ accountId: now.account_id, source: 'crosschain', ref: now.id, feeUsd: Number(now.fee_usd) });
   }
   return now;
 }

@@ -73,8 +73,13 @@ async function currentWallets(req, res, next) {
   } catch (err) { next(err); }
 }
 
+/**
+ * An admin: a full session (not an extension's or Telegram's) signed in by a wallet in ADMIN_WALLETS (`sw`, the wallet
+ * that signed), never one merely linked to an admin's account (re-review RR-B3).
+ */
+const isAdmin = account => !!account && !account.scope && !!account.sw && env.adminWallets.includes(String(account.sw).toLowerCase());
 function requireAdmin(req, res, next) {
-  if (!req.account || !env.adminWallets.includes(req.account.wallet)) return res.status(403).json({ error: 'forbidden' });
+  if (!isAdmin(req.account)) return res.status(403).json({ error: 'forbidden' });
   next();
 }
 
@@ -86,7 +91,7 @@ function requireAdmin(req, res, next) {
 const FRESH_SECONDS = 15 * 60;
 const freshlySigned = account => !!account && !account.scope && account.sat > 0 && Date.now() / 1000 - account.sat <= FRESH_SECONDS;
 function requireFreshAdmin(req, res, next) {
-  if (!req.account || req.account.scope || !env.adminWallets.includes(req.account.wallet)) return res.status(403).json({ error: 'forbidden' });
+  if (!isAdmin(req.account)) return res.status(403).json({ error: 'forbidden' });
   if (!freshlySigned(req.account)) {
     return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet to make changes (an admin change needs a signature from the last 15 minutes).' });
   }
@@ -101,4 +106,4 @@ function requireFreshSignIn(req, res, next) {
   next();
 }
 
-module.exports = { optionalAuth, requireAuth, requireEvmWallet, requireTradeWallet, currentWallets, requireAdmin, requireFreshAdmin, requireFreshSignIn, FRESH_SECONDS };
+module.exports = { optionalAuth, requireAuth, requireEvmWallet, requireTradeWallet, currentWallets, requireAdmin, requireFreshAdmin, requireFreshSignIn, isAdmin, FRESH_SECONDS };

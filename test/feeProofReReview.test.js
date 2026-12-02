@@ -1,8 +1,9 @@
 /**
- * Re-review of the referral audit's F1 and F2 fixes (trade/positions.js feeProof, settle and sentFor; trade/crosschain.js
- * lifiMismatch and providerStatus). Each finding's proof passes while the finding is open; variants that held assert the
- * safe behaviour and say "(held)". Nothing here touches a real key, network or funds: RPC, LI.FI, Relay and prices are
- * stand-ins, as in test/referralsFable.test.js.
+ * Re-review of the referral audit's F1 and F2 fixes (trade/positions.js feeProof, settle and sentFor; trade/txProof.js;
+ * trade/crosschain.js feeShown, lifiMismatch and providerStatus): each finding's proof, turned into a regression test
+ * that asserts the fixed behaviour ("fixed" in its title), and the variants that held ("(held)"). Nothing here touches a
+ * real key, network or funds: RPC (with call traces where a test gives one), LI.FI, Relay and prices are stand-ins, as
+ * in test/referralsFable.test.js.
  *
  *   TEST_DATABASE_URL=postgres://rb:rb@localhost:5432/rektbull_test node --test test/feeProofReReview.test.js
  */
@@ -67,12 +68,16 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
   const log = (token, from, to, amount) => ({ address: token, topics: [TRANSFER, pad(from), pad(to)], data: ethers.toBeHex(amount, 32) });
   const hashOf = () => ethers.hexlify(crypto.randomBytes(32));
   const txs = new Map(); // hash -> { tx, receipt }
+  const traces = new Map(); // hash -> callTracer's tree; none: the RPC can't trace it
   const mined = (hash, tx, logs, status = '0x1') => { txs.set(hash, { tx: { hash, value: '0x0', ...tx }, receipt: { transactionHash: hash, status, logs } }); return hash; };
   const evmChain = async (c, method, params) => {
     if (method === 'eth_getTransactionReceipt') return txs.get(params[0])?.receipt || null;
     if (method === 'eth_getTransactionByHash') return txs.get(params[0])?.tx || null;
+    if (method === 'debug_traceTransaction') { if (traces.has(params[0])) return traces.get(params[0]); throw new Error('the method debug_traceTransaction does not exist'); }
     throw new Error(`unexpected RPC ${method}`);
   };
+  /** A call frame, as Geth's callTracer gives it (with logs). */
+  const frame = (from, to, input, logs = [], calls = [], value = '0x0', extra = {}) => ({ type: 'CALL', from, to, input, value, logs, calls, ...extra });
   /** A 0x Settler swap's calldata: random actions, with the fee wallet named in it (as 0x encodes its fee). */
   const swapData = () => '0x1fff991f' + crypto.randomBytes(160).toString('hex') + FEE.slice(2).padStart(64, '0');
   const usdcFee = (o = {}) => ({ pct: 1, asset: 'USDC', amount: '500', usd: 500, raw: '500000000', token: USDC, recipient: FEE, ...o });
@@ -92,7 +97,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
 
   /* ───────────────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-  await t.test('RR-A1 (Critical) one fee, paid once, is credited again for any number of trades: a step hash may name any transaction the wallet ever sent, and only the first fee-carrying hash is checked for reuse', async () => {
+  await t.test('RR-A1 (Critical, fixed) one fee, paid once, counts once: a step hash counts only as exactly that step\'s prepared call, and a fee only from a call the wallet itself ran', async () => {
     evm = evmChain;
     const p = await pair();
     const W = p.E.wallet;
@@ -119,7 +124,9 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
       await submit(p.E, id, fake, { approve: paid });
       await positions.tick();
       const s = await row(id);
-      assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 500, fake], 'the old $500 counts again; only the 1-unit transfer\'s hash is recorded');
+      // Confirmed on its calldata alone (an untraceable batch is how a smart wallet's trade looks too), but no fee: the
+      // old trade isn't this proposal's 'approve' step, and nothing shows the wallet ran the swap.
+      assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 0, null]);
     }
 
     // Variant 2, no contract at all: the main transaction is a WETH self-transfer of 1 wei with the swap's calldata after
@@ -132,14 +139,22 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(p.E, id, main, { swap: dust, approve: paid });
     await positions.tick();
     const s = await row(id);
-    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 500, dust]);
+    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 0, null], 'a USDC transfer isn\'t the prepared swap call');
 
-    // $500 paid once (plus $0.000004), credited five times: $750 to the referrer and $250 to the referred user, withdrawable.
-    assert.strictEqual(await cash(p.R.id), 750);
-    assert.strictEqual(await cash(p.E.id), 250);
-    await pastHold([p.R.id, p.E.id]);
-    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 750);
-    assert.strictEqual((await referrals.balance(p.E.id)).withdrawable, 250);
+    // Traced, the fake is plainly not the wallet's swap: the wallet calls its own contract, which never calls 0x.
+    const d4 = swapData();
+    const id4 = await approved(p.E, { swap: d4 });
+    const fake4 = mined(hashOf(), { from: W, to: C, input: RUN.encodeFunctionData('run', [d4]) }, [log(WETH, C, W, 1n), log(USDC, C, FEE, 1n)]);
+    traces.set(fake4, frame(W, C, RUN.encodeFunctionData('run', [d4]), [log(WETH, C, W, 1n), log(USDC, C, FEE, 1n)]));
+    await submit(p.E, id4, fake4, { approve: paid });
+    await positions.tick();
+    const s4 = await row(id4);
+    assert.strictEqual(s4.status, 'failed');
+    assert.match(s4.error, /isn't the trade RektBull prepared/);
+
+    // $500 paid once, counted once: $150 to the referrer and $50 to the referred user.
+    assert.strictEqual(await cash(p.R.id), 150);
+    assert.strictEqual(await cash(p.E.id), 50);
 
     // Variant 3, across products, with no dust at all: the fee of a LI.FI cross-chain swap the wallet sent (paid onchain to
     // the fee wallet, credited as 'crosschain') is named as a Trade desk step. trade_proposals_fee_tx only knows Trade
@@ -153,7 +168,9 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
        VALUES ($1, 'lifi', 'test', 'base', 'arbitrum', $2, $3, $4, $4, '100000000000', 100000, '99000000000', '98000000000', 50, '500000000', $2, 'base', 500, '[]', '[]') RETURNING *`,
       [q.E.id, USDC, crosschain.CHAINS.arbitrum.tokens.USDC[0], Q],
     )).rows[0];
-    const lifiTx = mined(hashOf(), { from: Q, to: crosschain.LIFI_DIAMOND, input: '0x' + crypto.randomBytes(200).toString('hex') },
+    const lifiData = '0x' + crypto.randomBytes(200).toString('hex');
+    await db.query('UPDATE crosschain_swaps SET calls = $2 WHERE id = $1', [cc.id, JSON.stringify({ calls: [{ step: 'swap', to: crosschain.LIFI_DIAMOND, data: lifiData, value: '0x0' }] })]);
+    const lifiTx = mined(hashOf(), { from: Q, to: crosschain.LIFI_DIAMOND, input: lifiData },
       [log(USDC, Q, crosschain.LIFI_DIAMOND, 100000_000000n), log(USDC, FEE_FORWARDER, FEE, 500_000000n)]);
     lifi.setTransport(async () => ({ status: 'DONE', substatus: 'COMPLETED', fromAddress: Q, toAddress: Q, sending: { txHash: lifiTx, amount: '100000000000', token: { address: USDC } }, receiving: { txHash: hashOf() }, metadata: { integrator: 'rektbull' } }));
     await crosschain.submitted({ id: q.E.id, wallet: Q }, cc.id, lifiTx);
@@ -165,11 +182,14 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(q.E, id3, main3, { approve: lifiTx });
     await positions.tick();
     const s3 = await row(id3);
-    assert.deepStrictEqual([s3.status, Number(s3.fee_paid_usd), s3.fee_tx_hash], ['confirmed', 500, lifiTx]);
-    assert.strictEqual(await cash(q.R.id), 300, 'the same $500 counted again as a Trade desk fee');
+    assert.deepStrictEqual([s3.status, Number(s3.fee_paid_usd), s3.fee_tx_hash], ['confirmed', 0, null]);
+    assert.strictEqual(await cash(q.R.id), 150, 'the cross-chain fee is not counted again as a Trade desk fee');
+    // And one fee transaction is one row in fee_txs, for any product.
+    const { rows: ft } = await db.query('SELECT product FROM fee_txs WHERE tx_hash = $1', [lifiTx.toLowerCase()]);
+    assert.deepStrictEqual(ft.map(r => r.product), ['crosschain']);
   });
 
-  await t.test('RR-A2 (High) a stranger\'s fee is claimed for the attacker\'s trade: the confirming transaction need not come from the wallet, and every fee Transfer in it counts, whoever paid it', async () => {
+  await t.test('RR-A2 (High, fixed) a stranger\'s fee can\'t be claimed: only a fee paid inside the wallet\'s own call counts, and the victim\'s trade still confirms', async () => {
     evm = evmChain;
     // The victim trades from a Safe (or a Coinbase Smart Wallet): their signed call is public (the mempool, the Safe
     // Transaction Service, the ERC-4337 userOp mempool) and anyone may execute it.
@@ -191,26 +211,50 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const X = hashOf();
     // Reported for the attacker's proposal before it's broadcast (its hash is known once signed).
     await submit(a.E, idA, X);
+    const victimLogs = [log(USDC, victimSafe, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, victimSafe, 10n ** 18n)];
     mined(X, { from: '0x' + '77'.repeat(20), to: C, input: WRAP.encodeFunctionData('run', [victimSafe, exec, dA]) }, [
-      log(USDC, victimSafe, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, victimSafe, 10n ** 18n), // the victim's trade and fee
+      ...victimLogs, // the victim's trade and fee
       log(WETH, C, a.E.wallet, 1n), // 1 wei for the attacker
     ]);
+    // What tracing shows: the attacker's contract runs the victim's Safe, whose own call to 0x paid the fee; nothing calls
+    // 0x for the attacker's wallet.
+    traces.set(X, frame('0x' + '77'.repeat(20), C, WRAP.encodeFunctionData('run', [victimSafe, exec, dA]), [log(WETH, C, a.E.wallet, 1n)], [
+      frame(C, victimSafe, exec, [], [frame(victimSafe, AH, dV, victimLogs)]),
+    ]));
     // The victim's wallet reports where its trade landed: the same transaction.
     await submit(v.E, idV, X);
     await positions.tick();
 
     const sa = await row(idA);
-    assert.deepStrictEqual([sa.status, Number(sa.fee_paid_usd)], ['confirmed', 500], 'the attacker is credited with the victim\'s fee');
-    assert.strictEqual(await cash(a.R.id), 150);
-    assert.strictEqual(await cash(a.E.id), 50);
+    assert.strictEqual(sa.status, 'failed', 'the attacker\'s wallet never ran its swap');
+    assert.match(sa.error, /isn't the trade RektBull prepared/);
+    assert.strictEqual(await cash(a.R.id), 0);
+    assert.strictEqual(await cash(a.E.id), 0);
     const sv = await row(idV);
-    assert.strictEqual(sv.status, 'failed');
-    assert.match(sv.error, /already confirmed another trade/, 'the victim\'s real trade doesn\'t confirm');
-    assert.strictEqual(await cash(v.R.id), 0, 'the victim paid $500 and earns nothing');
-    assert.strictEqual(await cash(v.E.id), 0);
+    assert.deepStrictEqual([sv.status, Number(sv.fee_paid_usd)], ['confirmed', 500], 'the victim\'s trade confirms, with its own fee');
+    assert.strictEqual(await cash(v.R.id), 150);
+    assert.strictEqual(await cash(v.E.id), 50);
+
+    // Without tracing, neither earns anything from it (a batch's fee is only counted when traced), and the attacker's
+    // reported hash can't block the victim's: one confirmation per wallet per transaction.
+    const v2 = await pair({ wallet: '0x' + '5c'.repeat(20) });
+    const dV2 = swapData();
+    const idV2 = await approved(v2.E, { swap: dV2 });
+    const a2 = await pair();
+    const dA2 = swapData();
+    const idA2 = await approved(a2.E, { swap: dA2 });
+    const exec2 = SAFE.encodeFunctionData('execTransaction', [AH, 0, dV2, 0, 0, 0, 0, ethers.ZeroAddress, ethers.ZeroAddress, ethers.hexlify(crypto.randomBytes(65))]);
+    const X2 = mined(hashOf(), { from: '0x' + '77'.repeat(20), to: C, input: WRAP.encodeFunctionData('run', [v2.E.wallet, exec2, dA2]) },
+      [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, v2.E.wallet, 10n ** 18n), log(WETH, C, a2.E.wallet, 1n)]);
+    await submit(a2.E, idA2, X2);
+    await submit(v2.E, idV2, X2);
+    await positions.tick();
+    assert.deepStrictEqual([(await row(idA2)).status, Number((await row(idA2)).fee_paid_usd)], ['confirmed', 0]);
+    assert.deepStrictEqual([(await row(idV2)).status, Number((await row(idV2)).fee_paid_usd)], ['confirmed', 0]);
+    assert.strictEqual(await cash(a2.R.id), 0);
   });
 
-  await t.test('RR-A3 (Medium) two honest smart-wallet trades in one ERC-4337 bundle: the first is credited with both fees (up to its plan), the second never confirms', async () => {
+  await t.test('RR-A3 (Medium, fixed) two honest smart-wallet trades in one ERC-4337 bundle: each confirms, with only its own fee', async () => {
     evm = evmChain;
     const u1 = await pair({ wallet: '0x' + 'a1'.repeat(20) });
     const u2 = await pair({ wallet: '0x' + 'a2'.repeat(20) });
@@ -221,23 +265,27 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const CSW = new ethers.Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
     const EP = new ethers.Interface(['function handleOps((address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData,bytes signature)[] ops, address beneficiary)']);
     const op = (sender, d) => [sender, 0, '0x', CSW.encodeFunctionData('executeBatch', [[[USDC, 0, ERC20.encodeFunctionData('approve', [AH, 50000_000000n])], [AH, 0, d]]]), ethers.ZeroHash, 0, ethers.ZeroHash, '0x', '0x' + '11'.repeat(65)];
-    const bundle = mined(hashOf(), { from: '0x' + 'b0'.repeat(20), to: '0x0000000071727de22e5e9d8baf0edac6f37da032', input: EP.encodeFunctionData('handleOps', [[op(u1.E.wallet, d1), op(u2.E.wallet, d2)], '0x' + 'b0'.repeat(20)]) }, [
-      log(USDC, u1.E.wallet, AH, 50000_000000n), log(USDC, SETTLER, FEE, 400_000000n), log(WETH, SETTLER, u1.E.wallet, 10n ** 18n),
-      log(USDC, u2.E.wallet, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, u2.E.wallet, 10n ** 18n),
-    ]);
+    const ENTRY = '0x0000000071727de22e5e9d8baf0edac6f37da032';
+    const logs1 = [log(USDC, u1.E.wallet, AH, 50000_000000n), log(USDC, SETTLER, FEE, 400_000000n), log(WETH, SETTLER, u1.E.wallet, 10n ** 18n)];
+    const logs2 = [log(USDC, u2.E.wallet, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, u2.E.wallet, 10n ** 18n)];
+    const input = EP.encodeFunctionData('handleOps', [[op(u1.E.wallet, d1), op(u2.E.wallet, d2)], '0x' + 'b0'.repeat(20)]);
+    const bundle = mined(hashOf(), { from: '0x' + 'b0'.repeat(20), to: ENTRY, input }, [...logs1, ...logs2]);
+    // Each account's own calls, as the trace shows them (the entry point calls each account, which calls 0x).
+    const opCall = (sender, d, logs) => frame(ENTRY, sender, op(sender, d)[3], [], [frame(sender, USDC, ERC20.encodeFunctionData('approve', [AH, 50000_000000n])), frame(sender, AH, d, logs)]);
+    traces.set(bundle, frame('0x' + 'b0'.repeat(20), ENTRY, input, [], [opCall(u1.E.wallet, d1, logs1), opCall(u2.E.wallet, d2, logs2)]));
     await submit(u1.E, id1, bundle);
     await submit(u2.E, id2, bundle);
     await positions.tick();
     const s1 = await row(id1);
-    assert.deepStrictEqual([s1.status, Number(s1.fee_paid_usd)], ['confirmed', 500], 'u1 is credited $500 though it paid $400: u2\'s fee filled the gap');
+    assert.deepStrictEqual([s1.status, Number(s1.fee_paid_usd)], ['confirmed', 400], 'u1: its own $400');
     const s2 = await row(id2);
-    assert.strictEqual(s2.status, 'failed');
-    assert.match(s2.error, /already confirmed another trade/);
-    assert.strictEqual(await cash(u2.R.id), 0, 'u2 paid $500 and earns nothing; its trade is shown as failed');
+    assert.deepStrictEqual([s2.status, Number(s2.fee_paid_usd)], ['confirmed', 500], 'u2: its own $500, in the same transaction');
+    assert.strictEqual(await cash(u1.R.id), 120);
+    assert.strictEqual(await cash(u2.R.id), 150);
   });
 
-  await t.test('RR-A4 (High) a LI.FI transfer the user built themselves, under RektBull\'s integrator name but paying no fee, counts as RektBull\'s swap and its quoted fee is credited', async () => {
-    evm = async (c, method) => { throw new Error(`no onchain check is made (${method})`); }; // nothing reads the transaction
+  await t.test('RR-A4 (High, fixed) a LI.FI transfer the user built themselves, under RektBull\'s integrator name but paying no fee, earns nothing: only the quoted call, sent by the wallet, counts', async () => {
+    evm = evmChain;
     const p = await pair();
     const quotedCall = '0x' + 'ab'.repeat(4) + crypto.randomBytes(256).toString('hex'); // the Diamond call RektBull checked: with its fee step
     const swap = (await db.query(
@@ -250,7 +298,8 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     // The user's own call to LI.FI's Diamond (or a quote they asked LI.FI for with integrator=rektbull and no fee): a CCTP
     // bridge of the same 100,000 USDC to their own wallet, no fee collection step. LI.FI's record names the integrator
     // string the call carried.
-    const own = hashOf();
+    // The user's own call to the Diamond (a CCTP bridge with no fee step), from their wallet.
+    const own = mined(hashOf(), { from: p.E.wallet, to: crosschain.LIFI_DIAMOND, input: '0x' + 'cd'.repeat(4) + crypto.randomBytes(200).toString('hex') }, [log(crosschain.CHAINS.base.tokens.USDC[0], p.E.wallet, crosschain.LIFI_DIAMOND, 100000_000000n)]);
     lifi.setTransport(async (path, params) => {
       assert.strictEqual(path, '/v1/status');
       assert.strictEqual(params.txHash, own);
@@ -263,12 +312,36 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     });
     await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, swap.id, own);
     const after = await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, swap.id);
-    assert.strictEqual(after.status, 'success');
-    assert.strictEqual(await cash(p.R.id), 150, 'the quoted $500 fee earns the referrer $150, though RektBull received nothing');
-    assert.strictEqual(await cash(p.E.id), 50);
+    assert.strictEqual(after.status, 'success', 'it did arrive');
+    assert.match(after.status_detail, /no Points or referral cash: the swap RektBull quoted couldn't be found in it/);
+    assert.strictEqual(await cash(p.R.id), 0, 'no fee was paid: nothing counts');
+    assert.strictEqual(await cash(p.E.id), 0);
+
+    // The quoted call itself, sent by the wallet: its fee counts.
+    const swap2 = (await db.query(
+      `INSERT INTO crosschain_swaps (account_id, provider, why, from_chain, to_chain, from_token, to_token, sender, recipient, amount_in, amount_in_usd, expected_out, min_out,
+         fee_bps, fee_amount, fee_token, fee_chain, fee_usd, calls, checks)
+       VALUES ($1, 'lifi', 'Relay could not quote it', 'base', 'arbitrum', $2, $3, $4, $4, '100000000000', 100000, '99000000000', '98000000000', 50, '500000000', $2, 'base', 500, $5, '[]') RETURNING *`,
+      [p.E.id, crosschain.CHAINS.base.tokens.USDC[0], crosschain.CHAINS.arbitrum.tokens.USDC[0], p.E.wallet,
+        JSON.stringify({ calls: [{ step: 'swap', to: crosschain.LIFI_DIAMOND, data: quotedCall, value: '0x0' }] })],
+    )).rows[0];
+    const real = mined(hashOf(), { from: p.E.wallet, to: crosschain.LIFI_DIAMOND, input: quotedCall }, []);
+    lifi.setTransport(async () => ({ status: 'DONE', substatus: 'COMPLETED', fromAddress: p.E.wallet, toAddress: p.E.wallet, sending: { txHash: real, amount: '100000000000', token: { address: crosschain.CHAINS.base.tokens.USDC[0] } }, receiving: { txHash: hashOf() }, metadata: { integrator: 'rektbull' } }));
+    await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, swap2.id, real);
+    assert.strictEqual((await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, swap2.id)).status, 'success');
+    assert.strictEqual(await cash(p.R.id), 150);
+    // An RPC that can't be read leaves it checking, not credited and not lost: it's asked again.
+    const swap3 = (await db.query('INSERT INTO crosschain_swaps (account_id, provider, why, from_chain, to_chain, from_token, to_token, sender, recipient, amount_in, amount_in_usd, expected_out, min_out, fee_bps, fee_amount, fee_token, fee_chain, fee_usd, calls, checks) SELECT account_id, provider, why, from_chain, to_chain, from_token, to_token, sender, recipient, amount_in, amount_in_usd, expected_out, min_out, fee_bps, fee_amount, fee_token, fee_chain, fee_usd, calls, checks FROM crosschain_swaps WHERE id = $1 RETURNING *', [swap2.id])).rows[0];
+    const later = hashOf();
+    lifi.setTransport(async () => ({ status: 'DONE', substatus: 'COMPLETED', fromAddress: p.E.wallet, toAddress: p.E.wallet, sending: { txHash: later, amount: '100000000000', token: { address: crosschain.CHAINS.base.tokens.USDC[0] } }, receiving: { txHash: hashOf() }, metadata: { integrator: 'rektbull' } }));
+    await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, swap3.id, later);
+    const waiting = await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, swap3.id);
+    assert.strictEqual(waiting.status, 'submitted');
+    assert.match(waiting.status_detail, /confirming its transaction onchain/);
   });
 
-  await t.test('RR-A5 (Low) a cross-chain swap\'s transaction hash can be squatted: the first account to report it keeps it, so the real sender\'s swap is never tracked and its fee never counts; Relay never looks at the hash', async () => {
+  await t.test('RR-A5 (Low, fixed) a cross-chain swap\'s hash can\'t be squatted: a Relay swap keeps the deposit Relay saw, and a hash is held only by a swap that succeeded with it', async () => {
+    evm = evmChain;
     const victim = await pair();
     const attacker = await pair();
     const make = async (E, provider, requestId = null) => (await db.query(
@@ -283,17 +356,30 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const H = hashOf();
     relay.setTransport(async (method, path, { params }) => {
       assert.strictEqual(path, '/intents/status/v3');
-      return { status: params.requestId === mine.request_id ? 'success' : 'pending', txHashes: [hashOf()] };
+      return { status: params.requestId === mine.request_id ? 'success' : 'pending', inTxHashes: [deposit], txHashes: [hashOf()] };
     });
+    const deposit = hashOf(); // the attacker's own deposit, as Relay saw it
     await crosschain.submitted({ id: attacker.E.id, wallet: attacker.E.wallet }, mine.id, H);
-    assert.strictEqual((await crosschain.get({ id: attacker.E.id, wallet: attacker.E.wallet }, mine.id)).status, 'success', 'Relay\'s status is the request\'s: the reported hash is never checked');
-    await assert.rejects(crosschain.submitted({ id: victim.E.id, wallet: victim.E.wallet }, theirs.id, H), /already recorded for another swap/);
-    await db.query(`UPDATE crosschain_swaps SET created_at = now() - interval '11 minutes' WHERE id = $1`, [theirs.id]);
-    await assert.rejects(crosschain.submitted({ id: victim.E.id, wallet: victim.E.wallet }, theirs.id, H), /over 10 minutes old/);
-    assert.strictEqual(await cash(victim.R.id), 0, 'the victim\'s real fee never counts');
+    const done = await crosschain.get({ id: attacker.E.id, wallet: attacker.E.wallet }, mine.id);
+    assert.deepStrictEqual([done.status, done.tx_hash], ['success', deposit], 'the deposit Relay saw, not the hash reported');
+    // The victim reports their own hash: accepted, and when LI.FI and the chain confirm it, its fee counts.
+    const quoted = '0x' + crypto.randomBytes(120).toString('hex');
+    await db.query('UPDATE crosschain_swaps SET calls = $2 WHERE id = $1', [theirs.id, JSON.stringify({ calls: [{ step: 'swap', to: crosschain.LIFI_DIAMOND, data: quoted, value: '0x0' }] })]);
+    mined(H, { from: victim.E.wallet, to: crosschain.LIFI_DIAMOND, input: quoted }, []);
+    lifi.setTransport(async () => ({ status: 'DONE', substatus: 'COMPLETED', fromAddress: victim.E.wallet, toAddress: victim.E.wallet, sending: { txHash: H, amount: '100000000000', token: { address: crosschain.CHAINS.base.tokens.USDC[0] } }, receiving: { txHash: hashOf() }, metadata: { integrator: 'rektbull' } }));
+    await crosschain.submitted({ id: victim.E.id, wallet: victim.E.wallet }, theirs.id, H);
+    assert.strictEqual((await crosschain.get({ id: victim.E.id, wallet: victim.E.wallet }, theirs.id)).status, 'success');
+    assert.strictEqual(await cash(victim.R.id), 150, 'the victim\'s real fee counts');
+    // A third account reporting the same hash, after it succeeded: its swap fails instead of holding it.
+    const third = await pair();
+    const t3 = await make(third.E, 'lifi');
+    await crosschain.submitted({ id: third.E.id, wallet: third.E.wallet }, t3.id, H);
+    const s3 = await crosschain.get({ id: third.E.id, wallet: third.E.wallet }, t3.id);
+    assert.strictEqual(s3.status, 'failed');
+    assert.strictEqual(await cash(third.R.id), 0);
   });
 
-  await t.test('RR-A6 (Low) a native fee paid inside a call (0x\'s ETH fee, four.meme\'s sale fee) is credited in full from the calldata alone, whatever the sale delivered', async () => {
+  await t.test('RR-A6 (Low, fixed) a native fee paid inside a call that can\'t be traced counts at its least (the fee on the sale\'s minimum); traced, at what was paid', async () => {
     evm = evmChain;
     const p = await pair();
     const TM = '0x5c952063c7fc8610ffdb798152d69f0b9550762b'; // four.meme's TokenManager2
@@ -305,14 +391,29 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await db.query(
       `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, sell_fraction, status, plan, calls, approved_at)
        VALUES ($1, $2, $3, 'bsc', 'sell', $4, 'BNB', 1, 'approved', $5, $6, now())`,
-      [id, p.E.id, p.E.wallet, TOKEN, JSON.stringify({ summary: { fee: { pct: 1, asset: 'BNB', usd: 6, raw: String(10n ** 16n), token: NATIVE, recipient: FEE } } }),
+      [id, p.E.id, p.E.wallet, TOKEN, JSON.stringify({ summary: { fee: { pct: 1, asset: 'BNB', usd: 6, raw: String(10n ** 16n), min_raw: String(9n * 10n ** 15n), token: NATIVE, recipient: FEE } } }),
         JSON.stringify({ calls: [{ step: 'approve', to: TOKEN, data: '0x095ea7b3', value: '0x0' }, { step: 'swap', to: TM, data: sale, value: '0x0' }], confirm_step: 'swap' })],
     );
     const h = mined(hashOf(), { from: p.E.wallet, to: TM, input: sale }, [log(TOKEN, p.E.wallet, TM, 10n ** 27n)]); // no log says what the fee wallet got
     await submit(p.E, id, h);
     await positions.tick();
     const s = await row(id);
-    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd)], ['confirmed', 6], 'credited at the planned amount, not what was paid');
+    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd)], ['confirmed', 5.4], 'at the fee on the sale\'s minimum (0.009 BNB), never the plan\'s');
+
+    // Traced: the BNB four.meme's contract sent the fee wallet inside the wallet's sale.
+    const id2 = crypto.randomUUID();
+    const sale2 = FM.encodeFunctionData('sellToken', [0, TOKEN, 2n * 10n ** 27n, 9n * 10n ** 17n, 100, FEE]);
+    await db.query(
+      `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, sell_fraction, status, plan, calls, approved_at)
+       VALUES ($1, $2, $3, 'bsc', 'sell', $4, 'BNB', 1, 'approved', $5, $6, now())`,
+      [id2, p.E.id, p.E.wallet, TOKEN, JSON.stringify({ summary: { fee: { pct: 1, asset: 'BNB', usd: 6, raw: String(10n ** 16n), min_raw: String(9n * 10n ** 15n), token: NATIVE, recipient: FEE } } }),
+        JSON.stringify({ calls: [{ step: 'swap', to: TM, data: sale2, value: '0x0' }], confirm_step: 'swap' })],
+    );
+    const h2 = mined(hashOf(), { from: p.E.wallet, to: TM, input: sale2 }, [log(TOKEN, p.E.wallet, TM, 2n * 10n ** 27n)]);
+    traces.set(h2, frame(p.E.wallet, TM, sale2, [], [frame(TM, FEE, '0x', [], [], ethers.toQuantity(95n * 10n ** 14n)), frame(TM, p.E.wallet, '0x', [], [], ethers.toQuantity(94n * 10n ** 16n))]));
+    await submit(p.E, id2, h2);
+    await positions.tick();
+    assert.strictEqual(Number((await row(id2)).fee_paid_usd), 5.7, '0.0095 BNB, as paid');
   });
 
   /* ── variants that held ─────────────────────────────────────────────────────────────────────────────────────── */
@@ -343,7 +444,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(p.E, id3, '0x' + main2.slice(2).toUpperCase());
     await positions.tick();
     assert.strictEqual((await row(id3)).status, 'failed');
-    assert.match((await row(id3)).error, /already confirmed another trade/);
+    assert.match((await row(id3)).error, /already confirmed this wallet's other trade/);
   });
 
   await t.test('(held) a four.meme fee transfer (BNB, to a fee wallet that is an ordinary account) counts for one trade only, even for a second proposal with the same fee', async () => {
@@ -367,7 +468,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     assert.strictEqual((await row(ids[1])).status, 'confirmed', 'the second trade confirms, without the fee');
   });
 
-  await t.test('(held) honest wallets confirm and count their fee: an EOA one step at a time (fee in an earlier step), a 7702 batch, a Safe MultiSend', async () => {
+  await t.test('(held) honest wallets confirm and count their fee: an EOA one step at a time (fee in an earlier step); a 7702 batch and a Safe MultiSend when the RPC traces them (without tracing, they confirm with no fee counted)', async () => {
     evm = evmChain;
     // An EOA, one by one: the fee is in the 0x leg ('to_virtual') before the curve buy that confirms the trade.
     const p = await pair();
@@ -387,7 +488,9 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const id2 = await approved(p.E, { swap: d });
     const BATCH = new ethers.Interface(['function execute(bytes32 mode, bytes executionData)']);
     const calls = ethers.AbiCoder.defaultAbiCoder().encode(['(address,uint256,bytes)[]'], [[[USDC, 0, '0x095ea7b3'], [AH, 0, d]]]);
-    const b = mined(hashOf(), { from: W, to: W, input: BATCH.encodeFunctionData('execute', [ethers.ZeroHash, calls]) }, [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]);
+    const bLogs = [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)];
+    const b = mined(hashOf(), { from: W, to: W, input: BATCH.encodeFunctionData('execute', [ethers.ZeroHash, calls]) }, bLogs);
+    traces.set(b, frame(W, W, BATCH.encodeFunctionData('execute', [ethers.ZeroHash, calls]), [], [frame(W, USDC, '0x095ea7b3'), frame(W, AH, d, bLogs)]));
     await submit(p.E, id2, b);
     await positions.tick();
     assert.deepStrictEqual([(await row(id2)).status, Number((await row(id2)).fee_paid_usd)], ['confirmed', 500]);
@@ -400,11 +503,25 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const packed = c => ethers.solidityPacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [0, c.to, 0, ethers.dataLength(c.data), c.data]);
     const ms = new ethers.Interface(['function multiSend(bytes transactions)']).encodeFunctionData('multiSend', [ethers.concat([packed({ to: USDC, data: '0x095ea7b3' }), packed({ to: AH, data: d3 })])]);
     const SAFE = new ethers.Interface(['function execTransaction(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,bytes signatures)']);
-    const st = mined(hashOf(), { from: '0x' + '0e'.repeat(20), to: safe, input: SAFE.encodeFunctionData('execTransaction', ['0x40a2accbd92bca938b02010e17a5b8929b49130d', 0, ms, 1, 0, 0, 0, ethers.ZeroAddress, ethers.ZeroAddress, '0x' + '22'.repeat(65)]) },
-      [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, safe, 10n ** 18n)]);
+    const MULTISEND = '0x40a2accbd92bca938b02010e17a5b8929b49130d';
+    const execInput = SAFE.encodeFunctionData('execTransaction', [MULTISEND, 0, ms, 1, 0, 0, 0, ethers.ZeroAddress, ethers.ZeroAddress, '0x' + '22'.repeat(65)]);
+    const sLogs = [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, safe, 10n ** 18n)];
+    const st = mined(hashOf(), { from: '0x' + '0e'.repeat(20), to: safe, input: execInput }, sLogs);
+    // MultiSend runs as the Safe (a DELEGATECALL), so its calls come from the Safe itself.
+    traces.set(st, frame('0x' + '0e'.repeat(20), safe, execInput, [], [
+      frame(safe, MULTISEND, ms, [], [frame(safe, USDC, '0x095ea7b3'), frame(safe, AH, d3, sLogs)], '0x0', { type: 'DELEGATECALL' })]));
     await submit(s.E, id3, st);
     await positions.tick();
     assert.deepStrictEqual([(await row(id3)).status, Number((await row(id3)).fee_paid_usd)], ['confirmed', 500]);
+
+    // The same 7702 batch where the RPC can't trace: confirmed on its calldata, no fee counted (owner's decision, 2 December 2026).
+    const d5 = swapData();
+    const id5 = await approved(p.E, { swap: d5 });
+    const calls5 = ethers.AbiCoder.defaultAbiCoder().encode(['(address,uint256,bytes)[]'], [[[AH, 0, d5]]]);
+    const b5 = mined(hashOf(), { from: W, to: W, input: BATCH.encodeFunctionData('execute', [ethers.ZeroHash, calls5]) }, [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]);
+    await submit(p.E, id5, b5);
+    await positions.tick();
+    assert.deepStrictEqual([(await row(id5)).status, Number((await row(id5)).fee_paid_usd)], ['confirmed', 0]);
   });
 
   await t.test('(held) Solana: only a transaction the wallet paid for (its fee payer) confirms; one signature confirms one trade; the fee is what the fee wallet gained, compute-budget instructions or not', async () => {
@@ -445,7 +562,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await proposals.submitted({ id: p.E.id, wallet: p.E.wallet }, id3, s2);
     await positions.tick();
     assert.deepStrictEqual([(await row(id2)).status, Number((await row(id2)).fee_paid_usd)], ['confirmed', 5]);
-    assert.match((await row(id3)).error, /already confirmed another trade/);
+    assert.match((await row(id3)).error, /already confirmed this wallet's other trade/);
   });
 
   await t.test('(held) LI.FI: a stranger\'s identical-looking transfer (same token, amount and integrator, another sender) fails; EVM addresses compare in any case; a Solana recipient only exactly', async () => {

@@ -18,7 +18,8 @@ const providerName = url => {
 // A node refusing a log query for its size or its rate: another endpoint may answer it.
 const REFUSED_FOR_SIZE = /limit|exceed|too many|range|rate/i;
 
-async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(chain), retryRefusals = false } = {}) {
+// anyEndpoint: a node's error is tried on the next endpoint too (a method some nodes don't serve, like debug_traceTransaction).
+async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(chain), retryRefusals = false, anyEndpoint = false } = {}) {
   if (!urls.length) throw new RpcError(`no RPC endpoint for ${chain}`);
   let lastErr;
   let transient = false; // a network error, a timeout, a rate limit or a 5xx: worth asking again shortly
@@ -35,7 +36,7 @@ async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(cha
       }
       return data.result;
     } catch (err) {
-      if (err.fromNode && !(retryRefusals && REFUSED_FOR_SIZE.test(err.message))) throw err;
+      if (err.fromNode && !anyEndpoint && !(retryRefusals && REFUSED_FOR_SIZE.test(err.message))) throw err;
       lastErr = err;
       const status = err.response?.status;
       if (!err.isProviderLimit && (!status || status === 429 || status >= 500)) transient = true;
