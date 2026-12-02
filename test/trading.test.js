@@ -20,7 +20,11 @@ const rpc = http.createServer((req, res) => {
     if (method === 'eth_getBalance') result = ethers.toBeHex(chain.native || 0n);
     if (method === 'eth_getTransactionReceipt') result = chain.receipts[params[0]] || null;
     if (method === 'eth_getTransactionByHash') result = chain.txs[params[0]] || null;
-    if (method === 'debug_traceTransaction') result = chain.traces[params[0]] || null;
+    if (method === 'debug_traceTransaction' && !chain.traces[params[0]]) {
+      res.setHeader('content-type', 'application/json');
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'the method debug_traceTransaction does not exist/is not available' } }));
+    }
+    if (method === 'debug_traceTransaction') result = chain.traces[params[0]];
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   });
@@ -252,9 +256,11 @@ test('trading', async t => {
     assert.equal(p3.plan.summary.fee.recipient, FEE_WALLET);
     assert.equal(p3.plan.summary.fee.token, USDC);
     const real = '0x' + 'bb'.repeat(32);
-    // Sent as the swap call itself, from the wallet; the 1% fee in USDC to the fee wallet is in its logs.
+    // Sent as the swap call itself, from the wallet; the trace shows the 1% fee in USDC paid to the fee wallet inside it.
     chain.txs[real] = { from: wallet, to: AH, input: swapOf(p3).data, value: swapOf(p3).value };
-    chain.receipts[real] = { status: '0x1', logs: [delivered(FEE_WALLET, BigInt(p3.plan.summary.fee.raw), USDC, wallet), delivered(wallet, 1000000n)] };
+    const paidLogs = [delivered(FEE_WALLET, BigInt(p3.plan.summary.fee.raw), USDC, wallet), delivered(wallet, 1000000n)];
+    chain.receipts[real] = { status: '0x1', logs: paidLogs };
+    chain.traces[real] = { type: 'CALL', from: wallet, to: AH, input: swapOf(p3).data, value: swapOf(p3).value, logs: paidLogs, calls: [] };
     await proposals.submitted(account, p3.id, real, null, { approve: '0x' + 'ba'.repeat(32), swap: real });
     chain.receipts['0x' + 'ba'.repeat(32)] = { status: '0x1', logs: [] };
     chain.txs['0x' + 'ba'.repeat(32)] = { from: wallet, to: USDC, input: '0x', value: '0x0' };

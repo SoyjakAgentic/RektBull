@@ -483,7 +483,8 @@ async function providerStatus(row) {
     const evm = CHAINS[row.from_chain].evm;
     const ins = (s.inTxHashes || []).map(h => (evm ? String(h).toLowerCase() : String(h)));
     const mine = evm ? String(row.tx_hash || '').toLowerCase() : row.tx_hash;
-    const deposit = ins.length ? (ins.includes(mine) ? mine : ins[0]) : null;
+    // Relay lists no deposit: no hash is kept for this swap rather than the one reported, which could be anyone's (RR2-A6).
+    const deposit = ins.length ? (ins.includes(mine) ? mine : ins[0]) : '';
     if (s.status === 'success') return { status: 'success', dest_tx_hash: dest, tx_hash: deposit, detail: 'delivered' };
     if (s.status === 'refund') return { status: 'refunded', dest_tx_hash: dest, tx_hash: deposit, detail: `refunded to your wallet${s.failReason ? ` (${s.failReason})` : ''}` };
     if (s.status === 'failure' && s.refundFailReason) return { status: 'failed', dest_tx_hash: dest, detail: `failed and couldn't be refunded automatically (${s.refundFailReason}); Relay's support can help` };
@@ -532,7 +533,7 @@ function lifiMismatch(row, s) {
  * { ok, why }; throws when the chain couldn't be read (asked again on the next check).
  */
 async function feeShown(row) {
-  if (row.provider === 'relay') return { ok: true };
+  if (row.provider === 'relay') return { ok: true, chain: row.from_chain, hash: row.request_id || row.tx_hash, payment: 'relay' };
   if (!CHAINS[row.from_chain].evm) return { ok: false, why: 'its transaction couldn\'t be checked' };
   const call = (row.calls?.calls || []).find(c => c.step === 'swap');
   if (!call) return { ok: false, why: 'it has no quoted call to check' };
@@ -543,9 +544,19 @@ async function feeShown(row) {
   if (!receipt || !tx) throw new Error('its transaction isn\'t visible yet');
   if (receipt.status !== '0x1') return { ok: false, why: 'its transaction reverted' };
   const proof = require('./txProof');
-  if (proof.direct(tx, call, row.sender)) return { ok: true };
-  const traced = await proof.trace(row.from_chain, row.tx_hash);
-  if (traced && proof.findCall(traced, call, row.sender)) return { ok: true };
+  // The quoted call, run by the sender itself: its calldata carries RektBull's fee. One payment per call (its frame).
+  const counted = path => ({ ok: true, chain: row.from_chain, hash: row.tx_hash, payment: `lifi:${path}` });
+  if (proof.direct(tx, call, row.sender)) return counted('r');
+  let traced;
+  try {
+    traced = await proof.trace(row.from_chain, row.tx_hash);
+  } catch (err) {
+    // A trace that couldn't be read just now: asked again, for a while, then taken as untraceable (RR2-A2).
+    if (!(err instanceof proof.TraceRetry) || Date.now() - new Date(row.submitted_at).getTime() < 30 * 60 * 1000) throw err;
+    traced = null;
+  }
+  const found = traced ? proof.findCall(traced, call, row.sender) : null;
+  if (found) return counted(found.path);
   return { ok: false, why: traced ? 'your wallet didn\'t send the swap RektBull quoted in it' : 'the swap RektBull quoted couldn\'t be found in it' };
 }
 
@@ -563,10 +574,10 @@ async function refresh(row) {
   let rows;
   try {
     ({ rows } = await db.query(
-      `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2, tx_hash = COALESCE($5, tx_hash),
+      `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2, tx_hash = CASE WHEN $5::text = '' THEN NULL ELSE COALESCE($5, tx_hash) END,
          status = COALESCE($3, status), dest_tx_hash = COALESCE($4, dest_tx_hash), finished_at = CASE WHEN $3::text IS NULL THEN finished_at ELSE now() END
        WHERE id = $1 AND status = 'submitted' RETURNING *`,
-      [row.id, s.detail, s.status, s.dest_tx_hash || null, s.tx_hash || null],
+      [row.id, s.detail, s.status, s.dest_tx_hash || null, s.tx_hash ?? null],
     ));
   } catch (err) {
     if (err.code !== '23505') throw err; // its hash already belongs to a swap that succeeded with it
@@ -578,8 +589,8 @@ async function refresh(row) {
     const counted = await db.tx(async c => {
       try {
         // Relay's fee belongs to its request (read by its id, whatever hash was reported); LI.FI's to its transaction.
-        const hash = now.provider === 'relay' && now.request_id ? `relay:${now.request_id}` : now.tx_hash;
-        await require('./positions').feeTx(c, { chain: now.from_chain, hash, wallet: now.sender, product: 'crosschain', ref: now.id, usd: Number(now.fee_usd) });
+        // Relay's fee belongs to its request (read by its id); LI.FI's to the quoted call in its transaction.
+        await require('./positions').feeTx(c, { chain: shown.chain, hash: shown.hash, payment: shown.payment, wallet: now.sender, product: 'crosschain', ref: now.id, usd: Number(now.fee_usd) });
       } catch (err) {
         if (err.code === '23505') return false;
         throw err;

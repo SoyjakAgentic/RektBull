@@ -13,7 +13,8 @@ const crypto = require('crypto');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN });
+// RPC endpoints of our own (the calls themselves are stood in for below): tracing asks only these.
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test' });
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD', 'LIFI_INTEGRATOR']) delete process.env[k];
 
 const { ethers } = require('ethers');
@@ -76,6 +77,8 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     if (method === 'debug_traceTransaction') { if (traces.has(params[0])) return traces.get(params[0]); throw new Error('the method debug_traceTransaction does not exist'); }
     throw new Error(`unexpected RPC ${method}`);
   };
+  /** A direct transaction, traced: one call frame holding all its logs (what a tracing node shows for a plain call). */
+  const traced = hash => { const { tx, receipt } = txs.get(hash); traces.set(hash, { type: 'CALL', from: tx.from, to: tx.to, input: tx.input, value: tx.value || '0x0', logs: receipt.logs, calls: [] }); return hash; };
   /** A call frame, as Geth's callTracer gives it (with logs). */
   const frame = (from, to, input, logs = [], calls = [], value = '0x0', extra = {}) => ({ type: 'CALL', from, to, input, value, logs, calls, ...extra });
   /** A 0x Settler swap's calldata: random actions, with the fee wallet named in it (as 0x encodes its fee). */
@@ -105,7 +108,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     // One real $50,000 trade: its $500 fee reached the fee wallet, and it was credited once ($150 to the referrer).
     const d0 = swapData();
     const id0 = await approved(p.E, { swap: d0 });
-    const paid = mined(hashOf(), { from: W, to: AH, input: d0 }, [log(USDC, W, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]);
+    const paid = traced(mined(hashOf(), { from: W, to: AH, input: d0 }, [log(USDC, W, AH, 50000_000000n), log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]));
     await submit(p.E, id0, paid);
     await positions.tick();
     const s0 = await row(id0);
@@ -124,9 +127,9 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
       await submit(p.E, id, fake, { approve: paid });
       await positions.tick();
       const s = await row(id);
-      // Confirmed on its calldata alone (an untraceable batch is how a smart wallet's trade looks too), but no fee: the
-      // old trade isn't this proposal's 'approve' step, and nothing shows the wallet ran the swap.
-      assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 0, null]);
+      // Unverified (its calldata alone; an untraceable batch is how a smart wallet's trade looks too): no position, no
+      // exits, no fee. The old trade isn't this proposal's 'approve' step, and nothing shows the wallet ran the swap.
+      assert.deepStrictEqual([s.status, s.fee_paid_usd, s.fee_tx_hash], ['unverified', null, null]);
     }
 
     // Variant 2, no contract at all: the main transaction is a WETH self-transfer of 1 wei with the swap's calldata after
@@ -139,7 +142,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(p.E, id, main, { swap: dust, approve: paid });
     await positions.tick();
     const s = await row(id);
-    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd), s.fee_tx_hash], ['confirmed', 0, null], 'a USDC transfer isn\'t the prepared swap call');
+    assert.deepStrictEqual([s.status, s.fee_paid_usd, s.fee_tx_hash], ['unverified', null, null], 'a USDC transfer isn\'t the prepared swap call');
 
     // Traced, the fake is plainly not the wallet's swap: the wallet calls its own contract, which never calls 0x.
     const d4 = swapData();
@@ -182,7 +185,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(q.E, id3, main3, { approve: lifiTx });
     await positions.tick();
     const s3 = await row(id3);
-    assert.deepStrictEqual([s3.status, Number(s3.fee_paid_usd), s3.fee_tx_hash], ['confirmed', 0, null]);
+    assert.deepStrictEqual([s3.status, s3.fee_paid_usd, s3.fee_tx_hash], ['unverified', null, null]);
     assert.strictEqual(await cash(q.R.id), 150, 'the cross-chain fee is not counted again as a Trade desk fee');
     // And one fee transaction is one row in fee_txs, for any product.
     const { rows: ft } = await db.query('SELECT product FROM fee_txs WHERE tx_hash = $1', [lifiTx.toLowerCase()]);
@@ -249,8 +252,8 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(a2.E, idA2, X2);
     await submit(v2.E, idV2, X2);
     await positions.tick();
-    assert.deepStrictEqual([(await row(idA2)).status, Number((await row(idA2)).fee_paid_usd)], ['confirmed', 0]);
-    assert.deepStrictEqual([(await row(idV2)).status, Number((await row(idV2)).fee_paid_usd)], ['confirmed', 0]);
+    assert.deepStrictEqual([(await row(idA2)).status, (await row(idA2)).fee_paid_usd], ['unverified', null]);
+    assert.deepStrictEqual([(await row(idV2)).status, (await row(idV2)).fee_paid_usd], ['unverified', null]);
     assert.strictEqual(await cash(a2.R.id), 0);
   });
 
@@ -379,7 +382,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     assert.strictEqual(await cash(third.R.id), 0);
   });
 
-  await t.test('RR-A6 (Low, fixed) a native fee paid inside a call that can\'t be traced counts at its least (the fee on the sale\'s minimum); traced, at what was paid', async () => {
+  await t.test('RR-A6 (Low, fixed) a native fee paid inside a call counts at what the trace shows paid; untraced, nothing (second re-review RR2-A1: a receipt can\'t say which call paid)', async () => {
     evm = evmChain;
     const p = await pair();
     const TM = '0x5c952063c7fc8610ffdb798152d69f0b9550762b'; // four.meme's TokenManager2
@@ -398,7 +401,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await submit(p.E, id, h);
     await positions.tick();
     const s = await row(id);
-    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd)], ['confirmed', 5.4], 'at the fee on the sale\'s minimum (0.009 BNB), never the plan\'s');
+    assert.deepStrictEqual([s.status, Number(s.fee_paid_usd)], ['confirmed', 0], 'confirmed (the wallet sent the sale itself), but no fee without a trace');
 
     // Traced: the BNB four.meme's contract sent the fee wallet inside the wallet's sale.
     const id2 = crypto.randomUUID();
@@ -434,7 +437,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     // The main hash again as a step, in capitals: deduplicated (a $1,000 plan, $500 paid, counts $500, not $1,000).
     const d2 = swapData();
     const id2 = await approved(p.E, { swap: d2, fee: usdcFee({ usd: 1000, raw: '1000000000' }) });
-    const main2 = mined(hashOf(), { from: W, to: AH, input: d2 }, [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]);
+    const main2 = traced(mined(hashOf(), { from: W, to: AH, input: d2 }, [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]));
     await submit(p.E, id2, main2, { swap: '0x' + main2.slice(2).toUpperCase() });
     await positions.tick();
     assert.strictEqual(Number((await row(id2)).fee_paid_usd), 500);
@@ -468,7 +471,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     assert.strictEqual((await row(ids[1])).status, 'confirmed', 'the second trade confirms, without the fee');
   });
 
-  await t.test('(held) honest wallets confirm and count their fee: an EOA one step at a time (fee in an earlier step); a 7702 batch and a Safe MultiSend when the RPC traces them (without tracing, they confirm with no fee counted)', async () => {
+  await t.test('(held) honest wallets confirm and count their fee: an EOA one step at a time (fee in an earlier step); a 7702 batch and a Safe MultiSend when the RPC traces them (without tracing, unverified: no position, exits or fee)', async () => {
     evm = evmChain;
     // An EOA, one by one: the fee is in the 0x leg ('to_virtual') before the curve buy that confirms the trade.
     const p = await pair();
@@ -477,7 +480,7 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     const leg = swapData(); const curve = '0x7deb6025' + crypto.randomBytes(128).toString('hex');
     const id = await approved(p.E, { calls: [{ step: 'approve', to: USDC, data: '0x095ea7b3', value: '0x0' }, { step: 'to_virtual', to: AH, data: leg, value: '0x0' }, { step: 'swap', to: BONDING, data: curve, value: '0x0' }] });
     const h1 = mined(hashOf(), { from: W, to: USDC, input: '0x095ea7b3' }, []);
-    const h2 = mined(hashOf(), { from: W, to: AH, input: leg }, [log(USDC, SETTLER, FEE, 500_000000n)]);
+    const h2 = traced(mined(hashOf(), { from: W, to: AH, input: leg }, [log(USDC, SETTLER, FEE, 500_000000n)]));
     const h3 = mined(hashOf(), { from: W, to: BONDING, input: curve }, [log(WETH, BONDING, W, 10n ** 18n)]);
     await submit(p.E, id, h3, { approve: h1, to_virtual: h2, swap: h3 });
     await positions.tick();
@@ -514,14 +517,14 @@ test('fee proof re-review (F1, F2)', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await positions.tick();
     assert.deepStrictEqual([(await row(id3)).status, Number((await row(id3)).fee_paid_usd)], ['confirmed', 500]);
 
-    // The same 7702 batch where the RPC can't trace: confirmed on its calldata, no fee counted (owner's decision, 2 December 2026).
+    // The same 7702 batch where no RPC can trace: unverified on its calldata (no position, exits or fee; owner's decisions, 2 December 2026).
     const d5 = swapData();
     const id5 = await approved(p.E, { swap: d5 });
     const calls5 = ethers.AbiCoder.defaultAbiCoder().encode(['(address,uint256,bytes)[]'], [[[AH, 0, d5]]]);
     const b5 = mined(hashOf(), { from: W, to: W, input: BATCH.encodeFunctionData('execute', [ethers.ZeroHash, calls5]) }, [log(USDC, SETTLER, FEE, 500_000000n), log(WETH, SETTLER, W, 10n ** 18n)]);
     await submit(p.E, id5, b5);
     await positions.tick();
-    assert.deepStrictEqual([(await row(id5)).status, Number((await row(id5)).fee_paid_usd)], ['confirmed', 0]);
+    assert.deepStrictEqual([(await row(id5)).status, (await row(id5)).fee_paid_usd], ['unverified', null]);
   });
 
   await t.test('(held) Solana: only a transaction the wallet paid for (its fee payer) confirms; one signature confirms one trade; the fee is what the fee wallet gained, compute-budget instructions or not', async () => {

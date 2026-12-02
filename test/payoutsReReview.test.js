@@ -34,6 +34,7 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
   rpc.evmRpc = (...a) => evm(...a);
   rpc.solanaRpc = (...a) => sol(...a);
   require('../src/providers/prices').usdPrice = async () => 150;
+  require('../src/providers/prices').coingeckoPrice = async () => 150;
 
   const points = require('../src/rewards/points');
   const referrals = require('../src/rewards/referrals');
@@ -266,6 +267,7 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
       if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
       if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); if (!drop) landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
       if (method === 'getSignatureStatuses') return { value: [history && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
+      if (method === 'getTransaction') return history && landed.has(params[0]) ? { meta: { err: null } } : null;
       if (method === 'getBlockHeight') return height;
       throw new Error(`unexpected Solana RPC ${method}`);
     };

@@ -49,10 +49,13 @@ const TOPIC_LOGS_RPC = {
   arbitrum: ['https://arb1.arbitrum.io/rpc', 'https://arbitrum.drpc.org'],
 };
 
+/** The environment's own endpoints for a chain (RPC_URLS_<CHAIN>), without the public fallback. */
+function ownRpcUrls(chain) {
+  return String(process.env[`RPC_URLS_${chain.toUpperCase().replace(/-/g, '_')}`] || '').split(',').map(s => s.trim()).filter(Boolean);
+}
 function rpcUrls(chain) {
-  const own = String(process.env[`RPC_URLS_${chain.toUpperCase().replace(/-/g, '_')}`] || '').split(',').map(s => s.trim()).filter(Boolean);
   const pub = chain === 'solana' ? SOLANA.publicRpc : EVM[chain]?.publicRpc || EXTRA_RPC[chain];
-  return [...own, ...(pub ? [pub] : [])];
+  return [...ownRpcUrls(chain), ...(pub ? [pub] : [])];
 }
 
 /** Where to ask for event logs: your own endpoints, then a keyless one that answers them. */
@@ -67,4 +70,4 @@ function topicLogsRpcUrls(chain) {
   return [...new Set([...own, ...(TOPIC_LOGS_RPC[chain] || [])])];
 }
 
-module.exports = { EVM, WALLET_EVM, SOLANA, ALL, rpcUrls, logsRpcUrls, topicLogsRpcUrls, LOGS_RPC, TOPIC_LOGS_RPC };
+module.exports = { EVM, WALLET_EVM, SOLANA, ALL, rpcUrls, ownRpcUrls, logsRpcUrls, topicLogsRpcUrls, LOGS_RPC, TOPIC_LOGS_RPC };

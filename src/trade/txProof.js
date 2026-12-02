@@ -7,8 +7,14 @@
  *     contract, with exactly its calldata and value. Everything in its receipt happened inside that call.
  *   - A smart wallet (a batch, ERC-4337, Safe, EIP-7702): the transaction is traced (`debug_traceTransaction`, Geth's
  *     callTracer with logs) and the call is the frame where the wallet calls the contract with exactly that calldata
- *     and value, and neither it nor anything above it reverted. Only what happened inside that frame counts. An RPC
- *     without tracing gives no proof: the fee isn't counted (the trade can still be confirmed).
+ *     and value, and neither it nor anything above it reverted. An RPC without tracing gives no proof.
+ *   - What a call paid is measured only from the trace, inside its own frame, never from the whole receipt: code it
+ *     calls can run other people's calls (a refund or a token's hook running someone's signed Safe transaction), so
+ *     anything that calls back into the wallet, and everything under it, is left out (second re-review, RR2-A1). Each
+ *     payment has a key (`log:<frame path>:<n>`, `call:<frame path>`) so it is counted once, whoever claims it.
+ *   - A trace that fails for a reason that may pass (a timeout, a rate limit, a node that hasn't seen the transaction
+ *     yet) throws TraceRetry, so the caller asks again later; only when every endpoint refuses the method is there no
+ *     trace (RR2-A2).
  */
 const { ethers } = require('ethers');
 const rpc = require('../providers/rpc');
@@ -26,62 +32,76 @@ function direct(tx, call, wallet) {
     && hex(tx.input ?? tx.data) === hex(call.data) && big(tx.value) === big(call.value);
 }
 
-/** The transaction's call tree (callTracer, with logs), or null when the RPC can't trace it. */
+class TraceRetry extends Error {}
+// A node that doesn't serve the method at all: no trace from it, ever.
+const REFUSES_METHOD = /method|not supported|unsupported|does not exist|not available|not allowed|forbidden|disabled|unauthori[sz]ed|whitelist/i;
+
+/**
+ * The transaction's call tree (callTracer, with logs); null when no endpoint serves tracing; throws TraceRetry when it
+ * couldn't be read just now (asked again later).
+ */
 async function trace(chain, hash) {
+  // Only the environment's own endpoints (a paid plan's): public endpoints don't serve tracing.
+  const urls = require('../providers/chains').ownRpcUrls(chain);
+  if (!urls.length) return null;
+  let t;
   try {
-    // Every endpoint in turn: tracing is served by some nodes (a paid plan's) and refused by others.
-    const t = await rpc.evmRpc(chain, 'debug_traceTransaction', [hash, { tracer: 'callTracer', tracerConfig: { withLog: true } }], { timeout: 15000, anyEndpoint: true });
-    return t && typeof t === 'object' && t.from ? t : null;
+    // Every endpoint in turn: tracing is served by some nodes and refused by others.
+    t = await rpc.evmRpc(chain, 'debug_traceTransaction', [hash, { tracer: 'callTracer', tracerConfig: { withLog: true } }], { timeout: 15000, anyEndpoint: true, urls });
   } catch (err) {
-    logger.info('a transaction couldn\'t be traced: its fee is counted only from a direct call', { chain, hash, error: err.message });
-    return null;
+    if (!err.transient && REFUSES_METHOD.test(err.message)) {
+      logger.info('no RPC endpoint traces transactions: no fee can be proven from one', { chain, hash, error: err.message });
+      return null;
+    }
+    throw Object.assign(new TraceRetry(`the transaction couldn't be traced just now (${err.message})`), { cause: err });
   }
+  if (!t || typeof t !== 'object' || !t.from) throw new TraceRetry('the node returned no trace for it yet');
+  return t;
 }
 
-/** Every frame that ran to the end, with nothing above it reverted (a reverted frame's effects are undone). */
-function* completed(frame) {
+/** Every frame that ran to the end, with nothing above it reverted (a reverted frame's effects are undone), and its path. */
+function* completed(frame, path = 'r') {
   if (!frame || frame.error || frame.revertReason) return;
-  yield frame;
-  for (const sub of frame.calls || []) yield* completed(sub);
+  yield { frame, path };
+  for (const [i, sub] of (frame.calls || []).entries()) yield* completed(sub, `${path}.${i}`);
 }
 
-/** The frame where `wallet` itself calls `call.to` with exactly `call.data` and `call.value`, or null. */
+/** Where `wallet` itself calls `call.to` with exactly `call.data` and `call.value`: { frame, path }, or null. */
 function findCall(root, call, wallet) {
-  for (const f of completed(root)) {
+  for (const { frame: f, path } of completed(root)) {
     const type = String(f.type || 'CALL').toUpperCase();
     if (type !== 'CALL') continue; // a DELEGATECALL or STATICCALL runs someone else's code as the caller, or moves nothing
-    if (hex(f.from) === hex(wallet) && hex(f.to) === hex(call.to) && hex(f.input) === hex(call.data) && big(f.value) === big(call.value)) return f;
+    if (hex(f.from) === hex(wallet) && hex(f.to) === hex(call.to) && hex(f.input) === hex(call.data) && big(f.value) === big(call.value)) return { frame: f, path };
   }
   return null;
 }
 
 /**
- * What a frame (and everything inside it that completed) paid `recipient`: a token's Transfer logs, or for the native
- * coin, calls carrying value to it.
+ * The payments to `recipient` inside the wallet's own call (`found` from findCall): [{ key, amount }]. A token's
+ * Transfer logs to it, or for the native coin, calls carrying value to it (the call itself included: a fee transfer).
+ * Anything that calls back into the wallet (a refund, a callback) is left out with everything under it: the wallet's
+ * own code could run someone else's paying call there (RR2-A1).
  */
-function paidIn(frame, { token, recipient }) {
+function payments({ frame, path }, { token, recipient }, wallet) {
   const to = hex(recipient);
   const native = hex(token || NATIVE) === hex(NATIVE);
-  let total = 0n;
-  for (const f of completed(frame)) {
+  const out = [];
+  const walk = (f, p, top) => {
+    if (!f || f.error || f.revertReason) return;
+    if (!top && hex(f.to) === hex(wallet)) return;
     if (native) {
-      if (String(f.type || 'CALL').toUpperCase() === 'CALL' && hex(f.to) === to) total += big(f.value);
+      if (String(f.type || 'CALL').toUpperCase() === 'CALL' && hex(f.to) === to && big(f.value) > 0n) out.push({ key: `call:${p}`, amount: big(f.value) });
     } else {
-      for (const log of f.logs || []) {
-        if (hex(log.address) === hex(token) && String(log.topics?.[0] || '').toLowerCase() === TRANSFER && (log.topics || []).length >= 3 && topicAddr(log.topics[2]) === to) total += big(log.data && log.data !== '0x' ? log.data : 0);
+      for (const [i, log] of (f.logs || []).entries()) {
+        if (hex(log.address) === hex(token) && String(log.topics?.[0] || '').toLowerCase() === TRANSFER && (log.topics || []).length >= 3 && topicAddr(log.topics[2]) === to) {
+          out.push({ key: `log:${p}:${i}`, amount: big(log.data && log.data !== '0x' ? log.data : 0) });
+        }
       }
     }
-  }
-  return total;
+    for (const [i, sub] of (f.calls || []).entries()) walk(sub, `${p}.${i}`, false);
+  };
+  walk(frame, path, true);
+  return out.filter(x => x.amount > 0n);
 }
 
-/** What a receipt's logs paid `recipient` in `token` (for a direct call, whose receipt is all that call's). */
-function paidInReceipt(receipt, { token, recipient }) {
-  let total = 0n;
-  for (const log of receipt?.logs || []) {
-    if (hex(log.address) === hex(token) && String(log.topics?.[0] || '').toLowerCase() === TRANSFER && (log.topics || []).length >= 3 && topicAddr(log.topics[2]) === hex(recipient)) total += big(log.data && log.data !== '0x' ? log.data : 0);
-  }
-  return total;
-}
-
-module.exports = { direct, trace, findCall, paidIn, paidInReceipt, completed, NATIVE, hex };
+module.exports = { direct, trace, findCall, payments, completed, TraceRetry, NATIVE, hex };

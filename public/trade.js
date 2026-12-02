@@ -426,8 +426,8 @@
   async function pollUntilDone(id) {
     for (let i = 0; i < 60; i++) {
       const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
-      if (p && ['confirmed', 'failed'].includes(p.status)) {
-        say('trade-msg', p.status === 'confirmed' ? 'Trade confirmed onchain.' : `Trade failed: ${p.error}`, p.status === 'confirmed' ? 'ok' : 'bad');
+      if (p && ['confirmed', 'failed', 'unverified'].includes(p.status)) {
+        say('trade-msg', p.status === 'confirmed' ? 'Trade confirmed onchain.' : p.status === 'unverified' ? `Sent, but not verified: ${p.error}` : `Trade failed: ${p.error}`, p.status === 'confirmed' ? 'ok' : p.status === 'unverified' ? 'warn' : 'bad');
         return loadHistory();
       }
       await new Promise(r => setTimeout(r, 5000));

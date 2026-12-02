@@ -189,6 +189,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
     throw new Error(`unexpected Solana RPC ${method}`);
   };
   prices.usdPrice = async id => { assert.strictEqual(id, 'coingecko:solana'); return 150; };
+  prices.coingeckoPrice = async id => { assert.strictEqual(id, 'solana'); return 150; }; // the second source agrees
   await payouts.tick();
   const rows = async () => (await db.query(`SELECT * FROM referral_withdrawals WHERE status <> 'unsigned' ORDER BY created_at`)).rows;
   let ws = await rows();

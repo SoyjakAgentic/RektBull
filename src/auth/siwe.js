@@ -129,9 +129,11 @@ const present = a => ({ id: a.id, wallet: a.wallet || null, solana_wallet: a.sol
  * account isn't an admin). A token re-issued after a link or an unlink keeps the caller's `sat`, `sw` and expiry, so
  * neither can renew a session or make it fresh.
  */
-function issueToken(account, { signedAt = Math.floor(Date.now() / 1000), signer = null, exp = null } = {}) {
+function issueToken(account, { signedAt = Math.floor(Date.now() / 1000), signer, exp = null } = {}) {
   if (!env.jwtSecret) throw new Error('JWT_SECRET is not set');
-  const sw = signer || account.wallet || account.solana_wallet || null;
+  // The signer only as given (a sign-in names it; a link or unlink keeps the session's, or none). Undefined (a direct
+  // call, as tests make) takes the account's wallet; a session that had none never gains one (second re-review RR2-B3).
+  const sw = signer === undefined ? (account.wallet || account.solana_wallet || null) : signer;
   const payload = { sub: String(account.id), wallet: account.wallet || null, ...(account.solana_wallet ? { sol: account.solana_wallet } : {}), sat: signedAt, ...(sw ? { sw } : {}) };
   return exp ? jwt.sign({ ...payload, exp }, env.jwtSecret) : jwt.sign(payload, env.jwtSecret, { expiresIn: `${SESSION_DAYS}d` });
 }

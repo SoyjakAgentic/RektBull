@@ -39,7 +39,8 @@ async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(cha
       if (err.fromNode && !anyEndpoint && !(retryRefusals && REFUSED_FOR_SIZE.test(err.message))) throw err;
       lastErr = err;
       const status = err.response?.status;
-      if (!err.isProviderLimit && (!status || status === 429 || status >= 500)) transient = true;
+      // A node's own answer (an error it returned) isn't a passing failure; no answer, a rate limit or a 5xx is.
+      if (!err.fromNode && !err.isProviderLimit && (!status || status === 429 || status >= 500)) transient = true;
     }
   }
   throw Object.assign(new RpcError(`${method} on ${chain}: every endpoint failed (${lastErr?.message || 'unknown error'})`), { transient });

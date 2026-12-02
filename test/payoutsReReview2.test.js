@@ -1,7 +1,8 @@
 /**
  * Second re-review of the referral payout and sign-in fixes (RR-B1 to RR-B10: auth/siwe.js, middleware/auth.js,
- * routes/index.js, routes/admin.js, rewards/payouts.js, rewards/referrals.js, migration 061). Each "RR2-B" test passes
- * while its issue exists; the variants that held are titled "(held)" and assert the safe behaviour.
+ * routes/index.js, routes/admin.js, rewards/payouts.js, rewards/referrals.js, migrations 061 and 063): each "RR2-B"
+ * finding's proof, turned into a regression test that asserts the fix ("fixed" in its title, Speed up included), and the
+ * variants that held ("(held)").
  *
  * Nothing here touches a real key, network or funds: RPC, prices and the payout signers are replaced. The fake EVM chains
  * (one per chain name) keep a mempool by nonce, mined transactions with receipts, the wallet's mined count ('latest'),
@@ -16,7 +17,7 @@ const http = require('http');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test' });
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD']) delete process.env[k];
 
 const { ethers } = require('ethers');
@@ -35,6 +36,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
   rpc.solanaRpc = (...a) => sol(...a);
   const prices = require('../src/providers/prices');
   prices.usdPrice = async () => 150;
+  prices.coingeckoPrice = async () => 150; // the second price source (rewards/payouts.js checks the two agree)
 
   const env = require('../src/config/env');
   const points = require('../src/rewards/points');
@@ -146,6 +148,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     }
     if (method === 'getSignatureStatuses') return { value: [solChain.landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
     if (method === 'getBlockHeight') return solChain.height;
+    if (method === 'getTransaction') return solChain.landed.has(params[0]) ? { meta: { err: null } } : null;
     throw new Error(`unexpected Solana RPC ${method}`);
   };
   const solPaidTo = addr => [...solChain.landed.values()].filter(x => x.to === addr);
@@ -171,154 +174,150 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     chains.clear(); resetSol();
     hooks.onPopulate = null;
     prices.usdPrice = async () => 150;
+    prices.coingeckoPrice = async () => 150;
     evm = evmFake; sol = solFake;
   };
 
   const admin = await ins(ADMIN);
   const freshAdmin = () => siwe.issueToken(admin, { signer: ADMIN });
 
-  /* ───────────────────────────── findings: each passes while the issue exists ───────────────────────────── */
+  /* ───────────────────────────── findings, each turned into a regression test ───────────────────────────── */
 
-  await t.test('RR2-B1 (High) "never landed" is accepted for an EVM payout whose nonce is still open: the signed transfer stays valid, lands later, and the amount is paid twice', async () => {
+  await t.test('RR2-B1 (High, fixed) "never landed" is refused while an EVM payout\'s nonce is open; Speed up re-signs the same transfer at the same nonce with a higher fee, and it is paid once', async () => {
     await reset();
     const p = await pair({ solana: true }); await earn(p, 30);
     const a = await withdrawEvm(p, 30); // $30 USDC on Base
     await payouts.tick();
     const ra = await wd(a.id);
-    assert.strictEqual(ra.status, 'sending');
-    // The base fee jumps over the payout's max fee: nodes evict it and refuse it again. Whoever watched the mempool
-    // (the recipient, here) kept the signed transaction.
+    // The base fee jumps over the payout's max fee: nodes evict it and refuse it again. The recipient kept it.
     const kept = C('base').seen.get(ra.tx_hash);
-    assert.ok(kept);
     C('base').pool.delete(Number(ra.nonce)); C('base').drop.add(Number(ra.nonce));
     for (let i = 0; i < 3; i++) await payouts.tick();
     await backdateSent(a.id, 31); await payouts.tick();
     assert.ok((await wd(a.id)).stuck_at, 'stuck: the owners are alerted');
-    // What the server could check, and doesn't: the wallet's mined count hasn't passed this nonce, so the transfer can
-    // still be mined; nothing but this payout can use the nonce (the payout key signs only payouts).
-    assert.ok(BigInt(await evmFake('base', 'eth_getTransactionCount', [FROM, 'latest'])) <= BigInt(ra.nonce));
+    // "Never landed" is refused: its nonce is still open, so it can still be mined.
     const marked = await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/never-landed`, freshAdmin(), { reason: 'basescan: transaction not found' });
-    assert.strictEqual(marked.status, 200, 'accepted: "Only if the explorer shows it never landed" (an explorer shows only "not found")');
-    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 30, 'its $30 is available again');
-    // The user withdraws the $30 again, in SOL: paid.
-    const s = await askSol(p, 30);
-    await payouts.tick(); await payouts.tick();
-    assert.strictEqual((await wd(s.id)).status, 'sent');
-    // Fees fall; the kept transaction is broadcast again (by the recipient, or any node that still had it) and mines.
-    C('base').drop.clear();
-    await evmFake('base', 'eth_sendRawTransaction', [kept]);
-    mine('base');
-    assert.strictEqual(minedTo('base', p.R.wallet).length, 1, 'the "never landed" USDC transfer paid $30');
-    assert.strictEqual(solPaidTo(p.s.address).length, 1, 'and the SOL payout paid $30');
+    assert.strictEqual(marked.status, 409);
+    assert.match(marked.body.message, /nonce \(0\) is still open/);
+    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 0, 'nothing is available again');
+    // Speed up: the trade service re-signs the same transfer at the same nonce, with a higher fee.
+    const sped = await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/speed-up`, freshAdmin(), { reason: 'base fee rose' });
+    assert.strictEqual(sped.status, 200, JSON.stringify(sped.body));
+    C('base').drop.clear(); // the higher fee is accepted
     await payouts.tick();
-    assert.strictEqual((await wd(a.id)).status, 'failed', 'the books never learn it landed: nothing looks at a failed payout again');
+    const rb = await wd(a.id);
+    const [before, after] = [ethers.Transaction.from(ra.raw_tx), ethers.Transaction.from(rb.raw_tx)];
+    assert.deepStrictEqual([after.nonce, after.to, after.data], [before.nonce, before.to, before.data], 'the same transfer, at the same nonce');
+    assert.ok(after.maxFeePerGas > before.maxFeePerGas, 'with a higher fee');
+    assert.deepStrictEqual(rb.prior_hashes, [ra.tx_hash]);
+    assert.strictEqual(rb.stuck_at, null);
+    mine('base'); await payouts.tick();
+    assert.strictEqual((await wd(a.id)).status, 'sent');
+    // The kept original can never be mined now: its nonce is used.
+    await assert.rejects(evmFake('base', 'eth_sendRawTransaction', [kept]), /nonce too low/);
+    assert.strictEqual(minedTo('base', p.R.wallet).length, 1, 'paid once');
     const b = await referrals.balance(p.R.id);
-    assert.deepStrictEqual([b.earned, b.withdrawn, b.withdrawable], [30, 30, 0], '$60 left the floats for $30 earned; the books say $30');
+    assert.deepStrictEqual([b.withdrawn, b.withdrawable], [30, 0]);
+    // A Solana payout can't be sped up (a re-signed transfer would be a second one).
+    await earn(p, 10);
+    solChain.drop = true;
+    const s = await askSol(p, 10);
+    await payouts.tick();
+    await backdateSent(s.id, 31); await payouts.tick();
+    assert.ok((await wd(s.id)).stuck_at);
+    await assert.rejects(payouts.requestSpeedUp(s.id, { wallet: ADMIN, reason: 'x' }), /can't be sped up/);
   });
 
-  await t.test('RR2-B1 (High, same cause) "never landed" doesn\'t look at the chain at the click: a payout mined after it was marked stuck, and not yet seen by the tick, is failed and paid again', async () => {
+  await t.test('RR2-B1 (High, same cause, fixed) "never landed" checks the chain at the click: a payout mined after it was marked stuck is refused and confirms as paid', async () => {
     await reset();
     const p = await pair(); await earn(p, 30);
     const a = await withdrawEvm(p, 30);
     await payouts.tick();
-    C('base').receiptLag = true; // the node answering receipts lags
+    C('base').receiptLag = true;
     mine('base');
     await backdateSent(a.id, 31); await payouts.tick();
     assert.ok((await wd(a.id)).stuck_at);
-    C('base').receiptLag = false; // it caught up: the receipt is there, status 1 ...
-    const ra = await wd(a.id);
-    assert.strictEqual((await evmFake('base', 'eth_getTransactionReceipt', [ra.tx_hash])).status, '0x1');
-    // ... and the owner, who looked at the explorer a minute ago, clicks before the next tick.
+    C('base').receiptLag = false;
     const marked = await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/never-landed`, freshAdmin(), { reason: 'not on basescan' });
-    assert.strictEqual(marked.status, 200);
+    assert.strictEqual(marked.status, 409);
+    assert.match(marked.body.message, /has a receipt/);
     await payouts.tick();
-    assert.strictEqual((await wd(a.id)).status, 'failed', 'a paid payout, failed for good');
-    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 30);
-    const again = await withdrawEvm(p, 30);
-    await payouts.tick(); mine('base'); await payouts.tick();
-    assert.strictEqual((await wd(again.id)).status, 'sent');
-    assert.strictEqual(minedTo('base', p.R.wallet).length, 2, '$60 paid for $30 earned');
+    assert.strictEqual((await wd(a.id)).status, 'sent');
+    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 0);
+    // Marked only once its nonce is used by another transaction (the owner's own send from the payout wallet, say).
+    const p2 = await pair(); await earn(p2, 30);
+    const c = await withdrawEvm(p2, 30);
+    C('base').drop.add(1);
+    await payouts.tick();
+    await backdateSent(c.id, 31); await payouts.tick();
+    C('base').minedCount = 2; // nonce 1 used by something else
+    const ok = await call('POST', `/v1/admin/referrals/withdrawals/${c.id}/never-landed`, freshAdmin(), { reason: 'basescan: nonce 1 is another transaction' });
+    assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
+    assert.strictEqual((await referrals.balance(p2.R.id)).withdrawable, 30);
   });
 
-  await t.test('RR2-B2 (Medium) a payout marked never landed with payouts behind it leaves a nonce gap: the next is signed past it and every payout on that chain waits forever; marking those never landed too lets them land, paid twice', async () => {
+  await t.test('RR2-B2 (Medium, fixed) a stuck payout holds new payouts on its chain: none is signed behind it, so no gap or double pay; Speed up clears it and the queue goes on', async () => {
     await reset();
-    const [p1, p2, p3, p4] = [await pair(), await pair(), await pair(), await pair()];
-    for (const p of [p1, p2, p3, p4]) await earn(p, 30);
+    const [p1, p2, p3] = [await pair(), await pair(), await pair()];
+    for (const p of [p1, p2, p3]) await earn(p, 30);
     const a = await withdrawEvm(p1, 30);
     const b = await withdrawEvm(p2, 30);
-    C('base').drop.add(0); // A's broadcasts are refused (its fee is under the base fee); B is accepted, queued behind it
+    C('base').drop.add(0); // A's broadcasts are refused; B is accepted behind it
     await payouts.tick();
-    const [ra, rb] = [await wd(a.id), await wd(b.id)];
-    assert.deepStrictEqual([ra.status, Number(ra.nonce), rb.status, Number(rb.nonce)], ['sending', 0, 'sending', 1], 'the job signs B behind a payout that isn\'t in any mempool');
     await backdateSent(a.id, 31); await backdateSent(b.id, 31); await payouts.tick();
     assert.ok((await wd(a.id)).stuck_at && (await wd(b.id)).stuck_at);
-    // A really is in no mempool: the owner marks it never landed.
-    assert.strictEqual((await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/never-landed`, freshAdmin(), { reason: 'not found anywhere' })).status, 200);
-    // The next payout's nonce is past B's, though nothing holds nonce 0 but A's own (failed) transaction.
+    assert.strictEqual((await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/never-landed`, freshAdmin(), { reason: 'not found anywhere' })).status, 409, 'its nonce is open');
     const c = await withdrawEvm(p3, 30);
     await payouts.tick();
-    assert.deepStrictEqual([Number((await wd(c.id)).nonce), C('base').minedCount], [2, 0]);
-    C('base').drop.clear(); // fees are normal again: still nothing can mine
-    for (let i = 0; i < 5; i++) { await payouts.tick(); mine('base'); }
-    assert.strictEqual(C('base').minedCount, 0, 'wedged: B and C wait on nonce 0, which no payout will ever fill');
-    assert.deepStrictEqual([(await wd(b.id)).status, (await wd(c.id)).status], ['sending', 'sending']);
-    // The way out the panel offers: mark B and C never landed too (explorers don't list a transaction queued behind a gap).
-    await backdateSent(c.id, 31); await payouts.tick();
-    for (const id of [b.id, c.id]) assert.strictEqual((await call('POST', `/v1/admin/referrals/withdrawals/${id}/never-landed`, freshAdmin(), { reason: 'stuck behind a gap' })).status, 200);
-    const d = await withdrawEvm(p4, 30);
-    await payouts.tick();
-    assert.strictEqual(Number((await wd(d.id)).nonce), 0, 'D fills the gap ...');
-    mine('base');
-    assert.strictEqual(C('base').minedCount, 3, '... and B and C, still in the nodes\' queues, mine behind it');
-    assert.strictEqual(minedTo('base', p2.R.wallet).length, 1);
-    assert.strictEqual(minedTo('base', p3.R.wallet).length, 1);
-    assert.deepStrictEqual([(await wd(b.id)).status, (await wd(c.id)).status], ['failed', 'failed']);
-    assert.deepStrictEqual([(await referrals.balance(p2.R.id)).withdrawable, (await referrals.balance(p3.R.id)).withdrawable], [30, 30], 'paid, and withdrawable again');
+    const rc = await wd(c.id);
+    assert.deepStrictEqual([rc.status, rc.nonce, rc.raw_tx], ['queued', null, null], 'held: nothing signed behind a stuck payout');
+    assert.match(rc.status_detail, /an earlier payout on this chain/);
+    // Speed up A: A then B mine, and C goes out next, at nonce 2.
+    assert.strictEqual((await call('POST', `/v1/admin/referrals/withdrawals/${a.id}/speed-up`, freshAdmin(), { reason: 'fee' })).status, 200);
+    C('base').drop.clear();
+    await payouts.tick(); mine('base'); await payouts.tick();
+    assert.deepStrictEqual([(await wd(a.id)).status, (await wd(b.id)).status], ['sent', 'sent']);
+    await db.query('UPDATE referral_withdrawals SET next_try_at = NULL');
+    await payouts.tick(); mine('base'); await payouts.tick();
+    const done = await wd(c.id);
+    assert.deepStrictEqual([done.status, Number(done.nonce)], ['sent', 2]);
+    assert.deepStrictEqual([minedTo('base', p1.R.wallet).length, minedTo('base', p2.R.wallet).length, minedTo('base', p3.R.wallet).length], [1, 1, 1], 'each paid once');
   });
 
-  await t.test('RR2-B3 (Low) a session without `sw` (the format issued before it) becomes an admin session on a no-op re-link: issueToken defaults the signer to the account\'s EVM wallet', async () => {
+  await t.test('RR2-B3 (Low, fixed) a session without `sw` gets none from a re-link: never an admin session', async () => {
     await reset();
-    // RR-B3's setup: the attacker's Solana wallet is linked to the admin's account. Its session, signed a few minutes
-    // ago in the format from before `sw` (sat, no sw), is not an admin's.
     const S = solKey();
     await db.query('UPDATE accounts SET solana_wallet = $2, solana_linked_at = now() WHERE id = $1', [admin.id, S.address]);
     try {
       const legacy = jwt.sign({ sub: String(admin.id), wallet: ADMIN, sol: S.address, sat: now() - 120 }, 'test-secret', { expiresIn: '7d' });
-      assert.strictEqual((await call('GET', '/v1/admin/referrals', legacy)).status, 403);
-      // It "links" its own, already linked, wallet: nothing changes, but the session is re-issued ...
       const n = await call('POST', '/v1/auth/link/nonce', legacy, { address: S.address, kind: 'solana' });
       const v = await call('POST', '/v1/auth/link/verify', legacy, { challenge_id: n.body.challenge_id, signature: S.sign(n.body.message) });
       assert.deepStrictEqual([v.status, v.body.already_linked], [200, true]);
-      const claims = jwt.decode(v.body.token);
-      assert.strictEqual(claims.sw, ADMIN, '... naming the admin\'s wallet as its signer');
-      const change = await call('PUT', '/v1/admin/referrals/limits', v.body.token, { review_usd: 9999999, reason: 'raised' });
-      assert.strictEqual(change.status, 200, 'an admin change from a wallet that never signed as the admin');
-      assert.strictEqual(referrals.limits().review_usd, 9999999);
+      assert.strictEqual(jwt.decode(v.body.token).sw, undefined, 'no signer named');
+      assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', v.body.token, { review_usd: 9999999, reason: 'raised' })).status, 403);
+      assert.notStrictEqual(referrals.limits().review_usd, 9999999);
     } finally {
-      await settings.set('referrals', null, { wallet: ADMIN, action: 'test_cleanup', reason: 'test cleanup' });
       await db.query('UPDATE accounts SET solana_wallet = NULL WHERE id = $1', [admin.id]);
     }
   });
 
-  await t.test('RR2-B4 (Low) blocking one of an account\'s wallets blocks its sign-in, but its queued payout to the other wallet is still sent', async () => {
+  await t.test('RR2-B4 (Low, fixed) a block on either of an account\'s wallets holds its payouts', async () => {
     await reset();
     const p = await pair({ solana: true }); await earn(p, 30);
     const s = await askSol(p, 30);
-    assert.strictEqual(s.status, 'queued');
     await accounts.setBlocked(p.R.wallet, true, { wallet: ADMIN, reason: 'the account\'s EVM wallet received stolen funds' });
     try {
-      const ch = await siwe.createChallenge({ address: p.s.address, kind: 'solana' });
-      await assert.rejects(siwe.verifyChallenge({ challengeId: ch.challenge_id, signature: p.s.sign(ch.message) }), /can't sign in/, 'the account is blocked, by either wallet');
       await payouts.tick();
       const row = await wd(s.id);
-      assert.strictEqual(row.status, 'sending', 'not held: only the destination\'s own block is checked');
-      assert.strictEqual(solPaidTo(p.s.address).length, 1);
+      assert.deepStrictEqual([row.status, row.raw_tx], ['review', null]);
+      assert.match(row.status_detail, /blocked/);
+      assert.strictEqual(solPaidTo(p.s.address).length, 0);
     } finally {
       await accounts.setBlocked(p.R.wallet, false, { wallet: ADMIN, reason: 'test cleanup' });
     }
   });
 
-  await t.test('RR2-B5 (Low) the job confirms only the 50 oldest payouts on their way: once 50 are stuck (never failed by themselves now), no later payout is ever confirmed', async () => {
+  await t.test('RR2-B5 (Low, fixed) every payout on its way is confirmed, however many are stuck', async () => {
     await reset();
     const owner = await pair();
     C('bsc').reject = 'max fee per gas less than block base fee';
@@ -331,72 +330,74 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
         [owner.R.id, owner.R.wallet, FROM, ethers.keccak256(raw), raw, i]);
     }
     const p = await pair(); await earn(p, 30);
-    const q = await withdrawEvm(p, 30);
+    const q = await withdrawEvm(p, 30); // on Base: not held by BNB Chain's stuck payouts
     await payouts.tick();
-    const rq = await wd(q.id);
-    assert.strictEqual(rq.status, 'sending');
+    assert.strictEqual((await wd(q.id)).status, 'sending');
     mine('base');
-    assert.strictEqual((await evmFake('base', 'eth_getTransactionReceipt', [rq.tx_hash])).status, '0x1', 'mined and paid');
-    for (let i = 0; i < 3; i++) await payouts.tick();
-    assert.strictEqual((await wd(q.id)).status, 'sending', 'never confirmed: still "sent, confirming", counted against the float and the gas');
-    assert.strictEqual((await referrals.balance(p.R.id)).pending, 30);
+    await payouts.tick();
+    assert.strictEqual((await wd(q.id)).status, 'sent');
+    assert.strictEqual((await referrals.balance(p.R.id)).pending, 0);
   });
 
-  await t.test('RR2-B6 (Low) an ADMIN_WALLETS Solana address: admin rights work, but its changes are attributed to the token\'s EVM wallet (null: the log refuses it, after a referral change is already made) and owner alerts never reach it', async () => {
+  await t.test('RR2-B6 (Low, fixed) an ADMIN_WALLETS Solana address: told of stuck payouts, and its changes are logged under its own wallet', async () => {
     await reset();
     const SA = solKey();
     env.adminWallets.push(SA.address.toLowerCase());
     try {
       const n = await call('POST', '/v1/auth/nonce', null, { address: SA.address, kind: 'solana' });
       const v = await call('POST', '/v1/auth/verify', null, { challenge_id: n.body.challenge_id, signature: SA.sign(n.body.message) });
-      assert.strictEqual(v.status, 200);
       const tok = v.body.token; const saId = v.body.account.id;
-      assert.strictEqual((await call('GET', '/v1/admin/referrals', tok)).status, 200, 'an admin');
-      // A stuck payout: the owners' alert goes only to accounts whose EVM wallet is an admin wallet.
       const p = await pair(); await earn(p, 30);
       const q = await withdrawEvm(p, 30);
       C('base').drop.add(0);
       await payouts.tick();
       await backdateSent(q.id, 31); await payouts.tick();
-      assert.ok((await wd(q.id)).stuck_at);
       const alerts = async id => Number((await db.query(`SELECT COUNT(*) AS n FROM monitor_alerts WHERE account_id = $1 AND kind = 'referral_payouts'`, [id])).rows[0].n);
-      assert.deepStrictEqual([await alerts(admin.id), await alerts(saId)], [1, 0], 'the Solana admin is never told');
-      // It marks the payout never landed: the change is made, then logging it fails (who(req) is the token's EVM wallet).
-      const r = await call('POST', `/v1/admin/referrals/withdrawals/${q.id}/never-landed`, tok, { reason: 'solscan-style check' });
-      assert.strictEqual(r.status, 500);
-      assert.strictEqual((await wd(q.id)).status, 'failed', 'made, though the answer was an error');
-      const { rows: logged } = await db.query('SELECT 1 FROM admin_log WHERE key = $1', [`referral_withdrawals:${q.id}`]);
-      assert.strictEqual(logged.length, 0, 'and not in the admin log');
-      // A setting change (logged in the same transaction) simply fails.
-      assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', tok, { review_usd: 600, reason: 'test' })).status, 500);
+      assert.deepStrictEqual([await alerts(admin.id), await alerts(saId)], [1, 1], 'both owners are told');
+      C('base').minedCount = 1; // its nonce used by another transaction: it can't land
+      const r = await call('POST', `/v1/admin/referrals/withdrawals/${q.id}/never-landed`, tok, { reason: 'checked' });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      const { rows: logged } = await db.query('SELECT wallet FROM admin_log WHERE key = $1', [`referral_withdrawals:${q.id}`]);
+      assert.deepStrictEqual(logged.map(x => x.wallet), [SA.address]);
+      assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', tok, { review_usd: 600, reason: 'test' })).status, 200);
+      await settings.set('referrals', null, { wallet: ADMIN, action: 'test_cleanup', reason: 'test cleanup' });
     } finally {
       env.adminWallets.splice(env.adminWallets.indexOf(SA.address.toLowerCase()), 1);
     }
   });
 
-  await t.test('RR2-B7 (Info) the payout job\'s "waiting" notes have no status condition: a withdrawal cancelled while send() runs reads "waiting for the payout wallet to be topped up"', async () => {
+  await t.test('RR2-B7 (Info, fixed) the job\'s "waiting" notes touch only queued withdrawals: one cancelled while send() runs keeps "cancelled by you"', async () => {
     await reset();
     const p = await pair(); await earn(p, 30);
     const q = await withdrawEvm(p, 30);
-    C('base').gas = 1n; // the gas check, after populateTransaction, fails
+    C('base').gas = 1n;
     hooks.onPopulate = () => referrals.cancelWithdrawal(p.R, q.id);
     await payouts.tick();
     const row = await wd(q.id);
-    assert.deepStrictEqual([row.status, row.raw_tx], ['cancelled', null], 'not sent (the safe part)');
-    assert.match(row.status_detail, /topped up \(gas\)/, 'but its detail is the job\'s, not "cancelled by you"');
-    assert.ok(row.next_try_at);
+    assert.deepStrictEqual([row.status, row.raw_tx, row.status_detail, row.next_try_at], ['cancelled', null, 'cancelled by you', null]);
   });
 
-  await t.test('RR2-B8 (Low, pre-existing) a SOL payout\'s amount comes from one price quote with no sanity check: a quote 100x low sends 100x the SOL, up to the float', async () => {
+  await t.test('RR2-B8 (Low, pre-existing, fixed) a SOL payout waits unless DefiLlama and CoinGecko agree within 2%', async () => {
     await reset();
     const p = await pair({ solana: true }); await earn(p, 30);
-    prices.usdPrice = async () => 1.5; // DefiLlama's answer, wrong (stale, a glitch): SOL is $150
+    prices.usdPrice = async () => 1.5; // DefiLlama's answer, wrong: SOL is $150
     const s = await askSol(p, 30);
     await payouts.tick();
     const row = await wd(s.id);
-    assert.strictEqual(row.status, 'sending');
-    assert.strictEqual(BigInt(row.amount_raw), 20n * 10n ** 9n);
-    assert.strictEqual(solPaidTo(p.s.address)[0].lamports, 20n * 10n ** 9n, '20 SOL (about $3,000) for a $30 withdrawal');
+    assert.deepStrictEqual([row.status, row.raw_tx], ['queued', null]);
+    assert.match(row.status_detail, /price sources disagree/);
+    assert.strictEqual(solPaidTo(p.s.address).length, 0);
+    prices.coingeckoPrice = async () => { throw new Error('429'); }; // one source down: waits too
+    await db.query('UPDATE referral_withdrawals SET next_try_at = NULL');
+    prices.usdPrice = async () => 150;
+    await payouts.tick();
+    assert.match((await wd(s.id)).status_detail, /both of its sources/);
+    prices.coingeckoPrice = async () => 151; // within 2%: averaged, $150.50
+    await db.query('UPDATE referral_withdrawals SET next_try_at = NULL');
+    await payouts.tick();
+    const sent = await wd(s.id);
+    assert.strictEqual(sent.status, 'sending');
+    assert.strictEqual(BigInt(sent.amount_raw), BigInt(Math.floor(30 / 150.5 * 1e9)));
   });
 
   /* ───────────────────────────── variants that held ───────────────────────────── */

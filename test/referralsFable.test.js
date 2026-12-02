@@ -13,7 +13,8 @@ const http = require('http');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN });
+// RPC endpoints of our own (the calls themselves are stood in for below): tracing asks only these.
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test' });
 // The limits are left at their defaults ($500 a day per account, review over $500, $10,000 a day for everyone).
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD']) delete process.env[k];
 
@@ -34,6 +35,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
   rpc.solanaRpc = (...a) => sol(...a);
   const prices = require('../src/providers/prices');
   prices.usdPrice = async () => 150;
+  prices.coingeckoPrice = async () => 150;
 
   const points = require('../src/rewards/points');
   const referrals = require('../src/rewards/referrals');
@@ -103,6 +105,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     if (method === 'eth_getBalance') return ethers.toBeHex(10n ** 18n);
     if (method === 'eth_getTransactionReceipt') return chain.mined.has(params[0]) ? { status: '0x1' } : null;
     if (method === 'eth_getTransactionCount') return ethers.toBeHex(params[1] === 'pending' ? pendingNonce() : chain.minedCount);
+    if (method === 'debug_traceTransaction') throw new Error('the method debug_traceTransaction does not exist/is not available');
     if (method === 'eth_sendRawTransaction') {
       if (chain.failSends > 0) { chain.failSends--; throw new Error('503 from the RPC'); }
       const n = ethers.Transaction.from(params[0]).nonce;
@@ -134,7 +137,9 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     const pad = a => ethers.zeroPadValue(a, 32);
     const log = (token, from, to, amount) => ({ address: token, topics: [TRANSFER, pad(from), pad(to)], data: ethers.toBeHex(amount, 32) });
     const txs = new Map(); // hash -> { tx, receipt }
+    const traces = new Map(); // hash -> callTracer's tree (none: the node can't trace it)
     evm = async (c, method, params) => {
+      if (method === 'debug_traceTransaction' && traces.has(params[0])) return traces.get(params[0]);
       if (method === 'eth_getTransactionReceipt' && txs.has(params[0])) return txs.get(params[0]).receipt;
       if (method === 'eth_getTransactionByHash' && txs.has(params[0])) return txs.get(params[0]).tx;
       return chainRpc(c, method, params);
@@ -151,7 +156,11 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
       return id;
     };
     const status = async id => (await db.query('SELECT status, error, fee_paid_usd, fee_tx_hash FROM trade_proposals WHERE id = $1', [id])).rows[0];
-    const sendAs = async (id, hash, tx, logs, steps) => { txs.set(hash, { tx, receipt: { status: '0x1', logs } }); await proposals.submitted({ id: p.E.id, wallet: p.E.wallet }, id, hash, null, steps); await positions.tick(); return status(id); };
+    const sendAs = async (id, hash, tx, logs, steps, trace) => {
+      txs.set(hash, { tx, receipt: { status: '0x1', logs } });
+      if (trace) traces.set(hash, trace === true ? { type: 'CALL', from: tx.from, to: tx.to, input: tx.input, value: tx.value || '0x0', logs, calls: [] } : trace);
+      await proposals.submitted({ id: p.E.id, wallet: p.E.wallet }, id, hash, null, steps); await positions.tick(); return status(id);
+    };
 
     // The proof: someone sends the wallet 1 wei of WETH, and that hash is reported for two $50,000 proposals.
     const dust = ethers.hexlify(crypto.randomBytes(32));
@@ -167,9 +176,9 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     const s1 = await sendAs(await approved(), ethers.hexlify(crypto.randomBytes(32)), { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(WETH, AH, p.E.wallet, 10n ** 18n)]);
     assert.deepStrictEqual([s1.status, Number(s1.fee_paid_usd)], ['confirmed', 0]);
     assert.strictEqual(await cash(p.R.id), 0);
-    // With the fee in its logs (USDC to the fee wallet): it counts, once.
+    // With the fee paid inside it (USDC to the fee wallet, as its trace shows): it counts, once.
     const paidHash = ethers.hexlify(crypto.randomBytes(32));
-    const s2 = await sendAs(await approved(), paidHash, { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(USDC, p.E.wallet, FEE, 500_000000n), log(WETH, AH, p.E.wallet, 10n ** 18n)]);
+    const s2 = await sendAs(await approved(), paidHash, { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(USDC, p.E.wallet, FEE, 500_000000n), log(WETH, AH, p.E.wallet, 10n ** 18n)], null, true);
     assert.deepStrictEqual([s2.status, Number(s2.fee_paid_usd), s2.fee_tx_hash], ['confirmed', 500, paidHash]);
     assert.strictEqual(await cash(p.R.id), 150, '30% of a fee that was paid');
     // The same hash for another proposal: refused.
@@ -178,21 +187,22 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     assert.match(s3.error, /already confirmed this wallet's other trade/);
     assert.strictEqual(await cash(p.R.id), 150);
 
-    // A native fee (ETH), paid inside 0x's swap: counts when the swap is the transaction's own call from the wallet...
+    // A native fee (ETH), paid inside 0x's swap: counts as the trace shows it sent to the fee wallet inside the wallet's call...
     const eth = fee({ asset: 'ETH', raw: String(10n ** 16n), token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', usd: 30 });
     const s4 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x56bc75e2d63100000' }]), ethers.hexlify(crypto.randomBytes(32)),
-      { from: p.E.wallet, to: AH, input: swapData, value: '0x56bc75e2d63100000' }, [log(WETH, AH, p.E.wallet, 1n)]);
+      { from: p.E.wallet, to: AH, input: swapData, value: '0x56bc75e2d63100000' }, [log(WETH, AH, p.E.wallet, 1n)], null,
+      { type: 'CALL', from: p.E.wallet, to: AH, input: swapData, value: '0x56bc75e2d63100000', logs: [log(WETH, AH, p.E.wallet, 1n)], calls: [{ type: 'CALL', from: AH, to: FEE, input: '0x', value: ethers.toQuantity(10n ** 16n), calls: [] }] });
     assert.deepStrictEqual([s4.status, Number(s4.fee_paid_usd)], ['confirmed', 30]);
-    // ...not inside a batch, where a fee wallet that isn't a Safe leaves no trace in the receipt...
+    // ...not from a batch no node can trace: unverified (no position, exits or fee)...
     const s5 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
       { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [log(WETH, AH, p.E.wallet, 1n)]);
-    assert.deepStrictEqual([s5.status, Number(s5.fee_paid_usd)], ['confirmed', 0]);
+    assert.deepStrictEqual([s5.status, s5.fee_paid_usd], ['unverified', null]);
     // ...nor from a Safe fee wallet's SafeReceived event alone: it could be anyone's payment in the same transaction
     // (re-review RR-A2). Traced, the wallet's own call shows what it paid (test/feeProofReReview.test.js).
     const safeReceived = { address: FEE, topics: [ethers.id('SafeReceived(address,uint256)'), pad(AH)], data: ethers.toBeHex(10n ** 16n, 32) };
     const s6 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
       { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [safeReceived, log(WETH, AH, p.E.wallet, 1n)]);
-    assert.deepStrictEqual([s6.status, Number(s6.fee_paid_usd)], ['confirmed', 0]);
+    assert.deepStrictEqual([s6.status, s6.fee_paid_usd], ['unverified', null]);
     // A four.meme buy paid in BNB, sent one step at a time: the fee is its own transfer, found by its step's hash.
     const curve = '0x87f27655' + crypto.randomBytes(96).toString('hex');
     const feeHash = ethers.hexlify(crypto.randomBytes(32));

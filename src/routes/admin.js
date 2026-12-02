@@ -16,7 +16,8 @@ const services = require('../admin/services');
 const router = express.Router();
 const admin = [requireAuth, requireAdmin];
 const change = [requireAuth, requireFreshAdmin];
-const who = req => req.account.wallet;
+// The admin who made a change: the wallet that signed the session (an ADMIN_WALLETS entry, EVM or Solana: RR2-B6).
+const who = req => req.account.sw || req.account.wallet;
 const reasonOf = req => {
   const r = String(req.body?.reason || '').trim();
   if (r.length < 3) throw Object.assign(new Error('Say why (reason), so the log explains the change.'), { status: 400 });
@@ -157,6 +158,9 @@ router.put('/v1/admin/referrals/:account/partner', change, refAdmin(async (req, 
 // A stuck payout (unconfirmed for 30 minutes) the owner checked on an explorer: never landed, its amount available again.
 // It sends nothing (rewards/payouts.js neverLanded; re-review RR-B5).
 router.post('/v1/admin/referrals/withdrawals/:id/never-landed', change, refAdmin(async (req, res) => res.json(referrals.present(await require('../rewards/payouts').neverLanded(req.params.id, { wallet: who(req), reason: reasonOf(req) })))));
+// A stuck EVM payout: the same transfer, at the same nonce, re-signed with a higher fee by the trade service (it can't
+// pay twice). It sends nothing new (rewards/payouts.js speedUp; owner's decision, 2 December 2026).
+router.post('/v1/admin/referrals/withdrawals/:id/speed-up', change, refAdmin(async (req, res) => res.json(referrals.present(await require('../rewards/payouts').requestSpeedUp(req.params.id, { wallet: who(req), reason: reasonOf(req) })))));
 router.post('/v1/admin/referrals/withdrawals/:id/review', change, refAdmin(async (req, res) => res.json(await referrals.review(req.params.id, !!req.body?.approve, { wallet: who(req), reason: reasonOf(req) }))));
 
 /* ── region blocks per trading venue: a country list, never a key or money ── */

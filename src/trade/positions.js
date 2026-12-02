@@ -36,36 +36,65 @@ function moved(receipt, token, wallet, dir) {
 
 const preparedCalls = row => (Array.isArray(row.calls?.calls) ? row.calls.calls : []);
 const stepCall = (row, step) => preparedCalls(row).find(c => c.step === step) || null;
+// How long a trace that fails for a passing reason is asked again before it's taken as unavailable (RR2-A2).
+const TRACE_RETRY_MINUTES = 30;
 
-/** The call is inside the batch the transaction carries (its calldata, whole): a weak sign, used only to confirm a
- * smart wallet's trade when the RPC can't trace it. It proves nothing about a fee. */
+/** The call is inside the batch the transaction carries (its calldata, whole): a weak sign, never proof of anything. */
 function carries(tx, call) {
   const data = proof.hex(call.data);
   return !!tx && data.length >= 8 && proof.hex(tx.input ?? tx.data).includes(data);
 }
 
-/**
- * Where the wallet itself ran `call` in transaction `s` ({ hash, tx, receipt }): { s, direct: true } when the
- * transaction is the call; { s, frame } when tracing finds the wallet's own call inside it; else null.
- */
-async function ranIn(row, s, call) {
-  if (!s || !call) return null;
-  if (proof.direct(s.tx, call, row.wallet)) return { s, direct: true };
-  if (s.trace === undefined) s.trace = await proof.trace(row.chain, s.hash);
-  const frame = s.trace ? proof.findCall(s.trace, call, row.wallet) : null;
-  return frame ? { s, frame } : null;
+/** `s.trace`, asked once: a tree, or null (no endpoint traces); a passing failure is asked again on the next tick, for a while. */
+async function traceOf(row, s) {
+  if (s.trace !== undefined) return s.trace;
+  try {
+    s.trace = await proof.trace(row.chain, s.hash);
+  } catch (err) {
+    if (!(err instanceof proof.TraceRetry)) throw err;
+    if (Date.now() - new Date(row.submitted_at).getTime() < TRACE_RETRY_MINUTES * 60 * 1000) throw err;
+    logger.warn('a trade\'s transaction still couldn\'t be traced: taken as untraceable', { proposal: row.id, error: err.message });
+    s.trace = null;
+  }
+  return s.trace;
 }
 
 /**
- * How much of the planned fee the chain shows paid inside the wallet's own calls, and which transactions showed it:
- * { usd, hashes } or null (referral audit, F1; re-review RR-A1, A2, A3, A6). `sent` is the trade's transaction (first)
- * and each step's own transaction, every step's checked to be exactly that step's prepared call (`sentFor`).
- *   - Each prepared call must have run as the wallet's own call (proof.direct, or a traced frame), and only what it
- *     paid the fee wallet counts: a token fee's Transfer logs to it, a native fee's value sent to it. Someone else's
- *     fee in the same transaction, or calldata carried but never run, counts for nothing.
- *   - A native fee inside a direct call that can't be traced: a step named 'fee' counts its own value; a call whose
- *     calldata names the fee wallet (0x's swap, four.meme's sale) counts the fee at its least (`min_raw`: the fee on
- *     the least the trade was sure to deliver), never more.
+ * Where the wallet itself ran `call` in transaction `s` ({ hash, tx, receipt }): { s, found } where `found` is its frame
+ * in the trace ({ frame, path }), { s, direct: true, found: null } when the transaction is the call but can't be traced,
+ * else null.
+ */
+async function ranIn(row, s, call) {
+  if (!s || !call) return null;
+  const isDirect = proof.direct(s.tx, call, row.wallet);
+  const tree = await traceOf(row, s);
+  const found = tree ? proof.findCall(tree, call, row.wallet) : null;
+  if (found) return { s, found };
+  return isDirect && !tree ? { s, direct: true, found: null } : null;
+}
+
+/**
+ * The calls that pay RektBull's fee: a step named 'fee' to the fee wallet, a 0x leg (through 0x's AllowanceHolder), or
+ * four.meme's sale naming the fee wallet. Never an approval: it can name any token, whose code can do anything (RR2-A1).
+ */
+function paysFee(row, call, to) {
+  if (call.step === 'fee') return proof.hex(call.to) === to;
+  if (/approve/i.test(String(call.step || ''))) return false;
+  let ah = null;
+  try { ah = require('./chains').tradeChain(row.chain).allowanceHolder; } catch { /* not a Trade desk chain */ }
+  const tm = require('../services/launchpads').FOURMEME?.tokenManager;
+  return (!!ah && proof.hex(call.to) === proof.hex(ah)) || (!!tm && proof.hex(call.to) === proof.hex(tm) && proof.hex(call.data).includes(to));
+}
+
+/**
+ * How much of the planned fee the chain shows paid inside the wallet's own calls, and the payments that showed it:
+ * { usd, payments: [{ hash, key }] } or null (referral audit F1; re-reviews RR-A1 to A6, RR2-A1 to A3).
+ *   - Only the calls that pay the fee (`paysFee`), and only where the wallet itself ran them (`ranIn`).
+ *   - Only what the trace shows paid inside that call's own frame (`proof.payments`): a token fee's Transfer logs to the
+ *     fee wallet, a native fee's value sent to it; never what code it called back into the wallet did.
+ *   - Without a trace, only a fee step sent as a plain transfer from the wallet to the fee wallet counts (its value:
+ *     nothing else runs in it). Every other fee needs a trace: a receipt can't say which call paid.
+ *   - Each payment is counted once (its key in `fee_txs`), whichever call or product claims it.
  */
 async function feeProof(row, sent) {
   const fee = row.plan?.summary?.fee;
@@ -74,35 +103,21 @@ async function feeProof(row, sent) {
   if (planned <= 0n) return null;
   const to = proof.hex(fee.recipient);
   const terms = { token: fee.token || proof.NATIVE, recipient: fee.recipient };
-  const native = proof.hex(terms.token) === proof.hex(proof.NATIVE);
-  let seen = 0n;
-  const hashes = new Set();
-  const counted = new Set(); // one call, counted once, even if two of the wallet's transactions name it
+  const paid = new Map(); // `${hash} ${key}` -> { hash, key, amount }
   for (const call of preparedCalls(row)) {
-    // Every prepared call is measured: only what it paid the fee wallet while it ran as the wallet's own call counts.
-    const transfer = call.step === 'fee' && proof.hex(call.to) === to;
-    const key = `${call.step}:${call.to}:${call.data}:${call.value}`;
-    if (counted.has(key)) continue;
+    if (!paysFee(row, call, to)) continue;
     let ran = null;
     for (const s of sent) { ran = await ranIn(row, s, call); if (ran) break; }
     if (!ran) continue;
-    counted.add(key);
-    let amount;
-    if (ran.frame) amount = proof.paidIn(ran.frame, terms);
-    else if (!native) amount = proof.paidInReceipt(ran.s.receipt, terms); // a direct call: its receipt is all its own
-    else {
-      if (ran.s.trace === undefined) ran.s.trace = await proof.trace(row.chain, ran.s.hash);
-      // A native fee leaves no log: measured from the trace, else (untraceable) the fee transfer's own value, or for a
-      // call that names the fee wallet in its calldata (0x's swap, four.meme's sale), the fee at its least.
-      amount = ran.s.trace ? proof.paidIn(ran.s.trace, terms)
-        : transfer ? BigInt(call.value || 0)
-        : proof.hex(call.data).includes(to) ? BigInt(fee.min_raw || fee.raw) : 0n;
-    }
-    if (amount > 0n) { seen += amount; hashes.add(ran.s.hash); }
+    const found = ran.found
+      ? proof.payments(ran.found, terms, row.wallet).map(x => ({ ...x, hash: ran.s.hash }))
+      : call.step === 'fee' && proof.hex(ran.s.tx?.input ?? ran.s.tx?.data ?? '') === '' ? [{ hash: ran.s.hash, key: 'tx', amount: BigInt(call.value || 0) }] : [];
+    for (const x of found) paid.set(`${x.hash} ${x.key}`, x);
   }
+  const seen = [...paid.values()].reduce((t, x) => t + x.amount, 0n);
   if (seen === 0n) return null;
   const share = seen >= planned ? 1 : Number(seen * 10000n / planned) / 10000;
-  return { usd: Math.round(fee.usd * share * 100) / 100, hashes: [...hashes] };
+  return { usd: Math.round(fee.usd * share * 100) / 100, payments: [...paid.values()].map(({ hash, key }) => ({ hash, key })) };
 }
 
 async function fail(row, error) {
@@ -111,8 +126,9 @@ async function fail(row, error) {
 
 /**
  * An EVM trade: `sent` holds its transaction (first) and its steps' own ({ hash, tx, receipt }). It confirms when the
- * wallet itself ran the prepared swap in it (directly, or found by tracing); a smart wallet's batch that the RPC can't
- * trace confirms on its calldata alone, and then no fee counts from it.
+ * wallet itself ran the prepared swap in it (the transaction is the call, or tracing finds it). A smart wallet's batch
+ * that no endpoint can trace, carrying the swap's calldata, is 'unverified': no position, no exits, no fee (owner's
+ * decision, 2 December 2026; second re-review RR2-A4).
  */
 async function settle(row, sent) {
   const wallet = row.wallet.toLowerCase();
@@ -121,7 +137,14 @@ async function settle(row, sent) {
   const swap = stepCall(row, row.calls?.confirm_step || 'swap');
   if (!swap) return fail(row, 'that transaction isn\'t the trade RektBull prepared for this proposal');
   const ran = await ranIn(row, main, swap);
-  if (!ran && !(main.trace === null && carries(main.tx, swap))) return fail(row, 'that transaction isn\'t the trade RektBull prepared for this proposal');
+  if (!ran) {
+    if (main.trace === null && carries(main.tx, swap)) {
+      await db.query(`UPDATE trade_proposals SET status = 'unverified', error = $2, finished_at = now() WHERE id = $1 AND status = 'submitted'`,
+        [row.id, 'sent from a smart wallet, but no RPC could trace it to show the swap ran: no position, exits or Points are recorded for it']);
+      return;
+    }
+    return fail(row, 'that transaction isn\'t the trade RektBull prepared for this proposal');
+  }
   const ok = sent.filter(s => s.receipt.status === '0x1');
   await record(row, moved(main.receipt, row.token, wallet, row.side === 'buy' ? 'in' : 'out'), await feeProof(row, ok));
 }
@@ -137,7 +160,7 @@ async function settleSolana(row, seen) {
   if (fee?.usd > 0 && fee.raw && fee.recipient && seen.received?.[fee.recipient] > 0n) {
     const planned = BigInt(fee.raw);
     const got = seen.received[fee.recipient];
-    paid = { usd: Math.round(fee.usd * (got >= planned ? 1 : Number(got * 10000n / planned) / 10000) * 100) / 100, hashes: [row.tx_hash] };
+    paid = { usd: Math.round(fee.usd * (got >= planned ? 1 : Number(got * 10000n / planned) / 10000) * 100) / 100, payments: [{ hash: row.tx_hash, key: 'tx' }] };
   }
   await record(row, amount > 0n ? amount : 0n, paid);
 }
@@ -177,18 +200,18 @@ async function record(row, amount, fee = null) {
       await adjust(c, { accountId: row.account_id, chain: row.chain, token: row.token, side: row.side, amount, costUsd: Number(row.amount_usd) });
       // The fee's transactions, each counted once for any product (fee_txs, shared with cross-chain swaps): one already
       // counted means this fee isn't (re-review RR-A1). All of them or none.
-      if (paid?.hashes?.length) {
+      if (paid?.payments?.length) {
         await c.query('SAVEPOINT fee');
         try {
-          for (const h of paid.hashes) await feeTx(c, { chain: row.chain, hash: h, wallet: row.wallet, product: 'swap', ref: row.id, usd: paid.usd });
+          for (const x of paid.payments) await feeTx(c, { chain: row.chain, hash: x.hash, payment: x.key, wallet: row.wallet, product: 'swap', ref: row.id, usd: paid.usd });
           await c.query('RELEASE SAVEPOINT fee');
         } catch (err) {
-          if (!unique(err, 'fee_txs_pkey')) throw err;
+          if (!unique(err, 'fee_txs_pkey')) throw err; // one of its payments already counted, for any wallet or product
           await c.query('ROLLBACK TO SAVEPOINT fee');
           paid = null; // its fee already counted for another trade or swap
         }
       }
-      await c.query(`UPDATE trade_proposals SET status = 'confirmed', finished_at = now(), fee_tx_hash = $2, fee_paid_usd = $3 WHERE id = $1`, [row.id, paid?.hashes?.[0] || null, paid?.usd ?? 0]);
+      await c.query(`UPDATE trade_proposals SET status = 'confirmed', finished_at = now(), fee_tx_hash = $2, fee_paid_usd = $3 WHERE id = $1`, [row.id, paid?.payments?.[0]?.hash || null, paid?.usd ?? 0]);
     });
   } catch (err) {
     if (unique(err, 'trade_proposals_confirmed_tx')) return fail(row, 'that transaction already confirmed this wallet\'s other trade');
@@ -199,11 +222,11 @@ async function record(row, amount, fee = null) {
   if (paid?.usd > 0) await require('../rewards/points').safeCredit({ accountId: row.account_id, source: 'swap', ref: row.id, feeUsd: paid.usd });
 }
 
-/** Records a transaction a fee was counted from (in a transaction's client `c`); throws on one already counted. */
-function feeTx(c, { chain, hash, wallet, product, ref, usd }) {
+/** Records a payment a fee was counted from (in a transaction's client `c`); throws on one already counted, by anyone. */
+function feeTx(c, { chain, hash, payment, wallet, product, ref, usd }) {
   const evm = chain !== 'solana';
-  return c.query('INSERT INTO fee_txs (chain, tx_hash, wallet, product, ref, fee_usd) VALUES ($1, $2, $3, $4, $5, $6)',
-    [chain, evm ? String(hash).toLowerCase() : hash, evm ? String(wallet).toLowerCase() : wallet, product, String(ref), usd]);
+  return c.query('INSERT INTO fee_txs (chain, tx_hash, payment, wallet, product, ref, fee_usd) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    [chain, evm ? String(hash).toLowerCase() : hash, payment, evm ? String(wallet).toLowerCase() : wallet, product, String(ref), usd]);
 }
 
 /**
@@ -241,7 +264,9 @@ async function tick() {
         await db.query(`UPDATE trade_proposals SET status = 'failed', error = 'the transaction was not seen onchain within 30 minutes', finished_at = now() WHERE id = $1`, [row.id]);
       }
     } catch (err) {
-      logger.error('trade confirmation failed', { proposal: row.id, error: err.message });
+      // A trace that couldn't be read just now: asked again on the next tick (RR2-A2).
+      if (err instanceof proof.TraceRetry) logger.info('trade confirmation waits for a trace', { proposal: row.id, error: err.message });
+      else logger.error('trade confirmation failed', { proposal: row.id, error: err.message });
     }
   }
   await db.query(`UPDATE trade_proposals SET status = 'expired', finished_at = now() WHERE status IN ('proposed', 'approved') AND created_at < now() - interval '1 hour'`);

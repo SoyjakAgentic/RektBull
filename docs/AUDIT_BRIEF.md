@@ -449,6 +449,30 @@ passed against the code; each proof was re-run here, then turned into a regressi
 | RR-B9 (Info) A 0% partner rate lifted every limit | A partner is a rate above 0% |
 | RR-B10 (Info) Freezing doesn't recall a payout already signed | Accepted and documented: its transaction is the payout |
 
+### Second re-review of the referral payout fixes (Opus, 2 December 2026)
+
+Two Opus reviewers (extra-high effort) on the fixes above found 14 more issues, each with a proof; each was re-run here
+and turned into a regression test (`test/feeProofReReview2.test.js`, `test/payoutsReReview2.test.js`). The root of the
+fee findings was measuring a whole receipt or call tree as the wallet's: the fix counts only the payments a trace shows
+inside the wallet's own fee-paying call.
+
+| Finding | What changed |
+|---|---|
+| RR2-A1 (High) One fee credited to every wallet whose call enclosed it (a four.meme refund, or an approval to an attacker's token, running someone else's paying call) | Fees only from fee-paying calls (0x legs, four.meme's sale, the fee step; never an approval), measured only from the trace inside the wallet's own frame, leaving out anything that calls back into the wallet. Each payment keyed by where it is (`fee_txs`: chain, hash, payment). Untraced, only a fee step sent as a plain transfer counts |
+| RR2-A2 (Medium) One failed trace taken as "no tracing", for good | A trace that fails for a passing reason is asked again (for 30 minutes); "no tracing" only when every endpoint of our own refuses the method. Tracing asks only our own endpoints, never public ones |
+| RR2-A3 (Low) Two real fees in one batch counted once; two Relay requests in one transaction, the second shown failed | Per-payment keys; Relay swaps keyed by request, no hash index on them |
+| RR2-A4 (Info) A trade shown only by calldata set a position and exits | 'unverified': no position, no exits, no fee (owner's decision) |
+| RR2-A5 (Info) Migrations 060 and 061 edited after their first commit | Restored as first committed; every later change in migration 063 |
+| RR2-A6 (Low) A Relay success without a listed deposit kept the reported hash | No hash is kept |
+| RR2-B1 (High) "Never landed" could fail an EVM payout that could still be mined, so it was paid twice | Refused unless the chain shows it can't land; the owner's Speed up (same transfer, same nonce, higher fee) for a stuck EVM payout (owner's decision) |
+| RR2-B2 (Medium) Payouts signed behind a stuck one left a nonce gap | A stuck payout holds new payouts on its chain |
+| RR2-B3 (Low) A session without `sw` gained one on a re-link | `sw` only from a real signer |
+| RR2-B4 (Low) A block on one of an account's wallets didn't hold payouts to the other | Both checked |
+| RR2-B5 (Low) Only the 50 oldest payouts on their way were confirmed | All are |
+| RR2-B6 (Low) A Solana admin wallet: no alerts, changes logged under no wallet | Alerts match either wallet; changes logged under the signing wallet |
+| RR2-B7 (Info) "Waiting" notes overwrote cancelled rows | Only queued rows |
+| RR2-B8 (Low, pre-existing) A SOL payout's amount came from one price quote | DefiLlama and CoinGecko must agree within 2% |
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.
