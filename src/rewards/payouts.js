@@ -155,7 +155,17 @@ async function alertOwners(kind, title, text) {
   return raised.length;
 }
 
-const note = (id, detail) => db.query(`UPDATE referral_withdrawals SET status_detail = $2 WHERE id = $1`, [id, detail]);
+/** Leaves a queued withdrawal waiting, saying why; with retryMinutes, it isn't tried again before then (referral audit, F6). */
+const note = (id, detail, retryMinutes = 0) => db.query(
+  `UPDATE referral_withdrawals SET status_detail = $2, next_try_at = CASE WHEN $3::int > 0 THEN now() + make_interval(mins => $3::int) ELSE NULL END WHERE id = $1`,
+  [id, detail, retryMinutes],
+);
+const RETRY_MINUTES = 5;
+// A SOL payout counts as never landed only after this many empty answers, over at least this long, once its blockhash
+// is this far past its last valid height (finalized): one lagging RPC node can't make a paid transfer look unpaid (F4).
+const MISSING_CHECKS = 3;
+const MISSING_MINUTES = 2;
+const EXPIRY_MARGIN = 150;
 
 /** Fails a withdrawal that never happened onchain: its amount counts as available again. */
 const fail = (id, detail) => db.query(`UPDATE referral_withdrawals SET status = 'failed', status_detail = $2, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending')`, [id, detail]);
@@ -173,7 +183,13 @@ async function withinEarned(w) {
 /** Sends one queued withdrawal, or leaves it queued saying why. */
 async function send(w) {
   const a = ASSETS[w.asset];
-  if (!configured(w.asset)) return note(w.id, `waiting: ${a.label} payouts aren't set up yet`);
+  if (!configured(w.asset)) return note(w.id, `waiting: ${a.label} payouts aren't set up yet`, RETRY_MINUTES);
+  // A frozen account's withdrawals wait for the owner, even one queued before the freeze (referral audit, F8).
+  const { rows: [code] } = await db.query('SELECT frozen_at FROM referral_codes WHERE account_id = $1', [w.account_id]);
+  if (code?.frozen_at) {
+    await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = 'the account is frozen: held for review' WHERE id = $1 AND status = 'queued'`, [w.id]);
+    return;
+  }
   if (!(await withinEarned(w))) {
     logger.error('referral payout over what the account earned: not sent', { withdrawal: w.id, account: w.account_id });
     await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = 'over what the account has earned: held for review' WHERE id = $1 AND status = 'queued'`, [w.id]);
@@ -184,16 +200,16 @@ async function send(w) {
   if (Number(day.sent) + Number(w.amount_usd) > cap) {
     await alertOwners('payout_cap', `Referral payouts reached today's limit of $${cap.toLocaleString('en-US')}`,
       'Withdrawals are waiting in the queue and go out as the 24-hour total frees up. If payouts are normal, raise the limit in the admin panel (Referrals); if not, pause referral payouts and look.').catch(err => logger.warn('referral payouts: the owner alert failed', { error: err.message }));
-    return note(w.id, 'waiting: today\'s payout limit is reached; it goes out as the limit frees up');
+    return note(w.id, 'waiting: today\'s payout limit is reached; it goes out as the limit frees up', RETRY_MINUTES);
   }
 
   if (a.kind === 'solana') {
     const price = await require('../providers/prices').usdPrice(a.priceId);
-    if (!(price > 0)) return note(w.id, 'waiting: SOL\'s price couldn\'t be read');
+    if (!(price > 0)) return note(w.id, 'waiting: SOL\'s price couldn\'t be read', 1);
     const lamports = BigInt(Math.floor(Number(w.amount_usd) / price * 1e9));
     const signer = await solanaSigner();
     const have = BigInt((await rpc.solanaRpc('getBalance', [signer.address, { commitment: 'confirmed' }]))?.value || 0);
-    if (have < lamports + SOLANA_FEE_LAMPORTS + 890880n) return note(w.id, 'waiting for the payout wallet to be topped up');
+    if (have < lamports + SOLANA_FEE_LAMPORTS + 890880n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
     const r = await rpc.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
     const message = solTransferMessage(signer.address, w.to_address, lamports, r.value.blockhash);
     await logSignature(signer.address, `0x${crypto.createHash('sha256').update(message).digest('hex')}`, `referral_payout:${w.id}`);
@@ -217,16 +233,23 @@ async function send(w) {
     rpc.evmRpc(a.chain, 'eth_call', [{ to: a.token, data: ERC20.encodeFunctionData('balanceOf', [from]) }, 'latest']).then(BigInt),
     rpc.evmRpc(a.chain, 'eth_getBalance', [from, 'latest']).then(BigInt),
   ]);
-  if (bal < amount || gas === 0n) return note(w.id, 'waiting for the payout wallet to be topped up');
-  const tx = await signer.populateTransaction({ to: a.token, data: ERC20.encodeFunctionData('transfer', [w.to_address, amount]), value: 0n, chainId: a.chainId });
+  if (bal < amount || gas === 0n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
+  // The nonce: the chain's pending count, or past every payout this wallet has signed that is still on its way,
+  // whichever is higher. A broadcast the RPC dropped can't hand its nonce to the next payout (referral audit, F7).
+  const pending = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [from, 'pending']));
+  const { rows: [mine] } = await db.query(`SELECT MAX(nonce) AS n FROM referral_withdrawals WHERE asset IN (SELECT unnest($1::text[])) AND from_address = $2 AND status = 'sending' AND nonce IS NOT NULL`,
+    [Object.keys(ASSETS).filter(k => ASSETS[k].chain === a.chain), from]);
+  const nonce = mine.n !== null && BigInt(mine.n) + 1n > pending ? BigInt(mine.n) + 1n : pending;
+  const tx = await signer.populateTransaction({ to: a.token, data: ERC20.encodeFunctionData('transfer', [w.to_address, amount]), value: 0n, chainId: a.chainId, nonce: Number(nonce) });
+  if (BigInt(tx.nonce) !== nonce) throw new Error(`the signer chose nonce ${tx.nonce}, not ${nonce}`);
   const unsigned = ethers.Transaction.from({ ...tx, from: undefined });
   await logSignature(from, unsigned.unsignedHash, `referral_payout:${w.id}`);
   const raw = await signer.signTransaction(tx);
   const hash = ethers.keccak256(raw);
   const { rowCount } = await db.query(
     `UPDATE referral_withdrawals SET status = 'sending', status_detail = 'sent; waiting for it to confirm', price_usd = 1, amount_raw = $2, from_address = $3,
-       tx_hash = $4, raw_tx = $5, sent_at = now() WHERE id = $1 AND status = 'queued'`,
-    [w.id, amount.toString(), from, hash, raw],
+       tx_hash = $4, raw_tx = $5, nonce = $6, sent_at = now() WHERE id = $1 AND status = 'queued'`,
+    [w.id, amount.toString(), from, hash, raw, nonce.toString()],
   );
   if (!rowCount) return;
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [raw]).catch(err => logger.warn('referral payout: send failed; retried with the same transaction', { withdrawal: w.id, error: err.message }));
@@ -235,22 +258,47 @@ async function send(w) {
 /** A sent payout: confirmed, failed onchain, or broadcast again (the same transaction). */
 async function confirm(w) {
   const a = ASSETS[w.asset];
+  const paid = () => db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id]);
+  /** Counts an empty answer; true once there have been enough, over long enough, to call it final. */
+  const missing = async () => {
+    const { rows: [m] } = await db.query(
+      `UPDATE referral_withdrawals SET missing_checks = missing_checks + 1, missing_since = COALESCE(missing_since, now()) WHERE id = $1 RETURNING missing_checks, missing_since`, [w.id]);
+    return m.missing_checks >= MISSING_CHECKS && Date.now() - new Date(m.missing_since).getTime() >= MISSING_MINUTES * 60 * 1000;
+  };
+  const seen = () => (w.missing_checks ? db.query('UPDATE referral_withdrawals SET missing_checks = 0, missing_since = NULL WHERE id = $1', [w.id]) : null);
   if (a.kind === 'solana') {
     const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }]))?.value?.[0];
-    if (st && st.err) return fail(w.id, `failed onchain (${JSON.stringify(st.err)})`);
-    if (st && ['confirmed', 'finalized'].includes(st.confirmationStatus)) {
-      return db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id]);
+    // An error counts only once finalized: on a fork that's dropped, the same transaction can still land (F4).
+    if (st && st.err) return st.confirmationStatus === 'finalized' ? fail(w.id, `failed onchain (${JSON.stringify(st.err)})`) : seen();
+    if (st && ['confirmed', 'finalized'].includes(st.confirmationStatus)) return paid();
+    if (st) { await seen(); return; } // processed: on its way
+    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }]));
+    if (height > Number(w.last_valid_block_height) + EXPIRY_MARGIN) {
+      // Past its last valid height, at finalized and with a margin: if it isn't on the chain now, it never will be.
+      // Asked again in full (getTransaction, finalized), and only after repeated empty answers (F4).
+      const tx = await rpc.solanaRpc('getTransaction', [w.tx_hash, { encoding: 'json', commitment: 'finalized', maxSupportedTransactionVersion: 0 }]);
+      if (tx) return tx.meta?.err ? fail(w.id, `failed onchain (${JSON.stringify(tx.meta.err)})`) : paid();
+      if (await missing()) return fail(w.id, 'it never landed (its blockhash expired): nothing was sent');
+      return;
     }
-    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]));
-    if (!st && height > Number(w.last_valid_block_height)) return fail(w.id, 'it never landed (its blockhash expired): nothing was sent');
     await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
     return;
   }
   const receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [w.tx_hash]);
   if (receipt) {
-    if (receipt.status === '0x1') return db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id]);
+    if (receipt.status === '0x1') return paid();
     return fail(w.id, 'the transfer reverted onchain: nothing was sent');
   }
+  // The wallet's nonce has moved past this payout's, and it has no receipt: another transaction took the nonce, so this
+  // one can never be mined (F7). Asked on repeated checks, so a lagging node's missing receipt doesn't fail a paid one.
+  if (w.nonce !== null && w.nonce !== undefined && w.from_address) {
+    const done = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [w.from_address, 'latest']));
+    if (done > BigInt(w.nonce)) {
+      if (await missing()) return fail(w.id, 'its nonce was used by another transaction, so it can never be mined: nothing was sent');
+      return;
+    }
+  }
+  await seen();
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [w.raw_tx]).catch(() => {});
 }
 
@@ -263,11 +311,13 @@ async function tick({ limit = 10 } = {}) {
     if (!l.ok) return { busy: true };
     const { rows: sending } = await db.query(`SELECT * FROM referral_withdrawals WHERE status = 'sending' ORDER BY sent_at LIMIT 50`);
     for (const w of sending) await confirm(w).catch(err => logger.warn('referral payout confirmation failed', { withdrawal: w.id, error: err.message }));
-    const { rows: queued } = await db.query(`SELECT * FROM referral_withdrawals WHERE status = 'queued' ORDER BY requested_at LIMIT $1`, [limit]);
+    // Oldest first, among those not waiting to be tried again: a withdrawal that can't go out yet waits its turn
+    // later, and the ones behind it are tried (F6).
+    const { rows: queued } = await db.query(`SELECT * FROM referral_withdrawals WHERE status = 'queued' AND (next_try_at IS NULL OR next_try_at <= now()) ORDER BY requested_at LIMIT $1`, [limit]);
     for (const w of queued) {
       await send(w).catch(async err => {
         logger.error('referral payout failed to send', { withdrawal: w.id, error: err.message });
-        await note(w.id, `waiting: ${err.message}`.slice(0, 300));
+        await note(w.id, `waiting: ${err.message}`.slice(0, 300), 2);
       });
     }
     return { confirmed: sending.length, tried: queued.length };

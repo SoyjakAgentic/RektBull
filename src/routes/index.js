@@ -2,7 +2,7 @@ const express = require('express');
 const env = require('../config/env');
 const db = require('../config/db');
 const siwe = require('../auth/siwe');
-const { requireAuth, requireEvmWallet, requireAdmin } = require('../middleware/auth');
+const { requireAuth, requireEvmWallet, requireAdmin, requireFreshSignIn } = require('../middleware/auth');
 const { publicCatalog } = require('../payments/catalog');
 const { methods } = require('../payments/stablecoins');
 const credits = require('../payments/credits');
@@ -62,14 +62,14 @@ router.post('/v1/auth/verify', async (req, res) => {
 // Link the other kind of wallet to the signed-in account: it signs a link message, like a sign-in.
 // Not from an extension token: only a full sign-in can change the account's wallets.
 const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to change your wallets.' }) : next());
-router.post('/v1/auth/link/nonce', requireAuth, fullSession, async (req, res) => {
+router.post('/v1/auth/link/nonce', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.createChallenge({ address: req.body?.address, chainId: req.body?.chain_id, kind: req.body?.kind, linkAccountId: req.account.id }));
 });
-router.post('/v1/auth/link/verify', requireAuth, fullSession, async (req, res) => {
+router.post('/v1/auth/link/verify', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.linkWallet({ accountId: req.account.id, challengeId: req.body?.challenge_id, signature: req.body?.signature }));
 });
-router.post('/v1/auth/unlink', requireAuth, fullSession, async (req, res) => {
-  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind }));
+router.post('/v1/auth/unlink', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
+  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind, session: { sat: req.account.sat, exp: req.account.exp } }));
 });
 
 router.get('/v1/me', requireAuth, async (req, res) => {

@@ -482,6 +482,8 @@ async function providerStatus(row) {
     return { status: null, detail: s.status || 'on its way' };
   }
   const s = await lifi.status({ txHash: row.tx_hash, fromChain: CHAINS[row.from_chain].lifiId, toChain: CHAINS[row.to_chain].lifiId });
+  const wrong = lifiMismatch(row, s);
+  if (wrong) return { status: 'failed', dest_tx_hash: null, detail: `LI.FI's record of that transaction isn't this swap (${wrong}): no fee counts for it`, not_ours: true };
   const dest = s.receiving?.txHash || null;
   if (s.status === 'DONE') {
     if (s.substatus === 'REFUNDED') return { status: 'refunded', dest_tx_hash: dest, detail: s.substatusMessage || 'refunded' };
@@ -489,6 +491,28 @@ async function providerStatus(row) {
   }
   if (s.status === 'FAILED') return { status: 'failed', dest_tx_hash: dest, detail: s.substatusMessage || 'failed' };
   return { status: null, detail: s.substatusMessage || String(s.status || 'on its way').toLowerCase() };
+}
+
+/**
+ * Why LI.FI's record of a transaction isn't this swap, or null (referral audit, F2: anyone's LI.FI transfer could be
+ * reported, and its fee would have counted). It must be this hash, from this wallet, to its recipient, sending at least
+ * what was quoted (less the fee, which LI.FI may report taken) of the quoted token, under RektBull's integrator name.
+ */
+function lifiMismatch(row, s) {
+  const evm = CHAINS[row.from_chain].evm;
+  const same = (a, b) => (evm ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : String(a || '') === String(b || ''));
+  const sameTo = (a, b) => (CHAINS[row.to_chain].evm ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : String(a || '') === String(b || ''));
+  if (s.status !== 'DONE' && s.status !== 'FAILED') return null; // on its way: nothing to judge yet
+  if (s.sending?.txHash && !same(s.sending.txHash, row.tx_hash)) return 'another transaction';
+  if (!same(s.fromAddress, row.sender)) return `sent from ${s.fromAddress || 'an unknown wallet'}`;
+  if (!sameTo(s.toAddress, row.recipient)) return `delivered to ${s.toAddress || 'an unknown wallet'}`;
+  const token = s.sending?.token?.address;
+  if (!same(token, row.from_token)) return `sending ${token || 'an unknown token'}`;
+  let amount;
+  try { amount = BigInt(s.sending?.amount ?? -1); } catch { amount = -1n; }
+  if (amount < BigInt(row.amount_in) - BigInt(row.fee_amount || 0)) return `sending ${s.sending?.amount ?? 'an unknown amount'}`;
+  if (String(s.metadata?.integrator || '') !== String(env.lifiIntegrator || '')) return `under integrator ${s.metadata?.integrator || 'none'}`;
+  return null;
 }
 
 /** Checks a sent swap with its provider (at most every 10 seconds); on success, the fee counts as earned and earns Points. */
@@ -538,6 +562,6 @@ function config() {
 
 module.exports = {
   quote, submitted, get, list, refresh, refreshOpen, config, present,
-  checkRelay, checkLifi, choose, relayBody, lifiParams, tokenOf,
+  checkRelay, checkLifi, choose, relayBody, lifiParams, tokenOf, lifiMismatch,
   CHAINS, RELAY_EVM, RELAY_SOLANA_DEPOSITORY, LIFI_DIAMOND, QUOTE_TTL_MS,
 };

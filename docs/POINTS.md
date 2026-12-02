@@ -21,7 +21,7 @@ have been earned, and once per fee (one row per source and reference):
 
 | Fee | Credited when | From |
 | --- | --- | --- |
-| Swap you signed (EVM, Solana) | The trade is confirmed onchain | The fee the trade's plan showed (`trade/positions.js`) |
+| Swap you signed (EVM, Solana) | The trade is confirmed onchain: its transaction carries the swap RektBull prepared, signed by your wallet, and confirms no other trade | The part of the planned fee the chain shows paid: a token fee's transfer to the fee wallet in the receipt; a native fee's call sent as the transaction's own call from your wallet, or a Safe fee wallet's `SafeReceived` event; on Solana, the fee wallet's SOL rising in the transaction. A fee the chain doesn't show (a native fee inside a batch, to a fee wallet that isn't a Safe) earns nothing (`trade/positions.js` `feeProof`; referral audit, F1) |
 | Automatic swap (Trade Router) | The router's `Swapped` event is confirmed | The router's fee, as a share of the trade's value (`trade/autonomous.js`) |
 | Order fill on BNB Chain or Base (stop-loss, take-profit, Meme Watch exit, limit buy) | The Meme Router's `Filled` event is confirmed | The fee in that event, priced in USD then (DefiLlama: ETH, BNB or VIRTUAL) (`trade/memeOrders.js`) |
 | Order fill on Solana | The order program's `Filled` event is confirmed | The fee in that event, priced in USD then (DefiLlama: SOL) (`trade/solanaOrders.js`) |

@@ -124,7 +124,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   const payoutSol = fromSeed(crypto.randomBytes(32));
   const sent = [];
   payouts.setSigners({
-    evm: { provider: {}, getAddress: async () => payoutEvm.address, populateTransaction: async tx => ({ ...tx, nonce: sent.length, gasLimit: 80000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, type: 2 }), signTransaction: tx => payoutEvm.signTransaction(tx) },
+    evm: { provider: {}, getAddress: async () => payoutEvm.address, populateTransaction: async tx => ({ ...tx, nonce: tx.nonce ?? sent.length, gasLimit: 80000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, type: 2 }), signTransaction: tx => payoutEvm.signTransaction(tx) },
     solana: payoutSol,
   });
   await assert.rejects(referrals.prepareWithdrawal(R, { asset: 'usdc_base' }), /linked 0 hours ago/);
@@ -175,6 +175,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
     if (method === 'eth_getBalance') return ethers.toBeHex(10n ** 18n);
     if (method === 'eth_sendRawTransaction') { sent.push(params[0]); return ethers.keccak256(params[0]); }
     if (method === 'eth_getTransactionReceipt') return receipt;
+    if (method === 'eth_getTransactionCount') return ethers.toBeHex(params[1] === 'pending' ? sent.length : 0);
     throw new Error(`unexpected RPC ${method}`);
   };
   const solSent = [];
@@ -232,7 +233,8 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   assert.strictEqual(extra.status, 'queued');
   assert.match(extra.status_detail, /today's payout limit/);
   // A withdrawal over what the account earned (as if the database were tampered with) is held, never sent.
-  await db.query(`UPDATE referral_withdrawals SET amount_usd = 5000 WHERE id = $1`, [extra.id]);
+  assert.ok(new Date(extra.next_try_at) > new Date(), 'tried again in a few minutes, not every tick');
+  await db.query(`UPDATE referral_withdrawals SET amount_usd = 5000, next_try_at = NULL WHERE id = $1`, [extra.id]);
   await db.query(`UPDATE referral_withdrawals SET sent_at = now() - interval '2 days' WHERE status IN ('sending', 'sent')`);
   await payouts.tick();
   assert.strictEqual((await db.query('SELECT status FROM referral_withdrawals WHERE id = $1', [extra.id])).rows[0].status, 'review');

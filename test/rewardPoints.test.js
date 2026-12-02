@@ -52,11 +52,19 @@ test('earning, the cap, spending, and the trades that credit points', { skip: !D
     await assert.rejects(points.buyPass(a.id, 'token_quick_check'), /not a subscription/);
   });
 
-  await t.test('the confirmed swap a user signed (Solana here; EVM the same) earns the rebate of the fee its plan showed', async () => {
-    const id = crypto.randomUUID();
+  await t.test('the confirmed swap a user signed (Solana here; EVM the same) earns the rebate of the fee the chain shows it paid', async () => {
+    const W = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
+    const FEE = '3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3';
+    const row = () => ({ id: crypto.randomUUID(), account_id: a.id, wallet: W, chain: 'solana', side: 'buy', token: 'So11111111111111111111111111111111111111112', amount_usd: 200, tx_hash: crypto.randomUUID(), plan: { summary: { fee: { usd: 2, raw: '10000000', recipient: FEE } } } });
+    const insert = r => db.query(`INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, status, tx_hash, plan) VALUES ($1, $2, $3, 'solana', 'buy', $4, 'SOL', 200, 'submitted', $5, $6)`, [r.id, a.id, W, r.token, r.tx_hash, r.plan]);
+    const settle = (r, received) => require('../src/trade/positions').settleSolana(r, { failed: false, amount: 5n, signer: W, received });
     const before = await points.balance(a.id);
-    await require('../src/trade/positions').settleSolana({ id, account_id: a.id, wallet: 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB', chain: 'solana', side: 'buy', token: 'So11111111111111111111111111111111111111112', amount_usd: 200, plan: { summary: { fee: { usd: 2 } } } }, { failed: false, amount: 5n });
+    const r1 = row(); await insert(r1);
+    await settle(r1, { [FEE]: 10000000n });
     assert.equal(await points.balance(a.id), before + 5, '$2 fee: 5 points');
+    const r2 = row(); await insert(r2);
+    await settle(r2, undefined);
+    assert.equal(await points.balance(a.id), before + 5, 'no fee seen: no points (referral audit, F1)');
   });
 
   await t.test('Polymarket fills with RektBull\'s builder code, matched by the order RektBull prepared', async () => {

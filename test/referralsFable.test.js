@@ -1,7 +1,8 @@
 /**
- * Security audit proofs for referral cash payouts (rewards/referrals.js, rewards/payouts.js and what feeds them).
- * Each test PASSES WHILE THE ISSUE EXISTS: it demonstrates the finding named in its title. Nothing here touches a
- * real key, network or funds: RPC, LI.FI, prices and the payout signers are replaced, as in test/referrals.test.js.
+ * The Fable 5.2 audit of referral cash payouts (rewards/referrals.js, rewards/payouts.js and what feeds them): each of
+ * its eight proofs, turned into a regression test that asserts the fixed behaviour (docs/AUDIT_BRIEF.md, "Referral
+ * payouts audit"). Nothing here touches a real key, network or funds: RPC, LI.FI, prices and the payout signers are
+ * replaced, as in test/referrals.test.js.
  *
  *   TEST_DATABASE_URL=postgres://rb:rb@localhost:5432/rektbull_test node --test test/referralsFable.test.js
  */
@@ -101,6 +102,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     if (method === 'eth_call') return ethers.toBeHex(chain.tokenBalance(name), 32);
     if (method === 'eth_getBalance') return ethers.toBeHex(10n ** 18n);
     if (method === 'eth_getTransactionReceipt') return chain.mined.has(params[0]) ? { status: '0x1' } : null;
+    if (method === 'eth_getTransactionCount') return ethers.toBeHex(params[1] === 'pending' ? pendingNonce() : chain.minedCount);
     if (method === 'eth_sendRawTransaction') {
       if (chain.failSends > 0) { chain.failSends--; throw new Error('503 from the RPC'); }
       const n = ethers.Transaction.from(params[0]).nonce;
@@ -112,8 +114,8 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     throw new Error(`unexpected RPC ${method}`);
   };
   payouts.setSigners({
-    // As ethers' own populateTransaction does: the nonce is the node's pending count for the payout wallet.
-    evm: { provider: {}, getAddress: async () => payoutEvm.address, populateTransaction: async tx => ({ ...tx, nonce: pendingNonce(), gasLimit: 80000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, type: 2 }), signTransaction: tx => payoutEvm.signTransaction(tx) },
+    // As ethers' own populateTransaction does: the nonce given, else the node's pending count for the payout wallet.
+    evm: { provider: {}, getAddress: async () => payoutEvm.address, populateTransaction: async tx => ({ ...tx, nonce: tx.nonce ?? pendingNonce(), gasLimit: 80000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, type: 2 }), signTransaction: tx => payoutEvm.signTransaction(tx) },
     solana: payoutSol,
   });
 
@@ -121,202 +123,234 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
 
   /* ───────────────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-  await t.test('F1 (Critical) fee inflation: a trade proposal is confirmed by ANY transaction that moved 1 unit of the token, and its planned 1% fee becomes referral cash that is paid out', async () => {
+  await t.test('F1 (Critical, fixed) a trade confirms only with the transaction RektBull prepared, and its fee counts only as far as the chain shows it paid', async () => {
     await reset();
     const p = await pair();
     const WETH = '0x4200000000000000000000000000000000000006';
+    const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    const FEE = '0x' + 'fe'.repeat(20);
+    const AH = '0x0000000000001ff3684f28c67538d4d072c22734';
     const TRANSFER = ethers.id('Transfer(address,address,uint256)');
     const pad = a => ethers.zeroPadValue(a, 32);
-    // An unrelated transaction: someone sends the attacker's wallet 1 wei of WETH. No swap, no fee to RektBull.
-    const dustHash = ethers.hexlify(crypto.randomBytes(32));
-    const dustReceipt = { status: '0x1', logs: [{ address: WETH, topics: [TRANSFER, pad('0x' + '77'.repeat(20)), pad(p.E.wallet)], data: ethers.toBeHex(1n, 32) }] };
-    evm = async (c, method, params) => (method === 'eth_getTransactionReceipt' && params[0] === dustHash ? dustReceipt : chainRpc(c, method, params));
-
-    // What proposals.approve() stores for a $50,000 buy (its only money check is that the wallet holds the USDC when
-    // the quote is made, trade/zeroex.js:52; the per-trade amount is the user's own setting, trade/rules.js:80).
-    const approved = async () => {
+    const log = (token, from, to, amount) => ({ address: token, topics: [TRANSFER, pad(from), pad(to)], data: ethers.toBeHex(amount, 32) });
+    const txs = new Map(); // hash -> { tx, receipt }
+    evm = async (c, method, params) => {
+      if (method === 'eth_getTransactionReceipt' && txs.has(params[0])) return txs.get(params[0]).receipt;
+      if (method === 'eth_getTransactionByHash' && txs.has(params[0])) return txs.get(params[0]).tx;
+      return chainRpc(c, method, params);
+    };
+    const swapData = '0x2213bc0b' + crypto.randomBytes(64).toString('hex') + FEE.slice(2).padStart(64, '0');
+    const fee = (o = {}) => ({ pct: 1, asset: 'USDC', amount: '500', usd: 500, raw: '500000000', token: USDC, recipient: FEE, ...o });
+    const approved = async (planFee = fee(), calls = [{ step: 'swap', to: AH, data: swapData, value: '0x0' }]) => {
       const id = crypto.randomUUID();
       await db.query(
         `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, status, plan, calls, approved_at)
-         VALUES ($1, $2, $3, 'base', 'buy', $4, 'USDC', 50000, 'approved', $5, '[]', now())`,
-        [id, p.E.id, p.E.wallet, WETH, JSON.stringify({ summary: { fee: { pct: 1, asset: 'USDC', amount: '500', usd: 500 } } })],
+         VALUES ($1, $2, $3, 'base', 'buy', $4, 'USDC', 50000, 'approved', $5, $6, now())`,
+        [id, p.E.id, p.E.wallet, WETH, JSON.stringify({ summary: { fee: planFee } }), JSON.stringify({ chainId: '0x2105', from: p.E.wallet, calls, confirm_step: 'swap' })],
       );
       return id;
     };
-    // The referred account never sends the swap. It reports the dust transfer's hash instead, for two proposals.
-    for (let i = 0; i < 2; i++) {
-      const id = await approved();
-      await proposals.submitted({ id: p.E.id, wallet: p.E.wallet }, id, dustHash);
-      await positions.tick();
-      assert.strictEqual((await db.query('SELECT status FROM trade_proposals WHERE id = $1', [id])).rows[0].status, 'confirmed');
-    }
-    // $1,000 of fees "earned" with nothing paid: $300 cash to the referrer, $100 to the referred account (same person).
-    assert.strictEqual(await cash(p.R.id), 300);
-    assert.strictEqual(await cash(p.E.id), 100);
+    const status = async id => (await db.query('SELECT status, error, fee_paid_usd, fee_tx_hash FROM trade_proposals WHERE id = $1', [id])).rows[0];
+    const sendAs = async (id, hash, tx, logs, steps) => { txs.set(hash, { tx, receipt: { status: '0x1', logs } }); await proposals.submitted({ id: p.E.id, wallet: p.E.wallet }, id, hash, null, steps); await positions.tick(); return status(id); };
 
-    // After the 24-hour hold it is real money: within the default limits, no review, straight out of the payout wallet.
-    await db.query(`UPDATE referral_cash SET available_at = now() - interval '1 minute' WHERE account_id = $1`, [p.R.id]);
-    const q = await withdrawEvm(p, 300);
-    assert.strictEqual(q.status, 'queued', 'under $500: not even reviewed');
-    await payouts.tick();
-    const row = await wd(q.id);
-    assert.strictEqual(row.status, 'sending');
-    const sent = transferOf(row.raw_tx);
-    assert.strictEqual(sent.to, p.R.wallet);
-    assert.strictEqual(sent.amount, 300_000000n, '$300 of USDC signed by the payout key for fees that were never paid');
-    mine();
+    // The proof: someone sends the wallet 1 wei of WETH, and that hash is reported for two $50,000 proposals.
+    const dust = ethers.hexlify(crypto.randomBytes(32));
+    for (let i = 0; i < 2; i++) {
+      const s = await sendAs(await approved(), dust, { from: '0x' + '77'.repeat(20), to: WETH, input: '0xa9059cbb' + '00'.repeat(64), value: '0x0' }, [log(WETH, '0x' + '77'.repeat(20), p.E.wallet, 1n)]);
+      assert.strictEqual(s.status, 'failed');
+      assert.match(s.error, /isn't the trade RektBull prepared/);
+    }
+    assert.strictEqual(await cash(p.R.id), 0, 'no fee was paid: nothing counts');
+    assert.strictEqual(await cash(p.E.id), 0);
+
+    // The prepared swap, sent by the wallet, but no fee reached the fee wallet: the trade confirms, the fee counts for nothing.
+    const s1 = await sendAs(await approved(), ethers.hexlify(crypto.randomBytes(32)), { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(WETH, AH, p.E.wallet, 10n ** 18n)]);
+    assert.deepStrictEqual([s1.status, Number(s1.fee_paid_usd)], ['confirmed', 0]);
+    assert.strictEqual(await cash(p.R.id), 0);
+    // With the fee in its logs (USDC to the fee wallet): it counts, once.
+    const paidHash = ethers.hexlify(crypto.randomBytes(32));
+    const s2 = await sendAs(await approved(), paidHash, { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(USDC, p.E.wallet, FEE, 500_000000n), log(WETH, AH, p.E.wallet, 10n ** 18n)]);
+    assert.deepStrictEqual([s2.status, Number(s2.fee_paid_usd), s2.fee_tx_hash], ['confirmed', 500, paidHash]);
+    assert.strictEqual(await cash(p.R.id), 150, '30% of a fee that was paid');
+    // The same hash for another proposal: refused.
+    const s3 = await sendAs(await approved(), paidHash, { from: p.E.wallet, to: AH, input: swapData, value: '0x0' }, [log(USDC, p.E.wallet, FEE, 500_000000n), log(WETH, AH, p.E.wallet, 10n ** 18n)]);
+    assert.strictEqual(s3.status, 'failed');
+    assert.match(s3.error, /already confirmed another trade/);
+    assert.strictEqual(await cash(p.R.id), 150);
+
+    // A native fee (ETH), paid inside 0x's swap: counts when the swap is the transaction's own call from the wallet...
+    const eth = fee({ asset: 'ETH', raw: String(10n ** 16n), token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', usd: 30 });
+    const s4 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x56bc75e2d63100000' }]), ethers.hexlify(crypto.randomBytes(32)),
+      { from: p.E.wallet, to: AH, input: swapData, value: '0x56bc75e2d63100000' }, [log(WETH, AH, p.E.wallet, 1n)]);
+    assert.deepStrictEqual([s4.status, Number(s4.fee_paid_usd)], ['confirmed', 30]);
+    // ...not inside a batch, where a fee wallet that isn't a Safe leaves no trace in the receipt...
+    const s5 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
+      { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [log(WETH, AH, p.E.wallet, 1n)]);
+    assert.deepStrictEqual([s5.status, Number(s5.fee_paid_usd)], ['confirmed', 0]);
+    // ...but a Safe fee wallet's SafeReceived event shows it, in a batch too.
+    const safeReceived = { address: FEE, topics: [ethers.id('SafeReceived(address,uint256)'), pad(AH)], data: ethers.toBeHex(10n ** 16n, 32) };
+    const s6 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: swapData, value: '0x1' }]), ethers.hexlify(crypto.randomBytes(32)),
+      { from: p.E.wallet, to: p.E.wallet, input: '0x34fcd5be' + swapData.slice(2), value: '0x0' }, [safeReceived, log(WETH, AH, p.E.wallet, 1n)]);
+    assert.deepStrictEqual([s6.status, Number(s6.fee_paid_usd)], ['confirmed', 30]);
+    // A four.meme buy paid in BNB, sent one step at a time: the fee is its own transfer, found by its step's hash.
+    const curve = '0x87f27655' + crypto.randomBytes(96).toString('hex');
+    const feeHash = ethers.hexlify(crypto.randomBytes(32));
+    txs.set(feeHash, { tx: { from: p.E.wallet, to: FEE, input: '0x', value: ethers.toQuantity(5n * 10n ** 15n) }, receipt: { status: '0x1', logs: [] } });
+    const swapHash = ethers.hexlify(crypto.randomBytes(32));
+    const s7 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: curve, value: '0x1' }, { step: 'fee', to: FEE, data: '0x', value: ethers.toQuantity(5n * 10n ** 15n) }]), swapHash,
+      { from: p.E.wallet, to: AH, input: curve, value: '0x1' }, [log(WETH, AH, p.E.wallet, 1n)], { swap: swapHash, fee: feeHash });
+    assert.deepStrictEqual([s7.status, Number(s7.fee_paid_usd), s7.fee_tx_hash], ['confirmed', 15, feeHash], 'half the planned fee reached the fee wallet: half counts');
+    // A step hash that is a stranger's transaction (it paid RektBull a fee for their own trade): not this trade's.
+    const strangers = ethers.hexlify(crypto.randomBytes(32));
+    txs.set(strangers, { tx: { from: '0x' + '66'.repeat(20), to: FEE, input: '0x', value: ethers.toQuantity(10n ** 16n) }, receipt: { status: '0x1', logs: [] } });
+    const swap8 = ethers.hexlify(crypto.randomBytes(32));
+    const s8 = await sendAs(await approved(eth, [{ step: 'swap', to: AH, data: curve, value: '0x1' }, { step: 'fee', to: FEE, data: '0x', value: ethers.toQuantity(10n ** 16n) }]), swap8,
+      { from: p.E.wallet, to: AH, input: curve, value: '0x1' }, [log(WETH, AH, p.E.wallet, 1n)], { swap: swap8, fee: strangers });
+    assert.deepStrictEqual([s8.status, Number(s8.fee_paid_usd)], ['confirmed', 0]);
+    // A fee step that never lands (cancelled in the wallet): the trade waits up to 10 minutes for it, then confirms without it.
+    const swap9 = ethers.hexlify(crypto.randomBytes(32));
+    const id9 = await approved(eth, [{ step: 'swap', to: AH, data: curve, value: '0x1' }, { step: 'fee', to: FEE, data: '0x', value: ethers.toQuantity(10n ** 16n) }]);
+    const s9 = await sendAs(id9, swap9, { from: p.E.wallet, to: AH, input: curve, value: '0x1' }, [log(WETH, AH, p.E.wallet, 1n)], { swap: swap9, fee: ethers.hexlify(crypto.randomBytes(32)) });
+    assert.strictEqual(s9.status, 'submitted', 'waiting for its fee step');
+    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '11 minutes' WHERE id = $1`, [id9]);
+    await positions.tick();
+    const s9b = await status(id9);
+    assert.deepStrictEqual([s9b.status, Number(s9b.fee_paid_usd)], ['confirmed', 0]);
   });
 
-  await t.test('F2 (High) fee inflation: a LI.FI cross-chain swap is marked delivered by someone else\'s LI.FI transaction, and its quoted fee becomes referral cash', async () => {
+  await t.test('F2 (High, fixed) a LI.FI swap counts as delivered only when LI.FI\'s record is this swap: its sender, recipient, token, amount and RektBull\'s integrator name', async () => {
     await reset();
     const p = await pair();
     const crosschain = require('../src/trade/crosschain');
-    const { rows: [swap] } = await db.query(
+    const make = async () => (await db.query(
       `INSERT INTO crosschain_swaps (account_id, provider, why, from_chain, to_chain, from_token, to_token, sender, recipient, amount_in, amount_in_usd, expected_out, min_out,
          fee_bps, fee_amount, fee_token, fee_chain, fee_usd, calls, checks)
        VALUES ($1, 'lifi', 'Relay could not quote it', 'base', 'arbitrum', $2, $3, $4, $4, '100000000000', 100000, '99000000000', '98000000000', 50, '500000000', $2, 'base', 500, '[]', '[]') RETURNING *`,
       [p.E.id, crosschain.CHAINS.base.tokens.USDC[0], crosschain.CHAINS.arbitrum.tokens.USDC[0], p.E.wallet],
-    );
-    // A stranger's finished LI.FI transfer on the same route (any explorer lists them): another sender, $1, no RektBull fee.
+    )).rows[0];
+    let record;
+    require('../src/providers/lifi').setTransport(async () => record);
+    // A stranger's finished LI.FI transfer: another sender, $1, another integrator.
+    const swap = await make();
     const foreign = ethers.hexlify(crypto.randomBytes(32));
-    const asked = [];
-    require('../src/providers/lifi').setTransport(async (path, params) => {
-      asked.push({ path, params });
-      return { status: 'DONE', substatus: 'COMPLETED', fromAddress: '0x' + '99'.repeat(20), toAddress: '0x' + '99'.repeat(20), sending: { txHash: foreign, amount: '1000000', chainId: 8453 }, receiving: { txHash: '0x' + 'ab'.repeat(32), amount: '990000' }, metadata: { integrator: 'someone-else' } };
-    });
+    record = { status: 'DONE', substatus: 'COMPLETED', fromAddress: '0x' + '99'.repeat(20), toAddress: '0x' + '99'.repeat(20), sending: { txHash: foreign, amount: '1000000', chainId: 8453, token: { address: crosschain.CHAINS.base.tokens.USDC[0] } }, receiving: { txHash: '0x' + 'ab'.repeat(32), amount: '990000' }, metadata: { integrator: 'someone-else' } };
     await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, swap.id, foreign);
     const after = await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, swap.id);
-    assert.strictEqual(after.status, 'success');
-    assert.strictEqual(asked[0].params.txHash, foreign, 'only the hash and the two chains are asked about: not the sender, the amount or the integrator');
-    assert.strictEqual(await cash(p.R.id), 150, '30% of a $500 fee nobody paid');
-    assert.strictEqual(await cash(p.E.id), 50);
+    assert.strictEqual(after.status, 'failed');
+    assert.match(after.status_detail || after.detail || '', /isn't this swap \(sent from 0x9999/);
+    assert.strictEqual(await cash(p.R.id), 0, 'no fee counts');
+    // Each field on its own is checked.
+    const ok = { ...record, fromAddress: p.E.wallet, toAddress: p.E.wallet, sending: { ...record.sending, amount: '100000000000' }, metadata: { integrator: 'rektbull' } };
+    const row = { ...swap, tx_hash: foreign };
+    assert.strictEqual(crosschain.lifiMismatch(row, ok), null);
+    assert.match(crosschain.lifiMismatch(row, { ...ok, sending: { ...ok.sending, amount: '99000000000' } }), /sending 99000000000/);
+    assert.strictEqual(crosschain.lifiMismatch(row, { ...ok, sending: { ...ok.sending, amount: '99500000000' } }), null, 'the amount less RektBull\'s fee, as LI.FI may report it');
+    assert.match(crosschain.lifiMismatch(row, { ...ok, metadata: { integrator: 'other' } }), /integrator other/);
+    assert.match(crosschain.lifiMismatch(row, { ...ok, sending: { ...ok.sending, token: { address: '0x' + '12'.repeat(20) } } }), /sending 0x1212/);
+    assert.match(crosschain.lifiMismatch(row, { ...ok, toAddress: '0x' + '98'.repeat(20) }), /delivered to/);
+    assert.strictEqual(crosschain.lifiMismatch(row, { ...ok, status: 'PENDING', fromAddress: null }), null, 'on its way: nothing to judge yet');
+    // The real one: delivered, and its fee counts.
+    const mine = await make();
+    const real = ethers.hexlify(crypto.randomBytes(32));
+    record = { ...ok, sending: { ...ok.sending, txHash: real } };
+    await crosschain.submitted({ id: p.E.id, wallet: p.E.wallet }, mine.id, real);
+    assert.strictEqual((await crosschain.get({ id: p.E.id, wallet: p.E.wallet }, mine.id)).status, 'success');
+    assert.strictEqual(await cash(p.R.id), 150);
   });
 
-  await t.test('F3 (High) an old (stolen) admin session passes "a signature from the last 15 minutes": /v1/auth/unlink hands back a brand-new token without any signature', async () => {
+  await t.test('F3 (High, fixed) an old (stolen) admin session stays refused: an unlink needs a fresh signature, and the token it returns keeps the old signing time and expiry', async () => {
     await reset();
     const { rows: [admin] } = await db.query('SELECT * FROM accounts WHERE wallet = $1', [ADMIN]);
     const now = Math.floor(Date.now() / 1000);
     const stolen = jwt.sign({ sub: String(admin.id), wallet: ADMIN, iat: now - 2 * 86400 }, 'test-secret', { expiresIn: '7d' }); // signed in two days ago
     const change = { payout_daily_usd: 10000000, user_daily_usd: 10000000, review_usd: 10000000, flag_daily_usd: 10000000, reason: 'raised' };
-    const refused = await call('PUT', '/v1/admin/referrals/limits', stolen, change);
-    assert.strictEqual(refused.status, 401);
-    assert.strictEqual(refused.body.error, 'sign_in_again');
-
-    // No wallet signs anything: the admin has no Solana wallet, so "unlink" changes nothing and returns a new session.
-    const fresh = await call('POST', '/v1/auth/unlink', stolen, { kind: 'solana' });
-    assert.strictEqual(fresh.status, 200);
-    assert.ok(jwt.decode(fresh.body.token).iat >= now, 'issued now');
-
-    const done = await call('PUT', '/v1/admin/referrals/limits', fresh.body.token, change);
-    assert.strictEqual(done.status, 200);
-    assert.strictEqual(done.body.payout_daily_usd, 10000000, 'the all-accounts daily cap is now $10,000,000');
-    assert.strictEqual(done.body.review_usd, 10000000, 'and nothing is reviewed');
-    // Any account can be given no limit, a partner rate, be unfrozen, and held withdrawals released, the same way.
-    const p = await pair();
-    const lim = await call('PUT', `/v1/admin/referrals/${p.R.id}/limit`, fresh.body.token, { unlimited: true, reason: 'mine' });
-    assert.strictEqual(lim.status, 200);
-    assert.strictEqual(lim.body.daily_limit_usd, null);
-    // And the session never ends: each call returns another 7-day token.
-    const again = await call('POST', '/v1/auth/unlink', fresh.body.token, { kind: 'solana' });
+    assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', stolen, change)).status, 401);
+    const unlinked = await call('POST', '/v1/auth/unlink', stolen, { kind: 'solana' });
+    assert.strictEqual(unlinked.status, 401);
+    assert.strictEqual(unlinked.body.error, 'sign_in_again');
+    // A token re-issued some other way without a signature: its `sat` is what counts, never when it was issued.
+    const reissued = siwe.issueToken(admin, { signedAt: now - 2 * 86400 });
+    assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', reissued, change)).status, 401);
+    // A fresh sign-in can, and an unlink with it hands back the same signing time and expiry: it never extends a session.
+    const fresh = siwe.issueToken(admin, { signedAt: now - 60 });
+    const again = await call('POST', '/v1/auth/unlink', fresh, { kind: 'solana' });
     assert.strictEqual(again.status, 200);
-    assert.ok(jwt.decode(again.body.token).exp > jwt.decode(stolen).exp);
-
+    assert.strictEqual(jwt.decode(again.body.token).sat, now - 60);
+    assert.strictEqual(jwt.decode(again.body.token).exp, jwt.decode(fresh).exp);
+    const done = await call('PUT', '/v1/admin/referrals/limits', fresh, change);
+    assert.strictEqual(done.status, 200);
     await require('../src/admin/settings').set('referrals', null, { wallet: ADMIN, action: 'referral_limits_default', reason: 'test: back to the defaults' });
   });
 
-  await t.test('F4 (Medium) paid twice: a SOL payout that landed is marked "never landed" on one empty status answer, its amount comes back, and the user is paid again', async () => {
+  await t.test('F4 (Medium, fixed) a SOL payout that landed stays paid when a lagging node can\'t see it; one that never landed fails only after repeated empty answers', async () => {
     await reset();
     const p = await pair({ solana: true });
-    await earn(p, 20);
-    // A tiny Solana: transactions land when broadcast; a lagging RPC node answers "unknown signature" for a while.
-    const landed = new Map(); let lagging = false; let height = 900; let blockhash = 5;
+    await earn(p, 30);
+    const landed = new Map(); let lagging = false; let drop = false; let height = 900; let blockhash = 5;
     evm = chainRpc;
     sol = async (method, params) => {
       if (method === 'getBalance') return { value: 10n ** 11n };
       if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(Buffer.alloc(32, blockhash++)), lastValidBlockHeight: height + 100 } };
-      if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
+      if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); if (!drop) landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
       if (method === 'getSignatureStatuses') return { value: [!lagging && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
+      if (method === 'getTransaction') return !lagging && landed.has(params[0]) ? { meta: { err: null } } : null;
       if (method === 'getBlockHeight') return height;
       throw new Error(`unexpected Solana RPC ${method}`);
     };
     const ask = async usd => { const pr = await referrals.prepareWithdrawal(p.R, { asset: 'sol', amount_usd: usd }); return referrals.confirmWithdrawal(p.R, pr.id, p.s.sign(pr.message)); };
 
     const w1 = await ask(15);
-    await payouts.tick(); // signed, recorded, broadcast: it lands
-    const first = await wd(w1.id);
-    assert.strictEqual(first.status, 'sending');
-    assert.ok(landed.has(first.tx_hash), 'the transfer is onchain');
-
-    // The next check comes after the blockhash's last valid height (payouts were paused, the service restarted, or the
-    // queue was slow), and the status call reaches a node that doesn't know the signature (behind, or without history).
-    lagging = true; height = 1101;
     await payouts.tick();
-    const failed = await wd(w1.id);
-    assert.strictEqual(failed.status, 'failed');
-    assert.match(failed.status_detail, /never landed/);
+    assert.strictEqual((await wd(w1.id)).status, 'sending');
+    lagging = true; height = 1200; // past its last valid height (1000) and the margin, and the node can't see it
+    await payouts.tick();
+    const lag = await wd(w1.id);
+    assert.strictEqual(lag.status, 'sending', 'one empty answer settles nothing');
+    assert.strictEqual(lag.missing_checks, 1);
     lagging = false;
-    await payouts.tick(); // the node has caught up, but a failed withdrawal is never looked at again
-    assert.strictEqual((await wd(w1.id)).status, 'failed');
-    assert.strictEqual((await referrals.balance(p.R.id)).withdrawable, 20, 'the $15 that was paid counts as available again');
+    await payouts.tick();
+    assert.strictEqual((await wd(w1.id)).status, 'sent');
+    assert.strictEqual((await referrals.balance(p.R.id)).withdrawn, 15);
 
-    const w2 = await ask(15);
+    // One that really never landed: failed after three empty answers over two minutes, and the amount is available again.
+    drop = true;
+    const w2 = await ask(10);
     await payouts.tick();
+    height = 1500;
+    for (let i = 0; i < 3; i++) await payouts.tick();
+    assert.strictEqual((await wd(w2.id)).status, 'sending', 'three answers inside two minutes: not yet');
+    await db.query(`UPDATE referral_withdrawals SET missing_since = now() - interval '3 minutes' WHERE id = $1`, [w2.id]);
     await payouts.tick();
-    const second = await wd(w2.id);
-    assert.strictEqual(second.status, 'sent');
-    assert.notStrictEqual(second.tx_hash, first.tx_hash);
-    // Two different transfers of 0.1 SOL ($15 each) to the same wallet are onchain; the books say $15, with $5 still to come.
-    const lamportsTo = wire => ({ to: b58encode(wire.subarray(65 + 4 + 32, 65 + 4 + 64)), lamports: wire.readBigUInt64LE(wire.length - 8) });
-    assert.deepStrictEqual(lamportsTo(landed.get(first.tx_hash)), { to: p.s.address, lamports: 100000000n });
-    assert.deepStrictEqual(lamportsTo(landed.get(second.tx_hash)), { to: p.s.address, lamports: 100000000n });
+    const gone = await wd(w2.id);
+    assert.strictEqual(gone.status, 'failed');
+    assert.match(gone.status_detail, /never landed/);
     const b = await referrals.balance(p.R.id);
-    assert.strictEqual(b.withdrawn, 15);
-    assert.strictEqual(b.withdrawable, 5, '$30 paid out of $20 earned, and $5 more can still be withdrawn');
+    assert.deepStrictEqual([b.withdrawn, b.withdrawable], [15, 15]);
   });
 
-  await t.test('F5 (Medium) a stolen session alone withdraws: it links its own Solana wallet (only the new wallet signs), waits 48 hours, and that wallet "signs for itself"', async () => {
+  await t.test('F5 (Medium, fixed) a stolen session can\'t link a wallet: linking needs a fresh signature from the account\'s wallet, and the owner is told when one is linked', async () => {
     await reset();
-    const victim = await pair(); // an EVM wallet only, like most accounts
+    const victim = await pair();
     await earn(victim, 40);
-    const session = siwe.issueToken(victim.R); // all the attacker has: the session token, never the victim's key
+    const now = Math.floor(Date.now() / 1000);
+    const stolen = siwe.issueToken(victim.R, { signedAt: now - 3600 }); // a session from an hour ago, never the victim's key
     const mine = solKey();
-    evm = chainRpc;
-    const sentSol = [];
-    sol = async (method, params) => {
-      if (method === 'getBalance') return { value: 10n ** 11n };
-      if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(Buffer.alloc(32, 9)), lastValidBlockHeight: 5000 } };
-      if (method === 'sendTransaction') { sentSol.push(Buffer.from(params[0], 'base64')); return 'ok'; }
-      if (method === 'getSignatureStatuses') return { value: [null] };
-      if (method === 'getBlockHeight') return 100;
-      throw new Error(`unexpected Solana RPC ${method}`);
-    };
-
-    const ch = await call('POST', '/v1/auth/link/nonce', session, { address: mine.address, kind: 'solana' });
-    assert.strictEqual(ch.status, 200);
-    const linked = await call('POST', '/v1/auth/link/verify', session, { challenge_id: ch.body.challenge_id, signature: mine.sign(ch.body.message) });
+    const ch = await call('POST', '/v1/auth/link/nonce', stolen, { address: mine.address, kind: 'solana' });
+    assert.strictEqual(ch.status, 401);
+    assert.strictEqual(ch.body.error, 'sign_in_again');
+    // Signed in just now with the account's own wallet: linking works, and an alert goes to the account.
+    const fresh = siwe.issueToken(victim.R);
+    const ch2 = await call('POST', '/v1/auth/link/nonce', fresh, { address: mine.address, kind: 'solana' });
+    assert.strictEqual(ch2.status, 200);
+    const linked = await call('POST', '/v1/auth/link/verify', fresh, { challenge_id: ch2.body.challenge_id, signature: mine.sign(ch2.body.message) });
     assert.strictEqual(linked.status, 200);
-    assert.strictEqual(linked.body.account.solana_wallet, mine.address);
-    const token = linked.body.token; // and a new 7-day session with it, so the 48 hours are no obstacle
-
-    const early = await call('POST', '/v1/referrals/withdrawals', token, { asset: 'sol' });
-    assert.strictEqual(early.status, 409);
-    assert.strictEqual(early.body.error, 'wallet_too_new', 'the only control: a delay. Nothing tells the victim, and nothing asks their wallet');
-    await db.query(`UPDATE accounts SET solana_linked_at = now() - interval '49 hours' WHERE id = $1`, [victim.R.id]); // two days pass
-
-    const pr = await call('POST', '/v1/referrals/withdrawals', token, { asset: 'sol' });
-    assert.strictEqual(pr.status, 201);
-    assert.strictEqual(pr.body.to_address, mine.address);
-    assert.strictEqual(pr.body.amount_usd, 40);
-    const done = await call('POST', `/v1/referrals/withdrawals/${pr.body.id}/sign`, token, { signature: mine.sign(pr.body.message) });
-    assert.strictEqual(done.status, 200);
-    assert.strictEqual(done.body.status, 'queued');
-    await payouts.tick();
-    assert.strictEqual(sentSol.length, 1);
-    assert.strictEqual(b58encode(sentSol[0].subarray(65 + 4 + 32, 65 + 4 + 64)), mine.address, 'the victim\'s whole balance, to the attacker\'s wallet');
-    assert.strictEqual((await referrals.balance(victim.R.id)).withdrawable, 0);
+    const { rows: alerts } = await db.query(`SELECT title FROM monitor_alerts WHERE account_id = $1 AND kind = 'wallet_linked'`, [victim.R.id]);
+    assert.strictEqual(alerts.length, 1);
+    assert.match(alerts[0].title, /A Solana wallet was linked to your RektBull account/);
+    assert.strictEqual((await call('POST', '/v1/referrals/withdrawals', linked.body.token, { asset: 'sol' })).body.error, 'wallet_too_new', 'and the 48-hour wait still applies');
   });
 
-  await t.test('F6 (Low) payouts stop for everyone: ten queued withdrawals that can\'t be sent (an asset whose float is empty) fill the sender\'s window, and nothing behind them is ever tried', async () => {
+  await t.test('F6 (Low, fixed) withdrawals that can\'t go out yet wait their turn later: the ones behind them are sent', async () => {
     await reset();
     chain.tokenBalance = name => (name === 'bsc' ? 0n : 10n ** 30n); // the BNB Chain float is empty; Base has plenty
     evm = chainRpc;
@@ -324,48 +358,60 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     for (let i = 0; i < 10; i++) { const p = await pair(); await earn(p, 6); blockers.push(await withdrawEvm(p, 5, 'usdt_bsc')); }
     const honest = await pair(); await earn(honest, 50);
     const q = await withdrawEvm(honest, 50, 'usdc_base');
-    for (let i = 0; i < 3; i++) await payouts.tick();
+    for (let i = 0; i < 2; i++) await payouts.tick();
     for (const b of blockers) assert.match((await wd(b.id)).status_detail, /waiting for the payout wallet to be topped up/);
-    const row = await wd(q.id);
-    assert.strictEqual(row.status, 'queued');
-    assert.match(row.status_detail, /goes out within a minute or two/, 'never even looked at: $50 of blockers hold up every payout in every asset');
+    assert.strictEqual((await wd(q.id)).status, 'sending', 'sent on the next tick');
+    mine();
     chain.tokenBalance = () => 10n ** 30n;
   });
 
-  await t.test('F7 (Low) a withdrawal stuck forever: after one failed broadcast, the next payout is signed with the same nonce; one of the two can never confirm and never fails', async () => {
+  await t.test('F7 (Low, fixed) after a dropped broadcast, the next payout gets the next nonce; a payout whose nonce another transaction took fails and its amount comes back', async () => {
     await reset();
     evm = chainRpc;
     const a = await pair(); await earn(a, 30);
     const b = await pair(); await earn(b, 30);
     const qa = await withdrawEvm(a, 30);
     const qb = await withdrawEvm(b, 30);
-    chain.failSends = 1; // the RPC drops one broadcast (payouts.js logs it and goes on)
+    chain.failSends = 1; // the RPC drops one broadcast
     await payouts.tick();
     const [ra, rb] = [await wd(qa.id), await wd(qb.id)];
-    assert.strictEqual(ra.status, 'sending'); assert.strictEqual(rb.status, 'sending');
-    assert.strictEqual(transferOf(ra.raw_tx).nonce, transferOf(rb.raw_tx).nonce, 'two different payouts signed with one nonce: only one can ever be mined');
-    mine();
-    for (let i = 0; i < 5; i++) { await payouts.tick(); mine(); }
+    assert.notStrictEqual(transferOf(ra.raw_tx).nonce, transferOf(rb.raw_tx).nonce, 'two payouts, two nonces');
+    for (let i = 0; i < 3; i++) { await payouts.tick(); mine(); }
+    assert.strictEqual((await wd(qa.id)).status, 'sent');
     assert.strictEqual((await wd(qb.id)).status, 'sent');
-    const stuck = await wd(qa.id);
-    assert.strictEqual(stuck.status, 'sending', 'broadcast again every tick ("nonce too low"), for ever');
-    const bal = await referrals.balance(a.R.id);
-    assert.strictEqual(bal.pending, 30);
-    assert.strictEqual(bal.withdrawable, 0, 'the user\'s $30 is neither paid nor available again');
-    await assert.rejects(referrals.prepareWithdrawal(a.R, { asset: 'usdc_base', amount_usd: 30 }), /Nothing to withdraw|ready to withdraw|least you can withdraw/);
+
+    // Another transaction takes a payout's nonce (an owner's manual send from the payout wallet): it fails, after
+    // repeated checks, and the user's amount is available again.
+    const c = await pair(); await earn(c, 30);
+    const qc = await withdrawEvm(c, 30);
+    chain.failSends = 1;
+    await payouts.tick();
+    const rc = await wd(qc.id);
+    chain.minedCount = Number(rc.nonce) + 1; // the nonce is used up by something else
+    for (let i = 0; i < 3; i++) await payouts.tick();
+    await db.query(`UPDATE referral_withdrawals SET missing_since = now() - interval '3 minutes' WHERE id = $1`, [qc.id]);
+    await payouts.tick();
+    const stuck = await wd(qc.id);
+    assert.strictEqual(stuck.status, 'failed');
+    assert.match(stuck.status_detail, /nonce was used by another transaction/);
+    assert.strictEqual((await referrals.balance(c.R.id)).withdrawable, 30);
   });
 
-  await t.test('F8 (Low) freezing an account doesn\'t stop a withdrawal it already queued: the payout job never looks at the freeze', async () => {
+  await t.test('F8 (Low, fixed) freezing an account holds the withdrawal it already queued, and it can\'t be released while frozen', async () => {
     await reset();
     evm = chainRpc;
     const p = await pair(); await earn(p, 100);
     const q = await withdrawEvm(p, 100);
     assert.strictEqual(q.status, 'queued');
     await referrals.setFrozen(p.R.id, true, { wallet: ADMIN, reason: 'wash trading: stop its payouts' });
-    await assert.rejects(referrals.prepareWithdrawal(p.R, { asset: 'usdc_base', amount_usd: 5 }), /paused while it's reviewed/);
     await payouts.tick();
     const row = await wd(q.id);
-    assert.strictEqual(row.status, 'sending');
-    assert.strictEqual(transferOf(row.raw_tx).amount, 100_000000n, 'the frozen account\'s $100 was signed and broadcast anyway');
+    assert.strictEqual(row.status, 'review');
+    assert.strictEqual(row.raw_tx, null, 'nothing signed');
+    await assert.rejects(referrals.review(q.id, true, { wallet: ADMIN, reason: 'oops' }), /account is frozen/);
+    // Queued in the moment of the freeze (the payout job checks again before signing).
+    await db.query(`UPDATE referral_withdrawals SET status = 'queued' WHERE id = $1`, [q.id]);
+    await payouts.tick();
+    assert.strictEqual((await wd(q.id)).status, 'review');
   });
 });

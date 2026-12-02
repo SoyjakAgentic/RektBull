@@ -348,6 +348,8 @@ async function setFrozen(accountId, frozen, { wallet, reason }) {
     `UPDATE referral_codes SET frozen_at = $2, frozen_reason = $3 WHERE account_id = $1 RETURNING account_id, code, frozen_at`,
     [accountId, frozen ? new Date() : null, frozen ? reason : null],
   );
+  // Its queued withdrawals wait for the owner too (referral audit, F8); the payout job checks the freeze again.
+  if (frozen) await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = 'the account is frozen: held for review' WHERE account_id = $1 AND status = 'queued'`, [accountId]);
   await require('../admin/settings').note({ wallet, action: frozen ? 'referral_freeze' : 'referral_unfreeze', key: `referrals:${accountId}`, reason });
   return { account_id: r.account_id, code: r.code, frozen: !!r.frozen_at };
 }
@@ -378,6 +380,11 @@ async function setAccountLimit(accountId, { daily_limit_usd: v, unlimited }, { w
 
 /** Releases a held withdrawal (to the wallet it was signed for, unchanged) or refuses it (the amount is available again). */
 async function review(id, approve, { wallet, reason }) {
+  if (approve) {
+    // A frozen account's withdrawal can only be refused, or released once the account is unfrozen (F8).
+    const { rows: [f] } = await db.query('SELECT rc.frozen_at FROM referral_withdrawals w JOIN referral_codes rc ON rc.account_id = w.account_id WHERE w.id = $1', [id]);
+    if (f?.frozen_at) throw refused('This account is frozen: unfreeze it first, or refuse the withdrawal.', 409, 'frozen');
+  }
   const { rows: [w] } = await db.query(
     `UPDATE referral_withdrawals SET status = $2, status_detail = $3, reviewed_by = $4, finished_at = CASE WHEN $2 = 'rejected' THEN now() ELSE finished_at END
      WHERE id = $1 AND status = 'review' RETURNING *`,

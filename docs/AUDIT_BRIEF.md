@@ -406,6 +406,23 @@ Not confirmed: that a pool opened on Clanker's second listed hook (`0xd60d…68c
 `initializePoolOpen` call on it reverted, so it's proven on the first hook only), and whether four.meme's manager (an
 unverified upgradeable proxy) can be made to list a coin it didn't create.
 
+### Referral payouts audit (Fable 5.2, 2 December 2026)
+
+Before launch, on what feeds referral cash and pays it out (`rewards/referrals.js`, `rewards/payouts.js`, the fee
+paths into `rewards/points.js`, sign-in and wallet linking). Each finding came with a proof that passed against the
+code; each proof was re-run here, then turned into a regression test asserting the fix (`test/referralsFable.test.js`).
+
+| Finding | What changed |
+|---|---|
+| F1 (Critical) A Trade desk proposal was confirmed by any transaction that moved one unit of its token for the wallet, and its planned fee counted (Points, then referral cash paid out) | A trade confirms only when its transaction carries the swap call RektBull prepared, as the transaction's own call or inside the wallet's batch, and (Solana) was signed by the wallet; one transaction confirms one trade (a unique index on confirmed rows). The fee counts only as far as the chain shows it paid (`positions.feeProof`): a token fee's Transfer to the fee wallet; a native fee's call sent as the transaction's own call, a separately sent fee transfer (the page reports each step's hash), or a Safe fee wallet's `SafeReceived`; on Solana the fee wallet's SOL rising. Migration `060`. The per-trade amount stays the user's own setting: a large trade now earns only on a fee it really paid |
+| F2 (High) A LI.FI cross-chain swap was marked delivered by anyone's LI.FI transaction, and its quoted fee counted | LI.FI's record must be this hash, from this wallet, to its recipient, of the quoted token, at least the amount quoted less the fee, under RektBull's integrator name; otherwise the swap fails and no fee counts (`crosschain.lifiMismatch`) |
+| F3 (High) An old admin session passed the 15-minute check: `/v1/auth/unlink` returned a newly issued token with no signature | Freshness is the token's `sat` (when a wallet last signed), set only by a signature; an unlink keeps the caller's `sat` and expiry, and needs a fresh signature itself |
+| F4 (Medium) A SOL payout that landed was marked "never landed" on one empty status answer, so it could be paid twice | Failed only on a finalized error, or when still unseen (status and full transaction) on three checks over two minutes, 150 blocks past its last valid height at finalized |
+| F5 (Medium) A stolen session alone could link its own wallet and, 48 hours later, withdraw to it | Linking or unlinking needs a signature from one of the account's wallets in the last 15 minutes, and the owner is alerted on every channel when a wallet is linked |
+| F6 (Low) Ten withdrawals that couldn't be sent (an empty float) filled every tick, and nothing behind them was tried | A withdrawal that waits is tried again in a few minutes (`next_try_at`, migration `061`) |
+| F7 (Low) After a dropped broadcast, the next payout was signed with the same nonce: one could never confirm, and never failed | Each payout's nonce is kept, and the next is past every payout still on its way; one whose nonce another transaction took fails after repeated checks, and its amount is available again |
+| F8 (Low) Freezing an account didn't stop a withdrawal it had already queued | Freezing moves its queued withdrawals to review, the payout job checks the freeze before signing, and a frozen account's withdrawal can't be released |
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.

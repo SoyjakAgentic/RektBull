@@ -386,7 +386,7 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
       p.route.pay = 'bnb';
       if (payFee) {
         Object.assign(p.route, { fee_bps: payFee.bps, fee_amount: payFee.amount.toString(), fee_recipient: feeTo.toLowerCase() });
-        p.summary.fee = { pct: payFee.bps / 100, asset: 'BNB', amount: ethers.formatEther(payFee.amount), usd: Math.round(unitsToUsd(payFee.amount, price, 18) * 100) / 100, taken_by: 'a separate transfer to RektBull, sent with the buy and after it' };
+        p.summary.fee = { pct: payFee.bps / 100, asset: 'BNB', amount: ethers.formatEther(payFee.amount), usd: Math.round(unitsToUsd(payFee.amount, price, 18) * 100) / 100, raw: payFee.amount.toString(), token: NATIVE, recipient: feeTo.toLowerCase(), taken_by: 'a separate transfer to RektBull, sent with the buy and after it' };
       }
     }
     p.summary.buy_amount = est.amount.toString();
@@ -418,7 +418,7 @@ async function fourMemeCurve({ chainName, chain, wallet, side, token, base, base
   checks.push({ check: 'sell', ok: true, detail: 'Sells skip the buy checks: a sale is how you get out.' });
   const bnbPrice = await basePrice(chain.bases.BNB);
   const feeExpected = (est.funds + est.fee) * feeBps / 10000n;
-  const feeView = feeBps ? { pct: Number(feeBps) / 100, asset: 'BNB', amount: ethers.formatEther(feeExpected), usd: Math.round(unitsToUsd(feeExpected, bnbPrice, 18) * 100) / 100, taken_by: 'paid by four.meme\'s contract from the sale, in the same transaction' } : null;
+  const feeView = feeBps ? { pct: Number(feeBps) / 100, asset: 'BNB', amount: ethers.formatEther(feeExpected), usd: Math.round(unitsToUsd(feeExpected, bnbPrice, 18) * 100) / 100, raw: feeExpected.toString(), token: NATIVE, recipient: feeTo.toLowerCase(), taken_by: 'paid by four.meme\'s contract from the sale, in the same transaction' } : null;
   const r = { ...route, amount: amount.toString(), min_funds: minFunds.toString(), fee_bps: Number(feeBps), fee_recipient: feeBps ? feeTo.toLowerCase() : null };
   let p;
   if (baseKey === 'BNB') {
@@ -451,7 +451,8 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
       sell_amount: q.sellAmount.toString(),
       buy_amount: q.buyAmount.toString(),
       min_buy_amount: q.minBuyAmount.toString(),
-      fee: q.fee ? { pct: q.fee.bps / 100, asset: baseKey, amount: ethers.formatUnits(q.feeAmount, base.decimals), usd: Math.round(feeUsd * 100) / 100 } : null,
+      // raw, token, recipient: the fee's terms, which the trade service checks against the chain (trade/positions.js feeProof).
+      fee: q.fee ? { pct: q.fee.bps / 100, asset: baseKey, amount: ethers.formatUnits(q.feeAmount, base.decimals), usd: Math.round(feeUsd * 100) / 100, raw: q.feeAmount.toString(), token: String(q.fee.token).toLowerCase(), recipient: String(q.fee.recipient).toLowerCase() } : null,
     },
     checks,
   };
