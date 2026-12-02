@@ -26,7 +26,7 @@ const rpc = require('../providers/rpc');
 const { encode: b58encode, decode: b58decode } = require('../lib/base58');
 
 const ASSETS = {
-  sol: { label: 'SOL on Solana', kind: 'solana', symbol: 'SOL', decimals: 9, priceId: 'coingecko:solana', explorer: s => `https://solscan.io/tx/${s}` },
+  sol: { label: 'SOL on Solana', kind: 'solana', symbol: 'SOL', decimals: 9, priceId: 'coingecko:solana', exchangeProduct: 'SOL-USD', explorer: s => `https://solscan.io/tx/${s}` },
   usdt_bsc: { label: 'USDT on BNB Chain', kind: 'evm', chain: 'bsc', chainId: 56, symbol: 'USDT', token: '0x55d398326f99059ff775485246999027b3197955', decimals: 18, explorer: h => `https://bscscan.com/tx/${h}` },
   usdc_base: { label: 'USDC on Base', kind: 'evm', chain: 'base', chainId: 8453, symbol: 'USDC', token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', decimals: 6, explorer: h => `https://basescan.org/tx/${h}` },
   usdt_ethereum: { label: 'USDT on Ethereum', kind: 'evm', chain: 'ethereum', chainId: 1, symbol: 'USDT', token: '0xdac17f958d2ee523a2206206a8ac4cdbad831ec7', decimals: 6, explorer: h => `https://etherscan.io/tx/${h}` },
@@ -217,7 +217,9 @@ async function send(w) {
   const sameChain = Object.keys(ASSETS).filter(k => (ASSETS[k].chain || 'solana') === (a.chain || 'solana'));
   const { rows: [held] } = await db.query(`SELECT COUNT(*)::int AS n FROM referral_withdrawals WHERE status = 'sending' AND stuck_at IS NOT NULL AND asset = ANY($1::text[])`, [sameChain]);
   if (held.n > 0) return note(w.id, 'waiting: an earlier payout on this chain is being checked by the team', RETRY_MINUTES);
-  const { rows: [day] } = await db.query(`SELECT COALESCE(SUM(amount_usd), 0) AS sent FROM referral_withdrawals WHERE status IN ('sending', 'sent') AND sent_at > now() - interval '24 hours'`);
+  // Every payout on its way counts, whatever its age (a stuck one can still land), and those paid in the last 24 hours,
+  // by when each was first signed (third review, RR3-B3).
+  const { rows: [day] } = await db.query(`SELECT COALESCE(SUM(amount_usd), 0) AS sent FROM referral_withdrawals WHERE status = 'sending' OR (status = 'sent' AND sent_at > now() - interval '24 hours')`);
   const cap = require('./referrals').limits().payout_daily_usd;
   if (Number(day.sent) + Number(w.amount_usd) > cap) {
     await alertOwners('payout_cap', `Referral payouts reached today's limit of $${cap.toLocaleString('en-US')}`,
@@ -226,17 +228,17 @@ async function send(w) {
   }
 
   if (a.kind === 'solana') {
-    // SOL's price from two independent sources (DefiLlama, CoinGecko), which must agree within PRICE_AGREE_BPS: one bad
-    // quote can't send many times the SOL a withdrawal is worth (second re-review RR2-B8). The two averaged.
+    // SOL's price from two independent sources (DefiLlama; Coinbase's exchange), which must agree within PRICE_AGREE_BPS:
+    // one bad quote can't send many times the SOL a withdrawal is worth (RR2-B8, RR3-B6). The two averaged.
     const prices = require('../providers/prices');
     const [p1, p2] = await Promise.all([
       prices.usdPrice(a.priceId).catch(() => null),
-      prices.coingeckoPrice(a.priceId.replace(/^coingecko:/, '')).catch(() => null),
+      prices.coinbasePrice(a.exchangeProduct).catch(() => null),
     ]);
-    if (!(p1 > 0) || !(p2 > 0)) return note(w.id, 'waiting: SOL\'s price couldn\'t be read from both of its sources (DefiLlama, CoinGecko)', 1);
+    if (!(p1 > 0) || !(p2 > 0)) return note(w.id, 'waiting: SOL\'s price couldn\'t be read from both of its sources (DefiLlama, Coinbase)', 1);
     if (Math.abs(p1 - p2) / Math.min(p1, p2) * 10000 > PRICE_AGREE_BPS) {
-      logger.warn('referral payout: SOL price sources disagree', { withdrawal: w.id, defillama: p1, coingecko: p2 });
-      return note(w.id, `waiting: SOL's price sources disagree (DefiLlama ${p1}, CoinGecko ${p2} dollars)`, RETRY_MINUTES);
+      logger.warn('referral payout: SOL price sources disagree', { withdrawal: w.id, defillama: p1, coinbase: p2 });
+      return note(w.id, `waiting: SOL's price sources disagree (DefiLlama ${p1}, Coinbase ${p2} dollars)`, RETRY_MINUTES);
     }
     const price = (p1 + p2) / 2;
     const lamports = BigInt(Math.floor(Number(w.amount_usd) / price * 1e9));
@@ -284,6 +286,8 @@ async function send(w) {
   // Gas for this payout and every one before it still on its way, at the fee it's signed with (RR-B7: 1 wei passed).
   const perTx = BigInt(tx.gasLimit || 0) * BigInt(tx.maxFeePerGas || tx.gasPrice || 0);
   if (perTx === 0n || gas < perTx * (busy.chainCount + 1n)) return note(w.id, 'waiting for the payout wallet to be topped up (gas)', RETRY_MINUTES);
+  // Never a fee over the chain's ceiling, whatever a node reports (third review, RR3-B4): it waits for fees to fall.
+  if (BigInt(tx.maxFeePerGas || tx.gasPrice || 0) > maxFeeFor(a.chain)) return note(w.id, `waiting: the network fee is above the ceiling for ${a.label}`, RETRY_MINUTES);
   const unsigned = ethers.Transaction.from({ ...tx, from: undefined });
   await logSignature(from, unsigned.unsignedHash, `referral_payout:${w.id}`);
   const raw = await signer.signTransaction(tx);
@@ -324,7 +328,16 @@ async function confirm(w) {
     if (status === 0n) return fail(w.id, 'the transfer reverted onchain: nothing was sent');
     return;
   }
-  if (w.speed_up_requested_at) return speedUp(w);
+  if (w.speed_up_requested_at) {
+    // A speed-up that can't be signed now (gas, the fee ceiling, a signer error) leaves the current transaction going out:
+    // it is still the payout (third review, RR3-B5).
+    const done = await speedUp(w).catch(async err => {
+      logger.warn('referral payout: speed-up failed; the current transaction is broadcast again', { withdrawal: w.id, error: err.message });
+      await db.query(`UPDATE referral_withdrawals SET status_detail = $2 WHERE id = $1 AND status = 'sending'`, [w.id, `speed-up failed: ${err.message}`.slice(0, 300)]);
+      return false;
+    });
+    if (done) return;
+  }
   // No receipt: broadcast again (the same transaction, so it can be paid only once), and after a while tell the owner.
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [w.raw_tx]).catch(() => {});
   return stuck(w);
@@ -349,23 +362,33 @@ async function speedUp(w) {
   const bump = v => (BigInt(v || 0) * 125n) / 100n + 1n;
   const maxFee = BigInt(now.maxFeePerGas || 0) > bump(old.maxFeePerGas) ? BigInt(now.maxFeePerGas) : bump(old.maxFeePerGas);
   const tip = BigInt(now.maxPriorityFeePerGas || 0) > bump(old.maxPriorityFeePerGas) ? BigInt(now.maxPriorityFeePerGas) : bump(old.maxPriorityFeePerGas);
-  const tx = { type: 2, to: old.to, data: old.data, value: 0n, chainId: old.chainId, nonce: old.nonce, gasLimit: old.gasLimit, maxFeePerGas: maxFee, maxPriorityFeePerGas: tip > maxFee ? maxFee : tip };
+  // Never over the chain's ceiling (RR3-B4); a speed-up that can't raise the fee under it waits.
+  const ceiling = maxFeeFor(a.chain);
+  const fee = maxFee > ceiling ? ceiling : maxFee;
+  if (fee <= BigInt(old.maxFeePerGas || 0)) throw new Error(`the fee can't be raised: it's at the ceiling for ${a.label}`);
+  const tx = { type: 2, to: old.to, data: old.data, value: 0n, chainId: old.chainId, nonce: old.nonce, gasLimit: old.gasLimit, maxFeePerGas: fee, maxPriorityFeePerGas: tip > fee ? fee : tip };
   const gas = BigInt(await rpc.evmRpc(a.chain, 'eth_getBalance', [from, 'latest']));
-  if (gas < BigInt(tx.gasLimit) * maxFee) {
-    await db.query(`UPDATE referral_withdrawals SET status_detail = 'speed-up waiting: the payout wallet needs more gas' WHERE id = $1 AND status = 'sending'`, [w.id]);
-    return;
-  }
+  if (gas < BigInt(tx.gasLimit) * fee) throw new Error('the payout wallet needs more gas');
   const unsigned = ethers.Transaction.from(tx);
   await logSignature(from, unsigned.unsignedHash, `referral_payout_speed_up:${w.id}`);
   const raw = await signer.signTransaction(tx);
   const hash = ethers.keccak256(raw);
   const { rowCount } = await db.query(
     `UPDATE referral_withdrawals SET prior_hashes = prior_hashes || to_jsonb($2::text), tx_hash = $3, raw_tx = $4, speed_up_requested_at = NULL, stuck_at = NULL,
-       sent_at = now(), status_detail = 'sent again with a higher fee; waiting for it to confirm'
+       resigned_at = now(), status_detail = 'sent again with a higher fee; waiting for it to confirm'
      WHERE id = $1 AND status = 'sending' AND tx_hash = $2`, [w.id, w.tx_hash, hash, raw]);
-  if (!rowCount) return;
+  if (!rowCount) return false;
   logger.info('referral payout sped up', { withdrawal: w.id, nonce: old.nonce, from: w.tx_hash, to: hash });
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [raw]).catch(err => logger.warn('referral payout: speed-up broadcast failed; retried', { withdrawal: w.id, error: err.message }));
+  return true;
+}
+
+// The most a payout may pay per unit of gas, per chain (gwei; PAYOUT_MAX_FEE_GWEI_<CHAIN> to change): a node reporting
+// a fee spike, true or not, can't spend the gas float on one payout (third review, RR3-B4).
+const MAX_FEE_GWEI = { ethereum: 60, bsc: 10, base: 2 };
+function maxFeeFor(chain) {
+  const v = Number(process.env[`PAYOUT_MAX_FEE_GWEI_${String(chain).toUpperCase()}`] || MAX_FEE_GWEI[chain] || 0);
+  return v > 0 ? BigInt(Math.round(v * 1e9)) : 0n;
 }
 
 /** The owner asks for a stuck EVM payout to be sped up; the trade service does it on its next check. Sends nothing new. */
@@ -374,7 +397,9 @@ async function requestSpeedUp(id, { wallet, reason }) {
   const { rows: [w] } = await db.query('SELECT * FROM referral_withdrawals WHERE id = $1', [id]);
   if (!w || w.status !== 'sending' || !w.stuck_at) throw Object.assign(new PayoutRefused('Only a payout marked stuck can be sped up.'), { status: 409 });
   if (ASSETS[w.asset].kind !== 'evm') throw Object.assign(new PayoutRefused('A Solana payout can\'t be sped up (re-signing it would be a second transfer); once its blockhash has expired, mark it never landed.'), { status: 409 });
-  await db.query('UPDATE referral_withdrawals SET speed_up_requested_at = now() WHERE id = $1 AND status = \'sending\'', [id]);
+  // Only while it is still stuck and no speed-up is pending: two clicks, or a click racing the job, raise the fee once (RR3-B7).
+  const { rowCount } = await db.query(`UPDATE referral_withdrawals SET speed_up_requested_at = now() WHERE id = $1 AND status = 'sending' AND stuck_at IS NOT NULL AND speed_up_requested_at IS NULL`, [id]);
+  if (!rowCount) throw Object.assign(new PayoutRefused('A speed-up is already on its way, or the payout is no longer stuck.'), { status: 409 });
   await require('../admin/settings').note({ wallet, action: 'referral_payout_speed_up', key: `referral_withdrawals:${id}`, reason: reason || 'speed up' });
   return { ...w, speed_up_requested_at: new Date() };
 }
@@ -393,7 +418,7 @@ async function inFlight(asset, from) {
 
 /** A payout unconfirmed for STUCK_MINUTES: marked, and the owners alerted once (re-review RR-B5, RR-B7). */
 async function stuck(w) {
-  if (w.stuck_at || Date.now() - new Date(w.sent_at).getTime() < STUCK_MINUTES * 60 * 1000) return;
+  if (w.stuck_at || Date.now() - new Date(w.resigned_at || w.sent_at).getTime() < STUCK_MINUTES * 60 * 1000) return;
   const { rowCount } = await db.query(`UPDATE referral_withdrawals SET stuck_at = now(), status_detail = 'sent; not confirmed yet, and the team is checking it' WHERE id = $1 AND status = 'sending' AND stuck_at IS NULL`, [w.id]);
   if (!rowCount) return;
   await alertOwners(`payout_stuck:${w.id}`, `A referral payout hasn't confirmed after ${STUCK_MINUTES} minutes`,
@@ -405,13 +430,13 @@ async function stuck(w) {
  * The owner's decision, after checking an explorer, that a stuck payout never landed (re-review RR-B5): failed, and its
  * amount available again. Only a payout already stuck; never sends anything.
  */
-async function neverLanded(id, { wallet, reason }) {
+async function neverLanded(id, { wallet, reason, replacedBy = null }) {
   if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) throw Object.assign(new PayoutRefused('No such withdrawal.'), { status: 404 });
   if (!reason || String(reason).trim().length < 3) throw Object.assign(new PayoutRefused('Say what you checked (the explorer showed it never landed).'), { status: 400 });
   const { rows: [cur] } = await db.query('SELECT * FROM referral_withdrawals WHERE id = $1', [id]);
   if (!cur || cur.status !== 'sending' || !cur.stuck_at) throw Object.assign(new PayoutRefused('Only a payout marked stuck (unconfirmed for 30 minutes) can be marked never landed.'), { status: 409 });
   // Only when the chain shows it can never land (second re-review RR2-B1): "not found" isn't enough.
-  const why = await canStillLand(cur);
+  const why = await canStillLand(cur, { replacedBy });
   if (why) throw Object.assign(new PayoutRefused(`It can still land, so it can't be marked never landed: ${why}`), { status: 409 });
   const { rows: [w] } = await db.query(
     `UPDATE referral_withdrawals SET status = 'failed', status_detail = 'never landed (checked by the team): nothing was sent', reviewed_by = $2, finished_at = now()
@@ -428,22 +453,53 @@ async function neverLanded(id, { wallet, reason }) {
  * its blockhash expired (finalized height past its last valid height and the margin) and neither its status nor the
  * transaction is found.
  */
-async function canStillLand(w) {
+async function canStillLand(w, { replacedBy = null } = {}) {
   const a = ASSETS[w.asset];
+  const chain = a.kind === 'solana' ? 'solana' : a.chain;
+  // One endpoint of our own for every answer (third review, RR3-B1): never the public fallback, never two nodes that
+  // disagree about the same moment.
+  const own = require('../providers/chains').ownRpcUrls(chain);
+  if (!own.length) return 'no RPC endpoint of our own is set up to check it on';
+  const at = { urls: [own[0]] };
   if (a.kind === 'solana') {
-    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }]));
+    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }], at));
     if (!(height > Number(w.last_valid_block_height) + EXPIRY_MARGIN)) return `its blockhash is still valid (block ${height} of ${Number(w.last_valid_block_height) + EXPIRY_MARGIN})`;
-    const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }]))?.value?.[0];
-    const tx = await rpc.solanaRpc('getTransaction', [w.tx_hash, { encoding: 'json', commitment: 'finalized', maxSupportedTransactionVersion: 0 }]);
-    if (st || tx) return 'the transaction is on the chain';
-    return null;
-  }
-  for (const hash of evmHashes(w)) {
-    if (await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash])) return `${hash} has a receipt`;
+    const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }], at))?.value?.[0];
+    if (st) return 'the transaction is on the chain';
+    // "Not found" isn't proof (a node without that history; RR3-B2): the payout wallet's own history, from before it was
+    // signed until now, must be there, and not hold it. Every transaction the wallet sent is in it (it pays every fee).
+    const since = Math.floor(new Date(w.sent_at).getTime() / 1000) - 120;
+    let before = null;
+    for (let page = 0; page < 20; page++) {
+      const list = await rpc.solanaRpc('getSignaturesForAddress', [w.from_address, { limit: 1000, commitment: 'finalized', ...(before ? { before } : {}) }], at);
+      if (!Array.isArray(list)) return 'the payout wallet\'s history couldn\'t be read';
+      if (list.some(x => x.signature === w.tx_hash)) return 'the transaction is on the chain';
+      if (!list.length) return 'the payout wallet\'s history doesn\'t reach back to when it was sent';
+      const last = list[list.length - 1];
+      if (last.blockTime && last.blockTime < since) return null; // covered: not there
+      if (list.length < 1000) return 'the payout wallet\'s history doesn\'t reach back to when it was sent';
+      before = last.signature;
+    }
+    return 'the payout wallet\'s history is too long to check';
   }
   if (w.nonce === null || w.nonce === undefined) return 'its nonce isn\'t known';
-  const done = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [w.from_address, 'latest']));
-  if (done <= BigInt(w.nonce)) return `its nonce (${w.nonce}) is still open: it can be mined whenever the fee allows. Speed it up instead`;
+  const nonce = BigInt(w.nonce);
+  // The nonce count first, at a block 12 deep, then the receipts: a transaction mined between the two can't slip through.
+  const head = BigInt(await rpc.evmRpc(a.chain, 'eth_blockNumber', [], at));
+  const deep = head > 12n ? head - 12n : 0n;
+  const done = BigInt(await rpc.evmRpc(a.chain, 'eth_getTransactionCount', [w.from_address, ethers.toQuantity(deep)], at));
+  if (done <= nonce) return `its nonce (${w.nonce}) is still open: it can be mined whenever the fee allows. Speed it up instead`;
+  for (const hash of evmHashes(w)) {
+    if (await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash], at)) return `${hash} has a receipt`;
+  }
+  // And the transaction that did use its nonce, named by the owner from an explorer: from the payout wallet, at this
+  // nonce, mined, and not one signed for this payout.
+  const hex = String(replacedBy || '').toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(hex)) return `name the transaction that used its nonce (${w.nonce}), from an explorer`;
+  if (evmHashes(w).map(h => String(h).toLowerCase()).includes(hex)) return 'that is this payout\'s own transaction';
+  const [other, receipt] = await Promise.all([rpc.evmRpc(a.chain, 'eth_getTransactionByHash', [hex], at), rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hex], at)]);
+  if (!other || !receipt) return `${hex} isn't a mined transaction`;
+  if (String(other.from).toLowerCase() !== String(w.from_address).toLowerCase() || BigInt(other.nonce) !== nonce) return `${hex} isn't the payout wallet's transaction at nonce ${w.nonce}`;
   return null;
 }
 
@@ -469,4 +525,4 @@ async function tick({ limit = 10 } = {}) {
   });
 }
 
-module.exports = { ASSETS, minFor, configured, floats, tick, send, confirm, neverLanded, requestSpeedUp, canStillLand, setSigners, solTransferMessage, PayoutRefused, STUCK_MINUTES, _reset: () => { signers = { evm: null, solana: null }; solanaCached = null; } };
+module.exports = { ASSETS, minFor, configured, floats, tick, send, confirm, neverLanded, requestSpeedUp, canStillLand, maxFeeFor, setSigners, solTransferMessage, PayoutRefused, STUCK_MINUTES, _reset: () => { signers = { evm: null, solana: null }; solanaCached = null; } };

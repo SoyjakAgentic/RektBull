@@ -17,7 +17,7 @@ const http = require('http');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test', RPC_URLS_ETHEREUM: 'http://rpc.test', RPC_URLS_SOLANA: 'http://rpc.test' });
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD']) delete process.env[k];
 
 const { ethers } = require('ethers');
@@ -36,7 +36,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
   rpc.solanaRpc = (...a) => sol(...a);
   const prices = require('../src/providers/prices');
   prices.usdPrice = async () => 150;
-  prices.coingeckoPrice = async () => 150; // the second price source (rewards/payouts.js checks the two agree)
+  prices.coinbasePrice = async () => 150; // the second price source (rewards/payouts.js checks the two agree)
 
   const env = require('../src/config/env');
   const points = require('../src/rewards/points');
@@ -99,7 +99,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
   // Fake EVM chains, one per name: a mempool by nonce, mined transactions, the mined count, what was ever broadcast.
   const chains = new Map();
   const C = name => {
-    if (!chains.has(name)) chains.set(name, { mined: new Map(), pool: new Map(), minedCount: 0, float: null, gas: 10n ** 18n, drop: new Set(), reject: null, receiptLag: false, seen: new Map() });
+    if (!chains.has(name)) chains.set(name, { mined: new Map(), pool: new Map(), minedCount: 0, float: null, gas: 10n ** 18n, drop: new Set(), reject: null, receiptLag: false, seen: new Map(), others: new Map() });
     return chains.get(name);
   };
   const mine = name => {
@@ -117,10 +117,13 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     if (method === 'eth_getBalance') return ethers.toBeHex(c.gas);
     if (method === 'eth_getTransactionReceipt') {
       if (c.receiptLag) return null;
+      if (c.others.has(params[0])) return { status: '0x1' };
       const m = c.mined.get(params[0]);
       return m ? { status: m.status } : null;
     }
     if (method === 'eth_getTransactionCount') return ethers.toBeHex(c.minedCount);
+    if (method === 'eth_blockNumber') return ethers.toBeHex(c.minedCount + 100);
+    if (method === 'eth_getTransactionByHash') return c.others.get(params[0]) || null;
     if (method === 'eth_sendRawTransaction') {
       const raw = params[0]; const n = ethers.Transaction.from(raw).nonce;
       c.seen.set(ethers.keccak256(raw), raw); // gossiped: anyone watching the mempool (the recipient too) has it
@@ -148,6 +151,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     }
     if (method === 'getSignatureStatuses') return { value: [solChain.landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
     if (method === 'getBlockHeight') return solChain.height;
+    if (method === 'getSignaturesForAddress') return [...[...solChain.landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }];
     if (method === 'getTransaction') return solChain.landed.has(params[0]) ? { meta: { err: null } } : null;
     throw new Error(`unexpected Solana RPC ${method}`);
   };
@@ -174,12 +178,14 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     chains.clear(); resetSol();
     hooks.onPopulate = null;
     prices.usdPrice = async () => 150;
-    prices.coingeckoPrice = async () => 150;
+    prices.coinbasePrice = async () => 150;
     evm = evmFake; sol = solFake;
   };
 
   const admin = await ins(ADMIN);
   const freshAdmin = () => siwe.issueToken(admin, { signer: ADMIN });
+  /** Another transaction from the payout wallet used `nonce` (the owner's own send, say): its hash, as an explorer shows it. */
+  const usedBy = (name, nonce) => { const h = ethers.hexlify(crypto.randomBytes(32)); C(name).others.set(h, { from: FROM, nonce: ethers.toQuantity(nonce) }); C(name).minedCount = Math.max(C(name).minedCount, nonce + 1); return h; };
 
   /* ───────────────────────────── findings, each turned into a regression test ───────────────────────────── */
 
@@ -250,8 +256,9 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     C('base').drop.add(1);
     await payouts.tick();
     await backdateSent(c.id, 31); await payouts.tick();
-    C('base').minedCount = 2; // nonce 1 used by something else
-    const ok = await call('POST', `/v1/admin/referrals/withdrawals/${c.id}/never-landed`, freshAdmin(), { reason: 'basescan: nonce 1 is another transaction' });
+    const other = usedBy('base', 1); // nonce 1 used by something else
+    assert.strictEqual((await call('POST', `/v1/admin/referrals/withdrawals/${c.id}/never-landed`, freshAdmin(), { reason: 'basescan' })).status, 409, 'without naming the transaction that used it');
+    const ok = await call('POST', `/v1/admin/referrals/withdrawals/${c.id}/never-landed`, freshAdmin(), { reason: 'basescan: nonce 1 is another transaction', replaced_by: other });
     assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
     assert.strictEqual((await referrals.balance(p2.R.id)).withdrawable, 30);
   });
@@ -354,8 +361,8 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
       await backdateSent(q.id, 31); await payouts.tick();
       const alerts = async id => Number((await db.query(`SELECT COUNT(*) AS n FROM monitor_alerts WHERE account_id = $1 AND kind = 'referral_payouts'`, [id])).rows[0].n);
       assert.deepStrictEqual([await alerts(admin.id), await alerts(saId)], [1, 1], 'both owners are told');
-      C('base').minedCount = 1; // its nonce used by another transaction: it can't land
-      const r = await call('POST', `/v1/admin/referrals/withdrawals/${q.id}/never-landed`, tok, { reason: 'checked' });
+      const other = usedBy('base', 0); // its nonce used by another transaction: it can't land
+      const r = await call('POST', `/v1/admin/referrals/withdrawals/${q.id}/never-landed`, tok, { reason: 'checked', replaced_by: other });
       assert.strictEqual(r.status, 200, JSON.stringify(r.body));
       const { rows: logged } = await db.query('SELECT wallet FROM admin_log WHERE key = $1', [`referral_withdrawals:${q.id}`]);
       assert.deepStrictEqual(logged.map(x => x.wallet), [SA.address]);
@@ -387,12 +394,12 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     assert.deepStrictEqual([row.status, row.raw_tx], ['queued', null]);
     assert.match(row.status_detail, /price sources disagree/);
     assert.strictEqual(solPaidTo(p.s.address).length, 0);
-    prices.coingeckoPrice = async () => { throw new Error('429'); }; // one source down: waits too
+    prices.coinbasePrice = async () => { throw new Error('429'); }; // one source down: waits too
     await db.query('UPDATE referral_withdrawals SET next_try_at = NULL');
     prices.usdPrice = async () => 150;
     await payouts.tick();
     assert.match((await wd(s.id)).status_detail, /both of its sources/);
-    prices.coingeckoPrice = async () => 151; // within 2%: averaged, $150.50
+    prices.coinbasePrice = async () => 151; // within 2%: averaged, $150.50
     await db.query('UPDATE referral_withdrawals SET next_try_at = NULL');
     await payouts.tick();
     const sent = await wd(s.id);

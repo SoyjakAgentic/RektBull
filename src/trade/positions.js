@@ -36,8 +36,10 @@ function moved(receipt, token, wallet, dir) {
 
 const preparedCalls = row => (Array.isArray(row.calls?.calls) ? row.calls.calls : []);
 const stepCall = (row, step) => preparedCalls(row).find(c => c.step === step) || null;
-// How long a trace that fails for a passing reason is asked again before it's taken as unavailable (RR2-A2).
+// A trace that fails for a passing reason is asked again until it has failed TRACE_TRIES times over TRACE_RETRY_MINUTES,
+// counted from its first failure (RR2-A2, RR3-A4); only then is it taken as unavailable.
 const TRACE_RETRY_MINUTES = 30;
+const TRACE_TRIES = 5;
 
 /** The call is inside the batch the transaction carries (its calldata, whole): a weak sign, never proof of anything. */
 function carries(tx, call) {
@@ -52,7 +54,9 @@ async function traceOf(row, s) {
     s.trace = await proof.trace(row.chain, s.hash);
   } catch (err) {
     if (!(err instanceof proof.TraceRetry)) throw err;
-    if (Date.now() - new Date(row.submitted_at).getTime() < TRACE_RETRY_MINUTES * 60 * 1000) throw err;
+    const { rows: [t] } = await db.query(
+      `UPDATE trade_proposals SET trace_failed_at = COALESCE(trace_failed_at, now()), trace_failures = trace_failures + 1 WHERE id = $1 RETURNING trace_failed_at, trace_failures`, [row.id]);
+    if (!t || t.trace_failures < TRACE_TRIES || Date.now() - new Date(t.trace_failed_at).getTime() < TRACE_RETRY_MINUTES * 60 * 1000) throw err;
     logger.warn('a trade\'s transaction still couldn\'t be traced: taken as untraceable', { proposal: row.id, error: err.message });
     s.trace = null;
   }
@@ -77,13 +81,16 @@ async function ranIn(row, s, call) {
  * The calls that pay RektBull's fee: a step named 'fee' to the fee wallet, a 0x leg (through 0x's AllowanceHolder), or
  * four.meme's sale naming the fee wallet. Never an approval: it can name any token, whose code can do anything (RR2-A1).
  */
+function isAllowanceHolder(row, call) {
+  let ah = null;
+  try { ah = require('./chains').tradeChain(row.chain).allowanceHolder; } catch { /* not a Trade desk chain */ }
+  return !!ah && proof.hex(call.to) === proof.hex(ah);
+}
 function paysFee(row, call, to) {
   if (call.step === 'fee') return proof.hex(call.to) === to;
   if (/approve/i.test(String(call.step || ''))) return false;
-  let ah = null;
-  try { ah = require('./chains').tradeChain(row.chain).allowanceHolder; } catch { /* not a Trade desk chain */ }
   const tm = require('../services/launchpads').FOURMEME?.tokenManager;
-  return (!!ah && proof.hex(call.to) === proof.hex(ah)) || (!!tm && proof.hex(call.to) === proof.hex(tm) && proof.hex(call.data).includes(to));
+  return isAllowanceHolder(row, call) || (!!tm && proof.hex(call.to) === proof.hex(tm) && proof.hex(call.data).includes(to));
 }
 
 /**
@@ -109,9 +116,13 @@ async function feeProof(row, sent) {
     let ran = null;
     for (const s of sent) { ran = await ranIn(row, s, call); if (ran) break; }
     if (!ran) continue;
+    // The path the fee is paid through: 0x's AllowanceHolder and the Settler it calls; four.meme's TokenManager; a fee
+    // step is itself the payment (RR3-A1).
+    const via = call.step === 'fee' ? {} : isAllowanceHolder(row, call) ? { trustCallees: true } : {};
+    // Untraced, only a plain fee transfer, keyed as its trace would key it (`call:r`): one payment, one key (RR3-A2).
     const found = ran.found
-      ? proof.payments(ran.found, terms, row.wallet).map(x => ({ ...x, hash: ran.s.hash }))
-      : call.step === 'fee' && proof.hex(ran.s.tx?.input ?? ran.s.tx?.data ?? '') === '' ? [{ hash: ran.s.hash, key: 'tx', amount: BigInt(call.value || 0) }] : [];
+      ? proof.payments(ran.found, terms, row.wallet, via).map(x => ({ ...x, hash: ran.s.hash }))
+      : call.step === 'fee' && proof.hex(ran.s.tx?.input ?? ran.s.tx?.data ?? '') === '' ? [{ hash: ran.s.hash, key: 'call:r', amount: BigInt(call.value || 0) }] : [];
     for (const x of found) paid.set(`${x.hash} ${x.key}`, x);
   }
   const seen = [...paid.values()].reduce((t, x) => t + x.amount, 0n);
@@ -146,7 +157,7 @@ async function settle(row, sent) {
     return fail(row, 'that transaction isn\'t the trade RektBull prepared for this proposal');
   }
   const ok = sent.filter(s => s.receipt.status === '0x1');
-  await record(row, moved(main.receipt, row.token, wallet, row.side === 'buy' ? 'in' : 'out'), await feeProof(row, ok));
+  await record(row, moved(main.receipt, row.token, wallet, row.side === 'buy' ? 'in' : 'out'), await feeProof(row, ok), { ran: true });
 }
 
 /** A Solana trade: the transaction's own token balances for the wallet and the mint (trade/solana.js). */
@@ -191,13 +202,15 @@ async function adjust(c, { accountId, chain, token, side, amount, costUsd }) {
  * Records what a confirmed trade moved: a buy adds to the position, a sale shrinks it. `fee` is what the chain showed
  * paid ({ usd, hash } from feeProof), credited as Points (and referral cash) once: one fee transaction counts once.
  */
-async function record(row, amount, fee = null) {
-  if (amount === 0n) return fail(row, `that transaction didn't move ${row.token} for this wallet`);
+async function record(row, amount, fee = null, { ran = false } = {}) {
+  // Nothing moved: failed, unless the wallet is shown to have run the swap (a token whose transfers emit no standard
+  // event: confirmed, its fee counted, no position recorded; third review, RR3-A6).
+  if (amount === 0n && !ran) return fail(row, `that transaction didn't move ${row.token} for this wallet`);
   let paid = fee;
   const unique = (err, index) => err.code === '23505' && String(err.constraint || err.message).includes(index);
   try {
     await db.tx(async c => {
-      await adjust(c, { accountId: row.account_id, chain: row.chain, token: row.token, side: row.side, amount, costUsd: Number(row.amount_usd) });
+      if (amount > 0n) await adjust(c, { accountId: row.account_id, chain: row.chain, token: row.token, side: row.side, amount, costUsd: Number(row.amount_usd) });
       // The fee's transactions, each counted once for any product (fee_txs, shared with cross-chain swaps): one already
       // counted means this fee isn't (re-review RR-A1). All of them or none.
       if (paid?.payments?.length) {
@@ -211,7 +224,8 @@ async function record(row, amount, fee = null) {
           paid = null; // its fee already counted for another trade or swap
         }
       }
-      await c.query(`UPDATE trade_proposals SET status = 'confirmed', finished_at = now(), fee_tx_hash = $2, fee_paid_usd = $3 WHERE id = $1`, [row.id, paid?.payments?.[0]?.hash || null, paid?.usd ?? 0]);
+      await c.query(`UPDATE trade_proposals SET status = 'confirmed', finished_at = now(), fee_tx_hash = $2, fee_paid_usd = $3, error = $4 WHERE id = $1`,
+        [row.id, paid?.payments?.[0]?.hash || null, paid?.usd ?? 0, amount > 0n ? null : `the swap ran, but ${row.token} reported no standard transfer: no position was recorded`]);
     });
   } catch (err) {
     if (unique(err, 'trade_proposals_confirmed_tx')) return fail(row, 'that transaction already confirmed this wallet\'s other trade');
@@ -248,15 +262,23 @@ async function sentFor(row) {
       continue;
     }
     const tx = await evmRpc(row.chain, 'eth_getTransactionByHash', [hash]);
-    if (step !== null && !proof.direct(tx, stepCall(row, step), row.wallet)) continue;
-    out.push({ hash, receipt, tx });
+    const s = { hash, receipt, tx };
+    if (step !== null && !proof.direct(tx, stepCall(row, step), row.wallet)) {
+      // A smart wallet sends each step as its own batch (an ERC-4337 bundle): kept when its trace shows the wallet ran
+      // that step's call (third review, RR3-A5). Payments are keyed by where they are, so nothing counts twice.
+      const tree = await traceOf(row, s);
+      if (!tree || !proof.findCall(tree, stepCall(row, step), row.wallet)) continue;
+    }
+    out.push(s);
   }
   return out;
 }
 
 async function tick() {
-  const { rows } = await db.query(`SELECT * FROM trade_proposals WHERE status = 'submitted' ORDER BY submitted_at LIMIT 50`);
+  // The trades checked least recently first: however many wait, each is looked at in turn (RR3-A4).
+  const { rows } = await db.query(`SELECT * FROM trade_proposals WHERE status = 'submitted' ORDER BY COALESCE(checked_at, submitted_at) LIMIT 50`);
   for (const row of rows) {
+    await db.query('UPDATE trade_proposals SET checked_at = now() WHERE id = $1', [row.id]);
     try {
       const seen = row.chain === 'solana' ? await require('./solana').moved(row.tx_hash, row.wallet, row.token, row.plan?.summary?.fee?.recipient) : await sentFor(row);
       if (seen) await (row.chain === 'solana' ? settleSolana(row, seen) : settle(row, seen));

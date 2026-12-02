@@ -23,6 +23,7 @@ async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(cha
   if (!urls.length) throw new RpcError(`no RPC endpoint for ${chain}`);
   let lastErr;
   let transient = false; // a network error, a timeout, a rate limit or a 5xx: worth asking again shortly
+  const errors = []; // each endpoint's answer, in order: { fromNode, code, message } (third review, RR3-A3)
   for (const url of urls) {
     try {
       const data = await track(providerName(url), async () => {
@@ -32,18 +33,19 @@ async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(cha
       if (data?.error) {
         // Keep the revert data, so callers can decode a contract's custom error.
         const revert = typeof data.error.data === 'string' ? data.error.data : data.error.data?.data;
-        throw Object.assign(new RpcError(data.error.message || `${method} failed`), { fromNode: true, data: revert || undefined });
+        throw Object.assign(new RpcError(data.error.message || `${method} failed`), { fromNode: true, code: data.error.code, data: revert || undefined });
       }
       return data.result;
     } catch (err) {
       if (err.fromNode && !anyEndpoint && !(retryRefusals && REFUSED_FOR_SIZE.test(err.message))) throw err;
       lastErr = err;
+      errors.push({ fromNode: !!err.fromNode, code: err.code, message: err.message });
       const status = err.response?.status;
       // A node's own answer (an error it returned) isn't a passing failure; no answer, a rate limit or a 5xx is.
       if (!err.fromNode && !err.isProviderLimit && (!status || status === 429 || status >= 500)) transient = true;
     }
   }
-  throw Object.assign(new RpcError(`${method} on ${chain}: every endpoint failed (${lastErr?.message || 'unknown error'})`), { transient });
+  throw Object.assign(new RpcError(`${method} on ${chain}: every endpoint failed (${lastErr?.message || 'unknown error'})`), { transient, errors });
 }
 
 const evmRpc = (chain, method, params, opts) => call(chain, method, params, opts);

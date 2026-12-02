@@ -473,6 +473,27 @@ inside the wallet's own fee-paying call.
 | RR2-B7 (Info) "Waiting" notes overwrote cancelled rows | Only queued rows |
 | RR2-B8 (Low, pre-existing) A SOL payout's amount came from one price quote | DefiLlama and CoinGecko must agree within 2% |
 
+### Third review (Opus, 2 December 2026)
+
+Two more Opus reviewers on the fixes above: 13 findings, none High; each proof re-run here and turned into a regression
+test (`test/feeProofReview3.test.js`, `test/payoutsReview3.test.js`).
+
+| Finding | What changed |
+|---|---|
+| RR3-A1 (Medium) Another account's paying call run inside the wallet's fee-paying call (a token's hook) was measured as the wallet's: a victim's credit wiped, a shortfall topped up, one payment counted for two products | Payments only along the path the product pays through (AllowanceHolder and its Settler, TokenManager, the fee token, the fee wallet, DELEGATECALLs of these); any other frame ends the walk |
+| RR3-A2 (Low) One plain fee transfer keyed `tx` untraced and `call:r` traced | One key, `call:r`, both ways |
+| RR3-A3 (Low) "No tracing" decided on the last endpoint's error, with a broad word list | Only when every endpoint refuses the method itself (JSON-RPC -32601, or a message naming the method as unavailable) |
+| RR3-A4 (Low) The trace retry counted from submission; 50 rows could starve a trade | From the first failure, at least 5 tries over 30 minutes; the job takes the trades it checked least recently first (migration 064) |
+| RR3-A5 (Low) A smart wallet's later step dropped though its trace showed it | Kept when the trace shows the wallet ran that step's call |
+| RR3-A6 (Low, pre-existing) A token without standard Transfer events failed every buy | A swap shown to have run confirms with its fee, without a position |
+| RR3-B1 (Medium) "Never landed" read receipts before the nonce count, on any endpoint | One endpoint of our own, the count first (12 blocks deep), then every hash's receipt, and the owner names the transaction that used the nonce, checked |
+| RR3-B2 (Low) A SOL payout marked never landed on "not found" | Only when the payout wallet's own history covers its window and doesn't hold it |
+| RR3-B3 (Low) A payout on its way counted against the daily limit only for 24 hours; Speed up reset it | Every payout on its way counts; `sent_at` stays the first signing (`resigned_at` for the stuck timer) |
+| RR3-B4 (Low) No fee ceiling | Per-chain ceilings (`PAYOUT_MAX_FEE_GWEI_<CHAIN>`) in send and Speed up |
+| RR3-B5 (Info) A speed-up that couldn't be signed stopped the rebroadcast | The current transaction keeps going out; the failure is shown |
+| RR3-B6 (Info) The two SOL prices weren't independent (DefiLlama's `coingecko:` id) | DefiLlama and Coinbase's exchange ticker |
+| RR3-B7 (Info) A second speed-up request raced the first | Refused while one is pending or once it is no longer stuck |
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.

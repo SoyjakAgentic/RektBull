@@ -270,7 +270,7 @@ test('fee proof re-review 2', { skip: !DB && 'set TEST_DATABASE_URL to run' }, a
     await positions.tick();
     assert.deepStrictEqual([(await row(id)).status, Number((await row(id)).fee_paid_usd)], ['confirmed', 500], 'then counts its fee');
     assert.strictEqual(await cash(u.R.id), 150);
-    // A trace that keeps failing for 30 minutes is taken as unavailable, so nothing waits for ever.
+    // A trace that keeps failing (5 times, over 30 minutes from the first failure) is taken as unavailable, so nothing waits for ever.
     const d2 = swapData();
     const id2 = await proposal(u.E, { calls: [{ step: 'swap', to: AH, data: d2, value: '0x0' }] });
     const h2 = mined(hashOf(), { from: '0x' + 'b0'.repeat(20), to: ENTRY, input: input.replace(d.slice(2), d2.slice(2)) }, logs);
@@ -279,7 +279,8 @@ test('fee proof re-review 2', { skip: !DB && 'set TEST_DATABASE_URL to run' }, a
     evm = async (c, method, params) => { if (method === 'debug_traceTransaction') throw Object.assign(new Error('timeout of 15000ms exceeded'), { transient: true }); return always(c, method, params); };
     await positions.tick();
     assert.strictEqual((await row(id2)).status, 'submitted');
-    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '31 minutes' WHERE id = $1`, [id2]);
+    // Failed 5 times over 30 minutes from its first failure (RR3-A4): taken as untraceable.
+    await db.query(`UPDATE trade_proposals SET trace_failed_at = now() - interval '31 minutes', trace_failures = 5 WHERE id = $1`, [id2]);
     await positions.tick();
     assert.strictEqual((await row(id2)).status, 'unverified');
     evm = always;

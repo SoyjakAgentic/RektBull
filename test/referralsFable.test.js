@@ -14,7 +14,7 @@ const http = require('http');
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
 // RPC endpoints of our own (the calls themselves are stood in for below): tracing asks only these.
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test', RPC_URLS_SOLANA: 'http://rpc.test' });
 // The limits are left at their defaults ($500 a day per account, review over $500, $10,000 a day for everyone).
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD']) delete process.env[k];
 
@@ -35,7 +35,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
   rpc.solanaRpc = (...a) => sol(...a);
   const prices = require('../src/providers/prices');
   prices.usdPrice = async () => 150;
-  prices.coingeckoPrice = async () => 150;
+  prices.coinbasePrice = async () => 150;
 
   const points = require('../src/rewards/points');
   const referrals = require('../src/rewards/referrals');
@@ -97,13 +97,15 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
   // The payout wallets (test keys), and a tiny chain that the EVM one talks to.
   const payoutEvm = ethers.Wallet.createRandom();
   const payoutSol = fromSeed(crypto.randomBytes(32));
-  const chain = { mined: new Map(), pool: new Map(), minedCount: 0, failSends: 0, tokenBalance: () => 10n ** 30n };
+  const chain = { mined: new Map(), pool: new Map(), others: new Map(), minedCount: 0, failSends: 0, tokenBalance: () => 10n ** 30n }; // others: transactions not RektBull's
   const pendingNonce = () => { let n = chain.minedCount; while (chain.pool.has(n)) n++; return n; };
   const mine = () => { while (chain.pool.has(chain.minedCount)) { const raw = chain.pool.get(chain.minedCount); chain.pool.delete(chain.minedCount); chain.mined.set(ethers.keccak256(raw), raw); chain.minedCount++; } };
   const chainRpc = async (name, method, params) => {
     if (method === 'eth_call') return ethers.toBeHex(chain.tokenBalance(name), 32);
     if (method === 'eth_getBalance') return ethers.toBeHex(10n ** 18n);
-    if (method === 'eth_getTransactionReceipt') return chain.mined.has(params[0]) ? { status: '0x1' } : null;
+    if (method === 'eth_getTransactionReceipt') return chain.mined.has(params[0]) || chain.others.has(params[0]) ? { status: '0x1' } : null;
+    if (method === 'eth_getTransactionByHash') return chain.others.get(params[0]) || null;
+    if (method === 'eth_blockNumber') return ethers.toBeHex(chain.minedCount + 100);
     if (method === 'eth_getTransactionCount') return ethers.toBeHex(params[1] === 'pending' ? pendingNonce() : chain.minedCount);
     if (method === 'debug_traceTransaction') throw new Error('the method debug_traceTransaction does not exist/is not available');
     if (method === 'eth_sendRawTransaction') {
@@ -313,6 +315,7 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
       if (method === 'getSignatureStatuses') return { value: [!lagging && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
       if (method === 'getTransaction') return !lagging && landed.has(params[0]) ? { meta: { err: null } } : null;
       if (method === 'getBlockHeight') return height;
+      if (method === 'getSignaturesForAddress') return [...[...landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }];
       throw new Error(`unexpected Solana RPC ${method}`);
     };
     const ask = async usd => { const pr = await referrals.prepareWithdrawal(p.R, { asset: 'sol', amount_usd: usd }); return referrals.confirmWithdrawal(p.R, pr.id, p.s.sign(pr.message)); };
@@ -408,13 +411,17 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     chain.failSends = 1;
     await payouts.tick();
     const rc = await wd(qc.id);
-    chain.minedCount = Number(rc.nonce) + 1; // the nonce is used up by something else
+    chain.minedCount = Number(rc.nonce) + 1; // the nonce is used up by something else: the owner's own send from the payout wallet
+    const other = ethers.hexlify(crypto.randomBytes(32));
+    chain.others.set(other, { from: payoutEvm.address, nonce: ethers.toQuantity(Number(rc.nonce)) });
     for (let i = 0; i < 3; i++) await payouts.tick();
     await db.query(`UPDATE referral_withdrawals SET sent_at = now() - interval '31 minutes' WHERE id = $1`, [qc.id]);
     await payouts.tick();
     const stuck = await wd(qc.id);
     assert.deepStrictEqual([stuck.status, !!stuck.stuck_at], ['sending', true]);
-    await payouts.neverLanded(qc.id, { wallet: ADMIN, reason: 'basescan: its nonce was used by another transaction' });
+    await assert.rejects(payouts.neverLanded(qc.id, { wallet: ADMIN, reason: 'basescan' }), /name the transaction that used its nonce/);
+    await assert.rejects(payouts.neverLanded(qc.id, { wallet: ADMIN, reason: 'basescan', replacedBy: rc.tx_hash }), /this payout's own transaction/);
+    await payouts.neverLanded(qc.id, { wallet: ADMIN, reason: 'basescan: its nonce was used by another transaction', replacedBy: other });
     assert.strictEqual((await wd(qc.id)).status, 'failed');
     assert.strictEqual((await referrals.balance(c.R.id)).withdrawable, 30);
   });

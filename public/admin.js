@@ -409,7 +409,15 @@
   }
   // The server accepts it only once the chain shows it can't land (its nonce used by another transaction, or its Solana
   // blockhash expired): "not found" on an explorer isn't enough.
-  const neverLanded = w => refChange(`Mark ${dollars(w.amount_usd)} in ${w.label} (${w.tx_hash}) as never landed, so it's available to withdraw again. Accepted only once the chain shows it can't land (its nonce used by another transaction, or its blockhash expired)`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/never-landed`, {});
+  const neverLanded = w => {
+    // EVM: the transaction that used its nonce, from an explorer (the server checks it). Solana: none (its history is checked).
+    let replaced = null;
+    if (w.asset !== 'sol') {
+      replaced = window.prompt(`Never landed: paste the hash of the transaction that used this payout's nonce (from the explorer). The server checks it's the payout wallet's, at the same nonce, and mined.`);
+      if (!replaced) return;
+    }
+    refChange(`Mark ${dollars(w.amount_usd)} in ${w.label} (${w.tx_hash}) as never landed, so it's available to withdraw again. Accepted only once the chain shows it can't land`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/never-landed`, replaced ? { replaced_by: replaced.trim() } : {});
+  };
   // The same transfer at the same nonce with a higher fee, signed by the trade service: it can't pay twice.
   const speedUp = w => refChange(`Speed up ${dollars(w.amount_usd)} in ${w.label} (${w.tx_hash}): the same transfer, re-sent with a higher fee`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/speed-up`, {});
   const reviewWithdrawal = (w, approve) => refChange(`${approve ? 'Release' : 'Refuse'} ${dollars(w.amount_usd)} in ${w.label} to ${w.to_address}`, 'POST', `/v1/admin/referrals/withdrawals/${w.id}/review`, { approve });

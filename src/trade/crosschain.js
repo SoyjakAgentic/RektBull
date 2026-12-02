@@ -551,8 +551,12 @@ async function feeShown(row) {
   try {
     traced = await proof.trace(row.from_chain, row.tx_hash);
   } catch (err) {
-    // A trace that couldn't be read just now: asked again, for a while, then taken as untraceable (RR2-A2).
-    if (!(err instanceof proof.TraceRetry) || Date.now() - new Date(row.submitted_at).getTime() < 30 * 60 * 1000) throw err;
+    // A trace that couldn't be read just now: asked again until it has failed 5 times over 30 minutes from its first
+    // failure (not from when it was sent: a slow bridge; RR2-A2, RR3-A4), then taken as untraceable.
+    if (!(err instanceof proof.TraceRetry)) throw err;
+    const { rows: [t] } = await db.query(
+      `UPDATE crosschain_swaps SET trace_failed_at = COALESCE(trace_failed_at, now()), trace_failures = trace_failures + 1 WHERE id = $1 RETURNING trace_failed_at, trace_failures`, [row.id]);
+    if (!t || t.trace_failures < 5 || Date.now() - new Date(t.trace_failed_at).getTime() < 30 * 60 * 1000) throw err;
     traced = null;
   }
   const found = traced ? proof.findCall(traced, call, row.sender) : null;

@@ -33,8 +33,10 @@ function direct(tx, call, wallet) {
 }
 
 class TraceRetry extends Error {}
-// A node that doesn't serve the method at all: no trace from it, ever.
-const REFUSES_METHOD = /method|not supported|unsupported|does not exist|not available|not allowed|forbidden|disabled|unauthori[sz]ed|whitelist/i;
+// A node's answer that it doesn't serve the method at all (no trace from it, ever): JSON-RPC's "method not found", or a
+// message naming the method or namespace as unavailable. Narrow on purpose (RR3-A3): "method handler crashed" passes.
+const REFUSAL = /(method|namespace|debug_\w+)[^.]{0,60}(not found|not supported|not available|does not exist|not enabled|not allowed|disabled|unsupported|not whitelisted)|(not supported|unsupported|not enabled|not allowed|disabled|not whitelisted)[^.]{0,40}(method|namespace|debug)/i;
+const refuses = e => !!e && (e.code === -32601 || (e.fromNode !== false && REFUSAL.test(String(e.message || ''))));
 
 /**
  * The transaction's call tree (callTracer, with logs); null when no endpoint serves tracing; throws TraceRetry when it
@@ -49,7 +51,9 @@ async function trace(chain, hash) {
     // Every endpoint in turn: tracing is served by some nodes and refused by others.
     t = await rpc.evmRpc(chain, 'debug_traceTransaction', [hash, { tracer: 'callTracer', tracerConfig: { withLog: true } }], { timeout: 15000, anyEndpoint: true, urls });
   } catch (err) {
-    if (!err.transient && REFUSES_METHOD.test(err.message)) {
+    // No tracing only when every endpoint said so itself; any other answer (one behind, a timeout) is asked again.
+    const each = Array.isArray(err.errors) ? err.errors : [{ fromNode: !err.transient, code: err.code, message: err.message }];
+    if (!err.transient && each.length && each.every(refuses)) {
       logger.info('no RPC endpoint traces transactions: no fee can be proven from one', { chain, hash, error: err.message });
       return null;
     }
@@ -79,25 +83,36 @@ function findCall(root, call, wallet) {
 /**
  * The payments to `recipient` inside the wallet's own call (`found` from findCall): [{ key, amount }]. A token's
  * Transfer logs to it, or for the native coin, calls carrying value to it (the call itself included: a fee transfer).
- * Anything that calls back into the wallet (a refund, a callback) is left out with everything under it: the wallet's
- * own code could run someone else's paying call there (RR2-A1).
+ * Only along the path the product pays its fee through (third review, RR3-A1): the call itself and the contracts it
+ * trusts (`trusted`; with `trustCallees`, what the call's contract calls directly: 0x's AllowanceHolder calls only the
+ * Settler its calldata names), the code they run as themselves (DELEGATECALL), the fee token and the fee wallet. Any other
+ * frame (a pool, a token's hook, another account) ends the walk there: someone else's paying call run inside it isn't
+ * this wallet's. Anything calling back into the wallet is left out too (RR2-A1).
  */
-function payments({ frame, path }, { token, recipient }, wallet) {
+function payments({ frame, path }, { token, recipient }, wallet, { trusted = [], trustCallees = false } = {}) {
   const to = hex(recipient);
-  const native = hex(token || NATIVE) === hex(NATIVE);
+  const tok = hex(token || NATIVE);
+  const native = tok === hex(NATIVE);
+  const trust = new Set([...trusted.map(hex), hex(frame.to)]);
+  if (trustCallees) for (const c of frame.calls || []) if (!c.error && !c.revertReason && String(c.type || 'CALL').toUpperCase() === 'CALL') trust.add(hex(c.to));
   const out = [];
   const walk = (f, p, top) => {
     if (!f || f.error || f.revertReason) return;
-    if (!top && hex(f.to) === hex(wallet)) return;
+    const type = String(f.type || 'CALL').toUpperCase();
+    if (!top) {
+      if (hex(f.to) === hex(wallet)) return;
+      if (!(type === 'DELEGATECALL' || hex(f.to) === tok || hex(f.to) === to || trust.has(hex(f.to)))) return;
+    }
     if (native) {
-      if (String(f.type || 'CALL').toUpperCase() === 'CALL' && hex(f.to) === to && big(f.value) > 0n) out.push({ key: `call:${p}`, amount: big(f.value) });
+      if (type === 'CALL' && hex(f.to) === to && big(f.value) > 0n) out.push({ key: `call:${p}`, amount: big(f.value) });
     } else {
       for (const [i, log] of (f.logs || []).entries()) {
-        if (hex(log.address) === hex(token) && String(log.topics?.[0] || '').toLowerCase() === TRANSFER && (log.topics || []).length >= 3 && topicAddr(log.topics[2]) === to) {
+        if (hex(log.address) === tok && String(log.topics?.[0] || '').toLowerCase() === TRANSFER && (log.topics || []).length >= 3 && topicAddr(log.topics[2]) === to) {
           out.push({ key: `log:${p}:${i}`, amount: big(log.data && log.data !== '0x' ? log.data : 0) });
         }
       }
     }
+    if (!top && hex(f.to) === to) return; // the fee wallet's own code: nothing of the trade's under it
     for (const [i, sub] of (f.calls || []).entries()) walk(sub, `${p}.${i}`, false);
   };
   walk(frame, path, true);

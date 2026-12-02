@@ -16,16 +16,17 @@ async function usdPrice(priceId) {
 }
 
 /**
- * A second, independent USD price, from CoinGecko's free keyless API (`simple/price`, by CoinGecko's own id), cached
- * for a minute: for a check against DefiLlama's before money moves on it (a referral payout in SOL). Data from CoinGecko.
+ * A second, independent USD price: the last trade on Coinbase's exchange (its free keyless public ticker, by product,
+ * e.g. SOL-USD), cached for a minute. For a check against DefiLlama's before money moves on it (a referral payout in
+ * SOL). Independent of DefiLlama, whose `coingecko:` ids follow CoinGecko's prices (third review, RR3-B6).
  */
-async function coingeckoPrice(cgId) {
-  return cached(`price:cg:${cgId}`, 60, async () => {
-    const data = await track('coingecko', async () => (await axios.get('https://api.coingecko.com/api/v3/simple/price', {
-      params: { ids: cgId, vs_currencies: 'usd' }, headers: { accept: 'application/json' }, timeout: 10000,
+async function coinbasePrice(product) {
+  return cached(`price:cb:${product}`, 60, async () => {
+    const data = await track('coinbase', async () => (await axios.get(`https://api.exchange.coinbase.com/products/${encodeURIComponent(product)}/ticker`, {
+      headers: { accept: 'application/json' }, timeout: 10000,
     })).data);
-    const p = Number(data?.[cgId]?.usd);
-    if (!(p > 0)) throw Object.assign(new Error(`CoinGecko has no USD price for ${cgId}`), { status: 503 });
+    const p = Number(data?.price);
+    if (!(p > 0)) throw Object.assign(new Error(`Coinbase has no price for ${product}`), { status: 503 });
     return p;
   });
 }
@@ -55,4 +56,4 @@ async function usdPrices(ids) {
   return out;
 }
 
-module.exports = { usdPrice, basePrice, usdPrices, coingeckoPrice };
+module.exports = { usdPrice, basePrice, usdPrices, coinbasePrice };

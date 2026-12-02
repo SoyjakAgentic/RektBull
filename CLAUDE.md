@@ -88,9 +88,11 @@
   broadcast, and only that same transaction is ever broadcast again, except the owner's **Speed up** of a stuck EVM
   payout (approved by the owner, 2 December 2026): the same transfer, to the same wallet, of the same amount, at the
   same nonce, re-signed with a higher fee, so only one can ever be mined. A SOL payout's price must agree between two
-  sources (DefiLlama, CoinGecko) within 2%. The admin panel can pause payouts, freeze an account, release or refuse a
+  independent sources (DefiLlama, Coinbase's exchange) within 2%, and no payout pays a fee over its chain's ceiling. The admin panel can pause payouts, freeze an account, release or refuse a
   held withdrawal, speed up a stuck EVM payout, and mark a stuck payout never landed only once the chain shows it can't
-  land (a payout is never failed just because it can't be found), never send or name a destination.
+  land (on EVM, the owner names the transaction that used its nonce; on Solana, the payout wallet's own history covers
+  it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
+  or names a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

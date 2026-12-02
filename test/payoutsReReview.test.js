@@ -15,7 +15,8 @@ const http = require('http');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x00000000000000000000000000000000000ad417';
-Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN });
+// RPC endpoints of our own (the calls are stood in for below): "never landed" checks only on these.
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: ADMIN, RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test', RPC_URLS_SOLANA: 'http://rpc.test' });
 // The limits are left at their defaults ($500 a day per account, review over $500, $10,000 a day for everyone).
 for (const k of ['REFERRAL_USER_DAILY_USD', 'REFERRAL_REVIEW_USD', 'REFERRAL_PAYOUT_DAILY_USD', 'REFERRAL_FLAG_DAILY_USD']) delete process.env[k];
 
@@ -34,7 +35,7 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
   rpc.evmRpc = (...a) => evm(...a);
   rpc.solanaRpc = (...a) => sol(...a);
   require('../src/providers/prices').usdPrice = async () => 150;
-  require('../src/providers/prices').coingeckoPrice = async () => 150;
+  require('../src/providers/prices').coinbasePrice = async () => 150;
 
   const points = require('../src/rewards/points');
   const referrals = require('../src/rewards/referrals');
@@ -267,6 +268,8 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
       if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
       if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); if (!drop) landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
       if (method === 'getSignatureStatuses') return { value: [history && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
+      // The payout wallet's own history (a full-history node): what landed, then an older transaction.
+      if (method === 'getSignaturesForAddress') return history ? [...[...landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }] : [];
       if (method === 'getTransaction') return history && landed.has(params[0]) ? { meta: { err: null } } : null;
       if (method === 'getBlockHeight') return height;
       throw new Error(`unexpected Solana RPC ${method}`);
