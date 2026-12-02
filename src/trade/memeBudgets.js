@@ -540,7 +540,13 @@ async function exits(cfg) {
       if (market.venue !== p.venue) await db.query('UPDATE meme_budget_positions SET venue = $2 WHERE id = $1', [p.id, market.venue]);
       const onchain = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
       let amount = BigInt(onchain.amount);
-      if (amount === 0n) continue; // withdrawn or sold: reconcile settles it
+      if (amount === 0n) continue; // withdrawn, sold or ended by the owner: reconcile settles it
+      // Past its selling time (30 days after its budget ended): the contract refuses any sale now; the coins are the
+      // user's to withdraw (second AI audit, L-1).
+      if (Number(onchain.sellUntil) * 1000 < Date.now()) {
+        await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 day' WHERE id = $1`, [p.id, 'its selling time has ended (30 days after its budget): RektBull can\'t sell it any more; withdraw the coins on the Launches page']);
+        continue;
+      }
       if (market.venue === tx.VENUE.fourmeme_curve) amount -= amount % lp().FOURMEME_SELL_UNIT; // four.meme sells whole multiples of 10^9 units
       if (amount === 0n) continue;
       const exec = await execOf(p.chain);
@@ -612,6 +618,13 @@ async function syncPosition(id, soldFor = null) {
   const { rows: [p] } = await db.query('SELECT p.*, b.contract FROM meme_budget_positions p JOIN meme_budgets b ON b.id = p.budget_id WHERE p.id = $1', [id]);
   if (!p) return;
   const pos = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
+  // The contract's position for this coin may now be another budget's (an ended position gives way to the owner's new
+  // budget): this row's position is then over, and the new one has its own row (third AI audit re-review, RR-1).
+  const { rows: [own] } = await db.query('SELECT budget_id FROM meme_budgets WHERE id = $1', [p.budget_id]);
+  if (BigInt(pos.budgetId) !== 0n && own?.budget_id != null && BigInt(pos.budgetId) !== BigInt(own.budget_id)) {
+    if (p.state === 'open') await db.query(`UPDATE meme_budget_positions SET state = 'withdrawn', exit_reason = COALESCE(exit_reason, 'ended'), closed_at = now() WHERE id = $1`, [id]);
+    return;
+  }
   if (BigInt(pos.budgetId) !== 0n && BigInt(pos.amount) > 0n) {
     await db.query(`UPDATE meme_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
   } else if (p.state === 'open' && BigInt(p.amount) === 0n) {

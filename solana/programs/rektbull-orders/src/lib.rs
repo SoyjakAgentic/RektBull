@@ -155,6 +155,9 @@ pub struct Swapped {
     /// What the owner paid, the fee included, when the input is a base asset (wrapped SOL, USDC, USDT): what the venue
     /// used plus the fee. Zero when the input isn't one.
     pub paid: u64,
+    /// What transit's input account held before the swap (anyone can send to it), returned to the source with the
+    /// unused input.
+    pub in_entry: u64,
 }
 
 /// The accounts a swap uses, from a fill (Fill), a budget's buy (BudgetBuy) or a budget's sale (BudgetSell).
@@ -242,6 +245,10 @@ fn swap<'a, 'info>(
     let transit_bump = [a.transit_bump];
     let transit_seeds: &[&[u8]] = &[TRANSIT_SEED, owner_key.as_ref(), &transit_bump];
 
+    // What transit's input account already holds (anyone can send to it). It goes to the source with the unused input
+    // at the end, like everything left there; a budget sale counts it so it can't hide what was sold (third AI audit
+    // re-review, N-1).
+    let in_entry = if unwrap_in { 0 } else { a.transit_in.amount };
     // What has reached the owner so far: measured again at the end.
     let owner_lamports_before = a.owner.lamports();
     let owner_out_before = match a.owner_out {
@@ -268,6 +275,13 @@ fn swap<'a, 'info>(
         require_keys_eq!(transit_out.mint, t.output_mint, OrderError::BadFill);
         require_keys_eq!(transit_out.owner, a.transit.key(), OrderError::BadFill);
     }
+    // What transit's account for the output already holds (anyone can send to it): never forwarded or counted, so only
+    // what the exchange pays in reaches the owner and meets the minimum and the ceiling (third AI audit, F-2). It
+    // stays in the account, which then isn't closed; nobody can block a fill or an exit by sending to it.
+    let out_before = match a.transit_out {
+        Some(acc) if !output_native => acc.amount,
+        _ => 0,
+    };
 
     // 1. The input, from the owner only (the delegate's one job, or the hold's).
     token_interface::transfer_checked(
@@ -373,6 +387,7 @@ fn swap<'a, 'info>(
     }
 
     // 4. The output to the owner (less the fee on the output side), and unused input back.
+    let mut forwarded: u64 = u64::MAX;
     if output_native {
         if let Some(transit_out) = a.transit_out {
             // Unwrap: close transit's wrapped-SOL account into transit. Its rent goes back to the executor
@@ -407,7 +422,7 @@ fn swap<'a, 'info>(
         let out_program = a.output_token_program.ok_or(OrderError::BadFill)?;
         let mut transit_out_info = transit_out.clone();
         transit_out_info.reload()?;
-        let mut out = transit_out_info.amount;
+        let mut out = transit_out_info.amount.checked_sub(out_before).ok_or(OrderError::Math)?;
         if fee_on_output && out > 0 {
             fee = fee_of(out);
             let fee_out = a.fee_out.ok_or(OrderError::BadFill)?;
@@ -426,6 +441,7 @@ fn swap<'a, 'info>(
             }
             out -= fee;
         }
+        forwarded = out;
         if out > 0 {
             token_interface::transfer_checked(
                 CpiContext::new_with_signer(
@@ -450,14 +466,15 @@ fn swap<'a, 'info>(
         // Unused token input goes back to the account it came from.
         let mut t_in = a.transit_in.clone();
         t_in.reload()?;
-        if t_in.amount > 0 {
+        let back = t_in.amount;
+        if back > 0 {
             token_interface::transfer_checked(
                 CpiContext::new_with_signer(
                     a.input_token_program.to_account_info(),
                     TransferChecked { from: a.transit_in.to_account_info(), mint: a.input_mint.to_account_info(), to: a.source.to_account_info(), authority: a.transit.to_account_info() },
                     &[transit_seeds],
                 ),
-                t_in.amount,
+                back,
                 a.input_mint.decimals,
             )?;
         }
@@ -472,12 +489,14 @@ fn swap<'a, 'info>(
     } else {
         let mut owner_out = a.owner_out.unwrap().clone();
         owner_out.reload()?;
-        owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?
+        // Never more than came through transit's output account: coins reaching the owner's account another way
+        // (in the venue call) don't count (third AI audit re-review, N-2).
+        owner_out.amount.checked_sub(owner_out_before).ok_or(OrderError::Math)?.min(forwarded)
     };
     require!(delivered >= t.minimum, OrderError::BelowLimit);
     // Transit holds nothing between transactions.
     require!(a.transit.lamports() == 0, OrderError::Leftover);
-    Ok(Swapped { fee, delivered, paid })
+    Ok(Swapped { fee, delivered, paid, in_entry })
 }
 
 // ── Budgets: automatic buys within limits the user set (docs/BUDGET_ORDERS.md) ──
@@ -501,6 +520,13 @@ pub const PUMP_AMM_BUYS: [[u8; 8]; 4] = [
     [184, 23, 238, 97, 103, 197, 211, 61],   // buy_v2
     [194, 171, 28, 70, 104, 77, 91, 47],     // buy_exact_quote_in_v2
 ];
+
+/// A pump.fun coin's canonical PumpSwap pool: the one pump.fun's migration creates, index 0, its creator pump.fun's
+/// pool authority for the coin, paired with wrapped SOL (as pump.fun's SDK derives it).
+pub fn canonical_pool(mint: &Pubkey) -> Pubkey {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool-authority", mint.as_ref()], &PUMP_FUN);
+    Pubkey::find_program_address(&[b"pool", &0u16.to_le_bytes(), authority.as_ref(), mint.as_ref(), WSOL_MINT.as_ref()], &PUMP_AMM).0
+}
 
 /// Whether `data` is one of a budget venue's buys.
 pub fn is_buy(venue: &Pubkey, data: &[u8]) -> bool {
@@ -744,6 +770,13 @@ pub mod rektbull_orders {
         let output_mint = a.output_mint.key();
         require!(output_mint != WSOL_MINT, OrderError::BadFill);
         let supply = mint_allowed(&a.output_mint.to_account_info())?;
+        // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
+        // pool anyone opened for a coin of their own (third AI audit, I-1). PumpSwap's swaps take the pool first.
+        // (pump.fun's curve trades only pump.fun's own coins.)
+        if *a.venue.key == PUMP_AMM {
+            let pool = ctx.remaining_accounts.first().ok_or(OrderError::VenueNotAllowed)?;
+            require_keys_eq!(*pool.key, canonical_pool(&output_mint), OrderError::VenueNotAllowed);
+        }
         // One position per coin: a coin held under another of the owner's budgets isn't bought by this one (its exit
         // rule and its cost would mix).
         let fresh = a.position.owner == Pubkey::default();
@@ -853,7 +886,14 @@ pub mod rektbull_orders {
         // What was sold: what left the hold (what the exchange didn't use came back to it).
         let mut hold_in = a.hold_in.clone();
         hold_in.reload()?;
-        let sold = held_before.checked_sub(hold_in.amount).ok_or(OrderError::Math)?;
+        // What was sold: what left the hold, plus what transit's account held before the swap, which came "back" to the
+        // hold with the unused coins. Coins parked there by anyone can't make a sale look like it sold nothing and block
+        // it (third AI audit re-review, N-1); they end up in the owner's hold, outside the position.
+        let sold = held_before
+            .checked_sub(hold_in.amount)
+            .ok_or(OrderError::Math)?
+            .checked_add(done.in_entry)
+            .ok_or(OrderError::Math)?;
         require!(sold > 0 && sold <= amount, OrderError::BadFill);
         // The exit rule: the SOL that reached the owner (after the fee) is at least what those coins cost, less
         // max_loss_bps. The cost is the position's, pro rata.
@@ -939,8 +979,10 @@ pub mod rektbull_orders {
     }
 }
 
-/// Closes an empty transit token account, sending its rent to `to`, when the token program allows it: a Token-2022
-/// account holding withheld transfer fees can't be closed, and is left open rather than failing the fill.
+/// Closes an empty token account (transit's, or the hold's), sending its rent to `to`, when the token program allows
+/// it: a Token-2022 account holding withheld transfer fees can't be closed, and neither can one whose close authority
+/// is someone else (third AI audit, F-1: a hacked executor could otherwise make the owner's withdrawal fail), so
+/// such an account is left open rather than failing the fill, the sale or the withdrawal.
 fn close_if_empty<'info>(
     acc: &InterfaceAccount<'info, TokenAccount>,
     token_program: &Interface<'info, TokenInterface>,
@@ -952,7 +994,12 @@ fn close_if_empty<'info>(
     let closable = {
         let data = info.try_borrow_data()?;
         match StateWithExtensions::<SplAccount>::unpack(&data) {
-            Ok(s) => s.base.amount == 0 && s.get_extension::<TransferFeeAmount>().map(|t| u64::from(t.withheld_amount) == 0).unwrap_or(true),
+            Ok(s) => {
+                s.base.amount == 0
+                    && s.base.close_authority.is_none()
+                    && info.key != to.key
+                    && s.get_extension::<TransferFeeAmount>().map(|t| u64::from(t.withheld_amount) == 0).unwrap_or(true)
+            }
             Err(_) => false,
         }
     };
@@ -1225,8 +1272,9 @@ pub struct BudgetBuy<'info> {
     /// Transit's account for the coin (the exchange pays into it).
     #[account(mut, token::mint = output_mint, token::authority = transit, token::token_program = output_token_program)]
     pub transit_out: Box<InterfaceAccount<'info, TokenAccount>>,
-    /// The hold's account for the coin: where the coins are kept.
-    #[account(mut, token::mint = output_mint, token::authority = hold, token::token_program = output_token_program)]
+    /// The hold's associated token account for the coin: where the coins are kept, and the only account they may go to
+    /// (third AI audit, F-1: never one the executor made and kept the close authority of).
+    #[account(mut, associated_token::mint = output_mint, associated_token::authority = hold, associated_token::token_program = output_token_program)]
     pub hold_out: Box<InterfaceAccount<'info, TokenAccount>>,
     pub output_token_program: Interface<'info, TokenInterface>,
     /// The coin's position: opened by the first buy (its rent paid by the executor, back to them when it closes).

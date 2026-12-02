@@ -208,6 +208,16 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   const { rows: alerts } = await db.query(`SELECT title, detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%exit rule%'`, [acct]);
   assert.equal(alerts.length, 1, 'the user is told, once');
   assert.match(alerts[0].detail.reasons[0].text, /under your budget's floor/);
+  // Past its selling time (30 days after its budget: the contract refuses any sale), nothing is tried, and why is said.
+  const pastSell = { budgetId: 7n, executor: exec.address, maxLossBps: 5000, quote: WBNB, cost: bAmount, amount: delivered };
+  chain.setPosition('bsc', owner, FOUR, { ...pastSell, sellUntil: BigInt(Math.floor(Date.now() / 1000) - 60) });
+  chain.sellRate.set(FOUR, 4_500_000n);
+  await db.query('UPDATE meme_budget_positions SET next_attempt_at = NULL');
+  assert.equal(await budgets.exits(budgets.config()), 0);
+  assert.equal(chain.sent.length, sentBefore, 'nothing sent past its selling time');
+  const { rows: [ended] } = await db.query('SELECT last_error FROM meme_budget_positions WHERE id = $1', [pos.id]);
+  assert.match(ended.last_error, /selling time has ended/);
+  chain.setPosition('bsc', owner, FOUR, pastSell);
   // The price doubles: the take-profit (2×) sells all of it, never under the floor.
   chain.sellRate.set(FOUR, 4_500_000n);
   await db.query('UPDATE meme_budget_positions SET next_attempt_at = NULL');

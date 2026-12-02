@@ -229,8 +229,9 @@
       const amt = Number(pos.positionAmt);
       // Reduce-only, so it can only close: it goes through even where opening is blocked, and without the fee approval.
       await agentCall('order', { symbol: pos.symbol, side: amt > 0 ? 'SELL' : 'BUY', type: 'MARKET', quantity: String(Math.abs(amt)), reduceOnly: 'true', ...feeParams() });
-      say('account-msg', `Closed ${pos.symbol}.`, 'ok');
+      // Read the account first: its own "read from" line would otherwise replace the confirmation.
       await loadAccount();
+      say('account-msg', `Closed ${pos.symbol}.`, 'ok');
     } catch (err) { say('account-msg', err.message, 'bad'); }
   }
   async function cancel(o) {

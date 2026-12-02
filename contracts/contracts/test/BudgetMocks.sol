@@ -59,6 +59,13 @@ contract MockCloner {
 contract MockFourManager {
     uint256 public rate; // coins (smallest units) per wei
     uint256 public refundBps;
+    mapping(address => bool) public listed; // the coins this manager made
+
+    function list(address token) external { listed[token] = true; }
+    /// The head of four.meme's _tokenInfos: base is the token itself for a coin it made, zero otherwise.
+    function _tokenInfos(address token) external view returns (address base, address quote, uint256 template) {
+        return (listed[token] ? token : address(0), address(0), 0);
+    }
 
     function setRate(uint256 r) external { rate = r; }
     function setRefund(uint256 bps) external { refundBps = bps; }
@@ -200,6 +207,13 @@ contract MockVirtualsBonding {
         IERC20(virtualToken).transfer(msg.sender, out);
         return true;
     }
+}
+
+/// Test-only Clanker hook: the locker recorded for each pool Clanker's factory made (zero for any other pool).
+contract MockClankerHook {
+    mapping(bytes32 => address) public locker;
+
+    function setLocker(bytes32 poolId, address l) external { locker[poolId] = l; }
 }
 
 /// Test-only Clanker factory: the public getter of deploymentInfoForToken.
