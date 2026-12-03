@@ -1,7 +1,7 @@
 /**
  * RektBull Points (docs/POINTS.md).
  *
- * Earned: a rebate of the trading fees RektBull earns from a user, 25% of the
+ * Earned: a rebate of the trading fees RektBull earns from a user, 30% of the
  * fee by default, at $0.10 a point. Every trading fee counts: the swap fees
  * (EVM and Solana, signed or automatic), the 1% on an order the executor fills
  * (a stop-loss, take-profit, Meme Watch exit or limit buy), the Hyperliquid builder fee, the
@@ -9,8 +9,9 @@
  * only once the fee is known to have been earned (a confirmed trade, a fill
  * Hyperliquid or Polymarket reports, a confirmed redemption), and once per fee.
  *
- * At most 1,000,000,000 points are ever issued (CAP). When they run out,
- * rebates stop; points already earned stay.
+ * At most 600,000,000 points are ever issued as rewards (CAP): 60% of the
+ * token's total supply of 1,000,000,000 (TOTAL_SUPPLY), the owner's decision
+ * (3 December 2026). When they run out, rebates stop; points already earned stay.
  *
  * Spent: on subscriptions (prepaid passes), at the point's value.
  *
@@ -27,11 +28,12 @@ const logger = require('../config/logger');
 const settings = require('../admin/settings');
 const { product, PRODUCTS } = require('../payments/catalog');
 
-const CAP = 1_000_000_000;
+const TOTAL_SUPPLY = 1_000_000_000; // points = tokens, 1:1
+const CAP = 600_000_000; // 60% of the total supply, set aside for rewards
 const LOCK_ID = 727010; // one issuer at a time, so the cap is never passed
 const DEFAULTS = {
   point_usd: 0.10,
-  rebate_bps: 2500,
+  rebate_bps: 3000, // 30% (owner's decision, 3 December 2026); a referred user gets 10% in cash and 20% in Points instead
   token_note: 'RektBull Points will be convertible 1:1 for a RektBull utility token at its token generation event (TGE).',
 };
 const SOURCES = {
@@ -58,12 +60,14 @@ function config() {
     rebate_bps: Number(s.rebate_bps ?? DEFAULTS.rebate_bps),
     token_note: String(s.token_note ?? DEFAULTS.token_note),
     cap: CAP,
+    total_supply: TOTAL_SUPPLY,
   };
 }
 
-const round4 = n => Math.floor(n * 10000) / 10000;
+// Down to 0.0001, ignoring float noise below it (12 × 0.3 / 0.1 is 35.99999…, which is 36 points, not 35.9999).
+const round4 = n => Math.floor(n * 10000 + 1e-6) / 10000;
 /** Points earned for a fee of feeUsd (rounded down to 0.0001). */
-const pointsFor = (feeUsd, c = config()) => round4((Number(feeUsd) || 0) * c.rebate_bps / 10000 / c.point_usd);
+const pointsFor = (feeUsd, c = config()) => round4((Number(feeUsd) || 0) * c.rebate_bps / (10000 * c.point_usd));
 
 /** Inserts one rebate row within the cap (in credit()'s transaction). */
 async function grant(c, { accountId, source, ref, feeUsd, want, note }) {
@@ -123,7 +127,7 @@ async function balance(accountId, c = db) {
 async function supply() {
   const { rows: [r] } = await db.query('SELECT COALESCE(SUM(points) FILTER (WHERE points > 0), 0) AS issued FROM reward_points');
   const issued = Number(r.issued);
-  return { cap: CAP, issued, remaining: Math.max(0, CAP - issued) };
+  return { cap: CAP, total_supply: TOTAL_SUPPLY, issued, remaining: Math.max(0, CAP - issued) };
 }
 
 /** The passes (subscriptions) and what each costs in points. */
@@ -214,4 +218,4 @@ function checkSettings(input) {
   return out;
 }
 
-module.exports = { CAP, DEFAULTS, SOURCES, config, pointsFor, credit, safeCredit, balance, supply, passPrices, buyPass, spend, overview, checkSettings, NotEnoughPoints };
+module.exports = { CAP, TOTAL_SUPPLY, DEFAULTS, SOURCES, config, pointsFor, credit, safeCredit, balance, supply, passPrices, buyPass, spend, overview, checkSettings, NotEnoughPoints };

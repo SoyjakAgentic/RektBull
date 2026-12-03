@@ -178,9 +178,9 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(o1.delivered_native, '0.03465');
   assert.equal(o1.fills[0].state, 'confirmed');
   assert.match(o1.fills[0].tx_url, /^https:\/\/basescan\.org\/tx\/0x/);
-  // RektBull Points: 25% of the fee the fill paid (0.00035 ETH at $3,000 = $1.05), at $0.10 a point, once.
+  // RektBull Points: 30% of the fee the fill paid (0.00035 ETH at $3,000 = $1.05), at $0.10 a point, once.
   const pointsFor = async ref => (await db.query(`SELECT points::float AS p, fee_usd::float AS fee, source FROM reward_points WHERE ref = $1`, [ref])).rows;
-  assert.deepEqual(await pointsFor(ethers.keccak256(chain.sent[0].raw)), [{ p: 2.625, fee: 1.05, source: 'order_fill' }]);
+  assert.deepEqual(await pointsFor(ethers.keccak256(chain.sent[0].raw)), [{ p: 3.15, fee: 1.05, source: 'order_fill' }]);
   await orders.tick();
   assert.equal((await pointsFor(ethers.keccak256(chain.sent[0].raw))).length, 1, 'once per fill');
   const { rows: alerts } = await db.query(`SELECT * FROM monitor_alerts WHERE account_id = $1 AND kind = 'meme_order'`, [acct]);

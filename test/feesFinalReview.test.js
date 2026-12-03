@@ -100,7 +100,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     await session(victim, dw);
     feed[AI] = [fill('fr-a1-1', { builder: AI, maker: dw })]; // $10,000 filled at the AI code's 1%: a $100 fee
     await fills.tick();
-    assert.equal(await pts(victim.id), 250, 'before: the victim\'s own fill earns the victim 250 points ($100 at 25%)');
+    assert.equal(await pts(victim.id), 300, 'before: the victim\'s own fill earns the victim 300 points ($100 at 30%)');
 
     // The attacker: an account referred by their own second account. The victim's wallet is public (every fill in
     // RektBull's builder-trades feed names its maker). Preparing an order needs no signature and accepts any
@@ -112,7 +112,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     // The next pass: a new fill of the victim's, and the one already credited (read again: the feed is re-read for two days).
     feed[AI] = [fill('fr-a1-1', { builder: AI, maker: dw }), fill('fr-a1-2', { builder: AI, maker: dw })];
     await fills.tick();
-    assert.equal(await pts(victim.id), 500, 'the victim\'s new $100 fee is the victim\'s: the wallet is derived from the victim\'s key');
+    assert.equal(await pts(victim.id), 600, 'the victim\'s new $100 fee is the victim\'s: the wallet is derived from the victim\'s key');
     assert.deepEqual([await cash(attacker.id), await cash(R.id), await pts(attacker.id)], [0, 0, 0], 'the account that only named the wallet gets nothing');
 
     // Only named, never derived: a Proxy or Safe address, or an older Deposit Wallet, matches no one by the wallet alone.
@@ -136,7 +136,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
       [crypto.randomUUID(), auto.id, sid, h]);
     feed[AI] = [fill('fr-a1-auto', { builder: AI, maker: adw, takerOrderHash: h }), fill('fr-a1-auto-other', { builder: AI, maker: rand(), takerOrderHash: h })];
     await fills.tick();
-    assert.equal(await pts(auto.id), 250, 'its own wallet\'s fill, by the hash; the same hash on another wallet\'s fill: no one\'s');
+    assert.equal(await pts(auto.id), 300, 'its own wallet\'s fill, by the hash; the same hash on another wallet\'s fill: no one\'s');
     feed[AI] = [];
   });
 
@@ -147,7 +147,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     const first = await ins();
     const { R, E } = await pair();
     const r1 = await points.credit({ accountId: first.id, source: 'polymarket_fill', ref: 'fr-a2', feeUsd: 100 });
-    assert.equal(Number(r1.points), 250);
+    assert.equal(Number(r1.points), 300);
     const r2 = await points.credit({ accountId: E.id, source: 'polymarket_fill', ref: 'fr-a2', feeUsd: 100 });
     assert.equal(r2, null, 'credit() reports nothing credited');
     assert.deepEqual([await cash(E.id), await cash(R.id), await pts(E.id)], [0, 0, 0], 'and nothing was: the fee was the first account\'s');
@@ -179,7 +179,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     feed[AI] = [];
     feed[MAIN] = [fill('fr-a3', { builder: MAIN, tradeType: 'MAKER', takerOrderHash: o.order_hash, maker: makerDw })];
     await fills.tick();
-    assert.equal(await pts(maker.id), 25, 'the maker, whose order filled and paid ($10,000 at 0.1%: $10, 25 points), by its own derived wallet');
+    assert.equal(await pts(maker.id), 30, 'the maker, whose order filled and paid ($10,000 at 0.1%: $10, 30 points), by its own derived wallet');
     assert.equal(await pts(taker.id), 0, 'the taker\'s account: not its fill');
     assert.notEqual(takerDw, makerDw);
     feed[MAIN] = [fill('fr-a3-taker', { builder: MAIN, takerOrderHash: o.order_hash, maker: rand() })];
@@ -197,7 +197,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     feed[AI] = [];
     feed[MAIN] = [fill('held-hash', { builder: MAIN, takerOrderHash: o.order_hash, maker: dw }), fill('held-matched', { builder: MAIN, maker: dw, takerOrderHash: o.order_hash, status: 'TRADE_STATUS_MATCHED' })];
     await fills.tick();
-    assert.equal(await pts(owner.id), 25, 'a TAKER fill of the owner\'s own prepared order: the owner\'s');
+    assert.equal(await pts(owner.id), 30, 'a TAKER fill of the owner\'s own prepared order: the owner\'s');
     assert.equal(await cash(squatter.id), 0);
     feed[MAIN] = [];
   });
@@ -388,7 +388,7 @@ test('fees to referral cash: final review', { skip: !DB && 'set TEST_DATABASE_UR
     await db.query(`UPDATE referrals SET ends_at = now() - interval '1 second' WHERE referee_id = $1`, [E.id]);
     const p = await pts(E.id);
     await points.credit({ accountId: E.id, source: 'swap', ref: 'h-4', feeUsd: 100 });
-    assert.deepEqual([await cash(E.id), await pts(E.id) - p], [40, 250]);
+    assert.deepEqual([await cash(E.id), await pts(E.id) - p], [40, 300]);
     // Withdrawable only after the hold.
     assert.equal((await referrals.balance(E.id)).withdrawable, 0, 'all of it is still on its 24-hour hold');
   });
