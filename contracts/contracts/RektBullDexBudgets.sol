@@ -136,7 +136,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     uint256 private constant V4_LIQUIDITY_OFFSET = 3;
 
     bytes32 public constant CHECK_TYPEHASH =
-        keccak256("Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,uint64 deadline)");
+        keccak256(
+            "Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,bool sell,uint64 deadline)"
+        );
 
     address public immutable FEE_WALLET;
     uint16 public immutable FEE_BPS;
@@ -210,6 +212,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     struct Position {
         uint256 budgetId;
         address executor;
+        address checker; // the budget's checker, kept for the position's sales (the budget may be cancelled)
         uint64 openedAt;
         uint16 maxLossBps;
         address quote;
@@ -330,11 +333,22 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         return _recent[id];
     }
 
-    /// @notice The EIP-712 digest a budget's checker signs for one coin, venue and pool (for the service and tests).
-    function checkDigest(uint256 id, address token, Route calldata r, uint64 deadline) public view returns (bytes32) {
+    /// @notice The EIP-712 digest a budget's checker signs for one buy or sale of a coin in one pool (for the service and
+    ///         tests). A sale's signature is never a buy's: `sell` is signed.
+    function checkDigest(uint256 id, address token, Route calldata r, bool sell, uint64 deadline) public view returns (bytes32) {
         return _hashTypedDataV4(
-            keccak256(abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, deadline))
+            keccak256(abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, sell, deadline))
         );
+    }
+
+    /// @dev The checker's signature, for this budget, coin, pool and side, good until `deadline` (at most MAX_CHECK_TTL).
+    function _checked(uint256 id, address token, Route calldata r, bool sell, uint64 deadline, bytes calldata sig, address checker)
+        internal
+        view
+    {
+        if (deadline < block.timestamp || deadline > block.timestamp + MAX_CHECK_TTL) revert NotChecked();
+        (address signer, ECDSA.RecoverError e,) = ECDSA.tryRecover(checkDigest(id, token, r, sell, deadline), sig);
+        if (e != ECDSA.RecoverError.NoError || signer != checker) revert NotChecked();
     }
 
     /// @notice The pool a route names for `token` and `quote` (address zero if the factory has none). For a v4 route,
@@ -428,9 +442,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (block.timestamp > b.validUntil) revert Expired();
         if (amountIn == 0 || amountIn > b.perTradeMax) revert OverTrade();
         if (minOut == 0) revert NoMinimum();
-        if (deadline < block.timestamp || deadline > block.timestamp + MAX_CHECK_TTL) revert NotChecked();
-        (address signer, ECDSA.RecoverError e,) = ECDSA.tryRecover(checkDigest(id, token, r, deadline), checkerSig);
-        if (e != ECDSA.RecoverError.NoError || signer != b.checker) revert NotChecked();
+        _checked(id, token, r, false, deadline, checkerSig, b.checker);
         uint256 total = uint256(b.totalUsed) + amountIn;
         if (total > b.totalMax) revert OverTotal();
         uint256 slot = _windowSlot(id, b, amountIn);
@@ -441,7 +453,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         address pool = _poolOf(v, token, quote, r);
         if (pool == address(0)) revert VenueNotAllowed();
         // The pool's price and depth before the buy (the quote asset's side, at the current price).
-        (uint256 depth, uint256 spotNum, uint256 spotDen) = _state(v, pool, token, quote, r);
+        (uint256 depth, uint256 spotNum, uint256 spotDen, bool squared) = _state(v, pool, token, quote, r);
         if (depth < b.minLiquidity) revert ThinPool(depth, b.minLiquidity);
 
         Position storage p = positions[owner][token];
@@ -478,6 +490,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (delivered == 0 || delivered < minOut) revert BelowMinimum(delivered, minOut);
         // The price impact: what the pool took, against the coins' worth at the pool's price before the buy.
         uint256 atPoolPrice = Math.mulDiv(delivered, spotNum, spotDen);
+        if (squared) atPoolPrice = Math.mulDiv(atPoolPrice, spotNum, spotDen);
         if (used * 10_000 > atPoolPrice * (10_000 + b.maxImpactBps)) revert OverImpact(used, atPoolPrice);
         uint256 supply = IERC20(token).totalSupply();
         if (paid * supply > b.maxMcap * delivered) revert AboveMcap();
@@ -490,6 +503,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
             p.quote = quote;
         }
         p.executor = b.executor;
+        p.checker = b.checker;
         p.maxLossBps = b.maxLossBps;
         p.sellUntil = SafeCast.toUint64(uint256(b.validUntil) + SELL_GRACE);
         p.cost = SafeCast.toUint128(uint256(p.cost) + paid);
@@ -497,19 +511,25 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         emit BudgetBought(id, owner, token, r.venue, pool, amountIn, paid, fee, delivered, supply);
     }
 
-    /// @notice The position's executor sells `amount` of the owner's `token` from their hold, in the pool `r` names, for
-    ///         the quote asset to the owner only (at least `minOut`, after the fee), and never for less than those
-    ///         coins' cost less the budget's maxLossBps. Returns what reached the owner.
-    function sell(address owner, address token, Route calldata r, uint256 amount, uint256 minOut)
-        external
-        nonReentrant
-        returns (uint256 delivered)
-    {
+    /// @notice The position's executor sells `amount` of the owner's `token` from their hold, in the pool `r` names, with
+    ///         the position's checker's signature for this sale (good until `deadline`), for the quote asset to the owner
+    ///         only (at least `minOut`, after the fee), and never for less than those coins' cost less the budget's
+    ///         maxLossBps. Returns what reached the owner. (The owner's own withdrawal needs neither key.)
+    function sell(
+        address owner,
+        address token,
+        Route calldata r,
+        uint256 amount,
+        uint256 minOut,
+        uint64 deadline,
+        bytes calldata checkerSig
+    ) external nonReentrant returns (uint256 delivered) {
         Position storage p = positions[owner][token];
         if (p.budgetId == 0) revert OverPosition();
         if (msg.sender != p.executor) revert NotExecutor();
         if (block.timestamp > p.sellUntil) revert SellEnded();
         if (minOut == 0) revert NoMinimum();
+        _checked(p.budgetId, token, r, true, deadline, checkerSig, p.checker);
         address quote = p.quote;
         Venue memory v = _venue(r.venue);
         address pool = _poolOf(v, token, quote, r);
@@ -629,11 +649,12 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         liq = uint128(uint256(IPoolManagerD(manager).extsload(bytes32(uint256(stateSlot) + V4_LIQUIDITY_OFFSET))));
     }
 
-    /// @dev The pool's depth on the quote side and its price, as the quote-asset worth of one coin unit (num / den).
+    /// @dev The pool's depth on the quote side and its price: the quote-asset worth of one coin unit is num / den, or
+    ///      (num / den)^2 when `squared` (a concentrated pool's square-root price, kept exact).
     function _state(Venue memory v, address pool, address token, address quote, Route calldata r)
         internal
         view
-        returns (uint256 depth, uint256 num, uint256 den)
+        returns (uint256 depth, uint256 num, uint256 den, bool squared)
     {
         if (v.swapKind == SWAP_V2 || v.swapKind == SWAP_V2_PRICED) {
             (bool ok, bytes memory out) = pool.staticcall(abi.encodeWithSignature("getReserves()"));
@@ -641,7 +662,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
             (uint256 r0, uint256 r1) = abi.decode(out, (uint256, uint256));
             (uint256 rQuote, uint256 rCoin) = IPairD(pool).token0() == quote ? (r0, r1) : (r1, r0);
             if (rCoin == 0) revert ThinPool(0, 1);
-            return (rQuote, rQuote, rCoin);
+            return (rQuote, rQuote, rCoin, false);
         }
         uint160 sqrtP;
         uint128 liq;
@@ -660,13 +681,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         }
         if (sqrtP == 0) revert ThinPool(0, 1);
         // Virtual reserves at the current price: x = L / sqrtP, y = L * sqrtP (Q96). Price of token0 in token1: sqrtP^2.
-        if (quoteIs0) {
-            depth = Math.mulDiv(liq, Q96, sqrtP);
-            // One coin (token1) in token0: Q96^2 / sqrtP^2, kept as a fraction that can't overflow.
-            return (depth, Q96, Math.mulDiv(sqrtP, sqrtP, Q96));
-        }
-        depth = Math.mulDiv(liq, sqrtP, Q96);
-        return (depth, Math.mulDiv(sqrtP, sqrtP, Q96), Q96);
+        // One coin in the quote asset: (sqrtP / Q96)^2 when the coin is token0, (Q96 / sqrtP)^2 when it is token1.
+        if (quoteIs0) return (Math.mulDiv(liq, Q96, sqrtP), Q96, sqrtP, true);
+        return (Math.mulDiv(liq, sqrtP, Q96), sqrtP, Q96, true);
     }
 
     // ── Swaps: every call is built here ───────────────────────────────────

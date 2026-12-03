@@ -167,7 +167,7 @@
       "reason": "The equalities are intended: sold == p.amount closes the position when all of it was sold; sold == 0 refuses a sale that sold nothing; budgetId == 0 means no position."
     },
     {
-      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.buy",
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets._checked",
       "reason": "tryRecover's third value is the error's argument, not needed: the error kind and the signer are both checked."
     },
     {

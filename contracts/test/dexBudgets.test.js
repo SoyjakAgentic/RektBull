@@ -97,8 +97,9 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
       }
     });
 
-    const sign = async (id, token, r, deadline, key = checker) =>
-      key.signingKey.sign(await budgets.checkDigest(id, token, r, deadline)).serialized;
+    const sign = async (id, token, r, deadline, key = checker, sell = false) =>
+      key.signingKey.sign(await budgets.checkDigest(id, token, r, sell, deadline)).serialized;
+    const sellSigned = async (id, token, r) => { const d = await deadline(); return [d, await sign(id, token, r, d, checker, true)]; };
     const deadline = async (s = 300) => BigInt((await ethers.provider.getBlock('latest')).timestamp + s);
     const open = async (o = {}) => {
       const now = (await ethers.provider.getBlock('latest')).timestamp;
@@ -131,7 +132,9 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
         // The sale: everything bought, back to the user in WETH, after the fee.
         const userBefore = await weth.balanceOf(user.address);
         const pos = await budgets.positions(user.address, spec.coin);
-        await (await budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n)).wait();
+        await failsWith(budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, ...(await (async () => { const d2 = await deadline(); return [d2, await sign(id, spec.coin, r, d2)]; })())), /NotChecked/, budgets.interface); // a buy's signature isn't a sale's
+        await failsWith(budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, await deadline(), '0x'), /NotChecked/, budgets.interface);
+        await (await budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, ...(await sellSigned(id, spec.coin, r)))).wait();
         const back = (await weth.balanceOf(user.address)) - userBefore;
         assert.ok(back > amountIn * 9n / 10n, `${name}: most of it back (${back})`);
         assert.equal((await budgets.positions(user.address, spec.coin)).budgetId, 0n, `${name}: the position closed`);
@@ -151,6 +154,7 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
       if (other.fee !== r.fee || other.tickSpacing !== r.tickSpacing) {
         await x(budgets.connect(executor).buy(id, spec.coin, r, E18 / 100n, 1n, d, await sign(id, spec.coin, other, d)));
       }
+      await x(budgets.connect(executor).buy(id, spec.coin, r, E18 / 100n, 1n, d, await sign(id, spec.coin, r, d, checker, true))); // a sale's signature
       const far = await deadline(16 * 60);
       await x(budgets.connect(executor).buy(id, spec.coin, r, E18 / 100n, 1n, far, await sign(id, spec.coin, r, far)));
       const past = await deadline(-1);
@@ -259,7 +263,7 @@ describe('DEX Budgets on a copy of Base: a pool anyone opens for a coin of their
     await failsWith(budgets.connect(executor).buy(id, junk.target, r, E18 / 10n, 1n, d, '0x'), /NotChecked/, budgets.interface);
     const asExecutor = ethers.Wallet.createRandom();
     await failsWith(budgets.connect(executor).buy(id, junk.target, r, E18 / 10n, 1n, d,
-      asExecutor.signingKey.sign(await budgets.checkDigest(id, junk.target, r, d)).serialized), /NotChecked/, budgets.interface);
+      asExecutor.signingKey.sign(await budgets.checkDigest(id, junk.target, r, false, d)).serialized), /NotChecked/, budgets.interface);
     assert.equal(await weth.balanceOf(user.address), 2n * E18, 'nothing left the user');
   });
 });
@@ -295,7 +299,7 @@ for (const c of V4) {
     });
     const signed = async (route) => {
       const d = BigInt((await ethers.provider.getBlock('latest')).timestamp + 300);
-      return [d, checker.signingKey.sign(await budgets.checkDigest(id, c.coin, route, d)).serialized];
+      return [d, checker.signingKey.sign(await budgets.checkDigest(id, c.coin, route, false, d)).serialized];
     };
 
     it('buys in the pool (WETH unwrapped for a native pool), nothing left in the contract, and sells back to WETH', async function () {
@@ -309,7 +313,8 @@ for (const c of V4) {
       assert.ok(got > 0n, 'coins in the hold');
       assert.equal(await ethers.provider.getBalance(budgets.target), 0n, 'no native left in the contract');
       assert.equal(await weth.balanceOf(budgets.target), 0n, 'no WETH left in the contract');
-      await (await budgets.connect(executor).sell(user.address, c.coin, r, got, 1n)).wait();
+      const ds = BigInt((await ethers.provider.getBlock('latest')).timestamp + 300);
+      await (await budgets.connect(executor).sell(user.address, c.coin, r, got, 1n, ds, checker.signingKey.sign(await budgets.checkDigest(id, c.coin, r, true, ds)).serialized)).wait();
       const back = (await weth.balanceOf(user.address)) - (userBefore - E18 / 100n);
       assert.ok(back > E18 / 100n * 9n / 10n, `most of it back in WETH (${back})`);
       assert.equal(await ethers.provider.getBalance(budgets.target), 0n);
@@ -347,7 +352,7 @@ describe('DEX Budgets on a copy of Base: a v4 pool that exists with nothing in i
     const cbBTC = '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf';
     const r = { venue: P.venueId('base', 'Uniswap v4'), fee: 100, tickSpacing: 1, native: true }; // initialised, empty
     const d = BigInt(now + 300);
-    const sig = checker.signingKey.sign(await budgets.checkDigest(id, cbBTC, r, d)).serialized;
+    const sig = checker.signingKey.sign(await budgets.checkDigest(id, cbBTC, r, false, d)).serialized;
     await failsWith(budgets.connect(executor).buy(id, cbBTC, r, E18 / 100n, 1n, d, sig), /ThinPool/, budgets.interface);
   });
 });

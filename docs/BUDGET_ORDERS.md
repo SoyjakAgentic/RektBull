@@ -548,7 +548,7 @@ impossible:
 |---|---|
 | Per trade, per rolling period (amount and count), total, at most 30 days; the market-cap ceiling on what was paid; the coins only to the user's hold; exits only to the user, never below cost less `maxLossBps` | The contract, as for launchpads |
 | Only a pool a pinned factory records for the coin and the quote asset (a v4 pool: one with no hook, initialised); every call built by the contract, never a pool or calldata a caller names | The contract (fixed at deployment) |
-| **A second key's signature on every buy:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, good for at most 15 minutes. A stolen executor key alone can't buy a coin the checks didn't pass | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
+| **A second key's signature on every buy and every sale:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, and whether it's a buy or a sale, good for at most 15 minutes. A stolen executor key alone can't buy a coin the checks didn't pass, or sell a position into a pool someone set up (on a launchpad the curve sets the price; on a DEX only the floor would). The position keeps its checker, so its sales still work after the budget is cancelled. The user's own withdrawal needs neither key | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
 | The pool's depth on the quote side, at its current price, at least the budget's `minLiquidity` (v4 and Slipstream pools that exist with nothing in them are refused) | The contract |
 | At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included | The contract |
 | Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the contract**: the page must say so |
@@ -562,8 +562,8 @@ so an age read from them isn't reliable; the checker's signature, the depth and 
 
 **Tests:** `contracts/test/dexBudgets.test.js`, on copies of all four chains (latest block): a buy and a sale in each
 venue's real pool (PEPE on Ethereum, ARB on Arbitrum, AERO on Base, CAKE on BNB Chain; VIRTUAL and PEPE in native v4
-pools, LINK in a WETH v4 pool); no buy without the checker's signature for that budget, coin and pool, before its
-deadline; a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
+pools, LINK in a WETH v4 pool); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
+deadline (a buy's signature never works for a sale, nor the reverse); a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
 a pool they opened through Uniswap v2's factory, refused without the checker.
 
