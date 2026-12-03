@@ -213,23 +213,25 @@ the stream is switched on. Each trade event gives:
     (`user_quote_amount_in`) to a position already open. A buy on PumpSwap
     never starts one.
 - **A coin counts as closed** once 99% of what was bought is sold: a win if
-  the position made money. A position still open after 7 days is dropped.
+  the position made money.
+- **Marked:** a position still open after 7 days, or on a coin RektBull stops
+  following (its PumpSwap pool didn't fit in the filter, or memory is full), is
+  closed at the last price RektBull saw for the coin, nothing if it saw none.
+  A wallet that never sells its losers doesn't look like a winner.
 - **Left out:**
   - a coin's creator trading it;
   - positions that started with a buy under 0.05 SOL;
   - buys within 2 seconds of a coin's creation (snipes, counted apart).
-- **Ranked:** wallets with at least 5 coins closed in the window and a profit,
-  by realised SOL. Each shows its return, coins and win rate, its best coin
-  and its share of the total, and when it was last active.
-- **Not ranked:** a wallet with over 500 trades in any day (a bot), or with
-  more snipes than counted coins.
+- **Windows, what a copier would have made, and badges:** see "Windows, copier
+  profit and badges" below.
 
 **Kept:**
-- Per wallet and UTC day, the sums in `wallet_pnl_daily`, written once a minute
-  by the worker that streams. These are public onchain facts, not tied to an
-  account, deleted after 35 days.
+- Per wallet and UTC hour (`wallet_pnl_hourly`, 2 days, for the 24-hour board)
+  and per wallet and UTC day (`wallet_pnl_daily`, 100 days), the sums, written
+  once a minute by the worker that streams. These are public onchain facts,
+  not tied to an account (`src/privacy/retention.js`).
 - Open positions stay in that worker's memory: at most 400,000, the least
-  recently traded dropped first. A restart starts them afresh, so sales of coins
+  recently traded marked first. A restart starts them afresh, so sales of coins
   bought before it aren't counted.
 
 **Follow** fills in the Wallet Tracker's form for the wallet, so the user gets
@@ -237,6 +239,51 @@ an alert within seconds of its next trade. Past profit says nothing sure about
 the next trade: copying a wallet buys after it, at a worse price, and some
 wallets trade to be copied. The card says so.
 
+
+## Windows, copier profit and badges (built 3 December 2026)
+
+The owner's plan of 3 December 2026 (with the defaults the owner didn't change:
+100 days of history, and the minimum coins below). Both chains, the same rules;
+`GET /v1/wallet-tracker/top?window=24h|7d|30d|90d&sort=copy|profit&chain=…`.
+
+- **Windows:** the last 24 hours (from the hourly sums: "hot right now", the
+  noisiest), 7, 30 and 90 days.
+- **To be ranked:** a profit, and at least 3 coins closed in 24 hours, 5 in 7
+  days, 10 in 30 days or 20 in 90 days (`RULES.min_coins`), so one lucky coin
+  can't top a board.
+- **What a copier would have made** (`copy_*` columns), the default order:
+  - the same money as the wallet, bought 3 seconds after its buy
+    (`RULES.copy_delay_s`) at the coin's price then: the last trade on the
+    coin by then, by anyone (the wallet's own, if nobody traded since), with
+    the same fees;
+  - sold in the same shares as the wallet sells (all of it when the wallet
+    closes), 3 seconds after each sale, the same way;
+  - worked out when the coin next trades after those 3 seconds, or, for a
+    closed position, after 2 minutes at the coin's last price
+    (`RULES.settle_s`);
+  - a marked position: what's still held, at the coin's last price.
+
+  So a wallet that wins by being first, and leaves copiers a worse price, ranks
+  low. `sort=profit` ranks by the wallet's own profit instead. The prices come
+  from the same stream: trades by anyone on the coin.
+- **Also left out:** an average hold (first buy to close) under 60 seconds
+  (`RULES.min_hold_s`): too fast to copy. That catches most MEV and
+  bundle-flipping bots. Rows from before this change have no hold time and
+  aren't judged on it.
+- **Shown with each wallet:** its own profit and return, a copier's profit and
+  return (over the coins worked out), coins and win rate, the profit factor
+  (what its winning coins made over what its losing ones lost), its average
+  hold, how many coins were marked, its best coin and that coin's share.
+- **Badges:**
+  - "Consistent": on the 7-, 30- and 90-day boards at once (the same order);
+  - "One big win": one coin made over 50% of its profit.
+- **Not yet caught,** and the rules say so: wallets a coin's creator funded
+  (bundles), and wash trading between someone's own wallets. Both need a
+  wallet's funding history, which the stream doesn't give.
+
+Tests: `test/walletRankings.test.js` (the copier's prices, marked positions,
+the hold rule, a rebuy while a copier settles, the hourly and daily sums, each
+window's minimum, the badges, the sort, retention at 2 and 100 days).
 
 ## Top wallets on four.meme (BNB Chain, built 25 November 2026)
 
@@ -266,14 +313,14 @@ Solana and BNB Chain; `GET /v1/wallet-tracker/top?chain=bsc`.
   - BNB Chain is streamed for this even before the Meme Router is deployed.
   - 0 switches it off.
 - **The same rules otherwise:**
-  - realised profit only;
+  - profit from what was sold (and what's marked after 7 days);
   - the coin's creator left out;
   - a first buy under 0.01 BNB left out (about the 0.05 SOL Solana uses);
   - buys within 2 seconds of a coin's creation counted apart as snipes;
-  - 5 coins closed to be ranked;
-  - bots and snipers left out.
+  - the same windows, minimums, copier's prices, marks and badges;
+  - bots, snipers and too-fast wallets left out.
 - **Kept:** in BNB, as gwei (nine decimals, like lamports), in the same
-  `wallet_pnl_daily` table with `chain = 'bsc'`. Positions are held in the
+  `wallet_pnl_daily` and `wallet_pnl_hourly` tables with `chain = 'bsc'`. Positions are held in the
   trade service's memory, as Solana's are in the worker's.
 - **Events in order:** the stream's events are handled one at a time, in the
   order the chain pushed them, so a coin's sale is never counted before its
