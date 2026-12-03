@@ -88,6 +88,8 @@ async function main() {
       await require('./hyperliquid/copy').tick(); // copy trading: read followed traders, queue their copies (does nothing unless HL_COPY_ENABLED)
       await require('./hyperliquid/auto').tick(); // automatic perps orders (does nothing unless HL_AUTO_ENABLED)
       await require('./aster/auto').tick(); // automatic Aster orders, copies included (does nothing unless ASTER_AUTO_ENABLED)
+      await require('./polymarket/auto').placePending(); // the AI's automatic Polymarket entries the worker planned (only this service holds the key)
+      await require('./polymarket/copy').tick(); // Polymarket traders followed: their trades, alerts and automatic copies (off until POLYMARKET_COPY_ENABLED)
     }), env.tradeTickMs);
     // Referral cash withdrawals: confirm, then send (does nothing until a payout key is set). A job of their own, so a
     // trade tick that fails never holds payouts up (final review, FR-B5).

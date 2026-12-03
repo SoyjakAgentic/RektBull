@@ -25,6 +25,7 @@ Sources: Polymarket's docs (docs.polymarket.com, read 16 and 17 November
 | Fees | trading/fees |
 | Session keys | trading/session-keys |
 | Geoblocking | api-reference/geoblock |
+| Trades, positions, leaderboard (Data API v2; v1 retired 2 November 2026) | api-reference/data-api/overview, migrate/data-api-v1-to-v2, data-api.polymarket.com/v2/openapi.json (read 3 December 2026) |
 
 ## What a user does
 
@@ -90,7 +91,9 @@ this is a **second builder profile** with its own code
 (`POLYMARKET_AI_BUILDER_CODE`, `src/polymarket/builders.js`):
 
 - **Used on:** orders prepared from an approved AI proposal (they name it,
-  `rule_id`), and every automatic entry. Never on orders users make themselves.
+  `rule_id`), every automatic entry, and every automatic copy of a followed
+  trader, buys and sales ("Copy trading" below). Never on orders users make
+  themselves, one-tap copies included.
 - **Its rates:** Polymarket's highest by default, **1%** of what fills when the
   order takes liquidity and **0.5%** when it rests in the book
   (`POLYMARKET_AI_BUILDER_TAKER_FEE_BPS`, `…_MAKER_FEE_BPS`; they must match
@@ -165,17 +168,23 @@ on the server, and "Place automated Polymarket entries" in the admin panel.
   credentials (L1 ClobAuth), held in memory only. No user key or user
   credential reaches the server.
 
-**What it places**, from the AI's researched forecasts (docs/AI_PROPOSALS.md):
+**What it places**, from the AI's researched forecasts (docs/AI_PROPOSALS.md), unless the user turned the AI's
+entries off (`ai_entries`, set when turning it on and changed any time on the page; a user can use the key for
+copying only). Copies are described under "Copy trading" below.
 
-- **Only buys.** It never sells; positions are held to resolution or sold by
-  the user on the page.
+- **Who places them.** The worker researches a forecast and writes its plan on the forecast (`auto_plan`); the trade
+  service, the only service that holds RektBull's key, places it on its next tick (`auto.placePending`), each plan
+  once, and drops a plan over an hour old.
+- **Only buys.** The AI's entries are never sold for the user; positions are held to resolution or sold by the user
+  on the page.
 - **When:** medium or high confidence, and the AI's probability beats the price
   by `auto_edge_pct` points (10 by default, stricter than proposals' 8).
 - **How:** a fill-and-kill order at no worse than the forecast's price limit
   (the AI's probability minus the edge) and within 3% of the best ask. If the
   price has moved past the limit, nothing is sent.
 - **Size:** the user's per-order limit, cut to what's left of their 24-hour
-  limit; never under `auto_min_order_usd` ($25). One entry per forecast per user.
+  limit (the AI's entries and copied buys together); never under `auto_min_order_usd` ($25). One entry per forecast
+  per user.
 - **Before each order:** the key is active, before the user's stop date and an
   hour inside Polymarket's term, the user has AI credits for the fee, and the
   user's last-seen country isn't on Polymarket's region list.
@@ -209,6 +218,65 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
   wrapped (ERC-7739) and in the session envelope, is accepted.
 - `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
 
+## Copy trading
+
+The owner approved this on 3 December 2026, widening the Session Key exception (CLAUDE.md) to copy trading,
+including sales to follow a trader's exits. Code: `src/polymarket/copy.js`, routes `/v1/polymarket/copy…`, the page's
+"Copy traders" card. Following (and one-tap copies) starts **off** (`POLYMARKET_COPY_ENABLED`); automatic copies also
+need automatic trading (above).
+
+**Finding traders.** The card shows Polymarket's own leaderboard (GET `/v2/leaderboard`, day, week, month or all
+time; the finite windows count the change in marked holdings net of deposits, all time counts realized profit
+only) and any wallet's results on it, open positions and trades from the last 7 days. RektBull doesn't vet traders:
+any wallet can be followed, and the page says past results don't predict future ones.
+
+**Following.** A user follows up to 10 traders by their Polymarket wallet (or a polymarket.com/profile link with it).
+Only what a trader does after the follow counts. Each follow has the user's settings: the amount of each copy (at
+least $5), how many cents past the trader's price a copy may pay (0 to 20, 3 by default; for a sale, how far under),
+the smallest trader buy worth copying ($20), how soon a market may close (24 hours), alerts, automatic copies, and
+whether to follow sales.
+
+**Reading.** The trade service reads each followed trader's trades (GET `/v2/trades?user=…&taker_only=false`, so a
+trader's resting orders count too) every `POLYMARKET_COPY_POLL_MS` (15 seconds), at most
+`POLYMARKET_COPY_MAX_LEADERS` (200) traders, from where it left off less two minutes (a trade Polymarket indexes late
+is still caught). One transaction's fills in one outcome and side make one signal (`polymarket_copy_signals`, public
+facts, deleted after 35 days). A failed read is never taken as anything.
+
+**Alerts and one-tap copies.** Each signal goes to the user's alert channels (Telegram, email, push), linking to the
+page. There, any signal from the last 24 hours can be copied with a tap: an order the user's own wallet signs and
+the browser sends, like any other on the page (`POST /v1/polymarket/copy/signals/:id/order`), with the main builder
+code. A buy is refused if it would pay more than the trader's price plus the user's limit; a sale (of shares the user
+chooses) if it would sell for less than the trader's price minus it. A buy passes the region and pause checks; a sale
+never waits.
+
+**Automatic copies**, through the user's Session Key:
+
+- **A buy** when the trader buys at least the user's minimum: fill-and-kill, the follow's amount cut to the key's
+  per-order limit and what's left of its 24-hour limit (shared with the AI's entries), at least $5, at no more than
+  the trader's price plus the user's limit. Not chased: if the book has moved past it, nothing is sent. Not in a
+  market closing within the user's minimum hours.
+- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
+  in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
+  what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
+  the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
+  user holds, and the money stays in their Polymarket wallet.
+- **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a
+  buy, the region check (as for the AI's entries) and no pause. A sale is never stopped by a pause or the region.
+- **Not copied:** a trade read more than `POLYMARKET_COPY_MAX_AGE_S` (5 minutes) after it happened, or made before
+  the follow. If the key has ended, the follow's automatic copies are turned off and the user is told.
+- **The fee:** the AI builder code on every automatic copy, buys and sales (1% when it takes liquidity, which a
+  fill-and-kill order always does), charged by Polymarket on fills only and rebated in Points like other fills. No
+  AI credits. One-tap copies carry the main code (0.1%).
+- **Records:** `polymarket_copy_orders`, each with its reason when nothing was sent. The order's hash is kept before
+  it's sent, so its fills are matched to the account (`polymarket/fills.js`).
+
+**What Polymarket enforces, and what RektBull does:** Polymarket enforces only that the key can trade and never
+withdraw. Which trades are copied, the limits, the stop date and the region are RektBull's trade service's rules,
+not onchain, and the page says so; the most a user can lose is what's in their Polymarket wallet.
+
+**Stopping** a follow is never blocked; what copying bought stays in the wallet. The admin panel's
+`predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
+
 ## What to check on the first real trade
 
 - **`POLY_ADDRESS` on L2 requests is the owner's own address.** The docs'
@@ -226,10 +294,15 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
 | `POLYMARKET_BUILDER_API_KEY`, `…_SECRET`, `…_PASSPHRASE` | RektBull's Builder API key for the relayer (Secret Manager) |
 | `POLYMARKET_AI_BUILDER_CODE`, `POLYMARKET_AI_BUILDER_TAKER_FEE_BPS`, `…_MAKER_FEE_BPS` | The AI builder profile's code and rates (100 and 50 by default), for orders from the AI |
 | `POLYMARKET_AUTO_ENABLED` | Automatic trading through Session Keys (also switched on in the admin panel) |
-| `POLYMARKET_SESSION_ADDRESS`, `KMS_POLYMARKET_SESSION_KEY_VERSION` | RektBull's Session Key: its public address, and its KMS key |
+| `POLYMARKET_SESSION_ADDRESS`, `KMS_POLYMARKET_SESSION_KEY_VERSION` | RektBull's Session Key: its public address, and its KMS key (trade service only) |
+| `POLYMARKET_COPY_ENABLED` | Following traders, their alerts and one-tap copies; automatic copies also need automatic trading |
+| `POLYMARKET_COPY_POLL_MS`, `POLYMARKET_COPY_MAX_LEADERS`, `POLYMARKET_COPY_MAX_AGE_S` | How often each trader is read (15,000), how many at most (200), and how late a trade may be read and still be copied automatically (300 seconds) |
 
 ## Tests
 
+- `test/polymarketCopy.test.js`: following, reading a trader's trades into signals, one-tap copies with their
+  price bounds, automatic copies (buys within the limits and the price limit, sales of only what copying bought, in
+  proportion), the fee code, and the AI's entries planned by the worker and placed by the trade service.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.

@@ -97,8 +97,44 @@
       <p id="ai-msg" class="msg"></p>
     </section>
 
+    <section class="card" id="copy-card">
+      <h2>Copy traders</h2>
+      <p id="copy-about" class="small"></p>
+      <div id="copy-off" class="msg bad" hidden></div>
+      <div id="copy-form" hidden>
+        <div class="row small">
+          <label class="inline">Trader's wallet or profile link <input id="cp-leader" placeholder="0x… or polymarket.com/profile/0x…" size="44" autocomplete="off" spellcheck="false"></label>
+          <label class="inline">Name <input id="cp-label" maxlength="40" size="12"></label>
+        </div>
+        <div class="row small">
+          <label class="inline">Each copy $<input type="number" id="cp-usd" min="5" step="1" value="25" size="6"></label>
+          <label class="inline">At most <input type="number" id="cp-over" min="0" max="20" step="0.5" value="3" size="4">¢ past their price</label>
+          <label class="inline">Skip their buys under $<input type="number" id="cp-min-leader" min="0" step="1" value="20" size="6"></label>
+          <label class="inline">Skip markets closing within <input type="number" id="cp-hours" min="0" max="720" step="1" value="24" size="4"> hours</label>
+        </div>
+        <div class="row small">
+          <label class="inline"><input type="checkbox" id="cp-alerts" checked> Alert me on each trade</label>
+          <label class="inline"><input type="checkbox" id="cp-auto"> Copy automatically (uses your automatic-trading key below)</label>
+          <label class="inline"><input type="checkbox" id="cp-sells" checked> Follow their sales</label>
+        </div>
+        <dl id="copy-disclosures" class="small disclosures" hidden></dl>
+        <div class="row"><button id="cp-follow" class="primary">Follow</button><button id="cp-look">Look them up first</button></div>
+        <div id="cp-trader" class="small"></div>
+      </div>
+      <div id="copy-follows" class="stack"></div>
+      <h3>Their latest trades</h3>
+      <div class="tablewrap"><table class="rank"><thead><tr><th>When</th><th>Trader</th><th>Trade</th><th class="num">Price</th><th class="num">Size</th><th></th></tr></thead><tbody id="copy-signals"></tbody></table></div>
+      <div id="copy-plan" class="plan" hidden></div>
+      <div class="tablewrap" id="copy-orders-wrap" hidden><h3>Automatic copies</h3><table class="rank"><thead><tr><th>When</th><th>Trade</th><th class="num">Limit</th><th class="num">Filled</th><th>Status</th></tr></thead><tbody id="copy-orders"></tbody></table></div>
+      <h3>Polymarket's leaderboard</h3>
+      <div class="row small"><label class="inline">Over <select id="cp-period"><option value="day">a day</option><option value="week" selected>a week</option><option value="month">a month</option><option value="all">all time</option></select></label></div>
+      <div class="tablewrap"><table class="rank"><thead><tr><th class="num">#</th><th>Trader</th><th class="num">Profit</th><th></th></tr></thead><tbody id="copy-leaders"></tbody></table></div>
+      <p id="copy-leaders-note" class="small muted"></p>
+      <p id="copy-msg" class="msg"></p>
+    </section>
+
     <section class="card" id="auto-card">
-      <h2>Automatic AI trading <span class="tag">Safety Pro</span></h2>
+      <h2>Automatic trading: the AI's entries and copies <span class="tag">Safety Pro</span></h2>
       <p id="auto-about" class="small"></p>
       <div id="auto-session" class="small"></div>
       <div id="auto-setup" hidden>
@@ -109,10 +145,11 @@
           <label class="inline">At most $<input type="number" id="auto-max-day" min="25" step="1" value="100" size="6"> in 24 hours</label>
           <label class="inline">Stop after <input type="number" id="auto-days" min="1" max="179" step="1" value="30" size="4"> days</label>
         </div>
+        <label class="inline small"><input type="checkbox" id="auto-ai" checked> Let it place the AI's entries too (untick to use it only for copying traders)</label>
         <label class="inline small"><input type="checkbox" id="auto-accept"> I have read the above, including that these limits are kept by RektBull's servers and not onchain, and that the key lasts 180 days on Polymarket unless I end it.</label>
         <div class="row"><button id="auto-start" class="primary">Sign the authorization</button></div>
       </div>
-      <div class="row"><button id="auto-stop" class="danger" hidden>Stop and end the key</button></div>
+      <div class="row"><label class="inline small" id="auto-ai-live-wrap" hidden><input type="checkbox" id="auto-ai-live"> The AI's entries</label><button id="auto-stop" class="danger" hidden>Stop and end the key</button></div>
       <div class="tablewrap" id="auto-orders-wrap" hidden><table class="rank"><thead><tr><th>When</th><th>Market</th><th>Buy</th><th class="num">Asked</th><th class="num">Filled</th><th class="num">Fee</th><th>Status</th></tr></thead><tbody id="auto-orders"></tbody></table></div>
       <p id="auto-msg" class="msg"></p>
     </section>
@@ -136,5 +173,6 @@
   <script src="/predictions.js"></script>
   <script src="/predictions-ai.js"></script>
   <script src="/predictions-auto.js"></script>
+  <script src="/predictions-copy.js"></script>
 </body>
 </html>

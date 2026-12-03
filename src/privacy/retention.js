@@ -14,6 +14,7 @@ const RULES = [
   ['risk monitor alerts, after a year', `DELETE FROM monitor_alerts WHERE created_at < now() - interval '1 year'`],
   ['trades read from the chain for followed wallets (public facts, not tied to an account), after 35 days', `DELETE FROM wallet_trades WHERE seen_at < now() - interval '35 days'`],
   ['wallets\' daily realised profit on pump.fun (public facts, not tied to an account), after 35 days', `DELETE FROM wallet_pnl_daily WHERE day < current_date - 35`],
+  ['Polymarket trades of followed traders (public facts, not tied to an account), after 35 days', `DELETE FROM polymarket_copy_signals WHERE created_at < now() - interval '35 days'`],
   ['newsletter sign-ups never confirmed, after 7 days', `DELETE FROM newsletter_subscribers WHERE confirmed_at IS NULL AND created_at < now() - interval '7 days'`],
   ['revoked or expired extension links, after 30 days', `DELETE FROM extension_tokens WHERE COALESCE(revoked_at, expires_at) < now() - interval '30 days'`],
 ];
