@@ -238,7 +238,7 @@ break-it tests:
 - **the coins:**
   - mints with a mint or freeze authority are refused;
   - five dangerous Token-2022 extensions are refused;
-  - wrapped SOL is never the coin.
+  - wrapped SOL, USDC and USDT are never the coin.
 - **only buys on the two venues:**
   - a PumpSwap sale, Jupiter and any other program are refused.
 - **who:**

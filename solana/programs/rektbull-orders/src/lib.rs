@@ -1076,7 +1076,9 @@ fn buy<'info>(
     require!(total <= b.total_max, OrderError::OverTotal);
     let slot = window_slot(&b.recent, now, b.period_secs, b.max_buys, b.period_max, amount_in).map_err(Error::from)?;
     let output_mint = a.output_mint.key();
-    require!(output_mint != WSOL_MINT, OrderError::BadFill);
+    // Never a base asset (wrapped SOL, USDC, USDT): a budget buys coins, and a base asset's sale would be charged on
+    // the wrong side.
+    require!(!is_base(&output_mint), OrderError::BadFill);
     let supply = mint_allowed(&a.output_mint.to_account_info())?;
     // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
     // pool anyone opened for a coin of their own (third AI audit, I-1). PumpSwap's swaps take the pool first.

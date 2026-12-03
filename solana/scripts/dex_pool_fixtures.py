@@ -13,6 +13,7 @@ import base64, hashlib, json, os, sys, time, urllib.error, urllib.request
 
 RPC = sys.argv[1] if len(sys.argv) > 1 else 'https://api.mainnet-beta.solana.com'
 WSOL = 'So11111111111111111111111111111111111111112'
+BASES = {'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'}  # USDC, USDT
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'programs', 'rektbull-orders', 'tests', 'dex_pools.json')
 B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 
@@ -95,7 +96,7 @@ def find(name, program, swaps, ma, mb, va, vb, curve):
                     coin, wsol_vault = b, key(va)
                 else:
                     continue
-                if wsol_vault not in accs: continue
+                if wsol_vault not in accs or coin in BASES: continue  # a coin, not USDC or USDT
                 print(f'{name}: pool {accs[at]}, coin {coin}, wrapped-SOL vault {wsol_vault} (from {s["signature"][:16]}…)')
                 return {'venue': program, 'pool': accs[at], 'owner': pool['owner'], 'data': base64.b64encode(p).decode(), 'coin': coin, 'wsol_vault': wsol_vault,
                         'swap_id': list(next(sid for sid, i in swaps if data.startswith(sid))), 'pool_index': at, 'transaction': s['signature']}

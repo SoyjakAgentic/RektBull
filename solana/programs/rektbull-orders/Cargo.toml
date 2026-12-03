@@ -30,7 +30,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 
 [dev-dependencies]
 # The break-it tests (tests/orders.rs) run the compiled program on LiteSVM, an in-process Solana chain.
-litesvm = "=0.17.0"
+# precompiles: Solana's Ed25519 program, which checks the budget checker's signature before dex_buy and dex_sell (tests/dex.rs).
+litesvm = { version = "=0.17.0", features = ["precompiles"] }
 solana-address = "~2.7.0"
 solana-account = "4.3"
 solana-clock = "~3.2.0"
@@ -69,3 +70,4 @@ solana-vote-program = "~4.3.2"
 solana-zk-elgamal-proof-program = "~4.3.2"
 solana-zk-token-proof-program = "~4.3.2"
 solana-fee = "~4.3.2"
+agave-precompiles = { version = "~4.3.2", features = ["agave-unstable-api"] }
