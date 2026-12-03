@@ -616,6 +616,166 @@ pub fn mint_allowed(info: &AccountInfo) -> Result<u64> {
     Ok(m.base.supply)
 }
 
+// ── DEX pools and launchpads beyond pump.fun (docs/BUDGET_ORDERS.md, "Solana DEX pools") ──
+
+pub const RAYDIUM_AMM: Pubkey = pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+pub const RAYDIUM_CPMM: Pubkey = pubkey!("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+pub const RAYDIUM_CLMM: Pubkey = pubkey!("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
+pub const RAYDIUM_LAUNCHLAB: Pubkey = pubkey!("LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj");
+pub const ORCA_WHIRLPOOL: Pubkey = pubkey!("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+pub const METEORA_DLMM: Pubkey = pubkey!("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
+pub const METEORA_DAMM_V2: Pubkey = pubkey!("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
+pub const METEORA_DBC: Pubkey = pubkey!("dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN");
+
+/// A DEX or launchpad a budget may trade on with its checker's signature (dex_buy, dex_sell): its program, its
+/// single-pool swap instructions (never a multi-hop route, never anything else: transit signs the call) and where each
+/// takes the pool, and where its pool account records the pool's two coins and its two vaults. Every layout was read
+/// from live pools on 3 December 2026 (docs/BUDGET_ORDERS.md).
+pub struct DexVenue {
+    pub program: Pubkey,
+    /// (the instruction's id: Anchor's 8 bytes, or Raydium AMM v4's 1-byte tag; where the pool is in its accounts)
+    pub swaps: &'static [(&'static [u8], usize)],
+    /// The pool account's first bytes (its Anchor discriminator; none for Raydium AMM v4, whose pools are told by size).
+    pub pool_disc: &'static [u8],
+    /// The pool account's exact size, or 0 when only its discriminator tells it.
+    pub pool_len: usize,
+    pub mint_a: usize,
+    /// None on Meteora DBC: its pools don't record the quote coin; the quote vault's own mint is checked instead.
+    pub mint_b: Option<usize>,
+    pub vault_a: usize,
+    pub vault_b: usize,
+    /// A launchpad's curve (LaunchLab, DBC): the coin is the base (a), wrapped SOL the quote (b), and the curve sets
+    /// the price, so there's no minimum depth.
+    pub curve: bool,
+}
+
+const POOL_STATE: &[u8] = &[247, 237, 227, 245, 215, 195, 222, 70]; // Raydium's "account:PoolState" (CPMM, CLMM, LaunchLab)
+const SWAP: &[u8] = &[248, 198, 158, 145, 225, 117, 135, 200];
+const SWAP_V2: &[u8] = &[43, 4, 237, 11, 26, 201, 30, 98];
+const SWAP2: &[u8] = &[65, 75, 63, 76, 235, 91, 91, 136];
+
+pub const DEX_VENUES: [DexVenue; 8] = [
+    // Raydium AMM v4: swap_base_in (9), swap_base_out (11) and their v2 forms (16, 17); the pool (AmmInfo) second.
+    DexVenue { program: RAYDIUM_AMM, swaps: &[(&[9], 1), (&[11], 1), (&[16], 1), (&[17], 1)], pool_disc: &[], pool_len: 752,
+        mint_a: 400, mint_b: Some(432), vault_a: 336, vault_b: 368, curve: false },
+    // Raydium CPMM: swap_base_input, swap_base_output; the pool fourth.
+    DexVenue { program: RAYDIUM_CPMM, swaps: &[(&[143, 190, 90, 218, 196, 30, 51, 222], 3), (&[55, 217, 98, 86, 163, 74, 180, 173], 3)],
+        pool_disc: POOL_STATE, pool_len: 0, mint_a: 168, mint_b: Some(200), vault_a: 72, vault_b: 104, curve: false },
+    // Raydium CLMM: swap, swap_v2; the pool third.
+    DexVenue { program: RAYDIUM_CLMM, swaps: &[(SWAP, 2), (SWAP_V2, 2)], pool_disc: POOL_STATE, pool_len: 0,
+        mint_a: 73, mint_b: Some(105), vault_a: 137, vault_b: 169, curve: false },
+    // Raydium LaunchLab (bonk.fun and the other launchpads on it): buy_exact_in, buy_exact_out, sell_exact_in,
+    // sell_exact_out; the pool fifth.
+    DexVenue { program: RAYDIUM_LAUNCHLAB, swaps: &[
+            (&[250, 234, 13, 123, 213, 156, 19, 236], 4), (&[24, 211, 116, 40, 105, 3, 153, 56], 4),
+            (&[149, 39, 222, 155, 211, 124, 152, 26], 4), (&[95, 200, 71, 34, 8, 9, 11, 166], 4)],
+        pool_disc: POOL_STATE, pool_len: 0, mint_a: 205, mint_b: Some(237), vault_a: 269, vault_b: 301, curve: true },
+    // Orca Whirlpools: swap (the pool third), swap_v2 (fifth). Not two_hop_swap.
+    DexVenue { program: ORCA_WHIRLPOOL, swaps: &[(SWAP, 2), (SWAP_V2, 4)], pool_disc: &[63, 149, 209, 12, 225, 128, 99, 9], pool_len: 0,
+        mint_a: 101, mint_b: Some(181), vault_a: 133, vault_b: 213, curve: false },
+    // Meteora DLMM: swap, swap2, swap_exact_out(2), swap_with_price_impact(2); the pair first.
+    DexVenue { program: METEORA_DLMM, swaps: &[
+            (SWAP, 0), (SWAP2, 0), (&[250, 73, 101, 33, 38, 207, 75, 184], 0), (&[43, 215, 247, 132, 137, 60, 243, 81], 0),
+            (&[56, 173, 230, 208, 173, 228, 156, 205], 0), (&[74, 98, 192, 214, 177, 51, 75, 51], 0)],
+        pool_disc: &[33, 11, 49, 98, 181, 101, 177, 13], pool_len: 0, mint_a: 88, mint_b: Some(120), vault_a: 152, vault_b: 184, curve: false },
+    // Meteora DAMM v2: swap, swap2; the pool second.
+    DexVenue { program: METEORA_DAMM_V2, swaps: &[(SWAP, 1), (SWAP2, 1)], pool_disc: &[241, 154, 109, 4, 17, 177, 109, 188], pool_len: 0,
+        mint_a: 168, mint_b: Some(200), vault_a: 232, vault_b: 264, curve: false },
+    // Meteora Dynamic Bonding Curve: swap, swap2; the pool third. Its pool records the base coin and both vaults.
+    DexVenue { program: METEORA_DBC, swaps: &[(SWAP, 2), (SWAP2, 2)], pool_disc: &[213, 224, 5, 209, 98, 69, 119, 92], pool_len: 0,
+        mint_a: 136, mint_b: None, vault_a: 168, vault_b: 200, curve: true },
+];
+
+/// The DEX venue `program` is and, when `data` is one of its single-pool swaps, where that swap takes the pool.
+pub fn dex_venue(program: &Pubkey, data: &[u8]) -> Option<(&'static DexVenue, usize)> {
+    let v = DEX_VENUES.iter().find(|v| v.program == *program)?;
+    let (_, at) = v.swaps.iter().find(|(id, _)| !id.is_empty() && data.starts_with(id))?;
+    Some((v, *at))
+}
+
+/// Checks that `pool` is a pool of venue `v` between `coin` and wrapped SOL (on a launchpad: the coin as its base),
+/// and returns how much wrapped SOL its vault holds (the pool's depth on the quote side). The vault must be one of the
+/// swap's accounts, a token account of wrapped SOL; the venue itself checks that the vaults it's given are the pool's.
+pub fn dex_pool(v: &DexVenue, pool: &AccountInfo, coin: &Pubkey, swap_accounts: &[AccountInfo]) -> Result<u64> {
+    require_keys_eq!(*pool.owner, v.program, OrderError::PoolNotAllowed);
+    let d = pool.try_borrow_data()?;
+    let end = v.mint_a.max(v.mint_b.unwrap_or(0)).max(v.vault_a).max(v.vault_b) + 32;
+    require!(d.len() >= end && d.starts_with(v.pool_disc) && (v.pool_len == 0 || d.len() == v.pool_len), OrderError::PoolNotAllowed);
+    let at = |o: usize| Pubkey::new_from_array(d[o..o + 32].try_into().unwrap());
+    let (a, b) = (at(v.mint_a), v.mint_b.map(at));
+    require!(*coin != WSOL_MINT, OrderError::PoolNotAllowed);
+    let wsol_vault = if a == *coin && b.is_none_or(|b| b == WSOL_MINT) {
+        at(v.vault_b)
+    } else if !v.curve && a == WSOL_MINT && b == Some(*coin) {
+        at(v.vault_a)
+    } else {
+        return err!(OrderError::PoolNotAllowed);
+    };
+    let vault = swap_accounts.iter().find(|x| *x.key == wsol_vault).ok_or(OrderError::PoolNotAllowed)?;
+    require!(*vault.owner == anchor_spl::token::ID || *vault.owner == anchor_spl::token_2022::ID, OrderError::PoolNotAllowed);
+    let vd = vault.try_borrow_data()?;
+    let acc = StateWithExtensions::<SplAccount>::unpack(&vd).map_err(|_| OrderError::PoolNotAllowed)?;
+    require_keys_eq!(acc.base.mint, WSOL_MINT, OrderError::PoolNotAllowed);
+    Ok(acc.base.amount)
+}
+
+/// Solana's Ed25519 signature-check program (a precompile).
+pub const ED25519_PROGRAM: Pubkey = pubkey!("Ed25519SigVerify111111111111111111111111111");
+/// The longest a checker's signature may be good for: 15 minutes.
+pub const MAX_CHECK_TTL: i64 = 900;
+/// What the checker signs starts with this, so a signature for anything else is never one.
+pub const CHECK_DOMAIN: &[u8; 16] = b"RektBull check 1";
+pub const CHECK_LEN: usize = 16 + 32 * 5 + 1 + 8 * 4;
+
+/// What the budget's checker signs for one trade (Ed25519): this program, the budget (a buy) or the position (a sale),
+/// the coin, the venue, the pool, the side, the amount, the least out, `seq` (the budget's total so far for a buy, the
+/// position's coins for a sale: it changes with each trade, so a signature works once) and its deadline.
+#[allow(clippy::too_many_arguments)]
+pub fn check_message(target: &Pubkey, coin: &Pubkey, venue: &Pubkey, pool: &Pubkey, sell: bool, amount: u64, min_out: u64, seq: u64, deadline: i64) -> [u8; CHECK_LEN] {
+    let mut m = [0u8; CHECK_LEN];
+    let mut o = 0;
+    let mut put = |b: &[u8]| {
+        m[o..o + b.len()].copy_from_slice(b);
+        o += b.len();
+    };
+    put(CHECK_DOMAIN);
+    put(crate::ID.as_ref());
+    put(target.as_ref());
+    put(coin.as_ref());
+    put(venue.as_ref());
+    put(pool.as_ref());
+    put(&[sell as u8]);
+    put(&amount.to_le_bytes());
+    put(&min_out.to_le_bytes());
+    put(&seq.to_le_bytes());
+    put(&deadline.to_le_bytes());
+    m
+}
+
+/// The checker's signature on `msg`: the instruction just before this one must be Solana's Ed25519 program checking
+/// exactly one signature, by `checker`, of exactly `msg`, everything inside that instruction itself (so its offsets
+/// can't point at another instruction's data). Solana runs that check before any program does: a transaction whose
+/// signature doesn't verify never runs. The deadline must not have passed and be at most MAX_CHECK_TTL away.
+pub fn verify_check(instructions: &AccountInfo, checker: &Pubkey, msg: &[u8], deadline: i64, now: i64) -> Result<()> {
+    use anchor_lang::solana_program::sysvar::instructions as ixs;
+    require!(*checker != Pubkey::default(), OrderError::NotChecked);
+    require!(now <= deadline && deadline <= now + MAX_CHECK_TTL, OrderError::NotChecked);
+    require_keys_eq!(*instructions.key, ixs::ID, OrderError::NotChecked);
+    let current = ixs::load_current_index_checked(instructions)?;
+    require!(current > 0, OrderError::NotChecked);
+    let ix = ixs::load_instruction_at_checked(current as usize - 1, instructions)?;
+    require_keys_eq!(ix.program_id, ED25519_PROGRAM, OrderError::NotChecked);
+    let d = &ix.data;
+    require!(d.len() >= 16 && d[0] == 1, OrderError::NotChecked);
+    let f = |i: usize| u16::from_le_bytes([d[2 + 2 * i], d[3 + 2 * i]]);
+    let (sig_at, sig_ix, key_at, key_ix, msg_at, msg_len, msg_ix) = (f(0) as usize, f(1), f(2) as usize, f(3), f(4) as usize, f(5) as usize, f(6));
+    require!(sig_ix == u16::MAX && key_ix == u16::MAX && msg_ix == u16::MAX, OrderError::NotChecked);
+    require!(d.get(sig_at..sig_at + 64).is_some(), OrderError::NotChecked);
+    require!(d.get(key_at..key_at + 32) == Some(checker.as_ref()), OrderError::NotChecked);
+    require!(msg_len == msg.len() && d.get(msg_at..msg_at + msg_len) == Some(msg), OrderError::NotChecked);
+    Ok(())
+}
+
 #[program]
 pub mod rektbull_orders {
     use super::*;
@@ -710,6 +870,9 @@ pub mod rektbull_orders {
         require!(p.max_mcap_lamports > 0, OrderError::NoMinimum);
         require!(p.valid_until > now && p.valid_until <= now + MAX_TERM, OrderError::BadOrder);
         require!(p.max_loss_bps <= 10_000, OrderError::BadOrder);
+        // The checker is a second key: never the executor's (a stolen executor key alone must not pass the checks) nor
+        // the owner's (the owner never signs a trade: second AI audit, L-1).
+        require!(p.checker == Pubkey::default() || (p.checker != p.executor && p.checker != ctx.accounts.owner.key()), OrderError::BadOrder);
 
         let b = &mut ctx.accounts.budget;
         b.owner = ctx.accounts.owner.key();
@@ -726,10 +889,12 @@ pub mod rektbull_orders {
         b.recent = [BuyMark::default(); MAX_BUYS];
         b.nonce = nonce;
         b.bump = ctx.bumps.budget;
+        b.checker = p.checker;
+        b.min_liquidity = p.min_liquidity;
         emit!(BudgetPlaced {
             budget: b.key(), owner: b.owner, executor: b.executor, per_trade_max: b.per_trade_max, period_max: b.period_max,
             period_secs: b.period_secs, max_buys: b.max_buys, total_max: b.total_max, max_mcap_lamports: b.max_mcap_lamports, valid_until: b.valid_until,
-            max_loss_bps: b.max_loss_bps,
+            max_loss_bps: b.max_loss_bps, checker: b.checker, min_liquidity: b.min_liquidity,
         });
         Ok(())
     }
@@ -756,85 +921,37 @@ pub mod rektbull_orders {
         unwrap_in: bool,
         venue_data: Vec<u8>,
     ) -> Result<()> {
-        let now = Clock::get()?.unix_timestamp;
         let a = &ctx.accounts;
-        let b = &a.budget;
-        require!(now <= b.valid_until, OrderError::Expired);
-        require!(amount_in > 0 && amount_in <= b.per_trade_max, OrderError::OverTrade);
-        require!(min_out > 0, OrderError::NoMinimum);
-        let total = b.total_used.checked_add(amount_in).ok_or(OrderError::Math)?;
-        require!(total <= b.total_max, OrderError::OverTotal);
-        let slot = window_slot(&b.recent, now, b.period_secs, b.max_buys, b.period_max, amount_in).map_err(Error::from)?;
         require!(BUDGET_VENUES.contains(a.venue.key), OrderError::VenueNotAllowed);
         require!(is_buy(a.venue.key, &venue_data), OrderError::VenueNotAllowed);
-        let output_mint = a.output_mint.key();
-        require!(output_mint != WSOL_MINT, OrderError::BadFill);
-        let supply = mint_allowed(&a.output_mint.to_account_info())?;
-        // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
-        // pool anyone opened for a coin of their own (third AI audit, I-1). PumpSwap's swaps take the pool first.
-        // (pump.fun's curve trades only pump.fun's own coins.)
-        if *a.venue.key == PUMP_AMM {
-            let pool = ctx.remaining_accounts.first().ok_or(OrderError::VenueNotAllowed)?;
-            require_keys_eq!(*pool.key, canonical_pool(&output_mint), OrderError::VenueNotAllowed);
-        }
-        // One position per coin: a coin held under another of the owner's budgets isn't bought by this one (its exit
-        // rule and its cost would mix).
-        let fresh = a.position.owner == Pubkey::default();
-        require!(fresh || a.position.budget == b.key(), OrderError::PositionElsewhere);
+        buy(ctx.accounts, &ctx.bumps, ctx.remaining_accounts, amount_in, min_out, unwrap_in, venue_data)
+    }
 
-        let terms = Terms { owner: b.owner, input_mint: WSOL_MINT, output_mint, output_native: false, minimum: min_out, recipient: a.hold.key() };
-        let delegate_bump = [ctx.bumps.delegate];
-        let delegate_seeds: &[&[u8]] = &[DELEGATE_SEED, &delegate_bump];
-        let forbidden = [a.delegate.key(), a.hold.key()];
-        let sw = Swap {
-            executor: a.executor.to_account_info(),
-            owner: &a.owner,
-            source_authority: a.delegate.to_account_info(),
-            source_seeds: delegate_seeds,
-            forbidden: &forbidden,
-            transit: &a.transit,
-            source: &a.source,
-            input_mint: &a.input_mint,
-            transit_in: &a.transit_in,
-            input_token_program: &a.input_token_program,
-            output_mint: Some(&*a.output_mint),
-            transit_out: Some(&*a.transit_out),
-            owner_out: Some(&*a.hold_out),
-            output_token_program: Some(&a.output_token_program),
-            fee_wallet: &a.fee_wallet,
-            fee_in: a.fee_in.as_deref(),
-            fee_out: None,
-            venue: &a.venue,
-            system_program: &a.system_program,
-            transit_bump: ctx.bumps.transit,
-        };
-        let done = swap(&sw, ctx.remaining_accounts, &terms, amount_in, unwrap_in, venue_data)?;
-        // The price ceiling, on what was actually paid and delivered: paid / delivered * supply <= max_mcap_lamports.
-        // The supply was read before the swap: the mint has no mint authority, so it can only have shrunk since,
-        // which would only make this stricter.
-        let cap = (b.max_mcap_lamports as u128).checked_mul(done.delivered as u128).ok_or(OrderError::Math)?;
-        require!((done.paid as u128) * (supply as u128) <= cap, OrderError::AboveMcap);
-        let (budget_key, owner, executor, max_loss_bps) = (b.key(), b.owner, b.executor, b.max_loss_bps);
-        let payer = a.executor.key();
-
-        let b = &mut ctx.accounts.budget;
-        b.total_used = total;
-        b.recent[slot] = BuyMark { at: now, amount: amount_in };
-        let p = &mut ctx.accounts.position;
-        if fresh {
-            p.owner = owner;
-            p.budget = budget_key;
-            p.payer = payer;
-            p.mint = output_mint;
-            p.opened_at = now;
-            p.bump = ctx.bumps.position;
-        }
-        p.executor = executor;
-        p.max_loss_bps = max_loss_bps;
-        p.cost = p.cost.checked_add(done.paid).ok_or(OrderError::Math)?;
-        p.amount = p.amount.checked_add(done.delivered).ok_or(OrderError::Math)?;
-        emit!(BudgetBought { budget: budget_key, owner, mint: output_mint, position: p.key(), amount_in, paid: done.paid, fee: done.fee, delivered: done.delivered, supply });
-        Ok(())
+    /// A budget's buy on a DEX pool or launchpad beyond pump.fun (DEX_VENUES: Raydium AMM v4, CPMM, CLMM and
+    /// LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC), with everything `budget_buy` checks and also: only
+    /// one of the venue's single-pool swaps, in a pool of the venue's own between the coin and wrapped SOL (on a
+    /// launchpad, the coin's own curve), with at least the budget's `min_liquidity` of wrapped SOL in it (a DEX pool),
+    /// and only with the budget's checker's Ed25519 signature of this exact trade (check_message) in the instruction
+    /// just before, good until `deadline` (at most MAX_CHECK_TTL away). Anyone can open a pool at any price on a DEX: the
+    /// checker's key (RektBull's checks service, never the executor's) vouches for the pool.
+    pub fn dex_buy<'info>(
+        ctx: Context<'_, '_, 'info, 'info, DexBuy<'info>>,
+        amount_in: u64,
+        min_out: u64,
+        deadline: i64,
+        venue_data: Vec<u8>,
+    ) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let a = &ctx.accounts.buy;
+        let b = &a.budget;
+        let (v, at) = dex_venue(a.venue.key, &venue_data).ok_or(OrderError::VenueNotAllowed)?;
+        let pool = ctx.remaining_accounts.get(at).ok_or(OrderError::PoolNotAllowed)?;
+        let coin = a.output_mint.key();
+        let depth = dex_pool(v, pool, &coin, ctx.remaining_accounts)?;
+        require!(v.curve || depth >= b.min_liquidity, OrderError::ThinPool);
+        let msg = check_message(&b.key(), &coin, a.venue.key, pool.key, false, amount_in, min_out, b.total_used, deadline);
+        verify_check(&ctx.accounts.instructions, &b.checker, &msg, deadline, now)?;
+        buy(&mut ctx.accounts.buy, &ctx.bumps.buy, ctx.remaining_accounts, amount_in, min_out, false, venue_data)
     }
 
     /// The position's executor sells `amount` of a budget's coins from the owner's hold: only a sale, on pump.fun's
@@ -849,70 +966,31 @@ pub mod rektbull_orders {
         venue_data: Vec<u8>,
     ) -> Result<()> {
         let a = &ctx.accounts;
-        let p = &a.position;
-        require!(amount > 0 && amount <= p.amount, OrderError::OverPosition);
-        require!(min_out > 0, OrderError::NoMinimum);
         require!(BUDGET_VENUES.contains(a.venue.key), OrderError::VenueNotAllowed);
         require!(is_sell(a.venue.key, &venue_data), OrderError::VenueNotAllowed);
-        let owner_key = a.owner.key();
-        let hold_bump = [ctx.bumps.hold];
-        let hold_seeds: &[&[u8]] = &[HOLD_SEED, owner_key.as_ref(), &hold_bump];
-        let forbidden = [a.hold.key()];
-        let held_before = a.hold_in.amount;
-        let terms = Terms { owner: p.owner, input_mint: p.mint, output_mint: WSOL_MINT, output_native: true, minimum: min_out, recipient: p.owner };
-        let sw = Swap {
-            executor: a.executor.to_account_info(),
-            owner: &a.owner,
-            source_authority: a.hold.to_account_info(),
-            source_seeds: hold_seeds,
-            forbidden: &forbidden,
-            transit: &a.transit,
-            source: &a.hold_in,
-            input_mint: &a.mint,
-            transit_in: &a.transit_in,
-            input_token_program: &a.token_program,
-            output_mint: None,
-            transit_out: a.transit_wsol.as_deref(),
-            owner_out: None,
-            output_token_program: a.wsol_token_program.as_ref(),
-            fee_wallet: &a.fee_wallet,
-            fee_in: None,
-            fee_out: None,
-            venue: &a.venue,
-            system_program: &a.system_program,
-            transit_bump: ctx.bumps.transit,
-        };
-        let done = swap(&sw, ctx.remaining_accounts, &terms, amount, false, venue_data)?;
-        // What was sold: what left the hold (what the exchange didn't use came back to it).
-        let mut hold_in = a.hold_in.clone();
-        hold_in.reload()?;
-        // What was sold: what left the hold, plus what transit's account held before the swap, which came "back" to the
-        // hold with the unused coins. Coins parked there by anyone can't make a sale look like it sold nothing and block
-        // it (third AI audit re-review, N-1); they end up in the owner's hold, outside the position.
-        let sold = held_before
-            .checked_sub(hold_in.amount)
-            .ok_or(OrderError::Math)?
-            .checked_add(done.in_entry)
-            .ok_or(OrderError::Math)?;
-        require!(sold > 0 && sold <= amount, OrderError::BadFill);
-        // The exit rule: the SOL that reached the owner (after the fee) is at least what those coins cost, less
-        // max_loss_bps. The cost is the position's, pro rata.
-        let cost_share = u64::try_from((p.cost as u128) * (sold as u128) / (p.amount as u128)).map_err(|_| OrderError::Math)?;
-        let floor = mul_div_ceil(cost_share, 10_000 - p.max_loss_bps as u64, 10_000).ok_or(OrderError::Math)?;
-        require!(done.delivered >= floor, OrderError::BelowFloor);
-        let left = p.amount - sold;
-        emit!(BudgetSold { position: p.key(), owner: p.owner, mint: p.mint, sold, delivered: done.delivered, fee: done.fee, cost: cost_share, floor });
-        if left == 0 {
-            // Sold out: the hold's account for the coin (when empty) and the position are closed, their rent back to
-            // the executor who paid it.
-            close_if_empty(&hold_in, &a.token_program, &a.payer.to_account_info(), &a.hold, hold_seeds)?;
-            ctx.accounts.position.close(ctx.accounts.payer.to_account_info())?;
-        } else {
-            let p = &mut ctx.accounts.position;
-            p.amount = left;
-            p.cost -= cost_share;
-        }
-        Ok(())
+        sell(ctx.accounts, &ctx.bumps, ctx.remaining_accounts, amount, min_out, venue_data)
+    }
+
+    /// A position's sale on a DEX pool or launchpad beyond pump.fun, with everything `budget_sell` checks (the floor
+    /// included) and also: only one of the venue's single-pool swaps, in a pool of the venue's own between the coin and
+    /// wrapped SOL, and only with the checker's signature of this exact sale, the checker the position was bought under
+    /// (so its sales still work after the budget is cancelled). The SOL reaches the owner as native SOL.
+    pub fn dex_sell<'info>(
+        ctx: Context<'_, '_, 'info, 'info, DexSell<'info>>,
+        amount: u64,
+        min_out: u64,
+        deadline: i64,
+        venue_data: Vec<u8>,
+    ) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let a = &ctx.accounts.sell;
+        let p = &a.position;
+        let (v, at) = dex_venue(a.venue.key, &venue_data).ok_or(OrderError::VenueNotAllowed)?;
+        let pool = ctx.remaining_accounts.get(at).ok_or(OrderError::PoolNotAllowed)?;
+        dex_pool(v, pool, &p.mint, ctx.remaining_accounts)?;
+        let msg = check_message(&p.key(), &p.mint, a.venue.key, pool.key, true, amount, min_out, p.amount, deadline);
+        verify_check(&ctx.accounts.instructions, &p.checker, &msg, deadline, now)?;
+        sell(&mut ctx.accounts.sell, &ctx.bumps.sell, ctx.remaining_accounts, amount, min_out, venue_data)
     }
 
     /// The owner withdraws a coin from their hold to their own account for it: everything the hold has of it.
@@ -977,6 +1055,170 @@ pub mod rektbull_orders {
         send_lamports(&a.transit, &a.owner.to_account_info(), &a.system_program, a.transit.lamports(), transit_seeds)?;
         Ok(())
     }
+}
+
+/// A budget's buy, once its venue is checked (budget_buy, dex_buy): see budget_buy.
+fn buy<'info>(
+    a: &mut BudgetBuy<'info>,
+    bumps: &BudgetBuyBumps,
+    remaining: &'info [AccountInfo<'info>],
+    amount_in: u64,
+    min_out: u64,
+    unwrap_in: bool,
+    venue_data: Vec<u8>,
+) -> Result<()> {
+    let now = Clock::get()?.unix_timestamp;
+    let b = &a.budget;
+    require!(now <= b.valid_until, OrderError::Expired);
+    require!(amount_in > 0 && amount_in <= b.per_trade_max, OrderError::OverTrade);
+    require!(min_out > 0, OrderError::NoMinimum);
+    let total = b.total_used.checked_add(amount_in).ok_or(OrderError::Math)?;
+    require!(total <= b.total_max, OrderError::OverTotal);
+    let slot = window_slot(&b.recent, now, b.period_secs, b.max_buys, b.period_max, amount_in).map_err(Error::from)?;
+    let output_mint = a.output_mint.key();
+    // Never a base asset (wrapped SOL, USDC, USDT): a budget buys coins, and a base asset's sale would be charged on
+    // the wrong side.
+    require!(!is_base(&output_mint), OrderError::BadFill);
+    let supply = mint_allowed(&a.output_mint.to_account_info())?;
+    // On PumpSwap, only the coin's canonical pool: the one pump.fun's migration made for a pump.fun coin, never a
+    // pool anyone opened for a coin of their own (third AI audit, I-1). PumpSwap's swaps take the pool first.
+    // (pump.fun's curve trades only pump.fun's own coins; dex_buy never reaches here with PumpSwap, which isn't one
+    // of DEX_VENUES.)
+    if *a.venue.key == PUMP_AMM {
+        let pool = remaining.first().ok_or(OrderError::VenueNotAllowed)?;
+        require_keys_eq!(*pool.key, canonical_pool(&output_mint), OrderError::VenueNotAllowed);
+    }
+    // One position per coin: a coin held under another of the owner's budgets isn't bought by this one (its exit
+    // rule and its cost would mix).
+    let fresh = a.position.owner == Pubkey::default();
+    require!(fresh || a.position.budget == b.key(), OrderError::PositionElsewhere);
+
+    let terms = Terms { owner: b.owner, input_mint: WSOL_MINT, output_mint, output_native: false, minimum: min_out, recipient: a.hold.key() };
+    let delegate_bump = [bumps.delegate];
+    let delegate_seeds: &[&[u8]] = &[DELEGATE_SEED, &delegate_bump];
+    let forbidden = [a.delegate.key(), a.hold.key()];
+    let sw = Swap {
+        executor: a.executor.to_account_info(),
+        owner: &a.owner,
+        source_authority: a.delegate.to_account_info(),
+        source_seeds: delegate_seeds,
+        forbidden: &forbidden,
+        transit: &a.transit,
+        source: &a.source,
+        input_mint: &a.input_mint,
+        transit_in: &a.transit_in,
+        input_token_program: &a.input_token_program,
+        output_mint: Some(&*a.output_mint),
+        transit_out: Some(&*a.transit_out),
+        owner_out: Some(&*a.hold_out),
+        output_token_program: Some(&a.output_token_program),
+        fee_wallet: &a.fee_wallet,
+        fee_in: a.fee_in.as_deref(),
+        fee_out: None,
+        venue: &a.venue,
+        system_program: &a.system_program,
+        transit_bump: bumps.transit,
+    };
+    let done = swap(&sw, remaining, &terms, amount_in, unwrap_in, venue_data)?;
+    // The price ceiling, on what was actually paid and delivered: paid / delivered * supply <= max_mcap_lamports.
+    // The supply was read before the swap: the mint has no mint authority, so it can only have shrunk since,
+    // which would only make this stricter.
+    let cap = (b.max_mcap_lamports as u128).checked_mul(done.delivered as u128).ok_or(OrderError::Math)?;
+    require!((done.paid as u128) * (supply as u128) <= cap, OrderError::AboveMcap);
+    let (budget_key, owner, executor, checker, max_loss_bps) = (b.key(), b.owner, b.executor, b.checker, b.max_loss_bps);
+    let payer = a.executor.key();
+
+    let b = &mut a.budget;
+    b.total_used = total;
+    b.recent[slot] = BuyMark { at: now, amount: amount_in };
+    let p = &mut a.position;
+    if fresh {
+        p.owner = owner;
+        p.budget = budget_key;
+        p.payer = payer;
+        p.mint = output_mint;
+        p.opened_at = now;
+        p.bump = bumps.position;
+    }
+    p.executor = executor;
+    p.checker = checker;
+    p.max_loss_bps = max_loss_bps;
+    p.cost = p.cost.checked_add(done.paid).ok_or(OrderError::Math)?;
+    p.amount = p.amount.checked_add(done.delivered).ok_or(OrderError::Math)?;
+    emit!(BudgetBought { budget: budget_key, owner, mint: output_mint, position: p.key(), amount_in, paid: done.paid, fee: done.fee, delivered: done.delivered, supply });
+    Ok(())
+}
+
+/// A position's sale, once its venue is checked (budget_sell, dex_sell): see budget_sell.
+fn sell<'info>(
+    a: &mut BudgetSell<'info>,
+    bumps: &BudgetSellBumps,
+    remaining: &'info [AccountInfo<'info>],
+    amount: u64,
+    min_out: u64,
+    venue_data: Vec<u8>,
+) -> Result<()> {
+    let p = &a.position;
+    require!(amount > 0 && amount <= p.amount, OrderError::OverPosition);
+    require!(min_out > 0, OrderError::NoMinimum);
+    let owner_key = a.owner.key();
+    let hold_bump = [bumps.hold];
+    let hold_seeds: &[&[u8]] = &[HOLD_SEED, owner_key.as_ref(), &hold_bump];
+    let forbidden = [a.hold.key()];
+    let held_before = a.hold_in.amount;
+    let terms = Terms { owner: p.owner, input_mint: p.mint, output_mint: WSOL_MINT, output_native: true, minimum: min_out, recipient: p.owner };
+    let sw = Swap {
+        executor: a.executor.to_account_info(),
+        owner: &a.owner,
+        source_authority: a.hold.to_account_info(),
+        source_seeds: hold_seeds,
+        forbidden: &forbidden,
+        transit: &a.transit,
+        source: &a.hold_in,
+        input_mint: &a.mint,
+        transit_in: &a.transit_in,
+        input_token_program: &a.token_program,
+        output_mint: None,
+        transit_out: a.transit_wsol.as_deref(),
+        owner_out: None,
+        output_token_program: a.wsol_token_program.as_ref(),
+        fee_wallet: &a.fee_wallet,
+        fee_in: None,
+        fee_out: None,
+        venue: &a.venue,
+        system_program: &a.system_program,
+        transit_bump: bumps.transit,
+    };
+    let done = swap(&sw, remaining, &terms, amount, false, venue_data)?;
+    // What was sold: what left the hold, plus what transit's account held before the swap, which came "back" to the
+    // hold with the unused coins. Coins parked there by anyone can't make a sale look like it sold nothing and block
+    // it (third AI audit re-review, N-1); they end up in the owner's hold, outside the position.
+    let mut hold_in = a.hold_in.clone();
+    hold_in.reload()?;
+    let sold = held_before
+        .checked_sub(hold_in.amount)
+        .ok_or(OrderError::Math)?
+        .checked_add(done.in_entry)
+        .ok_or(OrderError::Math)?;
+    require!(sold > 0 && sold <= amount, OrderError::BadFill);
+    // The exit rule: the SOL that reached the owner (after the fee) is at least what those coins cost, less
+    // max_loss_bps. The cost is the position's, pro rata.
+    let cost_share = u64::try_from((p.cost as u128) * (sold as u128) / (p.amount as u128)).map_err(|_| OrderError::Math)?;
+    let floor = mul_div_ceil(cost_share, 10_000 - p.max_loss_bps as u64, 10_000).ok_or(OrderError::Math)?;
+    require!(done.delivered >= floor, OrderError::BelowFloor);
+    let left = p.amount - sold;
+    emit!(BudgetSold { position: p.key(), owner: p.owner, mint: p.mint, sold, delivered: done.delivered, fee: done.fee, cost: cost_share, floor });
+    if left == 0 {
+        // Sold out: the hold's account for the coin (when empty) and the position are closed, their rent back to
+        // the executor who paid it.
+        close_if_empty(&hold_in, &a.token_program, &a.payer.to_account_info(), &a.hold, hold_seeds)?;
+        a.position.close(a.payer.to_account_info())?;
+    } else {
+        let p = &mut a.position;
+        p.amount = left;
+        p.cost -= cost_share;
+    }
+    Ok(())
 }
 
 /// Closes an empty token account (transit's, or the hold's), sending its rent to `to`, when the token program allows
@@ -1168,6 +1410,11 @@ pub struct BudgetParams {
     /// The exit rule: a sale of a position must bring the owner at least what those coins cost, less this (basis
     /// points, 0 to 10,000: 0 sells only at a profit or even, 10,000 at any price).
     pub max_loss_bps: u16,
+    /// The key whose signature every trade beyond pump.fun needs (dex_buy, dex_sell): RektBull's checks key, never the
+    /// executor or the owner. The default address turns those venues off for this budget.
+    pub checker: Pubkey,
+    /// The least wrapped SOL a DEX pool must hold for a buy in it (not a launchpad's curve).
+    pub min_liquidity: u64,
 }
 
 /// One buy a budget remembers, for its rolling period.
@@ -1197,6 +1444,9 @@ pub struct Budget {
     pub recent: [BuyMark; MAX_BUYS],
     pub nonce: u64,
     pub bump: u8,
+    /// See BudgetParams.
+    pub checker: Pubkey,
+    pub min_liquidity: u64,
 }
 
 #[derive(Accounts)]
@@ -1237,6 +1487,8 @@ pub struct Position {
     pub amount: u64,
     pub opened_at: i64,
     pub bump: u8,
+    /// The checker whose signature its sales beyond pump.fun need: the budget's, at its latest buy.
+    pub checker: Pubkey,
 }
 
 /// A budget's buy: the input from the owner's wrapped SOL through the delegate, the coins to the owner's hold.
@@ -1283,10 +1535,10 @@ pub struct BudgetBuy<'info> {
     /// CHECK: the fixed fee wallet.
     #[account(mut, address = FEE_WALLET @ OrderError::BadFill)]
     pub fee_wallet: UncheckedAccount<'info>,
-    /// The fee wallet's wrapped-SOL account (a PumpSwap buy, paid in wrapped SOL).
+    /// The fee wallet's wrapped-SOL account (a buy paid in wrapped SOL: PumpSwap's, a DEX pool's).
     #[account(mut)]
     pub fee_in: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
-    /// CHECK: one of BUDGET_VENUES, checked in the handler.
+    /// CHECK: one of BUDGET_VENUES or DEX_VENUES, checked in the handler.
     pub venue: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
 }
@@ -1316,8 +1568,8 @@ pub struct BudgetSell<'info> {
     #[account(mut, token::mint = mint, token::authority = transit, token::token_program = token_program)]
     pub transit_in: Box<InterfaceAccount<'info, TokenAccount>>,
     pub token_program: Interface<'info, TokenInterface>,
-    /// PumpSwap pays wrapped SOL: transit's wrapped-SOL account, unwrapped after the exchange call, and its token
-    /// program. Not passed for pump.fun's curve, which pays native SOL.
+    /// PumpSwap and the DEX venues pay wrapped SOL: transit's wrapped-SOL account, unwrapped after the exchange call,
+    /// and its token program. Not passed for pump.fun's curve, which pays native SOL.
     #[account(mut)]
     pub transit_wsol: Option<Box<InterfaceAccount<'info, TokenAccount>>>,
     pub wsol_token_program: Option<Interface<'info, TokenInterface>>,
@@ -1327,9 +1579,27 @@ pub struct BudgetSell<'info> {
     /// CHECK: who paid the position's rent (has_one above): it goes back to them when the position sells out.
     #[account(mut)]
     pub payer: UncheckedAccount<'info>,
-    /// CHECK: one of BUDGET_VENUES, checked in the handler.
+    /// CHECK: one of BUDGET_VENUES or DEX_VENUES, checked in the handler.
     pub venue: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
+}
+
+/// A budget's buy beyond pump.fun: a buy's accounts and the instructions sysvar, where the checker's signature is read.
+#[derive(Accounts)]
+pub struct DexBuy<'info> {
+    pub buy: BudgetBuy<'info>,
+    /// CHECK: the instructions sysvar (its address is checked).
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID @ OrderError::NotChecked)]
+    pub instructions: UncheckedAccount<'info>,
+}
+
+/// A position's sale beyond pump.fun: a sale's accounts and the instructions sysvar.
+#[derive(Accounts)]
+pub struct DexSell<'info> {
+    pub sell: BudgetSell<'info>,
+    /// CHECK: the instructions sysvar (its address is checked).
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID @ OrderError::NotChecked)]
+    pub instructions: UncheckedAccount<'info>,
 }
 
 /// The owner's withdrawal of a coin from their hold.
@@ -1364,7 +1634,7 @@ pub struct OrderCancelled { pub order: Pubkey, pub owner: Pubkey }
 pub struct Filled { pub order: Pubkey, pub owner: Pubkey, pub amount_in: u64, pub fee: u64, pub delivered: u64, pub minimum: u64 }
 
 #[event]
-pub struct BudgetPlaced { pub budget: Pubkey, pub owner: Pubkey, pub executor: Pubkey, pub per_trade_max: u64, pub period_max: u64, pub period_secs: i64, pub max_buys: u8, pub total_max: u64, pub max_mcap_lamports: u64, pub valid_until: i64, pub max_loss_bps: u16 }
+pub struct BudgetPlaced { pub budget: Pubkey, pub owner: Pubkey, pub executor: Pubkey, pub per_trade_max: u64, pub period_max: u64, pub period_secs: i64, pub max_buys: u8, pub total_max: u64, pub max_mcap_lamports: u64, pub valid_until: i64, pub max_loss_bps: u16, pub checker: Pubkey, pub min_liquidity: u64 }
 #[event]
 pub struct BudgetCancelled { pub budget: Pubkey, pub owner: Pubkey }
 #[event]
@@ -1420,6 +1690,12 @@ pub enum OrderError {
     OverPosition,
     #[msg("the sale brings less than the budget's exit rule allows")]
     BelowFloor,
+    #[msg("no valid signature from the budget's checker for this trade")]
+    NotChecked,
+    #[msg("that pool isn't one of the venue's own between the coin and wrapped SOL")]
+    PoolNotAllowed,
+    #[msg("the pool holds less wrapped SOL than the budget's minimum")]
+    ThinPool,
 }
 
 #[cfg(test)]
@@ -1533,5 +1809,67 @@ mod tests {
     fn venue_list_is_fixed() {
         assert_eq!(VENUES.len(), 3);
         assert!(!VENUES.contains(&crate::ID));
+    }
+
+    fn anchor_id(kind: &str, name: &str) -> Vec<u8> {
+        use sha2::Digest;
+        sha2::Sha256::digest(format!("{kind}:{name}").as_bytes())[..8].to_vec()
+    }
+
+    #[test]
+    fn dex_venues_send_only_their_own_single_pool_swaps() {
+        let named: [(Pubkey, &[&str]); 7] = [
+            (RAYDIUM_CPMM, &["swap_base_input", "swap_base_output"]),
+            (RAYDIUM_CLMM, &["swap", "swap_v2"]),
+            (RAYDIUM_LAUNCHLAB, &["buy_exact_in", "buy_exact_out", "sell_exact_in", "sell_exact_out"]),
+            (ORCA_WHIRLPOOL, &["swap", "swap_v2"]),
+            (METEORA_DLMM, &["swap", "swap2", "swap_exact_out", "swap_exact_out2", "swap_with_price_impact", "swap_with_price_impact2"]),
+            (METEORA_DAMM_V2, &["swap", "swap2"]),
+            (METEORA_DBC, &["swap", "swap2"]),
+        ];
+        for (program, names) in named {
+            let v = DEX_VENUES.iter().find(|v| v.program == program).unwrap();
+            let ids: Vec<Vec<u8>> = v.swaps.iter().map(|(id, _)| id.to_vec()).collect();
+            assert_eq!(ids, names.iter().map(|n| anchor_id("global", n)).collect::<Vec<_>>(), "{program}");
+        }
+        // Raydium AMM v4: its instruction tags (9, 11 and the v2 forms 16, 17), the pool second.
+        let amm = DEX_VENUES.iter().find(|v| v.program == RAYDIUM_AMM).unwrap();
+        assert_eq!(amm.swaps.iter().map(|(id, at)| (id.to_vec(), *at)).collect::<Vec<_>>(), [9u8, 11, 16, 17].map(|t| (vec![t], 1)).to_vec());
+        // Never a route or a two-pool swap, never liquidity, never pump.fun's or PumpSwap's.
+        for n in ["swap_router_base_in", "two_hop_swap", "two_hop_swap_v2", "deposit", "withdraw", "increase_liquidity", "add_liquidity", "remove_liquidity", "claim_fee"] {
+            assert!(DEX_VENUES.iter().all(|v| dex_venue(&v.program, &anchor_id("global", n)).is_none()), "{n}");
+        }
+        assert!(dex_venue(&PUMP_AMM, &PUMP_AMM_BUYS[0]).is_none() && dex_venue(&PUMP_FUN, &PUMP_FUN_BUYS[0]).is_none());
+        assert!(dex_venue(&RAYDIUM_AMM, &[]).is_none(), "no instruction, no swap");
+        assert!(DEX_VENUES.iter().all(|v| !VENUES.contains(&v.program) && v.program != crate::ID));
+    }
+
+    #[test]
+    fn dex_pool_types_are_their_own_accounts() {
+        let disc = |p: Pubkey| DEX_VENUES.iter().find(|v| v.program == p).unwrap().pool_disc.to_vec();
+        for p in [RAYDIUM_CPMM, RAYDIUM_CLMM, RAYDIUM_LAUNCHLAB] {
+            assert_eq!(disc(p), anchor_id("account", "PoolState"));
+        }
+        assert_eq!(disc(ORCA_WHIRLPOOL), anchor_id("account", "Whirlpool"));
+        assert_eq!(disc(METEORA_DLMM), anchor_id("account", "LbPair"));
+        assert_eq!(disc(METEORA_DAMM_V2), anchor_id("account", "Pool"));
+        assert_eq!(disc(METEORA_DBC), anchor_id("account", "VirtualPool"));
+        let amm = DEX_VENUES.iter().find(|v| v.program == RAYDIUM_AMM).unwrap();
+        assert!(amm.pool_disc.is_empty() && amm.pool_len == 752);
+        // Only the two launchpads are curves.
+        assert_eq!(DEX_VENUES.iter().filter(|v| v.curve).map(|v| v.program).collect::<Vec<_>>(), vec![RAYDIUM_LAUNCHLAB, METEORA_DBC]);
+    }
+
+    #[test]
+    fn the_check_message_is_fixed() {
+        let k = |n: u8| Pubkey::new_from_array([n; 32]);
+        let m = check_message(&k(1), &k(2), &k(3), &k(4), true, 5, 6, 7, 8);
+        assert_eq!(m.len(), CHECK_LEN);
+        assert_eq!(&m[..16], b"RektBull check 1");
+        assert_eq!(&m[16..48], crate::ID.as_ref());
+        assert_eq!(&m[48..176], [[1u8; 32], [2; 32], [3; 32], [4; 32]].concat().as_slice());
+        assert_eq!(m[176], 1);
+        assert_eq!(&m[177..], [5u64.to_le_bytes(), 6u64.to_le_bytes(), 7u64.to_le_bytes(), 8i64.to_le_bytes()].concat().as_slice());
+        assert_ne!(m, check_message(&k(1), &k(2), &k(3), &k(4), false, 5, 6, 7, 8), "the side is signed");
     }
 }

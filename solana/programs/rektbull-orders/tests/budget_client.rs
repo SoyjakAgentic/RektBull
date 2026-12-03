@@ -134,6 +134,6 @@ fn the_budget_services_own_transactions_run_against_the_program() {
         println!("ok: {name} ({} bytes)", bytes.len());
     }
     // The service's sizes match the program's.
-    assert_eq!(8 + <rektbull_orders::Budget as anchor_lang::Space>::INIT_SPACE, 652, "solanaOrderProgram.js BUDGET_SPACE");
-    assert_eq!(8 + <rektbull_orders::Position as anchor_lang::Space>::INIT_SPACE, 195, "solanaOrderProgram.js POSITION_SPACE");
+    assert_eq!(8 + <rektbull_orders::Budget as anchor_lang::Space>::INIT_SPACE, 692, "solanaOrderProgram.js BUDGET_SPACE");
+    assert_eq!(8 + <rektbull_orders::Position as anchor_lang::Space>::INIT_SPACE, 227, "solanaOrderProgram.js POSITION_SPACE");
 }

@@ -238,7 +238,7 @@ break-it tests:
 - **the coins:**
   - mints with a mint or freeze authority are refused;
   - five dangerous Token-2022 extensions are refused;
-  - wrapped SOL is never the coin.
+  - wrapped SOL, USDC and USDT are never the coin.
 - **only buys on the two venues:**
   - a PumpSwap sale, Jupiter and any other program are refused.
 - **who:**
@@ -567,11 +567,64 @@ deadline (a buy's signature never works for a sale, nor the reverse); a thin poo
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
 a pool they opened through Uniswap v2's factory, refused without the checker.
 
+## Solana DEX pools and launchpads (built 3 December 2026)
+
+The same decision on Solana: a budget's automatic copy trades on DEX pools and launchpads beyond pump.fun, in the
+order program itself (`solana/programs/rektbull-orders`), so it is audited with the rest. Two new instructions,
+`dex_buy` and `dex_sell`, run the same buy and sale as `budget_buy` and `budget_sell` (one body: the limits, the hold,
+the market-cap ceiling, the fee and the floor are the same code) after checks of their own. `budget_buy` and
+`budget_sell` are unchanged: still only pump.fun's curve and the coin's canonical PumpSwap pool, with no second key.
+
+**Venues** (the program's `DEX_VENUES`; each pool layout was read from live pools on 3 December 2026, and
+`tests/dex_pools.json` holds a real one from each, from `solana/scripts/dex_pool_fixtures.py`):
+
+| Venue | Its swaps a budget may send (never anything else) | Kind |
+|---|---|---|
+| Raydium AMM v4 | swap_base_in, swap_base_out and their v2 forms | DEX pool |
+| Raydium CPMM | swap_base_input, swap_base_output | DEX pool |
+| Raydium CLMM | swap, swap_v2 (not the multi-pool router) | DEX pool |
+| Raydium LaunchLab (bonk.fun and the other launchpads on it) | buy_exact_in, buy_exact_out, sell_exact_in, sell_exact_out | launchpad curve |
+| Orca Whirlpools | swap, swap_v2 (not two_hop_swap) | DEX pool |
+| Meteora DLMM | swap, swap2, swap_exact_out(2), swap_with_price_impact(2) | DEX pool |
+| Meteora DAMM v2 | swap, swap2 | DEX pool |
+| Meteora Dynamic Bonding Curve | swap, swap2 | launchpad curve |
+
+Always against wrapped SOL: a budget spends wrapped SOL and its sales pay native SOL.
+
+| | Enforced by |
+|---|---|
+| Everything a pump.fun budget has: per trade, per rolling period (amount and count), total, at most 30 days; only coins with no mint or freeze authority and no Token-2022 extension but metadata; the market-cap ceiling on what was paid; the coins only to the user's hold; sales only for SOL to the user, never below cost less `max_loss_bps` | The program, the same code as `budget_buy` and `budget_sell` |
+| Only one of the venue's own single-pool swaps (the table above), with transit as the trader and transit's signature only | The program |
+| Only a pool account owned by the venue's program, of its pool type (its discriminator; Raydium AMM v4's by size), recording the coin and wrapped SOL (on a launchpad: the coin as its base, wrapped SOL as the quote; Meteora DBC's pools don't record the quote coin, so the quote vault's own coin is checked), at the place in the swap's accounts where that venue takes its pool. The venue itself checks that the vaults it's given are that pool's | The program |
+| A DEX pool's wrapped-SOL vault (one of the swap's accounts, a token account of wrapped SOL) holds at least the budget's `min_liquidity`. A launchpad's curve sets its own price, so it has no minimum | The program |
+| **A second key's signature on every trade:** the budget names a `checker` (RektBull's checks key, KMS, never the executor's or the owner's; the program refuses either), and the instruction just before must be Solana's Ed25519 program checking the checker's signature of this exact trade: the program, the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out, and a sequence number (the budget's spend so far, or the position's coins), so a signature works once; good for at most 15 minutes. The signature, key and message must all be inside that instruction. A position keeps its checker, so its sales still work after the budget is cancelled. A budget with no checker can't use these venues | The program (`verify_check`), and Solana, which refuses a transaction whose Ed25519 signature doesn't verify before any program runs |
+| Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the program**: the page must say so |
+
+**The worst case,** which the page must state: someone with both RektBull keys could spend a budget, within its
+limits, in pools they set up, and sell positions at their floor. **The most a user can lose is the budget** (in SOL
+and dollars). Withdrawing from the hold, and cancelling, need no RektBull key and are never blocked.
+
+**Price impact isn't measured onchain** here (unlike the EVM contract): each venue keeps its price differently (two
+constant-product layouts, three concentrated-liquidity ones, bins, two curves), and reading them all would be most of
+a venue's own code. The checker signs the trade's least out, from its own quote moments before, so the price is
+vouched for by the second key; the market-cap ceiling still bounds it onchain.
+
+**Tests:** `tests/dex.rs`, in CI, with each venue's real pool account from mainnet at its own address and the
+stand-in exchange at each venue's address: a buy and a sale on every venue; wrapped SOL on either side of a DEX pool;
+a sale after the budget is cancelled; no trade without the checker's signature of exactly that trade (none, the
+executor's, someone else's, another amount, pool or side, expired, too far ahead, pointing at another instruction, not
+just before, a signature that doesn't verify), a signature used twice, a buy's used for a sale; no checker, or the
+executor or owner as checker; someone's own copy of a pool, another venue's pool, another coin, no wrapped SOL, the
+vault missing or of another coin, a launchpad's quote that isn't wrapped SOL; a thin pool refused, a thin curve not;
+a route or a non-swap instruction, PumpSwap through `dex_buy`, a DEX venue through `budget_buy`; the limits, the
+ceiling and the floor.
+
 ## What's next
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
    section 8), `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base, and
-   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base and BNB Chain.
+   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base and BNB Chain, and the Solana program's DEX venues
+   (`dex_buy`, `dex_sell`).
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
