@@ -1,7 +1,7 @@
 /**
  * RektBull Points (docs/POINTS.md).
  *
- * Earned: a rebate of the trading fees RektBull earns from a user, 25% of the
+ * Earned: a rebate of the trading fees RektBull earns from a user, 30% of the
  * fee by default, at $0.10 a point. Every trading fee counts: the swap fees
  * (EVM and Solana, signed or automatic), the 1% on an order the executor fills
  * (a stop-loss, take-profit, Meme Watch exit or limit buy), the Hyperliquid builder fee, the
@@ -31,7 +31,7 @@ const CAP = 1_000_000_000;
 const LOCK_ID = 727010; // one issuer at a time, so the cap is never passed
 const DEFAULTS = {
   point_usd: 0.10,
-  rebate_bps: 2500,
+  rebate_bps: 3000, // 30% (owner's decision, 3 December 2026); a referred user gets 10% in cash and 20% in Points instead
   token_note: 'RektBull Points will be convertible 1:1 for a RektBull utility token at its token generation event (TGE).',
 };
 const SOURCES = {

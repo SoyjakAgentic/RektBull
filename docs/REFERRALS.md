@@ -7,7 +7,7 @@ days, Banana Gun 10% + boosts; referred users commonly get 10% off):
 | For 12 months after each sign-up, of every fee RektBull earns from a referred user | Cash | RektBull Points |
 |---|---|---|
 | The referrer | **30%** (`REFERRAL_REFERRER_CASH_BPS`) | **10%** (`REFERRAL_REFERRER_POINTS_BPS`) |
-| The referred user | **10%** (`REFERRAL_REFEREE_CASH_BPS`) | **20%** (`REFERRAL_REFEREE_POINTS_BPS`), instead of the usual 25% rebate |
+| The referred user | **10%** (`REFERRAL_REFEREE_CASH_BPS`) | **20%** (`REFERRAL_REFEREE_POINTS_BPS`), instead of the usual 30% Points rebate (a third of it as cash instead) |
 
 In the most expensive case RektBull keeps 60% of the fee in cash. Points cost RektBull only what they're spent on
 (subscriptions, AI credits). One level only: no rewards for a referral's referrals.
@@ -18,7 +18,7 @@ In the most expensive case RektBull keeps 60% of the fee in cash. Points cost Re
 - **Partners:** the admin panel can set a referrer's cash share to a partner rate, at most
   `REFERRAL_PARTNER_MAX_BPS` (40%).
 - **Duration:** `REFERRAL_MONTHS` (12) from the sign-up, for both sides; after it, the referred user is an ordinary
-  trader (the usual 25% Points rebate, no cash).
+  trader (the usual 30% Points rebate, no cash).
 
 Code: `src/rewards/referrals.js` (codes, attaching, the split, balances, withdrawals, admin), `src/rewards/payouts.js`
 (the payout wallets), `rewards/points.js` (calls the split inside its own transaction), `public/referrals.js` (the
