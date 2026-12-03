@@ -567,6 +567,11 @@ deadline (a buy's signature never works for a sale, nor the reverse); a thin poo
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
 a pool they opened through Uniswap v2's factory, refused without the checker.
 
+**The service** (`src/trade/dexBudgets.js`, routes `/v1/dex/budgets`, migration 068): automatic copies of followed
+wallets, in the pool the wallet bought in (found through `poolOf`), each trade signed by the checks service; exits by
+the same rules as the other budgets. It is off until `DEX_BUDGETS_ENABLED=true`, `DEX_BUDGETS` and
+`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base and BNB Chain".
+
 ## Solana DEX pools and launchpads (built 3 December 2026)
 
 The same decision on Solana: a budget's automatic copy trades on DEX pools and launchpads beyond pump.fun, in the
@@ -646,7 +651,7 @@ calls it in the same process.
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
    - automatic copy buys of coins that passed the checks: built, on pump.fun and PumpSwap (28 November 2026) and on
-     the Solana DEX pools and launchpads above, with the checks service (3 December 2026); EVM DEX pools next;
+     the Solana DEX pools and launchpads above, with the checks service, and in EVM DEX pools (3 December 2026);
    - exits by the user's take-profit and stop-loss (inside the rule), and
      selling when a followed wallet sells;
    - the budget screen, with the worst case in SOL and dollars, and the hold's

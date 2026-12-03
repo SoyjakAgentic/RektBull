@@ -82,6 +82,7 @@ async function main() {
       await require('./trade/sniper').tick(); // the graduation sniper: checks, exits, and snipes the listener missed (off until SNIPER_ENABLED)
       await require('./trade/memeOrders').tick(); // orders on BNB Chain and Base, through the Meme Router (off until it's deployed)
       await require('./trade/memeBudgets').tick(); // budgets on BNB Chain and Base: snipes, copies and exits (off until the contract's deployed)
+      await require('./trade/dexBudgets').tick(); // copy budgets in DEX pools: copies and exits (off until DEX_BUDGETS_ENABLED)
       await require('./trade/autonomous').tick(); // send and confirm automatic trades
       await require('./yield/auto').tick(); // automatic yield rebalancing (does nothing unless YIELD_AUTO_ENABLED)
       await require('./hyperliquid/copy').tick(); // copy trading: read followed traders, queue their copies (does nothing unless HL_COPY_ENABLED)
@@ -96,6 +97,7 @@ async function main() {
     // The graduation sniper hears each checked coin's migration at once (Postgres NOTIFY from the stream's worker).
     require('./trade/sniper').listen().catch(err => logger.warn('sniper: not listening; the trade tick fires migrations instead', { error: err.message }));
     require('./trade/memeBudgets').listen().catch(err => logger.warn('meme budgets: not listening; the trade tick fires copies instead', { error: err.message }));
+    require('./trade/dexBudgets').listen().catch(err => logger.warn('dex budgets: not listening; the trade tick fires copies instead', { error: err.message }));
     logger.info('trade service started');
   }
   if (role === 'checks') {

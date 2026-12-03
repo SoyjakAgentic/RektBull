@@ -309,3 +309,8 @@ audited and deployed.
 On Solana's DEX pools and launchpads (built 3 December 2026): a followed wallet's buy on Raydium, Orca or Meteora (or
 a LaunchLab or Meteora curve) is copied too, by reusing that wallet's own swap with the budget's accounts, and each
 trade is checked and signed by RektBull's checks service. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".
+
+On Ethereum, Arbitrum, Base and BNB Chain (built 3 December 2026): a followed wallet's buy in an ordinary DEX pool
+(Uniswap, SushiSwap, PancakeSwap, Camelot, Aerodrome) is copied with a copy budget in RektBull's DEX Budgets contract,
+in the same pool where the contract has it. A copy is refused when it would pay more than the budget's limit over that
+wallet's price. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".

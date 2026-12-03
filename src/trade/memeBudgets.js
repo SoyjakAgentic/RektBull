@@ -226,7 +226,10 @@ async function withSender(fn) {
 
 async function nextNonce(chain, address, p) {
   const pending = Number(await p.getTransactionCount(address, 'pending'));
-  const { rows: [r] } = await db.query(`SELECT max(nonce) AS n FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+  // The DEX budgets (dexBudgets.js) send with the same key, under the same lock: their nonces count too.
+  const { rows: [r] } = await db.query(
+    `SELECT max(n) AS n FROM (SELECT max(nonce) AS n FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+       UNION ALL SELECT max(nonce) FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL) s`, [chain]);
   return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
 }
 

@@ -166,6 +166,9 @@ const env = {
   memeBudgetsExecutor: (process.env.MEME_BUDGETS_EXECUTOR || '').trim().toLowerCase(),
   // RektBullDexBudgets (docs/BUDGET_ORDERS.md, "DEX pools"): JSON, chain to contract ({"base":"0x…","ethereum":"0x…"}).
   // Off until the contract is audited and deployed. Its executor is the meme budgets' (MEME_BUDGETS_EXECUTOR).
+  // Copy budgets in DEX pools (src/trade/dexBudgets.js) are on only with DEX_BUDGETS_ENABLED=true, and need the checks
+  // service's key (DEX_BUDGETS_CHECKER) as well.
+  dexBudgetsEnabled: process.env.DEX_BUDGETS_ENABLED === 'true',
   dexBudgets: (() => { try { return JSON.parse(process.env.DEX_BUDGETS || '{}'); } catch { return {}; } })(),
   kmsMemeBudgetExecutorKeyVersion: process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION || '',
   sniperMinPoolUsd: Number(process.env.SNIPER_MIN_POOL_USD || 3000), // a graduated coin's pool, in dollars of its quote asset, at least
