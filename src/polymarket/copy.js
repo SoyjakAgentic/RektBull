@@ -1,0 +1,530 @@
+/**
+ * Copy trading on Polymarket (docs/POLYMARKET.md, "Copy trading").
+ *
+ * A user follows a Polymarket trader's wallet. Polymarket's trades are public:
+ * RektBull reads each followed trader's trades from Polymarket's Data API
+ * (GET /v2/trades, maker fills included) every POLYMARKET_COPY_POLL_MS, in the
+ * trade service. Each new trade (one per transaction, outcome and side, its
+ * fills added up) is a signal:
+ *
+ *   - Alerts and one-tap copies: the trade goes to the user's alert channels,
+ *     and the page offers a copy: an order the user's own wallet signs, like any
+ *     other on the page, with the main builder code (0.1%), never paying more
+ *     than the trader's price plus the user's limit (a sale: never less than
+ *     their price minus it).
+ *   - Automatic copies (the owner's widening of the Session Key exception,
+ *     3 December 2026): RektBull's Session Key places a fill-and-kill buy within
+ *     that limit, inside the key's per-order and 24-hour limits, the stop date
+ *     and the region check (polymarket/auto.js); and, if the user chose to
+ *     follow sales, a fill-and-kill sale of what copying bought for this trader,
+ *     in the same share of it as the trader sold of theirs. It never sells
+ *     anything else the user holds, and the money stays in their Polymarket
+ *     wallet: the key can't withdraw (Polymarket enforces that). These limits
+ *     are kept by RektBull's trade service, not onchain. The fee is the AI
+ *     builder code on every copy (1% taker by default), charged by Polymarket on
+ *     fills only; no AI credits.
+ *
+ * What isn't copied automatically: a trade read more than POLYMARKET_COPY_MAX_AGE_S
+ * after it happened, a buy smaller than the user's `min_leader_usd`, a market that
+ * closes within `min_hours_left`, a buy whose price has moved past the limit (it
+ * isn't chased), and anything the trader did before the follow began.
+ *
+ * Reading: a failed read is never taken as anything; the next read covers it
+ * (each read goes back two minutes, so a trade Polymarket indexes late is still
+ * caught, and the signal's key keeps it from being counted twice).
+ */
+const crypto = require('crypto');
+const db = require('../config/db');
+const env = require('../config/env');
+const logger = require('../config/logger');
+const services = require('../admin/services');
+const pm = require('../providers/polymarket');
+const auto = require('./auto');
+const desk = require('./desk');
+const orders = require('./orders');
+const markets = require('./markets');
+const builders = require('./builders');
+
+const MAX_FOLLOWS = 10; // traders one account may follow at once
+const LOCK_ID = 727005; // one reader at a time (meme budgets 727004, hyperliquid copy 727003)
+const MIN_COPY_USD = 5;
+const LOOKBACK_S = 120;
+const PERIODS = ['day', 'week', 'month', 'all'];
+
+class CopyRefused extends Error {
+  constructor(message, status = 422, code = 'copy_refused') { super(message); this.status = status; this.code = code; }
+}
+const no = (m, status = 400, code = 'bad_request') => { throw new CopyRefused(m, status, code); };
+
+const lower = a => String(a || '').toLowerCase();
+const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const cents = p => `${Math.round(Number(p) * 1000) / 10}¢`;
+const floor2 = x => Math.floor(x * 100) / 100;
+const num = x => (x === null || x === undefined ? null : Number(x));
+
+/** Why following is off, or null. */
+function whyOff() {
+  if (!env.polymarketEnabled) return 'Polymarket trading is switched off on this server.';
+  if (!env.polymarketCopyEnabled) return 'Copy trading on Polymarket isn\'t switched on yet (POLYMARKET_COPY_ENABLED).';
+  return null;
+}
+/** Why automatic copies are off, or null: following, and automatic trading through the Session Key. */
+const autoWhyOff = () => whyOff() || auto.whyOff();
+
+/** A trader's wallet from what the user pasted: an address, or a polymarket.com profile link with one. */
+function leaderFrom(input) {
+  const m = String(input || '').trim().match(/(?:^|\/(?:profile\/)?|@)(0x[0-9a-fA-F]{40})(?:$|[/?#])/);
+  if (!m) no('Paste the trader\'s Polymarket wallet address (0x and 40 hex characters), or a polymarket.com/profile/0x… link. A username alone can\'t be followed: open their profile and copy the address.');
+  return m[1].toLowerCase();
+}
+
+function status() {
+  const off = whyOff(); const aoff = autoWhyOff();
+  const ai = builders.ai();
+  return {
+    enabled: !off, why_off: off, automatic_enabled: !aoff, automatic_why_off: aoff, max_follows: MAX_FOLLOWS,
+    poll_seconds: env.polymarketCopyPollMs / 1000, max_age_seconds: env.polymarketCopyMaxAgeS, min_copy_usd: MIN_COPY_USD,
+    how: `RektBull reads each trader's trades from Polymarket's Data API every ${env.polymarketCopyPollMs / 1000} seconds. A copy is placed after that, at the price then, never the trader's.`,
+    one_tap: `A one-tap copy is an order your own wallet signs, like any other on this page, carrying RektBull's builder fee of ${builders.feeText(builders.main())}, and it never pays more than the trader's price plus your limit.`,
+    automatic: 'Automatic copies use your automatic-trading key (the Session Key) and its limits: your per-order and 24-hour limits and stop date apply to every copied buy, together with the AI\'s entries if you take them. A buy is fill-and-kill at no more than the trader\'s price plus your limit. If you follow sales, a sale is fill-and-kill at no less than the trader\'s price minus your limit, of what copying bought for that trader only, in the same share as the trader sold of theirs. The money from a sale stays in your Polymarket wallet.',
+    doesnt_copy: `A trade read more than ${Math.round(env.polymarketCopyMaxAgeS / 60)} minutes after it happened, a buy smaller than your minimum, a market closing within your minimum hours, a buy whose price has moved past your limit (it isn't chased), and anything the trader did before you followed them.`,
+    fee: `Automatic copies carry RektBull's AI builder fee: ${builders.feeText(ai)}, charged by Polymarket on fills only; no AI credits. One-tap copies carry the usual ${builders.pct(builders.main().takerBps)}.`,
+    enforced_by_rektbull: 'Which trades are copied, your limits, your stop date and your region are kept by RektBull\'s trade service, not onchain: Polymarket enforces only that the key can trade and never withdraw.',
+    most_you_can_lose: auto.disclosures().most_you_can_lose,
+    not_advice: 'RektBull doesn\'t vet traders: any wallet can be followed. Past results don\'t predict future ones. Not financial advice.',
+    source: pm.SOURCES.data,
+  };
+}
+
+const presentFollow = f => f && ({
+  id: f.id, leader: f.leader, label: f.label, automatic: f.automatic, alerts: f.alerts, order_usd: Number(f.order_usd), max_over_cents: Number(f.max_over_cents),
+  follow_sells: f.follow_sells, min_hours_left: Number(f.min_hours_left), min_leader_usd: Number(f.min_leader_usd), status: f.status, stop_reason: f.stop_reason,
+  created_at: f.created_at, stopped_at: f.stopped_at,
+});
+const presentSignal = s => ({
+  id: Number(s.id), leader: s.leader, side: s.side, asset_id: s.token_id, condition_id: s.condition_id, market_slug: s.slug, event_slug: s.event_slug, title: s.title,
+  outcome: s.outcome, price: Number(s.price), shares: Number(s.shares), usd: Math.round(Number(s.usd) * 100) / 100, traded_at: new Date(Number(s.traded_at) * 1000).toISOString(),
+  tx_hash: s.tx_hash, url: s.event_slug ? `https://polymarket.com/event/${s.event_slug}` : null,
+});
+const presentOrder = o => ({
+  id: o.id, follow_id: o.follow_id, signal_id: num(o.signal_id), side: o.side, market: o.market, outcome: o.outcome, amount_usd: num(o.amount_usd), shares: num(o.shares),
+  price_limit: num(o.price_limit), status: o.status, filled_usd: num(o.filled_usd), filled_shares: num(o.filled_shares), error: o.error, created_at: o.created_at,
+});
+
+/* ── traders ── */
+
+/** Polymarket's own leaderboard over a period: who to look at, not a recommendation. */
+async function leaders({ period = 'week' } = {}) {
+  if (!PERIODS.includes(period)) no(`period must be one of: ${PERIODS.join(', ')}.`);
+  const out = await pm.leaderboard({ period, limit: 25 });
+  const rows = Array.isArray(out?.data) ? out.data : [];
+  return {
+    period,
+    leaders: rows.filter(r => /^0x[0-9a-fA-F]{40}$/.test(String(r.user_id || ''))).map(r => ({
+      rank: r.rank, address: lower(r.user_id), name: r.user_name || null, pnl_usd: num(r.pnl), volume_shares: num(r.volume), verified: !!r.verified, x_username: r.x_username || null,
+    })),
+    how: period === 'all' ? 'Polymarket\'s all-time board counts realized profit only.' : 'Polymarket\'s board for a day, week or month counts the change in a trader\'s marked holdings, net of deposits and withdrawals.',
+    note: status().not_advice, source: `${pm.SOURCES.data}: /v2/leaderboard`,
+  };
+}
+
+async function part(fn) {
+  try { return { ok: true, value: await fn() }; } catch (err) { return { ok: false, error: err.message }; }
+}
+
+/** A trader's results by Polymarket's own figures, and their latest trades. Each part says why when it couldn't be read. */
+async function trader(input) {
+  const address = leaderFrom(input);
+  const [standings, recent, held] = await Promise.all([
+    Promise.all(PERIODS.map(p => part(() => pm.standing(address, p)))),
+    part(() => pm.trades(address, { start: Math.floor(Date.now() / 1000) - 7 * 86400, pages: 1, limit: 25 })),
+    part(() => markets.positionsFor(address)),
+  ]);
+  const results = {};
+  standings.forEach((s, i) => {
+    results[PERIODS[i]] = s.ok
+      ? (s.value ? { pnl_usd: num(s.value.pnl), rank: s.value.rank_pnl || null, volume_shares: num(s.value.volume) } : { note: 'Not on Polymarket\'s board for this period.' })
+      : { error: `Couldn't be read: ${s.error}` };
+  });
+  const name = standings.map(s => s.ok && s.value?.user_name).find(Boolean) || null;
+  return {
+    address, name, results, results_how: 'Profit and loss by Polymarket\'s leaderboard: day, week and month count marked holdings net of deposits; all-time counts realized profit only.',
+    recent_trades: recent.ok ? groupTrades(recent.value.trades).slice(0, 20).map(t => presentSignal({ ...t, leader: address, id: 0 })) : null,
+    ...(recent.ok ? {} : { recent_trades_error: `Their trades couldn't be read: ${recent.error}` }),
+    open_positions: held.ok ? { count: held.value.positions.filter(p => p.size > 0).length, value_usd: held.value.totals.value_usd } : null,
+    ...(held.ok ? {} : { open_positions_error: `Their positions couldn't be read: ${held.error}` }),
+    profile_url: `https://polymarket.com/profile/${address}`, note: status().not_advice, source: pm.SOURCES.data,
+  };
+}
+
+/** Trades as signals: one per transaction, outcome and side, the fills added up (price: their average). */
+function groupTrades(rows) {
+  const by = new Map();
+  for (const t of rows || []) {
+    const side = String(t.side || '').toUpperCase();
+    const shares = Number(t.size); const price = Number(t.price);
+    if (!['BUY', 'SELL'].includes(side) || !(shares > 0) || !(price > 0) || !t.token_id || !t.transaction_hash) continue;
+    const k = `${lower(t.transaction_hash)}|${t.token_id}|${side}`;
+    const g = by.get(k) || {
+      side, token_id: String(t.token_id), condition_id: t.condition_id || null, slug: t.slug || null, event_slug: t.event_slug || null, title: t.title || null,
+      outcome: t.outcome || null, tx_hash: lower(t.transaction_hash), traded_at: 0, shares: 0, usd: 0,
+    };
+    g.shares += shares; g.usd += shares * price; g.traded_at = Math.max(g.traded_at, Number(t.timestamp) || 0);
+    by.set(k, g);
+  }
+  return [...by.values()].map(g => ({ ...g, price: g.usd / g.shares })).sort((a, b) => b.traded_at - a.traded_at);
+}
+
+/* ── following ── */
+
+function checkSettings(body, prev = null) {
+  const pick = (k, d) => (body[k] === undefined || body[k] === null || body[k] === '' ? (prev ? prev[k] : d) : body[k]);
+  const orderUsd = Number(pick('order_usd', 25));
+  if (!(orderUsd >= MIN_COPY_USD && orderUsd <= 100000)) no(`order_usd must be $${MIN_COPY_USD} to $100,000.`);
+  const over = Number(pick('max_over_cents', 3));
+  if (!(over >= 0 && over <= 20)) no('max_over_cents must be 0 to 20 (cents a share past the trader\'s price).');
+  const hours = Number(pick('min_hours_left', 24));
+  if (!(hours >= 0 && hours <= 720)) no('min_hours_left must be 0 to 720.');
+  const minLeader = Number(pick('min_leader_usd', 20));
+  if (!(minLeader >= 0 && minLeader <= 1000000)) no('min_leader_usd must be 0 to 1,000,000.');
+  const bool = (k, d) => { const v = pick(k, d); if (typeof v !== 'boolean') no(`${k} must be true or false.`); return v; };
+  const label = pick('label', null);
+  if (label !== null && (typeof label !== 'string' || label.length > 40)) no('label must be text of at most 40 characters.');
+  return {
+    order_usd: Math.round(orderUsd * 100) / 100, max_over_cents: over, min_hours_left: hours, min_leader_usd: minLeader,
+    automatic: bool('automatic', false), alerts: bool('alerts', true), follow_sells: bool('follow_sells', true), label: label ? label.trim() || null : null,
+  };
+}
+
+/** Automatic copies need the account's Session Key on, and copying not paused. */
+async function canAuto(accountId) {
+  const off = autoWhyOff();
+  if (off) no(off, 503, 'not_enabled');
+  if (await services.isPaused('predictions') || await services.isPaused('predictions_copy')) no('New automatic copies are paused by RektBull for now.', 503, 'paused');
+  const sess = await auto.current(accountId);
+  if (!sess || sess.status !== 'active') no('Automatic copies use your automatic-trading key: turn on automatic trading (the card below) and sign its authorization first.', 409, 'no_session');
+  return sess;
+}
+
+/** Starts following a trader. `before` runs after the checks, before anything is written (the route's region check, for automatic copies). */
+async function follow(account, body = {}, { before } = {}) {
+  const off = whyOff();
+  if (off) no(off, 503, 'not_enabled');
+  if (await services.isPaused('predictions_copy')) no('New follows are paused by RektBull for now.', 503, 'paused');
+  const leader = leaderFrom(body.leader);
+  const own = [lower(account.wallet), env.polymarketSessionAddress];
+  try { own.push(lower(require('./wallets').depositWalletAddress(account.wallet))); } catch { /* not an EVM account */ }
+  if (own.includes(leader)) no('That\'s your own wallet, or RektBull\'s key.');
+  const s = checkSettings(body);
+  if (s.automatic) await canAuto(account.id);
+  const { rows: mine } = await db.query(`SELECT leader FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active'`, [account.id]);
+  if (mine.some(f => f.leader === leader)) no('You already follow this trader.', 409, 'already_following');
+  if (mine.length >= MAX_FOLLOWS) no(`You can follow up to ${MAX_FOLLOWS} traders at once. Stop one first.`, 409, 'too_many_follows');
+  const { rows: watched } = await db.query(`SELECT DISTINCT leader FROM polymarket_copy_follows WHERE status = 'active'`);
+  if (!watched.some(w => w.leader === leader) && watched.length >= env.polymarketCopyMaxLeaders) {
+    no(`RektBull is reading as many traders as it can for now (${env.polymarketCopyMaxLeaders}). Follow one that others already follow, or try again later.`, 503, 'copy_full');
+  }
+  if (before) await before(s);
+  const f = await db.tx(async c => {
+    // From now on: what the trader did before isn't copied.
+    await c.query(`INSERT INTO polymarket_copy_leaders (leader, since) VALUES ($1, extract(epoch from now())::bigint) ON CONFLICT (leader) DO NOTHING`, [leader]);
+    const { rows: [r] } = await c.query(
+      `INSERT INTO polymarket_copy_follows (id, account_id, leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [crypto.randomUUID(), account.id, leader, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd]);
+    return r;
+  });
+  return { follow: presentFollow(f), note: 'Only trades from now on are copied, never what the trader already holds.' };
+}
+
+async function load(account, id) {
+  const { rows: [f] } = /^[0-9a-f-]{36}$/.test(String(id)) ? await db.query('SELECT * FROM polymarket_copy_follows WHERE id = $1 AND account_id = $2', [id, account.id]) : { rows: [] };
+  if (!f) no('No such follow.', 404, 'not_found');
+  return f;
+}
+
+/** Changes a follow's settings. Turning automatic copies on needs the key (and the route's region check); off never waits. */
+async function update(account, id, body = {}, { before } = {}) {
+  const f = await load(account, id);
+  if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+  const s = checkSettings(body, presentFollow(f));
+  if (s.automatic && !f.automatic) {
+    await canAuto(account.id);
+    if (before) await before(s);
+  }
+  const { rows: [r] } = await db.query(
+    `UPDATE polymarket_copy_follows SET label = $2, automatic = $3, alerts = $4, order_usd = $5, max_over_cents = $6, follow_sells = $7, min_hours_left = $8, min_leader_usd = $9
+     WHERE id = $1 RETURNING *`,
+    [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd]);
+  return { follow: presentFollow(r) };
+}
+
+/** Stops following. Never blocked. What copying bought stays in the user's Polymarket wallet. */
+async function stop(account, id) {
+  const f = await load(account, id);
+  if (f.status !== 'active') return { follow: presentFollow(f) };
+  const { rows: [r] } = await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped', stop_reason = 'Stopped by you.', stopped_at = now() WHERE id = $1 RETURNING *`, [id]);
+  return { follow: presentFollow(r), note: 'What copying bought stays in your Polymarket wallet: sell or redeem it on this page when you choose.' };
+}
+
+/* ── one-tap copies: the user's own wallet signs ── */
+
+/**
+ * Prepares a copy of a followed trader's trade for the user's own wallet to sign (desk.prepare, main builder code):
+ * a buy of `amount_usd` (the follow's amount by default) at no more than the trader's price plus the limit, or a sale
+ * of `size` shares at no less than their price minus it. Only trades from the last 24 hours are offered.
+ */
+async function prepareCopy(account, signalId, input = {}) {
+  const off = whyOff();
+  if (off) no(off, 503, 'not_enabled');
+  const { rows: [sig] } = /^\d{1,18}$/.test(String(signalId)) ? await db.query('SELECT * FROM polymarket_copy_signals WHERE id = $1', [signalId]) : { rows: [] };
+  if (!sig) no('No such trade.', 404, 'not_found');
+  const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE account_id = $1 AND leader = $2 AND status = 'active'`, [account.id, sig.leader]);
+  if (!f) no('Follow this trader to copy their trades.', 403, 'not_following');
+  if (Date.now() / 1000 - Number(sig.traded_at) > 86400) no('That trade is over a day old: it isn\'t offered as a copy any more.', 409, 'too_old');
+  const over = input.max_over_cents === undefined ? Number(f.max_over_cents) : Number(input.max_over_cents);
+  if (!(over >= 0 && over <= 20)) no('max_over_cents must be 0 to 20.');
+  const price = Number(sig.price);
+  const bound = sig.side === 'BUY' ? { maxPrice: Math.min(0.999, price + over / 100) } : { minPrice: Math.max(0.001, price - over / 100) };
+  const order = {
+    asset_id: sig.token_id, market_slug: sig.slug, side: sig.side, order_type: 'FAK', max_slippage_pct: 50,
+    wallet_type: input.wallet_type, address: input.address,
+    ...(sig.side === 'BUY' ? { amount_usd: String(input.amount_usd ?? f.order_usd) } : { size: String(input.size ?? '') }),
+  };
+  const out = await desk.prepare(account, order, { source: 'copy', copySignalId: Number(sig.id), ...bound });
+  return { ...out, copy: { leader: sig.leader, trader_price: price, ...(bound.maxPrice ? { max_price: bound.maxPrice } : { min_price: bound.minPrice }), max_over_cents: over } };
+}
+
+/** A signal's side (BUY or SELL), or null: the route decides by it whether the region and pause checks apply. */
+async function signalSide(id) {
+  if (!/^\d{1,18}$/.test(String(id))) return null;
+  const { rows: [r] } = await db.query('SELECT side FROM polymarket_copy_signals WHERE id = $1', [id]);
+  return r?.side || null;
+}
+
+/* ── automatic copies: RektBull's Session Key ── */
+
+async function record(f, sess, sig, fields) {
+  const { rows: [r] } = await db.query(
+    `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, amount_usd, shares, price_limit, status, error)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (follow_id, signal_id) DO NOTHING RETURNING *`,
+    [crypto.randomUUID(), f.account_id, f.id, sess?.id || null, sig.id, sig.side, sig.slug, sig.token_id, sig.outcome,
+      fields.amount_usd ?? null, fields.shares ?? null, fields.price_limit ?? null, fields.status || 'sending', fields.error ? String(fields.error).slice(0, 300) : null]);
+  return r || null;
+}
+const skip = (f, sess, sig, why) => record(f, sess, sig, { status: 'skipped', error: why });
+
+async function finish(id, status, x = {}) {
+  const { rows: [u] } = await db.query(
+    `UPDATE polymarket_copy_orders SET status = $2, clob_order_id = $3, filled_usd = $4, filled_shares = $5, error = $6 WHERE id = $1 RETURNING *`,
+    [id, status, x.order_id || null, x.filled_usd ?? null, x.filled_shares ?? null, x.error ? String(x.error).slice(0, 300) : null]);
+  return u;
+}
+
+/** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
+async function send(row, built) {
+  const answer = await auto.sendAsSession(built, hash => db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]));
+  if (!answer.success) return finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
+  const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
+  const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
+  const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
+  if (!(usd > 0)) return finish(row.id, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
+  return finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
+}
+
+const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
+
+/** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
+async function copyBuy(f, sess, sig) {
+  if (Number(sig.usd) < Number(f.min_leader_usd)) return null; // smaller than the user's minimum: not a signal for them
+  if (await services.isPaused('predictions') || await services.isPaused('predictions_copy')) return skip(f, sess, sig, 'Automatic copies are paused by RektBull for now: nothing was bought.');
+  const why = await auto.blockedReason(sess);
+  if (why) return skip(f, sess, sig, `Not copied: ${why}.`);
+  const room = Number(sess.max_day_usd) - await auto.usedToday(sess.id);
+  const amount = floor2(Math.min(Number(f.order_usd), Number(sess.max_order_usd), room));
+  if (amount < MIN_COPY_USD) return skip(f, sess, sig, `Not copied: your 24-hour limit of $${Number(sess.max_day_usd)} is used up.`);
+  const limit = Math.min(0.999, Number(sig.price) + Number(f.max_over_cents) / 100);
+  const row = await record(f, sess, sig, { amount_usd: amount, price_limit: limit });
+  if (!row) return null; // already copied
+  try {
+    const { book, market } = await desk.context(sig.token_id, sig.slug);
+    const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
+    if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
+    const b = builders.ai(); // copies are trades RektBull places: the AI builder code
+    const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: 50 }, {
+      book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
+    });
+    if (Number(built.summary.price) > limit) {
+      return finish(row.id, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
+    }
+    return await send(row, built);
+  } catch (err) {
+    return refusedOr(row, err);
+  }
+}
+
+/** What copying bought (and hasn't sold) for this follow in this outcome, in shares. */
+async function copiedShares(followId, assetId) {
+  const { rows: [r] } = await db.query(
+    `SELECT COALESCE(SUM(CASE WHEN side = 'BUY' THEN filled_shares ELSE -filled_shares END), 0) AS n
+     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND status = 'filled'`, [followId, assetId]);
+  return Math.max(0, Number(r.n));
+}
+
+/** The trader sold: sell the same share of what copying bought for them, at no less than their price minus the limit. */
+async function copySell(f, sess, sig) {
+  if (!f.follow_sells) return null;
+  const copied = await copiedShares(f.id, sig.token_id);
+  if (!(copied >= 0.01)) return null; // copying holds none of it: nothing to follow
+  const why = await auto.exitBlockedReason(sess); // a sale is never stopped by a pause or the region
+  if (why) return skip(f, sess, sig, `The trader sold, but RektBull can't sell for you: ${why}. Sell it on this page.`);
+  const floor = Math.max(0.001, Number(sig.price) - Number(f.max_over_cents) / 100);
+  let held; let after;
+  try {
+    // Read fresh, not from the cache: a copy bought seconds ago, or the trader's sale, must show.
+    held = (await markets.positionsFor(sess.wallet, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
+    after = (await markets.positionsFor(sig.leader, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
+  } catch (err) {
+    return record(f, sess, sig, { status: 'failed', price_limit: floor, error: `The trader sold, but positions couldn't be read from Polymarket (${err.message}): nothing was sold. Sell it on this page.` });
+  }
+  // Polymarket's figures can lag a copy bought moments ago: when they show none, what copying bought is tried (Polymarket
+  // refuses a sale of shares the wallet doesn't hold, and the reason is recorded).
+  const mine = held >= 0.01 ? Math.min(copied, held) : copied;
+  const fraction = after < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (after + Number(sig.shares)));
+  let shares = floor2(mine * fraction);
+  const row = await record(f, sess, sig, { shares, price_limit: floor });
+  if (!row) return null;
+  try {
+    const { book, market } = await desk.context(sig.token_id, sig.slug);
+    if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
+    if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
+    const b = builders.ai();
+    const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: 50 }, {
+      book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
+    });
+    if (Number(built.summary.price) < floor) {
+      return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
+    }
+    return await send(row, built);
+  } catch (err) {
+    return refusedOr(row, err);
+  }
+}
+
+/** One signal for one follow: an alert, and an automatic copy when the follow has them. */
+async function onSignal(f, sig) {
+  const automatic = f.automatic && !autoWhyOff();
+  if (f.alerts && (sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd) : true)) {
+    const who = f.label || short(sig.leader);
+    await require('../services/myAgents').raise(f.account_id, [{
+      kind: 'polymarket_copy', severity: 'medium', wallet: sig.leader, dedupe: `pmcopy:${sig.id}`,
+      title: `${who} ${sig.side === 'BUY' ? 'bought' : 'sold'} ${sig.outcome || 'shares'} at ${cents(sig.price)} ($${Math.round(Number(sig.usd))}): ${sig.title || sig.slug || 'a Polymarket market'}`,
+      detail: {
+        leader: sig.leader, side: sig.side, signal_id: Number(sig.id), automatic, link: `/predictions?signal=${sig.id}#copy-card`,
+        reasons: [{ text: automatic ? 'RektBull copies it automatically within your limits; see what it did on the Predictions page.' : 'Review and copy it on the Predictions page: your wallet signs.', source: pm.SOURCES.data }],
+      },
+    }]).catch(err => logger.warn('Polymarket copy alert failed', { error: err.message }));
+  }
+  if (!automatic) return null;
+  // Only what copying would act on: a buy at least the user's minimum; a sale of something copying bought for this trader.
+  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd) : f.follow_sells && await copiedShares(f.id, sig.token_id) >= 0.01;
+  if (!relevant) return null;
+  if (Date.now() / 1000 - Number(sig.traded_at) > env.polymarketCopyMaxAgeS) {
+    const late = `Read ${Math.round((Date.now() / 1000 - Number(sig.traded_at)) / 60)} minutes after the trade, too late to copy at the trader's price: nothing was sent.`;
+    return skip(f, null, sig, sig.side === 'SELL' ? `${late} Sell it on this page if you want out.` : late);
+  }
+  const { rows: [sess] } = await db.query(`SELECT * FROM polymarket_sessions WHERE account_id = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`, [f.account_id]);
+  if (!sess) {
+    await db.query(`UPDATE polymarket_copy_follows SET automatic = false WHERE id = $1`, [f.id]);
+    return skip(f, null, sig, 'Your automatic-trading key has ended, so automatic copies are off: copy by hand, or turn automatic trading on again.');
+  }
+  return sig.side === 'BUY' ? copyBuy(f, sess, sig) : copySell(f, sess, sig);
+}
+
+/** Reads one trader from where it was left (less two minutes), records their new trades, and copies them. */
+async function watch(leader) {
+  await db.query('UPDATE polymarket_copy_leaders SET checked_at = now() WHERE leader = $1', [leader]);
+  const { rows: [l] } = await db.query('SELECT * FROM polymarket_copy_leaders WHERE leader = $1', [leader]);
+  if (!l) return 0;
+  let read;
+  try { read = await pm.trades(leader, { start: Number(l.since) - LOOKBACK_S }); } catch (err) {
+    await db.query('UPDATE polymarket_copy_leaders SET error = $2 WHERE leader = $1', [leader, String(err.message).slice(0, 300)]);
+    return 0;
+  }
+  const groups = groupTrades(read.trades).filter(g => g.traded_at >= Number(l.since) - LOOKBACK_S).reverse(); // oldest first
+  const fresh = [];
+  for (const g of groups) {
+    const { rows } = await db.query(
+      `INSERT INTO polymarket_copy_signals (leader, side, token_id, condition_id, slug, event_slug, title, outcome, price, shares, usd, traded_at, tx_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (leader, tx_hash, token_id, side) DO NOTHING RETURNING *`,
+      [leader, g.side, g.token_id, g.condition_id, g.slug, g.event_slug, g.title, g.outcome, g.price.toFixed(6), g.shares.toFixed(6), g.usd.toFixed(6), g.traded_at, g.tx_hash]);
+    // Only what happened after the first follow: the first read's window reaches two minutes back.
+    if (rows.length && g.traded_at >= Number(l.since) - (l.read_at ? LOOKBACK_S : 0)) fresh.push(rows[0]);
+  }
+  if (fresh.length) {
+    const { rows: follows } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active' ORDER BY created_at`, [leader]);
+    for (const sig of fresh) {
+      for (const f of follows) {
+        if (Math.floor(new Date(f.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
+        await onSignal(f, sig).catch(err => logger.error('Polymarket copy failed', { follow: f.id, signal: sig.id, error: err.message }));
+      }
+    }
+    logger.info('Polymarket trader read', { leader, trades: fresh.length, follows: follows.length });
+  }
+  const newest = Math.max(Number(l.since), ...groups.map(g => g.traded_at));
+  await db.query('UPDATE polymarket_copy_leaders SET since = $2, read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
+  return fresh.length;
+}
+
+/** One pass of the trade service: the traders due a read, the least recently read first. */
+async function tick() {
+  if (whyOff() || !env.databaseUrl) return 0;
+  const client = await db.getPool().connect();
+  try {
+    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
+    if (!lock.ok) return 0;
+    try {
+      const { rows } = await db.query(
+        `SELECT l.leader FROM polymarket_copy_leaders l
+         WHERE EXISTS (SELECT 1 FROM polymarket_copy_follows f WHERE f.leader = l.leader AND f.status = 'active')
+           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1))
+         ORDER BY l.checked_at NULLS FIRST LIMIT $2`,
+        [env.polymarketCopyPollMs / 1000 - 1, env.polymarketCopyMaxLeaders]);
+      let n = 0;
+      for (const r of rows) n += await watch(r.leader).catch(err => { logger.error('Polymarket copy read failed', { leader: r.leader, error: err.message }); return 0; });
+      return n;
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+/** The page's view: the status and disclosures, the follows, their trades from the last 7 days, and the automatic copies. */
+async function overview(account) {
+  const [{ rows: follows }, { rows: signals }, { rows: copies }] = await Promise.all([
+    db.query(`SELECT * FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY status = 'active' DESC, created_at DESC LIMIT 30`, [account.id]),
+    db.query(`SELECT s.* FROM polymarket_copy_signals s
+      WHERE s.leader IN (SELECT leader FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active')
+        AND s.created_at > now() - interval '7 days' ORDER BY s.traded_at DESC LIMIT 60`, [account.id]),
+    db.query(`SELECT * FROM polymarket_copy_orders WHERE account_id = $1 ORDER BY created_at DESC LIMIT 50`, [account.id]),
+  ]);
+  const sess = await auto.current(account.id);
+  return {
+    ...status(), follows: follows.map(presentFollow), signals: signals.map(presentSignal), copies: copies.map(presentOrder),
+    session: sess && ['pending', 'active'].includes(sess.status) ? { status: sess.status, max_order_usd: Number(sess.max_order_usd), max_day_usd: Number(sess.max_day_usd), stop_at: sess.stop_at } : null,
+  };
+}
+
+/** For the admin panel. */
+async function adminSummary() {
+  const { rows: [a] } = await db.query(`SELECT COUNT(*)::int AS follows, COUNT(DISTINCT leader)::int AS leaders, COUNT(*) FILTER (WHERE automatic)::int AS automatic FROM polymarket_copy_follows WHERE status = 'active'`);
+  const { rows: [o] } = await db.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(filled_usd), 0)::float AS usd FROM polymarket_copy_orders WHERE status = 'filled' AND created_at > now() - interval '24 hours'`);
+  return { why_off: whyOff(), automatic_why_off: autoWhyOff(), ...a, filled_24h: o.n, filled_usd_24h: Math.round(o.usd * 100) / 100 };
+}
+
+module.exports = {
+  CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, tick, overview, adminSummary,
+  groupTrades, leaderFrom, copiedShares, whyOff, autoWhyOff,
+};

@@ -176,7 +176,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#auto-disclosures', { hasText: 'fixed term of 180 days' }).waitFor();
     await page.getByRole('button', { name: 'Connect Test Wallet' }).click();
     const told = await page.textContent('#auto-disclosures');
-    for (const want of [/not onchain/, /Only buys/, /at least \$25/, /AI builder fee of 1% of what fills/, /automation fee of 1% of what fills, at least \$0\.25/, /Polymarket wallet/, /checks your country/]) assert.match(told, want);
+    for (const want of [/not onchain/, /The AI's entries: buys/, /Copies of traders you follow/, /at least \$25/, /AI builder fee of 1% of what fills/, /automation fee of 1% of what fills, at least \$0\.25/, /Polymarket wallet/, /checks your country/]) assert.match(told, want);
     await page.click('#auto-start');
     await page.locator('#auto-msg', { hasText: 'tick the box' }).waitFor();
     assert.equal((await db.query('SELECT COUNT(*)::int AS n FROM polymarket_sessions')).rows[0].n, 0, 'nothing prepared before the user accepts');
@@ -194,6 +194,39 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     const { rows: [rv] } = await db.query(`SELECT status FROM polymarket_batches WHERE kind = 'session_revoke'`);
     assert.equal(rv.status, 'confirmed');
     console.log('✔ automatic trading: disclosed, authorized by the user\'s key, stopped with one button');
+
+    // Copy trading: Polymarket's leaderboard, a trader looked up and followed, their trade shown, and copied with a tap:
+    // the user's own wallet signs it, with the main builder code, and the browser sends it.
+    const LEADER = '0x' + '1e'.repeat(20);
+    env.polymarketCopyEnabled = true;
+    let leaderTrades = [];
+    routes.unshift(['/v2/leaderboard', () => ({ data: [{ rank: 1, user_id: LEADER, user_name: 'Whale', pnl: 12345, volume: 99999, verified: true }] })],
+      ['/v2/trades', () => ({ data: leaderTrades, pagination: { next_cursor: null } })]);
+    await page.reload();
+    await page.locator('#copy-leaders', { hasText: 'Whale' }).waitFor();
+    assert.match(await page.textContent('#copy-leaders-note'), /Polymarket's board/);
+    assert.match(await page.textContent('#copy-disclosures'), /not onchain/);
+    assert.match(await page.textContent('#copy-disclosures'), /doesn't vet traders/);
+    await page.locator('#copy-leaders button', { hasText: 'Look' }).click();
+    await page.locator('#cp-trader', { hasText: 'Whale' }).waitFor();
+    assert.equal(await page.inputValue('#cp-leader'), LEADER);
+    assert.equal(await page.isDisabled('#cp-auto'), true, 'automatic copies need the automatic-trading key');
+    await page.click('#cp-follow');
+    await page.locator('#copy-msg', { hasText: 'Following' }).waitFor();
+    await page.locator('#copy-follows', { hasText: 'Whale' }).waitFor();
+    leaderTrades = [{ transaction_hash: '0x' + 'cd'.repeat(32), side: 'BUY', size: 1000, price: 0.02, timestamp: Math.floor(Date.now() / 1000) + 1, token_id: asset0, slug: m.slug, outcome: outcome0, title: m.question }];
+    assert.equal(await require('../../src/polymarket/copy').watch(LEADER), 1);
+    await page.reload();
+    await page.locator('#copy-signals button', { hasText: 'Copy' }).waitFor();
+    seen.order = null;
+    page.once('dialog', d => d.accept('2'));
+    await page.locator('#copy-signals button', { hasText: 'Copy' }).click();
+    await page.locator('#copy-msg', { hasText: 'Sent: filled' }).waitFor({ timeout: 20000 });
+    const cb = JSON.parse(seen.order.body);
+    assert.equal(cb.order.builder, BUILDER, 'a one-tap copy carries the main builder code');
+    const { rows: [co] } = await db.query(`SELECT source, copy_signal_id, status FROM polymarket_orders WHERE source = 'copy'`);
+    assert.equal(co.status, 'submitted'); assert.ok(co.copy_signal_id);
+    console.log('✔ copy trading: a trader found, followed, and their trade copied with a tap, signed by the wallet');
     assert.deepEqual(errors, []);
     console.log('ok: the Predictions page');
   } finally {
