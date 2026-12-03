@@ -28,14 +28,14 @@
   async function load() {
     const info = await api('GET', '/v1/points/info');
     $('token-note').textContent = info.token_note;
-    $('how').textContent = `${info.rebate_pct}% of the trading fees you pay RektBull comes back to you as RektBull Points, at $${info.point_usd} a point: swaps you sign or automate, Hyperliquid perps, Polymarket trading fees and the Polymarket profit share. Spend them on subscriptions. At most ${num(info.cap, 0)} points will ever be issued.`;
+    $('how').textContent = `${info.rebate_pct}% of the trading fees you pay RektBull comes back to you as RektBull Points, at $${info.point_usd} a point: swaps you sign or automate, Hyperliquid perps, Polymarket trading fees and the Polymarket profit share. Spend them on subscriptions. At most ${num(info.cap, 0)} points will ever be issued as rewards (${Math.round(info.cap / info.total_supply * 100)}% of the ${num(info.total_supply, 0)} total supply).`;
     if (!RB.signedIn()) return subs(info.subscriptions);
     const p = await api('GET', '/v1/points');
     $('how').textContent = p.how; // a referred user's own rate, with their cash back
     $('balance').replaceChildren(
       el('div', { class: 'tile' }, el('span', { class: 'small muted' }, 'Balance'), el('h3', {}, `${num(p.balance)} points`)),
       el('div', { class: 'tile' }, el('span', { class: 'small muted' }, 'Worth in subscriptions'), el('h3', {}, usd(p.value_usd))));
-    $('supply').textContent = `${num(p.supply.issued, 0)} of ${num(p.supply.cap, 0)} RektBull Points issued so far; ${num(p.supply.remaining, 0)} remain. When they run out, rebates stop.`;
+    $('supply').textContent = `${num(p.supply.issued, 0)} of ${num(p.supply.cap, 0)} reward points issued so far (of a ${num(p.supply.total_supply, 0)} total supply); ${num(p.supply.remaining, 0)} remain. When they run out, rebates stop.`;
     subs(p.subscriptions, p.balance);
     $('history-card').hidden = false;
     $('history').replaceChildren(...(p.history.length ? p.history.map(h => el('tr', {},

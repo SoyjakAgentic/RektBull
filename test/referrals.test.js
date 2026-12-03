@@ -93,7 +93,7 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   assert.strictEqual(await pts(R.id, 'referral'), 100, '10% of $100 at $0.10 a point');
   assert.strictEqual(await cash(E.id, 'referee'), 10);
   assert.strictEqual(await cash(R.id, 'referrer'), 30);
-  assert.strictEqual(await pts(S.id), 25, 'everyone else: the usual 25% rebate');
+  assert.strictEqual(await pts(S.id), 30, 'everyone else: the usual 30% rebate');
   assert.strictEqual((await points.overview(E.id)).rebate_pct, 20);
 
   // A partner rate replaces the 30% (capped at 40%); a frozen referrer earns nothing new, and the referred user still does.

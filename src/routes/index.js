@@ -161,7 +161,7 @@ const rewardPoints = require('../rewards/points');
 router.get('/v1/points', requireAuth, async (req, res) => res.json(await rewardPoints.overview(req.account.id)));
 router.get('/v1/points/info', (_req, res) => {
   const c = rewardPoints.config();
-  res.json({ point_usd: c.point_usd, rebate_pct: c.rebate_bps / 100, cap: c.cap, token_note: c.token_note, subscriptions: rewardPoints.passPrices(c) });
+  res.json({ point_usd: c.point_usd, rebate_pct: c.rebate_bps / 100, cap: c.cap, total_supply: c.total_supply, token_note: c.token_note, subscriptions: rewardPoints.passPrices(c) });
 });
 router.post('/v1/points/passes/:product', requireAuth, async (req, res) => {
   try {

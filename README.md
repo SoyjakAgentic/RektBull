@@ -39,7 +39,7 @@ payments.
 | `GET /perps`, `GET /v1/hyperliquid/markets`, `…/account`, `…/approvals` | Hyperliquid perps: markets for everyone; the signed-in wallet's own margin, positions, orders and approvals (docs/HYPERLIQUID.md) |
 | `GET /v1/crosschain/config`, `POST /v1/crosschain/quotes`, `…/swaps/:id/submitted`, `GET …/swaps` | Cross-chain swaps: Relay first, then LI.FI; each quote checked (RektBull's 0.5%, the provider's own contracts, the user's own wallet, a simulation), sent by the user's wallet (docs/CROSSCHAIN.md) |
 | `POST /v1/hyperliquid/exchange` | Passes on an order, cancel, leverage change or approval signed in the browser; never a transfer or withdrawal |
-| `GET /points`, `GET /v1/points`, `POST /v1/points/passes/:product` | RektBull Points: a rebate of trading fees (25%, $0.10 a point, at most 1 billion), spent on subscriptions (docs/POINTS.md) |
+| `GET /points`, `GET /v1/points`, `POST /v1/points/passes/:product` | RektBull Points: a rebate of trading fees (30%, $0.10 a point, at most 600 million as rewards, of a 1 billion supply), spent on subscriptions (docs/POINTS.md) |
 | `GET /predictions`, `GET /v1/polymarket/events`, `…/markets/:slug`, `…/books/:assetId`, `…/positions` | Polymarket: markets, order books, resolution notes and positions (docs/POLYMARKET.md) |
 | `GET /v1/polymarket/wallet`, `POST …/wallet/deploy`, `…/wallet/transactions`, `POST /v1/polymarket/orders` | The user's Polymarket wallet set-up and orders, prepared for their wallet to sign; signed orders go from the browser to Polymarket |
 | `GET /v1/hyperliquid/auto`, `POST …/auto/grant`, `…/auto/revoke`, `POST/DELETE …/auto/intents` | Automatic perps trading through RektBull's agent, within the user's limits (enforced by RektBull, not onchain) |

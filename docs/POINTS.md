@@ -9,7 +9,8 @@ for safety checks (`src/payments/points.js`), which are a different allowance.
 | Rebate | 30% of each trading fee (owner's decision, 3 December 2026; 25% before) | Admin panel, "RektBull Points" |
 | A referred user's rate (12 months) | 20% of each fee, plus 10% in cash; the referrer gets 10% (source `referral`) plus 30% in cash (docs/REFERRALS.md) | `REFERRAL_*` settings |
 | A point is worth | $0.10 of subscriptions | Admin panel |
-| Most ever issued | 1,000,000,000 points | Fixed in the code (`CAP`) |
+| Total supply | 1,000,000,000 points (= tokens, 1:1) | Fixed in the code (`TOTAL_SUPPLY`) |
+| Most ever issued as rewards | 600,000,000 points, 60% of the total supply (owner's decision, 3 December 2026) | Fixed in the code (`CAP`) |
 | Token wording on the page | "RektBull Points will be convertible 1:1 for a RektBull utility token at its token generation event (TGE)." | Admin panel |
 
 So a $10 fee earns 30 points ($3.00 of subscriptions).
@@ -34,7 +35,9 @@ A rebate that can't be written (or, for an order fill, priced) is logged and nev
 
 ## The cap
 
-At most 1,000,000,000 RektBull Points are ever issued. Issuing is serialised
+The total supply is 1,000,000,000 points, the same as the token's, 1:1. Of
+that, at most 600,000,000 (60%) are ever issued as rewards (rebates and
+referral points); the rest is outside this code. Issuing is serialised
 (a Postgres advisory lock), so the cap is never passed. The last rebate is cut
 to what's left and says so. After that, rebates stop; points already earned
 stay. The page and the admin panel show how many remain.
@@ -54,7 +57,8 @@ The wording is an admin setting, so it can change without a code change.
   regulators look at to decide whether points are a token presale (a security),
   whatever the token is called. Get legal advice before launch, especially
   where the swap desk isn't region-blocked.
-- **What the cap does.** It bounds a 1:1 conversion at 1,000,000,000 tokens.
+- **What the cap does.** It bounds what rewards convert to at 600,000,000 tokens, 60% of the 1,000,000,000 supply.
+  At 30% and $0.10 a point, it's reached after about $200M of trading fees.
 
 ## API
 

@@ -140,7 +140,7 @@ const FAQ = {
   '/points': [
     ['How do I earn RektBull Points?', 'Trade through RektBull: a share of every trading fee you pay comes back as points (30% by default, at $0.10 a point). That covers swaps you sign or automate, Hyperliquid perps, Polymarket trading fees and the Polymarket profit share. Points are credited once the trade is confirmed.'],
     ['What can I do with them?', 'Spend them on subscriptions such as Safety Pro, at the point\'s value. The page also says what is planned for points at a future RektBull token launch.'],
-    ['Is there a limit?', 'At most 1,000,000,000 RektBull Points will ever be issued. When they run out, rebates stop; points you already have stay yours.'],
+    ['Is there a limit?', 'At most 600,000,000 RektBull Points will ever be issued as rewards: 60% of the 1,000,000,000 total supply. When they run out, rebates stop; points you already have stay yours.'],
     ['Are these the free points for safety checks?', 'No. The monthly free points for checks are a separate allowance. RektBull Points are earned from trading fees.'],
   ],
   '/predictions': [
