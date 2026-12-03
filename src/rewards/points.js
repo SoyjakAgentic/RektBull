@@ -93,6 +93,13 @@ async function credit({ accountId, source, ref, feeUsd, note = null }) {
   if (!(Number(feeUsd) > 0)) return null;
   return db.tx(async c => {
     await c.query('SELECT pg_advisory_xact_lock($1)', [LOCK_ID]);
+    // Once per fee, to one account (final review, FR-A2): a fee already credited to anyone pays nothing more, neither
+    // Points nor cash, even when it earned no Points the first time (under 0.0001, or past the cap).
+    const { rowCount: first } = await c.query(
+      'INSERT INTO fee_credits (source, ref, account_id, fee_usd) VALUES ($1, $2, $3, $4) ON CONFLICT (source, ref) DO NOTHING',
+      [source, String(ref), accountId, Number(feeUsd)],
+    );
+    if (!first) return null;
     const cfg = config();
     const split = await require('./referrals').onFee(c, { accountId, source, ref, feeUsd });
     const row = await grant(c, { accountId, source, ref, feeUsd, note, want: pointsFor(feeUsd, split ? { ...cfg, rebate_bps: split.pointsBps } : cfg) });

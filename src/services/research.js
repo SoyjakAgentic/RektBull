@@ -199,7 +199,8 @@ async function draftAndCheck(facts) {
 /* ── 4. review ── */
 
 async function notifyOwners(week) {
-  const { rows } = await db.query('SELECT id, wallet FROM accounts WHERE wallet = ANY($1::text[])', [env.adminWallets]);
+  // The owners: an EVM or a Solana wallet in ADMIN_WALLETS (kept lower-case there).
+  const { rows } = await db.query('SELECT id, COALESCE(wallet, solana_wallet) AS wallet FROM accounts WHERE lower(wallet) = ANY($1::text[]) OR lower(solana_wallet) = ANY($1::text[])', [env.adminWallets]);
   const raised = [];
   for (const a of rows) {
     const { rows: ins } = await db.query(

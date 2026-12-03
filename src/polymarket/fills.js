@@ -5,8 +5,13 @@
  * Points: each confirmed fill of an order RektBull prepared earns its user a
  * rebate of the builder fee on it.
  *
- * A fill is matched to a user by the order hash RektBull stored when it
- * prepared the order (`takerOrderHash`), or else by the fill's maker wallet.
+ * A fill is matched to a user only by what proves the user's own key is behind it (final review, FR-A1, A3):
+ *   - a TAKER fill, by the hash of the order RektBull prepared (`takerOrderHash`), when that order was for the fill's
+ *     wallet. The hash covers the order's signer, the account's own key, so a filled order with it was that key's;
+ *     an automatic entry's hash is the order RektBull's Session Key signed for the user's Deposit Wallet;
+ *   - otherwise, by the fill's wallet, only when it's derived from an account's own key: the key itself (an EOA) or
+ *     the Deposit Wallet worked out from it. A wallet an account only named (a Proxy, a Safe, an older Deposit
+ *     Wallet; anyone can name any address) is never matched this way.
  * The fee is RektBull's builder rate on the fill's USDC size (`sizeUsdc`, six
  * decimals): the taker rate for a TAKER trade, the maker rate otherwise. The
  * feed's own fee fields aren't documented as the builder fee, so they aren't
@@ -23,20 +28,37 @@ const LOOKBACK_S = 2 * 86400; // every pass reads the last two days: a fill miss
 const MAX_PAGES = 50;
 const END = 'LTE='; // the feed's last-page cursor
 
-/** The account a fill belongs to: by the order RektBull prepared, else by the wallet that made it. */
+/** Is `wallet` derived from `signer` (the account's own key): the key itself, or its Deposit Wallet? */
+function ownedBy(wallet, signer) {
+  if (!/^0x[0-9a-f]{40}$/i.test(String(signer || ''))) return false;
+  const w = String(wallet).toLowerCase();
+  if (w === String(signer).toLowerCase()) return true;
+  try { return w === require('./wallets').depositWalletAddress(signer).toLowerCase(); } catch { return false; }
+}
+
+/** The account a fill belongs to: by the order RektBull prepared, else by a wallet derived from its own key; or null. */
 async function accountFor(t) {
-  const hash = String(t.takerOrderHash || '').toLowerCase();
-  if (hash) {
-    const { rows } = await db.query('SELECT account_id FROM polymarket_orders WHERE lower(order_hash) = $1 LIMIT 1', [hash]);
-    if (rows[0]) return rows[0].account_id;
-  }
   const maker = String(t.maker || '').toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(maker)) return null;
-  const { rows } = await db.query('SELECT account_id FROM polymarket_orders WHERE wallet = $1 ORDER BY created_at DESC LIMIT 1', [maker]);
-  if (rows[0]) return rows[0].account_id;
-  // An automatic entry: the Deposit Wallet a user authorized RektBull's Session Key for.
-  const { rows: s } = await db.query('SELECT account_id FROM polymarket_sessions WHERE wallet = $1 ORDER BY created_at DESC LIMIT 1', [maker]);
-  return s[0]?.account_id || null;
+  const hash = String(t.takerOrderHash || '').toLowerCase();
+  // takerOrderHash is the taker's order: RektBull's user's only on a TAKER fill (FR-A3).
+  if (hash && String(t.tradeType || '').toUpperCase() === 'TAKER') {
+    const { rows: [o] } = await db.query('SELECT account_id, wallet FROM polymarket_orders WHERE lower(order_hash) = $1 ORDER BY created_at LIMIT 1', [hash]);
+    if (o && String(o.wallet).toLowerCase() === maker) return o.account_id;
+    const { rows: [a] } = await db.query(
+      `SELECT a.account_id, s.wallet FROM polymarket_auto_orders a JOIN polymarket_sessions s ON s.id = a.session_id WHERE lower(a.order_hash) = $1 LIMIT 1`,
+      [hash],
+    );
+    if (a && String(a.wallet).toLowerCase() === maker) return a.account_id;
+  }
+  // By the wallet: the newest order or session for it whose own key it's derived from.
+  const { rows } = await db.query(
+    `SELECT account_id, signer, created_at FROM polymarket_orders WHERE wallet = $1 AND wallet_type IN ('eoa', 'deposit')
+     UNION ALL SELECT account_id, signer, created_at FROM polymarket_sessions WHERE lower(wallet) = $1
+     ORDER BY created_at DESC LIMIT 20`,
+    [maker],
+  );
+  return rows.find(r => ownedBy(maker, r.signer))?.account_id || null;
 }
 
 /** RektBull's builder fee on one fill, in dollars, at the rates of the code it carried. */
@@ -75,4 +97,4 @@ async function tick({ now = Date.now() } = {}) {
   return { read, credited };
 }
 
-module.exports = { tick, feeOf, accountFor, LOOKBACK_S };
+module.exports = { tick, feeOf, accountFor, ownedBy, LOOKBACK_S };

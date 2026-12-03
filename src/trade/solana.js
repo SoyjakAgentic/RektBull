@@ -463,7 +463,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 function planOf({ side, token, wallet, price, usd, total, swapIn, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction }) {
   const feeUsd = Math.round(lamportsToSol(feeLamports) * price * 100) / 100;
   const feeView = fee && feeLamports > 0n
-    ? { pct: fee.bps / 100, asset: 'SOL', amount: fmtSol(feeLamports), usd: feeUsd, taken_by: side === 'buy' ? 'a SOL transfer to RektBull in the same transaction as the buy' : 'a SOL transfer to RektBull from the sale, in the same transaction: a share of the least the sale is sure to bring' }
+    ? { pct: fee.bps / 100, asset: 'SOL', amount: fmtSol(feeLamports), usd: feeUsd, raw: feeLamports.toString(), recipient: fee.wallet, taken_by: side === 'buy' ? 'a SOL transfer to RektBull in the same transaction as the buy' : 'a SOL transfer to RektBull from the sale, in the same transaction: a share of the least the sale is sure to bring' }
     : null;
   const valueUsd = side === 'buy' ? usd : lamportsToSol(terms.minOut - feeLamports) * price;
   const route = b.routePlan.map(p => p.swapInfo.label);
@@ -500,12 +500,19 @@ function isSignature(s) {
  * How much of `mint` the transaction moved for `owner`: positive in, negative
  * out, from the transaction's own token balances; null when it hasn't landed.
  */
-async function moved(signature, owner, mint) {
+async function moved(signature, owner, mint, feeWallet = null) {
   const tx = await rpc.solanaRpc('getTransaction', [signature, { encoding: 'json', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]);
   if (!tx) return null;
   if (tx.meta?.err) return { failed: true };
   const sum = list => (list || []).filter(x => x.owner === owner && x.mint === mint).reduce((t, x) => t + BigInt(x.uiTokenAmount.amount), 0n);
-  return { amount: sum(tx.meta?.postTokenBalances) - sum(tx.meta?.preTokenBalances) };
+  const out = { amount: sum(tx.meta?.postTokenBalances) - sum(tx.meta?.preTokenBalances) };
+  // Who signed it (the fee payer, the first key), and the SOL the fee wallet gained in it (referral audit, F1).
+  const keys = [...(tx.transaction?.message?.accountKeys || []), ...(tx.meta?.loadedAddresses?.writable || []), ...(tx.meta?.loadedAddresses?.readonly || [])]
+    .map(k => (typeof k === 'string' ? k : k?.pubkey));
+  if (keys.length) out.signer = keys[0];
+  const i = feeWallet ? keys.indexOf(feeWallet) : -1;
+  if (i >= 0 && tx.meta?.postBalances?.[i] !== undefined) out.received = { [feeWallet]: BigInt(tx.meta.postBalances[i]) - BigInt(tx.meta.preBalances[i]) };
+  return out;
 }
 
 /**

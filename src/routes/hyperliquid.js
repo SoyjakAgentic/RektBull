@@ -137,10 +137,15 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
     },
   });
   if (proposal) await protect.acted(proposal.id);
-  // RektBull Points: a rebate of the builder fee on what filled (Hyperliquid's own answer, not the page's).
+  // RektBull Points: a rebate of the builder fee on what filled (Hyperliquid's own answer, not the page's), only when the
+  // order was signed for this account's own Hyperliquid account (its wallet, or an agent it approved).
   const b = req.body?.action?.builder;
   const filledUsd = (out.results || []).filter(r => r.filled).reduce((s, r) => s + r.size * r.avg_px, 0);
-  if (out.type === 'order' && b && filledUsd > 0) {
+  const ours = out.type === 'order' && b && filledUsd > 0 && await relay.signedFor(req.body, req.account.wallet).catch(err => {
+    require('../config/logger').warn('perps: whose order this was couldn\'t be read; no Points rebate', { error: err.message });
+    return false;
+  });
+  if (ours) {
     await require('../rewards/points').safeCredit({ accountId: req.account.id, source: 'perps', ref: `${req.account.id}:${req.body.nonce}`, feeUsd: filledUsd * b.f / 100000 });
   }
   res.json(out);

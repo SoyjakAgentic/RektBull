@@ -326,7 +326,7 @@
         await switchChain(chainHex(t.chain || i.chain));
         txHash = await sendCalls(t.calls, t.fees);
       }
-      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt });
+      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && sentSteps ? { step_hashes: sentSteps } : {}) });
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.`, 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
       await loadHistory();
@@ -366,7 +366,9 @@
    * Sends the calls: as one batch where the wallet supports it (EIP-5792), else one by one. Returns the swap's hash.
    * With fees (Fast or Fastest), one by one, each with that fee: a batch leaves the fee to the wallet.
    */
+  let sentSteps = null; // each step's transaction, when sent one by one: where the trade service looks for the fee
   async function sendCalls(bundle, fees = null) {
+    sentSteps = null;
     const calls = bundle.calls.map(c => ({ to: c.to, data: c.data, value: c.value }));
     const fee = fees?.max_fee_per_gas ? { maxFeePerGas: fees.max_fee_per_gas, maxPriorityFeePerGas: fees.max_priority_fee_per_gas } : null;
     if (!fee) try {
@@ -385,8 +387,10 @@
     }
     // One at a time: each step waits for the one before it (a curve buy spends what the swap before it delivered).
     let last = null, confirm = null;
+    sentSteps = {};
     for (const [i, c] of bundle.calls.entries()) {
       last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
+      if (c.step && !sentSteps[c.step]) sentSteps[c.step] = last;
       if (c.step === (bundle.confirm_step || 'swap')) confirm = last;
       if (i < bundle.calls.length - 1) await waitFor(last);
     }
@@ -422,8 +426,8 @@
   async function pollUntilDone(id) {
     for (let i = 0; i < 60; i++) {
       const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
-      if (p && ['confirmed', 'failed'].includes(p.status)) {
-        say('trade-msg', p.status === 'confirmed' ? 'Trade confirmed onchain.' : `Trade failed: ${p.error}`, p.status === 'confirmed' ? 'ok' : 'bad');
+      if (p && ['confirmed', 'failed', 'unverified'].includes(p.status)) {
+        say('trade-msg', p.status === 'confirmed' ? 'Trade confirmed onchain.' : p.status === 'unverified' ? `Sent, but not verified: ${p.error}` : `Trade failed: ${p.error}`, p.status === 'confirmed' ? 'ok' : p.status === 'unverified' ? 'warn' : 'bad');
         return loadHistory();
       }
       await new Promise(r => setTimeout(r, 5000));

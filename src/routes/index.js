@@ -2,7 +2,7 @@ const express = require('express');
 const env = require('../config/env');
 const db = require('../config/db');
 const siwe = require('../auth/siwe');
-const { requireAuth, requireEvmWallet, requireAdmin } = require('../middleware/auth');
+const { requireAuth, requireEvmWallet, requireAdmin, requireFreshAdmin, requireFreshSignIn } = require('../middleware/auth');
 const { publicCatalog } = require('../payments/catalog');
 const { methods } = require('../payments/stablecoins');
 const credits = require('../payments/credits');
@@ -62,14 +62,14 @@ router.post('/v1/auth/verify', async (req, res) => {
 // Link the other kind of wallet to the signed-in account: it signs a link message, like a sign-in.
 // Not from an extension token: only a full sign-in can change the account's wallets.
 const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to change your wallets.' }) : next());
-router.post('/v1/auth/link/nonce', requireAuth, fullSession, async (req, res) => {
+router.post('/v1/auth/link/nonce', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.createChallenge({ address: req.body?.address, chainId: req.body?.chain_id, kind: req.body?.kind, linkAccountId: req.account.id }));
 });
-router.post('/v1/auth/link/verify', requireAuth, fullSession, async (req, res) => {
-  res.json(await siwe.linkWallet({ accountId: req.account.id, challengeId: req.body?.challenge_id, signature: req.body?.signature }));
+router.post('/v1/auth/link/verify', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
+  res.json(await siwe.linkWallet({ accountId: req.account.id, challengeId: req.body?.challenge_id, signature: req.body?.signature, session: { sat: req.account.sat, sw: req.account.sw, exp: req.account.exp } }));
 });
-router.post('/v1/auth/unlink', requireAuth, fullSession, async (req, res) => {
-  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind }));
+router.post('/v1/auth/unlink', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
+  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind, session: { sat: req.account.sat, sw: req.account.sw, exp: req.account.exp } }));
 });
 
 router.get('/v1/me', requireAuth, async (req, res) => {
@@ -191,6 +191,7 @@ router.put('/v1/referrals/code', requireAuth, fullSession, refHandle(async (req,
 router.post('/v1/referrals/attach', requireAuth, refHandle(async (req, res) => res.json(await referrals.attach(req.account, req.body?.code))));
 router.post('/v1/referrals/withdrawals', requireAuth, fullSession, refHandle(async (req, res) => res.status(201).json(await referrals.prepareWithdrawal(req.account, req.body || {}))));
 router.post('/v1/referrals/withdrawals/:id/sign', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.confirmWithdrawal(req.account, req.params.id, req.body?.signature))));
+router.post('/v1/referrals/withdrawals/:id/cancel', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.cancelWithdrawal(req.account, req.params.id))));
 
 /* ── AI forecasts and proposals (forecasts/): a public track record; proposals for Safety Pro users who ask ── */
 const aiProposals = require('../forecasts/proposals');
@@ -605,17 +606,17 @@ router.get('/v1/admin/research/drafts', requireAuth, requireAdmin, researchCall(
   newsletter_ready: !!env.resendApiKey && !!env.operatorPostalAddress,
 })));
 // Makes (or remakes) a week's draft by hand, e.g. the first one at launch.
-router.post('/v1/admin/research/digest', requireAuth, requireAdmin, researchCall(req => {
+router.post('/v1/admin/research/digest', requireAuth, requireFreshAdmin, researchCall(req => {
   const at = req.body?.week_start ? mondayOf(req.body.week_start) : null;
   return research.makeDigest(at ? { start: at, end: new Date(at.getTime() + 7 * 86400000) } : research.lastWeek());
 }));
-router.post('/v1/admin/research/digests/:week/publish', requireAuth, requireAdmin, researchCall(async req => {
+router.post('/v1/admin/research/digests/:week/publish', requireAuth, requireFreshAdmin, researchCall(async req => {
   mondayOf(req.params.week);
   const published = await research.publish(req.params.week, { text: req.body && 'text' in req.body ? req.body.text : undefined, accountId: req.account.id });
   require('../services/indexnow').ping([`/research/${req.params.week}`, '/research']); // tells search engines; never holds up the answer
   return published;
 }));
-router.post('/v1/admin/research/digests/:week/skip', requireAuth, requireAdmin, researchCall(req => {
+router.post('/v1/admin/research/digests/:week/skip', requireAuth, requireFreshAdmin, researchCall(req => {
   mondayOf(req.params.week);
   return research.skip(req.params.week, { accountId: req.account.id });
 }));
@@ -631,13 +632,13 @@ const sponsoredCall = fn => async (req, res) => {
   }
 };
 router.get('/v1/admin/research/sponsored', requireAuth, requireAdmin, sponsoredCall(async () => ({ sponsored: await sponsored.report() })));
-router.post('/v1/admin/research/digests/:week/sponsored', requireAuth, requireAdmin, sponsoredCall(req => {
+router.post('/v1/admin/research/digests/:week/sponsored', requireAuth, requireFreshAdmin, sponsoredCall(req => {
   mondayOf(req.params.week);
   const post = sponsored.parse(req.body);
   if (post.error) throw new sponsored.SponsoredRefused(post.error);
   return sponsored.put(req.params.week, post, { accountId: req.account.id });
 }));
-router.delete('/v1/admin/research/digests/:week/sponsored/:placement', requireAuth, requireAdmin, sponsoredCall(req => {
+router.delete('/v1/admin/research/digests/:week/sponsored/:placement', requireAuth, requireFreshAdmin, sponsoredCall(req => {
   mondayOf(req.params.week);
   if (!['top', 'bottom'].includes(req.params.placement)) throw new sponsored.SponsoredRefused('placement must be top or bottom');
   return sponsored.remove(req.params.week, req.params.placement);
@@ -829,8 +830,8 @@ router.get('/v1/admin/provider-usage', requireAuth, requireAdmin, async (_req, r
 
 // Airdrops for the finder: each is checked when added (root onchain, proofs, a simulated claim).
 router.get('/v1/admin/airdrops', requireAuth, requireAdmin, claimCall(async () => ({ programs: await claims.programs({ all: true }) })));
-router.post('/v1/admin/airdrops', requireAuth, requireAdmin, validated(claims.parseProgram), claimCall(req => claims.addProgram(req.input, req.account.id)));
-router.patch('/v1/admin/airdrops/:id', requireAuth, requireAdmin, claimCall(req => {
+router.post('/v1/admin/airdrops', requireAuth, requireFreshAdmin, validated(claims.parseProgram), claimCall(req => claims.addProgram(req.input, req.account.id)));
+router.patch('/v1/admin/airdrops/:id', requireAuth, requireFreshAdmin, claimCall(req => {
   if (!/^\d+$/.test(req.params.id)) throw new claims.ClaimRefused('No such airdrop.', 404);
   return claims.setActive(req.params.id, req.body?.active);
 }));
