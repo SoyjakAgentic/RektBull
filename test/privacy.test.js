@@ -39,6 +39,15 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     for (const page of ['/', '/safety', '/extension', '/trade']) assert.match(await (await fetch(base + page)).text(), /href="\/privacy"/, `${page} links to it`);
   });
 
+  await t.test('the terms of use name the operator and contact, link the privacy page, and every page links to them', async () => {
+    const html = await (await fetch(base + '/terms')).text();
+    assert.match(html, /RektBull is run by Bull &amp; &lt;Co&gt;\./);
+    assert.match(html, /mailto:privacy@rektbull\.test/);
+    assert.match(html, /<a href="\/privacy">privacy page<\/a>/);
+    assert.ok(!html.includes('{{'), 'no placeholder left');
+    for (const page of ['/', '/safety', '/trade', '/privacy']) assert.match(await (await fetch(base + page)).text(), /href="\/terms"/, `${page} links to it`);
+  });
+
   // Data across features.
   await require('../src/payments/credits').add(acct.id, 500, 'adjustment', 'test:grant');
   await db.query(`INSERT INTO monitored_wallets (account_id, wallet, label) VALUES ($1, $2, 'main')`, [acct.id, acct.wallet]);

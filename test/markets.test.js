@@ -90,7 +90,7 @@ test('API and the site-wide changes: compressed responses; pages that only sign 
   assert.equal(page.headers.get('content-encoding'), 'gzip', 'pages are compressed');
   const html = await page.text();
   assert.ok(html.includes('<a href="/markets" aria-current="page">'));
-  for (const p of ['/', '/discover', '/markets', '/find', '/governance', '/extension', '/privacy']) {
+  for (const p of ['/', '/discover', '/markets', '/find', '/governance', '/extension', '/privacy', '/terms']) {
     assert.ok(!(await (await fetch(base + p)).text()).includes('ethers.umd.min.js'), `${p} doesn't load ethers`);
   }
   for (const p of ['/safety', '/trade']) assert.ok((await (await fetch(base + p)).text()).includes('ethers.umd.min.js'), `${p} still does (its own code uses it)`);
