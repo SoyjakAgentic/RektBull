@@ -280,6 +280,8 @@ test('referral withdrawals: final review (FR)', { skip: !DB && 'set TEST_DATABAS
     assert.strictEqual(minedTo('bsc', p.R.wallet).length, 1, 'paid once');
 
     // A speed-up that can't raise the fee by 10% under the chain's ceiling signs nothing: the current one keeps going out.
+    // The network's price is back at 0.1 gwei (set here, not left to ethers' short cache of the last answer).
+    bsc.gasPrice = 100_000_000n;
     const p2 = await pair(); await earn(p2, 30);
     const q2 = await withdrawEvm(p2, 20, 'usdt_bsc');
     await payouts.tick();
