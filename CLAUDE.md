@@ -111,6 +111,15 @@
   passed RektBull's checks; that, and when to sell, is the trade service's rule, not the program's, and
   the page must say so, and that the most a user can lose is the budget (in SOL and dollars).
   Cancelling and withdrawing are never blocked.
+  **The same exception on Solana DEX pools and launchpads, approved by the owner (3 December 2026)**: the order program's
+  `dex_buy` and `dex_sell` (docs/BUDGET_ORDERS.md, "Solana DEX pools and launchpads") trade a budget, under the same
+  limits and the same code, on Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools and Meteora DLMM, DAMM v2 and
+  DBC: only those venues' own single-pool swaps, only in a pool their program owns between the coin and wrapped SOL (a
+  launchpad's: the coin's own curve), a DEX pool with at least the budget's `min_liquidity`, and every buy and every
+  sale needs the budget's checker's Ed25519 signature of that exact trade, minutes before: RektBull's checks key (KMS),
+  used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the
+  page must say that someone with both RektBull keys could spend the budget, within its limits, in pools they set up:
+  **the most a user can lose is the budget**.
   **The same exception on BNB Chain and Base, approved by the owner (29 November 2026)**: the audited
   `RektBullMemeBudgets` contract (docs/BUDGET_ORDERS.md, "BNB Chain and Base") enforces the same limits onchain
   (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling on what was paid),

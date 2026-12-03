@@ -170,7 +170,7 @@ impl Chain {
         let user = self.user.insecure_clone();
         let budget = Pubkey::find_program_address(&[BUDGET_SEED, key(&user).as_ref(), &nonce.to_le_bytes()], &rektbull_orders::ID).0;
         let now = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
-        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400, max_loss_bps: 5_000 };
+        let p = BudgetParams { executor: key(&self.exec), per_trade_max: SOL / 5, period_max: SOL / 2, period_secs: 86_400, max_buys: 4, total_max: SOL, max_mcap_lamports, valid_until: now + 86_400, max_loss_bps: 5_000, checker: Default::default(), min_liquidity: 0 };
         let metas = rektbull_orders::accounts::PlaceBudget { owner: key(&user), budget, system_program: system_program::ID }.to_account_metas(None);
         self.send(&[ix(rektbull_orders::ID, metas, rektbull_orders::instruction::PlaceBudget { nonce, p }.data())], &[&user], &[]).unwrap();
         budget

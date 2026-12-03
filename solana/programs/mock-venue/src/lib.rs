@@ -2,7 +2,7 @@
 //! address in the test chain). Swaps at whatever rate the test asks, and can misbehave on purpose.
 //! Never deployed.
 //!
-//! Instruction data: [Jupiter's `route` id: 8 bytes][op: u8][a: u64 LE][b: u64 LE]. The vault is the PDA ["vault"], a system account that
+//! Instruction data: [Jupiter's `route` id: 8 bytes][op: u8][a: u64 LE][b: u64 LE][skip: u8, with op 0x40]. The vault is the PDA ["vault"], a system account that
 //! holds SOL and is the authority of the venue's token accounts.
 
 use anchor_lang::solana_program::{
@@ -56,11 +56,13 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
     let (vault, bump) = Pubkey::find_program_address(&[b"vault"], program_id);
     let vault_seeds: &[&[u8]] = &[b"vault", &[bump]];
     let it = &mut accounts.iter();
-    // PumpSwap's layout: the pool first (ignored by the stand-in).
-    if op & 0x80 != 0 {
+    // PumpSwap's layout: the pool first (ignored by the stand-in). Or, with 0x40, the first `data[17]` accounts (a DEX
+    // venue's accounts before and including its pool, wherever that venue takes it).
+    let skip = if op & 0x40 != 0 { *data.get(17).ok_or(ProgramError::InvalidInstructionData)? as usize } else { (op & 0x80 != 0) as usize };
+    for _ in 0..skip {
         next_account_info(it)?;
-        op &= 0x7f;
     }
+    op &= 0x3f;
     match op {
         // Tokens in, tokens out: [trader (signer), from, in_mint, vault_in, vault_out, out_mint, to, vault, token_in_program, token_out_program]
         0 => {

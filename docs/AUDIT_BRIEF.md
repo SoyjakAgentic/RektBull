@@ -12,7 +12,7 @@ fixed or explicitly accepted.*
 | `contracts/contracts/RektBullSafeModule.sol` | 46 | 81 |
 | `contracts/contracts/RektBullYieldRouter.sol` (automatic yield rebalancing; [YIELD_ROUTER.md](YIELD_ROUTER.md) states its guarantees, `contracts/test/yieldRouter.test.js` tries to break them on a Base mainnet fork; the pre-audit fixes of 12 November 2026, the best-venue rule for deposits, the fee-free redeposit window and the Aave health-factor floor, and the accepted rate-manipulation risk are in YIELD_ROUTER.md) | — | ~310 |
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
-| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
+| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; their trades on DEX pools and launchpads beyond pump.fun (Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC, with a second key's Ed25519 signature on every trade; added 3 December 2026) are in BUDGET_ORDERS.md "Solana DEX pools and launchpads" and `tests/dex.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
 | `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base and BNB Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
 | **Total** | **273 + the Yield and Meme Routers** | |
@@ -173,6 +173,18 @@ Please look hard at these:
       contract becomes `_activePool`?
     - **Solidly pools.** Aerodrome's and Camelot v2's own `getAmountOut` prices the swap; can a pool from those
       factories return an amount that drains the input without delivering?
+12. **The Solana program's DEX venues (`dex_buy`, `dex_sell`, added 3 December 2026).**
+    - **The checker's signature** (`verify_check`): the Ed25519 instruction just before, one signature, its key,
+      signature and message all inside it (offsets with instruction index `u16::MAX`). Can its offsets, another
+      Ed25519 instruction, or a message for another budget, position, side or sequence number pass? Is the sequence
+      number (the budget's `total_used`, the position's `amount`) enough to stop a replay within the 15 minutes?
+    - **Pools** (`dex_pool`, `DEX_VENUES`): the owner, the discriminator (Raydium AMM v4: the size), the two coins and
+      the wrapped-SOL vault at the offsets read from live pools, and the pool's place in each swap's accounts. Can a
+      swap in the allowed list reach a pool other than the one checked (a second pool in its accounts, a router), or
+      can a pool account of another type with the same discriminator (Raydium's `PoolState` is shared by CPMM, CLMM and
+      LaunchLab, told apart by owner) pass?
+    - **The allowed swaps:** is every id in `DEX_VENUES` a single-pool swap with nothing else a trader signing as
+      transit could do (close accounts, claim, add or remove liquidity)?
 
 ## 5. Tests and how to run them
 
