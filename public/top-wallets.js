@@ -1,4 +1,5 @@
-/* Launches page: wallets ranked on pump.fun (Solana) or four.meme (BNB Chain), services/walletRankings.js: over 24 hours, 7,
+/* Launches page: wallets ranked on pump.fun (Solana), four.meme (BNB Chain) or the busiest DEX pools on Base, BNB Chain and
+ * Solana (services/walletRankings.js, services/dexRankings.js), or all of them in dollars: over 24 hours, 7,
  * 30 or 90 days, by what a copier would have made or by the wallet's own profit. "Follow" hands the wallet to the Wallet
  * Tracker card below, which follows it for the signed-in account. */
 (function () {
@@ -10,7 +11,10 @@
   let chain = 'solana';
   let sort = 'copy';
   let unit = 'SOL';
-  const solTxt = n => `${n.toLocaleString('en-US', { maximumFractionDigits: Math.abs(n) < 10 ? 2 : 0 })} ${unit}`;
+  const VENUES = { solana: 'pump.fun', bsc: 'four.meme', dex_base: 'Base\'s busiest DEX pools', dex_bsc: 'BNB Chain\'s busiest DEX pools', dex_solana: 'Solana\'s busiest DEX pools' };
+  const solTxt = n => (unit === 'USD'
+    ? `${n < 0 ? '\u2212' : ''}$${Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: Math.abs(n) < 10 ? 2 : 0 })}`
+    : `${n.toLocaleString('en-US', { maximumFractionDigits: Math.abs(n) < 10 ? 2 : 0 })} ${unit}`);
   const signed = n => `${n > 0 ? '+' : ''}${n}%`;
   const hold = s => (s === null ? '?' : s < 3600 ? `${Math.round(s / 60)} min` : s < 86400 ? `${Math.round(s / 360) / 10} h` : `${Math.round(s / 8640) / 10} days`);
   const BADGES = {
@@ -20,14 +24,15 @@
 
   function follow(w, on = chain) {
     $('f-address').value = w.wallet;
-    $('f-label').value = `Top #${w.rank} on ${on === 'bsc' ? 'four.meme' : 'pump.fun'} (${windowName})`;
+    const SHORT = { dex_base: 'Base DEX', dex_bsc: 'BNB Chain DEX', dex_solana: 'Solana DEX' };
+    $('f-label').value = `Top #${w.rank} on ${SHORT[on] || VENUES[on] || on} (${windowName})`;
     $('follow-card').scrollIntoView({ behavior: 'smooth' });
     if (window.RB.signedIn() && !$('f-on').hidden) $('f-form').requestSubmit();
   }
 
   const money = (native, usd, ret) => [
     native === null ? '?' : solTxt(native),
-    el('div', { class: 'small muted' }, [usd !== null && usd !== undefined ? `about $${usd.toLocaleString('en-US')}` : '', ret !== null && ret !== undefined ? signed(ret) : ''].filter(Boolean).join(', ')),
+    el('div', { class: 'small muted' }, [usd !== null && usd !== undefined && unit !== 'USD' ? `about $${usd.toLocaleString('en-US')}` : '', ret !== null && ret !== undefined ? signed(ret) : ''].filter(Boolean).join(', ')),
   ];
 
   function row(w) {
@@ -46,13 +51,14 @@
   }
 
   // All venues (services/allVenues.js): every board in dollars, by the wallet's own profit.
+  const TAGS = { dex_base: 'Base DEX', dex_bsc: 'BNB Chain DEX', dex_solana: 'Solana DEX' };
   const VENUE_CHAINS = { 'pump.fun': 'Solana', 'four.meme': 'BNB Chain', Polymarket: 'Polygon' };
   const dollars = v => (v === null || v === undefined ? '?' : `${v < 0 ? '\u2212' : ''}$${Math.abs(v).toLocaleString('en-US')}`);
   function allRow(w) {
     const name = w.name || short(w.address);
     return el('tr', {},
       el('td', {}, String(w.rank)),
-      el('td', { class: 'nowrap' }, el('span', { class: 'tag', style: 'margin-left:0;margin-right:6px', title: VENUE_CHAINS[w.venue] || '' }, w.venue), el('a', { href: w.link, target: '_blank', rel: 'noopener' }, name),
+      el('td', { class: 'nowrap' }, el('span', { class: 'tag', style: 'margin-left:0;margin-right:6px', title: TAGS[w.board] ? w.venue : VENUE_CHAINS[w.venue] || '' }, TAGS[w.board] || w.venue), el('a', { href: w.link, target: '_blank', rel: 'noopener' }, name),
         w.badges.length ? el('div', {}, ...w.badges.map(b => el('span', { class: `tag ${BADGES[b]?.[1] || ''}`.trim(), style: 'margin-left:0;margin-right:6px', title: BADGES[b]?.[2] || '' }, BADGES[b]?.[0] || b))) : null),
       el('td', { class: 'num' }, w.copy_usd === null ? 'not worked out' : dollars(w.copy_usd), w.copy_return_pct !== null ? el('div', { class: 'small muted' }, signed(w.copy_return_pct)) : null),
       el('td', { class: 'num' }, dollars(w.profit_usd), w.return_pct !== null ? el('div', { class: 'small muted' }, signed(w.return_pct)) : null),
@@ -63,7 +69,7 @@
       el('td', { class: 'small nowrap' }, w.last_active ? String(w.last_active).slice(0, 10) : ''),
       el('td', {}, w.action === 'look'
         ? el('a', { class: 'btn', href: `/predictions?copy=${w.address}#copy-card` }, 'Look')
-        : el('button', { class: 'btn', onclick: () => follow({ wallet: w.address, rank: w.venue_rank }, w.chain) }, 'Follow')));
+        : el('button', { class: 'btn', onclick: () => follow({ wallet: w.address, rank: w.venue_rank }, w.board) }, 'Follow')));
   }
 
   async function loadAll() {
@@ -92,7 +98,7 @@
     if (chain === 'all') return loadAll();
     $('top-sorts').hidden = false;
     $('top-count-h').textContent = 'Coins (won)'; $('top-best-h').textContent = 'Best coin';
-    $('top-title').textContent = `Top wallets on ${chain === 'bsc' ? 'four.meme' : 'pump.fun'}`;
+    $('top-title').textContent = `Top wallets on ${VENUES[chain]}`;
     $('top-note').hidden = windowName !== '24h';
     $('top-note').textContent = 'Hot right now: the last 24 hours are the noisiest window. A wallet marked "Consistent" has held up over 7, 30 and 90 days.';
     let r;
@@ -106,8 +112,10 @@
     $('top-src').textContent = `Source: ${r.source}.${r.counted_since ? ` Counted since ${String(r.counted_since).slice(0, 10)}.` : ''}`;
     $('top-list').replaceChildren(...(r.wallets.length ? r.wallets.map(row)
       : [el('tr', {}, el('td', { colspan: 10, class: 'muted' }, r.stream
-        ? `No wallet meets the rules for the last ${WINDOW_NAMES[r.window]} yet. The ranking fills in as RektBull reads ${r.venue || 'pump.fun'}'s trades.`
-        : chain === 'bsc'
+        ? `No wallet meets the rules for the last ${WINDOW_NAMES[r.window]} yet. The ranking fills in as RektBull reads the trades on ${r.venue || 'pump.fun'}.`
+        : chain.startsWith('dex_')
+          ? 'RektBull\'s reading of the busiest DEX pools is switched off.'
+          : chain === 'bsc'
           ? 'The ranking starts once RektBull\'s BNB Chain stream is switched on: it is counted from four.meme\'s trades as they happen.'
           : 'The ranking starts once RektBull\'s Solana stream is switched on: it is counted from every trade on pump.fun as it happens.'))]));
   }

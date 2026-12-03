@@ -3,6 +3,7 @@
  * the boards RektBull keeps for each venue, in one list in US dollars, by each wallet's own profit.
  *
  *   - pump.fun (Solana) and four.meme (BNB Chain): services/walletRankings.js, at SOL's and BNB's price now;
+ *   - the busiest DEX pools on Base, BNB Chain and Solana (services/dexRankings.js), already in dollars;
  *   - Polymarket: polymarket/rankings.js, already in dollars (pUSD).
  *
  * By the wallet's own profit, because what a copier would have made is worked out only on the meme venues; it's shown
@@ -21,7 +22,7 @@ async function memeRows(windowName, chain) {
   const usd = native => (native === null || native === undefined ? null : Math.round(native * b.unit_usd));
   return {
     venue: b.venue, rows: b.wallets.map(w => ({
-      venue: b.venue, chain, address: w.wallet, venue_rank: w.rank,
+      venue: b.venue, chain: chain.replace(/^dex_/, ''), board: chain, address: w.wallet, venue_rank: w.rank,
       profit_usd: w.realised_usd, return_pct: w.return_pct,
       copy_usd: w.copy_usd, copy_return_pct: w.copy_return_pct,
       count: w.coins, count_of: 'coins', win_rate_pct: w.win_rate_pct, profit_factor: w.profit_factor, no_losses: w.no_losses,
@@ -50,6 +51,7 @@ async function board(windowName = '7d') {
   const venues = [
     ['pump.fun', () => memeRows(windowName, 'solana')],
     ['four.meme', () => memeRows(windowName, 'bsc')],
+    ...['dex_base', 'dex_bsc', 'dex_solana'].map(c => [require('./walletRankings').CHAINS[c].venue, () => memeRows(windowName, c)]),
     ...(env.polymarketEnabled ? [['Polymarket', () => polymarketRows(windowName)]] : []),
   ];
   const read = await Promise.all(venues.map(async ([venue, fn]) => {
@@ -65,12 +67,12 @@ async function board(windowName = '7d') {
     venues: read.map(r => (r.rows ? { venue: r.venue, wallets: r.rows.length } : { venue: r.venue, left_out: r.left_out })),
     rules: [
       'Each venue\'s own board, by its own rules (shown on each one), in one list: who is on it is decided there.',
-      'Ordered by the wallet\'s own profit in US dollars: on pump.fun and four.meme at SOL\'s and BNB\'s price now, on Polymarket in pUSD.',
-      'What a copier would have made is shown where RektBull works it out (pump.fun and four.meme), not on Polymarket.',
-      'A wallet on two venues is listed once for each: the venues don\'t share wallets (Polymarket\'s are on Polygon).',
+      'Ordered by the wallet\'s own profit in US dollars: on pump.fun and four.meme at SOL\'s and BNB\'s price now, in DEX pools at each trade\'s dollar value, on Polymarket in pUSD.',
+      'What a copier would have made is shown where RektBull works it out (pump.fun, four.meme and DEX pools), not on Polymarket.',
+      'A wallet on two venues is listed once for each (pump.fun and Solana\'s DEX pools, say): each venue\'s board counts only its own trades.',
       'Past profit says nothing sure about the next trade, and some wallets trade to be copied.',
     ],
-    source: 'RektBull\'s boards for pump.fun, four.meme and Polymarket (each names its own source); SOL\'s and BNB\'s prices from DefiLlama',
+    source: 'RektBull\'s boards for pump.fun, four.meme, the busiest DEX pools and Polymarket (each names its own source); SOL\'s and BNB\'s prices from DefiLlama',
   };
 }
 

@@ -1,7 +1,7 @@
 /**
  * GeckoTerminal's free, keyless API: the pools trending on a network, and the
  * newest ones; and for the token page, a pool's latest trades and its price
- * candles. Its free plan allows about 30 calls a minute, so each list is
+ * candles; for the DEX rankings, the busiest pools and every trade they show. Its free plan allows about 30 calls a minute, so each list is
  * cached for 5 minutes (14 lists at most: a call every ~20 seconds at worst),
  * a pool's trades for 15 seconds and its candles for 20 seconds (1-minute
  * candles) up to 30 minutes (daily ones).
@@ -124,4 +124,37 @@ function dexPools(chain, dex) {
   });
 }
 
-module.exports = { pools, trades, candles, newPoolsPage, dexPools, NETWORKS, KINDS, CANDLES, RETRY_MS: 3000 };
+// A pool or token address on an EVM chain or on Solana (base58).
+const ANY = /^(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
+
+/** A network's pools by 24-hour dollar volume, 20 a page, cached an hour: the DEX rankings' choice of pools. */
+function busiestPools(chain, page = 1) {
+  const net = NETWORKS[chain];
+  if (!net || !(page >= 1 && page <= 10)) throw new Error(`no busiest pools for ${chain}`);
+  return cached(`gt:busiest:${chain}:${page}`, 3600, async () => {
+    const data = await get(`/networks/${net}/pools`, { include: 'base_token,quote_token', sort: 'h24_volume_usd_desc', page });
+    const tokens = Object.fromEntries((data.included || []).filter(i => i.type === 'token').map(i => [i.id, i.attributes || {}]));
+    return (data.data || []).map(p => pool(p, tokens));
+  });
+}
+
+/**
+ * Every trade GeckoTerminal has for a pool (its latest 300, within 24 hours), oldest first, with the wallet that sent
+ * each. Not cached: the DEX rankings read each pool once per turn and keep what they've seen.
+ */
+async function poolTrades(chain, address) {
+  const net = NETWORKS[chain];
+  if (!net || !ANY.test(String(address))) throw new Error(`no trades for ${address} on ${chain}`);
+  const data = await get(`/networks/${net}/pools/${address}/trades`);
+  return (data.data || []).map(t => {
+    const a = t.attributes || {};
+    const at = Math.floor(Date.parse(a.block_timestamp) / 1000);
+    return {
+      id: String(t.id), at, wallet: a.tx_from_address || null, kind: a.kind, anomalous: a.is_anomalous === true,
+      from_token: a.from_token_address || null, to_token: a.to_token_address || null,
+      from_amount: n(a.from_token_amount), to_amount: n(a.to_token_amount), usd: n(a.volume_in_usd),
+    };
+  }).filter(t => Number.isFinite(t.at)).sort((x, y) => x.at - y.at);
+}
+
+module.exports = { pools, trades, candles, newPoolsPage, dexPools, busiestPools, poolTrades, NETWORKS, KINDS, CANDLES, RETRY_MS: 3000 };

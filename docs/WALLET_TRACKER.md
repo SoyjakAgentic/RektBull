@@ -285,12 +285,67 @@ Tests: `test/walletRankings.test.js` (the copier's prices, marked positions,
 the hold rule, a rebuy while a copier settles, the hourly and daily sums, each
 window's minimum, the badges, the sort, retention at 2 and 100 days).
 
+## DEX pools (built 3 December 2026)
+
+Boards for the busiest DEX pools on Base, BNB Chain and Solana, in US dollars (`src/services/dexRankings.js`; the top
+card's "DEX pools: Base · BNB Chain · Solana"; `GET /v1/wallet-tracker/top?chain=dex_base|dex_bsc|dex_solana`). They
+cover Clanker's coins and Virtuals' graduated coins on Base, which trade in Uniswap pools, and any other coin busy
+enough.
+
+**Where the trades come from.** GeckoTerminal's free API: a pool's latest 300 trades (within 24 hours), each with the
+wallet that sent it, its side, amounts and dollar value. There are no RPC calls and no paid plan (the owner's choice:
+"busiest pools", not a paid feed).
+
+**Which pools.** Each hour, GeckoTerminal's top 60 pools by 24-hour dollar volume on each chain, keeping:
+
+- a coin traded against a base asset (WETH, WBNB, SOL, USDC, USDT, VIRTUAL and the like), not a base asset itself
+  (ETH, BNB, SOL, Bitcoin, stablecoins, staked ETH or SOL);
+- at least $100,000 and 500 trades in 24 hours;
+- an average trade under $25,000 (not a handful of giant trades);
+- not PumpSwap (pump.fun's own board covers it).
+
+**How often each is read.**
+
+- Each pool is read often enough that about half of its 300 listed trades are new at each read, at most every 10
+  minutes.
+- A pool that would need reading more than once a minute is left out. Its trades are mostly bots, and they can't be
+  read whole.
+- Pools are added, the most volume first and a chain at a time, until the reads reach the admin setting
+  `calls_per_minute` (6 by default). GeckoTerminal's free plan allows about 30 a minute, shared with the token page.
+- There are at most `max_pools` pools a chain (12 by default).
+
+**Missed trades.** When a read shows trades were missed (300 new, the oldest after the last one seen), the pool is
+read more often, and the gap is counted in the health view.
+
+**What's counted.**
+
+- Each trade is a buy or sell of the pool's coin at its dollar value. The pool's fee is in the price.
+- Trades go through the same ranker as pump.fun's, with the same rules, the copier, marks and badges, and positions
+  from $20.
+- Only trades from when RektBull started reading a pool count, so a restart never counts one twice.
+- A pool that drops out of the busiest has its coin's open positions counted as sold at the last price.
+
+**Running.**
+
+- One worker reads: a Postgres advisory lock (727040), held while it leads.
+- The worker's `dex_rankings` job runs every minute.
+- On by default; the admin panel can switch it off or change the budget (`GET`/`PUT /v1/admin/dex-rankings`, the
+  `dex_rankings` setting).
+- Its health is listed with the streams.
+
+**Not caught:** a wallet that buys in one pool and sells in another that isn't read. Its position is marked after 7
+days at the last price.
+
+Tests: `test/dexRankings.test.js` (the pool rules, the read budget, trades counted once, missed trades, a dropped
+pool, a worker's turn end to end) and the DEX part of `test/browser/topWallets.js`.
+
 ## All venues (built 3 December 2026)
 
 The top card's "All venues" (`GET /v1/wallet-tracker/top?chain=all&window=…`, `src/services/allVenues.js`) puts each
 venue's board in one list of 50, in US dollars, by the wallet's own profit:
 
 - pump.fun and four.meme at SOL's and BNB's price now;
+- the busiest DEX pools on Base, BNB Chain and Solana, already in dollars;
 - Polymarket's board (docs/POLYMARKET.md, "Top traders, ranked by RektBull") in pUSD, when Polymarket is on.
 
 **How it ranks:**
@@ -311,7 +366,7 @@ copy card (`/predictions?copy=0x…`).
 - **Virtuals' curve:** BondingV5 emits no event for a trade, and its curve is quiet. Checked onchain on 3 December
   2026: 7 launches in 7 days, and the newest had no trade since. A board from it would stay empty.
 - **Clanker's coins and Virtuals' graduated coins:** they trade in Uniswap pools (v4 with Clanker's hook, and v2), and
-  will be ranked with the busiest DEX pools.
+  are ranked with the busiest DEX pools (above) when they're busy enough.
 
 Tests: `test/allVenues.test.js` and the All venues part of `test/browser/topWallets.js`.
 
