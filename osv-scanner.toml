@@ -17,6 +17,11 @@ id = "GHSA-848j-6mx2-7j84"
 ignoreUntil = 2027-03-01T00:00:00Z
 reason = "elliptic 6.6.1, inside @metamask/snaps-cli (through @ethersproject/signing-key), a build tool. It isn't in the Snap's bundle, and nothing signs with it. No fixed release exists."
 
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (command injection through batch files), only on Windows. In snap/ it comes only through Jest (jest-changed-files, execa), a test tool run on Linux CI, never in the Snap's bundle. The fix, 7.1.0 (28 November 2026), and Dependabot's 7.1.2 (#149, 29 November) are under two weeks old; on 13 December 7.1.2 is, so merge #149 then and remove this entry."
+
 # ── solana/ (from Anchor 0.32 and the Solana 2 SDK; fixed when those upgrade) ──
 # A program on Solana holds no private keys and does its curve and hash maths through the runtime's own syscalls, so
 # timing and signing-oracle issues in host-side crypto crates don't reach it. The tests (LiteSVM) run on CI machines with
