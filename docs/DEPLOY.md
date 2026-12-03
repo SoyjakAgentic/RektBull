@@ -197,6 +197,9 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 
   `DEX_BUDGETS` as the trade service, and `JUPITER_API_KEY` if set.
 - On `rektbull-trade` (and the API, which shows them on the budget screen): `SOLANA_BUDGETS_CHECKER`,
   `DEX_BUDGETS_CHECKER`, and on the trade service `CHECKS_SERVICE_URL` (the checks service's URL).
+- Copy budgets in DEX pools (EVM): on `rektbull-trade` and the API, `DEX_BUDGETS_ENABLED=true` and `DEX_BUDGETS` (JSON,
+  chain to the deployed contract). Their executor is the meme budgets' key (`MEME_BUDGETS_EXECUTOR`), so keep a little
+  ETH on it on Ethereum, Arbitrum and Base too.
 - Emergency stop: remove `rektbull-checks`' binding on the checker keys. DEX copies stop at once; pump.fun, PumpSwap
   and launchpad budgets, exits on them, and every withdrawal carry on.
 

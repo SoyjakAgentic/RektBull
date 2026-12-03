@@ -153,6 +153,15 @@ const DEX_BUDGETS_ABI = [
 ];
 const { evmCheckDigest } = require('./evmCheck');
 
+// The checks service's own connection to each chain (its own RPC reads, never the trade service's).
+const evmProviders = new Map();
+const rpcEvmProvider = (chain, chainId) => {
+  if (!evmProviders.has(chain)) evmProviders.set(chain, new ethers.JsonRpcProvider(require('../providers/chains').rpcUrls(chain)[0], chainId, { staticNetwork: true }));
+  return evmProviders.get(chain);
+};
+let evmProviderFor = rpcEvmProvider;
+const evmProvider = (chain, chainId) => evmProviderFor(chain, chainId);
+
 /**
  * One EVM trade: { chain, budgetId, token, route: { venue, fee, tickSpacing, native }, side, owner (a sale's: the
  * position's owner) }. → { checker, signature, deadline }, or throws CheckRefused.
@@ -173,7 +182,7 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     if (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length) throw new CheckRefused('the route names no venue the contract has');
     const budgetId = big(req.budgetId, 'budgetId');
     const me = await keys.evmChecker(params.chainId);
-    const p = provider || new ethers.JsonRpcProvider(require('../providers/chains').rpcUrls(chain)[0], params.chainId, { staticNetwork: true });
+    const p = provider || evmProvider(chain, params.chainId);
     const c = new ethers.Contract(contract, DEX_BUDGETS_ABI, p);
     let quote;
     if (side === 'buy') {
@@ -212,4 +221,7 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
   }
 }
 
-module.exports = { checkSolana, checkEvm, evmCheckDigest, coinChecks, CheckRefused, DEX_BUDGETS_ABI };
+module.exports = {
+  checkSolana, checkEvm, evmCheckDigest, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
+  _setEvmProvider: fn => { evmProviders.clear(); evmProviderFor = fn || rpcEvmProvider; },
+};
