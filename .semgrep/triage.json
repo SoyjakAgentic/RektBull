@@ -31,12 +31,6 @@
       "file": "src/routes/index.js",
       "code": "const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });",
       "reason": "Not a template engine: auditPdf.render draws a PDF from the stored audit result. runId is used only after contractAudit.report found a completed audit with that id, and is printed as text."
-    },
-    {
-      "rule": "rektbull-request-into-redirect",
-      "file": "src/routes/index.js",
-      "code": "if (r.status === 302) return res.redirect(302, r.url);",
-      "reason": "The address is the published sponsored post's own link, read from the database by its id (sponsored.follow), set by an admin as an https link and checked against GoPlus's phishing list when saved and again on every click (a listed site gets 410, never a redirect). The request only chooses which stored post."
     }
   ]
 }

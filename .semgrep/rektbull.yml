@@ -134,5 +134,9 @@ rules:
           - pattern: $REQ.body
           - pattern: $REQ.query
           - pattern: $REQ.params
+    pattern-sanitizers:
+      # A sponsored link's click (src/services/sponsored.js, follow): the request gives only a numeric id; the address
+      # is the https link an admin stored for it, re-checked against GoPlus's phishing list before each redirect.
+      - pattern: sponsored.follow(...)
     pattern-sinks:
       - pattern: $RES.redirect(...)

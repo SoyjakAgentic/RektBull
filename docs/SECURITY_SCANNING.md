@@ -31,10 +31,12 @@ tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updat
 | `rektbull-no-eval` | No code built from strings in the app, the pages, the extension or the Snap |
 | `rektbull-request-into-sql` | A request's value never reaches a query's SQL text |
 | `rektbull-request-into-command-or-path` | A request's value never reaches a shell command or a file path, except through a fixed table |
-| `rektbull-request-into-redirect` | A request's value never decides where a redirect goes |
+| `rektbull-request-into-redirect` | A request's value never decides where a redirect goes (a sponsored link's click is named in the rule: the request gives only its id, and the address is the one an admin stored, re-checked for phishing) |
 
 `.semgrep/rektbull.js` holds each rule's tests (what it must find, and what it must not). `scripts/semgrep.mjs` runs
-them first, so a broken rule fails CI instead of passing silently.
+them first, so a broken rule fails CI instead of passing silently. It also fails when Semgrep couldn't finish a rule on a
+file (a timeout, its taint analysis giving up, running out of memory). Semgrep reports that only as a warning, and the
+findings it would have made are simply missing.
 
 ## Running them yourself
 
@@ -61,17 +63,22 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
   - **Fixed (npm overrides):**
     - `ws` 8.23.0 (a memory-exhaustion DoS) in the app, `contracts/` and `snap/`. The app's WebSocket is Node's own,
       so ethers' copy wasn't reached, but it's updated anyway.
-    - In the Snap's build tools: `cross-spawn` 7.1.0, `fast-xml-parser` 5.12.1, `terser` 5.51.3 and `ws` 7.5.14.
+    - In the Snap's build tools: `fast-xml-parser` 5.12.1 and `ws` 7.5.14. (`terser` is at 5.51.4, from Dependabot's
+      update.)
   - **Accepted, with reasons:**
     - `zod` inside Hardhat (no fix for zod 3);
     - `elliptic` inside the Snap's build tools (no fix released);
+    - `cross-spawn` inside Jest in `snap/` (Windows only), until 13 December 2026, when its fix is two weeks old: then
+      merge Dependabot's pull request for it and remove the entry;
     - 11 advisories in the Solana SDK and Anchor dependency tree: unmaintained crates, and timing or signing issues in
       host-side crypto that the program doesn't use (it holds no keys and uses the runtime's syscalls). They clear
       when Anchor and the Solana SDK upgrade.
 - **Semgrep:**
   - 20 actions not pinned to a commit: pinned.
-  - 7 false alarms, reviewed in `.semgrep/triage.json`: the font route's fixed table, the metadata server's plain-http
-    address, the PDF renderer, the sponsored link's stored address, and the DEX budget contract's guarded swap callbacks.
+  - 6 false alarms, reviewed in `.semgrep/triage.json`: the font route's fixed table, the metadata server's plain-http
+    address, the PDF renderer, and the DEX budget contract's guarded swap callbacks. A seventh, the sponsored link's
+    stored address, is handled in the redirect rule itself: Semgrep's taint analysis reported it on some machines and
+    not others, so a triage entry for it couldn't stay accurate.
   - RektBull's own rules found nothing else: no SQL text, file path or redirect built from a request, and Claude and KMS
     only where they belong.
 

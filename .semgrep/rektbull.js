@@ -45,4 +45,10 @@ app.get('/a/:id', async (req, res) => {
   res.redirect(req.query.next);
   // ok: rektbull-request-into-redirect
   res.redirect('/privacy');
+  const link = await sponsored.follow(req.params.id);
+  // ok: rektbull-request-into-redirect
+  res.redirect(302, link.url);
+  const hop = await lookup(req.query.to);
+  // ruleid: rektbull-request-into-redirect
+  res.redirect(302, hop.url);
 });
