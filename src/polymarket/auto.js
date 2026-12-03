@@ -228,6 +228,8 @@ async function place(sess, forecast, plan) {
     const signer = await sessionSigner();
     const td = built.typed_data;
     const { EIP712Domain, ...types } = td.types;
+    // The order's hash, kept before it's sent: its fills are matched to this account by it (polymarket/fills.js).
+    await db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, ethers.TypedDataEncoder.hash(td.domain, { Order: orders.TYPES.Order }, built.order)]);
     const inner = await signer.signTypedData(td.domain, types, td.message);
     const signature = ethers.hexlify(orders.sessionEnvelope(env.polymarketSessionAddress, orders.wrapDepositWalletSignature(td, inner)));
     const c = await clobCredentials();

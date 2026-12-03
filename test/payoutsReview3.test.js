@@ -152,7 +152,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     if (method === 'getLatestBlockhash') {
       const blockhash = solChain.fixedHash || b58encode(crypto.randomBytes(32));
       if (!solChain.hashes.has(blockhash)) solChain.hashes.set(blockhash, solChain.height + 150);
-      return { value: { blockhash, lastValidBlockHeight: solChain.hashes.get(blockhash) } };
+      return { context: { slot: 5000 }, value: { blockhash, lastValidBlockHeight: solChain.hashes.get(blockhash) } };
     }
     if (method === 'sendTransaction') {
       const wire = Buffer.from(params[0], 'base64'); const msg = wire.subarray(65);
@@ -162,6 +162,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     }
     // A node without the transaction's history answers null, though it landed.
     if (method === 'getSignatureStatuses') return { value: [!solChain.noHistory && solChain.landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
+    if (method === 'minimumLedgerSlot') return solChain.noHistory ? 10 ** 9 : 0; // its ledger reaches back past every payout here
     if (method === 'getBlockHeight') return solChain.height;
     if (method === 'getTransaction') return !solChain.noHistory && solChain.landed.has(params[0]) ? { meta: { err: null } } : null;
     // The payout wallet's own history: what landed, then an older transaction; a node without the history has none.
@@ -265,7 +266,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     assert.strictEqual(minedTo('base', p.R.wallet).length, 1);
   });
 
-  await t.test('RR3-B2 (Low, fixed) a SOL payout is marked never landed only when the payout wallet\'s own history covers its window and doesn\'t hold it', async () => {
+  await t.test('RR3-B2 (Low, fixed) a SOL payout is marked never landed only when our node\'s ledger covers its window and doesn\'t hold it (by slot since the final review, FR-B2)', async () => {
     await reset();
     const p = await pair({ solana: true }); await earn(p, 40);
     solChain.noHistory = true; // the node answering has no record of it, though it landed
@@ -277,7 +278,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     solChain.height += 400; // past its last valid height and the margin
     const r = await neverLanded(s.id, 'solscan: not found, and its blockhash expired');
     assert.strictEqual(r.status, 409);
-    assert.match(r.body.message, /history doesn't reach back/);
+    assert.match(r.body.message, /ledger starts at slot/);
     solChain.noHistory = false; // a full-history node: it is there
     assert.match((await neverLanded(s.id)).body.message, /on the chain/);
     await payouts.tick();
@@ -288,7 +289,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     await payouts.tick();
     await backdateSent(s2.id, 31); await payouts.tick();
     solChain.height += 400;
-    const ok = await neverLanded(s2.id, 'solscan: not found; the wallet history covers it');
+    const ok = await neverLanded(s2.id, 'solscan: not found; our node\'s ledger covers it');
     assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
   });
 

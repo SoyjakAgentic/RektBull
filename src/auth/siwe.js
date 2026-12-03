@@ -58,6 +58,10 @@ const ERC1271 = new ethers.Interface(['function isValidSignature(bytes32 hash, b
 const ERC1271_MAGIC = '0x1626ba7e';
 /** Chain ids RektBull can check a smart-wallet signature on, and their RPC names. */
 const SIGNIN_CHAINS = { 1: 'ethereum', 8453: 'base', 84532: 'base-sepolia', 42161: 'arbitrum', 10: 'optimism', 137: 'polygon', 56: 'bsc' };
+// Testnets: anyone can deploy anything there, so in production a smart wallet is never proven on one (final review, FR-B4).
+const TESTNETS = new Set([84532]);
+/** The chain id a message names. */
+const chainOf = message => Number(/\nChain ID: (\d+)\n/.exec(message)?.[1]);
 
 /**
  * True when the smart wallet accepts signature for message, on the message's
@@ -65,9 +69,9 @@ const SIGNIN_CHAINS = { 1: 'ethereum', 8453: 'base', 84532: 'base-sepolia', 4216
  * Smart Wallet). Both are read-only calls.
  */
 async function signedByContract(message, signature, wallet) {
-  const chainId = Number(/\nChain ID: (\d+)\n/.exec(message)?.[1]);
+  const chainId = chainOf(message);
   const chain = SIGNIN_CHAINS[chainId];
-  if (!chain) return false;
+  if (!chain || (env.nodeEnv === 'production' && TESTNETS.has(chainId))) return false;
   const { evmRpc } = require('../providers/rpc');
   const hash = ethers.hashMessage(message);
   const wrapped = erc6492.isWrapped(signature) ? erc6492.unwrap(signature) : null;
@@ -154,12 +158,24 @@ async function useChallenge(c, challengeId, linkAccountId, sig) {
   if (!ch || ch.used_at || new Date(ch.expires_at) <= new Date()) throw expired;
   // A sign-in challenge can't link a wallet, and a link challenge is only for the account that asked for it.
   if (String(ch.link_account_id || '') !== String(linkAccountId || '')) throw expired;
-  const ok = ch.kind === 'solana'
-    ? siws.signedBy(ch.message, sig, ch.wallet)
-    : signedBy(ch.message, sig, ch.wallet) || await signedByContract(ch.message, sig, ch.wallet);
+  let contractChain = null;
+  let ok = ch.kind === 'solana' ? siws.signedBy(ch.message, sig, ch.wallet) : signedBy(ch.message, sig, ch.wallet);
+  if (!ok && ch.kind === 'evm' && await signedByContract(ch.message, sig, ch.wallet)) { ok = true; contractChain = chainOf(ch.message); }
   if (!ok) throw Object.assign(new Error('The signature does not match this request'), { status: 401 });
   await c.query('UPDATE siwe_challenges SET used_at = now() WHERE id = $1', [challengeId]);
-  return ch;
+  return { ...ch, contractChain };
+}
+
+/**
+ * A smart wallet signs in only on the chain it was first proven on for its account (final review, FR-B4): the same
+ * address on another chain can be someone else's contract. The first proof records the chain.
+ */
+async function pinContractChain(c, accountId, chainId) {
+  if (!chainId) return;
+  const { rows: [a] } = await c.query('UPDATE accounts SET contract_chain_id = COALESCE(contract_chain_id, $2) WHERE id = $1 RETURNING contract_chain_id', [accountId, chainId]);
+  if (Number(a.contract_chain_id) !== Number(chainId)) {
+    throw Object.assign(new Error(`This smart wallet's account signs in on chain ${a.contract_chain_id}: switch your wallet to that chain and sign again.`), { status: 401, code: 'wrong_chain' });
+  }
 }
 
 /** Checks the signature, uses the challenge up, and returns a session token. */
@@ -173,6 +189,7 @@ async function verifyChallenge({ challengeId, signature: sig }) {
     );
     // Blocking either of an account's wallets blocks the account.
     if (await blocked(account)) throw Object.assign(new Error('This wallet can\'t sign in to RektBull.'), { status: 403 });
+    await pinContractChain(c, account.id, ch.contractChain);
     return { token: issueToken(account, { signer: ch.wallet }), account: present(account) };
   });
 }
@@ -196,7 +213,10 @@ async function linkWallet({ accountId, challengeId, signature: sig, session = {}
     if (other.length) throw Object.assign(new Error(`That wallet already has its own RektBull account. Sign in with it to use that account; accounts aren't merged.`), { status: 409, code: 'wallet_has_account' });
     if (await blocked({ [col]: ch.wallet })) throw Object.assign(new Error('This wallet can\'t be used on RektBull.'), { status: 403 });
     // When it was linked: a wallet linked in the last REFERRAL_NEW_WALLET_HOURS can't receive a referral withdrawal.
-    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${LINKED[ch.kind]} = now() WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId, ch.wallet]);
+    // A new EVM wallet: the chain it was proven on, if it's a smart wallet (none for a key's own signature).
+    const pin = ch.kind === 'evm' ? ', contract_chain_id = $3' : '';
+    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${LINKED[ch.kind]} = now()${pin} WHERE id = $1 RETURNING id, wallet, solana_wallet`,
+      ch.kind === 'evm' ? [accountId, ch.wallet, ch.contractChain] : [accountId, ch.wallet]);
     return { token: issueToken(account, keep), account: present(account), linked: { me, label, wallet: ch.wallet } };
   });
   // The owner is told, on every channel they set up (referral audit, F5: a stolen session linking its own wallet),
@@ -234,7 +254,7 @@ async function unlinkWallet({ accountId, kind, session = {} }) {
     const other = COLUMN[kind === 'evm' ? 'solana' : 'evm'];
     if (!me[col]) return { token: issueToken(me, keep), account: present(me) };
     if (!me[other]) throw Object.assign(new Error('This is the only wallet on the account, so it can\'t be unlinked: it\'s how you sign in.'), { status: 409, code: 'only_wallet' });
-    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = NULL WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId]);
+    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = NULL${kind === 'evm' ? ', contract_chain_id = NULL' : ''} WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId]);
     return { token: issueToken(account, keep), account: present(account) };
   });
 }

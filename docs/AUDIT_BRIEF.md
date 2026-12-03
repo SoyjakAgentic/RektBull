@@ -487,12 +487,36 @@ test (`test/feeProofReview3.test.js`, `test/payoutsReview3.test.js`).
 | RR3-A5 (Low) A smart wallet's later step dropped though its trace showed it | Kept when the trace shows the wallet ran that step's call |
 | RR3-A6 (Low, pre-existing) A token without standard Transfer events failed every buy | A swap shown to have run confirms with its fee, without a position |
 | RR3-B1 (Medium) "Never landed" read receipts before the nonce count, on any endpoint | One endpoint of our own, the count first (12 blocks deep), then every hash's receipt, and the owner names the transaction that used the nonce, checked |
-| RR3-B2 (Low) A SOL payout marked never landed on "not found" | Only when the payout wallet's own history covers its window and doesn't hold it |
+| RR3-B2 (Low) A SOL payout marked never landed on "not found" | Only when the payout wallet's own history covers its window and doesn't hold it (by slot since the final review, FR-B2) |
 | RR3-B3 (Low) A payout on its way counted against the daily limit only for 24 hours; Speed up reset it | Every payout on its way counts; `sent_at` stays the first signing (`resigned_at` for the stuck timer) |
 | RR3-B4 (Low) No fee ceiling | Per-chain ceilings (`PAYOUT_MAX_FEE_GWEI_<CHAIN>`) in send and Speed up |
 | RR3-B5 (Info) A speed-up that couldn't be signed stopped the rebroadcast | The current transaction keeps going out; the failure is shown |
 | RR3-B6 (Info) The two SOL prices weren't independent (DefiLlama's `coingecko:` id) | DefiLlama and Coinbase's exchange ticker |
 | RR3-B7 (Info) A second speed-up request raced the first | Refused while one is pending or once it is no longer stuck |
+
+### Final review (Opus, 3 December 2026)
+
+One last pair of Opus reviewers, end to end: every way a fee becomes Points and referral cash, and every step of a
+withdrawal. 15 findings: one High, three Medium. Each proof was re-run here and turned into a regression test
+(`test/feesFinalReview.test.js`, `test/payoutsFinalReview.test.js`; migrations 065 and 066).
+
+| Finding | What changed |
+|---|---|
+| FR-A1 (High) Any account could take another wallet's Polymarket fills (and the referral cash on them) by preparing an unsigned order naming that wallet: automatic entries' fills were matched by wallet, to the newest order naming it | A fill is matched by the hash of the order RektBull prepared (the hash covers the account's own key as signer), automatic entries' hashes included (now kept), or by a wallet derived from the account's own key (the key itself, or its Deposit Wallet). A wallet only named (a Proxy, a Safe, an older Deposit Wallet) never matches by wallet |
+| FR-A2 (Medium) A fee credited once in Points could pay referral cash again to another account, or after an unfreeze | One row per fee (`fee_credits`, source and reference) in the same transaction: a fee already credited to anyone pays nothing more. A fee that earned no Points still counts as an account's first trade |
+| FR-A3 (Low) A fill matched by `takerOrderHash` whatever its side and maker | Only a TAKER fill, of that order's own wallet |
+| FR-A4 (Low) A Hyperliquid order relayed from the page credited the signed-in account whoever's agent signed it | Credited only when the order's L1 signer is the account's wallet or an agent it approved (Hyperliquid's `extraAgents`, read fresh) |
+| FR-A5 (Low) A Solana Filled event read from any program's log line | Only lines the order program itself logged (the invoke stack followed; cut-short logs give none), for that order, and exactly one; the budget events too |
+| FR-A6 (Info) A CoW buy credited the fee on what was paid in | On what's bought, after CoW's network cost |
+| FR-A7 (Info) "Never more than the fee" held only by the default settings | The shares are taken in turn from what's left of the fee, the referrer's cash last; a partner rate past what's left is refused |
+| FR-B1 (Medium) Speed up on BNB Chain re-signed a legacy payout at 1 wei, and only that was broadcast again | A legacy payout is re-signed as legacy, at the node's price or 125% of its own (the higher), refused under a 10% raise; every transaction signed for a payout is broadcast again |
+| FR-B2 (Medium) Anyone could make a stuck SOL payout impossible to settle by padding the payout wallet's history | "Never landed" is checked from the slot the payout's blockhash was read at (recorded): our node's ledger must reach back to it and not hold the transaction |
+| FR-B3 (Low) A node's blockhash of any length went into the signed SOL message | Every key and the blockhash exactly 32 bytes, the message exactly 150, the blockhash only from our own endpoint |
+| FR-B4 (Low) A smart wallet's sign-in was checked on whichever chain the client named, a testnet among them | A smart wallet signs in only on the chain its account first proved it on (`contract_chain_id`), and never on a testnet in production |
+| FR-B5 (Low) Payouts ran last in the chained trade job: any earlier failure skipped them | A job of their own (`referral_payouts`) |
+| FR-B6 (Info) The signed message said $10.00 while $10.004999 was paid | Withdrawals are whole cents, rounded down |
+| FR-B7 (Info) Nothing in the schema stopped two payouts at one nonce | A unique index on the asset, wallet and nonce of payouts on their way or sent |
+| FR-B8 (Info) Two confirmations at once gave a 500 | The second is refused (409) |
 
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new

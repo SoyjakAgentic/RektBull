@@ -90,8 +90,8 @@
   same nonce, re-signed with a higher fee, so only one can ever be mined. A SOL payout's price must agree between two
   independent sources (DefiLlama, Coinbase's exchange) within 2%, and no payout pays a fee over its chain's ceiling. The admin panel can pause payouts, freeze an account, release or refuse a
   held withdrawal, speed up a stuck EVM payout, and mark a stuck payout never landed only once the chain shows it can't
-  land (on EVM, the owner names the transaction that used its nonce; on Solana, the payout wallet's own history covers
-  it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
+  land (on EVM, the owner names the transaction that used its nonce; on Solana, our node's ledger covers the slot it was
+  signed at and doesn't hold it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
   or names a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes

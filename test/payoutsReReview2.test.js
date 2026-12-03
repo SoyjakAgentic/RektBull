@@ -143,13 +143,14 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
   const resetSol = () => Object.assign(solChain, { landed: new Map(), height: 1000, drop: false, balance: 10n ** 12n });
   const solFake = async (method, params) => {
     if (method === 'getBalance') return { value: solChain.balance };
-    if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: solChain.height + 150 } };
+    if (method === 'getLatestBlockhash') return { context: { slot: 5000 }, value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: solChain.height + 150 } };
     if (method === 'sendTransaction') {
       const wire = Buffer.from(params[0], 'base64'); const msg = wire.subarray(65);
       if (!solChain.drop) solChain.landed.set(b58encode(wire.subarray(1, 65)), { to: b58encode(msg.subarray(36, 68)), lamports: msg.readBigUInt64LE(msg.length - 8) });
       return 'ok';
     }
     if (method === 'getSignatureStatuses') return { value: [solChain.landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
+    if (method === 'minimumLedgerSlot') return 0; // its ledger reaches back past every payout here
     if (method === 'getBlockHeight') return solChain.height;
     if (method === 'getSignaturesForAddress') return [...[...solChain.landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }];
     if (method === 'getTransaction') return solChain.landed.has(params[0]) ? { meta: { err: null } } : null;

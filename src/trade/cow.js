@@ -103,6 +103,16 @@ function amounts(quote, { feeBps, slippageBps, protocolFeeBps = 0 }) {
   return { sell, buy, partnerFee, afterFee, minBuy, networkCost: BigInt(quote.feeAmount || 0) };
 }
 
+/**
+ * RektBull's part of the partner fee, in dollars (CoW DAO keeps its share). CoW takes the fee on what's bought: for a
+ * buy, that's what was paid in less CoW's network cost (final review, FR-A6); for a sale, `valueUsd` is already what's
+ * bought.
+ */
+function feeUsdFor(side, valueUsd, a, feeBps) {
+  const v = side === 'buy' && a.sell > 0n ? valueUsd * Number(a.sell - a.networkCost) / Number(a.sell) : valueUsd;
+  return v * feeBps / 10000 * (10000 - env.cowDaoShareBps) / 10000;
+}
+
 /** CoW's quote, checked against what was asked: anything else is refused before the wallet sees it. */
 function checkQuote(r, x) {
   const q = r?.quote;
@@ -232,7 +242,7 @@ async function quote(account, input = {}) {
   else checks.push({ check: 'simulation', ok: true, detail: 'CoW simulated this quote with your wallet', source: 'CoW quote' });
 
   if (side === 'sell') valueUsd = Number(ethers.formatUnits(a.afterFee, buyMeta.decimals)) * price;
-  const feeUsd = valueUsd * feeBps / 10000 * (10000 - env.cowDaoShareBps) / 10000;
+  const feeUsd = feeUsdFor(side, valueUsd, a, feeBps);
   const validTo = Number(r.quote.validTo);
   const now = Math.floor(Date.now() / 1000);
   if (!(validTo > now + MIN_LEFT_SECONDS && validTo <= now + env.cowOrderValidSeconds + 120)) throw refuse('CoW\'s quote has an unexpected expiry: not using it.');
@@ -439,6 +449,6 @@ function config() {
 
 module.exports = {
   quote, place, cancelData, cancel, get, list, refresh, refreshOpen, config, present,
-  appData, amounts, checkQuote, stableStringify, uidOf, typedData,
+  appData, amounts, feeUsdFor, checkQuote, stableStringify, uidOf, typedData,
   CHAINS, SETTLEMENT, VAULT_RELAYER, ORDER_TYPES, CANCEL_TYPES, QUOTE_TTL_MS, APP_DATA_VERSION,
 };

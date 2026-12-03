@@ -204,7 +204,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   // 5. The buy lands: the program's event, and the position read back from the chain.
   const position = await op.positionOf(PROGRAM, user.address, mint);
   const ev = Buffer.concat([op.DISC.budgetBought, key(p.budget.address), key(user.address), key(mint), key(position), u64(SOL / 10n), u64(SOL / 10n), u64(SOL / 1000n), u64(190_000_000_000n), u64(SUPPLY)]);
-  landedLogs = [`Program data: ${ev.toString('base64')}`];
+  landedLogs = [`Program ${PROGRAM} invoke [1]`, `Program data: ${ev.toString('base64')}`, `Program ${PROGRAM} success`]; // as the runtime logs it: inside the program's own invocation
   put(position, positionData({ owner: user.address, budget: p.budget.address, executor: exec.address, mint, cost: SOL / 10n, amount: 190_000_000_000n }), PROGRAM);
   await sniper.tick();
   const [pos] = (await db.query('SELECT * FROM sol_budget_positions')).rows;

@@ -95,15 +95,24 @@ async function logSignature(signer, digest, purpose) {
 /** The message bytes of a transfer of `lamports` from `from` to `to`, with `blockhash`. */
 function solTransferMessage(from, to, lamports, blockhash) {
   if (from === to) throw new PayoutRefused('the payout wallet can\'t pay itself');
+  // Every key and the blockhash exactly 32 bytes, and the message exactly 150 (final review, FR-B3): a longer
+  // "blockhash" from a node would shift the bytes after it, and the payout key would sign instructions of its making.
+  const key32 = (v, what) => {
+    const b = Buffer.from(b58decode(v));
+    if (b.length !== 32) throw new PayoutRefused(`${what} isn't 32 bytes`);
+    return b;
+  };
   const data = Buffer.alloc(12);
   data.writeUInt32LE(2, 0); // SystemInstruction::Transfer
   data.writeBigUInt64LE(BigInt(lamports), 4);
-  return Buffer.concat([
+  const message = Buffer.concat([
     Buffer.from([1, 0, 1]), // one signer (the payer, writable); one read-only unsigned account (the System Program)
-    Buffer.from([3]), Buffer.from(b58decode(from)), Buffer.from(b58decode(to)), Buffer.from(b58decode(SYSTEM_PROGRAM)),
-    Buffer.from(b58decode(blockhash)),
+    Buffer.from([3]), key32(from, 'the payout wallet'), key32(to, 'the destination'), key32(SYSTEM_PROGRAM, 'the System Program'),
+    key32(blockhash, 'the blockhash'),
     Buffer.from([1, 2, 2, 0, 1, data.length]), data, // one instruction: program 2, accounts [0, 1], 12 bytes of data
   ]);
+  if (message.length !== 150) throw new PayoutRefused('the transfer message isn\'t the shape of one plain transfer');
+  return message;
 }
 
 /* ── Balances (the admin panel's float view) ─────────────────────────── */
@@ -247,7 +256,11 @@ async function send(w) {
     // What's already on its way counts against the float (re-review RR-B7).
     const busy = await inFlight(w.asset, signer.address);
     if (have < busy.raw + lamports + (busy.count + 1n) * SOLANA_FEE_LAMPORTS + 890880n) return note(w.id, 'waiting for the payout wallet to be topped up', RETRY_MINUTES);
-    const r = await rpc.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+    // The blockhash (and how long it lasts) only from an endpoint of our own, never the public fallback (FR-B3).
+    const own = require('../providers/chains').ownRpcUrls('solana');
+    if (!own.length) return note(w.id, 'waiting: no Solana RPC endpoint of our own is set up to sign with', RETRY_MINUTES);
+    const r = await rpc.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }], { urls: own });
+    if (!(Number(r?.context?.slot) > 0) || !(Number(r?.value?.lastValidBlockHeight) > 0)) return note(w.id, 'waiting: the RPC node\'s blockhash answer was incomplete', 1);
     const message = solTransferMessage(signer.address, w.to_address, lamports, r.value.blockhash);
     await logSignature(signer.address, `0x${crypto.createHash('sha256').update(message).digest('hex')}`, `referral_payout:${w.id}`);
     const sig = Buffer.from(await signer.sign(message));
@@ -255,8 +268,8 @@ async function send(w) {
     const hash = b58encode(sig);
     const { rowCount } = await db.query(
       `UPDATE referral_withdrawals SET status = 'sending', status_detail = 'sent; waiting for it to confirm', price_usd = $2, amount_raw = $3, from_address = $4,
-         tx_hash = $5, raw_tx = $6, last_valid_block_height = $7, sent_at = now() WHERE id = $1 AND status = 'queued'`,
-      [w.id, price, lamports.toString(), signer.address, hash, raw, Number(r.value.lastValidBlockHeight)],
+         tx_hash = $5, raw_tx = $6, last_valid_block_height = $7, sent_slot = $8, sent_at = now() WHERE id = $1 AND status = 'queued'`,
+      [w.id, price, lamports.toString(), signer.address, hash, raw, Number(r.value.lastValidBlockHeight), Number(r.context.slot)],
     );
     if (!rowCount) return;
     await rpc.solanaRpc('sendTransaction', [raw, { encoding: 'base64', maxRetries: 5 }]).catch(err => logger.warn('referral payout: SOL send failed; retried with the same transaction', { withdrawal: w.id, error: err.message }));
@@ -338,8 +351,9 @@ async function confirm(w) {
     });
     if (done) return;
   }
-  // No receipt: broadcast again (the same transaction, so it can be paid only once), and after a while tell the owner.
-  await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [w.raw_tx]).catch(() => {});
+  // No receipt: broadcast again every transaction signed for it (all at one nonce, so it can be paid only once; a
+  // speed-up the network refused never stops the one before it: FR-B1), and after a while tell the owner.
+  for (const raw of [w.raw_tx, ...(Array.isArray(w.prior_raw) ? w.prior_raw : [])]) await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [raw]).catch(() => {});
   return stuck(w);
 }
 
@@ -358,15 +372,28 @@ async function speedUp(w) {
   const signer = await evmSigner(a.chain);
   const from = (await signer.getAddress()).toLowerCase();
   if (from !== String(w.from_address).toLowerCase()) throw new Error('the payout wallet changed since this payout was signed');
-  const now = await signer.populateTransaction({ to: old.to, data: old.data, value: 0n, chainId: a.chainId, nonce: old.nonce });
   const bump = v => (BigInt(v || 0) * 125n) / 100n + 1n;
-  const maxFee = BigInt(now.maxFeePerGas || 0) > bump(old.maxFeePerGas) ? BigInt(now.maxFeePerGas) : bump(old.maxFeePerGas);
-  const tip = BigInt(now.maxPriorityFeePerGas || 0) > bump(old.maxPriorityFeePerGas) ? BigInt(now.maxPriorityFeePerGas) : bump(old.maxPriorityFeePerGas);
-  // Never over the chain's ceiling (RR3-B4); a speed-up that can't raise the fee under it waits.
-  const ceiling = maxFeeFor(a.chain);
-  const fee = maxFee > ceiling ? ceiling : maxFee;
-  if (fee <= BigInt(old.maxFeePerGas || 0)) throw new Error(`the fee can't be raised: it's at the ceiling for ${a.label}`);
-  const tx = { type: 2, to: old.to, data: old.data, value: 0n, chainId: old.chainId, nonce: old.nonce, gasLimit: old.gasLimit, maxFeePerGas: fee, maxPriorityFeePerGas: tip > fee ? fee : tip };
+  const max = (x, y) => (x > y ? x : y);
+  const ceiling = maxFeeFor(a.chain); // never over the chain's ceiling (RR3-B4)
+  const base = { to: old.to, data: old.data, value: 0n, chainId: old.chainId, nonce: old.nonce, gasLimit: old.gasLimit };
+  // A payout signed as a legacy transaction (a gas price: BNB Chain, whose blocks report no base fee) is re-signed the
+  // same way, from its own price and the node's (final review, FR-B1); never from a fee field it doesn't have.
+  const legacy = old.maxFeePerGas === null || old.maxFeePerGas === undefined;
+  const oldFee = BigInt((legacy ? old.gasPrice : old.maxFeePerGas) || 0);
+  let tx; let fee;
+  if (legacy) {
+    const price = max(BigInt(await rpc.evmRpc(a.chain, 'eth_gasPrice', [])), bump(oldFee));
+    fee = price > ceiling ? ceiling : price;
+    tx = { ...base, type: 0, gasPrice: fee };
+  } else {
+    const now = await signer.populateTransaction({ to: old.to, data: old.data, value: 0n, chainId: a.chainId, nonce: old.nonce });
+    const maxFee = max(BigInt(now.maxFeePerGas || 0), bump(old.maxFeePerGas));
+    const tip = max(BigInt(now.maxPriorityFeePerGas || 0), bump(old.maxPriorityFeePerGas));
+    fee = maxFee > ceiling ? ceiling : maxFee;
+    tx = { ...base, type: 2, maxFeePerGas: fee, maxPriorityFeePerGas: tip > fee ? fee : tip };
+  }
+  // Nodes take a replacement only at a 10% higher fee or more: anything less would just be refused.
+  if (!(oldFee > 0n) || fee * 100n < oldFee * 110n) throw new Error(`the fee can't be raised enough (10%) under the ceiling for ${a.label}`);
   const gas = BigInt(await rpc.evmRpc(a.chain, 'eth_getBalance', [from, 'latest']));
   if (gas < BigInt(tx.gasLimit) * fee) throw new Error('the payout wallet needs more gas');
   const unsigned = ethers.Transaction.from(tx);
@@ -374,9 +401,9 @@ async function speedUp(w) {
   const raw = await signer.signTransaction(tx);
   const hash = ethers.keccak256(raw);
   const { rowCount } = await db.query(
-    `UPDATE referral_withdrawals SET prior_hashes = prior_hashes || to_jsonb($2::text), tx_hash = $3, raw_tx = $4, speed_up_requested_at = NULL, stuck_at = NULL,
+    `UPDATE referral_withdrawals SET prior_hashes = prior_hashes || to_jsonb($2::text), prior_raw = prior_raw || to_jsonb($5::text), tx_hash = $3, raw_tx = $4, speed_up_requested_at = NULL, stuck_at = NULL,
        resigned_at = now(), status_detail = 'sent again with a higher fee; waiting for it to confirm'
-     WHERE id = $1 AND status = 'sending' AND tx_hash = $2`, [w.id, w.tx_hash, hash, raw]);
+     WHERE id = $1 AND status = 'sending' AND tx_hash = $2`, [w.id, w.tx_hash, hash, raw, w.raw_tx]);
   if (!rowCount) return false;
   logger.info('referral payout sped up', { withdrawal: w.id, nonce: old.nonce, from: w.tx_hash, to: hash });
   await rpc.evmRpc(a.chain, 'eth_sendRawTransaction', [raw]).catch(err => logger.warn('referral payout: speed-up broadcast failed; retried', { withdrawal: w.id, error: err.message }));
@@ -464,23 +491,15 @@ async function canStillLand(w, { replacedBy = null } = {}) {
   if (a.kind === 'solana') {
     const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }], at));
     if (!(height > Number(w.last_valid_block_height) + EXPIRY_MARGIN)) return `its blockhash is still valid (block ${height} of ${Number(w.last_valid_block_height) + EXPIRY_MARGIN})`;
+    // "Not found" is proof only from a node whose ledger reaches back to the slot the payout's blockhash was read at: it
+    // can't have landed before that (RR3-B2). Checked by slot, not by reading the wallet's history, which anyone can
+    // make too long to read by sending transactions that mention it (final review, FR-B2).
+    if (!(Number(w.sent_slot) > 0)) return 'the slot it was sent at isn\'t recorded, so where to look can\'t be known';
+    const first = Number(await rpc.solanaRpc('minimumLedgerSlot', [], at));
+    if (!(first >= 0) || first > Number(w.sent_slot)) return `our RPC node's ledger starts at slot ${first}, after the payout was sent (slot ${w.sent_slot}): it can't tell`;
     const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }], at))?.value?.[0];
     if (st) return 'the transaction is on the chain';
-    // "Not found" isn't proof (a node without that history; RR3-B2): the payout wallet's own history, from before it was
-    // signed until now, must be there, and not hold it. Every transaction the wallet sent is in it (it pays every fee).
-    const since = Math.floor(new Date(w.sent_at).getTime() / 1000) - 120;
-    let before = null;
-    for (let page = 0; page < 20; page++) {
-      const list = await rpc.solanaRpc('getSignaturesForAddress', [w.from_address, { limit: 1000, commitment: 'finalized', ...(before ? { before } : {}) }], at);
-      if (!Array.isArray(list)) return 'the payout wallet\'s history couldn\'t be read';
-      if (list.some(x => x.signature === w.tx_hash)) return 'the transaction is on the chain';
-      if (!list.length) return 'the payout wallet\'s history doesn\'t reach back to when it was sent';
-      const last = list[list.length - 1];
-      if (last.blockTime && last.blockTime < since) return null; // covered: not there
-      if (list.length < 1000) return 'the payout wallet\'s history doesn\'t reach back to when it was sent';
-      before = last.signature;
-    }
-    return 'the payout wallet\'s history is too long to check';
+    return null;
   }
   if (w.nonce === null || w.nonce === undefined) return 'its nonce isn\'t known';
   const nonce = BigInt(w.nonce);

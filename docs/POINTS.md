@@ -17,17 +17,18 @@ So a $10 fee earns 25 points ($2.50 of subscriptions).
 ## What earns points
 
 Every trading fee RektBull earns, credited only once the fee is known to
-have been earned, and once per fee (one row per source and reference):
+have been earned, and once per fee, to one account (`fee_credits`, one row per source and reference: a fee
+already credited to anyone pays nothing more, Points or referral cash):
 
 | Fee | Credited when | From |
 | --- | --- | --- |
 | Swap you signed (EVM, Solana) | The trade is confirmed onchain: your wallet itself ran the swap RektBull prepared (the transaction is that call, or tracing finds it in your smart wallet's batch), and it confirms no other trade of yours. A smart wallet's batch that no RPC can trace is **unverified**: no position, no exits, no Points (owner's decision, 2 December 2026) | Only the payments the trace shows inside your own fee-paying calls (0x's swap, four.meme's sale, the fee step; never an approval), along the path the fee is paid through (0x's AllowanceHolder and the Settler it calls, four.meme's TokenManager, the fee token, the fee wallet; never through a pool, a token's hook or another account, and never what called back into your wallet): a token fee's transfers to the fee wallet, a native fee's value sent to it. Untraced, only a fee step sent as a plain transfer counts. On Solana, the fee wallet's SOL rising in the transaction you paid for. Each payment counts once, whoever claims it, for any product (`trade/positions.js` `feeProof`, `trade/txProof.js`; referral audit F1 and its re-reviews) |
 | Automatic swap (Trade Router) | The router's `Swapped` event is confirmed | The router's fee, as a share of the trade's value (`trade/autonomous.js`) |
 | Order fill on BNB Chain or Base (stop-loss, take-profit, Meme Watch exit, limit buy) | The Meme Router's `Filled` event is confirmed | The fee in that event, priced in USD then (DefiLlama: ETH, BNB or VIRTUAL) (`trade/memeOrders.js`) |
-| Order fill on Solana | The order program's `Filled` event is confirmed | The fee in that event, priced in USD then (DefiLlama: SOL) (`trade/solanaOrders.js`) |
-| Hyperliquid perps fee, page orders | Hyperliquid's answer reports a fill | Builder rate times what filled (`routes/hyperliquid.js`) |
+| Order fill on Solana | The order program's own `Filled` event for that order is confirmed (only lines the program itself logged) | The fee in that event, priced in USD then (DefiLlama: SOL) (`trade/solanaOrders.js`) |
+| Hyperliquid perps fee, page orders | Hyperliquid's answer reports a fill, of an order signed by the account's wallet or an agent it approved | Builder rate times what filled (`routes/hyperliquid.js`) |
 | Hyperliquid perps fee, automatic | The automatic order fills | The same (`hyperliquid/auto.js`) |
-| Polymarket trading fee | Polymarket's builder-trades feed shows the fill confirmed | Builder rate times the fill's USDC size, matched to the user by the order RektBull prepared (`polymarket/fills.js`, every 10 minutes) |
+| Polymarket trading fee | Polymarket's builder-trades feed shows the fill confirmed | Builder rate times the fill's USDC size, matched to the user by the hash of the order RektBull prepared (a TAKER fill of that order's wallet), or by a wallet derived from the user's own key (`polymarket/fills.js`, every 10 minutes) |
 | Polymarket profit share | The redemption that paid it is confirmed | The share in the batch (`polymarket/wallets.js`) |
 
 A rebate that can't be written (or, for an order fill, priced) is logged and never stops the trade it's for.

@@ -265,12 +265,13 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
     const landed = new Map(); let history = true; let drop = false; let height = 900;
     sol = async (method, params) => {
       if (method === 'getBalance') return { value: 10n ** 11n };
-      if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
+      if (method === 'getLatestBlockhash') return { context: { slot: 5000 }, value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
       if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); if (!drop) landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
       if (method === 'getSignatureStatuses') return { value: [history && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
       // The payout wallet's own history (a full-history node): what landed, then an older transaction.
       if (method === 'getSignaturesForAddress') return history ? [...[...landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }] : [];
       if (method === 'getTransaction') return history && landed.has(params[0]) ? { meta: { err: null } } : null;
+      if (method === 'minimumLedgerSlot') return 0; // its ledger reaches back past every payout here
       if (method === 'getBlockHeight') return height;
       throw new Error(`unexpected Solana RPC ${method}`);
     };
@@ -526,9 +527,10 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
     let status = null; let height = 900;
     sol = async (method, params) => {
       if (method === 'getBalance') return { value: 10n ** 11n };
-      if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
+      if (method === 'getLatestBlockhash') return { context: { slot: 5000 }, value: { blockhash: b58encode(crypto.randomBytes(32)), lastValidBlockHeight: height + 100 } };
       if (method === 'sendTransaction') return 'ok';
       if (method === 'getSignatureStatuses') return { value: [status] };
+      if (method === 'minimumLedgerSlot') return 0; // its ledger reaches back past every payout here
       if (method === 'getBlockHeight') return height;
       if (method === 'getTransaction') return null;
       throw new Error(`unexpected Solana RPC ${method}`);

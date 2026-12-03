@@ -310,10 +310,11 @@ test('referral payouts: audit proofs', { skip: !DB && 'set TEST_DATABASE_URL to 
     evm = chainRpc;
     sol = async (method, params) => {
       if (method === 'getBalance') return { value: 10n ** 11n };
-      if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(Buffer.alloc(32, blockhash++)), lastValidBlockHeight: height + 100 } };
+      if (method === 'getLatestBlockhash') return { context: { slot: 5000 }, value: { blockhash: b58encode(Buffer.alloc(32, blockhash++)), lastValidBlockHeight: height + 100 } };
       if (method === 'sendTransaction') { const wire = Buffer.from(params[0], 'base64'); if (!drop) landed.set(b58encode(wire.subarray(1, 65)), wire); return 'ok'; }
       if (method === 'getSignatureStatuses') return { value: [!lagging && landed.has(params[0][0]) ? { confirmationStatus: 'finalized', err: null } : null] };
       if (method === 'getTransaction') return !lagging && landed.has(params[0]) ? { meta: { err: null } } : null;
+      if (method === 'minimumLedgerSlot') return 0; // its ledger reaches back past every payout here
       if (method === 'getBlockHeight') return height;
       if (method === 'getSignaturesForAddress') return [...[...landed.keys()].map(signature => ({ signature, blockTime: Math.floor(Date.now() / 1000) })), { signature: 'older', blockTime: 1 }];
       throw new Error(`unexpected Solana RPC ${method}`);

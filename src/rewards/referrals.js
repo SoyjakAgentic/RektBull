@@ -120,7 +120,11 @@ async function attach(account, input) {
     if (!owner) throw refused('No referral code like that.', 404);
     if (String(owner.account_id) === String(account.id)) throw refused('That\'s your own code.', 409);
     if (Date.now() - new Date(me.created_at).getTime() > env.referralAttachDays * 86400e3) throw refused(`A referral code can only be added in the first ${env.referralAttachDays} days after signing up.`, 409);
-    const { rows: [fees] } = await c.query(`SELECT COUNT(*)::int AS n FROM reward_points WHERE account_id = $1 AND kind = 'rebate'`, [account.id]);
+    // Any fee credited to it, including one that earned no Points (final review: under 0.0001, or past the cap).
+    const { rows: [fees] } = await c.query(
+      `SELECT ((SELECT COUNT(*) FROM fee_credits WHERE account_id = $1) + (SELECT COUNT(*) FROM reward_points WHERE account_id = $1 AND kind = 'rebate'))::int AS n`,
+      [account.id],
+    );
     if (fees.n > 0) throw refused('A referral code can only be added before your first trade.', 409);
     const { rows: [r] } = await c.query(
       `INSERT INTO referrals (referee_id, referrer_id, code, ends_at) VALUES ($1, $2, $3, now() + make_interval(months => $4)) RETURNING *`,
@@ -137,6 +141,16 @@ async function attach(account, input) {
  * and returns the Points split ({ pointsBps, referrer, referrerPointsBps }); otherwise null (the usual rebate).
  * Idempotent per fee: a fee recorded twice pays once.
  */
+/**
+ * The shares of one fee, each within what the earlier ones left of it (final review, FR-A7): whatever the settings, the
+ * cash and Points together never come to more than the fee. The referrer's cash comes last.
+ */
+function shares(referrerCashBps = env.referralReferrerCashBps) {
+  let room = 10000;
+  const take = b => { const x = Math.max(0, Math.min(Number(b) || 0, room)); room -= x; return x; };
+  return { refereeCash: take(env.referralRefereeCashBps), refereePoints: take(env.referralRefereePointsBps), referrerPoints: take(env.referralReferrerPointsBps), referrerCash: take(referrerCashBps) };
+}
+
 async function onFee(c, { accountId, source, ref, feeUsd }) {
   const fee = Number(feeUsd);
   if (!(fee > 0)) return null;
@@ -157,10 +171,11 @@ async function onFee(c, { accountId, source, ref, feeUsd }) {
       [account, role, accountId, source, String(ref), fee, bps, amount, availableAt],
     );
   };
-  await pay(accountId, 'referee', env.referralRefereeCashBps);
+  const s = shares(r.partner_bps === null || r.partner_bps === undefined ? env.referralReferrerCashBps : Math.min(r.partner_bps, env.referralPartnerMaxBps));
+  await pay(accountId, 'referee', s.refereeCash);
   const referrerOn = !r.referrer_frozen;
-  if (referrerOn) await pay(r.referrer_id, 'referrer', r.partner_bps === null || r.partner_bps === undefined ? env.referralReferrerCashBps : Math.min(r.partner_bps, env.referralPartnerMaxBps));
-  return { pointsBps: env.referralRefereePointsBps, referrer: referrerOn ? r.referrer_id : null, referrerPointsBps: env.referralReferrerPointsBps };
+  if (referrerOn) await pay(r.referrer_id, 'referrer', s.referrerCash);
+  return { pointsBps: s.refereePoints, referrer: referrerOn ? r.referrer_id : null, referrerPointsBps: s.referrerPoints };
 }
 
 /* ── Balances ─────────────────────────────────────────────────────────── */
@@ -204,7 +219,8 @@ async function prepareWithdrawal(account, { asset, amount_usd: amountIn } = {}) 
   const hours = (Date.now() - since.getTime()) / 3600e3;
   if (hours < env.referralNewWalletHours) throw refused(`This wallet was linked ${Math.floor(hours)} hours ago: a newly linked wallet can receive withdrawals after ${env.referralNewWalletHours} hours.`, 409, 'wallet_too_new');
   const b = await balance(account.id);
-  const amount = usd(amountIn === undefined || amountIn === null || amountIn === '' ? b.withdrawable : Number(amountIn));
+  // In whole cents, rounded down: the message the wallet signs ("Send $10.00") is exactly what's paid (final review, FR-B6).
+  const amount = Math.floor(usd(amountIn === undefined || amountIn === null || amountIn === '' ? b.withdrawable : Number(amountIn)) * 100 + 1e-6) / 100;
   const min = payouts.minFor(asset);
   if (!(amount > 0)) throw refused('Nothing to withdraw yet.');
   if (amount < min) throw refused(`The least you can withdraw in ${a.label} is ${money(min)}${b.withdrawable < min ? `; you have ${money(b.withdrawable)} ready` : ''}.`);
@@ -267,6 +283,8 @@ async function confirmWithdrawal(account, id, signature) {
       `UPDATE referral_withdrawals SET status = $2, status_detail = $3, signature = $4, requested_at = now() WHERE id = $1 AND status = 'unsigned' RETURNING *`,
       [id, why ? 'review' : 'queued', why || 'queued: it goes out within a minute or two', signature],
     );
+    // Confirmed at the same moment by another request: that one queued it (final review, FR-B8).
+    if (!done) throw refused('This withdrawal was already confirmed.', 409);
     if (why) logger.warn('referral withdrawal held for review', { withdrawal: id, account: account.id, amount: Number(w.amount_usd) });
     return present(done);
   });
@@ -371,7 +389,8 @@ async function setFrozen(accountId, frozen, { wallet, reason }) {
 
 async function setPartner(accountId, pct, { wallet, reason }) {
   const bps = pct === null || pct === '' || pct === undefined ? null : Math.round(Number(pct) * 100);
-  if (bps !== null && !(bps >= 0 && bps <= env.referralPartnerMaxBps)) throw refused(`A partner rate is 0% to ${env.referralPartnerMaxBps / 100}%.`);
+  const most = Math.min(env.referralPartnerMaxBps, shares(10000).referrerCash); // what the other shares leave of the fee
+  if (bps !== null && !(bps >= 0 && bps <= most)) throw refused(`A partner rate is 0% to ${most / 100}%.`);
   await codeFor(accountId);
   const { rows: [r] } = await db.query('UPDATE referral_codes SET partner_bps = $2 WHERE account_id = $1 RETURNING account_id, code, partner_bps', [accountId, bps]);
   await require('../admin/settings').note({ wallet, action: 'referral_partner', key: `referrals:${accountId}`, after: { partner_bps: bps }, reason });
@@ -411,6 +430,6 @@ async function review(id, approve, { wallet, reason }) {
 }
 
 module.exports = {
-  codeFor, setCode, attach, onFee, balance, prepareWithdrawal, confirmWithdrawal, cancelWithdrawal, overview, terms, present,
+  codeFor, setCode, attach, onFee, shares, balance, prepareWithdrawal, confirmWithdrawal, cancelWithdrawal, overview, terms, present,
   adminOverview, setFrozen, setPartner, setAccountLimit, review, limits, checkLimits, accountLimit, CODE_RE,
 };

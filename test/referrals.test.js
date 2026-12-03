@@ -13,6 +13,7 @@ const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: '0x00000000000000000000000000000000000ad417',
   REFERRAL_USER_DAILY_USD: '60', REFERRAL_REVIEW_USD: '45', REFERRAL_PAYOUT_DAILY_USD: '100', REFERRAL_FLAG_DAILY_USD: '1000',
+  RPC_URLS_SOLANA: 'http://rpc.test', // a SOL payout's blockhash is read only from an endpoint of our own
 });
 const { ethers } = require('ethers');
 const k = require('@solana/kit');
@@ -182,9 +183,10 @@ test('the whole flow: codes, the split, the hold, signed withdrawals, limits, re
   let solStatus = null;
   rpc.solanaRpc = async (method, params) => {
     if (method === 'getBalance') return { value: 10n ** 11n };
-    if (method === 'getLatestBlockhash') return { value: { blockhash: b58encode(Buffer.alloc(32, 5)), lastValidBlockHeight: 1000 } };
+    if (method === 'getLatestBlockhash') return { context: { slot: 5000 }, value: { blockhash: b58encode(Buffer.alloc(32, 5)), lastValidBlockHeight: 1000 } };
     if (method === 'sendTransaction') { solSent.push(params[0]); return 'sig'; }
     if (method === 'getSignatureStatuses') return { value: [solStatus] };
+    if (method === 'minimumLedgerSlot') return 0; // its ledger reaches back past every payout here
     if (method === 'getBlockHeight') return 900;
     throw new Error(`unexpected Solana RPC ${method}`);
   };
