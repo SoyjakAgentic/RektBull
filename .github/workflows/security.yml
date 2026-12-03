@@ -37,7 +37,10 @@ jobs:
         with:
           go-version: '1.25'
           cache: false
-      - run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+      - # The tool names the Go release it needs; Go fetches that release itself (checked against Go's checksum database).
+        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+        env:
+          GOTOOLCHAIN: auto
       - run: ~/go/bin/gitleaks git --no-banner --redact --config .gitleaks.toml .
 
   dependencies:
@@ -51,7 +54,10 @@ jobs:
         with:
           go-version: '1.25'
           cache: false
-      - run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+      - # The tool names the Go release it needs; Go fetches that release itself (checked against Go's checksum database).
+        run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+        env:
+          GOTOOLCHAIN: auto
       - run: ~/go/bin/osv-scanner scan source -r --config osv-scanner.toml .
 
   codeql:
