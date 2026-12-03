@@ -12,8 +12,9 @@ fixed or explicitly accepted.*
 | `contracts/contracts/RektBullSafeModule.sol` | 46 | 81 |
 | `contracts/contracts/RektBullYieldRouter.sol` (automatic yield rebalancing; [YIELD_ROUTER.md](YIELD_ROUTER.md) states its guarantees, `contracts/test/yieldRouter.test.js` tries to break them on a Base mainnet fork; the pre-audit fixes of 12 November 2026, the best-venue rule for deposits, the fee-free redeposit window and the Aave health-factor floor, and the accepted rate-manipulation risk are in YIELD_ROUTER.md) | — | ~310 |
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
-| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
+| `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; their trades on DEX pools and launchpads beyond pump.fun (Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC, with a second key's Ed25519 signature on every trade; added 3 December 2026) are in BUDGET_ORDERS.md "Solana DEX pools and launchpads" and `tests/dex.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
+| `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base and BNB Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
 | **Total** | **273 + the Yield and Meme Routers** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
@@ -154,6 +155,36 @@ Please look hard at these:
       without the session key?
     - Can someone trigger trades on a Coinbase account without being its
       operator?
+11. **`RektBullDexBudgets` (DEX pools, added 3 December 2026).**
+    - **The checker's signature.** Can a `Check` signed for one budget, coin, venue, pool and side be used for another
+      (another budget, chain, contract, a buy's for a sale, a pool the same route names after a factory change, the
+      native and WETH sides of v4)? Is the 15-minute bound and replay within it acceptable, given every budget limit still applies?
+    - **Pools found, never named.** `_poolOf` asks each pinned factory; v4 keys are rebuilt with no hook. Can a route
+      reach a pool the factory didn't record, or a hooked v4 pool?
+    - **Depth and impact.** `_state` reads v2 reserves, v3/Algebra `slot0`/`globalState` and `liquidity`, and v4's
+      pool state through `extsload` (StateLibrary's slot 6, liquidity at offset 3). Are the virtual-reserve and
+      spot-price formulas right for both token orders, and can a single-transaction price move (a flash loan before
+      the buy, in the same block) defeat the impact bound in a way the minimum and the ceiling don't cover?
+    - **Untrusted coins.** The coin may be any token the checker signed for. Can its code (transfer hooks, lying
+      `balanceOf`/`totalSupply`, reentrancy into the callbacks or `receive()`) take more than the budget's limits, or
+      touch another user's hold or budget?
+    - **Callbacks.** `uniswapV3SwapCallback`, `pancakeV3SwapCallback`, `algebraSwapCallback` and `unlockCallback` pay
+      only `_activePool`, at most the input given. Is there a path where the pool in use asks for more, or another
+      contract becomes `_activePool`?
+    - **Solidly pools.** Aerodrome's and Camelot v2's own `getAmountOut` prices the swap; can a pool from those
+      factories return an amount that drains the input without delivering?
+12. **The Solana program's DEX venues (`dex_buy`, `dex_sell`, added 3 December 2026).**
+    - **The checker's signature** (`verify_check`): the Ed25519 instruction just before, one signature, its key,
+      signature and message all inside it (offsets with instruction index `u16::MAX`). Can its offsets, another
+      Ed25519 instruction, or a message for another budget, position, side or sequence number pass? Is the sequence
+      number (the budget's `total_used`, the position's `amount`) enough to stop a replay within the 15 minutes?
+    - **Pools** (`dex_pool`, `DEX_VENUES`): the owner, the discriminator (Raydium AMM v4: the size), the two coins and
+      the wrapped-SOL vault at the offsets read from live pools, and the pool's place in each swap's accounts. Can a
+      swap in the allowed list reach a pool other than the one checked (a second pool in its accounts, a router), or
+      can a pool account of another type with the same discriminator (Raydium's `PoolState` is shared by CPMM, CLMM and
+      LaunchLab, told apart by owner) pass?
+    - **The allowed swaps:** is every id in `DEX_VENUES` a single-pool swap with nothing else a trader signing as
+      transit could do (close accounts, claim, add or remove liquidity)?
 
 ## 5. Tests and how to run them
 
@@ -405,6 +436,118 @@ re-run here before anything changed; each fix has a regression test (`memeBudget
 Not confirmed: that a pool opened on Clanker's second listed hook (`0xd60d…68cc`) gets no locker (the reviewer's
 `initializePoolOpen` call on it reverted, so it's proven on the first hook only), and whether four.meme's manager (an
 unverified upgradeable proxy) can be made to list a coin it didn't create.
+
+### Referral payouts audit (Fable 5.2, 2 December 2026)
+
+Before launch, on what feeds referral cash and pays it out (`rewards/referrals.js`, `rewards/payouts.js`, the fee
+paths into `rewards/points.js`, sign-in and wallet linking). Each finding came with a proof that passed against the
+code; each proof was re-run here, then turned into a regression test asserting the fix (`test/referralsFable.test.js`).
+
+| Finding | What changed |
+|---|---|
+| F1 (Critical) A Trade desk proposal was confirmed by any transaction that moved one unit of its token for the wallet, and its planned fee counted (Points, then referral cash paid out) | A trade confirms only when its transaction carries the swap call RektBull prepared, as the transaction's own call or inside the wallet's batch, and (Solana) was signed by the wallet; one transaction confirms one trade (a unique index on confirmed rows). The fee counts only as far as the chain shows it paid (`positions.feeProof`): a token fee's Transfer to the fee wallet; a native fee's call sent as the transaction's own call, a separately sent fee transfer (the page reports each step's hash), or a Safe fee wallet's `SafeReceived`; on Solana the fee wallet's SOL rising. Migration `060`. The per-trade amount stays the user's own setting: a large trade now earns only on a fee it really paid |
+| F2 (High) A LI.FI cross-chain swap was marked delivered by anyone's LI.FI transaction, and its quoted fee counted | LI.FI's record must be this hash, from this wallet, to its recipient, of the quoted token, at least the amount quoted less the fee, under RektBull's integrator name; otherwise the swap fails and no fee counts (`crosschain.lifiMismatch`) |
+| F3 (High) An old admin session passed the 15-minute check: `/v1/auth/unlink` returned a newly issued token with no signature | Freshness is the token's `sat` (when a wallet last signed), set only by a signature; an unlink keeps the caller's `sat` and expiry, and needs a fresh signature itself |
+| F4 (Medium) A SOL payout that landed was marked "never landed" on one empty status answer, so it could be paid twice | Failed only on a finalized error, or when still unseen (status and full transaction) on three checks over two minutes, 150 blocks past its last valid height at finalized |
+| F5 (Medium) A stolen session alone could link its own wallet and, 48 hours later, withdraw to it | Linking or unlinking needs a signature from one of the account's wallets in the last 15 minutes, and the owner is alerted on every channel when a wallet is linked |
+| F6 (Low) Ten withdrawals that couldn't be sent (an empty float) filled every tick, and nothing behind them was tried | A withdrawal that waits is tried again in a few minutes (`next_try_at`, migration `061`) |
+| F7 (Low) After a dropped broadcast, the next payout was signed with the same nonce: one could never confirm, and never failed | Each payout's nonce is kept, and the next is past every payout still on its way; one whose nonce another transaction took fails after repeated checks, and its amount is available again |
+| F8 (Low) Freezing an account didn't stop a withdrawal it had already queued | Freezing moves its queued withdrawals to review, the payout job checks the freeze before signing, and a frozen account's withdrawal can't be released |
+
+### Re-review of the referral payout fixes (Opus, 2 December 2026)
+
+The Fable credits ran out as this started, so two Opus reviewers (extra-high effort) re-reviewed the fixes above, one on
+the fee paths (F1, F2) and one on sign-in and the payout job (F3 to F8). They found 16 issues, each with a proof that
+passed against the code; each proof was re-run here, then turned into a regression test asserting the fix
+(`test/feeProofReReview.test.js`, `test/payoutsReReview.test.js`, which also keep the variants that held).
+
+| Finding | What changed |
+|---|---|
+| RR-A1 (Critical) One paid fee credited again for any number of fake trades: a step hash could name any transaction the wallet ever sent, and only the first fee transaction was checked for reuse | A step's transaction counts only if it is exactly that step's prepared call, from the wallet. A fee counts only from a prepared call the wallet itself ran (`trade/txProof.js`): the transaction is the call, or `debug_traceTransaction` finds the wallet's own call frame in a batch; only what that frame paid the fee wallet counts. Every transaction a fee is counted from is recorded once for any product (`fee_txs`, migration 060) |
+| RR-A2 (High) A stranger's fee claimed by wrapping their smart-wallet call in the attacker's transaction (and the victim's trade then failed) | Fees only from the wallet's own call frame; one confirmation per wallet per transaction (`trade_proposals_confirmed_tx` on chain, hash, wallet) |
+| RR-A3 (Medium) Two honest smart-wallet trades in one ERC-4337 bundle: the first took both fees, the second never confirmed | The same: each confirms, with its own fee |
+| RR-A4 (High) A LI.FI transfer built under RektBull's integrator name, paying no fee, counted as delivered with its fee | The fee counts only when the transaction is the quoted call, sent by the swap's wallet (or traced in its batch); otherwise the swap shows delivered with no Points or referral cash |
+| RR-A5 (Low) A cross-chain hash could be squatted by reporting it first | A hash is held only by a swap that succeeded with it (migration 062); a Relay swap records the deposit Relay saw |
+| RR-A6 (Low) A native fee paid inside a call was credited in full | Measured from the trace; untraced, the fee on the least the trade was sure to deliver (`min_raw`) |
+| RR-B1 (Medium) The wallet-link alert (F5) was queued before the link was saved, so it was never delivered | Queued after the link commits |
+| RR-B2 (Medium) Seven older admin routes (airdrops, sponsored links, the research digest) accepted an old admin session | All need a fresh admin signature; a test walks every non-GET `/v1/admin` route |
+| RR-B3 (Medium) Admin rights followed the account: a wallet linked to the admin's account could sign in as admin | Tokens carry the signing wallet (`sw`); admin rights need it in `ADMIN_WALLETS`. Linking or unlinking keeps the session's signing time, signer and expiry |
+| RR-B4 (Low) A lagging nonce count could hand a payout a nonce already used by one marked sent | The next nonce is past every payout signed (sending or sent) and the mined count |
+| RR-B5 (Low) A payout that landed could be failed, and paid again, when RPC nodes lagged or lacked history | Never failed for not being found: marked stuck after 30 minutes, the owners alerted, and the owner marks it never landed (owner's decision, 2 December 2026) |
+| RR-B6 (Low) A payout could go to a wallet since unlinked, or one the owner blocked | Held for review; the user can cancel a queued or held withdrawal |
+| RR-B7 (Low) Payouts signed beyond the float or the gas; a wrong pending count could leave a nonce gap | Payouts on their way count against the float and the gas; the nonce comes from the mined count and RektBull's own record |
+| RR-B8 (Info) A receipt status other than "0x1" counted as a revert | Only 1 is paid and 0 reverted; anything else waits |
+| RR-B9 (Info) A 0% partner rate lifted every limit | A partner is a rate above 0% |
+| RR-B10 (Info) Freezing doesn't recall a payout already signed | Accepted and documented: its transaction is the payout |
+
+### Second re-review of the referral payout fixes (Opus, 2 December 2026)
+
+Two Opus reviewers (extra-high effort) on the fixes above found 14 more issues, each with a proof; each was re-run here
+and turned into a regression test (`test/feeProofReReview2.test.js`, `test/payoutsReReview2.test.js`). The root of the
+fee findings was measuring a whole receipt or call tree as the wallet's: the fix counts only the payments a trace shows
+inside the wallet's own fee-paying call.
+
+| Finding | What changed |
+|---|---|
+| RR2-A1 (High) One fee credited to every wallet whose call enclosed it (a four.meme refund, or an approval to an attacker's token, running someone else's paying call) | Fees only from fee-paying calls (0x legs, four.meme's sale, the fee step; never an approval), measured only from the trace inside the wallet's own frame, leaving out anything that calls back into the wallet. Each payment keyed by where it is (`fee_txs`: chain, hash, payment). Untraced, only a fee step sent as a plain transfer counts |
+| RR2-A2 (Medium) One failed trace taken as "no tracing", for good | A trace that fails for a passing reason is asked again (for 30 minutes); "no tracing" only when every endpoint of our own refuses the method. Tracing asks only our own endpoints, never public ones |
+| RR2-A3 (Low) Two real fees in one batch counted once; two Relay requests in one transaction, the second shown failed | Per-payment keys; Relay swaps keyed by request, no hash index on them |
+| RR2-A4 (Info) A trade shown only by calldata set a position and exits | 'unverified': no position, no exits, no fee (owner's decision) |
+| RR2-A5 (Info) Migrations 060 and 061 edited after their first commit | Restored as first committed; every later change in migration 063 |
+| RR2-A6 (Low) A Relay success without a listed deposit kept the reported hash | No hash is kept |
+| RR2-B1 (High) "Never landed" could fail an EVM payout that could still be mined, so it was paid twice | Refused unless the chain shows it can't land; the owner's Speed up (same transfer, same nonce, higher fee) for a stuck EVM payout (owner's decision) |
+| RR2-B2 (Medium) Payouts signed behind a stuck one left a nonce gap | A stuck payout holds new payouts on its chain |
+| RR2-B3 (Low) A session without `sw` gained one on a re-link | `sw` only from a real signer |
+| RR2-B4 (Low) A block on one of an account's wallets didn't hold payouts to the other | Both checked |
+| RR2-B5 (Low) Only the 50 oldest payouts on their way were confirmed | All are |
+| RR2-B6 (Low) A Solana admin wallet: no alerts, changes logged under no wallet | Alerts match either wallet; changes logged under the signing wallet |
+| RR2-B7 (Info) "Waiting" notes overwrote cancelled rows | Only queued rows |
+| RR2-B8 (Low, pre-existing) A SOL payout's amount came from one price quote | DefiLlama and CoinGecko must agree within 2% |
+
+### Third review (Opus, 2 December 2026)
+
+Two more Opus reviewers on the fixes above: 13 findings, none High; each proof re-run here and turned into a regression
+test (`test/feeProofReview3.test.js`, `test/payoutsReview3.test.js`).
+
+| Finding | What changed |
+|---|---|
+| RR3-A1 (Medium) Another account's paying call run inside the wallet's fee-paying call (a token's hook) was measured as the wallet's: a victim's credit wiped, a shortfall topped up, one payment counted for two products | Payments only along the path the product pays through (AllowanceHolder and its Settler, TokenManager, the fee token, the fee wallet, DELEGATECALLs of these); any other frame ends the walk |
+| RR3-A2 (Low) One plain fee transfer keyed `tx` untraced and `call:r` traced | One key, `call:r`, both ways |
+| RR3-A3 (Low) "No tracing" decided on the last endpoint's error, with a broad word list | Only when every endpoint refuses the method itself (JSON-RPC -32601, or a message naming the method as unavailable) |
+| RR3-A4 (Low) The trace retry counted from submission; 50 rows could starve a trade | From the first failure, at least 5 tries over 30 minutes; the job takes the trades it checked least recently first (migration 064) |
+| RR3-A5 (Low) A smart wallet's later step dropped though its trace showed it | Kept when the trace shows the wallet ran that step's call |
+| RR3-A6 (Low, pre-existing) A token without standard Transfer events failed every buy | A swap shown to have run confirms with its fee, without a position |
+| RR3-B1 (Medium) "Never landed" read receipts before the nonce count, on any endpoint | One endpoint of our own, the count first (12 blocks deep), then every hash's receipt, and the owner names the transaction that used the nonce, checked |
+| RR3-B2 (Low) A SOL payout marked never landed on "not found" | Only when the payout wallet's own history covers its window and doesn't hold it (by slot since the final review, FR-B2) |
+| RR3-B3 (Low) A payout on its way counted against the daily limit only for 24 hours; Speed up reset it | Every payout on its way counts; `sent_at` stays the first signing (`resigned_at` for the stuck timer) |
+| RR3-B4 (Low) No fee ceiling | Per-chain ceilings (`PAYOUT_MAX_FEE_GWEI_<CHAIN>`) in send and Speed up |
+| RR3-B5 (Info) A speed-up that couldn't be signed stopped the rebroadcast | The current transaction keeps going out; the failure is shown |
+| RR3-B6 (Info) The two SOL prices weren't independent (DefiLlama's `coingecko:` id) | DefiLlama and Coinbase's exchange ticker |
+| RR3-B7 (Info) A second speed-up request raced the first | Refused while one is pending or once it is no longer stuck |
+
+### Final review (Opus, 3 December 2026)
+
+One last pair of Opus reviewers, end to end: every way a fee becomes Points and referral cash, and every step of a
+withdrawal. 15 findings: one High, three Medium. Each proof was re-run here and turned into a regression test
+(`test/feesFinalReview.test.js`, `test/payoutsFinalReview.test.js`; migrations 065 and 066).
+
+| Finding | What changed |
+|---|---|
+| FR-A1 (High) Any account could take another wallet's Polymarket fills (and the referral cash on them) by preparing an unsigned order naming that wallet: automatic entries' fills were matched by wallet, to the newest order naming it | A fill is matched by the hash of the order RektBull prepared (the hash covers the account's own key as signer), automatic entries' hashes included (now kept), or by a wallet derived from the account's own key (the key itself, or its Deposit Wallet). A wallet only named (a Proxy, a Safe, an older Deposit Wallet) never matches by wallet |
+| FR-A2 (Medium) A fee credited once in Points could pay referral cash again to another account, or after an unfreeze | One row per fee (`fee_credits`, source and reference) in the same transaction: a fee already credited to anyone pays nothing more. A fee that earned no Points still counts as an account's first trade |
+| FR-A3 (Low) A fill matched by `takerOrderHash` whatever its side and maker | Only a TAKER fill, of that order's own wallet |
+| FR-A4 (Low) A Hyperliquid order relayed from the page credited the signed-in account whoever's agent signed it | Credited only when the order's L1 signer is the account's wallet or an agent it approved (Hyperliquid's `extraAgents`, read fresh) |
+| FR-A5 (Low) A Solana Filled event read from any program's log line | Only lines the order program itself logged (the invoke stack followed; cut-short logs give none), for that order, and exactly one; the budget events too |
+| FR-A6 (Info) A CoW buy credited the fee on what was paid in | On what's bought, after CoW's network cost |
+| FR-A7 (Info) "Never more than the fee" held only by the default settings | The shares are taken in turn from what's left of the fee, the referrer's cash last; a partner rate past what's left is refused |
+| FR-B1 (Medium) Speed up on BNB Chain re-signed a legacy payout at 1 wei, and only that was broadcast again | A legacy payout is re-signed as legacy, at the node's price or 125% of its own (the higher), refused under a 10% raise; every transaction signed for a payout is broadcast again |
+| FR-B2 (Medium) Anyone could make a stuck SOL payout impossible to settle by padding the payout wallet's history | "Never landed" is checked from the slot the payout's blockhash was read at (recorded): our node's ledger must reach back to it and not hold the transaction |
+| FR-B3 (Low) A node's blockhash of any length went into the signed SOL message | Every key and the blockhash exactly 32 bytes, the message exactly 150, the blockhash only from our own endpoint |
+| FR-B4 (Low) A smart wallet's sign-in was checked on whichever chain the client named, a testnet among them | A smart wallet signs in only on the chain its account first proved it on (`contract_chain_id`), and never on a testnet in production |
+| FR-B5 (Low) Payouts ran last in the chained trade job: any earlier failure skipped them | A job of their own (`referral_payouts`) |
+| FR-B6 (Info) The signed message said $10.00 while $10.004999 was paid | Withdrawals are whole cents, rounded down |
+| FR-B7 (Info) Nothing in the schema stopped two payouts at one nonce | A unique index on the asset, wallet and nonce of payouts on their way or sent |
+| FR-B8 (Info) Two confirmations at once gave a 500 | The second is refused (409) |
 
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new

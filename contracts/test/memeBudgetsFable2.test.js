@@ -183,21 +183,6 @@ describe('Meme Budgets, third AI audit: regression tests on stand-ins', function
 // M-1 against four.meme's real token implementation, on a local copy of BNB Chain
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Sets `to`'s balance of an ERC-20 on a forked chain, by finding the slot of its balances mapping from a known holder.
-async function giveTokens(ethers, token, holder, to, amount) {
-  const coder = ethers.AbiCoder.defaultAbiCoder();
-  const erc20 = new ethers.Contract(token, ['function balanceOf(address) view returns (uint256)'], ethers.provider);
-  const held = await erc20.balanceOf(holder);
-  assert.ok(held > 0n, 'the holder holds some');
-  for (let slot = 0; slot < 64; slot++) {
-    const at = s => ethers.keccak256(coder.encode(['address', 'uint256'], [s, slot]));
-    if (BigInt(await ethers.provider.getStorage(token, at(holder))) !== held) continue;
-    await ethers.provider.send('hardhat_setStorageAt', [token, at(to), ethers.toBeHex(amount, 32)]);
-    return;
-  }
-  throw new Error(`no balances slot found for ${token}`);
-}
-
 const FORK = process.env.FABLE2_FORK !== '0';
 async function fork(name) {
   if (!FORK) return null;
@@ -354,12 +339,19 @@ describe("Meme Budgets, third AI audit: M-2 on a copy of Base (Clanker's real ho
     const myPrice = 1.0001 ** tick0;
 
     // 2. ...and puts coins for sale in it, just above that price. (The coins: bought on the market in a real attack;
-    //    here written into the attacker's balance, a test shortcut. They cost a tenth of what the user will pay.)
-    //    Written, not borrowed from a holder: how many a holder has, and how many are needed, move with the market.
-    const amountIn = E18 / 100n; // the user's buy: 0.01 WETH
-    const need = BigInt(Math.floor(Number(amountIn) / myPrice * 1.3));
-    await giveTokens(ethers, COIN, P.poolManager, attacker.address, need);
-    assert.equal(await coin.balanceOf(attacker.address), need);
+    //    here moved from the PoolManager's balance, a test shortcut. They cost a tenth of what the user will pay.)
+    // The user's buy: 0.01 WETH, or less when the coin's live price (the fork is of the latest block) makes that more
+    // coins than the PoolManager holds to lend this test: half its balance at most. The refusal doesn't depend on size.
+    const needFor = a => BigInt(Math.floor(Number(a) / myPrice * 1.3));
+    const lendable = (await coin.balanceOf(P.poolManager)) / 2n;
+    let amountIn = E18 / 100n;
+    if (needFor(amountIn) > lendable) amountIn = BigInt(Math.floor(Number(lendable) * myPrice / 1.3));
+    assert.ok(amountIn > 0n, 'some WETH buys the coins the PoolManager can lend');
+    const need = needFor(amountIn);
+    await ethers.provider.send('hardhat_impersonateAccount', [P.poolManager]);
+    await ethers.provider.send('hardhat_setBalance', [P.poolManager, '0x56BC75E2D63100000']);
+    await (await coin.connect(await ethers.getSigner(P.poolManager)).transfer(attacker.address, need)).wait();
+    await ethers.provider.send('hardhat_stopImpersonatingAccount', [P.poolManager]);
     const sa = 1.0001 ** (tick0 / 2), sb = 1.0001 ** ((tick0 + 200) / 2);
     const liquidity = BigInt(Math.floor(Number(need) * 0.98 * sa * sb / (sb - sa)));
     const posm = new ethers.Contract(POSM, ['function modifyLiquidities(bytes unlockData, uint256 deadline) payable', 'function nextTokenId() view returns (uint256)'], attacker);
@@ -380,7 +372,7 @@ describe("Meme Budgets, third AI audit: M-2 on a copy of Base (Clanker's real ho
     await (await weth.connect(user).deposit({ value: E18 })).wait();
     await (await weth.connect(user).approve(budgets.target, E18)).wait();
     const t0 = (await ethers.provider.getBlock('latest')).timestamp;
-    const maxMcap = BigInt(Math.floor(realMcap * 20 * 1e9)) * 10n ** 9n; // in wei: the coin's market cap can be under 1 WETH
+    const maxMcap = BigInt(Math.floor(realMcap * 20 * 1e18)) || 1n; // in wei: a coin worth under 1 WETH in all still has a ceiling
     await (await budgets.connect(user).openBudget({
       executor: executor.address, quote: P.wrapped, perTradeMax: amountIn, periodMax: amountIn, periodSecs: DAY, maxBuys: 5,
       totalMax: amountIn, maxMcap, validUntil: t0 + 7 * DAY, maxLossBps: 0,

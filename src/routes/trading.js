@@ -78,7 +78,7 @@ router.post('/v1/trading/proposals', requireTradeWallet, tradeGate, guard(async 
 router.get('/v1/trading/proposals', requireAuth, async (req, res) => res.json({ proposals: await proposals.list(req.account) }));
 router.get('/v1/trading/proposals/:id', requireAuth, async (req, res) => res.json(await proposals.get(req.account, req.params.id)));
 router.post('/v1/trading/proposals/:id/approve', currentWallets, guard(async (req, res) => res.json(await proposals.approve(req.account, req.params.id))));
-router.post('/v1/trading/proposals/:id/submitted', requireAuth, async (req, res) => res.json(await proposals.submitted(req.account, req.params.id, req.body?.tx_hash, req.body?.click_to_prompt_ms)));
+router.post('/v1/trading/proposals/:id/submitted', requireAuth, async (req, res) => res.json(await proposals.submitted(req.account, req.params.id, req.body?.tx_hash, req.body?.click_to_prompt_ms, req.body?.step_hashes || null)));
 router.post('/v1/trading/proposals/:id/cancel', requireAuth, async (req, res) => res.json(await proposals.cancel(req.account, req.params.id)));
 
 /** The signed-in wallet's limits on the Trade Router, and whether it's a MetaMask smart account, read onchain. */

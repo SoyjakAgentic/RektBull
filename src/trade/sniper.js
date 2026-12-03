@@ -41,6 +41,7 @@ const otx = require('./solanaOrderTx');
 const orders = require('./solanaOrders');
 const privateSend = require('./privateSend');
 const pc = require('./pumpCurve');
+const dex = require('./solanaDex');
 const { TradeBlocked } = require('./zeroex');
 
 const SOL = 1_000_000_000n;
@@ -50,7 +51,7 @@ const EXIT_CHANNEL = 'rektbull_exit'; // a followed wallet sold: its copies' pos
 const COPY_MAX_AGE_S = 90; // a copy is a copy only while it's fresh: an older signal is skipped
 const BUDGET_RENT = () => orders.chain.rentOf(op.BUDGET_SPACE);
 /** The defaults on the budget screen (agreed with the owner, 28 November 2026). Every one is the user's to change. */
-const DEFAULTS = { buy_sol: 0.1, day_sol: 0.5, buys_per_day: 5, total_sol: 1, days: 7, ceiling_multiple: 1.5, max_loss_pct: 50, take_profit_x: 2, max_hold_hours: 24 };
+const DEFAULTS = { buy_sol: 0.1, day_sol: 0.5, buys_per_day: 5, total_sol: 1, days: 7, ceiling_multiple: 1.5, max_loss_pct: 50, take_profit_x: 2, max_hold_hours: 24, min_pool_sol: 20 };
 const STOP_MARGIN_PCT = 5; // the service's stop-loss fires this many points before the rule's floor, so the sale can clear it
 const MIN_BUY = SOL / 100n; // a buy under 0.01 SOL isn't worth its network fee
 const BUYS_PER_SNIPE = 200; // budgets one migration buys for, at most
@@ -216,8 +217,10 @@ async function fire(mint) {
 }
 
 /** Sends one transaction the executor signs (through Jito when it's on, with its tip in it), recorded before it's sent. */
-async function send({ instructions, cfg, exec, record, urgent = false }) {
-  const own = await orders.chain.ownTable(cfg.lookupTable);
+async function send({ instructions, cfg, exec, record, urgent = false, tables = [] }) {
+  // RektBull's own lookup table, and on a DEX pool the copied swap's (its venue's accounts wouldn't fit otherwise).
+  const own = {};
+  for (const t of [cfg.lookupTable, ...tables].filter(Boolean)) Object.assign(own, await orders.chain.ownTable(t));
   const tip = privateSend.jitoOn() ? await orders.chain.jitoTip({ kind: urgent ? 'stop_loss' : 'snipe' }) : null;
   const make = async withTip => {
     const bh = await orders.chain.latestBlockhash();
@@ -260,12 +263,32 @@ async function buyInto(b, m, cfg, exec) {
     if (approved < MIN_BUY && room.amount >= MIN_BUY) await alertBudget(b, 'no_sol', 'high', 'it has no wrapped SOL left to buy with', 'A coin passed its checks, but your budget couldn\'t buy it: the wrapped SOL it spends is gone or the approval was revoked. Cancel the budget on the Launches page, or place a new one.');
     return { budget: b.id, skipped: room.amount < MIN_BUY ? 'the budget has no room left now' : 'no wrapped SOL approved' };
   }
+  if (m.venue === 'dex') {
+    // A DEX pool or launchpad needs the budget's checker, and its price from Jupiter (the checks service asks too).
+    if (!bud.checker) return { budget: b.id, skipped: 'this budget trades only on pump.fun and PumpSwap (it has no checker): place a new copy budget to copy buys on DEX pools' };
+    const out = await require('../providers/jupiter').quote({ inputMint: op.WSOL, outputMint: m.mint, amount: btx.buySwapAmount(amount) });
+    if (!out) return { budget: b.id, skipped: 'Jupiter has no price for it' };
+    m = { ...m, quoteOut: out, mcap: btx.buySwapAmount(amount) * m.supply / out };
+  }
   // The ceiling, before anything is sent (the program checks it again, on what was paid): the price now, with
   // RektBull's 1% and the exchange's fees on top.
   if (m.mcap * 103n / 100n > bud.maxMcapLamports) return { budget: b.id, skipped: `its market cap (${sol(m.mcap)} SOL) is above the budget's ceiling (${sol(bud.maxMcapLamports)} SOL)` };
   const slip = BigInt(10_000 - env.sniperSlippageBps);
-  let swap; let minOut; let unwrapIn = false;
-  if (m.venue === 'curve') {
+  let swap; let minOut; let unwrapIn = false; let check = null;
+  if (m.venue === 'dex') {
+    // The wallet's own swap, with the budget's accounts, and the checks service's signature of exactly this trade.
+    const spend = btx.buySwapAmount(amount);
+    minOut = m.quoteOut * slip / 10_000n;
+    if (minOut <= 0n) return { budget: b.id, skipped: 'too small to buy any' };
+    const [transitWsol, transitCoin] = await Promise.all([op.ataOf(transit, op.P.token, op.WSOL), op.ataOf(transit, m.tokenProgram, m.mint)]);
+    swap = dex.rebuild(m.template, { side: 'buy', transit, transitCoin, transitWsol, amount: spend, minOut });
+    try {
+      check = await require('../checks/client').solana({ side: 'buy', target: b.address, coin: m.mint, pool: m.pool, amount: amount.toString(), minOut: minOut.toString(), swap: wireSwap(swap) });
+    } catch (err) {
+      if (err.refused) return { budget: b.id, skipped: `RektBull's checks service refused it: ${err.message}` };
+      throw err;
+    }
+  } else if (m.venue === 'curve') {
     // pump.fun's curve is bought with native SOL (the program unwraps the user's wrapped SOL for it).
     const spend = pc.buySpend(amount);
     if (spend <= 0n) return { budget: b.id, skipped: 'too small for pump.fun\'s curve' };
@@ -278,21 +301,27 @@ async function buyInto(b, m, cfg, exec) {
     swap = await ps.buySwap({ pool: m.pool, state: m.poolRead.state, trader: transit, baseProgram: m.tokenProgram, spend, minBase: minOut > 0n ? minOut : 1n });
   }
   const price = await orders.chain.priority(swap, UNITS.buy).catch(() => 0);
-  const built = await btx.buyInstructions({ program: b.program, executor: exec.address, owner: b.owner, budget: b.address, token: m.mint, tokenProgram: m.tokenProgram, feeWallet: cfg.feeWallet, swap, amountIn: amount, minOut: minOut > 0n ? minOut : 1n, unwrapIn, units: UNITS.buy, microLamports: price });
+  const args = { program: b.program, executor: exec.address, owner: b.owner, budget: b.address, token: m.mint, tokenProgram: m.tokenProgram, feeWallet: cfg.feeWallet, swap, amountIn: amount, minOut: minOut > 0n ? minOut : 1n, unwrapIn, units: UNITS.buy, microLamports: price };
+  const built = check ? await btx.dexBuyInstructions({ ...args, check }) : await btx.buyInstructions(args);
   const { rows: [pos] } = await db.query(
-    `INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, symbol, address, token_program, decimals, pool, venue, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    `INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, symbol, address, token_program, decimals, pool, venue, copy_wallet, dex_venue, dex_template) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (owner, mint) DO UPDATE SET pool = EXCLUDED.pool, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, budget_id = EXCLUDED.budget_id,
+       dex_venue = EXCLUDED.dex_venue, dex_template = EXCLUDED.dex_template,
        -- A coin bought again after its last position closed: a fresh position (the program's account was closed too).
        state = 'open', opened_at = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.opened_at ELSE now() END,
        cost = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.cost ELSE 0 END,
        amount = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.amount ELSE 0 END,
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
-    [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null]);
-  const signature = await send({ instructions: built.instructions, cfg, exec, record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason } });
+    [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
+      m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);
+  const signature = await send({ instructions: built.instructions, cfg, exec, tables: m.template?.tables || [], record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason } });
   return { budget: b.id, sent: true, signature, amount: sol(amount) };
 }
 
 /* ── Exits (the trade service) ── */
+
+/** A swap as the checks service reads it: its program, its accounts and its data (base64). */
+const wireSwap = swap => ({ programId: swap.programId, accounts: swap.accounts.map(a => ({ pubkey: a.pubkey, isWritable: !!a.isWritable })), data: Buffer.from(swap.data).toString('base64') });
 
 /** Why to sell a position now, or null: the copied wallet sold, take-profit, stop-loss, time limit, or Meme Watch seeing insiders sell. */
 async function exitReason(p, b, valueNet) {
@@ -327,7 +356,14 @@ async function exits(cfg, execOf) {
       if (!market) continue;
       const amount = BigInt(p.amount);
       // What selling it all would bring the user now: the price before the exchange's own fees, less RektBull's 1%.
-      const gross = market.venue === 'curve' ? market.curve.virtualQuote * amount / (market.curve.virtualToken + amount) : ps.quoteSell(market.poolRead, amount);
+      // On a DEX pool or launchpad, Jupiter's price for selling it all (the checks service asks it too).
+      const gross = market.venue === 'curve' ? market.curve.virtualQuote * amount / (market.curve.virtualToken + amount)
+        : market.venue === 'dex' ? await require('../providers/jupiter').quote({ inputMint: p.mint, outputMint: op.WSOL, amount })
+          : ps.quoteSell(market.poolRead, amount);
+      if (gross === null) {
+        await db.query(`UPDATE sol_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, 'Jupiter has no price for it now, so it can\'t be valued or sold']);
+        continue;
+      }
       const valueNet = gross - op.feeOf(gross);
       await db.query('UPDATE sol_budget_positions SET last_value = $2 WHERE id = $1', [p.id, valueNet.toString()]);
       const why = await exitReason(p, p, valueNet);
@@ -344,6 +380,10 @@ async function exits(cfg, execOf) {
       const exec = await execOf();
       const transit = await op.transitOf(p.program, p.owner);
       const minQuote = (minOut * 10_000n + 9_899n) / 9_900n; // the exchange's own minimum: what leaves the user minOut after RektBull's 1%
+      if (market.venue === 'dex') {
+        if (await sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why })) sold++;
+        continue;
+      }
       const swap = market.venue === 'curve'
         ? await pc.sellSwap({ mint: p.mint, tokenProgram: p.token_program, trader: transit, amount, minSol: minQuote })
         : await ps.sellSwap({ pool: market.pool, state: market.poolRead.state, trader: transit, baseProgram: p.token_program, amount, minQuote });
@@ -363,10 +403,42 @@ async function exits(cfg, execOf) {
 }
 
 /**
+ * A position's sale on its DEX pool or launchpad: a sale in that pool to copy the route from (its own buy turned
+ * around where the venue allows it, else the pool's newest sale), the checks service's signature of exactly this sale,
+ * then dex_sell. False when it couldn't be sent now (the reason is kept on the position, and it's tried again).
+ */
+async function sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why }) {
+  const later = async text => {
+    await db.query(`UPDATE sol_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, text.slice(0, 500)]);
+    return false;
+  };
+  const own = p.dex_template && p.dex_template.side === 'buy' ? dex.turned(p.dex_template) : null;
+  const template = own || await dex.recentSwap({ pool: p.pool, coin: p.mint, side: 'sell' });
+  if (!template) return later('No recent sale in its pool to take the route from: RektBull tries again in a minute. You can also withdraw the coins to your wallet.');
+  const posAcct = await orders.chain.accounts([p.address]).then(([a]) => (a ? op.decodePosition(orders.chain.dataOf(a)) : null));
+  if (!posAcct) return false; // withdrawn or sold: reconcile settles it
+  const sellAmount = posAcct.amount < amount ? posAcct.amount : amount;
+  const [transitWsol, transitCoin] = await Promise.all([op.ataOf(transit, op.P.token, op.WSOL), op.ataOf(transit, p.token_program, p.mint)]);
+  const swap = dex.rebuild(template, { side: 'sell', transit, transitCoin, transitWsol, amount: sellAmount, minOut: minQuote });
+  let check;
+  try {
+    check = await require('../checks/client').solana({ side: 'sell', target: p.address, coin: p.mint, pool: p.pool, amount: sellAmount.toString(), minOut: minOut.toString(), swap: wireSwap(swap) });
+  } catch (err) {
+    return later(err.refused ? `RektBull's checks service refused the sale: ${err.message}` : `RektBull's checks service: ${err.message}`);
+  }
+  const price = await orders.chain.priority(swap, UNITS.sell).catch(() => 0);
+  const built = await btx.dexSellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: sellAmount, minOut, units: UNITS.sell, microLamports: price, check });
+  await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
+  await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', tables: template.tables || [], record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: sellAmount, min_out: minOut, reason: why.reason } });
+  return true;
+}
+
+/**
  * Where a position trades now: { venue: 'pumpswap', pool, poolRead } or { venue: 'curve', curve }. A curve position
  * whose coin graduated moves to its PumpSwap pool. Null when neither can be read.
  */
 async function marketOf(p, pools = new Map()) {
+  if (p.venue === 'dex') return { venue: 'dex', pool: p.pool };
   if (p.venue === 'curve') {
     const curve = await pc.liveCurve(p.mint).catch(() => null);
     if (curve) return { venue: 'curve', curve };
@@ -387,14 +459,18 @@ async function marketOf(p, pools = new Map()) {
  * The stream's worker (solanaTracker.js): a followed wallet bought `mint`. When someone copies it automatically and has
  * an open copy budget, the buy becomes a signal and the trade service is told at once. Never throws.
  */
-async function onFollowedBuy(wallet, mint, signature) {
+async function onFollowedBuy(wallet, mint, signature, tx = null) {
   if (!env.sniperEnabled || !env.databaseUrl) return null;
   try {
     const { rows: [any] } = await db.query(
       `SELECT 1 FROM followed_wallets f JOIN sol_budgets b ON b.account_id = f.account_id AND b.kind = 'copy' AND b.state = 'open' AND b.valid_until > now()
         WHERE f.address = $1 AND f.auto_copy LIMIT 1`, [wallet]);
     if (!any) return null;
-    const { rows: [sig] } = await db.query(`INSERT INTO copy_signals (wallet, mint, signature) VALUES ($1, $2, $3) ON CONFLICT (signature, mint) DO NOTHING RETURNING id`, [wallet, mint, signature]);
+    // Where the wallet bought, when it was a DEX pool or launchpad budgets trade on: its own swap, which a copy reuses.
+    const swap = tx ? dex.swapsIn(tx, mint, { trader: wallet }).find(x => x.side === 'buy') : null;
+    const { rows: [sig] } = await db.query(
+      `INSERT INTO copy_signals (wallet, mint, signature, venue, pool, template) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (signature, mint) DO NOTHING RETURNING id`,
+      [wallet, mint, signature, swap?.venue || null, swap?.pool || null, swap ? JSON.stringify(swap.template) : null]);
     if (sig) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sig.id)]);
     return sig ? Number(sig.id) : null;
   } catch (err) {
@@ -447,7 +523,9 @@ async function fireCopy(id) {
     const read = await ps.readPool(pool).catch(() => null);
     if (read && ps.supportsV2(read.state)) market = { ...base, venue: 'pumpswap', pool, poolRead: read, mcap: ps.marketCap(read, supply) };
   }
-  if (!market) return skip('It isn\'t on pump.fun\'s curve or a PumpSwap pool that budgets can trade.', r.checks);
+  // Else the DEX pool or launchpad the wallet bought in (Raydium, Orca, Meteora), with its own swap.
+  if (!market && sg.template && sg.template.side === 'buy') market = { ...base, venue: 'dex', dexVenue: sg.venue, pool: sg.pool, template: sg.template, supply };
+  if (!market) return skip('It isn\'t on pump.fun\'s curve, a PumpSwap pool, or a pool of wrapped SOL on a DEX or launchpad budgets trade on (Raydium, Orca, Meteora).', r.checks);
   const exec = await require('./solanaExecutor').executor();
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
   const { rows: budgets } = await db.query(
@@ -466,7 +544,7 @@ async function fireCopy(id) {
 
 /** Sent buys and sales confirmed from the chain; the positions read back from the program's own accounts. */
 async function confirmTrades() {
-  const { rows } = await db.query(`SELECT * FROM sol_budget_trades WHERE state = 'sent' ORDER BY id LIMIT 100`);
+  const { rows } = await db.query(`SELECT t.*, b.program, b.address AS budget_address, b.owner FROM sol_budget_trades t JOIN sol_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
   if (!rows.length) return;
   const st = await rpc.solanaRpc('getSignatureStatuses', [rows.map(t => t.signature), { searchTransactionHistory: false }]);
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
@@ -479,7 +557,8 @@ async function confirmTrades() {
     if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') continue;
     if (s.err) { await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, JSON.stringify(s.err).slice(0, 500)]); continue; }
     const tx = await rpc.solanaRpc('getTransaction', [t.signature, { encoding: 'json', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]);
-    const ev = op.budgetEvents(tx?.meta?.logMessages || []).find(e => e.type === (t.side === 'buy' ? 'bought' : 'sold'));
+    // Only the order program's own event, for this budget's owner and coin (final review, FR-A5).
+    const ev = op.budgetEvents(tx?.meta?.logMessages || [], t.program).find(e => e.type === (t.side === 'buy' ? 'bought' : 'sold') && e.owner === t.owner && e.mint === t.mint && (e.type !== 'bought' || e.budget === t.budget_address));
     await db.query(`UPDATE sol_budget_trades SET state = 'landed', result = $2 WHERE id = $1`, [t.id, ev ? JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? v.toString() : v)) : null]);
     if (t.position_id) await syncPosition(t.position_id, t.side === 'sell' ? t.reason : null);
   }
@@ -624,14 +703,19 @@ async function defaults() {
 }
 
 /** The worst case and what enforces what, in plain words for the screen (CLAUDE.md, the third exception). */
-function disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind = 'snipe' }) {
+function disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind = 'snipe', dex: onDex = false, minPoolSol = DEFAULTS.min_pool_sol }) {
   const usd = s => (solUsd ? ` (about $${Math.round(s * solUsd).toLocaleString('en-US')})` : '');
   return {
     worst_case: `The most you can lose is your budget: ${totalSol} SOL${usd(totalSol)} in all, at most ${daySol} SOL${usd(daySol)} in any 24 hours, ${buySol} SOL a buy.`,
     checks_rule: kind === 'copy'
       ? 'Automatic copies only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), run the moment the wallet you follow buys. That rule is RektBull\'s service, not the contract. A copy also sells when that wallet sells.'
       : 'Automatic buys only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), checked again at graduation for insider sales and the pool\'s liquidity. That rule is RektBull\'s service, not the contract.',
-    contract: `The contract (RektBull's order program) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only on pump.fun and PumpSwap, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
+    contract: onDex
+      ? `The contract (RektBull's order program) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only on pump.fun, PumpSwap and the DEX pools and launchpads it lists (Raydium, Orca, Meteora), only in a pool of the coin and wrapped SOL (at least ${minPoolSol} SOL deep, or the coin's own launchpad curve), the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`
+      : `The contract (RektBull's order program) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only on pump.fun and PumpSwap, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
+    ...(onDex ? {
+      dex: 'On a DEX pool or launchpad, every buy and every sale also needs a second key\'s signature: RektBull\'s checks service, which runs on its own and signs only a coin that passed its checks, in a real pool, at a price close to the market\'s. Anyone can open a pool at any price on a DEX, so someone with both of RektBull\'s keys could spend your budget, within its limits, in pools they set up. The most you can lose is still your budget.',
+    } : {}),
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };
@@ -666,10 +750,14 @@ async function prepare(account, body = {}) {
   const takeProfitX = num(body.take_profit_x, 1.01, 1000, d.take_profit_x, 'take_profit_x');
   const holdHours = body.max_hold_hours === null || body.max_hold_hours === 0 || body.max_hold_hours === 'off' ? null : num(body.max_hold_hours, 0.1, 720, d.max_hold_hours, 'max_hold_hours');
   const stopPct = body.stop_loss_pct === undefined || body.stop_loss_pct === null ? null : num(body.stop_loss_pct, 1, Math.max(1, maxLossPct), maxLossPct, 'stop_loss_pct');
+  // A copy budget may also copy buys on DEX pools and launchpads, once the checks service is set up: it names its key.
+  const checker = kind === 'copy' && env.solanaBudgetsChecker ? env.solanaBudgetsChecker : null;
+  const minPoolSol = checker ? num(body.min_pool_sol, 1, 100_000, DEFAULTS.min_pool_sol, 'min_pool_sol') : 0;
 
   const limits = {
     perTradeMax: lamportsOf(buySol), periodMax: lamportsOf(daySol), periodSecs: 86400, maxBuys: buysPerDay, totalMax: lamportsOf(totalSol),
     maxMcapLamports: lamportsOf(ceilingSol), validUntil: Math.floor(Date.now() / 1000) + days * 86400, maxLossBps: Math.round(maxLossPct * 100),
+    ...(checker ? { checker, minLiquidity: lamportsOf(minPoolSol) } : {}),
   };
   const transit = await op.transitOf(cfg.program, owner);
   const wsol = await op.ataOf(owner, op.P.token, op.WSOL);
@@ -696,19 +784,20 @@ async function prepare(account, body = {}) {
   const sim = await orders.chain.simulate(first.transaction, [first.budget]);
   if (sim.err) throw refuse(`In a simulation this budget fails${orders.chain.why(sim.logs) ? `: ${orders.chain.why(sim.logs)}` : ` (${JSON.stringify(sim.err)})`}. Nothing was sent.`);
   const placed = op.decodeBudget(sim.accounts[0]?.data?.[0] || '');
-  if (!placed || placed.owner !== owner || placed.executor !== cfg.executor || placed.totalMax !== limits.totalMax || placed.perTradeMax !== limits.perTradeMax || placed.maxMcapLamports !== limits.maxMcapLamports || placed.maxLossBps !== limits.maxLossBps) {
+  if (!placed || placed.owner !== owner || placed.executor !== cfg.executor || placed.totalMax !== limits.totalMax || placed.perTradeMax !== limits.perTradeMax || placed.maxMcapLamports !== limits.maxMcapLamports || placed.maxLossBps !== limits.maxLossBps
+    || placed.checker !== checker || placed.minLiquidity !== (limits.minLiquidity || 0n)) {
     throw refuse('In a simulation the budget didn\'t come out as prepared. Nothing was sent.');
   }
   const built = await build(Math.min(orders.chain.CU_MAX, Math.ceil(Math.max(sim.units, 30_000) * 1.3)));
   const { rows: [row] } = await db.query(
-    `INSERT INTO sol_budgets (account_id, owner, address, program, nonce, executor, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, take_profit_x, max_hold_hours, stop_loss_pct, kind)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, to_timestamp($14), $15, $16, $17, $18) RETURNING *`,
+    `INSERT INTO sol_budgets (account_id, owner, address, program, nonce, executor, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, take_profit_x, max_hold_hours, stop_loss_pct, kind, checker, min_liquidity)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, to_timestamp($14), $15, $16, $17, $18, $19, $20) RETURNING *`,
     [account.id, owner, built.budget, cfg.program, nonce.toString(), cfg.executor, limits.perTradeMax.toString(), limits.periodMax.toString(), 86400, buysPerDay,
-      limits.totalMax.toString(), limits.maxMcapLamports.toString(), limits.maxLossBps, limits.validUntil, takeProfitX, holdHours, stopPct, kind]);
+      limits.totalMax.toString(), limits.maxMcapLamports.toString(), limits.maxLossBps, limits.validUntil, takeProfitX, holdHours, stopPct, kind, checker, (limits.minLiquidity || 0n).toString()]);
   const solUsd = await require('../providers/prices').usdPrice('coingecko:solana').catch(() => null);
   return {
     budget: view(row),
-    disclosure: disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind }),
+    disclosure: disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind, dex: !!checker, minPoolSol }),
     costs: {
       deposit_sol: sol(BUDGET_RENT()), deposit_note: 'Held by the budget account and returned to you when you cancel it.',
       ...(volumeVenues.length ? { volume_account_sol: sol(orders.chain.VOLUME_RENT * BigInt(volumeVenues.length)), volume_account_note: `Once per wallet: ${volumeVenues.length === 2 ? 'PumpSwap\'s and pump.fun\'s volume accounts' : volumeVenues[0] === op.P.pumpFun ? 'pump.fun\'s volume account' : 'PumpSwap\'s volume account'} for your order address, which they need for every trade.` } : {}),
@@ -730,7 +819,7 @@ async function confirm(account, id) {
   const [acct] = await orders.chain.accounts([b.address]);
   const bud = acct ? op.decodeBudget(orders.chain.dataOf(acct)) : null;
   if (!bud) return { waiting: true, message: 'Not on the chain yet: it shows here within a minute of landing.' };
-  if (bud.owner !== b.owner || bud.executor !== b.executor) throw refuse('The budget on the chain isn\'t the one prepared.', 409);
+  if (bud.owner !== b.owner || bud.executor !== b.executor || bud.checker !== (b.checker || null)) throw refuse('The budget on the chain isn\'t the one prepared.', 409);
   await db.query(`UPDATE sol_budgets SET state = 'open', confirmed_at = COALESCE(confirmed_at, now()) WHERE id = $1`, [b.id]);
   return { state: 'open' };
 }
@@ -779,6 +868,8 @@ function view(b) {
     ceiling_sol: Number(sol(b.max_mcap)), max_loss_pct: b.max_loss_bps / 100, valid_until: b.valid_until,
     take_profit_x: Number(b.take_profit_x), max_hold_hours: b.max_hold_hours === null ? null : Number(b.max_hold_hours),
     stop_loss_pct: b.stop_loss_pct === null ? null : Number(b.stop_loss_pct), created_at: b.created_at, confirmed_at: b.confirmed_at,
+    // Copies on DEX pools and launchpads too (with the checks service's key), and the least depth of a pool there.
+    dex: !!b.checker, min_pool_sol: b.checker ? Number(sol(b.min_liquidity || 0)) : null,
   };
 }
 
@@ -800,7 +891,7 @@ async function list(account) {
   const solUsd = await require('../providers/prices').usdPrice('coingecko:solana').catch(() => null);
   return {
     off: cfg.off || null,
-    budgets: out.map(b => ({ ...b, disclosure: disclosure({ totalSol: b.total_sol, daySol: b.day_sol, buySol: b.buy_sol, maxLossPct: b.max_loss_pct, solUsd, kind: b.kind }) })),
+    budgets: out.map(b => ({ ...b, disclosure: disclosure({ totalSol: b.total_sol, daySol: b.day_sol, buySol: b.buy_sol, maxLossPct: b.max_loss_pct, solUsd, kind: b.kind, dex: b.dex, minPoolSol: b.min_pool_sol }) })),
     positions: positions.map(p => ({
       id: Number(p.id), budget_id: p.budget_id, mint: p.mint, symbol: p.symbol, state: p.state, pool: p.pool,
       cost_sol: Number(sol(p.cost)), value_sol: p.last_value === null ? null : Number(sol(p.last_value)), amount: p.amount, decimals: p.decimals,

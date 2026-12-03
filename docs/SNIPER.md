@@ -116,6 +116,95 @@ sniper's.
 Placing a copy budget also opens pump.fun's volume account for the user's order address (once, paid by them), since
 copies buy on the curve.
 
+## Copy buys on any venue (built 3 December 2026)
+
+A copy budget also copies a followed wallet's buys on Solana's DEX pools and launchpads, not only pump.fun and
+PumpSwap: Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, and Meteora DLMM, DAMM v2 and DBC. They go through
+the order program's `dex_buy` and `dex_sell` (docs/BUDGET_ORDERS.md, "Solana DEX pools and launchpads"), which need
+the budget's checker's signature of each trade.
+
+**How it copies a trade** without a client for each venue (`src/trade/solanaDex.js`):
+
+1. **The swap.** The stream (`solanaTracker.js`) hands over the wallet's whole transaction. `swapsIn` finds that
+   wallet's own swap of the coin, in one of these venues' single-pool swaps (never a router), and keeps it as a
+   template: the venue, the pool, the side, the accounts and the lookup tables it used. The signal (`copy_signals`)
+   records the venue, pool and template.
+2. **The buy.** The template's accounts are reused, with transit (the budget's trading address, which the program
+   signs for) in the wallet's place, and transit's coin and wrapped-SOL accounts in place of the wallet's. An optional
+   referrer or host-fee account is set to "none". The data is rewritten as an exact-in swap of the budget's amount,
+   with a least out of Jupiter's quote less `SNIPER_SLIPPAGE_BPS`. A template that names its trader anywhere else is
+   refused. Each venue's account places were checked on a real mainnet swap (`test/fixtures/solanaDexSwaps.json`).
+3. **The check.** The trade service sends the trade to the checks service (below), which checks it again on its own
+   and signs it, or refuses. Its Ed25519 instruction goes right before `dex_buy`. A refused copy is skipped with the
+   checks service's reason.
+4. **The sale.** A position keeps its venue and template. On AMM v4, CPMM, LaunchLab, DAMM v2 and DBC the buy's
+   template is turned around (`turned`). On CLMM, Whirlpools and DLMM, whose accounts depend on the direction, a
+   recent sale in the same pool is used instead (`recentSwap`, from the pool's own transactions, kept a minute). A
+   position on these venues is valued by Jupiter's quote for selling all of it. When there's no quote, it isn't
+   sold and says why.
+
+**The checks service** (`SERVICE_ROLE=checks`, `src/checks/`): a separate Cloud Run service with its own service
+account, the only one that may sign with the checker keys; only the trade service may call it. Before it signs, it
+reads and checks for itself:
+
+- that the budget (or position) names its key, and the sequence number, from the chain;
+- the coin's checks (`checkCoin`, the same checks as the sniper's, each naming its source);
+- the pool: owned by the venue, of the coin and wrapped SOL, its wrapped-SOL vault in the swap, and at least the
+  budget's `min_liquidity` deep (a DEX pool);
+- the price: the least out no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under its own Jupiter quote (for a sale,
+  after the 1% fee).
+
+The signature is good for `CHECKS_TTL_SECONDS` (two minutes). Each decision is kept in `check_decisions` and each
+signature in `key_signatures` before it's made. Its cache is memory only, so nothing the trade service writes reaches
+it through the cache. It shares one input with the trade service: launch data in the database (bundles and insiders).
+
+**The budget screen** names the checker and the pool depth (`min_pool_sol`, 20 SOL by default). Its disclosure says
+what the program enforces on these venues, and the worst case: "someone with both of RektBull's keys could spend your
+budget, within its limits, in pools they set up. The most you can lose is still your budget."
+
+**Not yet (Solana):** a copy budget placed before this needs placing again to name a checker (an old one keeps copying on
+pump.fun and PumpSwap). Jupiter's keyless plan allows about one quote a second; many copy budgets on one signal may
+need a Jupiter key (`JUPITER_API_KEY`, free), on both services.
+
+### On Ethereum, Arbitrum, Base and BNB Chain (built 3 December 2026)
+
+A **copy budget in DEX pools** (`src/trade/dexBudgets.js`, the Launches page's "Automatic copies on any DEX" card) copies
+a followed EVM wallet's buys in ordinary DEX pools, through RektBull's DEX Budgets contract (docs/BUDGET_ORDERS.md, "DEX
+pools"). It is in the wrapped native coin, USDC or USDT, and there is one per chain and quote asset.
+
+1. **The signal.** The Wallet Tracker sees the buy (`onFollowedBuy`). Its receipt gives the pools the wallet's
+   transaction swapped in: each log's emitter, and the pool ids Uniswap v4's PoolManager named. The tracker's reading
+   of its price gives what the wallet paid for one coin.
+2. **The pool** (`routeFor`). These are the routes the contract can trade for the coin and the budget's quote asset:
+   every venue, fee tier and tick spacing, asked of the contract's own `poolOf`, which reads the venues' factories.
+   It picks the pool the wallet itself swapped in. If the wallet bought elsewhere (another quote asset, another venue),
+   it picks the pool holding the most of the quote asset; that excludes v4 pools, which share one PoolManager.
+3. **The checks.** First the coin's checks (the token check, the bundle and insider check). Then the checks service
+   checks again on its own and signs this budget, coin, route and side (`checks.evm`).
+4. **The price.** The contract simulates the buy with that signature. It returns the coins it would deliver after its
+   own depth and price-impact checks. The copy is refused over the budget's ceiling, or more than the budget's
+   **`max_slip_pct`** (10% by default) over what the copied wallet paid. That one setting is the "one tap": the user
+   changes it, with the exits, without signing.
+5. **Sent** by the executor, with the least out that simulation less `SNIPER_SLIPPAGE_BPS`.
+
+**Exits.** The same rules as the other budgets (the wallet selling, take-profit, a stop-loss above the floor, a time
+limit). A position is valued from DexScreener's price (kept a minute) and sold only when an exit is due. At that point
+the checks service signs that sale, the contract simulates it with an impossible minimum to say what it would bring,
+and it's sent with that less the slippage, never below the floor.
+
+The executor is the meme budgets' key. Both services send under the same lock and count each other's nonces. It needs
+a little ETH on Ethereum, Arbitrum and Base, and BNB on BNB Chain.
+
+**Tests**
+- `test/dexBudgets.test.js`, on the database with a stand-in contract that refuses any trade without the checker's
+  signature:
+  - the wallet's own pool is chosen over a deeper one;
+  - the checks service's signature is recovered for the buy and the sale;
+  - a copy far over the wallet's price, a coin with no pool, and a budget naming another checker are refused.
+- `contracts/test/dexBudgetsService.test.js`: the service's own calls against the contract on a copy of Base. That
+  covers the routes it tries (AERO's Aerodrome pool among them), opening, a buy and a sale priced the service's way,
+  withdrawing and cancelling.
+
 ## Snipe now (built 29 November 2026)
 
 "Snipe now" is a buy the user makes **from their own wallet, before RektBull's checks finish**. The owner approved

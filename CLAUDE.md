@@ -27,9 +27,12 @@
   it out. Polymarket winnings redeemed through RektBull carry a 10% share of
   the profit (payout minus what the shares cost; nothing on a loss), a pUSD
   transfer in the same batch the user signs. Orders from the AI (an approved proposal or an automatic
-  entry) carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
-  maker by default), charged by Polymarket on fills only; until then they carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
-  Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits. Meme coin picks
+  entry) and automatic copies of a followed Polymarket trader (docs/POLYMARKET.md, "Copy trading"; buys and sales)
+  carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
+  maker by default), charged by Polymarket on fills only; until then they carry the main code. One-tap copies the
+  user's wallet signs carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
+  Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits; copies cost no
+  AI credits. Meme coin picks
   are free (docs/MEME_PROPOSALS.md): the trade's 1% fee pays for them. Cross-chain swaps (docs/CROSSCHAIN.md) carry
   `CROSSCHAIN_FEE_BPS` (0.5%) on top of the provider's own, shown in every quote (a quote without it is refused):
   through Relay (first) an app fee, a balance at Relay that only the fee wallet's own signature claims, to itself;
@@ -39,7 +42,7 @@
   as a message, carry the Trade desk's `SWAP_FEE_BPS` (1%) as a CoW partner fee in the order's appData, taken by CoW
   only on a fill and paid out weekly in WETH on Ethereum (CoW DAO keeps 25%); the order pays only the user's own wallet,
   and the only approval is to CoW's vault relayer, for exactly what's sold. RektBull Points (docs/POINTS.md),
-  a rebate of trading fees capped at 1,000,000,000 points, can buy prepaid
+  a rebate of trading fees capped at 600,000,000 points (60% of the 1,000,000,000 total supply), can buy prepaid
   passes. Referrals (docs/REFERRALS.md): for 12 months after a sign-up, of each fee RektBull earns
   from the referred user, the referrer gets 30% in cash and 10% in Points and the referred user 10% in cash and 20% in
   Points (instead of the usual rebate); one level only; never more than the fee RektBull earned. No recurring pulls and no token approvals asked of users for billing.
@@ -82,17 +85,30 @@
   keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
   (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is
   that float. They send only a withdrawal the receiving wallet signed itself, to the account's own linked wallet (linked
-  for 48 hours), within what the account earned after a 24-hour hold, within the per-account and all-accounts daily
-  limits, and held for the owner's review over the review threshold. Each payout is signed and recorded before it's
-  broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
-  account and release or refuse a held withdrawal, never send or name a destination.
+  for 48 hours), within what the account earned after a 24-hour hold, and within an all-accounts daily limit (over it, payouts
+  wait and the owner is alerted); over an account's daily limit (none for partners) or the review threshold, a
+  withdrawal waits for the owner's review, never refused. The limits are admin settings. Each payout is signed and recorded before it's
+  broadcast, and only that same transaction is ever broadcast again, except the owner's **Speed up** of a stuck EVM
+  payout (approved by the owner, 2 December 2026): the same transfer, to the same wallet, of the same amount, at the
+  same nonce, re-signed with a higher fee, so only one can ever be mined. A SOL payout's price must agree between two
+  independent sources (DefiLlama, Coinbase's exchange) within 2%, and no payout pays a fee over its chain's ceiling. The admin panel can pause payouts, freeze an account, release or refuse a
+  held withdrawal, speed up a stuck EVM payout, and mark a stuck payout never landed only once the chain shows it can't
+  land (on EVM, the owner names the transaction that used its nonce; on Solana, our node's ledger covers the slot it was
+  signed at and doesn't hold it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
+  or names a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,
   per-order and 24-hour limits and region are enforced by `src/polymarket/auto.js`, **not onchain**, and
   the page must say so, and the term, and that the most a user can lose is their Polymarket wallet. It
-  only buys, from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
-  is never blocked. Its fee is charged to AI credits only on a fill.
+  buys from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
+  is never blocked. Its fee is charged to AI credits only on a fill. **Widened by the owner to copy trading
+  (3 December 2026)** (`src/polymarket/copy.js`): it also copies a Polymarket trader the user follows and chose
+  to copy automatically: fill-and-kill buys at no more than the trader's price plus the user's limit, within the
+  same limits, and, to follow the trader's exits (if the user chose to), fill-and-kill sales of only what copying
+  bought for that trader, at no less than the trader's price minus that limit; the money stays in the user's
+  Polymarket wallet. Which trades are copied, and when, is the trade service's rule, not Polymarket's, and the page
+  must say so. The key is used only by the trade service (the worker only plans the AI's entries).
   **The third exception, approved by the owner: Solana budgets** (docs/BUDGET_ORDERS.md). RektBull's
   executor chooses the buys (automatic sniping, copy buys) instead of the user, but the limits are
   enforced **onchain** by the audited order program: per trade, per rolling period (amount and count),
@@ -104,6 +120,15 @@
   passed RektBull's checks; that, and when to sell, is the trade service's rule, not the program's, and
   the page must say so, and that the most a user can lose is the budget (in SOL and dollars).
   Cancelling and withdrawing are never blocked.
+  **The same exception on Solana DEX pools and launchpads, approved by the owner (3 December 2026)**: the order program's
+  `dex_buy` and `dex_sell` (docs/BUDGET_ORDERS.md, "Solana DEX pools and launchpads") trade a budget, under the same
+  limits and the same code, on Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools and Meteora DLMM, DAMM v2 and
+  DBC: only those venues' own single-pool swaps, only in a pool their program owns between the coin and wrapped SOL (a
+  launchpad's: the coin's own curve), a DEX pool with at least the budget's `min_liquidity`, and every buy and every
+  sale needs the budget's checker's Ed25519 signature of that exact trade, minutes before: RektBull's checks key (KMS),
+  used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the
+  page must say that someone with both RektBull keys could spend the budget, within its limits, in pools they set up:
+  **the most a user can lose is the budget**.
   **The same exception on BNB Chain and Base, approved by the owner (29 November 2026)**: the audited
   `RektBullMemeBudgets` contract (docs/BUDGET_ORDERS.md, "BNB Chain and Base") enforces the same limits onchain
   (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling on what was paid),
@@ -116,6 +141,18 @@
   four.meme's only if four.meme's manager lists them, and a Clanker pool only if Clanker's hook records Clanker's locker for it. These chains have no mint or freeze flags: before graduation,
   four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
   say so.
+  **The same exception on DEX pools, approved by the owner (3 December 2026)**: the `RektBullDexBudgets` contract
+  (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain, enforces
+  the same limits onchain (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling
+  on what was paid, the coins only to the user's hold, exits only to the user and never below cost less `maxLossBps`),
+  in the wrapped native coin, USDC or USDT. It buys only in a pool a DEX factory fixed at deployment records for the
+  coin (Uniswap v2/v3, SushiSwap v2, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; Uniswap v4
+  pools with no hook), with at least the budget's pool depth and at most its price impact, and every buy and
+  every sale needs the budget's checker's signature, for that budget, coin, pool and side, minutes before: RektBull's
+  checks key (KMS), used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the page must say
+  that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
+  user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are
+  the trade service's rules, not the contract's.
 - **Charge only for work delivered.** Every paid run goes through
   `src/payments/gate.js`: validate input before charging, refund credits and
   free uses on failure, settle x402 only after the run succeeds. In-kind fees

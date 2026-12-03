@@ -161,8 +161,18 @@ function readTransaction(t) {
   const meta = info.meta || {};
   const keys = [...(msg?.accountKeys || []), ...(meta.loadedWritableAddresses || []), ...(meta.loadedReadonlyAddresses || [])].map(b58);
   const ix = [];
-  for (const i of msg?.instructions || []) ix.push({ program: keys[i.programIdIndex], data: Buffer.from(i.data || []) });
-  for (const group of meta.innerInstructions || []) for (const i of group.instructions || []) ix.push({ program: keys[i.programIdIndex], data: Buffer.from(i.data || []) });
+  // Each instruction with its accounts (the copy of a followed wallet's swap reuses them: trade/solanaDex.js).
+  const one = i => ({ program: keys[i.programIdIndex], accounts: [...(i.accounts || [])].map(x => keys[x]), data: Buffer.from(i.data || []) });
+  for (const i of msg?.instructions || []) ix.push(one(i));
+  for (const group of meta.innerInstructions || []) for (const i of group.instructions || []) ix.push(one(i));
+  // Which keys the transaction may write (its header: signers first, then the rest; loaded addresses as loaded).
+  const h = msg?.header || {}; const nStatic = (msg?.accountKeys || []).length; const nLoadedW = (meta.loadedWritableAddresses || []).length;
+  const nSig = h.numRequiredSignatures || 0;
+  const writable = new Set(keys.filter((_, i) => (i < nSig ? i < nSig - (h.numReadonlySignedAccounts || 0)
+    : i < nStatic ? i < nStatic - (h.numReadonlyUnsignedAccounts || 0) : i < nStatic + nLoadedW)));
+  // Each token account's coin and owner.
+  const tokenAccounts = new Map();
+  for (const b of [...(meta.preTokenBalances || []), ...(meta.postTokenBalances || [])]) if (b.mint && keys[b.accountIndex]) tokenAccounts.set(keys[b.accountIndex], { mint: b.mint, owner: b.owner || null });
   // Token balances before and after, summed per owner and mint (an owner can hold a mint in several accounts).
   const sum = list => {
     const out = new Map();
@@ -184,7 +194,8 @@ function readTransaction(t) {
   // SOL balances (lamports) before and after, per account key; the signers; the fee (paid by the first signer).
   const lamports = keys.map((address, i) => ({ address, pre: BigInt(meta.preBalances?.[i] ?? 0), post: BigInt(meta.postBalances?.[i] ?? 0) }));
   const signers = keys.slice(0, msg?.header?.numRequiredSignatures || 0);
-  return { signature: info.signature ? b58(info.signature) : null, slot: t.slot ?? null, keys, signers, logs: meta.logMessages || [], instructions: ix, balances, lamports, fee: BigInt(meta.fee || 0), failed: !!meta.err };
+  return { signature: info.signature ? b58(info.signature) : null, slot: t.slot ?? null, keys, signers, logs: meta.logMessages || [], instructions: ix, balances, lamports, fee: BigInt(meta.fee || 0), failed: !!meta.err, writable, tokenAccounts,
+    tables: (msg?.addressTableLookups || []).map(l => b58(l.accountKey)) };
 }
 
 module.exports = {

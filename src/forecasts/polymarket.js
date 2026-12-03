@@ -187,8 +187,9 @@ async function tick({ force = false } = {}) {
     if (s.polymarket_proposals) offered += await propose(r, f.candidate, s);
     if (s.polymarket_auto) {
       // Automated entries use the stricter edge (polymarket/auto.js); only for users who authorized RektBull's Session Key.
+      // The plan is written here and placed by the trade service, the only service that holds the key.
       const plan = proposalFor(r, f.candidate, { ...s, edge_pct: s.auto_edge_pct });
-      if (plan) automated += await require('../polymarket/auto').fromForecast(r, plan).catch(err => { logger.error('automated Polymarket entries failed', { error: err.message }); return 0; });
+      if (plan) automated += await require('../polymarket/auto').queueForecast(r, plan).catch(err => { logger.error('automated Polymarket entries failed', { error: err.message }); return 0; });
     }
   }
   logger.info('Polymarket forecasts', { resolved, screened: screened.length, researched, offered, automated });

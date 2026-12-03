@@ -123,5 +123,49 @@ router.post('/v1/polymarket/auto/start', requireEvmWallet, pausedGate, autoRead(
 /** Turning it off: never blocked. RektBull stops at once; the returned revocation ends the key on Polymarket too. */
 router.post('/v1/polymarket/auto/stop', requireEvmWallet, autoRead(async (req, res) => res.json(await auto.stop(req.account))));
 
+/** Which AI work the key does: the AI's entries on or off (copies are set per trader). Never blocked. */
+router.put('/v1/polymarket/auto/ai-entries', requireEvmWallet, autoRead(async (req, res) => res.json({ session: await auto.setAiEntries(req.account, req.body?.on === true) })));
+
+// ── Copy trading: following Polymarket traders (polymarket/copy.js) ──
+const copy = require('../polymarket/copy');
+const copyRead = fn => autoRead(async (req, res) => {
+  try { await fn(req, res); } catch (err) {
+    if (err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message });
+    throw err;
+  }
+});
+/** Automatic copies are sent from RektBull's servers: turning them on checks the region now, like automatic trading. */
+const autoRegion = req => async s => {
+  if (!s.automatic) return;
+  const r = [regions.blockedFor(req, 'polymarket'), regions.blockedFor(req, 'polymarket_auto')].find(x => x.blocked);
+  if (r) throw new copy.CopyRefused(r.reason, 451, 'region_blocked');
+};
+/** Polymarket's own leaderboard (public). */
+router.get('/v1/polymarket/copy/leaders', copyRead(async (req, res) => res.json(await copy.leaders({ period: req.query.period || 'week' }))));
+/** RektBull's own boards of Polymarket traders (public; polymarket/rankings.js): 24h, 7d, 30d or 90d. */
+router.get('/v1/polymarket/rankings', read(async (req, res) => {
+  const rankings = require('../polymarket/rankings');
+  const w = req.query.window === undefined ? '7d' : String(req.query.window);
+  if (!rankings.WINDOWS[w]) return res.status(400).json({ error: 'bad_window', message: `window is one of ${Object.keys(rankings.WINDOWS).join(', ')}` });
+  res.json(await rankings.board(w));
+}));
+/** One trader's results and latest trades (public). */
+router.get('/v1/polymarket/copy/traders/:address', copyRead(async (req, res) => res.json(await copy.trader(req.params.address))));
+router.get('/v1/polymarket/copy', requireAuth, copyRead(async (req, res) => res.json(await copy.overview(req.account))));
+router.post('/v1/polymarket/copy/follows', requireEvmWallet, copyRead(async (req, res) => res.status(201).json(await copy.follow(req.account, req.body || {}, { before: autoRegion(req) }))));
+router.put('/v1/polymarket/copy/follows/:id', requireEvmWallet, copyRead(async (req, res) => res.json(await copy.update(req.account, req.params.id, req.body || {}, { before: autoRegion(req) }))));
+/** Stopping is never blocked. */
+router.post('/v1/polymarket/copy/follows/:id/stop', requireAuth, copyRead(async (req, res) => res.json(await copy.stop(req.account, req.params.id))));
+/** A one-tap copy for the user's own wallet to sign. A buy passes the region and pause checks; a sale never waits. */
+router.post('/v1/polymarket/copy/signals/:id/order', requireEvmWallet, copyRead(async (req, res) => {
+  const sell = await copy.signalSide(req.params.id) === 'SELL';
+  if (!sell) {
+    const r = regions.blockedFor(req, 'polymarket');
+    if (r.blocked) return res.status(451).json({ error: 'region_blocked', message: r.reason });
+    if (await require('../admin/services').isPaused('predictions')) return res.status(503).json({ error: 'paused', message: 'Buying on Polymarket through RektBull is paused for now.' });
+  }
+  res.status(201).json(await copy.prepareCopy(req.account, req.params.id, req.body || {}));
+}));
+
 module.exports = router;
 module.exports.read = read;

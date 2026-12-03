@@ -15,6 +15,22 @@ async function usdPrice(priceId) {
   });
 }
 
+/**
+ * A second, independent USD price: the last trade on Coinbase's exchange (its free keyless public ticker, by product,
+ * e.g. SOL-USD), cached for a minute. For a check against DefiLlama's before money moves on it (a referral payout in
+ * SOL). Independent of DefiLlama, whose `coingecko:` ids follow CoinGecko's prices (third review, RR3-B6).
+ */
+async function coinbasePrice(product) {
+  return cached(`price:cb:${product}`, 60, async () => {
+    const data = await track('coinbase', async () => (await axios.get(`https://api.exchange.coinbase.com/products/${encodeURIComponent(product)}/ticker`, {
+      headers: { accept: 'application/json' }, timeout: 10000,
+    })).data);
+    const p = Number(data?.price);
+    if (!(p > 0)) throw Object.assign(new Error(`Coinbase has no price for ${product}`), { status: 503 });
+    return p;
+  });
+}
+
 /** The USD price of a trading base asset ({ usd } or { priceId }). */
 const basePrice = base => (base.usd ? Promise.resolve(base.usd) : usdPrice(base.priceId));
 
@@ -40,4 +56,4 @@ async function usdPrices(ids) {
   return out;
 }
 
-module.exports = { usdPrice, basePrice, usdPrices };
+module.exports = { usdPrice, basePrice, usdPrices, coinbasePrice };

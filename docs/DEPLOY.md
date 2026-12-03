@@ -169,6 +169,40 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
   `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`.
 
+## The checks service and its keys
+
+The second key on DEX budget trades (docs/BUDGET_ORDERS.md, "The checks service") runs as `rektbull-checks`, its own
+Cloud Run service with its own service account. It is deployed with the trade service (`_DEPLOY_TRADE=true`).
+
+```bash
+gcloud iam service-accounts create rektbull-checks
+gcloud kms keys create solana-checker --keyring=rektbull --location=us-central1 \
+  --purpose=asymmetric-signing --default-algorithm=ec-sign-ed25519 --protection-level=hsm
+gcloud kms keys create checker --keyring=rektbull --location=us-central1 \
+  --purpose=asymmetric-signing --default-algorithm=ec-sign-secp256k1-sha256 --protection-level=hsm
+for k in solana-checker checker; do
+  gcloud kms keys add-iam-policy-binding $k --keyring=rektbull --location=us-central1 \
+    --member=serviceAccount:rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com --role=roles/cloudkms.signerVerifier
+done
+# Only the trade service may call it.
+gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 \
+  --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+- **`rektbull-trade` gets no role on these keys,** and `rektbull-checks` none on the trade keys. Check:
+  `gcloud kms keys get-iam-policy` on each key lists one member.
+- On `rektbull-checks`: `KMS_SOLANA_CHECKER_KEY_VERSION`, `KMS_CHECKER_KEY_VERSION` (full `…/cryptoKeyVersions/1`
+  names), `SOLANA_BUDGETS_CHECKER` and `DEX_BUDGETS_CHECKER` (the keys' addresses; it refuses to sign if they don't
+  match), `CHECKS_CALLER=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com`, the same RPC settings, order program and
+  `DEX_BUDGETS` as the trade service, and `JUPITER_API_KEY` if set.
+- On `rektbull-trade` (and the API, which shows them on the budget screen): `SOLANA_BUDGETS_CHECKER`,
+  `DEX_BUDGETS_CHECKER`, and on the trade service `CHECKS_SERVICE_URL` (the checks service's URL).
+- Copy budgets in DEX pools (EVM): on `rektbull-trade` and the API, `DEX_BUDGETS_ENABLED=true` and `DEX_BUDGETS` (JSON,
+  chain to the deployed contract). Their executor is the meme budgets' key (`MEME_BUDGETS_EXECUTOR`), so keep a little
+  ETH on it on Ethereum, Arbitrum and Base too.
+- Emergency stop: remove `rektbull-checks`' binding on the checker keys. DEX copies stop at once; pump.fun, PumpSwap
+  and launchpad budgets, exits on them, and every withdrawal carry on.
+
 ## A fixed outbound address for the trade service
 
 Aster accepts RektBull's key only from the trade service's own addresses (the owner's condition, docs/ASTER.md). Cloud

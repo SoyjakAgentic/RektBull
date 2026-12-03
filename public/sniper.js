@@ -58,6 +58,7 @@
       el('strong', {}, `${b.kind === 'copy' ? 'Copy budget' : 'Sniper budget'}: ${b.buy_sol} SOL a buy, ${b.day_sol} SOL a day, ${b.total_sol} SOL in all`),
       el('p', { class: 'small' }, `Never above a ${b.ceiling_sol} SOL market cap; never sells for less than its cost less ${b.max_loss_pct}%. Until ${new Date(b.valid_until).toLocaleDateString()}.${room}`),
       el('p', { class: 'small notice' }, b.disclosure.worst_case),
+      ...(b.dex ? [el('p', { class: 'small' }, `Also copies buys on Raydium, Orca and Meteora, in pools at least ${b.min_pool_sol} SOL deep, each with the signature of RektBull's checks service. ${b.disclosure.dex || ''}`)] : []),
       el('div', { class: 'row small' },
         el('label', {}, 'Sell at (×)', el('input', { type: 'number', min: '1.01', step: '0.1', value: b.take_profit_x, id: `sn-e-tp-${b.id}` })),
         el('label', {}, 'Or after (hours)', el('input', { type: 'number', min: '0.1', step: '1', value: b.max_hold_hours ?? '', id: `sn-e-hold-${b.id}` })),
@@ -103,7 +104,7 @@
       say('sn-msg', 'Preparing your budget and running it in a simulation…');
       const p = await api('POST', '/v1/solana/sniper/budgets', body);
       const d = p.disclosure;
-      if (!window.confirm([d.worst_case, d.checks_rule, d.contract, d.exits, d.any_price].filter(Boolean).join('\n\n') + '\n\nPlace the budget? Your wallet signs it next.')) return say('sn-msg', 'Not placed.');
+      if (!window.confirm([d.worst_case, d.checks_rule, d.contract, d.dex, d.exits, d.any_price].filter(Boolean).join('\n\n') + '\n\nPlace the budget? Your wallet signs it next.')) return say('sn-msg', 'Not placed.');
       say('sn-msg', 'Confirm it in your wallet…');
       await signAndSend(p.solana.transaction);
       for (let i = 0; i < 20; i++) {

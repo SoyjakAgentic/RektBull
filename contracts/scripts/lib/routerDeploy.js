@@ -14,7 +14,7 @@ import { execFileSync } from 'node:child_process';
 
 export const ROOT = path.join(import.meta.dirname, '..', '..'); // contracts/
 export const SEQUENCER_GRACE_PERIOD = 3600;
-export const GAP_SLACK = 120; // seconds a feed may run past its heartbeat before we call the heartbeat wrong
+const GAP_SLACK = 120; // seconds a feed may run past its heartbeat before we call the heartbeat wrong
 
 const FEED_ABI = [
   'function description() view returns (string)',

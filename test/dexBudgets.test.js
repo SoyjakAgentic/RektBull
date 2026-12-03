@@ -1,0 +1,218 @@
+/**
+ * Copy budgets in DEX pools (src/trade/dexBudgets.js), on the real database with a stand-in chain
+ * (test/helpers/dexBudgetChain.js: an RPC answering as the DEX Budgets contract and the tokens, refusing any trade
+ * without the checker's signature for exactly that budget, coin, pool and side), and the checks service in the same
+ * process with its own key:
+ *   - off until set up, the checks service's key included;
+ *   - a budget prepared (the wrap, the approval and openBudget naming the executor and the checks service, the pool
+ *     depth and the price impact; the worst case on DEX pools in its disclosure), opened from its receipt;
+ *   - a followed wallet's buy: the pool it swapped in, found among the routes the contract's factories record, the
+ *     checks, the checks service's signature, the contract's own price, then the buy sent;
+ *   - a copy that would pay far over the wallet's price, a budget naming another checker (the checks service
+ *     refuses it), a coin with no pool in the budget's quote: nothing sent;
+ *   - the wallet selling: the copy sold in the same pool, with the checks service's signature of that sale;
+ *   - the copy settings changed without a signature; cancelling and withdrawing.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+Object.assign(process.env, { DATABASE_URL: DB || '', JWT_SECRET: 'test-secret' });
+const env = require('../src/config/env');
+const tx = require('../src/trade/dexBudgetTx');
+const params = require('../src/trade/dexBudgetParams');
+const budgets = require('../src/trade/dexBudgets');
+const { standIn, E18, CONTRACT } = require('./helpers/dexBudgetChain');
+
+const WETH = params.PARAMS.base.wrapped.toLowerCase();
+const USDC = params.PARAMS.base.stableQuotes[0].toLowerCase();
+const COIN = '0x' + 'c0'.repeat(20);
+const LONELY = '0x' + 'c1'.repeat(20); // a coin with no pool in WETH
+const FOLLOWED = '0x' + 'cc'.repeat(20);
+const V2_POOL = '0x' + 'a2'.repeat(20);
+const AERO_POOL = '0x' + 'ae'.repeat(20);
+const AERO = { venue: params.venueId('base', 'Aerodrome'), fee: 0, tickSpacing: 0, native: false };
+const UNIV2 = { venue: params.venueId('base', 'Uniswap v2'), fee: 0, tickSpacing: 0, native: false };
+
+test('off until set up, and the routes a coin may trade on', () => {
+  const saved = { ...env };
+  try {
+    Object.assign(env, { dexBudgetsEnabled: false });
+    assert.match(budgets.config().off, /once RektBull's DEX Budgets contract has been audited and deployed/);
+    Object.assign(env, { dexBudgetsEnabled: true, dexBudgets: { base: CONTRACT, solana: 'x' }, memeBudgetsExecutor: '0x' + 'e'.repeat(40), dexBudgetsChecker: '' });
+    assert.match(budgets.config().off, /DEX_BUDGETS_CHECKER/);
+    Object.assign(env, { dexBudgetsChecker: '0x' + 'e'.repeat(40) });
+    assert.match(budgets.config().off, /DEX_BUDGETS_CHECKER/, 'never the executor\'s key');
+    Object.assign(env, { dexBudgetsChecker: '0x' + 'd'.repeat(40) });
+    assert.deepEqual(budgets.config().contracts, { base: CONTRACT });
+  } finally { Object.assign(env, saved); }
+  // Every venue's routes: v2 pools once, v3 pools per fee tier, Slipstream per tick spacing, v4 with and without native ETH.
+  const r = tx.candidates('base', WETH);
+  assert.equal(r.filter(x => x.name === 'Uniswap v3').length, tx.V3_FEES.length);
+  assert.equal(r.filter(x => x.name === 'Aerodrome Slipstream').length, tx.SLIPSTREAM_TICKS.length);
+  assert.equal(r.filter(x => x.name === 'Uniswap v4').length, tx.V4_POOLS.length * 2);
+  assert.equal(tx.candidates('base', USDC).filter(x => x.native).length, 0, 'native only with the wrapped coin');
+  // A v4 pool's id is the PoolManager's: keccak of its key, the currencies sorted, no hook.
+  const id = tx.v4PoolId(COIN, WETH, { fee: 3000, tickSpacing: 60, native: true });
+  assert.equal(id, ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [ethers.ZeroAddress, COIN, 3000, 60, ethers.ZeroAddress])));
+  const manager = params.PARAMS.base.venues.find(v => v.name === 'Uniswap v4').factory;
+  const seen = tx.poolsIn('base', [{ address: AERO_POOL, topics: [] }, { address: manager, topics: ['0x01', id] }]);
+  assert.deepEqual(seen, { addresses: [AERO_POOL, manager.toLowerCase()], v4: [id] });
+});
+
+test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s pool with the checks service\'s signature, refusals, the sale', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  const user = ethers.Wallet.createRandom();
+  const exec = ethers.Wallet.createRandom();
+  const checker = ethers.Wallet.createRandom();
+  const owner = user.address.toLowerCase();
+  const executor = exec.address.toLowerCase();
+  const saved = { ...env };
+  // The checks service signs with its own key; a dev key may only sign on a test network, so Base is Base Sepolia here.
+  const chainId = params.PARAMS.base.chainId;
+  params.PARAMS.base.chainId = 84532;
+  Object.assign(env, {
+    dexBudgetsEnabled: true, dexBudgets: { base: CONTRACT }, memeBudgetsExecutor: executor, dexBudgetsChecker: checker.address.toLowerCase(), memePrivateSend: {},
+    devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', serviceRole: 'all', checksServiceUrl: '', checksTtlSeconds: 120, sniperSlippageBps: 1500, memeOrdersExecutor: '', sessionKeyAddress: '',
+  });
+  const keys = require('../src/checks/keys');
+  const service = require('../src/checks/service');
+  keys._reset();
+  const chain = standIn('base');
+  budgets._setProvider(() => chain.provider());
+  service._setEvmProvider(() => chain.provider());
+  budgets._setExecutor(async () => ({
+    address: executor,
+    signer: {
+      populateTransaction: async c => ({ to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
+      signTransaction: t2 => exec.signTransaction(t2),
+    },
+  }));
+  chain.native.set(executor, E18);
+  chain.native.set(owner, E18);
+  chain.hold(COIN, ethers.ZeroAddress, 0n);
+  chain.hold(LONELY, ethers.ZeroAddress, 0n);
+  chain.hold(WETH, owner, 0n);
+  chain.hold(USDC, owner, 0n);
+  chain.pool(COIN, WETH, UNIV2, V2_POOL);
+  chain.pool(COIN, WETH, AERO, AERO_POOL);
+  chain.hold(WETH, V2_POOL, 50n * E18); // the deeper pool; the wallet bought in Aerodrome's
+  chain.hold(WETH, AERO_POOL, 10n * E18);
+  chain.buyRate.set(COIN, 1000n); // 1,000 coins per WETH, before the fee
+
+  const dd = require('../src/services/dueDiligence');
+  const launches = require('../src/services/launches');
+  const prices = require('../src/providers/prices');
+  const dexs = require('../src/providers/dexscreener');
+  const orig = { quick: dd.quickCheck, forTrade: launches.forTrade, usd: prices.usdPrice, pairs: dexs.pairs };
+  t.after(async () => {
+    dd.quickCheck = orig.quick; launches.forTrade = orig.forTrade; prices.usdPrice = orig.usd; dexs.pairs = orig.pairs;
+    budgets._setProvider(null); budgets._setExecutor(null); service._setEvmProvider(null); keys._reset();
+    params.PARAMS.base.chainId = chainId;
+    Object.assign(env, saved);
+    await db.getPool().end();
+  });
+  prices.usdPrice = async id => ({ 'coingecko:solana': 150, 'coingecko:ethereum': 3000 })[id] ?? null;
+  dd.quickCheck = async () => ({ verdict: 'low', flags: [] });
+  launches.forTrade = async () => ({ young: false, risk: 'ok', detail: 'no bundle found (stand-in)' });
+  let coinUsd = 3;
+  dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: coinUsd }]));
+
+  const { rows: [{ id: acct }] } = await db.query(`INSERT INTO accounts (wallet) VALUES ($1) RETURNING id`, [owner]);
+  const account = { id: acct, wallet: owner };
+
+  // ── 1. The budget: the calls the wallet sends, naming the executor and the checks service ──
+  const d = await budgets.defaults('base', WETH);
+  assert.equal(d.quote_symbol, 'WETH');
+  assert.equal(d.buy, 0.005, '0.1 SOL at $150 is $15: 0.005 ETH at $3,000');
+  assert.equal(d.min_pool, 6.7, '$20,000 of WETH');
+  await assert.rejects(budgets.prepare(account, { chain: 'base' }), /Enter a market-cap ceiling \(in WETH\)/);
+  const prep = await budgets.prepare(account, { chain: 'base', ceiling: 5000 });
+  assert.deepEqual(prep.calls.calls.map(c => c.label), ['Wrap into WETH', 'Approve the budget for WETH', 'Open the budget']);
+  const [p] = tx.BUDGETS.decodeFunctionData('openBudget', prep.calls.calls[2].data);
+  assert.equal(p.executor.toLowerCase(), executor);
+  assert.equal(p.checker.toLowerCase(), checker.address.toLowerCase());
+  assert.equal(p.minLiquidity, 67n * E18 / 10n);
+  assert.equal(Number(p.maxImpactBps), 500);
+  assert.equal(p.perTradeMax, 5n * E18 / 1000n);
+  assert.match(prep.disclosure.dex, /Someone with both of RektBull's keys .* could spend your budget, within its limits, in pools they set up.*The most you can lose is still your budget\./);
+  assert.match(prep.disclosure.checks_rule, /at most 10% over what that wallet paid.*RektBull's service, not the contract/);
+  assert.match(prep.disclosure.contract, /a second key's signature \(RektBull's checks service\) on every buy and sale/);
+  // Opened: its receipt's BudgetOpened, which must be the budget prepared.
+  const openHash = '0x' + '1'.repeat(64);
+  const opened = [7n, owner, executor, checker.address, WETH, p.perTradeMax, p.periodMax, p.periodSecs, p.maxBuys, p.totalMax, p.maxMcap, p.minLiquidity, p.maxImpactBps, p.validUntil, p.maxLossBps];
+  chain.land(openHash, [['BudgetOpened', opened]]);
+  assert.equal((await budgets.confirm(account, prep.budget.id, { tx_hash: openHash })).state, 'open');
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: checker.address, quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  chain.hold(WETH, owner, E18);
+  chain.approve(WETH, owner, CONTRACT, E18);
+  await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, FOLLOWED]);
+
+  // ── 2. The wallet buys in Aerodrome's pool: copied there (not the deeper v2 pool), signed by the checks service ──
+  const leaderTx = '0x' + 'aa'.repeat(32);
+  chain.receipts.set(leaderTx, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+  const s1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: leaderTx, usd: 300, amount_whole: 100 });
+  const { rows: [sg] } = await db.query('SELECT * FROM dex_copy_signals WHERE id = $1', [s1]);
+  assert.deepEqual(sg.pools.addresses, [AERO_POOL, COIN]);
+  assert.equal(Number(sg.usd_per_coin), 3);
+  const r1 = await budgets.fireCopy(s1);
+  assert.equal(r1.sent, 1, JSON.stringify(r1));
+  const buy = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+  assert.equal(buy.name, 'buy');
+  assert.equal(chain.sent.at(-1).tx.from.toLowerCase(), executor, 'sent by the executor');
+  const [id, token, route, amountIn, minOut, deadline, sig] = buy.args;
+  assert.deepEqual([id, token.toLowerCase(), Number(route.venue)], [7n, COIN, AERO.venue], 'in the pool the wallet bought in');
+  assert.equal(amountIn, 5n * E18 / 1000n);
+  const delivered = (amountIn - amountIn / 100n) * 1000n;
+  assert.equal(minOut, delivered * 8500n / 10000n, 'the contract\'s own price less the slippage');
+  const digest = service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: false, deadline });
+  assert.equal(ethers.recoverAddress(digest, sig).toLowerCase(), checker.address.toLowerCase(), 'the checks service\'s signature of this buy');
+  const { rows: decisions } = await db.query(`SELECT verdict, side, coin FROM check_decisions WHERE chain = 'base'`);
+  assert.deepEqual(decisions, [{ verdict: 'signed', side: 'buy', coin: COIN }]);
+  const { rows: [pos] } = await db.query('SELECT * FROM dex_budget_positions WHERE token = $1', [COIN]);
+  assert.deepEqual([pos.route.venue, pos.pool, pos.copy_wallet], [AERO.venue, AERO_POOL, FOLLOWED]);
+  assert.match((await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [s1])).rows[0].checks.find(c => c.check === 'pool').detail, /Aerodrome, the pool the wallet bought in/);
+
+  // ── 3. Refusals: far over the wallet's price; a coin with no pool; a budget whose checker isn't the service's ──
+  const sent = chain.sent.length;
+  await db.query(`UPDATE dex_budget_trades SET state = 'landed'`);
+  const s2 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ab'.repeat(32), usd: 100, amount_whole: 100 });
+  assert.match((await budgets.fireCopy(s2)).results[0].skipped, /would pay 20\d\.\d% over the copied wallet's price \(the budget allows 10%\)/);
+  const s3 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'ac'.repeat(32), usd: 1, amount_whole: 1 });
+  assert.match((await budgets.fireCopy(s3)).results[0].skipped, /No pool to buy in: no pool of it with WETH/);
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
+  assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
+  assert.equal(chain.sent.length, sent, 'nothing sent');
+
+  // ── 4. The wallet sells: the copy sells in the same pool, with the checks service's signature of that sale ──
+  chain.setPosition(owner, COIN, { budgetId: 7n, executor, checker: checker.address, maxLossBps: 5000, quote: WETH, cost: amountIn, amount: delivered });
+  await budgets.syncPosition(pos.id);
+  assert.equal((await db.query('SELECT amount FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].amount, delivered.toString());
+  chain.sellRate.set(COIN, 900n); // 0.0055 WETH back before the fee: above the floor
+  await db.query('UPDATE dex_budget_trades SET state = \'landed\'');
+  assert.equal(await budgets.copySellSignal('base', FOLLOWED, COIN), 1);
+  assert.equal(await budgets.exits(budgets.config()), 1);
+  const sale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+  assert.equal(sale.name, 'sell');
+  const [sOwner, sToken, sRoute, sAmount, sMin, sDeadline, sSig] = sale.args;
+  assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
+  const gross = delivered / 900n;
+  assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
+  assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
+
+  // ── 5. The settings, without a signature; cancelling and withdrawing are the user's calls ──
+  const set = await budgets.setSettings(account, prep.budget.id, { max_slip_pct: 25, take_profit_x: 3 });
+  assert.deepEqual([set.budget.max_slip_pct, set.budget.take_profit_x], [25, 3]);
+  const c = await budgets.cancel(account, prep.budget.id);
+  assert.equal(tx.BUDGETS.parseTransaction({ data: c.calls.calls[0].data }).name, 'cancelBudget');
+  assert.equal(tx.ERC20.decodeFunctionData('approve', c.calls.calls[1].data)[1], 0n, 'the approval revoked');
+  const w = await budgets.withdraw(account, pos.id);
+  assert.deepEqual(tx.BUDGETS.decodeFunctionData('withdraw', w.calls.calls[0].data).map(String).map(x => x.toLowerCase()), [COIN]);
+  const listed = await budgets.list(account);
+  assert.equal(listed.positions[0].venue, 'Aerodrome');
+});

@@ -363,14 +363,27 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.equal(sent.body.tx_hash, sig, 'the signature as sent: base58 is case-sensitive');
 
-  // The trade service confirms it from the transaction's token balances.
+  // The trade service confirms it from the transaction's token balances, signed by the wallet; the fee counts as far
+  // as the fee wallet's SOL rose in it (referral audit, F1): here, all of it.
+  const feeRaw = BigInt(made.body.plan.summary.fee.raw);
+  assert.equal(made.body.plan.summary.fee.recipient, FEE_WALLET);
+  let signer = '11111111111111111111111111111111';
   rpc.solanaRpc = async method => {
     assert.equal(method, 'getTransaction');
-    return { meta: { err: null, preTokenBalances: [], postTokenBalances: [{ owner: USER, mint: PUMP, uiTokenAmount: { amount: '349604509500' } }] } };
+    return { transaction: { message: { accountKeys: [signer, FEE_WALLET] } }, meta: { err: null, preBalances: [5000000000, 1000], postBalances: [4000000000, 1000 + Number(feeRaw)], preTokenBalances: [], postTokenBalances: [{ owner: USER, mint: PUMP, uiTokenAmount: { amount: '349604509500' } }] } };
   };
-  await require('../src/trade/positions').tick();
+  const positions = require('../src/trade/positions');
+  await positions.tick();
+  const other = await call(solToken, 'GET', `/v1/trading/proposals/${made.body.id}`);
+  assert.equal(other.body.status, 'failed', 'a transaction another wallet signed');
+  assert.match(other.body.error, /wasn't signed by this wallet/);
+  await db.query(`UPDATE trade_proposals SET status = 'submitted', error = NULL, finished_at = NULL WHERE id = $1`, [made.body.id]);
+  signer = USER;
+  await positions.tick();
   const done = await call(solToken, 'GET', `/v1/trading/proposals/${made.body.id}`);
   assert.equal(done.body.status, 'confirmed');
+  const { rows: [paid] } = await db.query('SELECT fee_tx_hash, fee_paid_usd FROM trade_proposals WHERE id = $1', [made.body.id]);
+  assert.deepEqual([paid.fee_tx_hash, Number(paid.fee_paid_usd)], [sig, made.body.plan.summary.fee.usd]);
   const pos = await call(solToken, 'GET', '/v1/trading/positions');
   assert.deepEqual(pos.body.positions.map(p => [p.chain, p.token, p.amount_raw, p.cost_usd]), [['solana', PUMP, '349604509500', 1]]);
 });

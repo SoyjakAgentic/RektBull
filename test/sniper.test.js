@@ -44,10 +44,10 @@ function decodeTx(base64) {
 function budgetFromPlace(ix) {
   const d = ix.data;
   const [owner] = ix.accounts;
-  return Buffer.concat([op.DISC.budget, key(owner), d.subarray(16, 48), d.subarray(48, 72), d.subarray(72, 73), d.subarray(73, 81), u64(0), d.subarray(81, 97), d.subarray(97, 99), Buffer.alloc(512), d.subarray(8, 16), Buffer.from([255])]);
+  return Buffer.concat([op.DISC.budget, key(owner), d.subarray(16, 48), d.subarray(48, 72), d.subarray(72, 73), d.subarray(73, 81), u64(0), d.subarray(81, 97), d.subarray(97, 99), Buffer.alloc(512), d.subarray(8, 16), Buffer.from([255]), d.subarray(99, 131), d.subarray(131, 139)]);
 }
 function positionData({ owner, budget, executor, mint, cost, amount, maxLossBps = 5000 }) {
-  return Buffer.concat([op.DISC.position, key(owner), key(budget), key(executor), key(executor), key(mint), Buffer.from([maxLossBps & 0xff, maxLossBps >> 8]), u64(cost), u64(amount), i64(Math.floor(Date.now() / 1000)), Buffer.from([254])]);
+  return Buffer.concat([op.DISC.position, key(owner), key(budget), key(executor), key(executor), key(mint), Buffer.from([maxLossBps & 0xff, maxLossBps >> 8]), u64(cost), u64(amount), i64(Math.floor(Date.now() / 1000)), Buffer.from([254]), Buffer.alloc(32)]); // no checker
 }
 function poolData({ mint, poolBase, poolQuote, cashback = false }) {
   return Buffer.concat([ps.DISC.pool, Buffer.from([254]), Buffer.alloc(2), key(addr()), key(mint), key(op.WSOL), key(addr()), key(poolBase), key(poolQuote), u64(1), key(addr()), Buffer.from([0, cashback ? 1 : 0]), Buffer.alloc(16), Buffer.alloc(40)]);
@@ -204,7 +204,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   // 5. The buy lands: the program's event, and the position read back from the chain.
   const position = await op.positionOf(PROGRAM, user.address, mint);
   const ev = Buffer.concat([op.DISC.budgetBought, key(p.budget.address), key(user.address), key(mint), key(position), u64(SOL / 10n), u64(SOL / 10n), u64(SOL / 1000n), u64(190_000_000_000n), u64(SUPPLY)]);
-  landedLogs = [`Program data: ${ev.toString('base64')}`];
+  landedLogs = [`Program ${PROGRAM} invoke [1]`, `Program data: ${ev.toString('base64')}`, `Program ${PROGRAM} success`]; // as the runtime logs it: inside the program's own invocation
   put(position, positionData({ owner: user.address, budget: p.budget.address, executor: exec.address, mint, cost: SOL / 10n, amount: 190_000_000_000n }), PROGRAM);
   await sniper.tick();
   const [pos] = (await db.query('SELECT * FROM sol_budget_positions')).rows;

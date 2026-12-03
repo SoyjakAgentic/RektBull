@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { describe, it, before } from 'node:test';
 import { network, artifacts } from 'hardhat';
-import { loadParams, routerArgs, checkSources, preflight, verifyDeployment, sameCode, autoTradingEntry, GAP_SLACK } from '../scripts/lib/routerDeploy.js';
+import { loadParams, routerArgs, checkSources, preflight, verifyDeployment, sameCode, autoTradingEntry } from '../scripts/lib/routerDeploy.js';
 
 const { ethers } = await network.create('baseMainnetFork');
 await ethers.provider.send('evm_mine', []); // calls can't run at the fork block itself
@@ -66,23 +66,15 @@ describe('Base mainnet deployment', function () {
   });
 
   it('the pre-flight catches each kind of wrong parameter', async function () {
-    // A heartbeat shorter than the feed's longest recent gap, measured now: how often it updates moves with the market.
-    const cb = new ethers.Contract(params.tokens[2].feed.address, ['function latestRoundData() view returns (uint80, int256, uint256, uint256, uint80)', 'function getRoundData(uint80) view returns (uint80, int256, uint256, uint256, uint80)'], ethers.provider);
-    let [id, , , at] = await cb.latestRoundData();
-    let longest = 0;
-    for (let i = 0; i < 12; i++) {
-      const x = await cb.getRoundData(--id);
-      longest = Math.max(longest, Number(at) - Number(x[3]));
-      at = x[3];
-    }
-    const tooShort = Math.max(1, longest - GAP_SLACK - 1);
     const cases = [
       ['wrong token decimals', p => { p.tokens[0].decimals = 18; }, ['token USDC']],
       ['a feed for another asset', p => { p.tokens[1].feed.address = params.tokens[2].feed.address; }, ['feed ETH / USD']],
       // (the current price may also be older than that, so "feed USDC / USD" can fail with it)
       ['a price age no longer than the heartbeat', p => { p.tokens[0].maxAge = 86400; }, ['heartbeat USDC / USD'], ['feed USDC / USD']],
       ['a price age far longer than the heartbeat', p => { p.tokens[1].maxAge = 86400; }, ['heartbeat ETH / USD']],
-      ['a heartbeat the feed does not keep', p => { p.tokens[2].feed.heartbeat = tooShort; p.tokens[2].maxAge = Math.floor(tooShort * 1.5) + 1; }, ['heartbeat cbBTC / USD'], ['feed cbBTC / USD']],
+      // A heartbeat no feed keeps: Base's blocks are 2 seconds apart, so no gap between rounds is under 2 seconds. (A
+      // 5-minute heartbeat was used before, but cbBTC / USD updates that often when bitcoin moves, so it sometimes held.)
+      ['a heartbeat the feed does not keep', p => { p.tokens[2].feed.heartbeat = 1; p.tokens[2].maxAge = 2; }, ['heartbeat cbBTC / USD'], ['feed cbBTC / USD']],
       ['a fee above what the router allows', p => { p.feeBps = 150; }, ['fee']],
       ['the wrong chain', p => { p.chainId = 1; }, ['chain']],
       ['a venue with no code', p => { p.venues[0].address = ethers.Wallet.createRandom().address; }, ['venue 0x AllowanceHolder']],

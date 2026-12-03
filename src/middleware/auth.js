@@ -73,19 +73,37 @@ async function currentWallets(req, res, next) {
   } catch (err) { next(err); }
 }
 
+/**
+ * An admin: a full session (not an extension's or Telegram's) signed in by a wallet in ADMIN_WALLETS (`sw`, the wallet
+ * that signed), never one merely linked to an admin's account (re-review RR-B3).
+ */
+const isAdmin = account => !!account && !account.scope && !!account.sw && env.adminWallets.includes(String(account.sw).toLowerCase());
 function requireAdmin(req, res, next) {
-  if (!req.account || !env.adminWallets.includes(req.account.wallet)) return res.status(403).json({ error: 'forbidden' });
+  if (!isAdmin(req.account)) return res.status(403).json({ error: 'forbidden' });
   next();
 }
 
-/** Changes in the admin panel need a sign-in from the last 15 minutes: a fresh wallet signature, not an old session. */
+/**
+ * Changes in the admin panel, and linking or unlinking a wallet, need a wallet signature from the last 15 minutes: the
+ * token's `sat` (set only by a signature: auth/siwe.js issueToken), never its issue time, which an unlink could renew
+ * (referral audit, F3).
+ */
 const FRESH_SECONDS = 15 * 60;
+const freshlySigned = account => !!account && !account.scope && account.sat > 0 && Date.now() / 1000 - account.sat <= FRESH_SECONDS;
 function requireFreshAdmin(req, res, next) {
-  if (!req.account || req.account.scope || !env.adminWallets.includes(req.account.wallet)) return res.status(403).json({ error: 'forbidden' });
-  if (!req.account.iat || Date.now() / 1000 - req.account.iat > FRESH_SECONDS) {
+  if (!isAdmin(req.account)) return res.status(403).json({ error: 'forbidden' });
+  if (!freshlySigned(req.account)) {
     return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet to make changes (an admin change needs a signature from the last 15 minutes).' });
   }
   next();
 }
+/** Linking or unlinking a wallet: a signature from one of the account's wallets in the last 15 minutes (referral audit, F5). */
+function requireFreshSignIn(req, res, next) {
+  if (!req.account) return requireAuth(req, res, next);
+  if (!freshlySigned(req.account)) {
+    return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet first: linking or unlinking a wallet needs a signature from the last 15 minutes.' });
+  }
+  next();
+}
 
-module.exports = { optionalAuth, requireAuth, requireEvmWallet, requireTradeWallet, currentWallets, requireAdmin, requireFreshAdmin, FRESH_SECONDS };
+module.exports = { optionalAuth, requireAuth, requireEvmWallet, requireTradeWallet, currentWallets, requireAdmin, requireFreshAdmin, requireFreshSignIn, isAdmin, FRESH_SECONDS };

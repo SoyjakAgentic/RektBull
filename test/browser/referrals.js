@@ -97,6 +97,15 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
     assert.match(await page.textContent('#ref-balance'), /Being sent\s*\$10\.00/);
     console.log('✔ a withdrawal: refused to a just-linked wallet; then signed by the receiving wallet and queued');
 
+    // Cancelled while still queued (a wallet the user has lost, say): back in the balance, never sent.
+    await page.locator('#ref-history').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.locator('#ref-msg', { hasText: 'Cancelled: $10.00 is back in your balance.' }).waitFor();
+    await page.locator('#ref-history', { hasText: 'cancelled, back in your balance' }).waitFor();
+    assert.equal((await db.query('SELECT status FROM referral_withdrawals WHERE id = $1', [w.id])).rows[0].status, 'cancelled');
+    assert.match(await page.textContent('#ref-balance'), /Ready to withdraw\s*\$10\.00/);
+    assert.equal(await page.locator('#ref-history').getByRole('button', { name: 'Cancel', exact: true }).count(), 0, 'nothing left to cancel');
+    console.log('✔ a queued withdrawal, cancelled by its owner: back in the balance');
+
     // Choosing a code, once.
     await page.fill('#ref-code', 'MyDesk');
     page.once('dialog', d => d.accept());

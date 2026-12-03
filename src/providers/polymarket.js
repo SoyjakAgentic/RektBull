@@ -99,10 +99,10 @@ function builderTrades(builderCode, { cursor = null, after = null } = {}) {
 
 /* ── Data API v2: positions, resolution ── */
 
-/** A wallet's positions with Polymarket's own PnL figures. Follows the cursor, up to `pages`. */
-async function positions(wallet, { pages = 5 } = {}) {
+/** A wallet's positions with Polymarket's own PnL figures. Follows the cursor, up to `pages`. `fresh`: not from the cache. */
+async function positions(wallet, { pages = 5, fresh = false } = {}) {
   const w = String(wallet).toLowerCase();
-  return cached(key('positions', w), 15, async () => {
+  const load = async () => {
     const out = []; let cursor = null;
     for (let i = 0; i < pages; i++) {
       const page = await read('data', DATA, '/v2/positions', { user: w, ...(cursor ? { cursor } : {}) });
@@ -111,7 +111,57 @@ async function positions(wallet, { pages = 5 } = {}) {
       if (!cursor) return { positions: out, complete: true };
     }
     return { positions: out, complete: false };
-  });
+  };
+  return fresh ? load() : cached(key('positions', w), 15, load);
+}
+
+/**
+ * A wallet's positions by status ('OPEN', the default superset with resolved-but-held ones, or 'CLOSED': exited), last
+ * active from `start` (unix seconds; 0: any time), 500 a page, following the cursor with the same wallet, up to `pages`.
+ * Not cached: the trader rankings read each wallet once a refresh.
+ */
+async function positionsByStatus(wallet, { status = 'OPEN', start = 0, pages = 4 } = {}) {
+  const params = { user: String(wallet).toLowerCase(), status, limit: 500, ...(start > 0 ? { start: Math.floor(start) } : {}) };
+  const out = []; let cursor = null;
+  for (let i = 0; i < pages; i++) {
+    const page = await read('data', DATA, '/v2/positions', cursor ? { user: params.user, cursor } : params);
+    out.push(...(page?.data || []));
+    cursor = page?.pagination?.next_cursor || null;
+    if (!cursor) return { positions: out, complete: true };
+  }
+  return { positions: out, complete: false };
+}
+
+/**
+ * A wallet's trades from `start` (unix seconds, inclusive), newest first, maker fills included (taker_only=false: a
+ * trader's resting orders count too). Fresh, never cached: copy trading reads it. Follows the cursor, re-sending the
+ * same filters (the docs' rule for feeds), up to `pages`.
+ */
+async function trades(user, { start, pages = 3, limit = 500 } = {}) {
+  const params = { user: String(user).toLowerCase(), taker_only: false, start: Math.max(1, Math.floor(Number(start) || 1)), limit };
+  const out = []; let cursor = null;
+  for (let i = 0; i < pages; i++) {
+    const page = await read('data', DATA, '/v2/trades', { ...params, ...(cursor ? { cursor } : {}) });
+    out.push(...(page?.data || []));
+    cursor = page?.pagination?.next_cursor || null;
+    if (!cursor) return { trades: out, complete: true };
+  }
+  return { trades: out, complete: false };
+}
+
+/** Polymarket's own trader leaderboard (time_period day, week, month or all; sort_by PNL or VOLUME). Cached 5 minutes. */
+function leaderboard({ period = 'week', category = 'overall', sortBy = 'PNL', limit = 50 } = {}) {
+  const params = { time_period: period, category, sort_by: sortBy, limit };
+  return cached(key('leaderboard', params), 300, () => read('data', DATA, '/v2/leaderboard', params));
+}
+
+/** One wallet's standing on that leaderboard over `period`: { pnl, volume, rank_pnl, user_name, … } or null. Cached 5 minutes. */
+async function standing(user, period = 'month') {
+  const params = { user: String(user).toLowerCase(), time_period: period };
+  const out = await cached(key('standing', params), 300, () => read('data', DATA, '/v2/leaderboard', params));
+  // The board answers with a list (that user's row) or one row, with or without a `data` wrapper.
+  const rows = Array.isArray(out?.data) ? out.data : Array.isArray(out) ? out : [out?.data && typeof out.data === 'object' ? out.data : out];
+  return rows.find(r => r && String(r.user_id || '').toLowerCase() === params.user) || null;
 }
 
 /** The resolution lifecycle of one condition (UMA or V2 oracle): status, was_disputed, source. Null when Polymarket has no row. */
@@ -159,6 +209,6 @@ async function relayer(method, path, { params, body } = {}) {
 
 module.exports = {
   GAMMA, CLOB, DATA, RELAYER, SOURCES, http, PolymarketUnavailable,
-  events, event, market, search, book, builderTrades, positions, resolution,
+  events, event, market, search, book, builderTrades, positions, positionsByStatus, trades, leaderboard, standing, resolution,
   relayer, builderHeaders, builderConfigured, deployed, walletNonce,
 };

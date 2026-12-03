@@ -8,6 +8,9 @@
 #                    Deployed only when _DEPLOY_TRADE=true: it runs automatic trading, which
 #                    opens after the Trade Router is deployed on Base (docs/LAUNCH_PLAN.md
 #                    section 8). Trades users sign themselves run in rektbull-api and need it not.
+#   rektbull-checks  SERVICE_ROLE=checks  (its own service account, the only identity allowed to sign with
+#                                          the checks keys; only rektbull-trade may call it; docs/DEPLOY.md).
+#                    Deployed with rektbull-trade (_DEPLOY_TRADE=true).
 #
 # Secrets come from Secret Manager (every one named here must exist; docs/LAUNCH_PLAN.md).
 # Other settings are set on each service once and kept: --update-env-vars only sets
@@ -69,6 +72,20 @@ steps:
           --no-cpu-throttling \
           --service-account=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
           --update-env-vars=SERVICE_ROLE=trade \
+          --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_DEPLOY_TRADE}" != "true" ]; then echo "rektbull-checks not deployed (_DEPLOY_TRADE=${_DEPLOY_TRADE})"; exit 0; fi
+        gcloud run deploy rektbull-checks \
+          --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA \
+          --region=${_REGION} \
+          --no-allow-unauthenticated \
+          --max-instances=2 \
+          --service-account=rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com \
+          --update-env-vars=SERVICE_ROLE=checks \
           --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest
 images:
   - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA'

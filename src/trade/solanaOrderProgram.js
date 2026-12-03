@@ -23,15 +23,32 @@ const P = {
   pumpFun: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
   pumpAmm: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA',
   jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+  // DEX pools and launchpads beyond pump.fun (the program's DEX_VENUES): a budget trades on them with its checker's
+  // signature (dex_buy, dex_sell; docs/BUDGET_ORDERS.md "Solana DEX pools").
+  raydiumAmm: '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8',
+  raydiumCpmm: 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C',
+  raydiumClmm: 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK',
+  launchLab: 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj',
+  whirlpool: 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc',
+  meteoraDlmm: 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo',
+  meteoraDammV2: 'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG',
+  meteoraDbc: 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',
+  ed25519: 'Ed25519SigVerify111111111111111111111111111',
+  instructions: 'Sysvar1nstructions1111111111111111111111111',
 };
 const WSOL = 'So11111111111111111111111111111111111111112';
 const TOKEN_PROGRAMS = new Set([P.token, P.token2022]);
 /** The order account's size: 8 + Order::INIT_SPACE (4 keys, a bool, 6 u64/i64, a u8). */
 const ORDER_SPACE = 8 + 32 * 4 + 1 + 8 * 6 + 1;
-/** A budget's size: 8 + Budget::INIT_SPACE (2 keys, 7 u64/i64, a u8, a u16, 32 remembered buys of 16 bytes, a u64, a u8). */
-const BUDGET_SPACE = 8 + 32 * 2 + 8 * 7 + 1 + 2 + 32 * 16 + 8 + 1;
-/** A position's size: 8 + Position::INIT_SPACE (5 keys, a u16, 3 u64/i64, a u8). */
-const POSITION_SPACE = 8 + 32 * 5 + 2 + 8 * 3 + 1;
+/**
+ * A budget's size: 8 + Budget::INIT_SPACE (2 keys, 7 u64/i64, a u8, a u16, 32 remembered buys of 16 bytes, a u64, a u8,
+ * then its checker and min_liquidity).
+ */
+const BUDGET_SPACE = 8 + 32 * 2 + 8 * 7 + 1 + 2 + 32 * 16 + 8 + 1 + 32 + 8;
+/** A position's size: 8 + Position::INIT_SPACE (5 keys, a u16, 3 u64/i64, a u8, then its checker). */
+const POSITION_SPACE = 8 + 32 * 5 + 2 + 8 * 3 + 1 + 32;
+/** No checker: the default address (32 zero bytes), which turns the DEX venues off for a budget. */
+const NO_CHECKER = '11111111111111111111111111111111';
 
 const sha = s => crypto.createHash('sha256').update(s).digest();
 const ix8 = name => sha(`global:${name}`).subarray(0, 8);
@@ -49,6 +66,8 @@ const DISC = {
   budgetBuy: ix8('budget_buy'),
   budgetSell: ix8('budget_sell'),
   withdrawPosition: ix8('withdraw_position'),
+  dexBuy: ix8('dex_buy'),
+  dexSell: ix8('dex_sell'),
   budget: sha('account:Budget').subarray(0, 8),
   position: sha('account:Position').subarray(0, 8),
   budgetBought: sha('event:BudgetBought').subarray(0, 8),
@@ -136,14 +155,17 @@ function fill({ program, executor, order, owner, delegate, transit, source, inpu
 /**
  * place_budget(nonce, BudgetParams). The owner signs and pays the budget's rent (returned when they cancel it).
  * Amounts in lamports of wrapped SOL; `maxMcapLamports` is the highest market cap a buy's price may imply;
- * `maxLossBps` is the exit rule (0 to 10,000).
+ * `maxLossBps` is the exit rule (0 to 10,000). `checker` is the key whose signature every trade beyond pump.fun needs
+ * (RektBull's checks key, never the executor's; none turns those venues off), `minLiquidity` the least wrapped SOL a
+ * DEX pool must hold for a buy in it.
  */
-async function placeBudget({ program, owner, nonce, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, maxMcapLamports, validUntil, maxLossBps }) {
+async function placeBudget({ program, owner, nonce, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, maxMcapLamports, validUntil, maxLossBps,
+  checker = NO_CHECKER, minLiquidity = 0n }) {
   const budget = await budgetOf(program, owner, nonce);
   const data = Buffer.concat([
     DISC.placeBudget, u64le(nonce),
     bytesOf(executor), u64le(perTradeMax), u64le(periodMax), i64le(periodSecs), Buffer.from([Number(maxBuys)]),
-    u64le(totalMax), u64le(maxMcapLamports), i64le(validUntil), u16le(maxLossBps),
+    u64le(totalMax), u64le(maxMcapLamports), i64le(validUntil), u16le(maxLossBps), bytesOf(checker), u64le(minLiquidity),
   ]);
   return { budget, instruction: ix(program, [ws(owner), w(budget), r(P.system)], data) };
 }
@@ -156,14 +178,26 @@ const cancelBudget = ({ program, owner, budget }) => ix(program, [ws(owner), w(b
  * the delegate) for a coin, delivered to the owner's hold. Accounts in the program's order (BudgetBuy); the venue's
  * own follow, none a signer.
  */
-function budgetBuy({ program, executor, budget, owner, delegate, transit, hold, source, transitIn, outputMint, transitOut, holdOut,
-  outputTokenProgram, position, feeWallet, feeIn = null, venue, amountIn, minOut, unwrapIn = false, venueData, venueAccounts }) {
-  const accounts = [
-    ws(executor), w(budget), w(owner), r(delegate), w(transit), r(hold), w(source), r(WSOL), w(transitIn), r(P.token),
-    r(outputMint), w(transitOut), w(holdOut), r(outputTokenProgram), w(position), w(feeWallet), feeIn ? w(feeIn) : r(program), r(venue), r(P.system),
-    ...venueAccounts.map(a => ({ address: k.address(a.address), role: a.writable ? R.WRITABLE : R.READONLY })),
-  ];
-  return ix(program, accounts, Buffer.concat([DISC.budgetBuy, u64le(amountIn), u64le(minOut), Buffer.from([unwrapIn ? 1 : 0]), vecU8(venueData)]));
+const buyAccounts = ({ program, executor, budget, owner, delegate, transit, hold, source, transitIn, outputMint, transitOut, holdOut,
+  outputTokenProgram, position, feeWallet, feeIn = null, venue }) => [
+  ws(executor), w(budget), w(owner), r(delegate), w(transit), r(hold), w(source), r(WSOL), w(transitIn), r(P.token),
+  r(outputMint), w(transitOut), w(holdOut), r(outputTokenProgram), w(position), w(feeWallet), feeIn ? w(feeIn) : r(program), r(venue), r(P.system),
+];
+const venueMetas = venueAccounts => venueAccounts.map(a => ({ address: k.address(a.address), role: a.writable ? R.WRITABLE : R.READONLY }));
+
+function budgetBuy({ amountIn, minOut, unwrapIn = false, venueData, venueAccounts, ...a }) {
+  return ix(a.program, [...buyAccounts(a), ...venueMetas(venueAccounts)],
+    Buffer.concat([DISC.budgetBuy, u64le(amountIn), u64le(minOut), Buffer.from([unwrapIn ? 1 : 0]), vecU8(venueData)]));
+}
+
+/**
+ * dex_buy(amount_in, min_out, deadline, venue_data), signed by the executor: a budget's buy on a DEX pool or launchpad
+ * beyond pump.fun. The accounts are budget_buy's, then the instructions sysvar, then the venue's. It must come right
+ * after the checker's Ed25519 instruction (checkInstruction) for the same trade.
+ */
+function dexBuy({ amountIn, minOut, deadline, venueData, venueAccounts, ...a }) {
+  return ix(a.program, [...buyAccounts(a), r(P.instructions), ...venueMetas(venueAccounts)],
+    Buffer.concat([DISC.dexBuy, u64le(amountIn), u64le(minOut), i64le(deadline), vecU8(venueData)]));
 }
 
 /**
@@ -171,14 +205,51 @@ function budgetBuy({ program, executor, budget, owner, delegate, transit, hold, 
  * the SOL to the owner (at least the exit rule's floor, checked onchain). `transitWsol` for PumpSwap (it pays
  * wrapped SOL, unwrapped for the owner); none for pump.fun's curve.
  */
-function budgetSell({ program, executor, position, owner, hold, transit, mint, holdIn, transitIn, tokenProgram, transitWsol = null,
-  feeWallet, payer, venue, amount, minOut, venueData, venueAccounts }) {
-  const accounts = [
-    ws(executor), w(position), w(owner), r(hold), w(transit), r(mint), w(holdIn), w(transitIn), r(tokenProgram),
-    transitWsol ? w(transitWsol) : r(program), transitWsol ? r(P.token) : r(program), w(feeWallet), w(payer), r(venue), r(P.system),
-    ...venueAccounts.map(a => ({ address: k.address(a.address), role: a.writable ? R.WRITABLE : R.READONLY })),
-  ];
-  return ix(program, accounts, Buffer.concat([DISC.budgetSell, u64le(amount), u64le(minOut), vecU8(venueData)]));
+const sellAccounts = ({ program, executor, position, owner, hold, transit, mint, holdIn, transitIn, tokenProgram, transitWsol = null,
+  feeWallet, payer, venue }) => [
+  ws(executor), w(position), w(owner), r(hold), w(transit), r(mint), w(holdIn), w(transitIn), r(tokenProgram),
+  transitWsol ? w(transitWsol) : r(program), transitWsol ? r(P.token) : r(program), w(feeWallet), w(payer), r(venue), r(P.system),
+];
+
+function budgetSell({ amount, minOut, venueData, venueAccounts, ...a }) {
+  return ix(a.program, [...sellAccounts(a), ...venueMetas(venueAccounts)], Buffer.concat([DISC.budgetSell, u64le(amount), u64le(minOut), vecU8(venueData)]));
+}
+
+/**
+ * dex_sell(amount, min_out, deadline, venue_data), signed by the position's executor: a sale on a DEX pool or
+ * launchpad beyond pump.fun, `transitWsol` always (they pay wrapped SOL). Right after the checker's instruction.
+ */
+function dexSell({ amount, minOut, deadline, venueData, venueAccounts, ...a }) {
+  return ix(a.program, [...sellAccounts(a), r(P.instructions), ...venueMetas(venueAccounts)],
+    Buffer.concat([DISC.dexSell, u64le(amount), u64le(minOut), i64le(deadline), vecU8(venueData)]));
+}
+
+/** The checker's signature may be good for at most this long (the program's MAX_CHECK_TTL). */
+const MAX_CHECK_TTL = 900;
+/**
+ * What the checker signs for one trade, byte for byte the program's check_message: "RektBull check 1", the program,
+ * the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out,
+ * `seq` (the budget's totalUsed for a buy, the position's amount for a sale) and the deadline.
+ */
+function checkMessage({ program, target, coin, venue, pool, sell, amount, minOut, seq, deadline }) {
+  return Buffer.concat([
+    Buffer.from('RektBull check 1'), bytesOf(program), bytesOf(target), bytesOf(coin), bytesOf(venue), bytesOf(pool),
+    Buffer.from([sell ? 1 : 0]), u64le(amount), u64le(minOut), u64le(seq), i64le(deadline),
+  ]);
+}
+
+/**
+ * Solana's Ed25519 program checking one signature (`signature`, 64 bytes) by `checker` of `message`, everything inside
+ * this one instruction (the program refuses offsets into any other): the instruction just before dex_buy or dex_sell.
+ */
+function checkInstruction({ checker, signature, message }) {
+  const sig = Buffer.from(signature); const msg = Buffer.from(message);
+  if (sig.length !== 64) throw new Error('an Ed25519 signature is 64 bytes');
+  const head = Buffer.alloc(16);
+  const keyAt = 16; const sigAt = keyAt + 32; const msgAt = sigAt + 64;
+  head[0] = 1; // one signature
+  [sigAt, 0xffff, keyAt, 0xffff, msgAt, msg.length, 0xffff].forEach((v, i) => head.writeUInt16LE(v, 2 + 2 * i));
+  return ix(P.ed25519, [], Buffer.concat([head, bytesOf(checker), sig, msg]));
 }
 
 /**
@@ -256,8 +327,10 @@ function decodeBudget(data) {
   const maxLossBps = b.readUInt16LE(o); o += 2;
   const recent = [];
   for (let n = 0; n < 32; n++) { const at = i(); const amount = u(); if (amount > 0n) recent.push({ at, amount }); }
-  const nonce = u();
-  return { owner, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, totalUsed, maxMcapLamports, validUntil, maxLossBps, recent, nonce, bump: b[o] };
+  const nonce = u(); const bump = b[o++];
+  const checker = key(); const minLiquidity = u();
+  return { owner, executor, perTradeMax, periodMax, periodSecs, maxBuys, totalMax, totalUsed, maxMcapLamports, validUntil, maxLossBps, recent, nonce, bump,
+    checker: checker === NO_CHECKER ? null : checker, minLiquidity };
 }
 
 /** A position's fields from its data; null when it isn't one. */
@@ -269,7 +342,8 @@ function decodePosition(data) {
   const owner = key(); const budget = key(); const executor = key(); const payer = key(); const mint = key();
   const maxLossBps = b.readUInt16LE(o); o += 2;
   const cost = b.readBigUInt64LE(o); const amount = b.readBigUInt64LE(o + 8); const openedAt = b.readBigInt64LE(o + 16);
-  return { owner, budget, executor, payer, mint, maxLossBps, cost, amount, openedAt, bump: b[o + 24] };
+  const checker = b58(b.subarray(o + 25, o + 57));
+  return { owner, budget, executor, payer, mint, maxLossBps, cost, amount, openedAt, bump: b[o + 24], checker: checker === NO_CHECKER ? null : checker };
 }
 
 /**
@@ -291,13 +365,28 @@ function sellFloor(pos, sold) {
   return (share * BigInt(10000 - pos.maxLossBps) + 9999n) / 10000n;
 }
 
-/** The program's BudgetBought and BudgetSold events in a transaction's logs. */
-function budgetEvents(logs) {
-  const out = [];
+/**
+ * The "Program data:" lines that `program` itself logged (final review, FR-A5). The invoke stack is followed, so a line
+ * logged by any other program in the transaction (a venue, or anything a venue calls) never counts; logs that were cut
+ * short, or don't nest, give none. Without `program`, every line (for tests of the decoding alone).
+ */
+function ownData(logs, program) {
+  const stack = []; const out = [];
   for (const l of logs || []) {
-    const m = /^Program data: (.+)$/.exec(l);
-    if (!m) continue;
-    const b = Buffer.from(m[1], 'base64');
+    let m;
+    if ((m = /^Program (\w+) invoke \[\d+\]$/.exec(l))) stack.push(m[1]);
+    else if ((m = /^Program (\w+) (success|failed)/.exec(l))) { if (stack[stack.length - 1] !== m[1]) return []; stack.pop(); }
+    else if (/^Log truncated/.test(l)) return [];
+    else if ((m = /^Program data: (.+)$/.exec(l)) && (!program || stack[stack.length - 1] === program)) out.push(m[1]);
+  }
+  return out;
+}
+
+/** The program's BudgetBought and BudgetSold events in a transaction's logs (only the program's own, given `program`). */
+function budgetEvents(logs, program = null) {
+  const out = [];
+  for (const data of ownData(logs, program)) {
+    const b = Buffer.from(data, 'base64');
     const key = at => b58(b.subarray(at, at + 32));
     if (b.length >= 8 + 128 + 40 && b.subarray(0, 8).equals(DISC.budgetBought)) {
       out.push({ type: 'bought', budget: key(8), owner: key(40), mint: key(72), position: key(104), amountIn: b.readBigUInt64LE(136), paid: b.readBigUInt64LE(144), fee: b.readBigUInt64LE(152), delivered: b.readBigUInt64LE(160), supply: b.readBigUInt64LE(168) });
@@ -308,13 +397,11 @@ function budgetEvents(logs) {
   return out;
 }
 
-/** The program's Filled events in a transaction's logs ("Program data: <base64>"). */
-function filledEvents(logs) {
+/** The program's Filled events in a transaction's logs ("Program data: <base64>"; only the program's own, given `program`). */
+function filledEvents(logs, program = null) {
   const out = [];
-  for (const l of logs || []) {
-    const m = /^Program data: (.+)$/.exec(l);
-    if (!m) continue;
-    const b = Buffer.from(m[1], 'base64');
+  for (const data of ownData(logs, program)) {
+    const b = Buffer.from(data, 'base64');
     if (b.length < 8 + 64 + 32 || !b.subarray(0, 8).equals(DISC.filled)) continue;
     out.push({ order: b58(b.subarray(8, 40)), owner: b58(b.subarray(40, 72)), amountIn: b.readBigUInt64LE(72), fee: b.readBigUInt64LE(80), delivered: b.readBigUInt64LE(88), minimum: b.readBigUInt64LE(96) });
   }
@@ -327,9 +414,9 @@ const minimumFor = (minAmountOut, part, amountIn) => (BigInt(minAmountOut) * Big
 const feeOf = (amount, bps = 100n) => BigInt(amount) * BigInt(bps) / 10000n;
 
 module.exports = {
-  P, WSOL, TOKEN_PROGRAMS, ORDER_SPACE, BUDGET_SPACE, POSITION_SPACE, DISC,
+  P, WSOL, TOKEN_PROGRAMS, ORDER_SPACE, BUDGET_SPACE, POSITION_SPACE, DISC, NO_CHECKER, MAX_CHECK_TTL,
   delegateOf, transitOf, orderOf, budgetOf, holdOf, positionOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
   placeOrder, cancelOrder, fill, approveChecked, revoke, createAtaIdempotent, initVolume, cuLimit, cuPrice, syncNative, closeAccount, transfer,
-  placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition,
-  decodeOrder, filledEvents, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
+  placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition, dexBuy, dexSell, checkMessage, checkInstruction,
+  decodeOrder, filledEvents, ownData, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
 };

@@ -1,6 +1,6 @@
 {
   "about": "Slither findings on RektBull's own contracts that were reviewed and accepted, each with the reason. scripts/slither.mjs fails CI on any Medium or High finding not listed here. A finding is matched by its detector, file and function (or variable). Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
-  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes; 2026-11-29 for RektBullMemeBudgets",
+  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes; 2026-11-29 for RektBullMemeBudgets; 2026-12-03 for RektBullDexBudgets",
   "accepted": [
     {
       "check": "arbitrary-send-erc20", "file": "contracts/RektBullMemeRouter.sol", "where": "RektBullMemeRouter.fill",
@@ -133,6 +133,54 @@
     {
       "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._v2Swap",
       "reason": "getReserves()'s third value is the pool's last-update timestamp, not needed for the swap's arithmetic."
+    },
+    {
+      "check": "arbitrary-send-erc20", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.buy",
+      "reason": "The quote asset is pulled only from b.owner, the address that opened the budget with its own transaction (openBudget sets owner = msg.sender), only by that budget's executor, with the budget's checker's signature for this budget, coin and pool, and only within its per-trade, period, count and total limits. dexBudgets.test.js: no buy without the checker's signature; a stranger can't buy at all."
+    },
+    {
+      "check": "arbitrary-send-eth", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets._swap",
+      "reason": "Native coin goes only to the venue's v4 PoolManager (fixed at deployment), as settle() for exactly what the swap owes (never more than the wrapped native this trade unwrapped), and to WRAPPED (immutable) to wrap what's left; the wrapped coin stays here for buy or sell to measure and pay to the owner or fee wallet."
+    },
+    {
+      "check": "reentrancy-balance", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.buy",
+      "reason": "Every external entry point that moves funds is nonReentrant; the swap callbacks answer only _activePool (the pool this contract found from a factory fixed at deployment and is swapping in), and receive() only WRAPPED or that PoolManager. The coin may be any token the budget's checker signed for, so its code is untrusted: the balances read around the swap measure what reached the owner's hold and what was used of the quote asset (a trusted asset fixed at deployment); a coin that lies about balances can only make a buy pass that the checker approved, within the budget's limits (the most a user can lose is the budget, docs/BUDGET_ORDERS.md)."
+    },
+    {
+      "check": "reentrancy-balance", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.sell",
+      "reason": "As for buy: nonReentrant, callbacks only from the pool in use, factories and quote assets fixed at deployment. The balances measure what left the hold and the quote asset the sale brought (a trusted asset); the exit floor and minimum are checked on what reached the owner, measured on the owner's own balance."
+    },
+    {
+      "check": "reentrancy-eth", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.buy",
+      "reason": "Native coin moves only to the venue's v4 PoolManager (settle, for the swap's own debt) and the wrapped native contract; buy is nonReentrant and its state (totalUsed, the rolling period's mark, the position) is checked before and written after one swap whose effect is measured by balances, all in one transaction that reverts as a whole."
+    },
+    {
+      "check": "reentrancy-eth", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.sell",
+      "reason": "As for buy: nonReentrant; native coin only from the PoolManager's take, wrapped at once; the position is updated after the floor check on what reached the owner, in one transaction."
+    },
+    {
+      "check": "incorrect-equality", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.buy",
+      "reason": "The equalities are intended: delivered == 0 refuses a buy that delivered nothing; the pulled amount must equal amountIn exactly (the quote assets, the wrapped native coin and USDC/USDT, don't tax transfers); budgetId == 0 marks a fresh position (ids start at 1)."
+    },
+    {
+      "check": "incorrect-equality", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.sell",
+      "reason": "The equalities are intended: sold == p.amount closes the position when all of it was sold; sold == 0 refuses a sale that sold nothing; budgetId == 0 means no position."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets._checked",
+      "reason": "tryRecover's third value is the error's argument, not needed: the error kind and the signer are both checked."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.openBudget",
+      "reason": "The clone's address is holdOf(msg.sender), computed before creating it and emitted; CREATE2 makes it that address or reverts."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets._swap",
+      "reason": "A v3 pool's swap() returns its two deltas and unlock() the callback's empty return: what the swap used and delivered is measured by balances afterwards, and the callback pays only what the pool asks, at most the input given."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.unlockCallback",
+      "reason": "settle() returns what was paid; the debt is the swap's own delta, paid in full just before it, and the PoolManager itself refuses to end the unlock with a debt left."
     }
   ]
 }

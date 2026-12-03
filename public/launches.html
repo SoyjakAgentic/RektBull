@@ -107,6 +107,44 @@
       <details class="small"><summary>What it checked and bought lately</summary><div class="tablewrap"><table class="rank"><thead><tr><th>Coin</th><th>Checked</th><th>Result</th><th class="num">Market cap at graduation</th></tr></thead><tbody id="eb-recent"></tbody></table></div></details>
     </section>
 
+    <section class="card" id="dex-budgets">
+      <h2>Automatic copies on any DEX <span class="tag">Ethereum, Arbitrum, Base, BNB Chain</span></h2>
+      <p class="small">A copy budget in RektBull's DEX Budgets contract buys what the wallets you follow buy in ordinary DEX pools (Uniswap, SushiSwap, PancakeSwap, Camelot, Aerodrome), in the pool the wallet itself used, and sells when it sells. <strong>It only buys coins that passed RektBull's checks</strong>, and only at most your limit over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract.</p>
+      <p id="db-off" class="msg warn" hidden></p>
+      <div id="db-mine" class="stack" hidden></div>
+      <div id="db-form" hidden>
+        <h3>Your copy budget</h3>
+        <div class="row">
+          <label>Chain<select id="db-chain"><option value="base">Base</option><option value="ethereum">Ethereum</option><option value="arbitrum">Arbitrum</option><option value="bsc">BNB Chain</option></select></label>
+          <label>In<select id="db-quote"></select></label>
+          <label>Each buy<input id="db-buy" type="number" min="0" step="any"></label>
+          <label>At most a day<input id="db-day" type="number" min="0" step="any"></label>
+          <label>Buys a day<input id="db-buys" type="number" min="1" max="32" step="1"></label>
+          <label>In all<input id="db-total" type="number" min="0" step="any"></label>
+          <label>For (days)<input id="db-days" type="number" min="1" max="30" step="1"></label>
+          <label>Never above a market cap of<input id="db-ceiling" type="number" min="0" step="any"></label>
+        </div>
+        <h3>Copy settings</h3>
+        <div class="row">
+          <label>At most over the wallet's price (%)<input id="db-slip" type="number" min="0" max="100" step="1"></label>
+          <label>Pools at least this deep<input id="db-pool" type="number" min="0" step="any"></label>
+          <label>At most price impact (%)<input id="db-impact" type="number" min="0.01" max="20" step="0.5"></label>
+        </div>
+        <p id="db-note" class="small muted"></p>
+        <h3>Exits</h3>
+        <div class="row">
+          <label>Sell at (× what it cost)<input id="db-tp" type="number" min="1.01" step="0.1"></label>
+          <label>Or after (hours; blank for no limit)<input id="db-hold" type="number" min="0.1" step="1"></label>
+          <label>Never sell for less than: down (%)<select id="db-loss"><option value="50">50% (recommended)</option><option value="30">30%</option><option value="70">70%</option><option value="100">Any price</option></select></label>
+        </div>
+        <p id="db-worst" class="notice small" role="note"></p>
+        <p class="notice small" role="note">Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull's keys (the executor's and the checks service's) could spend your budget, within its limits, in pools they set up. The most you can lose is still your budget.</p>
+        <p class="small muted">The contract enforces your limits even if RektBull were hacked: the amounts, the ceiling, only pools the exchanges' own factories record for the coin, the pool depth and price impact above, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale below your floor. You can withdraw any coin to your wallet, and cancel the budget, at any time.</p>
+        <div class="row"><button class="btn primary" id="db-place" type="button">Review and open the budget</button></div>
+      </div>
+      <p id="db-msg" class="msg"></p>
+    </section>
+
     <section class="card" id="picks-card">
       <h2>AI picks <span class="tag">Free</span></h2>
       <p id="p-about" class="small"></p>
@@ -165,13 +203,15 @@
     <section class="card" id="top-card">
       <div class="chart-head">
         <h2 id="top-title">Top wallets on pump.fun</h2>
-        <span class="row small" role="group" aria-label="Chain"><button class="link" data-chain="solana" aria-pressed="true">Solana</button> · <button class="link" data-chain="bsc" aria-pressed="false">BNB Chain</button></span>
-        <span class="row small" role="group" aria-label="Window"><button class="link" data-window="7d" aria-pressed="true">7 days</button> · <button class="link" data-window="30d" aria-pressed="false">30 days</button></span>
+        <span class="row small" role="group" aria-label="Chain"><button class="link" data-chain="solana" aria-pressed="true">Solana</button> · <button class="link" data-chain="bsc" aria-pressed="false">BNB Chain</button> · <button class="link" data-chain="all" aria-pressed="false">All venues</button></span>
+        <span class="row small" role="group" aria-label="Window"><button class="link" data-window="24h" aria-pressed="false">24 hours</button> · <button class="link" data-window="7d" aria-pressed="true">7 days</button> · <button class="link" data-window="30d" aria-pressed="false">30 days</button> · <button class="link" data-window="90d" aria-pressed="false">90 days</button></span>
+        <span class="row small" role="group" aria-label="Ranked by" id="top-sorts"><button class="link" data-sort="copy" aria-pressed="true">What a copier made</button> · <button class="link" data-sort="profit" aria-pressed="false">The wallet's own profit</button></span>
       </div>
-      <p class="small muted">Wallets ranked by the profit they took on pump.fun's bonding curves (Solana) or four.meme's (BNB Chain): what they got back from selling, less what it cost, after fees. Found by stated rules from every trade on the chain, not picked by anyone. Follow one to get an alert within seconds of its next trade. Past profit says nothing sure about the next trade, and some wallets trade to be copied.</p>
-      <div class="tablewrap"><table class="rank">
-        <thead><tr><th>#</th><th>Wallet</th><th class="num">Realised</th><th class="num">Return</th><th class="num">Coins (won)</th><th class="num">Best coin</th><th>Last active</th><th></th></tr></thead>
-        <tbody id="top-list"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
+      <p class="small muted">Wallets ranked by what copying them would have made on pump.fun's bonding curves (Solana) or four.meme's (BNB Chain): the same money, bought and sold a few seconds after each of their trades, at the price then, after fees. Found by stated rules from every trade on the chain, not picked by anyone. Follow one to get an alert within seconds of its next trade. Past profit says nothing sure about the next trade, and some wallets trade to be copied.</p>
+      <p class="small" id="top-note" hidden></p>
+      <div class="tablewrap"><table class="rank wide">
+        <thead><tr><th>#</th><th>Wallet</th><th class="num">A copier made</th><th class="num">It made</th><th class="num" id="top-count-h">Coins (won)</th><th class="num">Profit factor</th><th class="num">Average hold</th><th class="num" id="top-best-h">Best coin</th><th>Last active</th><th></th></tr></thead>
+        <tbody id="top-list"><tr><td colspan="10" class="muted">Loading…</td></tr></tbody>
       </table></div>
       <details class="small"><summary>The rules</summary><ul id="top-rules"></ul></details>
       <p id="top-src" class="source"></p>
@@ -208,6 +248,7 @@
   <script src="/launches.js"></script>
   <script src="/sniper.js"></script>
   <script src="/evm-budgets.js"></script>
+  <script src="/dex-budgets.js"></script>
   <script src="/memes.js"></script>
   <script src="/follow.js"></script>
   <script src="/top-wallets.js"></script>

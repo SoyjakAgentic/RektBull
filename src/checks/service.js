@@ -1,0 +1,227 @@
+/**
+ * The checks service (SERVICE_ROLE=checks): the second key on every DEX budget trade (docs/BUDGET_ORDERS.md, "Solana DEX
+ * pools and launchpads" and "DEX pools"). The trade service proposes a trade; this service checks it on its own, from
+ * the chain and its own sources, and signs only what passes. A stolen executor key alone can't buy a coin that didn't
+ * pass, or trade in a pool someone set up at a price of their own: the program and the contract refuse a trade without
+ * this signature.
+ *
+ * What it checks before signing, each naming its source (a check that can't run refuses):
+ *   - the budget (a buy) or the position (a sale) names this service's key as its checker (the chain);
+ *   - a buy: the coin passes RektBull's checks (the token check, the bundle and insider check, its mint), run here;
+ *   - the pool is the venue's, between the coin and wrapped SOL (a launchpad's: the coin's own curve), its wrapped-SOL
+ *     vault is in the swap, and a DEX pool holds at least the budget's depth (the chain, as the program reads it);
+ *   - Solana: the least out is no more than CHECKS_MAX_PRICE_GAP_BPS under its own quote, Jupiter's best price for the
+ *     same trade (the program can't measure price impact on these venues, so this signature vouches for it);
+ *   - EVM: the pool is the one the contract finds for the coin on that venue (the contract checks depth and impact);
+ *   - what it signs is good for CHECKS_TTL_SECONDS, and on Solana only once (the budget's spend so far, or the
+ *     position's coins, read here from the chain).
+ * Every decision, signed or refused, is recorded (check_decisions), and every signature in key_signatures.
+ */
+const { ethers } = require('ethers');
+const env = require('../config/env');
+const db = require('../config/db');
+const logger = require('../config/logger');
+const keys = require('./keys');
+const op = require('../trade/solanaOrderProgram');
+const dex = require('../trade/solanaDex');
+
+class CheckRefused extends Error {
+  constructor(message, checks = []) { super(message); this.checks = checks; this.status = 422; }
+}
+
+const big = (x, what) => {
+  if (!/^\d{1,30}$/.test(String(x ?? ''))) throw new CheckRefused(`${what} isn't a whole number`);
+  return BigInt(x);
+};
+
+async function record(d) {
+  if (!env.databaseUrl) return;
+  await db.query(
+    `INSERT INTO check_decisions (chain, side, target, coin, venue, pool, amount, min_out, verdict, reason, checks, deadline) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [d.chain, d.side, d.target, d.coin, d.venue, d.pool, d.amount ?? null, d.minOut ?? null, d.verdict, d.reason || null, JSON.stringify(d.checks || []), d.deadline ?? null],
+  ).catch(err => logger.warn('checks: a decision wasn\'t recorded', { error: err.message }));
+}
+
+/** The coin's checks (the sniper's, each naming its source), run here: { passed, checks, reason }. */
+async function coinChecks(chain, coin) {
+  if (chain === 'solana') return require('../trade/sniper').checkCoin(coin);
+  const checks = [];
+  const risk = await require('../services/dueDiligence').quickCheck({ chain, token: coin }).catch(err => ({ incomplete: err.message }));
+  if (risk.incomplete) {
+    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' });
+    return { passed: false, checks, reason: `The token check couldn't run (${risk.incomplete}).` };
+  }
+  const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
+  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
+  if (bad.length) return { passed: false, checks, reason: `The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.` };
+  const launch = await require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
+  checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
+  if (launch.risk !== 'ok') return { passed: false, checks, reason: launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.` };
+  return { passed: true, checks, reason: null };
+}
+
+/* ── Solana ── */
+
+/**
+ * One Solana trade proposed by the trade service: { side: 'buy'|'sell', target (the budget for a buy, the position for
+ * a sale), coin, pool, amount, minOut, swap: { programId, accounts: [{ pubkey }], data (base64) } }. Signs the
+ * program's check message, or throws CheckRefused. → { checker, signature (base64), message (base64), deadline, seq }.
+ */
+async function checkSolana(req, { now = () => Math.floor(Date.now() / 1000), orders = require('../trade/solanaOrders'), jupiter = require('../providers/jupiter'), coinCheck = coinChecks } = {}) {
+  const checks = [];
+  const side = req.side === 'sell' ? 'sell' : req.side === 'buy' ? 'buy' : null;
+  const d = { chain: 'solana', side: req.side, target: String(req.target || ''), coin: String(req.coin || ''), venue: String(req.swap?.programId || ''), pool: String(req.pool || '') };
+  try {
+    if (!side) throw new CheckRefused('side must be buy or sell');
+    const program = env.solanaOrdersProgramId;
+    if (!program) throw new CheckRefused('the order program isn\'t set up here (SOLANA_ORDERS_PROGRAM_ID)');
+    const amount = big(req.amount, 'amount'); const minOut = big(req.minOut, 'minOut');
+    d.amount = amount.toString(); d.minOut = minOut.toString();
+    if (amount <= 0n || minOut <= 0n) throw new CheckRefused('the amount and the least out must be above zero');
+    const data = Buffer.from(String(req.swap?.data || ''), 'base64');
+    const s = dex.swapOf(d.venue, data);
+    if (!s) throw new CheckRefused('it isn\'t one of the single-pool swaps of a venue budgets trade on');
+    const swapAccounts = (req.swap.accounts || []).map(a => String(a.pubkey || a.address || ''));
+    if (swapAccounts[s.poolIndex] !== d.pool) throw new CheckRefused('the swap isn\'t in the pool it names');
+    const me = await keys.solanaChecker();
+
+    const [targetAcct, poolAcct] = await orders.chain.accounts([d.target, d.pool]);
+    let seq; let minLiquidity = 0n;
+    if (side === 'buy') {
+      const b = targetAcct && targetAcct.owner === program ? op.decodeBudget(orders.chain.dataOf(targetAcct)) : null;
+      if (!b) throw new CheckRefused('the budget couldn\'t be read from the chain');
+      if (b.checker !== me.address) throw new CheckRefused('the budget doesn\'t name this service as its checker');
+      seq = b.totalUsed; minLiquidity = b.minLiquidity;
+      checks.push({ check: 'budget', ok: true, detail: 'names this service as its checker', source: 'Solana RPC (the budget)' });
+    } else {
+      const p = targetAcct && targetAcct.owner === program ? op.decodePosition(orders.chain.dataOf(targetAcct)) : null;
+      if (!p) throw new CheckRefused('the position couldn\'t be read from the chain');
+      if (p.checker !== me.address) throw new CheckRefused('the position doesn\'t name this service as its checker');
+      if (p.mint !== d.coin) throw new CheckRefused('the position holds another coin');
+      if (amount > p.amount) throw new CheckRefused('it sells more than the position holds');
+      seq = p.amount;
+      checks.push({ check: 'position', ok: true, detail: 'names this service as its checker', source: 'Solana RPC (the position)' });
+    }
+
+    // The pool, as the program reads it, and its wrapped-SOL vault among the swap's accounts.
+    const pool = poolAcct ? { owner: poolAcct.owner, data: orders.chain.dataOf(poolAcct) } : null;
+    const sides = dex.poolSides(s.venue, pool, d.coin);
+    if (sides.refused) throw new CheckRefused(`The pool: ${sides.refused}.`, checks);
+    if (!swapAccounts.includes(sides.wsolVault)) throw new CheckRefused('The pool\'s wrapped-SOL vault isn\'t in the swap.', checks);
+    const [vaultAcct] = await orders.chain.accounts([sides.wsolVault]);
+    const vault = vaultAcct && op.TOKEN_PROGRAMS.has(vaultAcct.owner) ? orders.tokenAccount(vaultAcct) : null;
+    if (!vault || vault.mint !== op.WSOL) throw new CheckRefused('The pool\'s quote vault isn\'t wrapped SOL.', checks);
+    if (!s.venue.curve && side === 'buy' && vault.amount < minLiquidity) {
+      throw new CheckRefused(`The pool holds ${Number(vault.amount) / 1e9} SOL, under the budget's depth of ${Number(minLiquidity) / 1e9} SOL.`, checks);
+    }
+    checks.push({ check: 'pool', ok: true, detail: `${s.venue.label}, ${Number(vault.amount) / 1e9} SOL deep`, source: 'Solana RPC (the pool and its vault)' });
+
+    if (side === 'buy') {
+      const r = await coinCheck('solana', d.coin);
+      checks.push(...r.checks);
+      if (!r.passed) throw new CheckRefused(r.reason, checks);
+    }
+
+    // The price: the least out against Jupiter's best price for the same trade, moments ago.
+    const swapIn = side === 'buy' ? require('../trade/solanaBudgetTx').buySwapAmount(amount) : amount;
+    const best = await jupiter.quote({ inputMint: side === 'buy' ? op.WSOL : d.coin, outputMint: side === 'buy' ? d.coin : op.WSOL, amount: swapIn }).catch(err => { throw new CheckRefused(`The price couldn't be checked: ${err.message}.`, checks); });
+    if (!best) throw new CheckRefused('Jupiter has no price for this trade, so it can\'t be checked.', checks);
+    // A sale's least out is what reaches the user, after RektBull's 1%.
+    const fair = side === 'buy' ? best : best - op.feeOf(best);
+    const floor = fair * BigInt(10_000 - env.checksMaxPriceGapBps) / 10_000n;
+    if (minOut < floor) throw new CheckRefused(`Its least out is more than ${env.checksMaxPriceGapBps / 100}% under Jupiter's price for the same trade (${minOut} against ${fair}).`, checks);
+    checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, Jupiter's price ${fair}`, source: 'Jupiter (quote)' });
+
+    const deadline = now() + env.checksTtlSeconds;
+    const message = op.checkMessage({ program, target: d.target, coin: d.coin, venue: d.venue, pool: d.pool, sell: side === 'sell', amount, minOut, seq, deadline });
+    const signature = await me.sign(message, `solana_check:${side}:${d.target}`);
+    await record({ ...d, verdict: 'signed', checks, deadline });
+    return { checker: me.address, signature: Buffer.from(signature).toString('base64'), message: message.toString('base64'), deadline, seq: seq.toString(), checks };
+  } catch (err) {
+    await record({ ...d, verdict: 'refused', reason: err.message, checks: err.checks || checks });
+    if (err instanceof CheckRefused) throw err;
+    throw Object.assign(new CheckRefused(`The checks couldn't run: ${err.message}`, checks), { status: 503 });
+  }
+}
+
+/* ── EVM (RektBullDexBudgets) ── */
+
+const DEX_BUDGETS_ABI = [
+  'function budgets(uint256) view returns (address owner, uint64 validUntil, uint16 maxLossBps, uint16 maxImpactBps, uint8 maxBuys, address executor, uint32 periodSecs, address checker, address quote, uint128 perTradeMax, uint128 periodMax, uint128 totalMax, uint128 totalUsed, uint128 minLiquidity, uint256 maxMcap)',
+  'function positions(address, address) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
+  'function poolOf(address token, address quote, (uint8 venue, uint24 fee, int24 tickSpacing, bool native) r) view returns (address)',
+];
+const { evmCheckDigest } = require('./evmCheck');
+
+// The checks service's own connection to each chain (its own RPC reads, never the trade service's).
+const evmProviders = new Map();
+const rpcEvmProvider = (chain, chainId) => {
+  if (!evmProviders.has(chain)) evmProviders.set(chain, new ethers.JsonRpcProvider(require('../providers/chains').rpcUrls(chain)[0], chainId, { staticNetwork: true }));
+  return evmProviders.get(chain);
+};
+let evmProviderFor = rpcEvmProvider;
+const evmProvider = (chain, chainId) => evmProviderFor(chain, chainId);
+
+/**
+ * One EVM trade: { chain, budgetId, token, route: { venue, fee, tickSpacing, native }, side, owner (a sale's: the
+ * position's owner) }. → { checker, signature, deadline }, or throws CheckRefused.
+ */
+async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks } = {}) {
+  const checks = [];
+  const side = req.side === 'sell' ? 'sell' : req.side === 'buy' ? 'buy' : null;
+  const chain = String(req.chain || '');
+  const d = { chain, side: req.side, target: String(req.budgetId ?? ''), coin: String(req.token || '').toLowerCase(), venue: String(req.route?.venue ?? ''), pool: null };
+  try {
+    if (!side) throw new CheckRefused('side must be buy or sell');
+    const params = require('../trade/dexBudgetParams').PARAMS[chain];
+    const contract = (env.dexBudgets || {})[chain];
+    if (!params || !ethers.isAddress(contract || '')) throw new CheckRefused(`DEX budgets aren't set up on ${chain} here (DEX_BUDGETS)`);
+    if (!ethers.isAddress(d.coin)) throw new CheckRefused('the token isn\'t an address');
+    const r = req.route || {};
+    const route = { venue: Number(r.venue), fee: Number(r.fee || 0), tickSpacing: Number(r.tickSpacing || 0), native: !!r.native };
+    if (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length) throw new CheckRefused('the route names no venue the contract has');
+    const budgetId = big(req.budgetId, 'budgetId');
+    const me = await keys.evmChecker(params.chainId);
+    const p = provider || evmProvider(chain, params.chainId);
+    const c = new ethers.Contract(contract, DEX_BUDGETS_ABI, p);
+    let quote;
+    if (side === 'buy') {
+      const b = await c.budgets(budgetId);
+      if (b.owner === ethers.ZeroAddress) throw new CheckRefused('no such budget');
+      if (b.checker.toLowerCase() !== me.address) throw new CheckRefused('the budget doesn\'t name this service as its checker');
+      quote = b.quote;
+    } else {
+      // A sale needs only its position: it still sells after the budget is cancelled.
+      if (!ethers.isAddress(String(req.owner || ''))) throw new CheckRefused('a sale names the position\'s owner');
+      const pos = await c.positions(String(req.owner), d.coin);
+      if (pos.amount === 0n) throw new CheckRefused('no position in this coin');
+      if (pos.budgetId !== budgetId) throw new CheckRefused('the position is another budget\'s');
+      if (pos.checker.toLowerCase() !== me.address) throw new CheckRefused('the position doesn\'t name this service as its checker');
+      quote = pos.quote;
+    }
+    checks.push({ check: side === 'buy' ? 'budget' : 'position', ok: true, detail: 'names this service as its checker', source: `${chain} RPC (the contract)` });
+    const pool = await c.poolOf(d.coin, quote, route);
+    d.pool = pool.toLowerCase();
+    if (pool === ethers.ZeroAddress) throw new CheckRefused(`${params.venues[route.venue - 1].name} has no pool for this coin and the budget's quote.`, checks);
+    checks.push({ check: 'pool', ok: true, detail: `${params.venues[route.venue - 1].name}, found from its factory (the contract checks its depth and the price impact)`, source: `${chain} RPC (the contract)` });
+    if (side === 'buy') {
+      const cc = await coinCheck(chain, d.coin);
+      checks.push(...cc.checks);
+      if (!cc.passed) throw new CheckRefused(cc.reason, checks);
+    }
+    const deadline = now() + env.checksTtlSeconds;
+    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', deadline });
+    const signature = await me.signDigest(digest, `dex_check:${chain}:${side}:${budgetId}`);
+    await record({ ...d, verdict: 'signed', checks, deadline });
+    return { checker: me.address, signature, deadline, checks };
+  } catch (err) {
+    await record({ ...d, verdict: 'refused', reason: err.message, checks: err.checks || checks });
+    if (err instanceof CheckRefused) throw err;
+    throw Object.assign(new CheckRefused(`The checks couldn't run: ${err.message}`, checks), { status: 503 });
+  }
+}
+
+module.exports = {
+  checkSolana, checkEvm, evmCheckDigest, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
+  _setEvmProvider: fn => { evmProviders.clear(); evmProviderFor = fn || rpcEvmProvider; },
+};
