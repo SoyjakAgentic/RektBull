@@ -40,7 +40,14 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   const usage = require('../src/providers/usage');
   await usage.track('coingecko', async () => 'ok');
   await assert.rejects(usage.track('coingecko', async () => { throw new Error('upstream 500 apikey=abc123'); }));
-  await new Promise(r => setTimeout(r, 100));
+  // Usage and job runs are written in the background: wait for the rows, not a fixed time (a slow runner took longer).
+  const until = async (sql, ok) => {
+    for (let i = 0; i < 100; i++) {
+      if (ok((await db.query(sql)).rows)) return;
+      await new Promise(r => setTimeout(r, 50));
+    }
+  };
+  await until(`SELECT calls, errors FROM provider_usage WHERE provider = 'coingecko'`, r => r[0]?.calls === 2 && r[0]?.errors === 1);
   const list = await call('GET', '/v1/admin/providers');
   assert.equal(list.status, 200);
   assert.ok(!list.text.includes(SECRET), 'a key is never sent');
@@ -96,7 +103,7 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   const jobs = require('../src/admin/jobs');
   await jobs.run('alerts', async () => {});
   await jobs.run('monitor', async () => { throw new Error('RPC down'); });
-  await new Promise(r => setTimeout(r, 100));
+  await until(`SELECT name FROM job_runs WHERE name IN ('alerts', 'monitor')`, r => r.length === 2);
   const health = (await call('GET', '/v1/admin/health')).body;
   assert.equal(health.jobs.find(j => j.name === 'alerts').state, 'ok');
   assert.equal(health.jobs.find(j => j.name === 'monitor').state, 'late', 'it never worked, so it is late');
