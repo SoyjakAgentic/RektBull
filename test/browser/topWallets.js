@@ -41,6 +41,15 @@ const trade = (user, m, isBuy, sol, at) => ({
     wr.onEvent(trade(EARLY, mint(100 + i), false, 4n * SOL, now + 120));
   }
   await wr.flush((now + 300) * 1000);
+  // Base's busiest DEX pools, in dollars: a trader making $40 on each of 6 coins, held 5 minutes.
+  const TRADER = '0x' + 'd3'.repeat(20);
+  const dexBase = wr.forChain('dex_base');
+  for (let i = 0; i < 6; i++) {
+    const coin = '0x' + String(i + 10).repeat(20);
+    dexBase.onEvent({ type: 'trade', mint: coin, user: TRADER, is_buy: true, timestamp: now, token_amount: 1000, sol_amount: 100e9, fee: 0, net: true });
+    dexBase.onEvent({ type: 'trade', mint: coin, user: TRADER, is_buy: false, timestamp: now + 300, token_amount: 1000, sol_amount: 140e9, fee: 0, net: true });
+  }
+  await dexBase.flush((now + 600) * 1000);
 
   const server = require('../../src/app').createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -78,6 +87,17 @@ const trade = (user, m, isBuy, sol, at) => ({
     await page.locator('#top-list button', { hasText: 'Follow' }).click();
     assert.equal(await page.inputValue('#f-address'), STEADY);
     assert.match(await page.inputValue('#f-label'), /Top #1 on pump\.fun \(90d\)/);
+    // Base's DEX pools: in dollars, from GeckoTerminal's trades.
+    await page.click('#top-card [data-chain="dex_base"]');
+    await page.locator('#top-title', { hasText: 'Base\'s busiest DEX pools' }).waitFor();
+    await page.click('#top-card [data-window="7d"]');
+    await page.waitForFunction(() => /d3d3/.test(document.querySelector('#top-list tr')?.textContent || ''));
+    assert.match(await rows.nth(0).textContent(), /\$240/);
+    assert.doesNotMatch(await rows.nth(0).textContent(), /about \$/);
+    assert.match(await rows.nth(0).textContent(), /5 min/);
+    assert.match(await page.textContent('#top-src'), /GeckoTerminal/);
+    await rows.nth(0).locator('button', { hasText: 'Follow' }).click();
+    assert.match(await page.inputValue('#f-label'), /^Top #1 on Base DEX \(7d\)$/);
     // All venues: in dollars, by own profit (early first), the venue named, no copier order to choose.
     await page.click('#top-card [data-chain="all"]');
     await page.locator('#top-title', { hasText: 'every venue' }).waitFor();
@@ -87,6 +107,7 @@ const trade = (user, m, isBuy, sol, at) => ({
     assert.match(await rows.nth(0).textContent(), /\$/);
     assert.equal(await page.isHidden('#top-sorts'), true);
     assert.match(await page.textContent('#top-note'), /in US dollars/);
+    assert.match(await page.textContent('#top-list'), /Base DEX/);
     await page.locator('#top-list tr', { hasText: 'Steady…1111' }).locator('button', { hasText: 'Follow' }).click();
     assert.equal(await page.inputValue('#f-address'), STEADY);
     assert.match(await page.inputValue('#f-label'), /on pump\.fun/);

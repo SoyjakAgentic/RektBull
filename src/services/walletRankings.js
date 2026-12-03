@@ -65,6 +65,14 @@ const CHAINS = {
     source: 'Every buy and sell on pump.fun\'s bonding curves, and on PumpSwap once a coin moves there, read from the chain as it confirms them (Yellowstone gRPC); SOL\'s price from DefiLlama' },
   bsc: { unit: 'BNB', min_first_buy: 0.01 * LAMPORTS, priceId: 'coingecko:binancecoin', explorer: 'https://bscscan.com/address/', venue: 'four.meme',
     source: 'Every buy and sell on four.meme\'s bonding curves (BNB-quoted coins), read from TokenManager2\'s TokenPurchase and TokenSale events as BNB Chain pushes them (WebSocket), within a daily budget; BNB\'s price from DefiLlama' },
+  // The busiest DEX pools (services/dexRankings.js): amounts in US dollars, "lamports" here being a billionth of a dollar.
+  ...Object.fromEntries([['base', 'Base', 'https://basescan.org/address/'], ['bsc', 'BNB Chain', 'https://bscscan.com/address/'], ['solana', 'Solana', 'https://solscan.io/account/']]
+    .map(([c, name, explorer]) => [`dex_${c}`, {
+      unit: 'USD', usd: true, min_first_buy: 20 * LAMPORTS, priceId: null, explorer, venue: `${name}'s busiest DEX pools`,
+      profit_line: 'Profit: dollars a wallet got back from selling a coin, less what that part cost, at each trade\'s dollar value (the pool\'s fee is in the price).',
+      seen_line: `Only trades RektBull read: the busiest DEX pools on ${name} by dollar volume (not ETH, BNB, SOL, Bitcoin or stablecoins themselves${c === 'solana' ? ', and not PumpSwap, which pump.fun\'s board covers' : ''}), as many as the free data plan allows, each read often enough to see all its trades. A coin bought elsewhere, or before RektBull read its pool, isn\'t counted; a pool that drops out of the busiest has its open positions counted as sold at their last price.`,
+      source: `Every trade in ${name}'s busiest DEX pools, with the wallet that sent it, read from GeckoTerminal's free API (pool trades) every few minutes`,
+    }])),
 };
 const RULES = {
   min_first_buy_lamports: 0.05 * LAMPORTS, // Solana's; each chain's is CHAINS[chain].min_first_buy
@@ -360,11 +368,19 @@ async function flush(now = Date.now()) {
   return days.length;
 }
 
-return { onEvent, flush, prune, reset, pools, poolSummary, _state: () => ({ positions, hours, trades, creates, creators, amm, settling, pending, prices }) };
+/** Coins RektBull stops following (a DEX pool no longer among the busiest): their open positions, marked at the last price. */
+function drop(mints, ms = Date.now()) {
+  if (!mints.size) return 0;
+  let n = 0;
+  for (const [k, p] of [...positions]) if (mints.has(k.slice(k.indexOf(':') + 1))) { mark(k, p, ms); n += 1; }
+  return n;
+}
+
+return { onEvent, flush, prune, reset, pools, poolSummary, drop, _state: () => ({ positions, hours, trades, creates, creators, amm, settling, pending, prices }) };
 }
 
 const rankers = { solana: createRanker('solana') };
-/** A chain's ranker ('solana' or 'bsc'), made the first time it's asked for. */
+/** A venue's ranker ('solana', 'bsc', or a DEX board: 'dex_base', 'dex_bsc', 'dex_solana'), made the first time it's asked for. */
 const forChain = chain => {
   if (!CHAINS[chain]) throw new Error(`no wallet rankings for ${chain}`);
   return rankers[chain] || (rankers[chain] = createRanker(chain));
@@ -411,13 +427,13 @@ async function top(windowName = '7d', chain = 'solana', sortName = 'copy') {
   // "Consistent": on the 7-, 30- and 90-day boards at once.
   const longer = await Promise.all(['7d', '30d', '90d'].map(x => board(chain, x, sort)));
   const on = longer.map(b => new Set(b.map(r => r.wallet)));
-  const unitUsd = await require('../providers/prices').usdPrice(C.priceId).catch(() => null);
+  const unitUsd = C.usd ? 1 : await require('../providers/prices').usdPrice(C.priceId).catch(() => null);
   const { rows: [since] } = await db.query(`SELECT min(day) AS first FROM wallet_pnl_daily WHERE chain = $1`, [chain]);
   return {
     chain, unit: C.unit, venue: C.venue, window: w, days: WINDOWS[w], hours: w === '24h' ? 24 : undefined, sort, counted_since: since?.first || null,
     sol_usd: chain === 'solana' ? unitUsd : undefined, unit_usd: unitUsd,
     // without its stream nothing is counted
-    stream: chain === 'solana' ? require('../providers/yellowstone').configured() : require('../trade/memeStream').rankingsOn(),
+    stream: C.usd ? require('./dexRankings').on() : chain === 'solana' ? require('../providers/yellowstone').configured() : require('../trade/memeStream').rankingsOn(),
     rules: describe(chain),
     source: C.source,
     wallets: rows.map((r, i) => {
@@ -447,13 +463,13 @@ function describe(chain = 'solana') {
   const C = CHAINS[chain] || CHAINS.solana;
   const m = RULES.min_coins;
   return [
-    chain === 'bsc'
+    C.profit_line || (chain === 'bsc'
       ? 'Profit: BNB a wallet got back from selling a coin, less what that part cost, after four.meme\'s fee.'
-      : 'Profit: SOL a wallet got back from selling a coin, less what that part cost, after pump.fun\'s and the creator\'s fees.',
+      : 'Profit: SOL a wallet got back from selling a coin, less what that part cost, after pump.fun\'s and the creator\'s fees.'),
     `What a copier would have made: the same money, bought and sold ${RULES.copy_delay_s} seconds after each of the wallet's trades, at the coin's price then (its last trade by then, which may be the wallet's own), with the same fees. Ranked by it unless you choose the wallet's own profit: a wallet that wins by being first, leaving copiers a worse price, ranks low.`,
-    chain === 'bsc'
+    C.seen_line || (chain === 'bsc'
       ? 'Only trades RektBull saw: positions bought on four.meme\'s bonding curves (coins priced in BNB), and their sales there. A coin bought before RektBull watched, or sold after it moved to PancakeSwap, isn\'t counted; on a busy day the stream\'s daily budget can run out, and trades after it aren\'t counted either.'
-      : 'Only trades RektBull saw: positions bought on pump.fun\'s bonding curves, and their sales there or, once the coin moves, on PumpSwap. A coin bought before RektBull watched, or bought first on PumpSwap, isn\'t counted.',
+      : 'Only trades RektBull saw: positions bought on pump.fun\'s bonding curves, and their sales there or, once the coin moves, on PumpSwap. A coin bought before RektBull watched, or bought first on PumpSwap, isn\'t counted.'),
     `A coin counts once ${Math.round(RULES.closed_share * 100)}% of what was bought is sold. One still held after ${RULES.open_days} days (or that RektBull stops following) is counted as sold at the last price RektBull saw for it, nothing if it saw none: a wallet that never sells its losers doesn't look like a winner.`,
     `Left out: a coin's creator trading it; positions that started under ${C.min_first_buy / LAMPORTS} ${C.unit}; buys within ${RULES.snipe_seconds} seconds of a coin's creation (snipes, shown apart).`,
     `Ranked: a profit, and at least ${m['24h']} coins closed in the last 24 hours, ${m['7d']} in 7 days, ${m['30d']} in 30 days or ${m['90d']} in 90 days. Left out: wallets with over ${RULES.bot_trades_per_day} trades in a day (bots), more snipes than counted coins, or an average hold under ${RULES.min_hold_s} seconds (too fast to copy).`,
