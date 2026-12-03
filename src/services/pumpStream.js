@@ -206,7 +206,7 @@ function snapshot(now = Date.now(), s = st) {
  * frees the lock), one standby takes over. A holder that loses its connection stops streaming at once, so
  * two never stream together. With no database (local development), there's no lock.
  */
-const LOCK_ID = 727020; // pg advisory lock: one pump.fun stream at a time (src/hyperliquid/auto.js: 727002; src/trade/autonomous.js: 727001)
+const LOCK_ID = 727030; // pg advisory lock: one pump.fun stream at a time, held while streaming (each lock's number is its own: test/advisoryLocks.test.js)
 let STANDBY_MS = 30000;
 const HEARTBEAT_MS = 15000;
 

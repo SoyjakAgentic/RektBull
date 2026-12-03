@@ -752,7 +752,8 @@ router.put('/v1/wallet-tracker/wallets/:id/auto-copy', requireAuth, trackerCall(
 router.get('/v1/wallet-tracker/top', async (req, res) => {
   if (!env.databaseUrl) return res.status(503).json({ error: 'unavailable', message: 'The ranking needs the database.' });
   const chain = String(req.query.chain || 'solana');
-  if (!['solana', 'bsc', 'all'].includes(chain)) return res.status(400).json({ error: 'bad_chain', message: 'chain must be solana, bsc or all.' });
+  const venues = [...Object.keys(require('../services/walletRankings').CHAINS), 'all'];
+  if (!venues.includes(chain)) return res.status(400).json({ error: 'bad_chain', message: `chain must be one of: ${venues.join(', ')}.` });
   const wr = require('../services/walletRankings');
   const windowName = String(req.query.window || '7d');
   const sort = String(req.query.sort || 'copy');
