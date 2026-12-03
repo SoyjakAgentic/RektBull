@@ -2,8 +2,8 @@
  * A stand-in chain for the DEX budget service's tests (test/dexBudgets.test.js): an RPC provider that answers as the
  * DEX Budgets contract and the tokens would, with balances, approvals, budgets, positions, the pools its venues'
  * factories record (poolOf), receipts, and what was sent. Like the contract, a buy or a sale is refused without the
- * budget's (or position's) checker's EIP-712 signature for exactly that budget, coin, route and side, before its
- * deadline. A buy simulated returns what it would deliver at the coin's price; a sale simulated with an impossible
+ * budget's (or position's) checker's EIP-712 signature for exactly that trade (budget, coin, route, side, amount, least
+ * out, and the budget's totalUsed or the position's amount), before its deadline, used once. A buy simulated returns what it would deliver at the coin's price; a sale simulated with an impossible
  * minimum reverts with BelowMinimum or BelowFloor. The contract itself is tested in contracts/test/dexBudgets*.test.js;
  * this is only the service's view of it.
  */
@@ -30,10 +30,11 @@ function standIn(chain = 'base') {
   const emptyBudget = [ethers.ZeroAddress, 0n, 0, 0, 0, ethers.ZeroAddress, 0, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0n, 0n, 0n, 0n, 0n];
   const emptyPos = [0n, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n, 0n];
   s.holdOf = owner => ethers.getAddress('0x' + ethers.keccak256(ethers.toUtf8Bytes(`dexhold:${owner.toLowerCase()}`)).slice(-40)).toLowerCase();
-  const signedBy = (id, token, r, sell, deadline, sig, checker) => {
+  s.usedChecks = new Set();
+  const signedBy = (id, token, r, sell, amount, minOut, seq, deadline, sig, checker) => {
     if (BigInt(deadline) < BigInt(Math.floor(Date.now() / 1000))) return false;
-    const digest = evmCheckDigest({ chainId: params.PARAMS[chain].chainId, contract: CONTRACT, budgetId: BigInt(id), token, route: { venue: Number(r[0]), fee: Number(r[1]), tickSpacing: Number(r[2]), native: r[3] }, sell, deadline: BigInt(deadline) });
-    try { return ethers.recoverAddress(digest, sig).toLowerCase() === checker.toLowerCase(); } catch { return false; }
+    const digest = evmCheckDigest({ chainId: params.PARAMS[chain].chainId, contract: CONTRACT, budgetId: BigInt(id), token, route: { venue: Number(r[0]), fee: Number(r[1]), tickSpacing: Number(r[2]), native: r[3] }, sell, amount, minOut, seq, deadline: BigInt(deadline) });
+    try { return ethers.recoverAddress(digest, sig).toLowerCase() === checker.toLowerCase() && !s.usedChecks.has(digest) && digest; } catch { return false; }
   };
 
   const answer = async ({ from, to, data }) => {
@@ -60,7 +61,7 @@ function standIn(chain = 'base') {
           if (!b || b[0] === ethers.ZeroAddress) throw revert('BadBudget');
           if (from?.toLowerCase() !== b[5].toLowerCase()) throw revert('NotExecutor');
           if (amountIn > b[9]) throw revert('OverTrade');
-          if (!signedBy(id, token, r, false, deadline, sig, b[7])) throw revert('NotChecked');
+          if (!signedBy(id, token, r, false, amountIn, minOut, b[12], deadline, sig, b[7])) throw revert('NotChecked');
           if (!s.pools.get(routeKey(token, b[8], r))) throw revert('VenueNotAllowed');
           const delivered = (amountIn - amountIn / 100n) * (s.buyRate.get(token.toLowerCase()) ?? 0n);
           if (delivered < minOut) throw revert('BelowMinimum', [delivered, minOut]);
@@ -71,7 +72,7 @@ function standIn(chain = 'base') {
           const pos = s.positions.get(k(owner, token));
           if (!pos || pos[0] === 0n) throw revert('OverPosition');
           if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
-          if (!signedBy(pos[0], token, r, true, deadline, sig, pos[2])) throw revert('NotChecked');
+          if (!signedBy(pos[0], token, r, true, amount, minOut, pos[8], deadline, sig, pos[2])) throw revert('NotChecked');
           if (amount > pos[8]) throw revert('OverPosition');
           const gross = amount / (s.sellRate.get(token.toLowerCase()) ?? 1n);
           const delivered = gross - gross / 100n;

@@ -137,3 +137,60 @@ fn the_budget_services_own_transactions_run_against_the_program() {
     assert_eq!(8 + <rektbull_orders::Budget as anchor_lang::Space>::INIT_SPACE, 692, "solanaOrderProgram.js BUDGET_SPACE");
     assert_eq!(8 + <rektbull_orders::Position as anchor_lang::Space>::INIT_SPACE, 227, "solanaOrderProgram.js POSITION_SPACE");
 }
+
+/// The service's dex_buy, dex_sell and close_check (the fixture's `dex`, built by src/trade/solanaBudgetTx.js) are the
+/// program's own: every account in Anchor's order with Anchor's flags, and the arguments as Anchor encodes them,
+/// including the signature's once-only record at the SHA-256 of the signed message (Opus 5.5 audit, OS-2 and OS-3).
+#[test]
+fn the_services_dex_trades_and_record_closing_are_the_programs_layout() {
+    use anchor_lang::{InstructionData, ToAccountMetas};
+    use base64::Engine;
+    use rektbull_orders::{CHECK_SEED, DELEGATE_SEED, FEE_WALLET, HOLD_SEED, POSITION_SEED, TRANSIT_SEED};
+    use sha2::Digest;
+    let j: Value = serde_json::from_str(include_str!("budget_client.json")).unwrap();
+    let d = &j["dex"];
+    let b64 = |v: &Value| base64::engine::general_purpose::STANDARD.decode(v.as_str().unwrap()).unwrap();
+    let pda = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &rektbull_orders::ID).0;
+    let ata = |owner: &Pubkey, mint: &Pubkey| Pubkey::find_program_address(&[owner.as_ref(), spl_token::ID.as_ref(), mint.as_ref()], &anchor_spl::associated_token::ID).0;
+    let (user, exec, coin, venue) = (key(&j["user"]), key(&j["executor"]), key(&j["coin"]), key(&d["venue"]));
+    let (transit, hold) = (pda(&[TRANSIT_SEED, user.as_ref()]), pda(&[HOLD_SEED, user.as_ref()]));
+    let check: [u8; 32] = sha2::Sha256::digest(b64(&d["message"])).into();
+    let used = pda(&[CHECK_SEED, check.as_ref()]);
+    let deadline = d["deadline"].as_i64().unwrap();
+    let venue_data = b64(&d["venue_data"]);
+    // The service's instruction: the program's accounts first (the venue's follow), then its data.
+    let theirs = |ix: &Value, n: usize| -> (Vec<(Pubkey, bool, bool)>, Vec<u8>) {
+        assert_eq!(key(&ix["program"]), rektbull_orders::ID);
+        let accts = ix["accounts"].as_array().unwrap().iter().take(n).map(|m| (key(&m["address"]), m["writable"].as_bool().unwrap(), m["signer"].as_bool().unwrap())).collect();
+        (accts, b64(&ix["data"]))
+    };
+    let ours = |metas: Vec<anchor_lang::prelude::AccountMeta>| metas.into_iter().map(|m| (m.pubkey, m.is_writable, m.is_signer)).collect::<Vec<_>>();
+
+    let buy = rektbull_orders::accounts::BudgetBuy {
+        executor: exec, budget: key(&j["budget"]), owner: user, delegate: pda(&[DELEGATE_SEED]), transit, hold,
+        source: ata(&user, &WSOL_MINT), input_mint: WSOL_MINT, transit_in: ata(&transit, &WSOL_MINT), input_token_program: spl_token::ID,
+        output_mint: coin, transit_out: ata(&transit, &coin), hold_out: ata(&hold, &coin), output_token_program: spl_token::ID,
+        position: pda(&[POSITION_SEED, user.as_ref(), coin.as_ref()]), fee_wallet: FEE_WALLET, fee_in: Some(ata(&FEE_WALLET, &WSOL_MINT)), venue,
+        system_program: system_program::ID,
+    };
+    let metas = ours(rektbull_orders::accounts::DexBuy { buy, instructions: anchor_lang::solana_program::sysvar::instructions::ID, used, system_program: system_program::ID }.to_account_metas(None));
+    let (accts, data) = theirs(&d["buy"], metas.len());
+    assert_eq!(accts, metas, "dex_buy's accounts");
+    let amount_in = num(&d["buy"]["amount_in"]) as u64;
+    assert_eq!(data, rektbull_orders::instruction::DexBuy { amount_in, min_out: num(&d["buy"]["min_out"]) as u64, deadline, venue_data: venue_data.clone(), check }.data(), "dex_buy's arguments");
+
+    let sell = rektbull_orders::accounts::BudgetSell {
+        executor: exec, position: pda(&[POSITION_SEED, user.as_ref(), coin.as_ref()]), owner: user, hold, transit, mint: coin,
+        hold_in: ata(&hold, &coin), transit_in: ata(&transit, &coin), token_program: spl_token::ID, transit_wsol: Some(ata(&transit, &WSOL_MINT)), wsol_token_program: Some(spl_token::ID),
+        fee_wallet: FEE_WALLET, payer: exec, venue, system_program: system_program::ID,
+    };
+    let metas = ours(rektbull_orders::accounts::DexSell { sell, instructions: anchor_lang::solana_program::sysvar::instructions::ID, used, system_program: system_program::ID }.to_account_metas(None));
+    let (accts, data) = theirs(&d["sell"], metas.len());
+    assert_eq!(accts, metas, "dex_sell's accounts");
+    assert_eq!(data, rektbull_orders::instruction::DexSell { amount: num(&d["sell"]["amount"]) as u64, min_out: num(&d["sell"]["min_out"]) as u64, deadline, venue_data, check }.data(), "dex_sell's arguments");
+
+    let metas = ours(rektbull_orders::accounts::CloseCheck { used, payer: exec }.to_account_metas(None));
+    let (accts, data) = theirs(&d["close"], usize::MAX);
+    assert_eq!(accts, metas, "close_check's accounts");
+    assert_eq!(data, rektbull_orders::instruction::CloseCheck {}.data(), "close_check's arguments");
+}

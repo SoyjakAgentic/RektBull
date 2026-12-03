@@ -8,9 +8,9 @@
  *   1. the pool: the routes the contract can trade for the coin and the budget's quote asset, found from the venues'
  *      own factories through the contract (poolOf); the one the wallet itself swapped in, else the deepest;
  *   2. the checks: the coin's (the same as the checks service's own); then the checks service checks again on its
- *      own and signs this budget, coin, pool and side (never this service: it has no permission to sign with that key);
- *   3. the price: the buy simulated by the contract (it returns the coins it would deliver, after the pool's depth and
- *      price-impact checks), refused when that's over the budget's ceiling, or more than the budget's `max_slip_pct`
+ *      own and signs this exact trade: budget, coin, pool, side, amount and the least out it priced itself (never this service: it has no permission to sign with that key);
+ *   3. the price: the buy simulated by the contract, signed for a least out no trade meets (BelowMinimum says the coins
+ *      it would deliver, after the pool's depth, price-impact and ceiling checks), then signed for its real least out, refused when that's over the budget's ceiling, or more than the budget's `max_slip_pct`
  *      over what the copied wallet paid;
  *   4. sent, with the least out that simulation less SNIPER_SLIPPAGE_BPS.
  * Exits: the copied wallet selling, take-profit, a stop-loss above the floor, a time limit; valued from DexScreener's
@@ -190,12 +190,14 @@ const ERROR_TEXT = {
 };
 const errorText = e => (e ? ERROR_TEXT[e.name] || e.name : null);
 
+/** A buy simulated with an impossible minimum (a simulation's signature): { delivered } from BelowMinimum, or { error }. */
 async function simulateBuy(chain, contract, from, data) {
   try {
-    const raw = await provider(chain).call({ from, to: contract, data });
-    return { delivered: BigInt(B.decodeFunctionResult('buy', raw)[0]) };
+    await provider(chain).call({ from, to: contract, data });
+    return { error: 'the simulation didn\'t stop at its impossible minimum' };
   } catch (err) {
     const e = tx.budgetError(tx.revertData(err));
+    if (e?.name === 'BelowMinimum') return { delivered: BigInt(e.args[0]) };
     return { error: errorText(e) || (err.shortMessage || err.message || String(err)).slice(0, 200) };
   }
 }
@@ -212,7 +214,10 @@ async function simulateSale(chain, contract, from, data) {
   }
 }
 
-/** The checks service's signature for one trade: { signature, deadline } or { refused }. */
+/**
+ * The checks service's signature for one exact trade (its amount and least out, or `simulate: true` for pricing it by a
+ * simulation that can never fill; Opus 5.5 audit, OP-1): { signature, deadline } or { refused }.
+ */
 async function checked(req) {
   try {
     const r = await require('../checks/client').evm(req);
@@ -315,11 +320,13 @@ async function buyInto(b, m, contract, exec) {
     if ((held < minBuy || allowed < minBuy) && r.amount >= minBuy) await alertBudget(b, 'no_funds', 'high', `it has no ${q.symbol} left to buy with`, `A coin passed its checks, but your budget couldn't buy it: the ${q.symbol} it spends is gone from your wallet or its approval was revoked. Cancel the budget on the Launches page, or open a new one.`);
     return { budget: b.id, skipped: r.amount < minBuy ? 'the budget has no room left now' : `no ${q.symbol} approved` };
   }
-  // The checks service checks it again and signs this budget, coin, pool and side; then the contract's own price.
+  // The contract's own price, simulated with the checks service's signature for a least out no trade can meet; then
+  // the checks service checks the coin and prices the trade itself, and signs this exact buy at its least out.
   const route = routeOnly(m.route);
-  const c = await checked({ chain, budgetId: id.toString(), token: m.token, route, side: 'buy' });
-  if (c.refused) return { budget: b.id, skipped: c.refused };
-  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, 1n, c.deadline, c.signature));
+  const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString() };
+  const s0 = await checked({ ...req, simulate: true });
+  if (s0.refused) return { budget: b.id, skipped: s0.refused };
+  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature));
   if (sim.delivered === undefined) return { budget: b.id, skipped: `the contract refuses it: ${sim.error}` };
   if (sim.delivered === 0n || amount * supply > BigInt(ob.maxMcap) * sim.delivered) return { budget: b.id, skipped: 'its market cap is above the budget\'s ceiling' };
   // Not much over what the copied wallet paid (the budget's own setting): a copy that pays far more isn't a copy.
@@ -328,7 +335,10 @@ async function buyInto(b, m, contract, exec) {
     const over = (ours / m.usdPerCoin - 1) * 100;
     if (over > Number(b.max_slip_pct)) return { budget: b.id, skipped: `it would pay ${over.toFixed(1)}% over the copied wallet's price (the budget allows ${Number(b.max_slip_pct)}%)` };
   }
-  const minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+  let minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+  if (minOut <= 0n) minOut = 1n;
+  const c = await checked({ ...req, minOut: minOut.toString() });
+  if (c.refused) return { budget: b.id, skipped: c.refused };
   const { rows: [p] } = await db.query(
     `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
@@ -337,7 +347,7 @@ async function buyInto(b, m, contract, exec) {
        amount = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.amount ELSE 0 END,
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
     [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null]);
-  const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut > 0n ? minOut : 1n, c.deadline, c.signature),
+  const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut, c.deadline, c.signature),
     { budget_id: b.id, position_id: p.id, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy' });
   return { budget: b.id, sent: true, hash, amount: amount.toString() };
 }
@@ -484,9 +494,10 @@ async function exits(cfg) {
       const exec = await executor(p.chain);
       if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
       const route = routeOnly(p.route);
-      const c = await checked({ chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner });
-      if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
-      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, c.deadline, c.signature));
+      const req = { chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner, amount: amount.toString() };
+      const s0 = await checked({ ...req, simulate: true });
+      if (s0.refused) { await later(p, `a sale wasn't signed: ${s0.refused}`); continue; }
+      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature));
       if (sim.delivered === undefined) { await later(p, `a sale is refused by the contract: ${sim.error}`); continue; }
       const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
       const q = quoteBy(p.chain, p.quote);
@@ -496,9 +507,12 @@ async function exits(cfg) {
         continue;
       }
       const slipped = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
-      const minOut = slipped > floor ? slipped : floor;
+      let minOut = slipped > floor ? slipped : floor;
+      if (minOut <= 0n) minOut = 1n;
+      const c = await checked({ ...req, minOut: minOut.toString() });
+      if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
       await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason, sim.delivered.toString()]);
-      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut > 0n ? minOut : 1n, c.deadline, c.signature),
+      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature),
         { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, route, amount_in: amount, min_out: minOut, reason: why.reason }));
       if (hash) sold++;
     } catch (err) {

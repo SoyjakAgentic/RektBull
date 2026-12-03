@@ -292,8 +292,9 @@ impl World {
         let (transit_coin, transit_wsol) = (Pubkey::new_unique(), Pubkey::new_unique());
         Sell {
             position: position_of(&owner, &self.coin), owner, hold_in: self.hold_coin, transit_in: transit_coin, transit_wsol: Some(transit_wsol),
-            payer: key(&self.exec), venue: PUMP_AMM, amount, min_out: 1, venue_data: venue_data(AMM_SELL, 0, amount, sol_out),
-            venue_accounts: vec![w(t), w(transit_coin), r(self.coin), w(self.vault_account(PUMP_AMM, self.coin)), w(self.vault_account(PUMP_AMM, WSOL_MINT)), r(WSOL_MINT), w(transit_wsol), r(v), r(TOKEN), r(TOKEN)],
+            payer: key(&self.exec), venue: PUMP_AMM, amount, min_out: 1, venue_data: venue_data(AMM_SELL, 0x80, amount, sol_out),
+            // PumpSwap's layout: the coin's canonical pool first, which budget_sell requires (Opus 5.5 audit, OS-1).
+            venue_accounts: vec![w(rektbull_orders::canonical_pool(&self.coin)), w(t), w(transit_coin), r(self.coin), w(self.vault_account(PUMP_AMM, self.coin)), w(self.vault_account(PUMP_AMM, WSOL_MINT)), r(WSOL_MINT), w(transit_wsol), r(v), r(TOKEN), r(TOKEN)],
         }
     }
     /// The same on pump.fun's curve, which pays native SOL to transit.
@@ -812,7 +813,7 @@ fn only_the_positions_executor_sells_and_the_sol_only_reaches_the_owner() {
     // An exchange paying the SOL anywhere but transit: nothing reaches the owner, refused.
     let thief_wsol = wd.token_account(WSOL_MINT, Pubkey::new_unique(), 0);
     let mut x = wd.amm_sell(1_000_000_000_000, SOL / 5);
-    x.venue_accounts[6] = w(thief_wsol);
+    x.venue_accounts[7] = w(thief_wsol); // transit's wrapped-SOL account (after the pool)
     fails(wd.sell(&x), "BelowLimit");
     assert_eq!(wd.balance(thief_wsol), 0);
     // Coins from another account than the hold's: refused.
