@@ -4,7 +4,8 @@
  *   worker - the deposit watcher, the risk monitor and housekeeping
  *   trade  - the trade service: confirms trades, runs exits, and sends
  *            automatic trades; the only role allowed to sign with RektBull's KMS key
- *   all    - all three (local development)
+ *   checks - the checks service: checks and signs DEX budget trades with its own key (src/checks/)
+ *   all    - all of them (local development)
  */
 const env = require('./config/env');
 const logger = require('./config/logger');
@@ -96,6 +97,10 @@ async function main() {
     require('./trade/sniper').listen().catch(err => logger.warn('sniper: not listening; the trade tick fires migrations instead', { error: err.message }));
     require('./trade/memeBudgets').listen().catch(err => logger.warn('meme budgets: not listening; the trade tick fires copies instead', { error: err.message }));
     logger.info('trade service started');
+  }
+  if (role === 'checks') {
+    // The checks service: the second key on DEX budget trades (src/checks/). Its own small app, its own service account.
+    require('./routes/checks').app().listen(env.port, () => logger.info(`checks service listening on ${env.port}`));
   }
   if (role === 'worker' || role === 'trade') {
     // Cloud Run needs something listening on PORT even for a background service.

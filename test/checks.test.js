@@ -1,0 +1,229 @@
+/**
+ * The checks service (src/checks/, docs/BUDGET_ORDERS.md): the second key on DEX budget trades. On a stand-in chain
+ * with a real Raydium CPMM pool account from mainnet: it signs the program's exact check message for a trade that
+ * passes, with its own key (never the executor's); it refuses a budget or position that doesn't name it, a pool of
+ * another coin, a vault that isn't the pool's or isn't in the swap, a thin pool, a coin that fails its checks, a least
+ * out too far under Jupiter's price, a trade Jupiter has no price for, a sale of more than the position holds. On EVM
+ * it signs the contract's EIP-712 check for the pool the contract finds, and a sale after its budget is gone. Its
+ * route answers only the trade service, and the trade service reaches it in-process only when one process runs all.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const k = require('@solana/kit');
+const { ethers } = require('ethers');
+
+const env = require('../src/config/env');
+const op = require('../src/trade/solanaOrderProgram');
+const ex = require('../src/trade/solanaExecutor');
+const keys = require('../src/checks/keys');
+const service = require('../src/checks/service');
+const solanaOrders = require('../src/trade/solanaOrders');
+const { encode: b58 } = require('../src/lib/base58');
+
+const PROGRAM = 'CYiK4necGUc4CZZmGM9CALRAurATaE1qR3dc6UJoUAsZ';
+const SOL = 1_000_000_000n;
+const pools = require('../solana/programs/rektbull-orders/tests/dex_pools.json');
+const key = a => Buffer.from(k.getAddressEncoder().encode(k.address(a)));
+const u64 = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const i64 = n => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(n)); return b; };
+const addr = () => b58(crypto.randomBytes(32));
+const acct = (owner, data) => ({ owner, data: [Buffer.from(data).toString('base64'), 'base64'] });
+
+function budgetData({ owner, executor, checker, totalUsed = 0n, minLiquidity = 0n }) {
+  return Buffer.concat([op.DISC.budget, key(owner), key(executor), u64(SOL), u64(SOL), i64(86400), Buffer.from([5]), u64(10n * SOL), u64(totalUsed), u64(1000n * SOL),
+    i64(2_000_000_000), Buffer.from([0x88, 0x13]), Buffer.alloc(512), u64(1), Buffer.from([255]), key(checker), u64(minLiquidity)]);
+}
+function positionData({ owner, budget, executor, mint, checker, amount }) {
+  return Buffer.concat([op.DISC.position, key(owner), key(budget), key(executor), key(executor), key(mint), Buffer.from([0x88, 0x13]), u64(SOL / 10n), u64(amount), i64(1), Buffer.from([254]), key(checker)]);
+}
+function tokenAccountData(mint, owner, amount) {
+  const b = Buffer.alloc(165); key(mint).copy(b, 0); key(owner).copy(b, 32); b.writeBigUInt64LE(BigInt(amount), 64); b[108] = 1; return b;
+}
+
+function world() {
+  const p = pools.raydium_cpmm;
+  const user = addr(); const exec = ex.fromSeed(Buffer.alloc(32, 9)); const budget = addr(); const position = addr();
+  const checker = ex.fromSeed(Buffer.alloc(32, 11));
+  const store = new Map();
+  store.set(p.pool, acct(p.owner, Buffer.from(p.data, 'base64')));
+  store.set(p.wsol_vault, acct(op.P.token, tokenAccountData(op.WSOL, addr(), 50n * SOL)));
+  store.set(budget, acct(PROGRAM, budgetData({ owner: user, executor: exec.address, checker: checker.address, totalUsed: 3n * SOL, minLiquidity: 20n * SOL })));
+  store.set(position, acct(PROGRAM, positionData({ owner: user, budget, executor: exec.address, mint: p.coin, checker: checker.address, amount: 1_000_000n })));
+  const orders = { chain: { accounts: async list => list.map(a => store.get(a) || null), dataOf: solanaOrders.chain.dataOf }, tokenAccount: solanaOrders.tokenAccount };
+  // The swap's accounts: CPMM's, with the pool fourth and both vaults in it.
+  const data = Buffer.from(p.data, 'base64');
+  const vaultA = b58(data.subarray(72, 104)); const vaultB = b58(data.subarray(104, 136));
+  const swap = { programId: p.venue, data: Buffer.concat([Buffer.from(crypto.createHash('sha256').update('global:swap_base_input').digest().subarray(0, 8)), u64(SOL), u64(1)]).toString('base64'),
+    accounts: [addr(), addr(), addr(), p.pool, addr(), addr(), vaultA, vaultB].map(pubkey => ({ pubkey })) };
+  const quotes = { buy: 1_000_000n, sell: SOL / 5n };
+  const jupiter = { quote: async ({ inputMint }) => (inputMint === op.WSOL ? quotes.buy : quotes.sell) };
+  const passed = { n: 0, result: { passed: true, checks: [{ check: 'token_risk', ok: true, detail: 'fine', source: 'stand-in' }] } };
+  const coinCheck = async () => { passed.n++; return passed.result; };
+  return { p, user, exec, budget, position, checker, store, orders, swap, quotes, jupiter, passed, coinCheck };
+}
+
+test('the checks service signs a Solana trade that passes, with its own key, the program\'s exact message, once', async t => {
+  const saved = { ...env };
+  t.after(() => { Object.assign(env, saved); keys._reset(); });
+  const w = world();
+  Object.assign(env, { solanaOrdersProgramId: PROGRAM, solanaOrdersExecutor: w.exec.address, devSolanaCheckerKey: Buffer.alloc(32, 11).toString('hex'), kmsSolanaCheckerKeyVersion: '',
+    solanaBudgetsChecker: w.checker.address, nodeEnv: 'test', databaseUrl: '', checksMaxPriceGapBps: 2000, checksTtlSeconds: 120 });
+  keys._reset();
+  const rpc = require('../src/providers/rpc');
+  const orig = rpc.solanaRpc;
+  rpc.solanaRpc = async m => (m === 'getGenesisHash' ? 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' : null); // devnet's
+  t.after(() => { rpc.solanaRpc = orig; });
+  const deps = { orders: w.orders, jupiter: w.jupiter, coinCheck: w.coinCheck, now: () => 1_800_000_000 };
+
+  const buy = { side: 'buy', target: w.budget, coin: w.p.coin, pool: w.p.pool, amount: String(SOL / 10n), minOut: '900000', swap: w.swap };
+  const r = await service.checkSolana(buy, deps);
+  assert.equal(r.checker, w.checker.address);
+  assert.equal(r.deadline, 1_800_000_120);
+  assert.equal(r.seq, String(3n * SOL), 'a buy\'s sequence is the budget\'s spend so far, read from the chain');
+  const expected = op.checkMessage({ program: PROGRAM, target: w.budget, coin: w.p.coin, venue: w.p.venue, pool: w.p.pool, sell: false, amount: SOL / 10n, minOut: 900_000n, seq: 3n * SOL, deadline: 1_800_000_120 });
+  assert.deepEqual(Buffer.from(r.message, 'base64'), expected);
+  const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key(w.checker.address)]), format: 'der', type: 'spki' });
+  assert.ok(crypto.verify(null, expected, pub, Buffer.from(r.signature, 'base64')), 'the signature is the checker\'s, of exactly that message');
+  assert.equal(w.passed.n, 1, 'a buy runs the coin\'s checks here');
+  assert.ok(r.checks.some(c => c.check === 'price' && c.source === 'Jupiter (quote)'));
+  // The instruction the trade service puts just before dex_buy.
+  const ix = op.checkInstruction({ checker: r.checker, signature: Buffer.from(r.signature, 'base64'), message: expected });
+  assert.equal(ix.programAddress, op.P.ed25519);
+
+  // A sale: the position's coins are its sequence; no coin checks.
+  const sale = { side: 'sell', target: w.position, coin: w.p.coin, pool: w.p.pool, amount: '1000000', minOut: String(SOL / 6n), swap: w.swap };
+  const s = await service.checkSolana(sale, deps);
+  assert.equal(s.seq, '1000000');
+  assert.equal(w.passed.n, 1, 'a sale doesn\'t run the coin\'s checks');
+
+  const refused = async (req, re, d = deps) => assert.rejects(service.checkSolana(req, d), err => err instanceof service.CheckRefused && re.test(err.message));
+  // A budget that doesn't name it.
+  w.store.set(w.budget, acct(PROGRAM, budgetData({ owner: w.user, executor: w.exec.address, checker: addr() })));
+  await refused(buy, /doesn't name this service as its checker/);
+  w.store.set(w.budget, acct(PROGRAM, budgetData({ owner: w.user, executor: w.exec.address, checker: w.checker.address, minLiquidity: 20n * SOL })));
+  // Another program's account as the budget.
+  w.store.set(w.budget, { ...w.store.get(w.budget), owner: addr() });
+  await refused(buy, /budget couldn't be read/);
+  w.store.set(w.budget, acct(PROGRAM, budgetData({ owner: w.user, executor: w.exec.address, checker: w.checker.address, minLiquidity: 20n * SOL })));
+  // A pool of another coin.
+  await refused({ ...buy, coin: addr() }, /isn't a pool of this coin and wrapped SOL/);
+  // Its own copy of a CPMM pool, owned by someone else's program.
+  const real = w.store.get(w.p.pool);
+  w.store.set(w.p.pool, { ...real, owner: addr() });
+  await refused(buy, /isn't Raydium CPMM's/);
+  w.store.set(w.p.pool, real);
+  // The swap names another pool, or leaves out the wrapped-SOL vault.
+  await refused({ ...buy, pool: addr() }, /isn't in the pool it names/);
+  await refused({ ...buy, swap: { ...w.swap, accounts: w.swap.accounts.filter(a => a.pubkey !== w.p.wsol_vault) } }, /wrapped-SOL vault isn't in the swap/);
+  // Not one of the venue's single-pool swaps.
+  await refused({ ...buy, swap: { ...w.swap, data: Buffer.alloc(24).toString('base64') } }, /single-pool swaps/);
+  // A thin pool.
+  w.store.set(w.p.wsol_vault, acct(op.P.token, tokenAccountData(op.WSOL, addr(), 5n * SOL)));
+  await refused(buy, /holds 5 SOL, under the budget's depth of 20 SOL/);
+  w.store.set(w.p.wsol_vault, acct(op.P.token, tokenAccountData(op.WSOL, addr(), 50n * SOL)));
+  // A coin that fails its checks.
+  w.passed.result = { passed: false, checks: [{ check: 'token_risk', ok: false, detail: 'honeypot', source: 'stand-in' }], reason: 'The token check found a critical risk: honeypot.' };
+  await refused(buy, /critical risk: honeypot/);
+  w.passed.result = { passed: true, checks: [] };
+  // A least out too far under Jupiter's price (more than 20%), and no price at all.
+  await refused({ ...buy, minOut: '700000' }, /more than 20% under Jupiter's price/);
+  await refused(buy, /no price/, { ...deps, jupiter: { quote: async () => null } });
+  await refused({ ...sale, minOut: String(SOL / 10n) }, /more than 20% under Jupiter's price/);
+  // A sale of more than the position holds, or of another coin.
+  await refused({ ...sale, amount: '1000001' }, /more than the position holds/);
+  await refused({ ...sale, coin: addr() }, /another coin/);
+  // Never the executor's key.
+  Object.assign(env, { solanaOrdersExecutor: w.checker.address }); keys._reset();
+  await assert.rejects(service.checkSolana(buy, deps), /checker key is the executor's/);
+  Object.assign(env, { solanaOrdersExecutor: w.exec.address, solanaBudgetsChecker: addr() }); keys._reset();
+  await assert.rejects(service.checkSolana(buy, deps), /SOLANA_BUDGETS_CHECKER says/);
+  // A dev key never on mainnet, or in production.
+  Object.assign(env, { solanaBudgetsChecker: '' }); keys._reset();
+  rpc.solanaRpc = async () => ex.MAINNET_GENESIS;
+  await assert.rejects(service.checkSolana(buy, deps), /may only sign off mainnet/);
+  Object.assign(env, { nodeEnv: 'production' }); keys._reset();
+  await assert.rejects(service.checkSolana(buy, deps), /refused in production/);
+});
+
+test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the contract\'s own pool, and a sale after its budget is gone', async t => {
+  const saved = { ...env };
+  t.after(() => { Object.assign(env, saved); keys._reset(); });
+  const contract = ethers.Wallet.createRandom().address;
+  const checker = new ethers.Wallet('0x' + '11'.repeat(32));
+  Object.assign(env, { dexBudgets: { base: contract }, devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', dexBudgetsChecker: checker.address.toLowerCase(),
+    nodeEnv: 'test', databaseUrl: '', memeBudgetsExecutor: '', memeOrdersExecutor: '', sessionKeyAddress: '', checksTtlSeconds: 120 });
+  keys._reset();
+  const iface = new ethers.Interface(service.DEX_BUDGETS_ABI);
+  const token = ethers.Wallet.createRandom().address.toLowerCase(); const owner = ethers.Wallet.createRandom().address; const weth = '0x4200000000000000000000000000000000000006';
+  const pool = ethers.Wallet.createRandom().address;
+  const state = { budgetChecker: checker.address, budgetOwner: owner, posChecker: checker.address, posAmount: 5n, posBudget: 7n, pool };
+  const provider = {
+    call: async tx => {
+      const p = iface.parseTransaction({ data: tx.data });
+      if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [state.budgetOwner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, state.budgetChecker, weth, 1, 1, 1, 0, 0, 1]);
+      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [state.posBudget, ethers.ZeroAddress, state.posChecker, 1, 5000, weth, 2_000_000_000, 1, state.posAmount]);
+      return iface.encodeFunctionResult('poolOf', [state.pool]);
+    },
+  };
+  // Tests run on Base's chain id; a dev key is only for test networks.
+  const params = require('../src/trade/dexBudgetParams').PARAMS;
+  const chainId = params.base.chainId;
+  params.base.chainId = 84532;
+  t.after(() => { params.base.chainId = chainId; });
+  const passed = { result: { passed: true, checks: [] } };
+  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result };
+  const route = { venue: 2, fee: 3000, tickSpacing: 0, native: false };
+  const r = await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps);
+  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, deadline: 1_800_000_120 });
+  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the checker signed the contract\'s Check for this budget, coin, pool and side');
+  assert.equal(r.deadline, 1_800_000_120);
+  const s = await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps);
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, deadline: 1_800_000_120 }), s.signature), checker.address);
+  // A sale works with the budget gone: only the position is read.
+  state.budgetOwner = ethers.ZeroAddress;
+  await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps);
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /no such budget/);
+  state.budgetOwner = owner;
+  // Refused: no pool on that venue, a budget or position naming another checker, another budget's position, a coin that fails.
+  state.pool = ethers.ZeroAddress;
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /has no pool for this coin/);
+  state.pool = pool;
+  state.budgetChecker = owner;
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /doesn't name this service/);
+  state.posBudget = 8n;
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps), /another budget's/);
+  state.budgetChecker = checker.address;
+  passed.result = { passed: false, checks: [], reason: 'The token check found a high risk: owner can mint.' };
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /owner can mint/);
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route: { ...route, venue: 99 }, side: 'buy' }, deps), /no venue the contract has/);
+  // Never an executor's key, and a dev key only on a test network.
+  Object.assign(env, { memeBudgetsExecutor: checker.address.toLowerCase() }); keys._reset();
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /an executor's/);
+  Object.assign(env, { memeBudgetsExecutor: '' }); keys._reset();
+  params.base.chainId = 8453;
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /only sign on test networks/);
+});
+
+test('the checks route answers only the trade service, and the trade service reaches it in-process only when one process runs all', async t => {
+  const saved = { ...env };
+  t.after(() => Object.assign(env, saved));
+  const { caller } = require('../src/routes/checks');
+  const jwt = require('jsonwebtoken');
+  const run = (auth) => new Promise(resolve => {
+    const res = { status: code => ({ json: body => resolve({ code, body }) }) };
+    caller({ get: () => auth }, res, () => resolve({ code: 'next' }));
+  });
+  Object.assign(env, { checksCaller: '', nodeEnv: 'production' });
+  assert.equal((await run('')).code, 503, 'in production, no CHECKS_CALLER answers no one');
+  Object.assign(env, { checksCaller: 'trade@rektbull.iam.gserviceaccount.com' });
+  assert.equal((await run('')).code, 403);
+  assert.equal((await run(`Bearer ${jwt.sign({ email: 'web@rektbull.iam.gserviceaccount.com', email_verified: true }, 'x')}`)).code, 403);
+  assert.equal((await run(`Bearer ${jwt.sign({ email: 'trade@rektbull.iam.gserviceaccount.com', email_verified: true }, 'x')}`)).code, 'next');
+
+  const client = require('../src/checks/client');
+  Object.assign(env, { checksServiceUrl: '', serviceRole: 'trade' });
+  await assert.rejects(client.solana({}), client.ChecksUnavailable, 'the trade service never signs checks itself');
+  Object.assign(env, { serviceRole: 'all', solanaOrdersProgramId: '' });
+  await assert.rejects(client.solana({ side: 'buy' }), err => err.refused === true && /order program isn't set up/.test(err.message));
+});

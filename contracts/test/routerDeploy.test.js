@@ -72,7 +72,9 @@ describe('Base mainnet deployment', function () {
       // (the current price may also be older than that, so "feed USDC / USD" can fail with it)
       ['a price age no longer than the heartbeat', p => { p.tokens[0].maxAge = 86400; }, ['heartbeat USDC / USD'], ['feed USDC / USD']],
       ['a price age far longer than the heartbeat', p => { p.tokens[1].maxAge = 86400; }, ['heartbeat ETH / USD']],
-      ['a heartbeat the feed does not keep', p => { p.tokens[2].feed.heartbeat = 300; p.tokens[2].maxAge = 450; }, ['heartbeat cbBTC / USD'], ['feed cbBTC / USD']],
+      // A heartbeat no feed keeps: Base's blocks are 2 seconds apart, so no gap between rounds is under 2 seconds. (A
+      // 5-minute heartbeat was used before, but cbBTC / USD updates that often when bitcoin moves, so it sometimes held.)
+      ['a heartbeat the feed does not keep', p => { p.tokens[2].feed.heartbeat = 1; p.tokens[2].maxAge = 2; }, ['heartbeat cbBTC / USD'], ['feed cbBTC / USD']],
       ['a fee above what the router allows', p => { p.feeBps = 150; }, ['fee']],
       ['the wrong chain', p => { p.chainId = 1; }, ['chain']],
       ['a venue with no code', p => { p.venues[0].address = ethers.Wallet.createRandom().address; }, ['venue 0x AllowanceHolder']],

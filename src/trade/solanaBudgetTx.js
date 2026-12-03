@@ -113,7 +113,42 @@ async function sellInstructions({ program, executor, owner, token, tokenProgram,
   return { instructions, transit, hold, position, transitCoin, transitWsol, holdCoin };
 }
 
+/**
+ * A budget's buy on a DEX pool or launchpad (dex_buy; docs/BUDGET_ORDERS.md "Solana DEX pools"): the same accounts as
+ * buyInstructions, and just before the buy, Solana's Ed25519 program checking the checker's signature of this exact
+ * trade (`check`: { checker, signature, message, deadline }, from the checks service).
+ */
+async function dexBuyInstructions({ check, ...a }) {
+  const built = await buyInstructions({ ...a, unwrapIn: false });
+  built.instructions.pop(); // the budget_buy, replaced by the checked dex_buy
+  const [transitWsol, transitCoin, holdCoin, feeIn] = [built.transitWsol, built.transitCoin, built.holdCoin, built.feeIn];
+  built.instructions.push(
+    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message: Buffer.from(check.message, 'base64') }),
+    op.dexBuy({
+      program: a.program, executor: a.executor, budget: a.budget, owner: a.owner, delegate: built.delegate, transit: built.transit, hold: built.hold, source: built.source,
+      transitIn: transitWsol, outputMint: a.token, transitOut: transitCoin, holdOut: holdCoin, outputTokenProgram: a.tokenProgram, position: built.position,
+      feeWallet: a.feeWallet, feeIn, venue: a.swap.programId, amountIn: a.amountIn, minOut: a.minOut, deadline: check.deadline, venueData: dataOf(a.swap), venueAccounts: venueAccountsOf(a.swap),
+    }),
+  );
+  return built;
+}
+
+/** A position's sale on a DEX pool or launchpad (dex_sell), with the checker's instruction just before it. They pay wrapped SOL. */
+async function dexSellInstructions({ check, ...a }) {
+  const built = await sellInstructions({ ...a, wrappedOut: true });
+  built.instructions.pop(); // the budget_sell, replaced by the checked dex_sell
+  built.instructions.push(
+    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message: Buffer.from(check.message, 'base64') }),
+    op.dexSell({
+      program: a.program, executor: a.executor, position: built.position, owner: a.owner, hold: built.hold, transit: built.transit, mint: a.token, holdIn: built.holdCoin,
+      transitIn: built.transitCoin, tokenProgram: a.tokenProgram, transitWsol: built.transitWsol, feeWallet: a.feeWallet, payer: a.payer, venue: a.swap.programId,
+      amount: a.amount, minOut: a.minOut, deadline: check.deadline, venueData: dataOf(a.swap), venueAccounts: venueAccountsOf(a.swap),
+    }),
+  );
+  return built;
+}
+
 /** How much of a buy's SOL goes to the exchange: what's left after room for the 1%, which the program takes from what it didn't use. */
 const buySwapAmount = amountIn => BigInt(amountIn) * 9900n / 10000n;
 
-module.exports = { placeInstructions, cancelInstructions, withdrawInstructions, buyInstructions, sellInstructions, buySwapAmount };
+module.exports = { placeInstructions, cancelInstructions, withdrawInstructions, buyInstructions, sellInstructions, dexBuyInstructions, dexSellInstructions, buySwapAmount };
