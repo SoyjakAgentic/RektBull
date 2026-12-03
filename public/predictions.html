@@ -126,6 +126,11 @@
       <div class="tablewrap"><table class="rank"><thead><tr><th>When</th><th>Trader</th><th>Trade</th><th class="num">Price</th><th class="num">Size</th><th></th></tr></thead><tbody id="copy-signals"></tbody></table></div>
       <div id="copy-plan" class="plan" hidden></div>
       <div class="tablewrap" id="copy-orders-wrap" hidden><h3>Automatic copies</h3><table class="rank"><thead><tr><th>When</th><th>Trade</th><th class="num">Limit</th><th class="num">Filled</th><th>Status</th></tr></thead><tbody id="copy-orders"></tbody></table></div>
+      <h3>Top traders, ranked by RektBull</h3>
+      <div class="row small" role="group" aria-label="Window"><button class="link" data-pm-window="24h" aria-pressed="false">24 hours</button> · <button class="link" data-pm-window="7d" aria-pressed="true">7 days</button> · <button class="link" data-pm-window="30d" aria-pressed="false">30 days</button> · <button class="link" data-pm-window="90d" aria-pressed="false">90 days</button></div>
+      <div class="tablewrap"><table class="rank"><thead><tr><th class="num">#</th><th>Trader</th><th class="num">Profit (return)</th><th class="num">Markets (won)</th><th class="num">Profit factor</th><th class="num">Held at a loss</th><th class="num">Best market</th><th></th></tr></thead><tbody id="pm-ranks"></tbody></table></div>
+      <p id="pm-ranks-note" class="small muted"></p>
+      <details class="small"><summary>The rules</summary><ul id="pm-ranks-rules"></ul></details>
       <h3>Polymarket's leaderboard</h3>
       <div class="row small"><label class="inline">Over <select id="cp-period"><option value="day">a day</option><option value="week" selected>a week</option><option value="month">a month</option><option value="all">all time</option></select></label></div>
       <div class="tablewrap"><table class="rank"><thead><tr><th class="num">#</th><th>Trader</th><th class="num">Profit</th><th></th></tr></thead><tbody id="copy-leaders"></tbody></table></div>

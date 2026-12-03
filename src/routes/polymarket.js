@@ -142,6 +142,13 @@ const autoRegion = req => async s => {
 };
 /** Polymarket's own leaderboard (public). */
 router.get('/v1/polymarket/copy/leaders', copyRead(async (req, res) => res.json(await copy.leaders({ period: req.query.period || 'week' }))));
+/** RektBull's own boards of Polymarket traders (public; polymarket/rankings.js): 24h, 7d, 30d or 90d. */
+router.get('/v1/polymarket/rankings', read(async (req, res) => {
+  const rankings = require('../polymarket/rankings');
+  const w = req.query.window === undefined ? '7d' : String(req.query.window);
+  if (!rankings.WINDOWS[w]) return res.status(400).json({ error: 'bad_window', message: `window is one of ${Object.keys(rankings.WINDOWS).join(', ')}` });
+  res.json(await rankings.board(w));
+}));
 /** One trader's results and latest trades (public). */
 router.get('/v1/polymarket/copy/traders/:address', copyRead(async (req, res) => res.json(await copy.trader(req.params.address))));
 router.get('/v1/polymarket/copy', requireAuth, copyRead(async (req, res) => res.json(await copy.overview(req.account))));

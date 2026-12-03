@@ -46,6 +46,7 @@ async function main() {
     require('./services/pumpStream').start().catch(err => logger.warn('pump.fun stream did not start', { error: err.message }));
     job('hl_entries', 5 * 60 * 1000, () => require('./hyperliquid/entries').tick()); // entry rules once an hour, and their scoring (off until switched on)
     job('hl_markets', 5 * 60 * 1000, () => require('./hyperliquid/protect').snapshot()); // Hyperliquid's deep markets, for the open-interest alerts
+    job('polymarket_rankings', 30 * 60 * 1000, () => require('./polymarket/rankings').tick()); // RektBull's boards of Polymarket traders, every 6 hours
     job('polymarket_auto', 15 * 60 * 1000, () => require('./polymarket/auto').tick()); // ends automated-trading keys past their stop date
     // DAO votes opening or closing for watched wallets (Safety Pro), hourly.
     job('governance_alerts', 60 * 60 * 1000, () => require('./services/governance').alertTick());

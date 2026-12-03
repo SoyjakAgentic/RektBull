@@ -277,6 +277,40 @@ not onchain, and the page says so; the most a user can lose is what's in their P
 **Stopping** a follow is never blocked; what copying bought stays in the wallet. The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
+## Top traders, ranked by RektBull
+
+Part of the wallet rankings plan (the owner's messages of 3 December 2026). Code: `src/polymarket/rankings.js`, GET
+`/v1/polymarket/rankings?window=24h|7d|30d|90d` (public; an unknown window gets a 400), the "Top traders, ranked by
+RektBull" table in the copy card. It sits above Polymarket's own leaderboard, which ranks by marked holdings and so
+counts what's still open at today's price.
+
+**Who is read.** The worker's `polymarket_rankings` job (every 30 minutes; a refresh every 6 hours, one worker at a
+time, only with `POLYMARKET_ENABLED`) takes the top 100 traders by profit on each of Polymarket's four boards (a day, a
+week, a month, all time) and every trader followed on RektBull, at most 400. For each it reads `/v2/positions` twice:
+CLOSED from 90 days ago and OPEN (which includes markets resolved but not yet redeemed), up to 4 pages of 500 each.
+Only the wallet asked for is counted. A trader whose positions can't be read is left out of that refresh, and the
+board says how many were.
+
+**The rules** (`score()`, shown on the page):
+
+- A market counts in a window when the trader sold out of it in the window (Polymarket's `realized_pnl`), or it
+  resolved in the window while they held it (its `total_pnl`, at the end of its end date, no later than now).
+- A losing position still held in an unresolved market counts its loss (`unrealized_pnl`) in every window; a winning
+  one counts only once sold or resolved. Holding losers doesn't hide them.
+- Ranked: a profit, and at least 3 markets in 24 hours, 5 in 7 days, 10 in 30 days, 20 in 90 days. Top 50 by profit.
+- Left out:
+  - over half the markets entered at 95¢ or more (farming near-certain outcomes);
+  - both outcomes held in over 30% of markets (market making).
+- Shown: profit and return, markets, win rate, profit factor (or "no losses"), the losses still held, the best market
+  and its share of the profit.
+- Badges: "Consistent" (on the 7-, 30- and 90-day boards at once) and "One big win" (one market made over half the
+  profit).
+- Not counted: combo positions. Not worked out: what a copier would have made, since RektBull doesn't follow every
+  trader's fills as they happen. The page says so.
+
+**What's kept.** `polymarket_rank_runs` and `polymarket_rank_rows` (migration `071_polymarket_rankings.sql`): only the
+latest refresh. Public facts about public traders, not about RektBull's users.
+
 ## What to check on the first real trade
 
 - **`POLY_ADDRESS` on L2 requests is the owner's own address.** The docs'
@@ -300,12 +334,16 @@ not onchain, and the page says so; the most a user can lose is what's in their P
 
 ## Tests
 
+- `test/polymarketRankings.test.js`: the windows (sold, resolved while held, losers held, winners held), each rule that
+  leaves a trader out, the badges, and a refresh end to end (Polymarket's boards and followed traders read, one that
+  can't be read left out, the boards replaced, the route).
 - `test/polymarketCopy.test.js`: following, reading a trader's trades into signals, one-tap copies with their
   price bounds, automatic copies (buys within the limits and the price limit, sales of only what copying bought, in
   proportion), the fee code, and the AI's entries planned by the worker and placed by the trade service.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.
+- `test/browser/polymarketRanks.js`: the top traders table in Chromium (both badges, the windows, Look, phone width).
 - `test/browser/predictions.js`: the page in Chromium. It covers credentials
   from a ClobAuth signature, an order signed by the wallet and sent from the
   browser with correct L2 headers, and checks the server never stored the

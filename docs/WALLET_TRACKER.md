@@ -285,6 +285,36 @@ Tests: `test/walletRankings.test.js` (the copier's prices, marked positions,
 the hold rule, a rebuy while a copier settles, the hourly and daily sums, each
 window's minimum, the badges, the sort, retention at 2 and 100 days).
 
+## All venues (built 3 December 2026)
+
+The top card's "All venues" (`GET /v1/wallet-tracker/top?chain=all&window=…`, `src/services/allVenues.js`) puts each
+venue's board in one list of 50, in US dollars, by the wallet's own profit:
+
+- pump.fun and four.meme at SOL's and BNB's price now;
+- Polymarket's board (docs/POLYMARKET.md, "Top traders, ranked by RektBull") in pUSD, when Polymarket is on.
+
+**How it ranks:**
+
+- By own profit, because what a copier would have made is worked out only on the meme venues. It's shown where there
+  is one.
+- Who is on it is each venue's own rules.
+- A wallet on two venues appears once for each.
+
+**When a venue is missing:** a venue whose board can't be read, or whose coin has no price now, is left out, and the
+card names it with why.
+
+**Buttons:** Follow (meme venues) fills in the follow form. Look (Polymarket) opens the trader on the Predictions page's
+copy card (`/predictions?copy=0x…`).
+
+**Base's launchpads aren't on it yet.**
+
+- **Virtuals' curve:** BondingV5 emits no event for a trade, and its curve is quiet. Checked onchain on 3 December
+  2026: 7 launches in 7 days, and the newest had no trade since. A board from it would stay empty.
+- **Clanker's coins and Virtuals' graduated coins:** they trade in Uniswap pools (v4 with Clanker's hook, and v2), and
+  will be ranked with the busiest DEX pools.
+
+Tests: `test/allVenues.test.js` and the All venues part of `test/browser/topWallets.js`.
+
 ## Top wallets on four.meme (BNB Chain, built 25 November 2026)
 
 The same rules on four.meme's bonding curves, chosen by the owner on

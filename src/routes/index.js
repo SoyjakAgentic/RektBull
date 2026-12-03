@@ -752,12 +752,14 @@ router.put('/v1/wallet-tracker/wallets/:id/auto-copy', requireAuth, trackerCall(
 router.get('/v1/wallet-tracker/top', async (req, res) => {
   if (!env.databaseUrl) return res.status(503).json({ error: 'unavailable', message: 'The ranking needs the database.' });
   const chain = String(req.query.chain || 'solana');
-  if (!['solana', 'bsc'].includes(chain)) return res.status(400).json({ error: 'bad_chain', message: 'chain must be solana or bsc.' });
+  if (!['solana', 'bsc', 'all'].includes(chain)) return res.status(400).json({ error: 'bad_chain', message: 'chain must be solana, bsc or all.' });
   const wr = require('../services/walletRankings');
   const windowName = String(req.query.window || '7d');
   const sort = String(req.query.sort || 'copy');
   if (!wr.WINDOWS[windowName]) return res.status(400).json({ error: 'bad_window', message: `window must be one of: ${Object.keys(wr.WINDOWS).join(', ')}.` });
   if (!wr.SORTS.includes(sort)) return res.status(400).json({ error: 'bad_sort', message: `sort must be one of: ${wr.SORTS.join(', ')}.` });
+  // All venues: every board in one list, in dollars, by the wallet's own profit (services/allVenues.js).
+  if (chain === 'all') return res.json(await require('../services/allVenues').board(windowName));
   res.json(await wr.top(windowName, chain, sort));
 });
 
