@@ -116,6 +116,56 @@ sniper's.
 Placing a copy budget also opens pump.fun's volume account for the user's order address (once, paid by them), since
 copies buy on the curve.
 
+## Copy buys on any venue (built 3 December 2026)
+
+A copy budget also copies a followed wallet's buys on Solana's DEX pools and launchpads, not only pump.fun and
+PumpSwap: Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, and Meteora DLMM, DAMM v2 and DBC. They go through
+the order program's `dex_buy` and `dex_sell` (docs/BUDGET_ORDERS.md, "Solana DEX pools and launchpads"), which need
+the budget's checker's signature of each trade.
+
+**How it copies a trade** without a client for each venue (`src/trade/solanaDex.js`):
+
+1. **The swap.** The stream (`solanaTracker.js`) hands over the wallet's whole transaction. `swapsIn` finds that
+   wallet's own swap of the coin, in one of these venues' single-pool swaps (never a router), and keeps it as a
+   template: the venue, the pool, the side, the accounts and the lookup tables it used. The signal (`copy_signals`)
+   records the venue, pool and template.
+2. **The buy.** The template's accounts are reused, with transit (the budget's trading address, which the program
+   signs for) in the wallet's place, and transit's coin and wrapped-SOL accounts in place of the wallet's. An optional
+   referrer or host-fee account is set to "none". The data is rewritten as an exact-in swap of the budget's amount,
+   with a least out of Jupiter's quote less `SNIPER_SLIPPAGE_BPS`. A template that names its trader anywhere else is
+   refused. Each venue's account places were checked on a real mainnet swap (`test/fixtures/solanaDexSwaps.json`).
+3. **The check.** The trade service sends the trade to the checks service (below), which checks it again on its own
+   and signs it, or refuses. Its Ed25519 instruction goes right before `dex_buy`. A refused copy is skipped with the
+   checks service's reason.
+4. **The sale.** A position keeps its venue and template. On AMM v4, CPMM, LaunchLab, DAMM v2 and DBC the buy's
+   template is turned around (`turned`). On CLMM, Whirlpools and DLMM, whose accounts depend on the direction, a
+   recent sale in the same pool is used instead (`recentSwap`, from the pool's own transactions, kept a minute). A
+   position on these venues is valued by Jupiter's quote for selling all of it. When there's no quote, it isn't
+   sold and says why.
+
+**The checks service** (`SERVICE_ROLE=checks`, `src/checks/`): a separate Cloud Run service with its own service
+account, the only one that may sign with the checker keys; only the trade service may call it. Before it signs, it
+reads and checks for itself:
+
+- that the budget (or position) names its key, and the sequence number, from the chain;
+- the coin's checks (`checkCoin`, the same checks as the sniper's, each naming its source);
+- the pool: owned by the venue, of the coin and wrapped SOL, its wrapped-SOL vault in the swap, and at least the
+  budget's `min_liquidity` deep (a DEX pool);
+- the price: the least out no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under its own Jupiter quote (for a sale,
+  after the 1% fee).
+
+The signature is good for `CHECKS_TTL_SECONDS` (two minutes). Each decision is kept in `check_decisions` and each
+signature in `key_signatures` before it's made. Its cache is memory only, so nothing the trade service writes reaches
+it through the cache. It shares one input with the trade service: launch data in the database (bundles and insiders).
+
+**The budget screen** names the checker and the pool depth (`min_pool_sol`, 20 SOL by default). Its disclosure says
+what the program enforces on these venues, and the worst case: "someone with both of RektBull's keys could spend your
+budget, within its limits, in pools they set up. The most you can lose is still your budget."
+
+**Not yet:** a copy budget placed before this needs placing again to name a checker (an old one keeps copying on
+pump.fun and PumpSwap). Jupiter's keyless plan allows about one quote a second; many copy budgets on one signal may
+need a Jupiter key (`JUPITER_API_KEY`, free), on both services.
+
 ## Snipe now (built 29 November 2026)
 
 "Snipe now" is a buy the user makes **from their own wallet, before RektBull's checks finish**. The owner approved

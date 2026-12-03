@@ -305,3 +305,7 @@ copy budget in RektBull's Meme Budgets contract (the Launches page's "BNB Chain 
 sees there is handed to the budget service (`memeBudgets.onFollowedBuy`), and each sale sells the copies
 (`memeBudgets.copySellSignal`). See [SNIPER.md](SNIPER.md), "BNB Chain and Base". It is off until that contract is
 audited and deployed.
+
+On Solana's DEX pools and launchpads (built 3 December 2026): a followed wallet's buy on Raydium, Orca or Meteora (or
+a LaunchLab or Meteora curve) is copied too, by reusing that wallet's own swap with the budget's accounts, and each
+trade is checked and signed by RektBull's checks service. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".

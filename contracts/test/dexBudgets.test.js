@@ -16,6 +16,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const P = require('../../src/trade/dexBudgetParams.js');
+const { evmCheckDigest } = require('../../src/checks/evmCheck.js');
 
 const E18 = 10n ** 18n;
 const DAY = 86400;
@@ -142,6 +143,13 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
     });
 
     it('no buy without the checker\'s signature for this budget, coin and pool, while it is good', async function () {
+      // The checks service signs this same digest (src/checks/evmCheck.js).
+      const [r0] = routes.map(([, r]) => r);
+      const d0 = await deadline();
+      for (const sell of [false, true]) {
+        assert.equal(evmCheckDigest({ chainId: (await ethers.provider.getNetwork()).chainId, contract: budgets.target, budgetId: 3n, token: spec.coin, route: r0, sell, deadline: d0 }),
+          await budgets.checkDigest(3n, spec.coin, r0, sell, d0), 'the checks service\'s digest is the contract\'s');
+      }
       if (!ethers || !routes.length) return;
       const id = await open();
       const [, r] = routes[0];

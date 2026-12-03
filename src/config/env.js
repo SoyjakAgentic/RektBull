@@ -14,7 +14,7 @@ function json(name, fallback) {
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: int(process.env.PORT, 8080),
-  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | all
+  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | all
   databaseUrl: process.env.DATABASE_URL || '',
 
   // Sign in with your wallet
@@ -130,6 +130,23 @@ const env = {
   sniperInsiderDropPct: Number(process.env.SNIPER_INSIDER_DROP_PCT || 10), // a launch-bundle group holding this much less: skipped
   sniperSlippageBps: int(process.env.SNIPER_SLIPPAGE_BPS, 1500), // a buy's minimum below the pool's price (PumpSwap's fees included)
   kmsSolanaExecutorKeyVersion: process.env.KMS_SOLANA_EXECUTOR_KEY_VERSION || '',
+  // The checks service (SERVICE_ROLE=checks, src/checks/, docs/BUDGET_ORDERS.md): the second key every DEX budget trade
+  // needs. Its keys are its own KMS keys (Ed25519 for Solana, secp256k1 for EVM), used only by that service, whose
+  // service account alone may sign with them; never the executor's. The addresses are what users' budgets name.
+  kmsSolanaCheckerKeyVersion: process.env.KMS_SOLANA_CHECKER_KEY_VERSION || '',
+  devSolanaCheckerKey: process.env.DEV_SOLANA_CHECKER_KEY || '', // devnet or a local validator only
+  solanaBudgetsChecker: (process.env.SOLANA_BUDGETS_CHECKER || '').trim(),
+  kmsCheckerKeyVersion: process.env.KMS_CHECKER_KEY_VERSION || '',
+  devCheckerKey: process.env.DEV_CHECKER_KEY || '', // test networks only
+  dexBudgetsChecker: (process.env.DEX_BUDGETS_CHECKER || '').trim().toLowerCase(),
+  // Where the trade service asks for a check (the checks service's private URL); unset when one process runs both.
+  checksServiceUrl: (process.env.CHECKS_SERVICE_URL || '').trim().replace(/\/+$/, ''),
+  // The trade service's service account: the only caller the checks service answers (Cloud Run checks the token).
+  checksCaller: (process.env.CHECKS_CALLER || '').trim().toLowerCase(),
+  // The least out a trade may ask for, below the checks service's own quote (Jupiter's best price), at most.
+  checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
+  // How long a check's signature is good for (the program and the contract allow at most 15 minutes).
+  checksTtlSeconds: int(process.env.CHECKS_TTL_SECONDS, 120),
   // Devnet or a local validator only, never mainnet or production: a throwaway seed instead of KMS.
   devSolanaExecutorKey: process.env.DEV_SOLANA_EXECUTOR_KEY || '',
   // Orders on BNB Chain and Base (src/trade/memeOrders.js, docs/MEME_ROUTER.md): limit buys, stop-losses,
@@ -147,6 +164,9 @@ const env = {
   memeBudgetsEnabled: process.env.MEME_BUDGETS_ENABLED === 'true',
   memeBudgets: (() => { try { return JSON.parse(process.env.MEME_BUDGETS || '{}'); } catch { return {}; } })(),
   memeBudgetsExecutor: (process.env.MEME_BUDGETS_EXECUTOR || '').trim().toLowerCase(),
+  // RektBullDexBudgets (docs/BUDGET_ORDERS.md, "DEX pools"): JSON, chain to contract ({"base":"0x…","ethereum":"0x…"}).
+  // Off until the contract is audited and deployed. Its executor is the meme budgets' (MEME_BUDGETS_EXECUTOR).
+  dexBudgets: (() => { try { return JSON.parse(process.env.DEX_BUDGETS || '{}'); } catch { return {}; } })(),
   kmsMemeBudgetExecutorKeyVersion: process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION || '',
   sniperMinPoolUsd: Number(process.env.SNIPER_MIN_POOL_USD || 3000), // a graduated coin's pool, in dollars of its quote asset, at least
   // Their triggers over WebSocket (src/trade/memeStream.js): the provider's WebSocket URL per chain. The key is in

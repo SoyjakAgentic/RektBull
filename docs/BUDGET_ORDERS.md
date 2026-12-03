@@ -619,6 +619,23 @@ vault missing or of another coin, a launchpad's quote that isn't wrapped SOL; a 
 a route or a non-swap instruction, PumpSwap through `dex_buy`, a DEX venue through `budget_buy`; the limits, the
 ceiling and the floor.
 
+## The checks service (built 3 December 2026)
+
+The second key on DEX trades lives in a service of its own, so a stolen trade-service key isn't enough:
+
+| | |
+|---|---|
+| Where | Cloud Run `rektbull-checks` (`SERVICE_ROLE=checks`; `src/checks/service.js`, `src/routes/checks.js`) |
+| Keys | `KMS_SOLANA_CHECKER_KEY_VERSION` (Ed25519, Solana) and `KMS_CHECKER_KEY_VERSION` (secp256k1, EVM), in KMS; only its service account `rektbull-checks` may sign with them. Their addresses are `SOLANA_BUDGETS_CHECKER` and `DEX_BUDGETS_CHECKER`, which users' budgets name. It refuses to start signing with a key that is the executor's (or another RektBull trading key) |
+| Callers | Only the trade service: Cloud Run checks the ID token (the trade service is its only invoker), and the service checks it names `CHECKS_CALLER` (with none set, it answers no one in production) |
+| What it checks itself | The budget or position names its key; the coin's checks; the pool (owned by the venue, of this coin, deep enough; on EVM, a pool the contract's factories record, via `poolOf`); on Solana the least out against its own Jupiter quote; the sequence number from the chain |
+| What it signs | Solana: the program's check message (program, budget or position, coin, venue, pool, side, amount, least out, sequence, deadline). EVM: the contract's EIP-712 `Check` ("RektBull DEX Budgets", version 1: budget, coin, route, side, deadline), the digest computed by `src/checks/evmCheck.js` and checked against the contract's own `checkDigest` in its tests |
+| Records | Each decision in `check_decisions` (signed or refused, with its checks); each signature in `key_signatures` before it's made |
+
+A refusal comes back with its reason and the checks it ran (422); a check that couldn't run is a 503, and the trade
+is skipped, never sent without it. In local development and tests one process runs every role, and the trade service
+calls it in the same process.
+
 ## What's next
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
@@ -628,7 +645,8 @@ ceiling and the floor.
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
-   - automatic copy buys of coins that passed the checks;
+   - automatic copy buys of coins that passed the checks: built, on pump.fun and PumpSwap (28 November 2026) and on
+     the Solana DEX pools and launchpads above, with the checks service (3 December 2026); EVM DEX pools next;
    - exits by the user's take-profit and stop-loss (inside the rule), and
      selling when a followed wallet sells;
    - the budget screen, with the worst case in SOL and dollars, and the hold's
