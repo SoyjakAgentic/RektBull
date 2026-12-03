@@ -1,0 +1,834 @@
+/**
+ * Copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
+ * "Copy buys on any venue"): a followed wallet's buys copied within limits RektBull's DEX Budgets contract enforces,
+ * and their exits. The DEX twin of trade/memeBudgets.js, which keeps the launchpads.
+ *
+ * The user opens a budget from their own wallet (wrap if needed, approve the quote asset, openBudget), naming
+ * RektBull's executor and RektBull's checks key. Then, when a wallet they copy buys:
+ *   1. the pool: the routes the contract can trade for the coin and the budget's quote asset, found from the venues'
+ *      own factories through the contract (poolOf); the one the wallet itself swapped in, else the deepest;
+ *   2. the checks: the coin's (the same as the checks service's own); then the checks service checks again on its
+ *      own and signs this budget, coin, pool and side (never this service: it has no permission to sign with that key);
+ *   3. the price: the buy simulated by the contract (it returns the coins it would deliver, after the pool's depth and
+ *      price-impact checks), refused when that's over the budget's ceiling, or more than the budget's `max_slip_pct`
+ *      over what the copied wallet paid;
+ *   4. sent, with the least out that simulation less SNIPER_SLIPPAGE_BPS.
+ * Exits: the copied wallet selling, take-profit, a stop-loss above the floor, a time limit; valued from DexScreener's
+ * price, then each sale simulated by the contract with the checker's signature, never below the contract's floor,
+ * never blocked by a pause.
+ *
+ * Which coins pass the checks, which wallets are copied and when to sell are this service's rules, not the contract's,
+ * and the page says so, with the worst case: someone with both of RektBull's keys could spend the budget, within its
+ * limits, in pools they set up.
+ *
+ * The executor is the meme budgets' own key (KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION, MEME_BUDGETS_EXECUTOR); both
+ * services send under the same lock and count each other's nonces.
+ */
+const { ethers } = require('ethers');
+const env = require('../config/env');
+const db = require('../config/db');
+const logger = require('../config/logger');
+const { cached } = require('../lib/cache');
+const { rpcUrls } = require('../providers/chains');
+const privateSend = require('./privateSend');
+const tx = require('./dexBudgetTx');
+const params = require('./dexBudgetParams');
+const { TRADE_CHAINS } = require('./chains');
+const { TradeBlocked } = require('./zeroex');
+
+const COPY_CHANNEL = 'rektbull_dex_copy';
+const EXIT_CHANNEL = 'rektbull_dex_exit';
+const COPY_MAX_AGE_S = 300;
+const LOCK_ID = 727004; // the meme budgets' sender lock: one executor key, one nonce sequence
+const BUYS_PER_SIGNAL = 200;
+const EXITS_PER_TICK = 20;
+const STOP_MARGIN_PCT = 5;
+const NOT_SEEN_MS = 30 * 60_000;
+const MIN_BUY_USD = 1;
+const SOL_DEFAULTS = { buy_sol: 0.1, day_sol: 0.5, total_sol: 1 };
+const DEFAULTS = { buys_per_day: 5, days: 7, max_loss_pct: 50, take_profit_x: 2, max_hold_hours: 24, max_impact_pct: 5, min_pool_usd: 20_000, max_slip_pct: 10 };
+const ZERO = ethers.ZeroAddress;
+const B = tx.BUDGETS;
+const ERC20 = tx.ERC20;
+
+const addr = a => /^0x[0-9a-f]{40}$/.test(String(a || '').toLowerCase());
+const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const refuse = (message, status = 422) => Object.assign(new TradeBlocked(message), { status });
+const units = (n, d) => ethers.parseUnits(Number(n).toFixed(Math.min(d, 12)), d);
+const whole = (raw, d) => Number(ethers.formatUnits(BigInt(raw), d));
+const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 6 : 2 });
+const two = n => { if (!n) return 0; const p = 10 ** (1 - Math.floor(Math.log10(Math.abs(n)))); return Math.round(n * p) / p; };
+
+/** The chains, with what the page and the explorer links need. */
+const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc'].map(c => [c, {
+  chainId: params.PARAMS[c].chainId, label: TRADE_CHAINS[c].label, explorerTx: TRADE_CHAINS[c].explorerTx, native: c === 'bsc' ? 'BNB' : 'ETH',
+}]));
+
+// The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18).
+const STABLES = {
+  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]],
+};
+/** The quote assets per chain: the wrapped native coin, then the stablecoins, in the contract's order. */
+function quotesOf(chain) {
+  const p = params.PARAMS[chain];
+  if (!p) return [];
+  const native = CHAINS[chain].native;
+  return [
+    { address: p.wrapped.toLowerCase(), symbol: `W${native}`, native, wrapsNative: true, decimals: 18, priceId: native === 'BNB' ? 'coingecko:binancecoin' : 'coingecko:ethereum' },
+    ...p.stableQuotes.map((a, i) => ({ address: a.toLowerCase(), symbol: STABLES[chain][i][0], native: null, wrapsNative: false, decimals: STABLES[chain][i][1], usd: 1 })),
+  ];
+}
+const quoteBy = (chain, address) => quotesOf(chain).find(q => q.address === String(address || '').toLowerCase()) || null;
+const quoteUsd = q => (q.usd ? Promise.resolve(q.usd) : require('../providers/prices').usdPrice(q.priceId).catch(() => null));
+
+/* ── Configuration and the chain ── */
+
+function config() {
+  if (!env.dexBudgetsEnabled) return { off: 'Copy budgets in DEX pools open once RektBull\'s DEX Budgets contract has been audited and deployed.' };
+  const contracts = {};
+  for (const chain of Object.keys(CHAINS)) {
+    const a = String(env.dexBudgets?.[chain] || '').toLowerCase();
+    if (addr(a)) contracts[chain] = a;
+  }
+  if (!Object.keys(contracts).length) return { off: 'Copy budgets in DEX pools aren\'t set up here (DEX_BUDGETS).' };
+  if (!addr(env.memeBudgetsExecutor)) return { off: 'Copy budgets in DEX pools aren\'t set up here (MEME_BUDGETS_EXECUTOR).' };
+  if (!addr(env.dexBudgetsChecker) || env.dexBudgetsChecker === env.memeBudgetsExecutor) return { off: 'Copy budgets in DEX pools aren\'t set up here (DEX_BUDGETS_CHECKER, the checks service\'s key).' };
+  return { contracts, executor: env.memeBudgetsExecutor.toLowerCase(), checker: env.dexBudgetsChecker };
+}
+
+const providers = new Map();
+const rpcProvider = chain => {
+  if (!providers.has(chain)) providers.set(chain, new ethers.JsonRpcProvider(rpcUrls(chain)[0], CHAINS[chain].chainId, { staticNetwork: true, cacheTimeout: -1 }));
+  return providers.get(chain);
+};
+let providerFor = rpcProvider;
+const provider = chain => providerFor(chain);
+
+async function read(chain, to, iface, fn, args = []) {
+  const raw = await provider(chain).call({ to, data: iface.encodeFunctionData(fn, args) });
+  const r = iface.decodeFunctionResult(fn, raw);
+  return r.length === 1 ? r[0] : r;
+}
+
+/**
+ * The contract as deployed, kept 10 minutes: code there, a fee of at most 1%, and the wrapped coin, quote assets and
+ * venues dexBudgetParams.js says (the contract can't be changed, so this only catches a wrong address).
+ */
+async function contractCheck(chain, contract) {
+  return cached(`dex:budgets:${chain}:${contract}`, 600, async () => {
+    const label = CHAINS[chain].label;
+    const p = params.PARAMS[chain];
+    const code = await provider(chain).getCode(contract);
+    if (!code || code === '0x') return { ok: false, why: `RektBull's DEX Budgets contract isn't deployed at ${contract} on ${label}.` };
+    const [feeBps, wrapped, count] = await Promise.all(['FEE_BPS', 'WRAPPED', 'venueCount'].map(fn => read(chain, contract, B, fn)));
+    if (Number(feeBps) > 100) return { ok: false, why: `The DEX Budgets contract on ${label} charges ${Number(feeBps) / 100}%, more than RektBull's 1%: not used.` };
+    const wrong = { ok: false, why: `The DEX Budgets contract on ${label} wasn't deployed with RektBull's settings (dexBudgetParams.js): not used.` };
+    if (String(wrapped).toLowerCase() !== p.wrapped.toLowerCase() || Number(count) !== p.venues.length) return wrong;
+    const venues = await Promise.all(p.venues.map((_, i) => read(chain, contract, B, 'venueOf', [i + 1])));
+    for (const [i, v] of p.venues.entries()) {
+      const o = venues[i];
+      if (Number(o.lookup) !== v.lookup || Number(o.swapKind) !== v.swapKind || Number(o.feeBps) !== v.feeBps || String(o.factory).toLowerCase() !== v.factory.toLowerCase()) return wrong;
+    }
+    for (const q of p.stableQuotes) if (!(await read(chain, contract, B, 'isQuote', [q]))) return wrong;
+    return { ok: true, feeBps: Number(feeBps) };
+  });
+}
+
+async function ready(chain) {
+  const cfg = config();
+  if (cfg.off) throw refuse(cfg.off, 503);
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  if (!cfg.contracts[chain]) throw refuse(`Copy budgets in DEX pools on ${CHAINS[chain].label} aren't open yet.`, 503);
+  const check = await contractCheck(chain, cfg.contracts[chain]);
+  if (!check.ok) throw refuse(check.why, 503);
+  return { ...cfg, contract: cfg.contracts[chain], check };
+}
+
+/* ── Pools ── */
+
+/**
+ * The routes the contract can trade `token` on in `quote`, kept a minute: those its venues' factories have a pool for
+ * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }].
+ */
+async function routesOf(chain, contract, token, quote) {
+  return cached(`dex:budgets:routes:${chain}:${token}:${quote}`, 60, async () => {
+    const all = tx.candidates(chain, quote);
+    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase()).catch(() => ZERO)));
+    return all.map((r, i) => ({ ...r, pool: pools[i], ...(params.PARAMS[chain].venues[r.venue - 1].lookup === params.LOOKUP.v4 ? { v4Id: tx.v4PoolId(token, quote, r) } : {}) }))
+      .filter(r => r.pool !== ZERO);
+  });
+}
+
+/**
+ * Where a copy buys: the route the copied wallet itself swapped in (its transaction's pools), else the one holding the
+ * most of the quote asset (v4 pools share one PoolManager, so only the wallet's own counts there). { route, matched } or
+ * { none: why }. The contract checks the pool's depth and the price impact on every buy.
+ */
+async function routeFor(chain, contract, token, quote, seen = null) {
+  const routes = await routesOf(chain, contract, token, quote);
+  if (!routes.length) return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has` };
+  if (seen) {
+    const addrs = new Set(seen.addresses || []); const ids = new Set(seen.v4 || []);
+    const hit = routes.find(r => (r.v4Id ? ids.has(r.v4Id) : addrs.has(r.pool)));
+    if (hit) return { route: hit, matched: true };
+  }
+  const pools = routes.filter(r => !r.v4Id);
+  if (!pools.length) return { none: 'its only pools are Uniswap v4 pools the copied wallet didn\'t use' };
+  const depth = await Promise.all(pools.map(r => read(chain, quote, ERC20, 'balanceOf', [r.pool]).then(BigInt).catch(() => 0n)));
+  let best = 0;
+  depth.forEach((d, i) => { if (d > depth[best]) best = i; });
+  return { route: pools[best], matched: false };
+}
+
+/* ── The contract's own prices ── */
+
+const ERROR_TEXT = {
+  ThinPool: 'its pool is thinner than the budget allows', OverImpact: 'the buy would move the pool\'s price more than the budget allows',
+  AboveMcap: 'its market cap is above the budget\'s ceiling', NotChecked: 'the checks service\'s signature wasn\'t accepted',
+  VenueNotAllowed: 'the contract doesn\'t trade in that pool', CoinNotAllowed: 'the contract refuses the coin', PositionElsewhere: 'the user holds it under another budget',
+  OverTrade: 'over the per-buy limit', OverPeriod: 'over the budget\'s limit for the period', TooManyBuys: 'no buys left this period', OverTotal: 'over the budget\'s total', Expired: 'the budget has ended',
+};
+const errorText = e => (e ? ERROR_TEXT[e.name] || e.name : null);
+
+async function simulateBuy(chain, contract, from, data) {
+  try {
+    const raw = await provider(chain).call({ from, to: contract, data });
+    return { delivered: BigInt(B.decodeFunctionResult('buy', raw)[0]) };
+  } catch (err) {
+    const e = tx.budgetError(tx.revertData(err));
+    return { error: errorText(e) || (err.shortMessage || err.message || String(err)).slice(0, 200) };
+  }
+}
+/** A sale simulated with an impossible minimum: { delivered, floor? } from BelowMinimum or BelowFloor, or { error }. */
+async function simulateSale(chain, contract, from, data) {
+  try {
+    await provider(chain).call({ from, to: contract, data });
+    return { error: 'the simulation didn\'t stop at its impossible minimum' };
+  } catch (err) {
+    const e = tx.budgetError(tx.revertData(err));
+    if (e?.name === 'BelowMinimum') return { delivered: BigInt(e.args[0]) };
+    if (e?.name === 'BelowFloor') return { delivered: BigInt(e.args[0]), floor: BigInt(e.args[1]) };
+    return { error: errorText(e) || (err.shortMessage || err.message || String(err)).slice(0, 200) };
+  }
+}
+
+/** The checks service's signature for one trade: { signature, deadline } or { refused }. */
+async function checked(req) {
+  try {
+    const r = await require('../checks/client').evm(req);
+    return { signature: r.signature, deadline: BigInt(r.deadline) };
+  } catch (err) {
+    return { refused: err.refused ? `the checks service refused it: ${err.message}` : `the checks service couldn't check it: ${err.message}` };
+  }
+}
+
+/* ── The executor ── */
+
+let testExecutor = null;
+async function executor(chain) {
+  if (testExecutor) return testExecutor(chain, provider(chain));
+  if (!env.kmsMemeBudgetExecutorKeyVersion) throw new Error('no executor key configured (KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION)');
+  const { KmsSigner } = require('./kmsSigner');
+  const signer = new KmsSigner({ keyVersion: env.kmsMemeBudgetExecutorKeyVersion }, provider(chain));
+  const address = (await signer.getAddress()).toLowerCase();
+  if (address !== env.memeBudgetsExecutor) throw new Error(`the budget executor key is ${address}, but MEME_BUDGETS_EXECUTOR says ${env.memeBudgetsExecutor}: users' budgets name the latter`);
+  return { address, signer };
+}
+
+async function withSender(fn) {
+  const client = await db.getPool().connect();
+  try {
+    let got = false;
+    for (let i = 0; i < 12 && !got; i++) {
+      ({ rows: [{ ok: got }] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]));
+      if (!got) await new Promise(r => setTimeout(r, 250));
+    }
+    if (!got) return null;
+    try { return await fn(); } finally { await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]); }
+  } finally { client.release(); }
+}
+
+/** The next nonce: the chain's pending count, or past what either budget service has sent and not yet seen land. */
+async function nextNonce(chain, address, p) {
+  const pending = Number(await p.getTransactionCount(address, 'pending'));
+  const { rows: [r] } = await db.query(
+    `SELECT max(n) AS n FROM (SELECT max(nonce) AS n FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+       UNION ALL SELECT max(nonce) FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL) s`, [chain]);
+  return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
+}
+
+/** Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). */
+async function send(chain, contract, exec, data, record) {
+  const p = provider(chain);
+  const relays = privateSend.relays(chain);
+  const nonce = relays.length ? await nextNonce(chain, exec.address, p) : undefined;
+  const t = await exec.signer.populateTransaction({ to: contract, data, value: 0n, ...(nonce === undefined ? {} : { nonce }) });
+  t.gasLimit = (BigInt(t.gasLimit) * 13n) / 10n;
+  const fee = await p.getFeeData();
+  const gasCost = t.gasLimit * (t.maxFeePerGas ?? t.gasPrice ?? fee.maxFeePerGas ?? fee.gasPrice ?? 0n);
+  if ((await p.getBalance(exec.address)) < gasCost) {
+    logger.error('dex budgets: the executor is out of gas money', { chain, executor: exec.address });
+    throw new Error(`RektBull's executor hasn't enough ${CHAINS[chain].native} for the network fee`);
+  }
+  const unsigned = ethers.Transaction.from({ ...t, from: undefined });
+  await require('./signers').logSignature(exec.address, unsigned.unsignedHash, `dex_budget:${record.side}:${record.budget_id}`);
+  const raw = await exec.signer.signTransaction(t);
+  const hash = ethers.keccak256(raw);
+  await db.query(
+    `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    [record.budget_id, record.position_id || null, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+  if (relays.length) {
+    const sent = await privateSend.sendEvm(chain, raw);
+    if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
+    await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1', [hash]);
+  }
+  try { await p.broadcastTransaction(raw); } catch (err) {
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${err.shortMessage || err.message}`.slice(0, 500)]);
+  }
+  return hash;
+}
+
+const routeOnly = r => ({ venue: Number(r.venue), fee: Number(r.fee || 0), tickSpacing: Number(r.tickSpacing || 0), native: !!r.native });
+
+/* ── Buying ── */
+
+/** One budget's copy of a buy. `m`: { token, symbol, route, usdPerCoin, copyWallet }. */
+async function buyInto(b, m, contract, exec) {
+  const id = BigInt(b.budget_id);
+  const chain = b.chain;
+  const q = quoteBy(chain, b.quote);
+  const [ob, recent, pos, held, allowed, decimals, supply] = await Promise.all([
+    read(chain, contract, B, 'budgets', [id]), read(chain, contract, B, 'recentOf', [id]), read(chain, contract, B, 'positions', [b.owner, m.token]),
+    read(chain, b.quote, ERC20, 'balanceOf', [b.owner]).then(BigInt), read(chain, b.quote, ERC20, 'allowance', [b.owner, contract]).then(BigInt),
+    read(chain, m.token, ERC20, 'decimals').then(Number).catch(() => 18), read(chain, m.token, ERC20, 'totalSupply').then(BigInt),
+  ]);
+  if (String(ob.owner).toLowerCase() !== b.owner) return { budget: b.id, skipped: 'the budget is gone (cancelled)' };
+  if (BigInt(pos.budgetId) !== 0n && BigInt(pos.budgetId) !== id && BigInt(pos.amount) > 0n) return { budget: b.id, skipped: 'the user holds this coin under another budget' };
+  const r = tx.room(ob, recent, Math.floor(Date.now() / 1000));
+  let amount = r.amount;
+  if (held < amount) amount = held;
+  if (allowed < amount) amount = allowed;
+  const usd = await quoteUsd(q);
+  const minBuy = usd ? units(MIN_BUY_USD / usd, q.decimals) : 1n;
+  if (amount < minBuy || amount === 0n) {
+    if ((held < minBuy || allowed < minBuy) && r.amount >= minBuy) await alertBudget(b, 'no_funds', 'high', `it has no ${q.symbol} left to buy with`, `A coin passed its checks, but your budget couldn't buy it: the ${q.symbol} it spends is gone from your wallet or its approval was revoked. Cancel the budget on the Launches page, or open a new one.`);
+    return { budget: b.id, skipped: r.amount < minBuy ? 'the budget has no room left now' : `no ${q.symbol} approved` };
+  }
+  // The checks service checks it again and signs this budget, coin, pool and side; then the contract's own price.
+  const route = routeOnly(m.route);
+  const c = await checked({ chain, budgetId: id.toString(), token: m.token, route, side: 'buy' });
+  if (c.refused) return { budget: b.id, skipped: c.refused };
+  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, 1n, c.deadline, c.signature));
+  if (sim.delivered === undefined) return { budget: b.id, skipped: `the contract refuses it: ${sim.error}` };
+  if (sim.delivered === 0n || amount * supply > BigInt(ob.maxMcap) * sim.delivered) return { budget: b.id, skipped: 'its market cap is above the budget\'s ceiling' };
+  // Not much over what the copied wallet paid (the budget's own setting): a copy that pays far more isn't a copy.
+  if (m.usdPerCoin && usd) {
+    const ours = whole(amount, q.decimals) * usd / whole(sim.delivered, decimals);
+    const over = (ours / m.usdPerCoin - 1) * 100;
+    if (over > Number(b.max_slip_pct)) return { budget: b.id, skipped: `it would pay ${over.toFixed(1)}% over the copied wallet's price (the budget allows ${Number(b.max_slip_pct)}%)` };
+  }
+  const minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+  const { rows: [p] } = await db.query(
+    `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
+       state = 'open', opened_at = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.opened_at ELSE now() END,
+       cost = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.cost ELSE 0 END,
+       amount = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.amount ELSE 0 END,
+       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
+    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null]);
+  const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut > 0n ? minOut : 1n, c.deadline, c.signature),
+    { budget_id: b.id, position_id: p.id, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy' });
+  return { budget: b.id, sent: true, hash, amount: amount.toString() };
+}
+
+/* ── Copy buys ── */
+
+/** The Wallet Tracker: a followed wallet bought `token`. A signal when someone copies it with a DEX budget. Never throws. */
+async function onFollowedBuy(chain, d) {
+  if (!env.dexBudgetsEnabled || !env.databaseUrl || !CHAINS[chain]) return null;
+  try {
+    const { rows: [any] } = await db.query(
+      `SELECT 1 FROM followed_wallets f JOIN dex_budgets b ON b.account_id = f.account_id AND b.state = 'open' AND b.valid_until > now() AND b.chain = $2
+        WHERE f.address = $1 AND f.auto_copy LIMIT 1`, [d.wallet, chain]);
+    if (!any) return null;
+    const receipt = await provider(chain).getTransactionReceipt(d.tx).catch(() => null);
+    const pools = receipt ? tx.poolsIn(chain, receipt.logs) : null;
+    const usdPerCoin = d.usd && d.amount_whole ? Number(d.usd) / Number(d.amount_whole) : null;
+    const { rows: [sg] } = await db.query(
+      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
+      [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null]);
+    if (sg) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sg.id)]);
+    return sg ? Number(sg.id) : null;
+  } catch (err) {
+    logger.warn('dex budgets: a followed wallet\'s buy wasn\'t taken', { chain, wallet: d.wallet, token: d.token, error: err.message });
+    return null;
+  }
+}
+
+/** A followed wallet sold `token`: the positions that copied it sell now (by their floor, like every sale). */
+async function copySellSignal(chain, wallet, token) {
+  if (!env.databaseUrl) return 0;
+  const { rowCount } = await db.query(
+    `UPDATE dex_budget_positions SET sell_requested = $4, next_attempt_at = NULL WHERE chain = $1 AND copy_wallet = $2 AND token = $3 AND state = 'open' AND sell_requested IS NULL`,
+    [chain, wallet, token, `the wallet it copied (${short(wallet)}) sold`]);
+  if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, token]).catch(() => {});
+  return rowCount;
+}
+
+/** One copy signal: the coin checked, the pool found per quote asset, then bought for every follower's budget. */
+async function fireCopy(id) {
+  const cfg = config();
+  if (cfg.off) return { skipped: cfg.off };
+  const { rows: [sg] } = await db.query(`UPDATE dex_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *`, [id]);
+  if (!sg) return { skipped: 'not a pending signal, or already taken' };
+  const skip = async (reason, checks = null) => {
+    await db.query(`UPDATE dex_copy_signals SET state = 'skipped', reason = $2, checks = $3 WHERE id = $1`, [id, reason, checks ? JSON.stringify(checks) : null]);
+    return { skipped: reason };
+  };
+  const chain = sg.chain;
+  if (!cfg.contracts[chain]) return skip(`Copy budgets in DEX pools aren't open on ${CHAINS[chain]?.label || chain}.`);
+  if (Date.now() - new Date(sg.created_at).getTime() > COPY_MAX_AGE_S * 1000) return skip(`It was over ${COPY_MAX_AGE_S / 60} minutes old: a late copy isn't a copy.`);
+  if (await require('../admin/stops').isStopped('auto_trading')) return skip('Automatic trading is stopped (RektBull\'s emergency stop).');
+  if (await require('../admin/services').isPaused('sniper')) return skip('Automatic buys are paused by RektBull.');
+  const contract = cfg.contracts[chain];
+  const check = await contractCheck(chain, contract);
+  if (!check.ok) return skip(check.why);
+  const cc = await require('../checks/service').coinChecks(chain, sg.token).catch(err => ({ passed: false, checks: [], reason: `The checks couldn't run: ${err.message}` }));
+  if (!cc.passed) return skip(cc.reason, cc.checks);
+  let { rows: budgets } = await db.query(
+    `SELECT b.* FROM followed_wallets f JOIN dex_budgets b ON b.account_id = f.account_id AND b.state = 'open' AND b.valid_until > now()
+      WHERE f.address = $1 AND f.auto_copy AND b.chain = $2 AND b.contract = $3 ORDER BY b.confirmed_at LIMIT $4`, [sg.wallet, chain, contract, BUYS_PER_SIGNAL]);
+  if (!budgets.length) return skip('No copy budget in DEX pools follows this wallet.', cc.checks);
+  // A launchpad coin a user's copy budget in the Meme Budgets contract buys (memeBudgets.js) isn't bought twice.
+  const memeCfg = ['bsc', 'base'].includes(chain) ? require('./memeBudgets').config() : { off: true };
+  if (!memeCfg.off && memeCfg.contracts[chain]) {
+    const market = await require('./memeBudgets').marketOf(chain, sg.token).catch(() => ({ none: true }));
+    if (!market.none) {
+      const { rows: meme } = await db.query(`SELECT DISTINCT account_id FROM meme_budgets WHERE chain = $1 AND kind = 'copy' AND quote = $2 AND state = 'open' AND valid_until > now()`, [chain, market.quote.address]);
+      const has = new Set(meme.map(r => String(r.account_id)));
+      budgets = budgets.filter(b => !has.has(String(b.account_id)));
+      if (!budgets.length) return skip('Every follower copying it buys it with their launchpad copy budget instead.', cc.checks);
+    }
+  }
+  const symbol = await read(chain, sg.token, ERC20, 'symbol').catch(() => null);
+  const exec = await executor(chain);
+  if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
+  const routes = {};
+  const results = await withSender(async () => {
+    const out = [];
+    for (const b of budgets) {
+      routes[b.quote] ||= await routeFor(chain, contract, sg.token, b.quote, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+      const rt = routes[b.quote];
+      if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
+      out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet }, contract, exec).catch(err => {
+        logger.error('dex budgets: a buy failed', { budget: b.id, token: sg.token, error: err.message });
+        return { budget: b.id, error: err.message };
+      }));
+    }
+    return out;
+  }) || [{ skipped: 'another sender held the lock: the next pass buys' }];
+  const sent = results.filter(x => x.sent).length;
+  const used = Object.values(routes).find(x => x.route)?.route;
+  const checks = [...cc.checks, ...(used ? [{ check: 'pool', ok: true, detail: `${tx.venueName(chain, used)}${Object.values(routes).some(x => x.matched) ? ', the pool the wallet bought in' : ', the deepest (the wallet bought elsewhere)'}`, source: `${CHAINS[chain].label} RPC (the venues' factories, through the contract)` }] : [])];
+  await db.query(`UPDATE dex_copy_signals SET state = $2, checks = $3, reason = $4 WHERE id = $1`, [id, sent ? 'bought' : 'skipped', JSON.stringify(checks), sent ? null : (results[0]?.skipped || results[0]?.error || 'no budget could buy it')]);
+  return { sent, results };
+}
+
+/* ── Exits ── */
+
+async function exitReason(p, valueNet) {
+  const cost = BigInt(p.cost);
+  if (cost <= 0n) return null;
+  if (p.sell_requested) return { reason: 'copy_sell', text: p.sell_requested };
+  if (valueNet === null) return null;
+  if (valueNet * 100n >= cost * BigInt(Math.round(Number(p.take_profit_x) * 100))) return { reason: 'take_profit', text: `its value reached ${Number(p.take_profit_x)}× what it cost` };
+  const rulePct = p.max_loss_bps / 100;
+  const stopPct = p.stop_loss_pct !== null && p.stop_loss_pct !== undefined ? Math.min(Number(p.stop_loss_pct), rulePct) : (rulePct >= 100 ? DEFAULTS.max_loss_pct : Math.max(1, rulePct - STOP_MARGIN_PCT));
+  if (valueNet * 10000n <= cost * BigInt(Math.round((100 - stopPct) * 100))) return { reason: 'stop_loss', text: `its value fell ${stopPct}% below what it cost` };
+  if (p.max_hold_hours && Date.now() - new Date(p.opened_at).getTime() > Number(p.max_hold_hours) * 3600_000) return { reason: 'time', text: `it was held ${Number(p.max_hold_hours)} hours` };
+  return null;
+}
+
+/** What a position is worth now, in the quote asset less the 1% fee, from DexScreener's price (kept a minute); null when unknown. */
+async function valueOf(p, amount) {
+  const q = quoteBy(p.chain, p.quote);
+  const got = await cached(`dex:budgets:price:${p.chain}:${p.token}`, 60, () => require('../providers/dexscreener').pairs(p.chain, [p.token])).catch(() => ({}));
+  const price = got?.[p.token]?.price_usd;
+  const usd = await quoteUsd(q);
+  if (!(price > 0) || !(usd > 0)) return null;
+  const v = whole(amount, p.decimals) * price / usd * 0.99;
+  return units(v, q.decimals);
+}
+
+/** Open positions valued, and sold when their exit settings say so: the checker's signature, the contract's own price, the floor. Never blocked by a pause. */
+async function exits(cfg) {
+  const { rows } = await db.query(
+    `SELECT p.*, b.take_profit_x, b.max_hold_hours, b.stop_loss_pct, b.max_loss_bps, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id
+      WHERE p.state = 'open' AND CAST(p.amount AS NUMERIC) > 0 AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= now())
+        AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent')
+      ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK]);
+  let sold = 0;
+  const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, String(why).slice(0, 500), wait]);
+  for (const p of rows) {
+    try {
+      if (cfg.contracts[p.chain] !== p.contract) continue;
+      const onchain = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
+      const amount = BigInt(onchain.amount);
+      if (amount === 0n) continue;
+      if (Number(onchain.sellUntil) * 1000 < Date.now()) { await later(p, 'its selling time has ended (30 days after its budget): RektBull can\'t sell it any more; withdraw the coins on the Launches page', '1 day'); continue; }
+      const estimate = await valueOf(p, amount);
+      if (estimate !== null) await db.query('UPDATE dex_budget_positions SET last_value = $2 WHERE id = $1', [p.id, estimate.toString()]);
+      const why = await exitReason({ ...p, cost: onchain.cost.toString() }, estimate);
+      if (!why) { if (estimate === null) await later(p, 'its price couldn\'t be read (DexScreener) to value it'); continue; }
+      const exec = await executor(p.chain);
+      if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
+      const route = routeOnly(p.route);
+      const c = await checked({ chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner });
+      if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
+      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, c.deadline, c.signature));
+      if (sim.delivered === undefined) { await later(p, `a sale is refused by the contract: ${sim.error}`); continue; }
+      const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
+      const q = quoteBy(p.chain, p.quote);
+      if (sim.floor !== undefined || sim.delivered < floor) {
+        await later(p, `below the exit rule's floor: ${fmt(whole(sim.delivered, q.decimals))} ${q.symbol} now, ${fmt(whole(floor, q.decimals))} ${q.symbol} needed`);
+        await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(sim.delivered, q.decimals))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor, q.decimals))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page.`);
+        continue;
+      }
+      const slipped = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+      const minOut = slipped > floor ? slipped : floor;
+      await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason, sim.delivered.toString()]);
+      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut > 0n ? minOut : 1n, c.deadline, c.signature),
+        { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, route, amount_in: amount, min_out: minOut, reason: why.reason }));
+      if (hash) sold++;
+    } catch (err) {
+      logger.error('dex budgets: an exit failed', { position: p.id, error: err.message });
+      await later(p, `RektBull's budget service: ${err.message}`);
+    }
+  }
+  return sold;
+}
+
+/* ── Confirming and reconciling ── */
+
+async function confirmTrades() {
+  const { rows } = await db.query(`SELECT t.*, b.contract, b.owner, b.account_id, b.quote FROM dex_budget_trades t JOIN dex_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
+  for (const t of rows) {
+    const failed = error => db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, String(error).slice(0, 500)]);
+    const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(() => null);
+    if (!receipt) {
+      const age = Date.now() - new Date(t.created_at).getTime();
+      if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
+        await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE id = $1', [t.id]);
+        await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
+          const m = err.shortMessage || err.message || String(err);
+          if (!/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
+        });
+      } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
+      continue;
+    }
+    if (receipt.status !== 1) { await failed('it reverted onchain'); if (t.position_id) await syncPosition(t.position_id); continue; }
+    const ev = tx.events(receipt.logs, t.contract).find(e => e.name === (t.side === 'buy' ? 'BudgetBought' : 'BudgetSold') && String(e.args.owner).toLowerCase() === t.owner && String(e.args.token).toLowerCase() === t.token);
+    await db.query(`UPDATE dex_budget_trades SET state = 'landed', result = $2 WHERE id = $1`, [t.id, ev ? JSON.stringify(tx.plain(Object.fromEntries(Object.entries(ev.args.toObject())))) : null]);
+    if (t.position_id) await syncPosition(t.position_id, t.side === 'sell' ? t.reason : null);
+    if (ev && ev.args.fee > 0n) {
+      const q = quoteBy(t.chain, t.quote);
+      const usd = await quoteUsd(q);
+      if (usd > 0) await require('../rewards/points').safeCredit({ accountId: t.account_id, source: 'budget_trade', ref: t.tx_hash, feeUsd: whole(ev.args.fee, q.decimals) * usd }).catch(err => logger.warn('dex budgets: a trade\'s Points rebate was not credited', { tx: t.tx_hash, error: err.message }));
+    }
+  }
+}
+
+async function syncPosition(id, soldFor = null) {
+  const { rows: [p] } = await db.query('SELECT p.*, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id WHERE p.id = $1', [id]);
+  if (!p) return;
+  const pos = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
+  if (BigInt(pos.budgetId) !== 0n && p.onchain_budget != null && BigInt(pos.budgetId) !== BigInt(p.onchain_budget)) {
+    if (p.state === 'open') await db.query(`UPDATE dex_budget_positions SET state = 'withdrawn', exit_reason = COALESCE(exit_reason, 'ended'), closed_at = now() WHERE id = $1`, [id]);
+    return;
+  }
+  if (BigInt(pos.budgetId) !== 0n && BigInt(pos.amount) > 0n) {
+    await db.query(`UPDATE dex_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
+  } else if (p.state === 'open' && BigInt(p.amount) === 0n) {
+    await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [id]);
+  } else if (p.state === 'open') {
+    await db.query(`UPDATE dex_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1`, [id, soldFor ? 'closed' : 'withdrawn', soldFor]);
+  }
+}
+
+async function reconcile() {
+  await db.query(`DELETE FROM dex_budgets WHERE state = 'prepared' AND created_at < now() - interval '30 minutes'`);
+  const { rows } = await db.query(`SELECT * FROM dex_budgets WHERE state = 'open' LIMIT 500`);
+  for (const b of rows) {
+    if (new Date(b.valid_until) < new Date()) { await db.query(`UPDATE dex_budgets SET state = 'expired', closed_at = now() WHERE id = $1`, [b.id]); continue; }
+    const ob = await read(b.chain, b.contract, B, 'budgets', [BigInt(b.budget_id)]).catch(() => null);
+    if (ob && String(ob.owner).toLowerCase() !== b.owner) await db.query(`UPDATE dex_budgets SET state = 'cancelled', closed_at = now() WHERE id = $1`, [b.id]);
+  }
+  const { rows: open } = await db.query(`SELECT id FROM dex_budget_positions p WHERE state = 'open' AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent') LIMIT 200`);
+  for (const p of open) await syncPosition(p.id).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: p.id, error: err.message }));
+}
+
+async function alertBudget(b, id, severity, title, text) {
+  await require('../services/myAgents').raise(b.account_id, [{
+    kind: 'meme_order', severity, wallet: b.owner, dedupe: `dex-budget:${b.id}:${id}:${new Date().toISOString().slice(0, 10)}`, title: `Copy budget in DEX pools on ${CHAINS[b.chain].label}: ${title}`.slice(0, 200),
+    detail: { reasons: [{ text, source: 'RektBull\'s budget service' }], link: '/launches#dex-budgets' },
+  }]).catch(err => logger.warn('dex budgets: alert not raised', { budget: b.id, error: err.message }));
+}
+async function alertPosition(p, id, title, text) {
+  await require('../services/myAgents').raise(p.account_id, [{
+    kind: 'meme_order', severity: 'high', wallet: p.owner, dedupe: `dex-budget:pos:${p.id}:${id}`, title: `Budget's ${p.symbol || short(p.token)}: ${title}`.slice(0, 200),
+    detail: { reasons: [{ text, source: 'RektBull\'s budget service' }], token: { chain: p.chain, token: p.token }, link: '/launches#dex-budgets' },
+  }]).catch(err => logger.warn('dex budgets: alert not raised', { position: p.id, error: err.message }));
+}
+
+/** The trade service's pass: budgets and positions read back, trades confirmed, exits (never stopped); then missed copies. */
+async function tick() {
+  const cfg = config();
+  if (cfg.off || !env.databaseUrl) return { skipped: cfg.off || 'no database' };
+  await reconcile();
+  await confirmTrades();
+  const sold = await exits(cfg);
+  if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
+  const { rows: copies } = await db.query(`SELECT id FROM dex_copy_signals WHERE state = 'pending' AND fired_at IS NULL ORDER BY id LIMIT 10`);
+  for (const { id } of copies) await fireCopy(id).catch(err => logger.error('dex budgets: a copy failed', { signal: id, error: err.message }));
+  return { sold, copies: copies.length };
+}
+
+let listener = null;
+let exiting = null;
+async function listen() {
+  if (listener || config().off || !env.databaseUrl) return;
+  const client = await db.getPool().connect();
+  listener = client;
+  client.on('notification', msg => {
+    if (msg.channel === COPY_CHANNEL && /^\d+$/.test(msg.payload)) {
+      fireCopy(Number(msg.payload)).catch(err => logger.error('dex budgets: a copy failed', { signal: msg.payload, error: err.message }));
+    } else if (msg.channel === EXIT_CHANNEL && !exiting) {
+      exiting = exits(config()).catch(err => logger.error('dex budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
+    }
+  });
+  client.on('error', err => { logger.warn('dex budgets: the listener\'s connection failed; the trade tick does what it missed', { error: err.message }); listener = null; client.release(err); setTimeout(() => listen().catch(() => {}), 5000).unref(); });
+  await client.query(`LISTEN ${COPY_CHANNEL}; LISTEN ${EXIT_CHANNEL}`);
+}
+async function unlisten() {
+  if (!listener) return;
+  const c = listener;
+  listener = null;
+  await c.query('UNLISTEN *').catch(() => {});
+  c.release();
+}
+
+/* ── The user's side (routes/dexBudgets.js) ── */
+
+const num = (v, lo, hi, dflt, name) => {
+  const n = v === undefined || v === null || v === '' ? dflt : Number(v);
+  if (!Number.isFinite(n) || n < lo || n > hi) throw refuse(`${name} must be between ${lo} and ${hi}.`, 400);
+  return n;
+};
+
+/** What the budget screen starts from, per chain and quote asset: Solana's defaults in dollars, in the quote asset. */
+async function defaults(chain, quoteAddress = null) {
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  const q = quoteAddress ? quoteBy(chain, quoteAddress) : quotesOf(chain)[0];
+  if (!q) throw refuse(`quote must be one of ${quotesOf(chain).map(x => x.symbol).join(', ')} on ${CHAINS[chain].label}.`, 400);
+  const [solUsd, qUsd] = await Promise.all([require('../providers/prices').usdPrice('coingecko:solana').catch(() => null), quoteUsd(q)]);
+  const inQ = sol => (solUsd && qUsd ? two(sol * solUsd / qUsd) : null);
+  return {
+    ...DEFAULTS, chain, quote: q.address, quote_symbol: q.symbol, quote_usd: qUsd,
+    buy: inQ(SOL_DEFAULTS.buy_sol), day: inQ(SOL_DEFAULTS.day_sol), total: inQ(SOL_DEFAULTS.total_sol),
+    min_pool: qUsd ? two(DEFAULTS.min_pool_usd / qUsd) : null, ceiling: null,
+    note: 'The highest market cap a copied buy may pay: copies come at any stage of a coin, so set your own.',
+    amounts_note: solUsd && qUsd ? `The same as Solana's defaults (${SOL_DEFAULTS.buy_sol} SOL a buy, ${SOL_DEFAULTS.day_sol} a day, ${SOL_DEFAULTS.total_sol} in all), in ${q.symbol} at today's prices.` : 'Prices couldn\'t be read just now: enter the amounts.',
+  };
+}
+
+/** The worst case and what enforces what, in plain words (CLAUDE.md, the exception on DEX pools). */
+function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxImpactPct, maxSlipPct, usd }) {
+  const d = n => (usd ? ` (about $${Math.round(n * usd).toLocaleString('en-US')})` : '');
+  const venues = params.PARAMS[chain].venues.map(v => v.name).filter((n, i, a) => a.indexOf(n) === i).join(', ');
+  return {
+    worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy.`,
+    dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
+    checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
+    contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
+    exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
+    ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
+  };
+}
+
+/** A copy budget in DEX pools: the calls for the user's wallet (wrap, approve, open), simulated first. */
+async function prepare(account, body = {}) {
+  const chain = String(body.chain || '').toLowerCase();
+  const cfg = await ready(chain);
+  const owner = String(account.wallet || '').toLowerCase();
+  if (!addr(owner)) throw refuse('Link an EVM wallet to your RektBull account first: the budget is opened from it.', 400);
+  const d = await defaults(chain, body.quote ? String(body.quote).toLowerCase() : (body.quote_symbol ? quotesOf(chain).find(x => x.symbol === String(body.quote_symbol).toUpperCase())?.address : null));
+  const q = quoteBy(chain, d.quote);
+  const { rows: openOnes } = await db.query(`SELECT id FROM dex_budgets WHERE account_id = $1 AND chain = $2 AND quote = $3 AND state = 'open' AND valid_until > now()`, [account.id, chain, q.address]);
+  if (openOnes.length) throw refuse(`You already have a copy budget in ${q.symbol} on ${CHAINS[chain].label}. Cancel it first to open a new one (its coins stay yours).`, 409);
+  const buy = num(body.buy, 1e-9, 1e9, d.buy, 'buy');
+  const day = num(body.day, buy, 1e10, Math.max(d.day || 0, buy), 'day');
+  const total = num(body.total, day, 1e11, Math.max(d.total || 0, day), 'total');
+  const buysPerDay = Math.round(num(body.buys_per_day, 1, tx.MAX_BUYS, d.buys_per_day, 'buys_per_day'));
+  const days = Math.round(num(body.days, 1, 30, d.days, 'days'));
+  if (body.ceiling === undefined || body.ceiling === null || body.ceiling === '') throw refuse(`Enter a market-cap ceiling (in ${q.symbol}): the highest market cap a copied buy may pay.`, 400);
+  const ceiling = num(body.ceiling, 1e-6, 1e15, null, 'ceiling');
+  if ((body.min_pool === undefined || body.min_pool === null || body.min_pool === '') && !d.min_pool) throw refuse(`Enter a pool depth (in ${q.symbol}): ${q.symbol}'s price couldn't be read to suggest one.`, 400);
+  const minPool = num(body.min_pool, 1e-6, 1e12, d.min_pool, 'min_pool');
+  const maxImpactPct = num(body.max_impact_pct, 0.01, tx.MAX_IMPACT_BPS / 100, d.max_impact_pct, 'max_impact_pct');
+  const maxSlipPct = num(body.max_slip_pct, 0, 100, d.max_slip_pct, 'max_slip_pct');
+  const maxLossPct = num(body.max_loss_pct, 0, 100, d.max_loss_pct, 'max_loss_pct');
+  const takeProfitX = num(body.take_profit_x, 1.01, 1000, d.take_profit_x, 'take_profit_x');
+  const holdHours = body.max_hold_hours === null || body.max_hold_hours === 0 || body.max_hold_hours === 'off' ? null : num(body.max_hold_hours, 0.1, 720, d.max_hold_hours, 'max_hold_hours');
+  const stopPct = body.stop_loss_pct === undefined || body.stop_loss_pct === null ? null : num(body.stop_loss_pct, 1, Math.max(1, maxLossPct), maxLossPct, 'stop_loss_pct');
+  const p = {
+    executor: cfg.executor, checker: cfg.checker, quote: q.address, perTradeMax: units(buy, q.decimals), periodMax: units(day, q.decimals), periodSecs: 86400, maxBuys: buysPerDay,
+    totalMax: units(total, q.decimals), maxMcap: units(ceiling, q.decimals), minLiquidity: units(minPool, q.decimals), maxImpactBps: Math.round(maxImpactPct * 100),
+    validUntil: Math.floor(Date.now() / 1000) + days * 86400, maxLossBps: Math.round(maxLossPct * 100),
+  };
+  if (p.perTradeMax > p.periodMax) p.periodMax = p.perTradeMax;
+  if (p.periodMax > p.totalMax) p.totalMax = p.periodMax;
+  const open = tx.openCall(cfg.contract, p);
+  try { await provider(chain).call({ from: owner, to: cfg.contract, data: open.data }); } catch (err) {
+    const e = tx.budgetError(tx.revertData(err));
+    throw refuse(`In a simulation the contract refuses this budget${e ? ` (${e.name})` : `: ${err.shortMessage || err.message}`}. Nothing was sent.`);
+  }
+  const { rows: others } = await db.query(`SELECT total_max::text AS t FROM dex_budgets WHERE account_id = $1 AND chain = $2 AND quote = $3 AND state = 'open'`, [account.id, chain, q.address]);
+  const approveFor = p.totalMax + others.reduce((s, r) => s + BigInt(r.t), 0n);
+  const [held, allowed, native] = await Promise.all([
+    read(chain, q.address, ERC20, 'balanceOf', [owner]).then(BigInt), read(chain, q.address, ERC20, 'allowance', [owner, cfg.contract]).then(BigInt), provider(chain).getBalance(owner).then(BigInt),
+  ]);
+  const calls = [];
+  if (held < p.totalMax) {
+    const need = p.totalMax - held;
+    if (!q.wrapsNative) throw refuse(`Your wallet holds ${fmt(whole(held, q.decimals))} of the ${fmt(whole(p.totalMax, q.decimals))} ${q.symbol} this budget can spend. Add ${q.symbol} to your wallet first, or lower the total.`);
+    if (native < need) throw refuse(`Your wallet holds ${fmt(whole(native, 18))} ${q.native} and ${fmt(whole(held, 18))} ${q.symbol}: not the ${fmt(whole(p.totalMax, 18))} ${q.symbol} this budget can spend, plus the network fees.`);
+    calls.push(tx.wrapCall(q.address, need, q.symbol));
+  }
+  if (allowed < approveFor) calls.push(tx.approveCall(q.address, cfg.contract, approveFor, q.symbol));
+  calls.push(open);
+  const { rows: [row] } = await db.query(
+    `INSERT INTO dex_budgets (account_id, chain, contract, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until, max_slip_pct, take_profit_x, max_hold_hours, stop_loss_pct)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, to_timestamp($19), $20, $21, $22, $23) RETURNING *`,
+    [account.id, chain, cfg.contract, owner, cfg.executor, cfg.checker, q.address, q.symbol, q.decimals, p.perTradeMax.toString(), p.periodMax.toString(), p.periodSecs, p.maxBuys, p.totalMax.toString(),
+      p.maxMcap.toString(), p.minLiquidity.toString(), p.maxImpactBps, p.maxLossBps, p.validUntil, maxSlipPct, takeProfitX, holdHours, stopPct]);
+  return {
+    budget: view(row),
+    disclosure: disclosure({ chain, symbol: q.symbol, total, day, buy, maxLossPct, minPool, maxImpactPct, maxSlipPct, usd: d.quote_usd }),
+    hold: await read(chain, cfg.contract, B, 'holdOf', [owner]).then(a => String(a).toLowerCase()).catch(() => null),
+    costs: { fee: `RektBull's 1% of the ${q.symbol} each buy spends and of the ${q.symbol} each sale brings, taken by the contract. RektBull pays the network fees of buys and sales; you pay those of opening, cancelling and withdrawing.` },
+    calls: { chain_id: '0x' + CHAINS[chain].chainId.toString(16), calls },
+  };
+}
+
+async function own(account, id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id))) throw refuse('No such budget.', 404);
+  const { rows: [b] } = await db.query('SELECT * FROM dex_budgets WHERE id = $1 AND account_id = $2', [id, account.id]);
+  if (!b) throw refuse('No such budget.', 404);
+  return b;
+}
+
+/** The budget opened: read from the receipt of the transaction that sent openBudget (its BudgetOpened event). */
+async function confirm(account, id, body = {}) {
+  const b = await own(account, id);
+  if (b.state === 'open') return { state: 'open', budget: view(b) };
+  const hash = String(body.tx_hash || '').toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(hash)) throw refuse('tx_hash must be the transaction that opened the budget.', 400);
+  const receipt = await provider(b.chain).getTransactionReceipt(hash).catch(() => null);
+  if (!receipt) return { waiting: true, message: 'Not on the chain yet: try again in a few seconds.' };
+  if (receipt.status !== 1) throw refuse('That transaction failed onchain: the budget wasn\'t opened.', 409);
+  const ev = tx.events(receipt.logs, b.contract).find(e => e.name === 'BudgetOpened' && String(e.args.owner).toLowerCase() === b.owner);
+  if (!ev) throw refuse('That transaction didn\'t open a budget for your wallet.', 409);
+  const a = ev.args;
+  if (String(a.executor).toLowerCase() !== b.executor || String(a.checker).toLowerCase() !== b.checker || String(a.quote).toLowerCase() !== b.quote
+    || BigInt(a.totalMax) !== BigInt(b.total_max) || BigInt(a.perTradeMax) !== BigInt(b.per_trade) || BigInt(a.maxMcap) !== BigInt(b.max_mcap)
+    || BigInt(a.minLiquidity) !== BigInt(b.min_liquidity) || Number(a.maxImpactBps) !== b.max_impact_bps || Number(a.maxLossBps) !== b.max_loss_bps) {
+    throw refuse('The budget opened onchain isn\'t the one prepared.', 409);
+  }
+  const { rows: [row] } = await db.query(`UPDATE dex_budgets SET state = 'open', budget_id = $2, open_tx = $3, confirmed_at = now() WHERE id = $1 AND state = 'prepared' RETURNING *`, [b.id, a.id.toString(), hash]);
+  return { state: 'open', budget: view(row || b) };
+}
+
+async function cancel(account, id) {
+  const b = await own(account, id);
+  if (b.budget_id === null) { await db.query(`DELETE FROM dex_budgets WHERE id = $1 AND state = 'prepared'`, [b.id]); return { cancelled: true, calls: { chain_id: '0x' + CHAINS[b.chain].chainId.toString(16), calls: [] } }; }
+  const { rows: others } = await db.query(`SELECT total_max::text AS t FROM dex_budgets WHERE account_id = $1 AND chain = $2 AND quote = $3 AND state = 'open' AND id <> $4`, [account.id, b.chain, b.quote, b.id]);
+  const keep = others.reduce((s, r) => s + BigInt(r.t), 0n);
+  return {
+    note: keep ? `Your ${b.quote_symbol} stays approved for your other open budgets.` : `Your ${b.quote_symbol} approval is revoked.`,
+    positions: 'Coins your budget bought stay in your hold and keep their exits until you withdraw them.',
+    calls: { chain_id: '0x' + CHAINS[b.chain].chainId.toString(16), calls: [tx.cancelCall(b.contract, BigInt(b.budget_id)), tx.approveCall(b.quote, b.contract, keep, b.quote_symbol)] },
+  };
+}
+
+async function withdraw(account, positionId) {
+  if (!/^\d+$/.test(String(positionId))) throw refuse('No such position.', 404);
+  const { rows: [p] } = await db.query(`SELECT p.*, b.contract FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id WHERE p.id = $1 AND p.account_id = $2`, [positionId, account.id]);
+  if (!p) throw refuse('No such position.', 404);
+  return { calls: { chain_id: '0x' + CHAINS[p.chain].chainId.toString(16), calls: [tx.withdrawCall(p.contract, p.token)] } };
+}
+
+/** The service's own settings: the copy's price limit and the exits, changed at any time without a signature. */
+async function setSettings(account, id, body = {}) {
+  const b = await own(account, id);
+  const takeProfitX = num(body.take_profit_x, 1.01, 1000, Number(b.take_profit_x), 'take_profit_x');
+  const hold = body.max_hold_hours === null || body.max_hold_hours === 0 || body.max_hold_hours === 'off' ? null : num(body.max_hold_hours, 0.1, 720, b.max_hold_hours ? Number(b.max_hold_hours) : DEFAULTS.max_hold_hours, 'max_hold_hours');
+  const stop = body.stop_loss_pct === undefined ? b.stop_loss_pct : body.stop_loss_pct === null ? null : num(body.stop_loss_pct, 1, Math.max(1, b.max_loss_bps / 100), b.max_loss_bps / 100, 'stop_loss_pct');
+  const slip = num(body.max_slip_pct, 0, 100, Number(b.max_slip_pct), 'max_slip_pct');
+  const { rows: [row] } = await db.query(`UPDATE dex_budgets SET take_profit_x = $2, max_hold_hours = $3, stop_loss_pct = $4, max_slip_pct = $5 WHERE id = $1 RETURNING *`, [b.id, takeProfitX, hold, stop, slip]);
+  return { budget: view(row) };
+}
+
+function view(b) {
+  const d = b.quote_decimals;
+  return {
+    id: b.id, chain: b.chain, chain_name: CHAINS[b.chain].label, state: b.state, budget_id: b.budget_id === null ? null : String(b.budget_id), contract: b.contract, owner: b.owner, checker: b.checker,
+    quote: b.quote, quote_symbol: b.quote_symbol,
+    buy: whole(b.per_trade, d), day: whole(b.period_max, d), buys_per_day: Number(b.max_buys), total: whole(b.total_max, d), ceiling: whole(b.max_mcap, d),
+    min_pool: whole(b.min_liquidity, d), max_impact_pct: b.max_impact_bps / 100, max_slip_pct: Number(b.max_slip_pct),
+    max_loss_pct: b.max_loss_bps / 100, valid_until: b.valid_until, take_profit_x: Number(b.take_profit_x),
+    max_hold_hours: b.max_hold_hours === null ? null : Number(b.max_hold_hours), stop_loss_pct: b.stop_loss_pct === null ? null : Number(b.stop_loss_pct),
+    created_at: b.created_at, confirmed_at: b.confirmed_at,
+  };
+}
+
+async function list(account) {
+  const cfg = config();
+  const { rows: budgets } = await db.query(`SELECT * FROM dex_budgets WHERE account_id = $1 AND state <> 'prepared' ORDER BY created_at DESC LIMIT 20`, [account.id]);
+  const { rows: positions } = await db.query(`SELECT * FROM dex_budget_positions WHERE account_id = $1 ORDER BY opened_at DESC LIMIT 50`, [account.id]);
+  const { rows: trades } = await db.query(`SELECT t.* FROM dex_budget_trades t JOIN dex_budgets b ON b.id = t.budget_id WHERE b.account_id = $1 ORDER BY t.id DESC LIMIT 30`, [account.id]);
+  const out = [];
+  for (const row of budgets) {
+    const b = view(row);
+    const q = quoteBy(row.chain, row.quote);
+    if (b.state === 'open' && !cfg.off) {
+      const [ob, recent] = await Promise.all([read(row.chain, row.contract, B, 'budgets', [BigInt(row.budget_id)]), read(row.chain, row.contract, B, 'recentOf', [BigInt(row.budget_id)])]).catch(() => [null, null]);
+      if (ob) { const r = tx.room(ob, recent, Math.floor(Date.now() / 1000)); b.room = { now: whole(r.amount, q.decimals), buys_left_today: r.buysLeft, used_today: whole(r.periodUsed, q.decimals), used_in_all: whole(ob.totalUsed, q.decimals), source: `the budget in RektBull's DEX Budgets contract on ${CHAINS[row.chain].label}, as the contract counts it` }; }
+    }
+    const usd = await quoteUsd(q);
+    out.push({ ...b, disclosure: disclosure({ chain: row.chain, symbol: row.quote_symbol, total: b.total, day: b.day, buy: b.buy, maxLossPct: b.max_loss_pct, minPool: b.min_pool, maxImpactPct: b.max_impact_pct, maxSlipPct: b.max_slip_pct, usd }) });
+  }
+  return {
+    off: cfg.off || null,
+    chains: cfg.off ? [] : Object.keys(cfg.contracts).map(c => ({ chain: c, name: CHAINS[c].label, quotes: quotesOf(c).map(q => ({ address: q.address, symbol: q.symbol })) })),
+    budgets: out,
+    positions: positions.map(p => {
+      const q = quoteBy(p.chain, p.quote);
+      return {
+        id: Number(p.id), budget_id: p.budget_id, chain: p.chain, token: p.token, symbol: p.symbol, state: p.state, venue: tx.venueName(p.chain, p.route), pool: p.pool,
+        quote_symbol: q?.symbol, cost: whole(p.cost, q.decimals), value: p.last_value === null ? null : whole(p.last_value, q.decimals), amount: p.amount, decimals: p.decimals,
+        opened_at: p.opened_at, exit_reason: p.exit_reason, last_error: p.last_error, closed_at: p.closed_at, copy_wallet: p.copy_wallet,
+      };
+    }),
+    trades: trades.map(t => ({ chain: t.chain, side: t.side, token: t.token, venue: tx.venueName(t.chain, t.route), state: t.state, reason: t.reason, tx_hash: t.tx_hash, explorer: CHAINS[t.chain].explorerTx(t.tx_hash), error: t.error, at: t.created_at })),
+  };
+}
+
+module.exports = {
+  DEFAULTS, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, LOCK_ID, CHAINS,
+  config, ready, contractCheck, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, fireCopy,
+  exitReason, valueOf, exits, confirmTrades, syncPosition, reconcile, tick, listen, unlisten,
+  prepare, confirm, cancel, withdraw, setSettings, list, defaults, disclosure, nextNonce,
+  _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },
+  _setExecutor: fn => { testExecutor = fn; },
+};

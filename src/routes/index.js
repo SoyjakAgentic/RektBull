@@ -746,13 +746,22 @@ router.delete('/v1/wallet-tracker/wallets/:id', requireAuth, trackerCall(req => 
 router.put('/v1/wallet-tracker/wallets/:id/copy', requireAuth, trackerCall(req => walletTracker.setCopy(req.account.id, req.params.id, req.body || {})));
 // Copy a followed Solana wallet's buys automatically, with the account's copy budget (docs/SNIPER.md, "Copy buys").
 router.put('/v1/wallet-tracker/wallets/:id/auto-copy', requireAuth, trackerCall(req => walletTracker.setAutoCopy(req.account.id, req.params.id, !!(req.body || {}).on)));
-// Wallets ranked by realised profit on pump.fun (Solana) and four.meme (BNB Chain), services/walletRankings.js:
-// public, kept five minutes. ?chain=solana (the default) or bsc.
+// Wallets ranked on pump.fun (Solana) and four.meme (BNB Chain), services/walletRankings.js: public, kept five minutes.
+// ?chain=solana (the default) or bsc; ?window=24h, 7d (the default), 30d or 90d; ?sort=copy (what a copier would have
+// made, the default) or profit (the wallet's own).
 router.get('/v1/wallet-tracker/top', async (req, res) => {
   if (!env.databaseUrl) return res.status(503).json({ error: 'unavailable', message: 'The ranking needs the database.' });
   const chain = String(req.query.chain || 'solana');
-  if (!['solana', 'bsc'].includes(chain)) return res.status(400).json({ error: 'bad_chain', message: 'chain must be solana or bsc.' });
-  res.json(await require('../services/walletRankings').top(String(req.query.window || '7d'), chain));
+  const venues = [...Object.keys(require('../services/walletRankings').CHAINS), 'all'];
+  if (!venues.includes(chain)) return res.status(400).json({ error: 'bad_chain', message: `chain must be one of: ${venues.join(', ')}.` });
+  const wr = require('../services/walletRankings');
+  const windowName = String(req.query.window || '7d');
+  const sort = String(req.query.sort || 'copy');
+  if (!wr.WINDOWS[windowName]) return res.status(400).json({ error: 'bad_window', message: `window must be one of: ${Object.keys(wr.WINDOWS).join(', ')}.` });
+  if (!wr.SORTS.includes(sort)) return res.status(400).json({ error: 'bad_sort', message: `sort must be one of: ${wr.SORTS.join(', ')}.` });
+  // All venues: every board in one list, in dollars, by the wallet's own profit (services/allVenues.js).
+  if (chain === 'all') return res.json(await require('../services/allVenues').board(windowName));
+  res.json(await wr.top(windowName, chain, sort));
 });
 
 // ── Where alerts go: Telegram, email, browser push ──
@@ -818,6 +827,7 @@ router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Wat
 router.use(require('./sniper')); // the graduation sniper: budgets in the order program, automatic buys at graduation and exits
 router.use(require('./memeOrders')); // the same on BNB Chain and Base (the Meme Router)
 router.use(require('./memeBudgets')); // budgets on BNB Chain and Base (the Meme Budgets contract): the sniper and copy buys
+router.use(require('./dexBudgets')); // copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (the DEX Budgets contract)
 router.use(require('./crosschain')); // cross-chain swaps: Relay first, then LI.FI
 router.use(require('./cow')); // CoW Swap: swaps signed as orders, settled by CoW's solvers
 router.use(require('./polymarket'));

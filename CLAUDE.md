@@ -27,9 +27,12 @@
   it out. Polymarket winnings redeemed through RektBull carry a 10% share of
   the profit (payout minus what the shares cost; nothing on a loss), a pUSD
   transfer in the same batch the user signs. Orders from the AI (an approved proposal or an automatic
-  entry) carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
-  maker by default), charged by Polymarket on fills only; until then they carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
-  Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits. Meme coin picks
+  entry) and automatic copies of a followed Polymarket trader (docs/POLYMARKET.md, "Copy trading"; buys and sales)
+  carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
+  maker by default), charged by Polymarket on fills only; until then they carry the main code. One-tap copies the
+  user's wallet signs carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
+  Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits; copies cost no
+  AI credits. Meme coin picks
   are free (docs/MEME_PROPOSALS.md): the trade's 1% fee pays for them. Cross-chain swaps (docs/CROSSCHAIN.md) carry
   `CROSSCHAIN_FEE_BPS` (0.5%) on top of the provider's own, shown in every quote (a quote without it is refused):
   through Relay (first) an app fee, a balance at Relay that only the fee wallet's own signature claims, to itself;
@@ -98,8 +101,14 @@
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,
   per-order and 24-hour limits and region are enforced by `src/polymarket/auto.js`, **not onchain**, and
   the page must say so, and the term, and that the most a user can lose is their Polymarket wallet. It
-  only buys, from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
-  is never blocked. Its fee is charged to AI credits only on a fill.
+  buys from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
+  is never blocked. Its fee is charged to AI credits only on a fill. **Widened by the owner to copy trading
+  (3 December 2026)** (`src/polymarket/copy.js`): it also copies a Polymarket trader the user follows and chose
+  to copy automatically: fill-and-kill buys at no more than the trader's price plus the user's limit, within the
+  same limits, and, to follow the trader's exits (if the user chose to), fill-and-kill sales of only what copying
+  bought for that trader, at no less than the trader's price minus that limit; the money stays in the user's
+  Polymarket wallet. Which trades are copied, and when, is the trade service's rule, not Polymarket's, and the page
+  must say so. The key is used only by the trade service (the worker only plans the AI's entries).
   **The third exception, approved by the owner: Solana budgets** (docs/BUDGET_ORDERS.md). RektBull's
   executor chooses the buys (automatic sniping, copy buys) instead of the user, but the limits are
   enforced **onchain** by the audited order program: per trade, per rolling period (amount and count),

@@ -8,7 +8,7 @@
  * A fill is matched to a user only by what proves the user's own key is behind it (final review, FR-A1, A3):
  *   - a TAKER fill, by the hash of the order RektBull prepared (`takerOrderHash`), when that order was for the fill's
  *     wallet. The hash covers the order's signer, the account's own key, so a filled order with it was that key's;
- *     an automatic entry's hash is the order RektBull's Session Key signed for the user's Deposit Wallet;
+ *     an automatic entry's (or automatic copy's) hash is the order RektBull's Session Key signed for the user's Deposit Wallet;
  *   - otherwise, by the fill's wallet, only when it's derived from an account's own key: the key itself (an EOA) or
  *     the Deposit Wallet worked out from it. A wallet an account only named (a Proxy, a Safe, an older Deposit
  *     Wallet; anyone can name any address) is never matched this way.
@@ -50,6 +50,12 @@ async function accountFor(t) {
       [hash],
     );
     if (a && String(a.wallet).toLowerCase() === maker) return a.account_id;
+    // An automatic copy of a followed trader (polymarket/copy.js), signed by the Session Key for the Deposit Wallet.
+    const { rows: [c] } = await db.query(
+      `SELECT c.account_id, s.wallet FROM polymarket_copy_orders c JOIN polymarket_sessions s ON s.id = c.session_id WHERE lower(c.order_hash) = $1 LIMIT 1`,
+      [hash],
+    );
+    if (c && String(c.wallet).toLowerCase() === maker) return c.account_id;
   }
   // By the wallet: the newest order or session for it whose own key it's derived from.
   const { rows } = await db.query(

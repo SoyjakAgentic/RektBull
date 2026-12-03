@@ -589,6 +589,8 @@ ul.signals li.warn { color: var(--warn); }
 .plot.candles .up { stroke: var(--ok); fill: var(--ok); }
 .plot.candles .down { stroke: var(--bad); fill: var(--bad); }
 table.rank.compact { min-width: 520px; }
+table.rank .nowrap, table.rank .btn { white-space: nowrap; }
+table.rank.wide { min-width: 1000px; }
 table.rank td.ok { color: var(--ok); font-weight: 600; } table.rank td.bad { color: var(--bad); font-weight: 600; } table.rank td.warn { color: var(--warn); }
 ul.links { margin: 6px 0; padding-left: 1.1em; font-size: 13.5px; overflow-wrap: anywhere; }
 ul.links .bad { color: var(--bad); } .small.warn { color: var(--warn); }

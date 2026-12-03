@@ -456,6 +456,8 @@ async function tickChain(chain, wallets, budget) {
   for (const d of fresh.filter(x => x.side === 'sell')) await copySold(d);
   // Every buy on BNB Chain or Base that someone copies automatically, with a copy budget (trade/memeBudgets.js).
   if (['base', 'bsc'].includes(chain)) for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
+  // And on every EVM chain, with a copy budget in DEX pools (trade/dexBudgets.js): the pool it bought in and its price.
+  for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
   if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, not_alerted: fresh.length - toAlert.length });
@@ -483,6 +485,7 @@ async function copySold(d) {
       await require('../trade/sniper').copySellSignal(d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
       return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason);
     }
+    if (d.chain !== 'solana') await require('../trade/dexBudgets').copySellSignal(d.chain, d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
     if (['base', 'bsc'].includes(d.chain)) {
       await require('../trade/memeBudgets').copySellSignal(d.chain, d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
       return await require('../trade/memeOrders').copySellSignal(d.chain, d.wallet, d.token, reason);

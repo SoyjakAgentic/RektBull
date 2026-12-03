@@ -29,7 +29,10 @@ test('the disclosures name the duration, who keeps the limits, what it does, the
   assert.match(d.duration, /earlier date you choose/);
   assert.match(d.can_do, /doesn't let it withdraw/);
   assert.match(d.limits, /not onchain/);
-  assert.match(d.what_it_does, /Only buys/); assert.match(d.what_it_does, /10 points/); assert.match(d.what_it_does, /at least \$25/); assert.match(d.what_it_does, /never sells/);
+  assert.match(d.what_it_does, /The AI's entries: buys/); assert.match(d.what_it_does, /10 points/); assert.match(d.what_it_does, /at least \$25/); assert.match(d.what_it_does, /never sold for you/);
+  assert.match(d.what_it_does, /Copies of traders you follow/); assert.match(d.what_it_does, /what copying bought/); assert.match(d.what_it_does, /never sells anything else you hold/);
+  assert.match(d.limits, /traders copied/);
+  assert.match(d.fee, /copies don't/);
   assert.match(d.fee, /AI builder fee of 1% of what fills/); assert.match(d.fee, /automation fee of 1% of what fills, at least \$0\.25/);
   assert.match(d.fee, /Nothing is charged for an order that doesn't fill/);
   assert.match(d.most_you_can_lose, /Polymarket wallet/);

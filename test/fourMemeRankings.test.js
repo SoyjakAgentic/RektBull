@@ -100,7 +100,13 @@ test('wallet rankings on BNB Chain: four.meme\'s trades, BNB-quoted only, ranked
   assert.deepEqual([day.chain, day.wallet, Number(day.r), day.coins, day.wins, day.snipes], ['bsc', W, 2_375_000_000, 5, 5, 1],
     'in gwei: 2.375 BNB from five coins; the snipe, the creator\'s trade and the USD1 coin\'s left out');
 
-  const top = await require('../src/services/walletRankings').top('7d', 'bsc');
+  // The stream stamps four.meme's trades as they arrive, so here each coin is held 0 seconds: the hold rule (tested in
+  // walletRankings.test.js) is set aside.
+  const wrMod = require('../src/services/walletRankings');
+  const minHold = wrMod.RULES.min_hold_s;
+  wrMod.RULES.min_hold_s = 0;
+  t.after(() => { wrMod.RULES.min_hold_s = minHold; });
+  const top = await wrMod.top('7d', 'bsc');
   assert.deepEqual([top.chain, top.unit, top.venue, top.stream], ['bsc', 'BNB', 'four.meme', true]);
   assert.equal(top.wallets.length, 1);
   assert.deepEqual([top.wallets[0].wallet, top.wallets[0].realised_native, top.wallets[0].realised_usd, top.wallets[0].coins], [W, 2.375, 1425, 5]);

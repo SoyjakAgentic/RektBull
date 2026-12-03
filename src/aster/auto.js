@@ -37,7 +37,7 @@ const { logSignature } = require('../trade/signers');
 const DAY = 86400000;
 const MIN_ORDER_USD = 5;
 const STALE_MS = 2 * 60 * 1000;
-const LOCK_ID = 727004; // hyperliquid/auto.js is 727002, its copy watcher 727003
+const LOCK_ID = 727032; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }
