@@ -47,7 +47,7 @@ const MAX_DAYS = 30;
 const DAY = 86400000;
 const MIN_ORDER_USD = 10; // Hyperliquid's smallest order
 const STALE_MS = 2 * 60 * 1000; // a queued order older than this is refused, not sent at a price nobody saw
-const LOCK_ID = 727002;
+const LOCK_ID = 727033; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }

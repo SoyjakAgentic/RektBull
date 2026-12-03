@@ -276,7 +276,7 @@ provider; switching is two settings.
       old and new workers together, for a reconnect's overlap, and for trying
       a staging worker.
   - **The lock:** only one worker streams. It holds a Postgres advisory lock
-    (727020) on a database connection of its own.
+    (727030) on a database connection of its own.
     - **Standby:** any other worker waits and checks every 30 seconds. When the
       holder stops, or its database connection drops (which frees the lock),
       one standby takes over.
