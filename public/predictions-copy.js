@@ -46,7 +46,7 @@
   }
 
   async function load() {
-    if (!RB.signedIn()) { $('copy-about').textContent = 'Sign in with an EVM wallet to follow Polymarket traders.'; return loadLeaders(); }
+    if (!RB.signedIn()) { $('copy-about').textContent = 'Sign in with an EVM wallet to follow Polymarket traders.'; loadRanks(); return loadLeaders(); }
     try {
       o = await api('GET', '/v1/polymarket/copy');
       $('copy-about').textContent = `Follow any Polymarket trader: see their trades, copy one with a tap (your wallet signs), or copy them automatically within your automatic-trading limits. ${o.how}`;
@@ -67,6 +67,7 @@
         el('td', {}, c.status, c.error ? el('div', { class: 'sub' }, c.error) : ''))));
       if (signalId) { const s = o.signals.find(x => x.id === signalId); if (s) $('copy-card').scrollIntoView(); }
     } catch (err) { msg(err.message, 'bad'); }
+    loadRanks();
     await loadLeaders();
   }
 
@@ -79,6 +80,36 @@
         el('td', {}, el('button', { type: 'button', onclick: () => { $('cp-leader').value = l.address; if (l.name && !$('cp-label').value) $('cp-label').value = l.name.slice(0, 40); look(); } }, 'Look')))));
       $('copy-leaders-note').textContent = `${b.how} ${b.note} Source: ${b.source}.`;
     } catch (err) { $('copy-leaders-note').textContent = `Polymarket's leaderboard couldn't be read: ${err.message}`; }
+  }
+
+  // RektBull's own boards (polymarket/rankings.js): by profit from each trader's own positions, by stated rules.
+  const BADGES = {
+    consistent: ['Consistent', 'ok', 'On the 7-, 30- and 90-day boards at once.'],
+    one_big_win: ['One big win', '', 'One market made over half of the profit.'],
+  };
+  let pmWindow = '7d';
+  const pct = v => (v === null || v === undefined ? '—' : `${v > 0 ? '+' : ''}${v}%`);
+  const pick = (address, name) => { $('cp-leader').value = address; if (name && !$('cp-label').value) $('cp-label').value = String(name).slice(0, 40); look(); };
+  async function loadRanks() {
+    for (const b of document.querySelectorAll('#copy-card [data-pm-window]')) b.setAttribute('aria-pressed', String(b.dataset.pmWindow === pmWindow));
+    try {
+      const r = await api('GET', `/v1/polymarket/rankings?window=${pmWindow}`);
+      $('pm-ranks-rules').replaceChildren(...r.rules.map(t => el('li', {}, t)));
+      $('pm-ranks').replaceChildren(...r.traders.map(t => el('tr', {},
+        el('td', { class: 'num' }, String(t.rank)),
+        el('td', {}, el('a', { href: t.profile_url, target: '_blank', rel: 'noopener' }, t.name || short(t.address)), el('div', { class: 'sub' }, short(t.address)),
+          t.badges.length ? el('div', {}, ...t.badges.map(b => el('span', { class: `tag ${BADGES[b]?.[1] || ''}`.trim(), style: 'margin-left:0;margin-right:6px', title: BADGES[b]?.[2] || '' }, BADGES[b]?.[0] || b))) : null),
+        el('td', { class: `num ${t.profit_usd > 0 ? 'up' : t.profit_usd < 0 ? 'down' : ''}` }, usd(t.profit_usd), el('div', { class: 'sub' }, pct(t.return_pct))),
+        el('td', { class: 'num' }, String(t.markets), el('div', { class: 'sub' }, t.win_rate_pct === null ? '—' : `${t.win_rate_pct}% won`)),
+        el('td', { class: 'num' }, t.no_losses ? 'no losses' : t.profit_factor === null ? '—' : String(t.profit_factor)),
+        el('td', { class: `num ${t.open_loss_usd < 0 ? 'down' : ''}` }, t.open_loss_usd < 0 ? usd(t.open_loss_usd) : '—'),
+        el('td', { class: 'num nowrap' }, usd(t.best_usd), t.best_share_pct === null ? '' : el('div', { class: 'sub' }, `${t.best_share_pct}% of profit`)),
+        el('td', {}, el('button', { type: 'button', class: 'btn', onclick: () => pick(t.address, t.name) }, 'Look')))));
+      const read = r.read ? ` ${r.read.traders} traders read${r.read.unreadable ? `, ${r.read.unreadable} couldn't be (left out)` : ''}, ${new Date(r.computed_at).toLocaleString()}.` : '';
+      const failed = r.last_failed ? ` The last refresh failed (${r.last_failed.why}); this is the one before.` : '';
+      $('pm-ranks-note').textContent = (r.empty_reason && r.last_failed ? `RektBull's ranking couldn't be worked out yet: ${r.last_failed.why}.` : '') || r.empty_reason
+        || `${r.traders.length ? '' : `No trader meets the rules for the last ${{ '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days' }[r.window]}. `}Ranked by their own profit: what a copier would have made isn't worked out on Polymarket (a copy buys after the trader, at the price then).${read}${failed} Source: ${r.source}.`;
+    } catch (err) { $('pm-ranks-note').textContent = `RektBull's ranking couldn't be read: ${err.message}`; }
   }
 
   async function look() {
@@ -158,6 +189,7 @@
   $('cp-follow').addEventListener('click', follow);
   $('cp-look').addEventListener('click', look);
   $('cp-period').addEventListener('change', loadLeaders);
+  for (const b of document.querySelectorAll('#copy-card [data-pm-window]')) b.addEventListener('click', () => { pmWindow = b.dataset.pmWindow; loadRanks(); });
   RB.onSignedIn(load);
   load();
 })();

@@ -116,6 +116,23 @@ async function positions(wallet, { pages = 5, fresh = false } = {}) {
 }
 
 /**
+ * A wallet's positions by status ('OPEN', the default superset with resolved-but-held ones, or 'CLOSED': exited), last
+ * active from `start` (unix seconds; 0: any time), 500 a page, following the cursor with the same wallet, up to `pages`.
+ * Not cached: the trader rankings read each wallet once a refresh.
+ */
+async function positionsByStatus(wallet, { status = 'OPEN', start = 0, pages = 4 } = {}) {
+  const params = { user: String(wallet).toLowerCase(), status, limit: 500, ...(start > 0 ? { start: Math.floor(start) } : {}) };
+  const out = []; let cursor = null;
+  for (let i = 0; i < pages; i++) {
+    const page = await read('data', DATA, '/v2/positions', cursor ? { user: params.user, cursor } : params);
+    out.push(...(page?.data || []));
+    cursor = page?.pagination?.next_cursor || null;
+    if (!cursor) return { positions: out, complete: true };
+  }
+  return { positions: out, complete: false };
+}
+
+/**
  * A wallet's trades from `start` (unix seconds, inclusive), newest first, maker fills included (taker_only=false: a
  * trader's resting orders count too). Fresh, never cached: copy trading reads it. Follows the cursor, re-sending the
  * same filters (the docs' rule for feeds), up to `pages`.
@@ -192,6 +209,6 @@ async function relayer(method, path, { params, body } = {}) {
 
 module.exports = {
   GAMMA, CLOB, DATA, RELAYER, SOURCES, http, PolymarketUnavailable,
-  events, event, market, search, book, builderTrades, positions, trades, leaderboard, standing, resolution,
+  events, event, market, search, book, builderTrades, positions, positionsByStatus, trades, leaderboard, standing, resolution,
   relayer, builderHeaders, builderConfigured, deployed, walletNonce,
 };
