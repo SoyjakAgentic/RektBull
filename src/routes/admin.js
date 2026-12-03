@@ -16,7 +16,8 @@ const services = require('../admin/services');
 const router = express.Router();
 const admin = [requireAuth, requireAdmin];
 const change = [requireAuth, requireFreshAdmin];
-const who = req => req.account.wallet;
+// The admin who made a change: the wallet that signed the session (an ADMIN_WALLETS entry, EVM or Solana: RR2-B6).
+const who = req => req.account.sw || req.account.wallet;
 const reasonOf = req => {
   const r = String(req.body?.reason || '').trim();
   if (r.length < 3) throw Object.assign(new Error('Say why (reason), so the log explains the change.'), { status: 400 });
@@ -143,9 +144,23 @@ const refAdmin = fn => async (req, res) => {
   }
 };
 const accountIdOf = v => { if (!/^\d{1,18}$/.test(String(v))) throw Object.assign(new Error('account must be an account number'), { status: 400 }); return Number(v); };
-router.get('/v1/admin/referrals', admin, refAdmin(async (_req, res) => res.json(await referrals.adminOverview())));
+router.get('/v1/admin/referrals', admin, refAdmin(async (_req, res) => { await settings.reload(); res.json(await referrals.adminOverview()); }));
+// The withdrawal limits (per account by default, all accounts a day, the review size, the earnings spike): never money.
+router.put('/v1/admin/referrals/limits', change, refAdmin(async (req, res) => {
+  const reason = reasonOf(req);
+  const value = req.body?.default ? null : { ...(settings.get('referrals') || {}), ...referrals.checkLimits(req.body || {}) };
+  await settings.set('referrals', value, { wallet: who(req), action: value ? 'referral_limits' : 'referral_limits_default', reason });
+  res.json(referrals.limits());
+}));
+router.put('/v1/admin/referrals/:account/limit', change, refAdmin(async (req, res) => res.json(await referrals.setAccountLimit(accountIdOf(req.params.account), req.body || {}, { wallet: who(req), reason: reasonOf(req) }))));
 router.post('/v1/admin/referrals/:account/frozen', change, refAdmin(async (req, res) => res.json(await referrals.setFrozen(accountIdOf(req.params.account), !!req.body?.frozen, { wallet: who(req), reason: reasonOf(req) }))));
 router.put('/v1/admin/referrals/:account/partner', change, refAdmin(async (req, res) => res.json(await referrals.setPartner(accountIdOf(req.params.account), req.body?.pct ?? null, { wallet: who(req), reason: reasonOf(req) }))));
+// A stuck payout (unconfirmed for 30 minutes) the owner checked on an explorer: never landed, its amount available again.
+// It sends nothing (rewards/payouts.js neverLanded; re-review RR-B5).
+router.post('/v1/admin/referrals/withdrawals/:id/never-landed', change, refAdmin(async (req, res) => res.json(referrals.present(await require('../rewards/payouts').neverLanded(req.params.id, { wallet: who(req), reason: reasonOf(req), replacedBy: req.body?.replaced_by || null })))));
+// A stuck EVM payout: the same transfer, at the same nonce, re-signed with a higher fee by the trade service (it can't
+// pay twice). It sends nothing new (rewards/payouts.js speedUp; owner's decision, 2 December 2026).
+router.post('/v1/admin/referrals/withdrawals/:id/speed-up', change, refAdmin(async (req, res) => res.json(referrals.present(await require('../rewards/payouts').requestSpeedUp(req.params.id, { wallet: who(req), reason: reasonOf(req) })))));
 router.post('/v1/admin/referrals/withdrawals/:id/review', change, refAdmin(async (req, res) => res.json(await referrals.review(req.params.id, !!req.body?.approve, { wallet: who(req), reason: reasonOf(req) }))));
 
 /* ── region blocks per trading venue: a country list, never a key or money ── */

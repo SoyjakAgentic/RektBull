@@ -229,19 +229,30 @@ async function approve(account, id) {
 
 /**
  * The user's wallet sent the trade. clickToPromptMs, from the page: how long from
- * the click until the wallet was asked to sign (kept on one-click trades).
+ * the click until the wallet was asked to sign (kept on one-click trades). stepHashes, on EVM when the wallet sent the
+ * calls one by one: each step's own transaction ({ step: hash }), where the trade service looks for the fee.
  */
-async function submitted(account, id, txHash, clickToPromptMs = null) {
+async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes = null) {
   const row = await load(account, id);
-  const ok = row.chain === 'solana' ? solana.isSignature(txHash) : /^0x[0-9a-fA-F]{64}$/.test(String(txHash || ''));
+  const isHash = h => /^0x[0-9a-fA-F]{64}$/.test(String(h || ''));
+  const ok = row.chain === 'solana' ? solana.isSignature(txHash) : isHash(txHash);
   if (!ok) throw Object.assign(new Error(row.chain === 'solana' ? 'tx_hash must be the transaction\'s signature' : 'tx_hash must be a transaction hash'), { status: 400 });
+  let steps = null;
+  if (stepHashes && row.chain !== 'solana') {
+    const known = new Set((row.calls?.calls || []).map(c => c.step));
+    const entries = typeof stepHashes === 'object' ? Object.entries(stepHashes) : [];
+    if (!entries.length || entries.length > known.size || entries.some(([step, h]) => !known.has(step) || !isHash(h))) {
+      throw Object.assign(new Error('step_hashes must name this trade\'s steps, each with a transaction hash'), { status: 400 });
+    }
+    steps = Object.fromEntries(entries.map(([step, h]) => [step, h.toLowerCase()]));
+  }
   const ms = Number(clickToPromptMs);
   const timed = clickToPromptMs !== null && clickToPromptMs !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
   const { rows } = await db.query(
-    `UPDATE trade_proposals SET status = 'submitted', tx_hash = $3, submitted_at = now(),
+    `UPDATE trade_proposals SET status = 'submitted', tx_hash = $3, submitted_at = now(), step_hashes = $5,
        plan = CASE WHEN $4::int IS NULL OR plan->'timing' IS NULL THEN plan ELSE jsonb_set(plan, '{timing,click_to_prompt_ms}', to_jsonb($4::int)) END
      WHERE id = $1 AND account_id = $2 AND status = 'approved' RETURNING *`,
-    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed],
+    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed, steps ? JSON.stringify(steps) : null],
   );
   if (!rows.length) throw Object.assign(new Error('only an approved proposal can be marked as sent'), { status: 409 });
   return present(rows[0]);

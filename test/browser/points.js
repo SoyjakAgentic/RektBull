@@ -18,8 +18,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
   await require('../../src/config/migrate').migrate();
   const points = require('../../src/rewards/points');
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', ['0x' + '12'.repeat(20)]);
-  await points.credit({ accountId: acct.id, source: 'perps', ref: 'fill-1', feeUsd: 40 }); // 100 points
-  await points.credit({ accountId: acct.id, source: 'polymarket_profit', ref: 'batch-1', feeUsd: 2 }); // 5 points
+  await points.credit({ accountId: acct.id, source: 'perps', ref: 'fill-1', feeUsd: 40 }); // 120 points (30%)
+  await points.credit({ accountId: acct.id, source: 'polymarket_profit', ref: 'batch-1', feeUsd: 2 }); // 6 points
   const token = require('../../src/auth/siwe').issueToken(acct);
   const server = require('../../src/app').createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -32,16 +32,16 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
   page.on('dialog', d => d.accept());
   try {
     await page.goto(url + '/points');
-    await page.locator('#balance', { hasText: '105 points' }).waitFor();
-    assert.match(await page.textContent('#balance'), /\$10\.50/);
+    await page.locator('#balance', { hasText: '126 points' }).waitFor();
+    assert.match(await page.textContent('#balance'), /\$12\.60/);
     assert.match(await page.textContent('#token-note'), /convertible 1:1 for a RektBull utility token/);
-    assert.match(await page.textContent('#supply'), /of 1,000,000,000 RektBull Points issued/);
-    assert.match(await page.textContent('#history'), /Hyperliquid perps fee[\s\S]*\+100/);
+    assert.match(await page.textContent('#supply'), /of 600,000,000 reward points issued so far \(of a 1,000,000,000 total supply\)/);
+    assert.match(await page.textContent('#history'), /Hyperliquid perps fee[\s\S]*\+120/);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     await page.locator('#subs tr', { hasText: 'Safety Pro, 30 days' }).getByRole('button', { name: 'Buy with points' }).click();
     await page.locator('#spend-msg', { hasText: 'is active until' }).waitFor();
     // The page says "is active until" and then reloads the balance, so wait for it.
-    await page.locator('#balance', { hasText: /(^|\D)15 points/ }).waitFor();
+    await page.locator('#balance', { hasText: /(^|\D)36 points/ }).waitFor();
     const { rows } = await db.query("SELECT product FROM passes WHERE account_id = $1", [acct.id]);
     assert.deepEqual(rows.map(r => r.product), ['pro_30d']);
     assert.deepEqual(errors, []);

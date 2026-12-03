@@ -474,14 +474,25 @@ async function submitted(account, id, txHash) {
 /** Relay's or LI.FI's own status for a sent swap: { status, dest_tx_hash, detail } (status null while it's on its way). */
 async function providerStatus(row) {
   if (row.provider === 'relay') {
+    // Without a request id there is nothing to ask Relay: say so rather than ask for ever (re-review, Info).
+    if (!row.request_id) return { status: 'failed', detail: 'Relay gave this quote no request id, so its progress can\'t be followed: check your wallet, or Relay\'s explorer' };
     const s = await relay.status(row.request_id);
     const dest = (s.txHashes || [])[0] || null;
-    if (s.status === 'success') return { status: 'success', dest_tx_hash: dest, detail: 'delivered' };
-    if (s.status === 'refund') return { status: 'refunded', dest_tx_hash: dest, detail: `refunded to your wallet${s.failReason ? ` (${s.failReason})` : ''}` };
+    // The deposit's own hash, as Relay saw it: recorded instead of whatever hash was reported for this swap, so a hash
+    // someone else reported for their own request can't be held by it (re-review RR-A5).
+    const evm = CHAINS[row.from_chain].evm;
+    const ins = (s.inTxHashes || []).map(h => (evm ? String(h).toLowerCase() : String(h)));
+    const mine = evm ? String(row.tx_hash || '').toLowerCase() : row.tx_hash;
+    // Relay lists no deposit: no hash is kept for this swap rather than the one reported, which could be anyone's (RR2-A6).
+    const deposit = ins.length ? (ins.includes(mine) ? mine : ins[0]) : '';
+    if (s.status === 'success') return { status: 'success', dest_tx_hash: dest, tx_hash: deposit, detail: 'delivered' };
+    if (s.status === 'refund') return { status: 'refunded', dest_tx_hash: dest, tx_hash: deposit, detail: `refunded to your wallet${s.failReason ? ` (${s.failReason})` : ''}` };
     if (s.status === 'failure' && s.refundFailReason) return { status: 'failed', dest_tx_hash: dest, detail: `failed and couldn't be refunded automatically (${s.refundFailReason}); Relay's support can help` };
     return { status: null, detail: s.status || 'on its way' };
   }
   const s = await lifi.status({ txHash: row.tx_hash, fromChain: CHAINS[row.from_chain].lifiId, toChain: CHAINS[row.to_chain].lifiId });
+  const wrong = lifiMismatch(row, s);
+  if (wrong) return { status: 'failed', dest_tx_hash: null, detail: `LI.FI's record of that transaction isn't this swap (${wrong}): no fee counts for it`, not_ours: true };
   const dest = s.receiving?.txHash || null;
   if (s.status === 'DONE') {
     if (s.substatus === 'REFUNDED') return { status: 'refunded', dest_tx_hash: dest, detail: s.substatusMessage || 'refunded' };
@@ -491,21 +502,107 @@ async function providerStatus(row) {
   return { status: null, detail: s.substatusMessage || String(s.status || 'on its way').toLowerCase() };
 }
 
+/**
+ * Why LI.FI's record of a transaction isn't this swap, or null (referral audit, F2: anyone's LI.FI transfer could be
+ * reported, and its fee would have counted). It must be this hash, from this wallet, to its recipient, sending at least
+ * what was quoted (less the fee, which LI.FI may report taken) of the quoted token, under RektBull's integrator name.
+ */
+function lifiMismatch(row, s) {
+  const evm = CHAINS[row.from_chain].evm;
+  const same = (a, b) => (evm ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : String(a || '') === String(b || ''));
+  const sameTo = (a, b) => (CHAINS[row.to_chain].evm ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : String(a || '') === String(b || ''));
+  if (s.status !== 'DONE' && s.status !== 'FAILED') return null; // on its way: nothing to judge yet
+  if (s.sending?.txHash && !same(s.sending.txHash, row.tx_hash)) return 'another transaction';
+  if (!same(s.fromAddress, row.sender)) return `sent from ${s.fromAddress || 'an unknown wallet'}`;
+  if (!sameTo(s.toAddress, row.recipient)) return `delivered to ${s.toAddress || 'an unknown wallet'}`;
+  const token = s.sending?.token?.address;
+  if (!same(token, row.from_token)) return `sending ${token || 'an unknown token'}`;
+  let amount;
+  try { amount = BigInt(s.sending?.amount ?? -1); } catch { amount = -1n; }
+  if (amount < BigInt(row.amount_in) - BigInt(row.fee_amount || 0)) return `sending ${s.sending?.amount ?? 'an unknown amount'}`;
+  if (String(s.metadata?.integrator || '') !== String(env.lifiIntegrator || '')) return `under integrator ${s.metadata?.integrator || 'none'}`;
+  return null;
+}
+
 /** Checks a sent swap with its provider (at most every 10 seconds); on success, the fee counts as earned and earns Points. */
+/**
+ * Whether the chain shows this swap's fee paid (referral audit re-review, RR-A4). Relay: its fee is RektBull's balance at
+ * Relay for this request, and the request's id came from RektBull's own quote, so Relay's "success" is the proof. LI.FI:
+ * the sender's own wallet ran exactly the quoted call, which carries RektBull's fee (the transaction is that call, or
+ * tracing finds it); a transfer under RektBull's name that the user built themselves pays nothing and counts nothing.
+ * { ok, why }; throws when the chain couldn't be read (asked again on the next check).
+ */
+async function feeShown(row) {
+  if (row.provider === 'relay') return { ok: true, chain: row.from_chain, hash: row.request_id || row.tx_hash, payment: 'relay' };
+  if (!CHAINS[row.from_chain].evm) return { ok: false, why: 'its transaction couldn\'t be checked' };
+  const call = (row.calls?.calls || []).find(c => c.step === 'swap');
+  if (!call) return { ok: false, why: 'it has no quoted call to check' };
+  const [receipt, tx] = await Promise.all([
+    rpc.evmRpc(row.from_chain, 'eth_getTransactionReceipt', [row.tx_hash]),
+    rpc.evmRpc(row.from_chain, 'eth_getTransactionByHash', [row.tx_hash]),
+  ]);
+  if (!receipt || !tx) throw new Error('its transaction isn\'t visible yet');
+  if (receipt.status !== '0x1') return { ok: false, why: 'its transaction reverted' };
+  const proof = require('./txProof');
+  // The quoted call, run by the sender itself: its calldata carries RektBull's fee. One payment per call (its frame).
+  const counted = path => ({ ok: true, chain: row.from_chain, hash: row.tx_hash, payment: `lifi:${path}` });
+  if (proof.direct(tx, call, row.sender)) return counted('r');
+  let traced;
+  try {
+    traced = await proof.trace(row.from_chain, row.tx_hash);
+  } catch (err) {
+    // A trace that couldn't be read just now: asked again until it has failed 5 times over 30 minutes from its first
+    // failure (not from when it was sent: a slow bridge; RR2-A2, RR3-A4), then taken as untraceable.
+    if (!(err instanceof proof.TraceRetry)) throw err;
+    const { rows: [t] } = await db.query(
+      `UPDATE crosschain_swaps SET trace_failed_at = COALESCE(trace_failed_at, now()), trace_failures = trace_failures + 1 WHERE id = $1 RETURNING trace_failed_at, trace_failures`, [row.id]);
+    if (!t || t.trace_failures < 5 || Date.now() - new Date(t.trace_failed_at).getTime() < 30 * 60 * 1000) throw err;
+    traced = null;
+  }
+  const found = traced ? proof.findCall(traced, call, row.sender) : null;
+  if (found) return counted(found.path);
+  return { ok: false, why: traced ? 'your wallet didn\'t send the swap RektBull quoted in it' : 'the swap RektBull quoted couldn\'t be found in it' };
+}
+
+/** Checks a sent swap with its provider (at most every 10 seconds); on success with its fee shown, the fee counts and earns Points. */
 async function refresh(row) {
   if (row.status !== 'submitted') return row;
   if (row.checked_at && Date.now() - new Date(row.checked_at).getTime() < 10_000) return row;
   let s;
   try { s = await providerStatus(row); } catch (err) { s = { status: null, detail: `couldn't read its status (${err.message})` }; }
-  const { rows } = await db.query(
-    `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2,
-       status = COALESCE($3, status), dest_tx_hash = COALESCE($4, dest_tx_hash), finished_at = CASE WHEN $3::text IS NULL THEN finished_at ELSE now() END
-     WHERE id = $1 AND status = 'submitted' RETURNING *`,
-    [row.id, s.detail, s.status, s.dest_tx_hash || null],
-  );
+  let shown = null;
+  if (s.status === 'success' && row.fee_usd !== null) {
+    try { shown = await feeShown(row); } catch (err) { s = { status: null, detail: `delivered; confirming its transaction onchain (${err.message})` }; }
+    if (shown && !shown.ok) s.detail = `${s.detail}; no Points or referral cash: ${shown.why}`;
+  }
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `UPDATE crosschain_swaps SET checked_at = now(), status_detail = $2, tx_hash = CASE WHEN $5::text = '' THEN NULL ELSE COALESCE($5, tx_hash) END,
+         status = COALESCE($3, status), dest_tx_hash = COALESCE($4, dest_tx_hash), finished_at = CASE WHEN $3::text IS NULL THEN finished_at ELSE now() END
+       WHERE id = $1 AND status = 'submitted' RETURNING *`,
+      [row.id, s.detail, s.status, s.dest_tx_hash || null, s.tx_hash ?? null],
+    ));
+  } catch (err) {
+    if (err.code !== '23505') throw err; // its hash already belongs to a swap that succeeded with it
+    ({ rows } = await db.query(`UPDATE crosschain_swaps SET checked_at = now(), status = 'failed', status_detail = 'that transaction is already recorded for another swap', finished_at = now() WHERE id = $1 AND status = 'submitted' RETURNING *`, [row.id]));
+  }
   const now = rows[0] || row;
-  if (now.status === 'success' && now.fee_usd !== null) {
-    await require('../rewards/points').safeCredit({ accountId: now.account_id, source: 'crosschain', ref: now.id, feeUsd: Number(now.fee_usd) });
+  if (rows.length && now.status === 'success' && shown?.ok) {
+    // Each transaction a fee is counted from counts once, for any product (fee_txs, shared with Trade desk trades).
+    const counted = await db.tx(async c => {
+      try {
+        // Relay's fee belongs to its request (read by its id, whatever hash was reported); LI.FI's to its transaction.
+        // Relay's fee belongs to its request (read by its id); LI.FI's to the quoted call in its transaction.
+        await require('./positions').feeTx(c, { chain: shown.chain, hash: shown.hash, payment: shown.payment, wallet: now.sender, product: 'crosschain', ref: now.id, usd: Number(now.fee_usd) });
+      } catch (err) {
+        if (err.code === '23505') return false;
+        throw err;
+      }
+      await c.query('UPDATE crosschain_swaps SET fee_counted = true WHERE id = $1', [now.id]);
+      return true;
+    });
+    if (counted) await require('../rewards/points').safeCredit({ accountId: now.account_id, source: 'crosschain', ref: now.id, feeUsd: Number(now.fee_usd) });
   }
   return now;
 }
@@ -538,6 +635,6 @@ function config() {
 
 module.exports = {
   quote, submitted, get, list, refresh, refreshOpen, config, present,
-  checkRelay, checkLifi, choose, relayBody, lifiParams, tokenOf,
+  checkRelay, checkLifi, choose, relayBody, lifiParams, tokenOf, lifiMismatch,
   CHAINS, RELAY_EVM, RELAY_SOLANA_DEPOSITORY, LIFI_DIAMOND, QUOTE_TTL_MS,
 };

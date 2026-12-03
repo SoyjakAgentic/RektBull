@@ -340,8 +340,14 @@ describe("Meme Budgets, third AI audit: M-2 on a copy of Base (Clanker's real ho
 
     // 2. ...and puts coins for sale in it, just above that price. (The coins: bought on the market in a real attack;
     //    here moved from the PoolManager's balance, a test shortcut. They cost a tenth of what the user will pay.)
-    const amountIn = E18 / 100n; // the user's buy: 0.01 WETH
-    const need = BigInt(Math.floor(Number(amountIn) / myPrice * 1.3));
+    // The user's buy: 0.01 WETH, or less when the coin's live price (the fork is of the latest block) makes that more
+    // coins than the PoolManager holds to lend this test: half its balance at most. The refusal doesn't depend on size.
+    const needFor = a => BigInt(Math.floor(Number(a) / myPrice * 1.3));
+    const lendable = (await coin.balanceOf(P.poolManager)) / 2n;
+    let amountIn = E18 / 100n;
+    if (needFor(amountIn) > lendable) amountIn = BigInt(Math.floor(Number(lendable) * myPrice / 1.3));
+    assert.ok(amountIn > 0n, 'some WETH buys the coins the PoolManager can lend');
+    const need = needFor(amountIn);
     await ethers.provider.send('hardhat_impersonateAccount', [P.poolManager]);
     await ethers.provider.send('hardhat_setBalance', [P.poolManager, '0x56BC75E2D63100000']);
     await (await coin.connect(await ethers.getSigner(P.poolManager)).transfer(attacker.address, need)).wait();
@@ -366,7 +372,7 @@ describe("Meme Budgets, third AI audit: M-2 on a copy of Base (Clanker's real ho
     await (await weth.connect(user).deposit({ value: E18 })).wait();
     await (await weth.connect(user).approve(budgets.target, E18)).wait();
     const t0 = (await ethers.provider.getBlock('latest')).timestamp;
-    const maxMcap = BigInt(Math.floor(realMcap * 20)) * E18;
+    const maxMcap = BigInt(Math.floor(realMcap * 20 * 1e18)) || 1n; // in wei: a coin worth under 1 WETH in all still has a ceiling
     await (await budgets.connect(user).openBudget({
       executor: executor.address, quote: P.wrapped, perTradeMax: amountIn, periodMax: amountIn, periodSecs: DAY, maxBuys: 5,
       totalMax: amountIn, maxMcap, validUntil: t0 + 7 * DAY, maxLossBps: 0,

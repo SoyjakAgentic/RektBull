@@ -39,7 +39,7 @@
   as a message, carry the Trade desk's `SWAP_FEE_BPS` (1%) as a CoW partner fee in the order's appData, taken by CoW
   only on a fill and paid out weekly in WETH on Ethereum (CoW DAO keeps 25%); the order pays only the user's own wallet,
   and the only approval is to CoW's vault relayer, for exactly what's sold. RektBull Points (docs/POINTS.md),
-  a rebate of trading fees capped at 1,000,000,000 points, can buy prepaid
+  a rebate of trading fees capped at 600,000,000 points (60% of the 1,000,000,000 total supply), can buy prepaid
   passes. Referrals (docs/REFERRALS.md): for 12 months after a sign-up, of each fee RektBull earns
   from the referred user, the referrer gets 30% in cash and 10% in Points and the referred user 10% in cash and 20% in
   Points (instead of the usual rebate); one level only; never more than the fee RektBull earned. No recurring pulls and no token approvals asked of users for billing.
@@ -82,10 +82,17 @@
   keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
   (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is
   that float. They send only a withdrawal the receiving wallet signed itself, to the account's own linked wallet (linked
-  for 48 hours), within what the account earned after a 24-hour hold, within the per-account and all-accounts daily
-  limits, and held for the owner's review over the review threshold. Each payout is signed and recorded before it's
-  broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
-  account and release or refuse a held withdrawal, never send or name a destination.
+  for 48 hours), within what the account earned after a 24-hour hold, and within an all-accounts daily limit (over it, payouts
+  wait and the owner is alerted); over an account's daily limit (none for partners) or the review threshold, a
+  withdrawal waits for the owner's review, never refused. The limits are admin settings. Each payout is signed and recorded before it's
+  broadcast, and only that same transaction is ever broadcast again, except the owner's **Speed up** of a stuck EVM
+  payout (approved by the owner, 2 December 2026): the same transfer, to the same wallet, of the same amount, at the
+  same nonce, re-signed with a higher fee, so only one can ever be mined. A SOL payout's price must agree between two
+  independent sources (DefiLlama, Coinbase's exchange) within 2%, and no payout pays a fee over its chain's ceiling. The admin panel can pause payouts, freeze an account, release or refuse a
+  held withdrawal, speed up a stuck EVM payout, and mark a stuck payout never landed only once the chain shows it can't
+  land (on EVM, the owner names the transaction that used its nonce; on Solana, our node's ledger covers the slot it was
+  signed at and doesn't hold it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
+  or names a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

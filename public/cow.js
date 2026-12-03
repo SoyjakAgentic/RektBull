@@ -144,8 +144,8 @@
       say('cow-msg', 'Sign the cancellation in your wallet (a signature only)…');
       const signature = await RB.request('eth_signTypedData_v4', [state.address, JSON.stringify(c.typed_data)]);
       const r = await api('POST', `/v1/cow/orders/${o.id}/cancel/signed`, { signature });
+      await history(); // the list first, so the message never shows over a list that hasn't caught up
       say('cow-msg', r.status === 'filled' ? 'It was filled before the cancellation arrived.' : 'Cancelled: nothing was sold.', r.status === 'filled' ? '' : 'ok');
-      await history();
     } catch (err) { say('cow-msg', err.message, 'bad'); }
   }
 

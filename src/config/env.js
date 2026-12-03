@@ -82,7 +82,7 @@ const env = {
   referralWithdrawMinUsd: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD || 5)),
   referralWithdrawMinUsdEthereum: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD_ETHEREUM || 25)),
   referralUserDailyUsd: Math.max(1, Number(process.env.REFERRAL_USER_DAILY_USD || 500)),
-  referralPayoutDailyUsd: Math.max(1, Number(process.env.REFERRAL_PAYOUT_DAILY_USD || 2000)),
+  referralPayoutDailyUsd: Math.max(1, Number(process.env.REFERRAL_PAYOUT_DAILY_USD || 10000)),
   referralReviewUsd: Math.max(1, Number(process.env.REFERRAL_REVIEW_USD || 500)),
   referralFlagDailyUsd: Math.max(1, Number(process.env.REFERRAL_FLAG_DAILY_USD || 1000)),
   // RektBull's payout wallets: KMS keys used only by the trade service, holding only the float the owner tops up.

@@ -788,7 +788,7 @@ async function triggers() {
 
 /** The fills sent earlier: confirmed (with what reached the user, from the program's event) or failed. */
 async function confirmFills() {
-  const { rows } = await db.query(`SELECT f.*, o.account_id, o.kind, o.symbol, o.token, o.owner, o.decimals, o.amount_in AS order_amount FROM solana_order_fills f JOIN solana_orders o ON o.id = f.order_id WHERE f.state = 'sent' ORDER BY f.id LIMIT 100`);
+  const { rows } = await db.query(`SELECT f.*, o.account_id, o.kind, o.symbol, o.token, o.owner, o.decimals, o.amount_in AS order_amount, o.program, o.order_address FROM solana_order_fills f JOIN solana_orders o ON o.id = f.order_id WHERE f.state = 'sent' ORDER BY f.id LIMIT 100`);
   if (!rows.length) return;
   const statuses = (await rpc.solanaRpc('getSignatureStatuses', [rows.map(r => r.signature), { searchTransactionHistory: false }]))?.value || [];
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
@@ -817,7 +817,9 @@ async function confirmFills() {
     if (!['confirmed', 'finalized'].includes(s.confirmationStatus)) continue;
     const t = await rpc.solanaRpc('getTransaction', [f.signature, { encoding: 'json', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]);
     if (!t) continue;
-    const ev = op.filledEvents(t.meta?.logMessages).find(e => e.owner === f.owner) || null;
+    // The order program's own Filled event for this order, and only one (final review, FR-A5).
+    const evs = op.filledEvents(t.meta?.logMessages, f.program).filter(e => e.order === f.order_address && e.owner === f.owner);
+    const ev = evs.length === 1 ? evs[0] : null;
     const amount = ev ? ev.amountIn : BigInt(f.amount_in);
     await db.query(`UPDATE solana_order_fills SET state = 'confirmed', delivered = $2, fee = $3, confirmed_at = now() WHERE id = $1`, [f.id, ev?.delivered?.toString() ?? null, ev?.fee?.toString() ?? null]);
     const { rows: [o] } = await db.query(

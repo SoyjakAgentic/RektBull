@@ -291,13 +291,28 @@ function sellFloor(pos, sold) {
   return (share * BigInt(10000 - pos.maxLossBps) + 9999n) / 10000n;
 }
 
-/** The program's BudgetBought and BudgetSold events in a transaction's logs. */
-function budgetEvents(logs) {
-  const out = [];
+/**
+ * The "Program data:" lines that `program` itself logged (final review, FR-A5). The invoke stack is followed, so a line
+ * logged by any other program in the transaction (a venue, or anything a venue calls) never counts; logs that were cut
+ * short, or don't nest, give none. Without `program`, every line (for tests of the decoding alone).
+ */
+function ownData(logs, program) {
+  const stack = []; const out = [];
   for (const l of logs || []) {
-    const m = /^Program data: (.+)$/.exec(l);
-    if (!m) continue;
-    const b = Buffer.from(m[1], 'base64');
+    let m;
+    if ((m = /^Program (\w+) invoke \[\d+\]$/.exec(l))) stack.push(m[1]);
+    else if ((m = /^Program (\w+) (success|failed)/.exec(l))) { if (stack[stack.length - 1] !== m[1]) return []; stack.pop(); }
+    else if (/^Log truncated/.test(l)) return [];
+    else if ((m = /^Program data: (.+)$/.exec(l)) && (!program || stack[stack.length - 1] === program)) out.push(m[1]);
+  }
+  return out;
+}
+
+/** The program's BudgetBought and BudgetSold events in a transaction's logs (only the program's own, given `program`). */
+function budgetEvents(logs, program = null) {
+  const out = [];
+  for (const data of ownData(logs, program)) {
+    const b = Buffer.from(data, 'base64');
     const key = at => b58(b.subarray(at, at + 32));
     if (b.length >= 8 + 128 + 40 && b.subarray(0, 8).equals(DISC.budgetBought)) {
       out.push({ type: 'bought', budget: key(8), owner: key(40), mint: key(72), position: key(104), amountIn: b.readBigUInt64LE(136), paid: b.readBigUInt64LE(144), fee: b.readBigUInt64LE(152), delivered: b.readBigUInt64LE(160), supply: b.readBigUInt64LE(168) });
@@ -308,13 +323,11 @@ function budgetEvents(logs) {
   return out;
 }
 
-/** The program's Filled events in a transaction's logs ("Program data: <base64>"). */
-function filledEvents(logs) {
+/** The program's Filled events in a transaction's logs ("Program data: <base64>"; only the program's own, given `program`). */
+function filledEvents(logs, program = null) {
   const out = [];
-  for (const l of logs || []) {
-    const m = /^Program data: (.+)$/.exec(l);
-    if (!m) continue;
-    const b = Buffer.from(m[1], 'base64');
+  for (const data of ownData(logs, program)) {
+    const b = Buffer.from(data, 'base64');
     if (b.length < 8 + 64 + 32 || !b.subarray(0, 8).equals(DISC.filled)) continue;
     out.push({ order: b58(b.subarray(8, 40)), owner: b58(b.subarray(40, 72)), amountIn: b.readBigUInt64LE(72), fee: b.readBigUInt64LE(80), delivered: b.readBigUInt64LE(88), minimum: b.readBigUInt64LE(96) });
   }
@@ -331,5 +344,5 @@ module.exports = {
   delegateOf, transitOf, orderOf, budgetOf, holdOf, positionOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
   placeOrder, cancelOrder, fill, approveChecked, revoke, createAtaIdempotent, initVolume, cuLimit, cuPrice, syncNative, closeAccount, transfer,
   placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition,
-  decodeOrder, filledEvents, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
+  decodeOrder, filledEvents, ownData, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
 };
