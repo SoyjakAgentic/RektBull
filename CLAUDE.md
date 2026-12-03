@@ -82,10 +82,17 @@
   keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
   (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is
   that float. They send only a withdrawal the receiving wallet signed itself, to the account's own linked wallet (linked
-  for 48 hours), within what the account earned after a 24-hour hold, within the per-account and all-accounts daily
-  limits, and held for the owner's review over the review threshold. Each payout is signed and recorded before it's
-  broadcast, and only that same transaction is ever broadcast again. The admin panel can pause payouts, freeze an
-  account and release or refuse a held withdrawal, never send or name a destination.
+  for 48 hours), within what the account earned after a 24-hour hold, and within an all-accounts daily limit (over it, payouts
+  wait and the owner is alerted); over an account's daily limit (none for partners) or the review threshold, a
+  withdrawal waits for the owner's review, never refused. The limits are admin settings. Each payout is signed and recorded before it's
+  broadcast, and only that same transaction is ever broadcast again, except the owner's **Speed up** of a stuck EVM
+  payout (approved by the owner, 2 December 2026): the same transfer, to the same wallet, of the same amount, at the
+  same nonce, re-signed with a higher fee, so only one can ever be mined. A SOL payout's price must agree between two
+  independent sources (DefiLlama, Coinbase's exchange) within 2%, and no payout pays a fee over its chain's ceiling. The admin panel can pause payouts, freeze an account, release or refuse a
+  held withdrawal, speed up a stuck EVM payout, and mark a stuck payout never landed only once the chain shows it can't
+  land (on EVM, the owner names the transaction that used its nonce; on Solana, our node's ledger covers the slot it was
+  signed at and doesn't hold it), checked on RektBull's own RPC endpoint; a payout is never failed just because it can't be found. It never sends
+  or names a destination.
   **The second exception, approved by the owner: Polymarket Session Keys** (docs/POLYMARKET.md). The
   user's own key authorizes RektBull's Session Key (KMS key) on their Deposit Wallet; Polymarket fixes
   the term at 180 days and enforces that it can trade and never withdraw. The user's stop date,

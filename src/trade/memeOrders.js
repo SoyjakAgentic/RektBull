@@ -526,9 +526,10 @@ async function sign(account, id, body = {}) {
   // An exit with a buy waits, signed, for its buy to land (its approval is in the buy's own batch); it's dropped if the buy didn't go through.
   if (row.trade_id) {
     const { rows: [t] } = await db.query('SELECT status FROM trade_proposals WHERE id = $1', [row.trade_id]);
-    if (!t || ['failed', 'cancelled', 'expired'].includes(t.status)) {
+    // 'unverified': a smart wallet's buy no RPC could trace, so nothing shows it ran: no exits for it (RR2-A4).
+    if (!t || ['failed', 'cancelled', 'expired', 'unverified'].includes(t.status)) {
       await db.query(`DELETE FROM meme_orders WHERE id = $1 AND state = 'prepared'`, [row.id]);
-      throw refuse('The buy didn\'t go through, so its exits weren\'t placed.', 409);
+      throw refuse(t?.status === 'unverified' ? 'The buy couldn\'t be verified onchain, so its exits weren\'t placed.' : 'The buy didn\'t go through, so its exits weren\'t placed.', 409);
     }
     if (t.status !== 'confirmed') {
       const { rows: [waiting] } = await db.query(`UPDATE meme_orders SET signature = $2, updated_at = now() WHERE id = $1 AND state = 'prepared' RETURNING *`, [row.id, signature]);
@@ -834,7 +835,7 @@ let lastReadBack = 0;
 async function reconcile({ force = false } = {}) {
   await db.query(`DELETE FROM meme_orders WHERE state = 'prepared' AND created_at < now() - make_interval(secs => $1) AND (trade_id IS NULL OR signature IS NULL)`, [PREPARED_TTL_MS / 1000]);
   // Exits with a buy: opened once the buy is confirmed onchain, dropped if it failed (nothing was approved or bought).
-  await db.query(`DELETE FROM meme_orders m USING trade_proposals t WHERE m.trade_id = t.id AND m.state = 'prepared' AND t.status IN ('failed', 'cancelled', 'expired')`);
+  await db.query(`DELETE FROM meme_orders m USING trade_proposals t WHERE m.trade_id = t.id AND m.state = 'prepared' AND t.status IN ('failed', 'cancelled', 'expired', 'unverified')`);
   const { rows: opened } = await db.query(
     `UPDATE meme_orders m SET state = 'open', updated_at = now() FROM trade_proposals t
       WHERE m.trade_id = t.id AND m.state = 'prepared' AND m.signature IS NOT NULL AND t.status = 'confirmed' RETURNING m.id`);

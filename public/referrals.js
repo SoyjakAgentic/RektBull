@@ -62,7 +62,9 @@
     if (!data) return;
     const a = data.terms.assets.find(x => x.id === $('ref-asset').value);
     if (!a) return;
-    $('ref-withdraw-note').textContent = `It goes to your own ${a.wallet_kind === 'solana' ? 'Solana' : 'EVM'} wallet, which signs the request (a signature only). Up to ${usd(data.terms.daily_limit_usd)} a day; over ${usd(data.terms.review_over_usd)}, the team checks it first. A wallet linked in the last ${data.terms.new_wallet_hours} hours can't receive one yet.`;
+    const limit = data.daily_limit_usd === null || data.daily_limit_usd === undefined ? 'No daily limit on your account' : `Up to ${usd(data.daily_limit_usd)} a day goes out at once; more waits for the team to check it`;
+    const review = data.reviewed_over_usd ? `; over ${usd(data.reviewed_over_usd)}, the team checks it first` : '';
+    $('ref-withdraw-note').textContent = `It goes to your own ${a.wallet_kind === 'solana' ? 'Solana' : 'EVM'} wallet, which signs the request (a signature only). ${limit}${review}. A wallet linked in the last ${data.terms.new_wallet_hours} hours can't receive one yet.`;
   }
 
   async function copy() {
@@ -106,12 +108,20 @@
     }
   }
 
-  const STATUS = { review: 'checked by the team first', queued: 'queued', sending: 'sent, confirming', sent: 'paid', failed: 'failed, back in your balance', rejected: 'refused, back in your balance' };
+  const STATUS = { review: 'checked by the team first', queued: 'queued', sending: 'sent, confirming', sent: 'paid', failed: 'failed, back in your balance', rejected: 'refused, back in your balance', cancelled: 'cancelled, back in your balance' };
+  async function cancel(w) {
+    try {
+      await api('POST', `/v1/referrals/withdrawals/${w.id}/cancel`);
+      say('ref-msg', `Cancelled: ${usd(w.amount_usd)} is back in your balance.`, 'ok');
+      await load();
+    } catch (err) { say('ref-msg', err.message || String(err), 'bad'); }
+  }
   function history(list) {
     if (!list.length) return $('ref-history').replaceChildren();
     $('ref-history').replaceChildren(el('h3', {}, 'Withdrawals'), el('ul', { class: 'small' }, ...list.map(w => el('li', {},
       `${new Date(w.created_at).toLocaleDateString()}: ${usd(w.amount_usd)} in ${w.label}${w.amount ? ` (${Number(w.amount).toLocaleString('en-US', { maximumSignificantDigits: 6 })} ${w.symbol})` : ''} to ${short(w.to_address)}, ${STATUS[w.status] || w.status}`,
       w.tx_url ? el('span', {}, ' · ', el('a', { href: w.tx_url, target: '_blank', rel: 'noopener' }, 'transaction')) : '',
+      w.status === 'queued' || w.status === 'review' ? el('span', {}, ' · ', el('button', { class: 'btn linkish', type: 'button', onclick: () => cancel(w) }, 'Cancel')) : '',
     ))));
   }
 })();

@@ -75,7 +75,12 @@ This is a Polymarket **builder fee**. RektBull's builder code
   the markets that have one. Geopolitics markets are fee-free on Polymarket's
   side.
 - **Records.** Fills carrying the builder code are listed publicly at
-  `clob.polymarket.com/builder/trades?builder_code=…`.
+  `clob.polymarket.com/builder/trades?builder_code=…`. RektBull Points (and
+  referral cash) for a fill go to an account only by what proves its own key
+  is behind it: the hash of the order RektBull prepared (a TAKER fill of that
+  order's wallet; automatic entries keep theirs), or a wallet derived from
+  the account's key (the key itself, or its Deposit Wallet). A Proxy, Safe or
+  older Deposit Wallet address an account only typed in is never enough.
 
 ### The AI builder code
 

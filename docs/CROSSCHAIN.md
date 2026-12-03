@@ -41,7 +41,12 @@ transfers: those quotes show no fee and are refused, so LI.FI is tried.
 
 **Bookkeeping:** each swap is a row in `crosschain_swaps` (migration 053): the provider and why, what was sent, what
 was expected and the minimum, the fee (for LI.FI, RektBull's share), the provider's fee, and how it ended. The fee
-counts as earned only when the swap succeeded. The worker asks Relay or LI.FI for each sent swap's status every
+counts as earned only when the swap succeeded, and the chain shows it paid (referral audit re-review, 2 December 2026):
+a LI.FI swap only when its transaction is the quoted call, sent by the swap's own wallet (or found in that wallet's
+batch by tracing, asked again while a trace can't be read just now), so a transfer built under RektBull's integrator
+name with no fee earns nothing; a Relay swap per Relay request, with the deposit Relay saw recorded as its hash (none,
+when Relay lists none). Each payment counts once, for any product (`fee_txs`), and only a LI.FI swap that succeeded
+holds its hash (migrations 062, 063): Relay swaps are followed by their request. The worker asks Relay or LI.FI for each sent swap's status every
 30 seconds (and the page asks while it's open).
 
 ### Claiming Relay's fee balance

@@ -24,6 +24,7 @@ const JOBS = {
   wallet_tracker: { every_ms: 5 * 1000, role: 'worker', what: 'Reads followed wallets\' trades (Wallet Tracker)' },
   alerts: { every_ms: 5 * 1000, role: 'worker', what: 'Sends alerts (Telegram, email, push)' },
   trade: { every_ms: null, role: 'trade', what: 'Trades, exits and automatic yield moves' },
+  referral_payouts: { every_ms: null, role: 'trade', what: 'Referral cash withdrawals: confirm, then send' },
 };
 
 const busy = new Set();

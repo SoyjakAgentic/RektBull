@@ -466,7 +466,7 @@ async function fireCopy(id) {
 
 /** Sent buys and sales confirmed from the chain; the positions read back from the program's own accounts. */
 async function confirmTrades() {
-  const { rows } = await db.query(`SELECT * FROM sol_budget_trades WHERE state = 'sent' ORDER BY id LIMIT 100`);
+  const { rows } = await db.query(`SELECT t.*, b.program, b.address AS budget_address, b.owner FROM sol_budget_trades t JOIN sol_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
   if (!rows.length) return;
   const st = await rpc.solanaRpc('getSignatureStatuses', [rows.map(t => t.signature), { searchTransactionHistory: false }]);
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
@@ -479,7 +479,8 @@ async function confirmTrades() {
     if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') continue;
     if (s.err) { await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, JSON.stringify(s.err).slice(0, 500)]); continue; }
     const tx = await rpc.solanaRpc('getTransaction', [t.signature, { encoding: 'json', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]);
-    const ev = op.budgetEvents(tx?.meta?.logMessages || []).find(e => e.type === (t.side === 'buy' ? 'bought' : 'sold'));
+    // Only the order program's own event, for this budget's owner and coin (final review, FR-A5).
+    const ev = op.budgetEvents(tx?.meta?.logMessages || [], t.program).find(e => e.type === (t.side === 'buy' ? 'bought' : 'sold') && e.owner === t.owner && e.mint === t.mint && (e.type !== 'bought' || e.budget === t.budget_address));
     await db.query(`UPDATE sol_budget_trades SET state = 'landed', result = $2 WHERE id = $1`, [t.id, ev ? JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? v.toString() : v)) : null]);
     if (t.position_id) await syncPosition(t.position_id, t.side === 'sell' ? t.reason : null);
   }

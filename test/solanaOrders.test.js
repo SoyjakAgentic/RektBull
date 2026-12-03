@@ -204,7 +204,7 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
       }
       case 'sendTransaction': sent.push(params[0]); return 'ok';
       case 'getSignatureStatuses': return { value: params[0].map(() => (notLanded ? null : { confirmationStatus: 'confirmed', err: null })) };
-      case 'getTransaction': return { meta: { err: null, logMessages: landed ? [`Program data: ${landed.toString('base64')}`] : [] } };
+      case 'getTransaction': return { meta: { err: null, logMessages: landed ? [`Program ${PROGRAM} invoke [1]`, `Program data: ${landed.toString('base64')}`, `Program ${PROGRAM} success`] : [] } };
       default: throw new Error(`unexpected RPC ${method}`);
     }
   };

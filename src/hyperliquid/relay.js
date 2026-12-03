@@ -227,6 +227,22 @@ function summarize(answer) {
       : s?.error ? { error: String(s.error) } : { status: typeof s === 'string' ? s : JSON.stringify(s) }));
 }
 
+/**
+ * Was this L1 action (an order) signed for `wallet`'s own Hyperliquid account: by the wallet itself, or by an agent it
+ * approved (Hyperliquid's extraAgents)? An order signed by someone else's agent trades on their account, so its fee
+ * isn't this wallet's to be credited (final review, FR-A4). False when it can't be told.
+ */
+async function signedFor(body, wallet) {
+  const w = String(wallet || '').toLowerCase();
+  let signer;
+  try {
+    signer = H.recoverL1(body.action, body.signature, { nonce: body.nonce, vaultAddress: null, expiresAfter: body.expiresAfter ?? null, mainnet: hl.isMainnet() });
+  } catch { return false; }
+  if (signer === w) return true;
+  const agents = await hl.info({ type: 'extraAgents', user: w }); // read fresh: an agent approved a moment ago counts
+  return (agents || []).some(a => String(a.address || '').toLowerCase() === signer);
+}
+
 /** Checks and sends. Throws RelayRefused with Hyperliquid's own reason when it refuses the whole request. */
 async function send(body, ctx) {
   if (!env.hlEnabled) throw new RelayRefused('Perps trading is switched off on this server for now (HL_ENABLED).', 503, 'not_enabled');
@@ -240,4 +256,4 @@ async function send(body, ctx) {
   return { ok: true, type: checked.type, results: summarize(answer), hyperliquid: answer, source: 'Hyperliquid\'s exchange API' };
 }
 
-module.exports = { autoBuilder, profitCloseBuilder, decidedRates, check, send, summarize, builder, maxApproval, RelayRefused, L1, USER };
+module.exports = { autoBuilder, profitCloseBuilder, decidedRates, check, send, signedFor, summarize, builder, maxApproval, RelayRefused, L1, USER };
