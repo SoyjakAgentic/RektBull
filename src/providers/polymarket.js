@@ -142,7 +142,9 @@ function leaderboard({ period = 'week', category = 'overall', sortBy = 'PNL', li
 async function standing(user, period = 'month') {
   const params = { user: String(user).toLowerCase(), time_period: period };
   const out = await cached(key('standing', params), 300, () => read('data', DATA, '/v2/leaderboard', params));
-  return out?.data && !Array.isArray(out.data) ? out.data : out?.user_id ? out : null;
+  // The board answers with a list (that user's row) or one row, with or without a `data` wrapper.
+  const rows = Array.isArray(out?.data) ? out.data : Array.isArray(out) ? out : [out?.data && typeof out.data === 'object' ? out.data : out];
+  return rows.find(r => r && String(r.user_id || '').toLowerCase() === params.user) || null;
 }
 
 /** The resolution lifecycle of one condition (UMA or V2 oracle): status, was_disputed, source. Null when Polymarket has no row. */

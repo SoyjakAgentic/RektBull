@@ -129,6 +129,7 @@
   async function copyOne(s) {
     try {
       if (!pm()?.wallet?.wallet) throw new Error('Set up your Polymarket wallet first (the card above).');
+      if (!RB.state.provider) throw new Error('Connect your wallet first (the button at the top right), so it can sign.');
       const f = o.follows.find(x => x.leader === s.leader && x.status === 'active');
       const body = {};
       if (s.side === 'BUY') {

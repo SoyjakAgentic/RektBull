@@ -47,6 +47,28 @@ test('one transaction\'s fills in one outcome and side are one signal, at their 
   assert.equal(g[0].tx_hash, '0xb', 'newest first');
 });
 
+test('a trader\'s standing is their own row, whether the board answers with a list, one row, or nothing', async () => {
+  const get = pm.http.get;
+  const who = n => '0x' + String(n).repeat(40);
+  const answers = {
+    [who(1)]: { data: [{ user_id: who(1).toUpperCase().replace('0X', '0x'), user_name: 'Listed', pnl: 5 }] },
+    [who(2)]: { data: { user_id: who(2), user_name: 'Wrapped', pnl: 6 } },
+    [who(3)]: { user_id: who(3), user_name: 'Bare', pnl: 7 },
+    [who(4)]: { data: [{ user_id: who(9), user_name: 'Somebody else' }] },
+    [who(5)]: { data: [] },
+  };
+  pm.http.get = async (url, { params }) => ({ status: 200, data: answers[params.user] });
+  try {
+    assert.equal((await pm.standing(who(1), 'week')).user_name, 'Listed');
+    assert.equal((await pm.standing(who(2), 'week')).user_name, 'Wrapped');
+    assert.equal((await pm.standing(who(3), 'week')).user_name, 'Bare');
+    assert.equal(await pm.standing(who(4), 'week'), null, 'never another trader\'s row');
+    assert.equal(await pm.standing(who(5), 'week'), null);
+  } finally {
+    pm.http.get = get;
+  }
+});
+
 test('the disclosures: who keeps the rules, the fee, the most you can lose, and that traders aren\'t vetted', () => {
   const s = copy.status();
   assert.match(s.enforced_by_rektbull, /not onchain/);

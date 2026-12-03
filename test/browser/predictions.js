@@ -218,6 +218,9 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     assert.equal(await require('../../src/polymarket/copy').watch(LEADER), 1);
     await page.reload();
     await page.locator('#copy-signals button', { hasText: 'Copy' }).waitFor();
+    await page.locator('#copy-signals button', { hasText: 'Copy' }).click();
+    await page.locator('#copy-msg', { hasText: 'Connect your wallet first' }).waitFor(); // asked before anything is prepared
+    await page.getByRole('button', { name: 'Connect Test Wallet' }).click();
     seen.order = null;
     page.once('dialog', d => d.accept('2'));
     await page.locator('#copy-signals button', { hasText: 'Copy' }).click();
