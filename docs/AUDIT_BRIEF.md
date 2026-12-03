@@ -14,6 +14,7 @@ fixed or explicitly accepted.*
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
 | `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
+| `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base and BNB Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
 | **Total** | **273 + the Yield and Meme Routers** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
@@ -154,6 +155,24 @@ Please look hard at these:
       without the session key?
     - Can someone trigger trades on a Coinbase account without being its
       operator?
+11. **`RektBullDexBudgets` (DEX pools, added 3 December 2026).**
+    - **The checker's signature.** Can a `Check` signed for one budget, coin, venue and pool be used for another
+      (another budget, chain, contract, a pool the same route names after a factory change, the native and WETH
+      sides of v4)? Is the 15-minute bound and replay within it acceptable, given every budget limit still applies?
+    - **Pools found, never named.** `_poolOf` asks each pinned factory; v4 keys are rebuilt with no hook. Can a route
+      reach a pool the factory didn't record, or a hooked v4 pool?
+    - **Depth and impact.** `_state` reads v2 reserves, v3/Algebra `slot0`/`globalState` and `liquidity`, and v4's
+      pool state through `extsload` (StateLibrary's slot 6, liquidity at offset 3). Are the virtual-reserve and
+      spot-price formulas right for both token orders, and can a single-transaction price move (a flash loan before
+      the buy, in the same block) defeat the impact bound in a way the minimum and the ceiling don't cover?
+    - **Untrusted coins.** The coin may be any token the checker signed for. Can its code (transfer hooks, lying
+      `balanceOf`/`totalSupply`, reentrancy into the callbacks or `receive()`) take more than the budget's limits, or
+      touch another user's hold or budget?
+    - **Callbacks.** `uniswapV3SwapCallback`, `pancakeV3SwapCallback`, `algebraSwapCallback` and `unlockCallback` pay
+      only `_activePool`, at most the input given. Is there a path where the pool in use asks for more, or another
+      contract becomes `_activePool`?
+    - **Solidly pools.** Aerodrome's and Camelot v2's own `getAmountOut` prices the swap; can a pool from those
+      factories return an amount that drains the input without delivering?
 
 ## 5. Tests and how to run them
 

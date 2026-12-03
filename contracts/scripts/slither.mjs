@@ -14,7 +14,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CONTRACTS = ['RektBullTradeRouter', 'RektBullSafeModule', 'RektBullYieldRouter', 'RektBullMemeRouter', 'RektBullMemeBudgets', 'RektBullMemeHold'];
+const CONTRACTS = ['RektBullTradeRouter', 'RektBullSafeModule', 'RektBullYieldRouter', 'RektBullMemeRouter', 'RektBullMemeBudgets', 'RektBullMemeHold', 'RektBullDexBudgets'];
 const FAILS = new Set(['High', 'Medium']);
 const triage = JSON.parse(readFileSync(join(ROOT, 'slither.triage.json'), 'utf8')).accepted;
 const keyOf = (check, file, where) => `${check}|${file}|${where}`;

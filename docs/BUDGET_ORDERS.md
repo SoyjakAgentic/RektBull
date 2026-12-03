@@ -515,10 +515,63 @@ and `sell` return what they delivered, so the service prices a buy by simulating
 with an impossible minimum: it reverts with what would reach the user. A buy can't be priced that way, because the
 executor's minimum also goes to four.meme and Virtuals as their own, and they refuse first.
 
+## DEX pools (built 3 December 2026)
+
+The owner's decision of 3 December 2026: automatic copy trading on ordinary DEX pools, not only launchpads, on
+Ethereum, Arbitrum, Base and BNB Chain, built before the audit so it is audited in one go. A contract of its own,
+`contracts/contracts/RektBullDexBudgets.sol`, beside `RektBullMemeBudgets` (which is unchanged: it was already
+18.9 KB of the 24 KB a contract may be, and its launchpad checks are audit-ready). The same budget, hold and position
+model; the user's coins sit in a hold (`RektBullMemeHold`, unchanged) that this contract creates for them.
+
+**Venues** (`src/trade/dexBudgetParams.js`; every factory read onchain on 3 December 2026):
+
+| Chain | Venues | Quote assets |
+|---|---|---|
+| Ethereum | Uniswap v2, SushiSwap v2, Uniswap v3, PancakeSwap v3, Uniswap v4 (no hook) | WETH, USDC, USDT |
+| Arbitrum | Uniswap v2, SushiSwap v2, Camelot v2, Uniswap v3, PancakeSwap v3, Camelot v3, Uniswap v4 (no hook) | WETH, USDC, USDT |
+| Base | Uniswap v2, Uniswap v3, PancakeSwap v3, Aerodrome (classic volatile pools), Aerodrome Slipstream (both factories), Uniswap v4 (no hook) | WETH, USDC |
+| BNB Chain | PancakeSwap v2, Uniswap v2, PancakeSwap v3, Uniswap v3, Uniswap v4 (no hook) | WBNB, USDT, USDC |
+
+Uniswap v4 pools paired with native ETH (or BNB) are supported: the contract unwraps for the swap and wraps what comes
+back, and nothing native is left in it.
+
+**Not included:** Zora and Flaunch coins on Base. Both trade only through their own v4 hooks and are priced in other
+coins (Zora's content coins in their creator coin, creator coins in ZORA; Flaunch in flETH), so a buy is a route
+through two pools, not one. They need a reviewed hook and a two-step buy of their own, decided separately.
+
+**Why this is riskier than launchpads, and what stands in for the launchpad check.** A launchpad's price follows its
+curve, so a stolen executor key can't make a budget overpay for a coin. On a DEX anyone can open a pool for any coin
+at any price, and a key holder could set one up in advance and buy into it. The contract makes that hard, not
+impossible:
+
+| | Enforced by |
+|---|---|
+| Per trade, per rolling period (amount and count), total, at most 30 days; the market-cap ceiling on what was paid; the coins only to the user's hold; exits only to the user, never below cost less `maxLossBps` | The contract, as for launchpads |
+| Only a pool a pinned factory records for the coin and the quote asset (a v4 pool: one with no hook, initialised); every call built by the contract, never a pool or calldata a caller names | The contract (fixed at deployment) |
+| **A second key's signature on every buy:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, good for at most 15 minutes. A stolen executor key alone can't buy a coin the checks didn't pass | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
+| The pool's depth on the quote side, at its current price, at least the budget's `minLiquidity` (v4 and Slipstream pools that exist with nothing in them are refused) | The contract |
+| At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included | The contract |
+| Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the contract**: the page must say so |
+
+**The worst case,** which the page must state: with both RektBull keys, someone could spend a budget, within its
+limits, in pools they set up, and sell positions at their floor. **The most a user can lose is the budget** (in the
+quote asset and dollars). There is no owner, admin or upgrade path.
+
+**A pool's age isn't checked.** Uniswap v3-style pools keep one price observation unless someone pays to keep more,
+so an age read from them isn't reliable; the checker's signature, the depth and the price-impact checks stand in.
+
+**Tests:** `contracts/test/dexBudgets.test.js`, on copies of all four chains (latest block): a buy and a sale in each
+venue's real pool (PEPE on Ethereum, ARB on Arbitrum, AERO on Base, CAKE on BNB Chain; VIRTUAL and PEPE in native v4
+pools, LINK in a WETH v4 pool); no buy without the checker's signature for that budget, coin and pool, before its
+deadline; a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
+coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
+a pool they opened through Uniswap v2's factory, refused without the checker.
+
 ## What's next
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
-   section 8), and `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base.
+   section 8), `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base, and
+   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base and BNB Chain.
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
