@@ -43,31 +43,32 @@ def b58e(b):
     while n: n, r = divmod(n, 58); s = B58[r] + s
     return '1' * (len(b) - len(b.lstrip(b'\0'))) + s
 
-def rpc(method, params):
+def rpc(method, params, must=True):
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
-    for attempt in range(8):  # public endpoints rate-limit: back off and retry
+    for attempt in range(6):  # public endpoints rate-limit: back off and retry
         try:
-            time.sleep(0.3)
+            time.sleep(0.4)
             r = json.load(urllib.request.urlopen(urllib.request.Request(RPC, body, {'content-type': 'application/json'}), timeout=30))
             if 'error' in r: raise RuntimeError(r['error'])
             return r['result']
-        except (urllib.error.URLError, RuntimeError, TimeoutError):
+        except (urllib.error.URLError, RuntimeError, TimeoutError, ConnectionError, json.JSONDecodeError):
             time.sleep(2 ** attempt)
-    raise SystemExit(f'{method} kept failing; pass a private RPC URL')
+    if must: raise SystemExit(f'{method} kept failing; pass a private RPC URL')
+    return None  # one transaction the endpoint won't give: skip it
 
 def account(address):
     v = rpc('getAccountInfo', [address, {'encoding': 'base64'}])['value']
     return v and {'owner': v['owner'], 'lamports': v['lamports'], 'data': base64.b64decode(v['data'][0])}
 
 def find(name, program, swaps, ma, mb, va, vb, curve):
-    before = None
+    before, seen = None, set()
     for _ in range(10):
         sigs = rpc('getSignaturesForAddress', [program, {'limit': 50, **({'before': before} if before else {})}])
         if not sigs: break
         before = sigs[-1]['signature']
         for s in sigs:
             if s['err']: continue
-            tx = rpc('getTransaction', [s['signature'], {'encoding': 'json', 'maxSupportedTransactionVersion': 0}])
+            tx = rpc('getTransaction', [s['signature'], {'encoding': 'json', 'maxSupportedTransactionVersion': 0}], must=False)
             if not tx: continue
             msg = tx['transaction']['message']; la = tx['meta'].get('loadedAddresses') or {}
             keys = msg['accountKeys'] + la.get('writable', []) + la.get('readonly', [])
@@ -79,6 +80,8 @@ def find(name, program, swaps, ma, mb, va, vb, curve):
                 at = next((i for sid, i in swaps if data.startswith(sid)), None)
                 if at is None: continue
                 accs = [keys[i] for i in ix['accounts']]
+                if accs[at] in seen: continue
+                seen.add(accs[at])
                 pool = account(accs[at])
                 if not pool or pool['owner'] != program: continue
                 p = pool['data']
@@ -98,8 +101,12 @@ def find(name, program, swaps, ma, mb, va, vb, curve):
                         'swap_id': list(next(sid for sid, i in swaps if data.startswith(sid))), 'pool_index': at, 'transaction': s['signature']}
     raise SystemExit(f'{name}: no pool with wrapped SOL in recent swaps')
 
-out = {name: find(name, *rest) for name, *rest in VENUES}
-with open(OUT, 'w') as f:
-    json.dump(out, f, indent=1)
-    f.write('\n')
+# Saved after each venue; a rerun keeps the venues already there (delete the file to take them all again).
+out = json.load(open(OUT)) if os.path.exists(OUT) else {}
+for name, *rest in VENUES:
+    if name in out: continue
+    out[name] = find(name, *rest)
+    with open(OUT, 'w') as f:
+        json.dump({n: out[n] for n, *_ in VENUES if n in out}, f, indent=1)
+        f.write('\n')
 print('wrote', os.path.relpath(OUT))
