@@ -1,0 +1,48 @@
+// Tests for .semgrep/rektbull.yml (semgrep --test .semgrep): each `ruleid:` line must be found, each `ok:` line not.
+/* eslint-disable */
+const env = require('../src/config/env');
+
+// ruleid: rektbull-claude-only-in-ai-module
+const Anthropic = require('@anthropic-ai/sdk');
+
+// ruleid: rektbull-kms-only-in-signers
+const kms = require('@google-cloud/kms');
+
+function signer() {
+  // ruleid: rektbull-no-local-private-key
+  const a = new ethers.Wallet(process.env.SOME_KEY);
+  // ruleid: rektbull-no-local-private-key
+  const b = ethers.Wallet.fromPhrase(words);
+  return [a, b];
+}
+function devSigner() {
+  if (env.nodeEnv === 'production') throw new Error('refused in production');
+  // ok: rektbull-no-local-private-key
+  return new ethers.Wallet(env.devSessionKey);
+}
+function devSigner2() {
+  // ok: rektbull-no-local-private-key
+  if (env.devKey && env.nodeEnv !== 'production') return new ethers.Wallet(env.devKey);
+}
+
+// ruleid: rektbull-no-card-processor
+const stripe = require('stripe');
+
+// ruleid: rektbull-no-eval
+eval(code);
+
+app.get('/a/:id', async (req, res) => {
+  // ruleid: rektbull-request-into-sql
+  await db.query(`SELECT * FROM runs WHERE id = '${req.params.id}'`);
+  // ok: rektbull-request-into-sql
+  await db.query('SELECT * FROM runs WHERE id = $1', [req.params.id]);
+  // ruleid: rektbull-request-into-command-or-path
+  res.sendFile(path.join(__dirname, req.params.id));
+  const f = FONTS[req.params.id];
+  // ok: rektbull-request-into-command-or-path
+  res.sendFile(path.join(__dirname, f));
+  // ruleid: rektbull-request-into-redirect
+  res.redirect(req.query.next);
+  // ok: rektbull-request-into-redirect
+  res.redirect('/privacy');
+});

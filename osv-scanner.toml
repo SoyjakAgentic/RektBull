@@ -1,0 +1,78 @@
+# Known vulnerabilities in RektBull's dependencies that were reviewed and accepted (scripts/deps-audit.sh, the CI
+# "dependencies" job). Anything not listed here fails CI. Each entry says why it doesn't reach users, and expires so it
+# is looked at again: when one expires, check for a fix (an upgrade or an npm override of a release at least two weeks
+# old) before renewing it.
+
+# ── contracts/ (Hardhat 3: development and tests only, never deployed or run by the app) ──
+
+[[IgnoredVulns]]
+id = "GHSA-mrhx-c7xc-m3w5"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "zod 3.25.76, inside Hardhat 3, which validates its own config with it. Memory exhaustion needs an attacker-sized input to zod; Hardhat only validates our own config files. The fix is zod 4.6.6, a major version Hardhat doesn't support."
+
+# ── snap/ (build and test tools; the published Snap's only runtime dependency is @metamask/snaps-sdk) ──
+
+[[IgnoredVulns]]
+id = "GHSA-848j-6mx2-7j84"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "elliptic 6.6.1, inside @metamask/snaps-cli (through @ethersproject/signing-key), a build tool. It isn't in the Snap's bundle, and nothing signs with it. No fixed release exists."
+
+# ── solana/ (from Anchor 0.32 and the Solana 2 SDK; fixed when those upgrade) ──
+# A program on Solana holds no private keys and does its curve and hash maths through the runtime's own syscalls, so
+# timing and signing-oracle issues in host-side crypto crates don't reach it. The tests (LiteSVM) run on CI machines with
+# throwaway keys.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2021-0139"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "ansi_term is unmaintained (no vulnerability). Pulled in by Solana's build tooling."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "bincode 1 is unmaintained (no vulnerability). The Solana 2 SDK serializes transactions with it."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0388"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "derivative is unmaintained (no vulnerability). A derive macro used by Solana SDK crates at compile time."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0161"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "libsecp256k1 is unmaintained (no vulnerability). Host-side secp256k1 in the Solana SDK; on-chain, secp256k1 recovery is a syscall."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "paste is unmaintained (no vulnerability). A macro crate used at compile time."
+
+[[IgnoredVulns]]
+id = "GHSA-fjx5-qpf4-xjf2"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "borsh 0.10.4 is unsound only for types with zero-sized fields that aren't Copy. The order program's accounts and arguments have none, and Anchor 0.32 uses borsh 1 for them; 0.10 comes in through the SDK's compatibility layer."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "crypto-bigint 0.5.5 timing variability. Matters only when operating on secret values; neither the program nor its tests hold real secrets (RektBull's keys are in KMS)."
+
+[[IgnoredVulns]]
+id = "GHSA-x4gp-pqpj-f43q"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "curve25519-dalek 3.2.0 timing variability in scalar subtraction (host-side, from the Solana SDK). Matters only with secret scalars, which neither the program nor its tests hold. (also RUSTSEC-2024-0344)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "curve25519-dalek AVX-512 scalar multiplication bug, only in the AVX-512 backend on x86 hosts. The program runs on Solana's SBF runtime (no AVX-512) and uses the runtime's curve syscalls."
+
+[[IgnoredVulns]]
+id = "GHSA-w5vr-6qhr-36cc"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "ed25519-dalek 1.0.1 signing oracle: only when a signer is given an attacker-chosen public key next to its private key. Nothing here signs with ed25519-dalek; the checker and executor keys sign in KMS, and the program only verifies signatures through the Ed25519 precompile. (also RUSTSEC-2022-0093)"
+
+[[IgnoredVulns]]
+id = "GHSA-cq8v-f236-94qc"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "rand 0.7.3 is unsound only with a custom logger calling rand::rng(); nothing here does that, and rand 0.7 has no rng(). (also RUSTSEC-2026-0097)"

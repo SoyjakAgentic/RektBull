@@ -1,0 +1,90 @@
+# Security scanning (added 3 December 2026)
+
+Automated scanners run on every push and pull request, and every Monday, next to the tests
+(`.github/workflows/security.yml`). They don't replace the contract audits (docs/AUDIT_BRIEF.md) or Slither
+(`contracts/scripts/slither.mjs`). They catch known patterns, known-vulnerable dependencies, leaked secrets and breaks
+of CLAUDE.md's rules on every change.
+
+Each scanner fails CI on anything new that nobody has reviewed. A reviewed exception lives in a file in the repo, with
+a reason a reviewer can check against the code, so accepting a finding is itself a reviewed change.
+
+| Job | Tool (pinned) | What it checks | Reviewed exceptions |
+|---|---|---|---|
+| `semgrep` | Semgrep 1.185.0 (open-source, runs without an account; no code leaves the CI machine) | Semgrep's public rule sets for JavaScript, Node, Express, Python, Rust, Solidity, Dockerfiles, GitHub Actions and secrets (warnings and errors); RektBull's own rules (below) | `.semgrep/triage.json` |
+| `secrets` | gitleaks 8.30.1 | Keys, tokens and passwords anywhere in the git history | `.gitleaks.toml` (public addresses, made-up test values) |
+| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml`; each entry expires and is looked at again |
+| `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
+| `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
+
+Every GitHub Action in the workflows is pinned to a commit (with its version in a comment), so a moved or hijacked
+tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updates to them, only for releases at least
+14 days old.
+
+## RektBull's own rules (`.semgrep/rektbull.yml`)
+
+| Rule | Checks |
+|---|---|
+| `rektbull-claude-only-in-ai-module` | Claude is called only from `src/ai/claude.js` |
+| `rektbull-kms-only-in-signers` | Google Cloud KMS is reached only through `src/trade/kmsSigner.js` and `src/trade/solanaExecutor.js` |
+| `rektbull-no-local-private-key` | A key in the server's memory is only a `DEV_*` test key, refused in production first |
+| `rektbull-no-card-processor` | Crypto payments only |
+| `rektbull-no-eval` | No code built from strings in the app, the pages, the extension or the Snap |
+| `rektbull-request-into-sql` | A request's value never reaches a query's SQL text |
+| `rektbull-request-into-command-or-path` | A request's value never reaches a shell command or a file path, except through a fixed table |
+| `rektbull-request-into-redirect` | A request's value never decides where a redirect goes |
+
+`.semgrep/rektbull.js` holds each rule's tests (what it must find, and what it must not). `scripts/semgrep.mjs` runs
+them first, so a broken rule fails CI instead of passing silently.
+
+## Running them yourself
+
+```sh
+pip install semgrep==1.185.0 && node scripts/semgrep.mjs
+go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks git --redact --config .gitleaks.toml .
+go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r --config osv-scanner.toml .
+```
+
+## When a scanner fails
+
+1. Read the finding against the code. Fix it if it's real.
+2. A vulnerable dependency: update it, or add an npm `overrides` entry for the fixed release, if that release is at
+   least two weeks old. Run the tests; for `snap/`, also check that `snap.manifest.json` still matches its bundle.
+3. Only if it can't reach users, or it's a false alarm, add it to that scanner's exceptions file with the reason.
+   Never to get CI green without reading it.
+4. CodeQL alerts are reviewed in the Security tab; dismiss one there only with a reason.
+
+## The first run (3 December 2026)
+
+- **gitleaks:** 53 matches in the history, all public. EVM and Solana addresses in code and test fixtures, two made-up
+  test values, and an environment variable name in the docs. No secret was ever committed.
+- **OSV-Scanner:** 23 package versions with a known advisory.
+  - **Fixed (npm overrides):**
+    - `ws` 8.23.0 (a memory-exhaustion DoS) in the app, `contracts/` and `snap/`. The app's WebSocket is Node's own,
+      so ethers' copy wasn't reached, but it's updated anyway.
+    - In the Snap's build tools: `cross-spawn` 7.1.0, `fast-xml-parser` 5.12.1, `terser` 5.51.3 and `ws` 7.5.14.
+  - **Accepted, with reasons:**
+    - `zod` inside Hardhat (no fix for zod 3);
+    - `elliptic` inside the Snap's build tools (no fix released);
+    - 11 advisories in the Solana SDK and Anchor dependency tree: unmaintained crates, and timing or signing issues in
+      host-side crypto that the program doesn't use (it holds no keys and uses the runtime's syscalls). They clear
+      when Anchor and the Solana SDK upgrade.
+- **Semgrep:**
+  - 20 actions not pinned to a commit: pinned.
+  - 7 false alarms, reviewed in `.semgrep/triage.json`: the font route's fixed table, the metadata server's plain-http
+    address, the PDF renderer, the sponsored link's stored address, and the DEX budget contract's guarded swap callbacks.
+  - RektBull's own rules found nothing else: no SQL text, file path or redirect built from a request, and Claude and KMS
+    only where they belong.
+
+## Not run here, for the owner to decide
+
+These need a GitHub App installed by an owner of the repository's organisation:
+- **Socket** (free for this): flags malicious or hijacked packages (install scripts, typosquats, new maintainers) in
+  each pull request that changes dependencies. Recommended; nothing above checks for that.
+- **An AI pull-request reviewer** (one of CodeRabbit, Greptile or Qodo), as a trial: it reads each pull request for
+  logic mistakes. It sends the diff to that company; the repository is public.
+- **Snyk and Endor Labs:** not needed for now. They repeat OSV and Dependabot; Endor's reachability analysis would help
+  only if dependency alerts become noisy.
+
+Also worth turning on, in **Settings → Code security**: **Dependabot alerts** (already on), **Secret scanning** with
+**Push protection** (blocks a push that contains a key), and **Private vulnerability reporting** (so a researcher can
+report a problem privately).

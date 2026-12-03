@@ -1,0 +1,42 @@
+{
+  "about": "Semgrep findings that were reviewed and accepted, each with the reason. scripts/semgrep.mjs fails CI on any warning or error not listed here. A finding is matched by its rule, file and the code on its line. Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
+  "reviewed": "2026-12-03, Semgrep 1.185.0",
+  "accepted": [
+    {
+      "rule": "uniswap-callback-not-protected",
+      "file": "contracts/contracts/RektBullDexBudgets.sol",
+      "code": "function uniswapV3SwapCallback(int256 d0, int256 d1, bytes calldata data) external {",
+      "reason": "The callback is protected: _payPool reverts unless msg.sender is _activePool, set only for the duration of this contract's own swap call and cleared after it (the rule doesn't recognise this form). It pays only the input that swap was given. Covered by contracts/test/dexBudgets.test.js (a pool calling back outside a swap is refused)."
+    },
+    {
+      "rule": "express-res-sendfile",
+      "file": "src/app.js",
+      "code": "res.sendFile(path.join(path.dirname(require.resolve(`${f[0]}/package.json`)), 'files', f[1]));",
+      "reason": "/fonts/:file: the parameter only picks an entry of the fixed FONTS table (an unknown name is a 404); the path is built from the table's package name and file name, never from the request."
+    },
+    {
+      "rule": "express-path-join-resolve-traversal",
+      "file": "src/app.js",
+      "code": "res.sendFile(path.join(path.dirname(require.resolve(`${f[0]}/package.json`)), 'files', f[1]));",
+      "reason": "The same line as express-res-sendfile above: both parts of the path come from the fixed FONTS table, so no request can reach another file."
+    },
+    {
+      "rule": "react-insecure-request",
+      "file": "src/checks/client.js",
+      "code": "const r = await axios.get(METADATA, { params: { audience }, headers: { 'Metadata-Flavor': 'Google' }, timeout: 5000 });",
+      "reason": "Google Cloud's metadata server, which serves only plain http inside Google's network (metadata.google.internal, with the Metadata-Flavor header). It mints the ID token for the call to the checks service; it is never reachable from outside."
+    },
+    {
+      "rule": "res-render-injection",
+      "file": "src/routes/index.js",
+      "code": "const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });",
+      "reason": "Not a template engine: auditPdf.render draws a PDF from the stored audit result. runId is used only after contractAudit.report found a completed audit with that id, and is printed as text."
+    },
+    {
+      "rule": "rektbull-request-into-redirect",
+      "file": "src/routes/index.js",
+      "code": "if (r.status === 302) return res.redirect(302, r.url);",
+      "reason": "The address is the published sponsored post's own link, read from the database by its id (sponsored.follow), set by an admin as an https link and checked against GoPlus's phishing list when saved and again on every click (a listed site gets 410, never a redirect). The request only chooses which stored post."
+    }
+  ]
+}
