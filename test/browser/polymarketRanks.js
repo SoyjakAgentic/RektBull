@@ -78,6 +78,9 @@ const positions = {
     assert.equal(await page.inputValue('#cp-leader'), STEADY);
     assert.equal(await page.inputValue('#cp-label'), 'steadyhand');
     if (process.argv[2]) await page.locator('#copy-card').screenshot({ path: process.argv[2] });
+    // Sent from the Launches page's All venues ("Look"): that trader, filled in.
+    await page.goto(`${url}/predictions?copy=${LUCKY}#copy-card`);
+    await page.waitForFunction(a => document.getElementById('cp-leader').value === a, LUCKY);
     // Phone width: no sideways scroll of the page.
     await page.setViewportSize({ width: 390, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, 'no sideways scroll');

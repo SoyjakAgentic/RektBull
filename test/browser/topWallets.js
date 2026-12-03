@@ -78,6 +78,18 @@ const trade = (user, m, isBuy, sol, at) => ({
     await page.locator('#top-list button', { hasText: 'Follow' }).click();
     assert.equal(await page.inputValue('#f-address'), STEADY);
     assert.match(await page.inputValue('#f-label'), /Top #1 on pump\.fun \(90d\)/);
+    // All venues: in dollars, by own profit (early first), the venue named, no copier order to choose.
+    await page.click('#top-card [data-chain="all"]');
+    await page.locator('#top-title', { hasText: 'every venue' }).waitFor();
+    await page.click('#top-card [data-window="7d"]');
+    await page.waitForFunction(() => /Early1…1111/.test(document.querySelector('#top-list tr')?.textContent || ''));
+    assert.match(await rows.nth(0).textContent(), /pump\.fun/);
+    assert.match(await rows.nth(0).textContent(), /\$/);
+    assert.equal(await page.isHidden('#top-sorts'), true);
+    assert.match(await page.textContent('#top-note'), /in US dollars/);
+    await page.locator('#top-list tr', { hasText: 'Steady…1111' }).locator('button', { hasText: 'Follow' }).click();
+    assert.equal(await page.inputValue('#f-address'), STEADY);
+    assert.match(await page.inputValue('#f-label'), /on pump\.fun/);
     if (process.argv[2]) await page.locator('#top-card').screenshot({ path: process.argv[2] });
     // Phone width: no sideways scroll of the page.
     await page.setViewportSize({ width: 390, height: 800 });

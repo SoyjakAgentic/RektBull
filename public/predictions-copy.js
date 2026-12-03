@@ -46,7 +46,7 @@
   }
 
   async function load() {
-    if (!RB.signedIn()) { $('copy-about').textContent = 'Sign in with an EVM wallet to follow Polymarket traders.'; loadRanks(); return loadLeaders(); }
+    if (!RB.signedIn()) { $('copy-about').textContent = 'Sign in with an EVM wallet to follow Polymarket traders.'; return loadLeaders(); }
     try {
       o = await api('GET', '/v1/polymarket/copy');
       $('copy-about').textContent = `Follow any Polymarket trader: see their trades, copy one with a tap (your wallet signs), or copy them automatically within your automatic-trading limits. ${o.how}`;
@@ -67,7 +67,6 @@
         el('td', {}, c.status, c.error ? el('div', { class: 'sub' }, c.error) : ''))));
       if (signalId) { const s = o.signals.find(x => x.id === signalId); if (s) $('copy-card').scrollIntoView(); }
     } catch (err) { msg(err.message, 'bad'); }
-    loadRanks();
     await loadLeaders();
   }
 
@@ -91,7 +90,10 @@
   const pct = v => (v === null || v === undefined ? '—' : `${v > 0 ? '+' : ''}${v}%`);
   const pick = (address, name) => { $('cp-leader').value = address; if (name && !$('cp-label').value) $('cp-label').value = String(name).slice(0, 40); look(); };
   async function loadRanks() {
-    for (const b of document.querySelectorAll('#copy-card [data-pm-window]')) b.setAttribute('aria-pressed', String(b.dataset.pmWindow === pmWindow));
+    // Sent here from another board ("Look" on the Launches page's All venues): that trader, looked up.
+  const fromBoard = new URLSearchParams(location.search).get('copy');
+  if (/^0x[0-9a-fA-F]{40}$/.test(fromBoard || '')) { $('cp-leader').value = fromBoard.toLowerCase(); look(); }
+  for (const b of document.querySelectorAll('#copy-card [data-pm-window]')) b.setAttribute('aria-pressed', String(b.dataset.pmWindow === pmWindow));
     try {
       const r = await api('GET', `/v1/polymarket/rankings?window=${pmWindow}`);
       $('pm-ranks-rules').replaceChildren(...r.rules.map(t => el('li', {}, t)));
@@ -190,6 +192,11 @@
   $('cp-look').addEventListener('click', look);
   $('cp-period').addEventListener('change', loadLeaders);
   for (const b of document.querySelectorAll('#copy-card [data-pm-window]')) b.addEventListener('click', () => { pmWindow = b.dataset.pmWindow; loadRanks(); });
+  // Once, when it's near the screen: it changes every 6 hours, not with the user's follows, and sits far down the page.
+  if ('IntersectionObserver' in window) {
+    const seen = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) { seen.disconnect(); loadRanks(); } }, { rootMargin: '300px' });
+    seen.observe($('pm-ranks'));
+  } else loadRanks();
   RB.onSignedIn(load);
   load();
 })();
