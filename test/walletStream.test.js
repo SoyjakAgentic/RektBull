@@ -435,6 +435,62 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
 
+  // The budget's save and a stop, in either order: the lock is let go only after every save, and no save comes after.
+  const usedRow = async () => Number((await db.query(`SELECT value FROM cache WHERE key = $1`, [`wallet:stream:used:${new Date().toISOString().slice(0, 10)}`])).rows[0]?.value);
+  const lockFree = async () => {
+    const other = await db.getPool().connect();
+    try {
+      const { rows: [r] } = await other.query('SELECT pg_try_advisory_lock(727041) AS ok');
+      if (r.ok) await other.query('SELECT pg_advisory_unlock(727041)');
+      return r.ok;
+    } finally { other.release(); }
+  };
+  const tripBudget = async (beforePush = () => {}) => {
+    await stream.plan(); await settle();
+    const s = sockets[sockets.length - 1];
+    await admin.set('wallet_stream', { on: true, daily_budget: stream._state.used.n + 3 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+    await stream.plan(); await settle();
+    const sub = s.subFor(f => f.topics[1] === null);
+    beforePush();
+    for (let i = 0; i < 5; i++) s.push(sub, { removed: true });
+    return s;
+  };
+  // (a) Stopped before the budget's deferred close runs: it does nothing, and a new leader's count stays.
+  await tripBudget();
+  const set0 = cache.set;
+  let savesAfterStop = 0;
+  cache.set = (k, v, ttl) => { if (String(k).startsWith('wallet:stream:used:')) savesAfterStop++; return set0(k, v, ttl); };
+  try {
+    stream._stopAll();
+    await settle();
+    await stream._state.unlocking;
+    await stream._state.saving;
+  } finally { cache.set = set0; }
+  assert.equal(savesAfterStop, 1, 'only the stop\'s own save: the budget\'s deferred one never runs after it');
+  assert.ok(await lockFree(), 'let go');
+  const counted = await usedRow();
+  await db.query(`UPDATE cache SET value = $2 WHERE key = $1`, [`wallet:stream:used:${new Date().toISOString().slice(0, 10)}`, JSON.stringify(counted + 500)]); // the next leader's
+  await settle();
+  assert.equal(await usedRow(), counted + 500, 'no late save over the next leader\'s count');
+  // (b) The budget's save under way when the stop comes: the lock waits for it.
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  const set = cache.set;
+  let letSave, block = false;
+  const saving = new Promise(res => { letSave = res; });
+  cache.set = async (k, v, ttl) => { if (block && String(k).startsWith('wallet:stream:used:')) await saving; return set(k, v, ttl); };
+  try {
+    await tripBudget(() => { block = true; }); // only the budget's save waits
+    await settle(); // the deferred close ran and its save waits
+    stream._stopAll();
+    await new Promise(res => setTimeout(res, 30));
+    assert.equal(await lockFree(), false, 'held while the save is under way');
+    letSave();
+    await stream._state.unlocking;
+    assert.ok(await lockFree(), 'then let go');
+  } finally { letSave(); cache.set = set; }
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+
   // 9. Switched off: the connection closes, and every chain is read every run.
   const sock4 = sockets[sockets.length - 1];
   await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });

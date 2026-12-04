@@ -108,8 +108,10 @@ function fold() {
   return st.used.n;
 }
 // Saved on every plan (an abrupt exit loses at most the last 15 seconds' count) and whenever it stops. The latest
-// save is kept, so stopping waits for one already under way (the budget's) before the lock is let go.
+// save is kept, so stopping waits for one already under way (the budget's) before the lock is let go. Only the
+// leader saves: once stopAll() has let go (its own save is the last), a late save never overwrites the next leader's.
 function saveUsed() {
+  if (!st.leading) return st.saving;
   const date = st.used.date, n = st.used.n;
   const p = st.saving.then(() => cache.set(usedKey(date), n, 2 * 86400)).catch(() => {});
   st.saving = p;
@@ -267,7 +269,10 @@ function onLog(chain, log) {
   if (!st.overBudget && fold() >= st.budget) {
     st.overBudget = true;
     logger.warn('wallet stream: today\'s budget is used; every chain is read every few seconds until tomorrow', { used: st.used.n, budget: st.budget });
-    setImmediate(() => { closeConns(); saveUsed(); }); // after this message is handled: the sockets close, ending every subscription
+    // After this message is handled: the sockets close, ending every subscription. Unless the stream stopped first
+    // (stopAll closed them and saved the count itself).
+    const epoch = st.epoch;
+    setImmediate(() => { if (st.epoch === epoch) { closeConns(); saveUsed(); } });
     return;
   }
   if (!log || log.removed || !log.transactionHash) return; // a block undone: the backstop reads what's final
