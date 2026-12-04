@@ -1,0 +1,110 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit, the AI pull-request reviewer (docs/SECURITY_SCANNING.md). It reads CLAUDE.md as the repository's rules
+# (CodeRabbit's default coding-guideline files include **/CLAUDE.md). Its findings are suggestions: each is checked
+# against the code before anything changes, and a security finding stays open until the owner decides.
+language: en-GB
+tone_instructions: >-
+  Plain English, short sentences. Say what is wrong, where, and what would go wrong for a user or for RektBull.
+  Name the rule in CLAUDE.md a change breaks. No praise, no filler.
+
+reviews:
+  profile: chill
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  suggested_reviewers: false
+  # Generated or recorded files: lockfiles (checked by OSV-Scanner and Socket), recorded API responses, the Snap's
+  # bundle checksum, and deployment records.
+  path_filters:
+    - "!**/package-lock.json"
+    - "!solana/Cargo.lock"
+    - "!test/fixtures/**"
+    - "!snap/snap.manifest.json"
+    - "!contracts/deployments/**"
+    - "!brand/**"
+  auto_review:
+    # Dependency bumps are checked by OSV-Scanner, Socket and the tests.
+    ignore_usernames:
+      - "dependabot[bot]"
+  tools:
+    # These run in CI with reviewed exceptions (.semgrep/triage.json, .gitleaks.toml, osv-scanner.toml); CodeRabbit's
+    # own copies don't know those exceptions and would raise reviewed findings again.
+    semgrep:
+      enabled: false
+    gitleaks:
+      enabled: false
+    osvScanner:
+      enabled: false
+  path_instructions:
+    - path: "**"
+      instructions: >-
+        RektBull never holds user funds or user keys: agents may prepare transactions, the user signs. The server must
+        never receive a private key, xprv or mnemonic. RektBull's own keys live in Google Cloud KMS and are used only
+        by the trade service (the checks key only by the checks service). Payments are crypto only (no card
+        processors). Flag any change that moves money to an address other than the user's own, widens what an
+        automatic-trading permission allows, logs or returns a secret, or builds SQL, a shell command, a file path or
+        a redirect from a request's value.
+    - path: "contracts/contracts/**/*.sol"
+      instructions: >-
+        Audited contracts that hold or route user funds. Check: every transfer goes only to the user, the user's hold,
+        a pool the contract itself looked up from a fixed factory, or the fee wallet for the stated fee; limits (per
+        trade, per period, total, expiry, market-cap ceiling, maxLossBps) are enforced onchain and can't be bypassed
+        through another function; swap callbacks answer only the pool in use; withdrawing and cancelling are never
+        blocked; reentrancy, rounding against the user, unchecked return values and signature replay (chain id,
+        contract, deadline, budget id). A change to a source listed in contracts/config/*.json "auditedSources" needs
+        a new audit: say so.
+    - path: "solana/programs/**"
+      instructions: >-
+        Anchor 0.32 order program holding user budgets. Check every account constraint: signer, owner, PDA seeds and
+        bump, mint and token-account authority, and that a passed program id is the expected one. Only the user
+        withdraws from their hold; buys and sales stay within the budget's onchain limits and venues; DEX trades need
+        the checker's Ed25519 signature of that exact trade, checked through the instructions sysvar. Flag arithmetic
+        that can overflow or round against the user.
+    - path: "src/trade/**"
+      instructions: >-
+        The trade service. Only kmsSigner.js and solanaExecutor.js reach KMS. Automatic orders stay within the user's
+        limits and the venue's rules (CLAUDE.md lists each owner-approved exception and what the page must say about
+        it); nothing ever signs a transfer or a withdrawal. Check that fees match CLAUDE.md, that a transaction is
+        simulated or estimated before it's sent (with gas headroom), and that a failure can't leave a position or a fee
+        recorded twice or not at all.
+    - path: "src/payments/**"
+      instructions: >-
+        Every paid run goes through gate.js: validate input before charging, refund credits and free uses on failure,
+        settle x402 only after the run succeeds. Crypto payments only. Check amounts for rounding and double-charging,
+        and that a payment can't be credited twice.
+    - path: "src/rewards/**"
+      instructions: >-
+        Referral payouts from a KMS payout wallet: only a withdrawal the receiving wallet signed, to the account's own
+        linked wallet, within what it earned after the hold and within the daily limits; each payout signed and
+        recorded before broadcast, and only that same transaction ever rebroadcast (or the owner's Speed up at the same
+        nonce). Flag anything that could pay twice or pay someone else.
+    - path: "src/ai/**"
+      instructions: >-
+        The only place Claude is called. The model is a setting, never hard-coded. An AI report must not fill gaps
+        with guesses: every check names its source, and a check that couldn't run says why.
+    - path: "src/providers/**"
+      instructions: >-
+        External data calls go through providers/usage.track() and, where reusable, lib/cache.cached(), with a
+        fallback provider where one exists. Treat every response as untrusted input.
+    - path: "migrations/**"
+      instructions: >-
+        Migrations are append-only: a schema change is a new file; never edit one that may already have been applied.
+        Check for locking on large tables and for data loss.
+    - path: "public/**"
+      instructions: >-
+        Pages users read before trading. Where CLAUDE.md says "the page must say" something (limits enforced by the
+        trade service and not onchain, the most a user can lose, a key's term), check the wording is still there and
+        true. No secrets or private endpoints in client code; escape anything shown from user or API input.
+    - path: "test/**"
+      instructions: >-
+        Tests are never skipped, disabled or weakened to get green. Flag a test that no longer checks what its name
+        says.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Every action is pinned to a full commit SHA with its version in a comment, at least two weeks old; permissions
+        are the least the job needs; no secrets in pull_request jobs from forks.
+
+chat:
+  # The repository is public: only the organisation's members can direct CodeRabbit in comments.
+  allow_non_org_members: false
+  art: false
