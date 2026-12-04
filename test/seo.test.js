@@ -154,7 +154,7 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
 });
 
 test('one address per page, and a real 404', async () => {
-  for (const [file, route] of [['/safety.html', '/safety'], ['/home.html', '/'], ['/privacy.html', '/privacy'], ['/agents.html', '/agents']]) {
+  for (const [file, route] of [['/safety.html', '/safety'], ['/home.html', '/'], ['/privacy.html', '/privacy'], ['/terms.html', '/terms'], ['/agents.html', '/agents']]) {
     const r = await get(file);
     assert.deepEqual([r.status, r.location], [301, route], file);
   }

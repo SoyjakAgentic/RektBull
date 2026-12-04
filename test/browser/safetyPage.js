@@ -416,6 +416,11 @@ Object.assign(process.env, {
     assert.deepEqual(await page.evaluate(sticksOut), [], 'the privacy page fits a phone');
     console.log('✔ the privacy page reads on a phone');
 
+    await page.goto(url + '/terms');
+    await page.getByRole('heading', { name: 'Terms of use', level: 1 }).waitFor();
+    assert.deepEqual(await page.evaluate(sticksOut), [], 'the terms page fits a phone');
+    console.log('✔ the terms page reads on a phone');
+
     assert.deepEqual(errors.filter(e => !/Failed to load resource/.test(e)), [], 'no page errors');
     console.log('all passed');
   } catch (err) {
