@@ -30,7 +30,9 @@ RektBull's own node, instead of the tracker asking every few seconds:
 
 - **The URLs:** `RPC_WS_<CHAIN>` (`RPC_WS_BASE`, `RPC_WS_ROBINHOOD`, …), the
   provider's `wss://` URL. Its key is in it, so it's a secret: the
-  environment's secret settings, never the repo or chat. On Base and BNB Chain
+  environment's secret settings, never the repo or chat. A plain `ws://` URL
+  is ignored (it would send the key in the clear), except to a node on the
+  same machine. On Base and BNB Chain
   the order triggers' `MEME_STREAM_WS_BASE` and `MEME_STREAM_WS_BSC` serve if
   it isn't set.
 - **The subscriptions:** two per 100 followed wallets (Transfers from them,
@@ -50,8 +52,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
 - **Polling, as before,** on a chain with no URL, while its connection is
   down, or once the day's budget is used: every `poll_s` (5) seconds.
 - **The budget:** `daily_budget` pushed logs a day across all chains (300,000,
-  about 9 million a month). At it, the subscriptions are dropped until the
-  next UTC day and every chain is polled.
+  about 9 million a month), counted in the shared cache, so switching the
+  stream off and on, a restart or another worker taking over doesn't give the
+  day's budget back. At it, the subscriptions are dropped until the next UTC
+  day and every chain is polled.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
   budget, `backstop_s`, `poll_s`); its health is on the Health tab.
 

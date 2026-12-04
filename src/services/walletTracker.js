@@ -556,6 +556,7 @@ async function tick() {
   // Polled every 5 seconds: every run (the job's own pace). Slower: when due, with a second's slack.
   const due = chains.filter(c => pace[c] <= 5 || now - (lastRead.get(c) || 0) >= pace[c] * 1000 - 1000);
   const budget = { left: ALERTS_PER_TICK };
+  const marks = Object.fromEntries(due.map(c => [c, stream.mark(c)])); // the catch-ups these reads answer
   const out = await Promise.allSettled(due.map(c => tickChain(c, wallets, budget)));
   return out.map((r, i) => {
     if (r.status === 'rejected') {
@@ -563,7 +564,7 @@ async function tick() {
       return { chain: due[i], error: r.reason.message };
     }
     lastRead.set(due[i], now);
-    stream.read(due[i]);
+    stream.read(due[i], marks[due[i]]);
     return r.value;
   });
 }

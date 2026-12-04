@@ -93,7 +93,10 @@ test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
     env.memeStreamWsBsc = 'wss://node.example/bsc-key';
     process.env.RPC_WS_ROBINHOOD = 'wss://node.example/robinhood-key'; // no RPC_URLS_ROBINHOOD: not a chain the tracker reads
     process.env.RPC_WS_ARBITRUM = 'https://not-a-websocket';
-    assert.deepEqual(ws.urls(), { ethereum: 'wss://node.example/eth-key', bsc: 'wss://node.example/bsc-key' }, 'its own, or the order triggers\' on BNB Chain and Base');
+    env.memeStreamWsBase = 'ws://node.example/base-key'; // the key in the clear: never used
+    assert.deepEqual(ws.urls(), { ethereum: 'wss://node.example/eth-key', bsc: 'wss://node.example/bsc-key' }, 'its own, or the order triggers\' on BNB Chain and Base; only over TLS');
+    env.memeStreamWsBase = 'ws://127.0.0.1:8546';
+    assert.equal(ws.urls().base, 'ws://127.0.0.1:8546', 'plain ws:// only to a node on this machine');
   } finally {
     Object.assign(env, { memeStreamWsBase: saved.base, memeStreamWsBsc: saved.bsc });
     for (const k of ['RPC_WS_ETHEREUM', 'RPC_WS_ROBINHOOD', 'RPC_WS_ARBITRUM']) delete process.env[k];
@@ -245,10 +248,33 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   h = await stream.health();
   assert.match(h.note, /Over budget: every chain is read every few seconds until tomorrow/);
 
-  // 9. Switched off: the connection closes, and every chain is read every run.
-  await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  // Switching it off and on (or a restart, or another worker taking over) doesn't give the day's budget back.
+  await admin.set('wallet_stream', { on: false, daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
   assert.equal(sock2.readyState, 3, 'closed');
+  stream._state.used = { date: null, n: 0 }; // as a fresh process would start: only the shared count to go on
+  await admin.set('wallet_stream', { on: true, daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+  assert.equal(sockets.length, 3, 'connected again');
+  assert.equal(sockets[2].subs.size, 0, 'still over today\'s budget: nothing subscribed');
+  assert.equal((await stream.paces(['base'])).base, 0, 'a fresh connection still asks for a catch-up read');
+
+  // A read that started before a reconnect answers only the catch-up it started under; the reconnect's own stays.
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+  const before = stream.mark('base');
+  assert.ok(before > 0);
+  stream._state.catchUp.set('base', before + 1); // the connection dropped and came back while the chain was read
+  stream.read('base', before);
+  assert.equal((await stream.paces(['base'])).base, 0, 'the reconnect\'s catch-up is still to come');
+  stream.read('base', stream.mark('base'));
+  assert.equal((await stream.paces(['base'])).base, 60);
+
+  // 9. Switched off: the connection closes, and every chain is read every run.
+  const sock3 = sockets[2];
+  await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+  assert.equal(sock3.readyState, 3, 'closed');
   assert.equal((await stream.paces(['base'])).base, 5);
   assert.equal((await stream.health()).state, 'off');
   await cache.set('unused', 1, 1); // the cache still answers

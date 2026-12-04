@@ -54,11 +54,15 @@ const PLAN_MS = 15_000;
 const LOCK_ID = 727041; // one streamer at a time, held while streaming (each lock's number is its own: test/advisoryLocks.test.js)
 const STATE_KEY = 'wallet:stream:state';
 const STATE_FRESH_MS = 45_000;
+const STATE_TTL_S = 40; // written every 15 s
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more, then left to the backstop
 const WALLETS_PER_FILTER = 100;
 const TRANSFER = ethers.id('Transfer(address,address,uint256)');
 const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
+
+// The URL carries the provider's key, so only wss:// (TLS) is used; plain ws:// only to this machine (a local node, no key on the wire).
+const usable = u => /^wss:\/\/[^\s]+$/.test(u || '') || /^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/[^\s]*)?$/.test(u || '');
 
 /** The WebSocket URL for each EVM chain the tracker reads: RPC_WS_<CHAIN>, or the meme stream's on Base and BNB Chain. */
 function urls() {
@@ -66,7 +70,7 @@ function urls() {
   for (const chain of require('./walletTracker').tracked()) {
     const own = String(process.env[`RPC_WS_${chain.toUpperCase()}`] || '').trim();
     const fallback = chain === 'base' ? env.memeStreamWsBase : chain === 'bsc' ? env.memeStreamWsBsc : '';
-    const url = /^wss?:\/\//.test(own) ? own : /^wss?:\/\//.test(fallback || '') ? fallback : null;
+    const url = usable(own) ? own : usable(fallback) ? fallback : null;
     if (url) out[chain] = url;
   }
   return out;
@@ -75,7 +79,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { conns: {}, expected: {}, catchUp: new Set(), buffers: {}, overBudget: false, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -84,7 +88,31 @@ function track(p) {
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
-const usedToday = () => Object.values(st.conns).reduce((a, c) => { const n = c.counts(); return a + (n.date === today() ? n.total : 0); }, 0);
+const usedKey = date => `wallet:stream:used:${date}`;
+
+/**
+ * Today's pushed logs, kept apart from the connections (which count only while they're open) and saved in the
+ * shared cache, so switching the stream off and on, a restart or another worker taking over doesn't give the day's
+ * budget back. Folds in what each open connection counted since the last time.
+ */
+function fold() {
+  const d = today();
+  if (st.used.date !== d) { st.used = { date: d, n: 0 }; st.seen = {}; }
+  for (const [chain, c] of Object.entries(st.conns)) {
+    const x = c.counts();
+    const total = x.date === d ? x.total : 0;
+    st.used.n += Math.max(0, total - (st.seen[chain] || 0));
+    st.seen[chain] = total;
+  }
+  return st.used.n;
+}
+const saveUsed = () => cache.set(usedKey(st.used.date), st.used.n, 2 * 86400).catch(() => {});
+async function loadUsed() {
+  const d = today();
+  const n = Number(await cache.get(usedKey(d)).catch(() => 0)) || 0;
+  st.used = { date: d, n: Math.max(n, st.used.date === d ? st.used.n : 0) };
+  st.seen = {};
+}
 
 /** Two filters per group of wallets: Transfers from them and Transfers to them. */
 function filtersFor(wallets) {
@@ -103,21 +131,24 @@ async function plan() {
   if (!s.on || !configured() || !env.databaseUrl || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); return { off: true }; }
   if (!(await lead())) return { standby: true };
   st.wallets = (await require('./walletTracker').walletsWatched()).sort();
-  st.overBudget = usedToday() >= s.daily_budget;
+  if (st.used.date !== today()) await loadUsed();
+  st.overBudget = fold() >= s.daily_budget;
   const filters = st.overBudget || !st.wallets.length ? {} : filtersFor(st.wallets);
   const chains = Object.keys(urls());
   for (const chain of chains) {
     if (!st.conns[chain]) {
       st.conns[chain] = evmStream.connect(chain, urls()[chain], {
         onLog: (key, log) => onLog(chain, log),
-        onStatus: x => { if (x.connected) st.catchUp.add(chain); }, // opened or back: read the chain at once, from where it left off
+        onStatus: x => { if (x.connected) st.catchUp.set(chain, ++st.seq); }, // opened or back: read the chain at once, from where it left off
       });
     }
     st.expected[chain] = Object.keys(filters).length;
     await st.conns[chain].sync(filters);
   }
-  for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; }
-  await cache.set(STATE_KEY, stateNow(s), 120).catch(() => {});
+  for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { fold(); st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; delete st.seen[chain]; }
+  await saveUsed();
+  // Shorter-lived than STATE_FRESH_MS: another worker's in-memory copy of it is never older than it allows.
+  await cache.set(STATE_KEY, stateNow(s), STATE_TTL_S).catch(() => {});
   return { chains, wallets: st.wallets.length, over_budget: st.overBudget };
 }
 
@@ -131,7 +162,7 @@ function liveHere(chain) {
 
 function stateNow(s = get()) {
   return {
-    written_at: new Date().toISOString(), on: s.on, daily_budget: s.daily_budget, today: usedToday(), over_budget: st.overBudget,
+    written_at: new Date().toISOString(), on: s.on, daily_budget: s.daily_budget, today: st.used.n, over_budget: st.overBudget,
     wallets: st.wallets.length, worker: `${require('os').hostname()}:${process.pid}`,
     chains: Object.fromEntries(Object.entries(st.conns).map(([chain, c]) => [chain, { ...c.status(), today: c.counts().total, live: liveHere(chain), filters: st.expected[chain] || 0 }])),
   };
@@ -155,9 +186,15 @@ async function paces(chains) {
   return out;
 }
 
-/** The tracker read the chain itself: a catch-up after the connection opened is done once its subscriptions are up. */
-function read(chain) {
-  if (st.catchUp.has(chain) && liveHere(chain)) st.catchUp.delete(chain);
+/** Which catch-up a read of the chain starting now answers (0 for none): taken before the read, given to read(). */
+const mark = chain => st.catchUp.get(chain) || 0;
+
+/**
+ * The tracker read the chain itself: the catch-up it started under is done once the chain's subscriptions are up.
+ * One asked for while it read (the connection dropped and came back meanwhile) stays, for the next run.
+ */
+function read(chain, started = mark(chain)) {
+  if (started && st.catchUp.get(chain) === started && liveHere(chain)) st.catchUp.delete(chain);
 }
 
 /* ── Handling what's pushed ── */
@@ -220,14 +257,16 @@ async function lead() {
   client.on('error', () => stopAll());
   st.lock = client;
   st.leading = true;
+  await loadUsed(); // what this day used before (another worker, or before a restart)
   logger.info('wallet stream: leading (followed wallets\' Transfers pushed over WebSocket)');
   return true;
 }
 
 function stopAll() {
+  if (Object.keys(st.conns).length) { fold(); saveUsed(); }
   for (const c of Object.values(st.conns)) c.close();
   for (const b of Object.values(st.buffers)) clearTimeout(b.timer);
-  st.conns = {}; st.expected = {}; st.buffers = {}; st.catchUp.clear();
+  st.conns = {}; st.expected = {}; st.buffers = {}; st.seen = {}; st.catchUp.clear();
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
@@ -250,7 +289,7 @@ function halt() { clearInterval(st.timer); st.timer = null; stopAll(); }
 async function health(now = Date.now()) {
   const name = 'Wallet Tracker: trades pushed over WebSocket';
   const s = get();
-  if (!configured()) return { name, state: 'not set', note: 'No RPC_WS_<CHAIN> is set (nor MEME_STREAM_WS_BASE or _BSC): the tracker reads each chain every few seconds instead.' };
+  if (!configured()) return { name, state: 'not set', note: 'No RPC_WS_<CHAIN> is set (a wss:// URL; nor MEME_STREAM_WS_BASE or _BSC): the tracker reads each chain every few seconds instead.' };
   if (!s.on) return { name, state: 'off', note: `Switched off in the admin panel: the tracker reads each chain every ${s.poll_s} seconds.` };
   const x = await cache.get(STATE_KEY).catch(() => null);
   const fresh = x && now - Date.parse(x.written_at) < 120_000;
@@ -265,6 +304,6 @@ async function health(now = Date.now()) {
 }
 
 module.exports = {
-  DEFAULTS, LIMITS, SETTINGS_KEY, get, check, configured, urls, plan, start, halt, health, paces, read, filtersFor,
+  DEFAULTS, LIMITS, SETTINGS_KEY, get, check, configured, urls, plan, start, halt, health, paces, mark, read, filtersFor,
   _state: st, _drain: async () => { for (const b of Object.values(st.buffers)) if (b.timer) { await wait(FLUSH_MS + 50); break; } await Promise.all([...st.pending]); }, _stopAll: stopAll,
 };
