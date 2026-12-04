@@ -89,8 +89,8 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
     - The extension page installed whatever Snap `?snap=` named, then handed it a link token: a link could make it
       install someone else's Snap. Only `local:` Snaps served on this computer are taken now (for development).
     - The test workflow's token was write-capable; it's read-only now (8 alerts, one per job).
-    - Smaller: the admin panel's tabs held in a `Map` and the token page's chains checked as own names (`#constructor`
-      threw), the token links' parts URL-encoded, every line break in the newsletter footer, the look-alike-address
+    - Smaller: the admin panel's tab picked from its own list of names and the token page's chains checked as own
+      names (`#constructor` threw), the token links' parts URL-encoded, every line break in the newsletter footer, the look-alike-address
       test's regex written plainly, and four test-only matches made exact.
   - **False alarms, dismissed in the Security tab with these reasons:**
     - `js/insufficient-password-hash` (src/polymarket/auto.js): HMAC request signing that Polymarket's API specifies;
@@ -103,8 +103,6 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
       JSON-LD where `<` is escaped.
     - `js/bad-tag-filter` and `js/incomplete-multi-character-sanitization` (test/agentPages.test.js): a test's helper
       reading RektBull's own pages.
-    - `js/unvalidated-dynamic-method-call` (public/admin.js): after the fix above, only a name the tab `Map` holds reaches
-      the call.
     - `js/remote-property-injection` (src/aster/relay.js): after the fix above, the parameters go into an object with
       no prototype, and every name is checked against the action's own list before anything is relayed.
   - **For the owner to decide:** `js/clear-text-storage-of-sensitive-data` (public/predictions.js): the Polymarket
@@ -126,7 +124,9 @@ These need a GitHub App installed by an owner of the repository's organisation:
   (`auto_pause_after_reviewed_commits: 0`), as the late fixes on a long pull request are the ones most worth a second
   look. A draft is reviewed once it's marked ready for review; a pull request into any other branch is reviewed
   only when someone comments `@coderabbitai review` (CodeRabbit's defaults, which `.coderabbit.yaml` keeps: drafts
-  aren't ready, and pull requests here go into `main`). The same comment asks for another review at any time. Its
+  aren't ready, and pull requests here go into `main`). The same comment asks for another review at any time. When
+  its review allowance runs out, a push isn't reviewed: CodeRabbit then posts a rate-limit comment and a passing check
+  titled "Review rate limited" (passing by design); `@coderabbitai rate limit` says when to ask again. Its
   semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are
   skipped, and only the organisation's members can direct it in comments. Its findings are checked against the code
   like any reviewer's; a security finding stays open until the owner decides.
