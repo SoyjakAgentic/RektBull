@@ -11,7 +11,7 @@ use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
 use anchor_spl::token::spl_token;
 use base64::Engine;
 use litesvm::LiteSVM;
-use rektbull_orders::{check_message, BudgetParams, BUDGET_SEED, DELEGATE_SEED, DEX_VENUES, FEE_WALLET, HOLD_SEED, MAX_CHECK_TTL, POSITION_SEED, PUMP_AMM, TRANSIT_SEED, WSOL_MINT};
+use rektbull_orders::{check_message, BudgetParams, BUDGET_SEED, CHECK_LEN, CHECK_SEED, DELEGATE_SEED, DEX_VENUES, FEE_WALLET, HOLD_SEED, MAX_CHECK_TTL, POSITION_SEED, PUMP_AMM, TRANSIT_SEED, WSOL_MINT};
 use serde_json::Value;
 use solana_account::Account;
 use solana_address::Address;
@@ -42,6 +42,9 @@ fn hold_of(owner: &Pubkey) -> Pubkey { Pubkey::find_program_address(&[HOLD_SEED,
 fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[owner.as_ref(), TOKEN.as_ref(), mint.as_ref()], &anchor_spl::associated_token::ID).0
 }
+/// A checker signature's once-only record (CheckUsed), at the SHA-256 of the signed message.
+fn digest(msg: &[u8]) -> [u8; 32] { solana_sha256_hasher::hash(msg).to_bytes() }
+fn used_at(check: &[u8; 32]) -> Pubkey { Pubkey::find_program_address(&[CHECK_SEED, check], &rektbull_orders::ID).0 }
 fn position_of(owner: &Pubkey, mint: &Pubkey) -> Pubkey { Pubkey::find_program_address(&[POSITION_SEED, owner.as_ref(), mint.as_ref()], &rektbull_orders::ID).0 }
 fn budget_pda(owner: &Pubkey, nonce: u64) -> Pubkey { Pubkey::find_program_address(&[BUDGET_SEED, owner.as_ref(), &nonce.to_le_bytes()], &rektbull_orders::ID).0 }
 fn ix(program: Pubkey, metas: Vec<AnchorMeta>, data: Vec<u8>) -> Instruction {
@@ -287,7 +290,7 @@ impl World {
     fn transit_coin(&self) -> Pubkey { Pubkey::find_program_address(&[b"tc"], &Pubkey::default()).0 }
     /// The Ed25519 instruction the checker (or `t.signer`) signs for this trade, then whatever the test changed.
     fn checked(&self, t: &Trade, sell: bool, seq: u64) -> Vec<Instruction> {
-        let msg = check_message(&t.budget, &self.p.coin, &t.venue, &t.signed_pool, t.signed_sell.unwrap_or(sell), t.signed_amount.unwrap_or(t.amount), t.min_out, seq, t.deadline);
+        let msg = self.signed_message(t, sell, seq);
         let signer: &Keypair = t.signer.as_deref().unwrap_or(&self.checker);
         let mut sig = signer.sign_message(&msg).as_ref().to_vec();
         if t.bad_signature { sig[0] ^= 1; }
@@ -295,6 +298,9 @@ impl World {
         if !t.no_check { out.push(ed25519_ix(&key(signer), &sig, &msg, t.indexes)); }
         if t.gap { out.push(Instruction { program_id: a(&Pubkey::from_str("ComputeBudget111111111111111111111111111111").unwrap()), accounts: vec![], data: vec![2, 0x40, 0x0d, 0x03, 0] }); }
         out
+    }
+    fn signed_message(&self, t: &Trade, sell: bool, seq: u64) -> [u8; CHECK_LEN] {
+        check_message(&t.budget, &self.p.coin, &t.venue, &t.signed_pool, t.signed_sell.unwrap_or(sell), t.signed_amount.unwrap_or(t.amount), t.min_out, seq, t.deadline)
     }
     fn buy(&mut self, t: &Trade) -> Result<(), String> {
         let u = key(&self.user);
@@ -307,11 +313,12 @@ impl World {
             output_mint: self.p.coin, transit_out: self.transit_coin(), hold_out: self.hold_coin, output_token_program: TOKEN,
             position: position_of(&u, &self.p.coin), fee_wallet: FEE_WALLET, fee_in: Some(self.fee_wsol), venue: t.venue, system_program: system_program::ID,
         };
-        let mut metas = rektbull_orders::accounts::DexBuy { buy, instructions: INSTRUCTIONS }.to_account_metas(None);
-        metas.extend(t.venue_accounts.iter().cloned());
         let seq = self.svm.get_account(&a(&t.budget)).map(|_| self.budget(t.budget).total_used).unwrap_or(0);
+        let check = digest(&self.signed_message(t, false, seq));
+        let mut metas = rektbull_orders::accounts::DexBuy { buy, instructions: INSTRUCTIONS, used: used_at(&check), system_program: system_program::ID }.to_account_metas(None);
+        metas.extend(t.venue_accounts.iter().cloned());
         let mut ixs = self.checked(t, false, seq);
-        let data = rektbull_orders::instruction::DexBuy { amount_in: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone() }.data();
+        let data = rektbull_orders::instruction::DexBuy { amount_in: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone(), check }.data();
         ixs.push(ix(rektbull_orders::ID, metas, data));
         let exec = self.exec.insecure_clone();
         self.send(&ixs, &[&exec])
@@ -326,11 +333,12 @@ impl World {
             hold_in: self.hold_coin, transit_in: self.transit_coin(), token_program: TOKEN, transit_wsol: Some(self.transit_wsol()), wsol_token_program: Some(TOKEN),
             fee_wallet: FEE_WALLET, payer: key(&self.exec), venue: t.venue, system_program: system_program::ID,
         };
-        let mut metas = rektbull_orders::accounts::DexSell { sell, instructions: INSTRUCTIONS }.to_account_metas(None);
-        metas.extend(t.venue_accounts.iter().cloned());
         let seq = self.position().map(|p| p.amount).unwrap_or(0);
+        let check = digest(&self.signed_message(t, true, seq));
+        let mut metas = rektbull_orders::accounts::DexSell { sell, instructions: INSTRUCTIONS, used: used_at(&check), system_program: system_program::ID }.to_account_metas(None);
+        metas.extend(t.venue_accounts.iter().cloned());
         let mut ixs = self.checked(t, true, seq);
-        let data = rektbull_orders::instruction::DexSell { amount: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone() }.data();
+        let data = rektbull_orders::instruction::DexSell { amount: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone(), check }.data();
         ixs.push(ix(rektbull_orders::ID, metas, data));
         let exec = self.exec.insecure_clone();
         self.send(&ixs, &[&exec])
@@ -455,9 +463,11 @@ fn a_signature_works_once() {
         transit_in: wd.transit_wsol(), input_token_program: TOKEN, output_mint: wd.p.coin, transit_out: wd.transit_coin(), hold_out: wd.hold_coin,
         output_token_program: TOKEN, position: position_of(&u, &wd.p.coin), fee_wallet: FEE_WALLET, fee_in: Some(wd.fee_wsol), venue: t.venue, system_program: system_program::ID,
     };
-    let mut metas = rektbull_orders::accounts::DexBuy { buy, instructions: INSTRUCTIONS }.to_account_metas(None);
+    // The record named for what the program will now check (the budget's total has moved), a fresh one.
+    let check = digest(&check_message(&budget, &wd.p.coin, &t.venue, &t.signed_pool, false, t.amount, t.min_out, wd.budget(budget).total_used, t.deadline));
+    let mut metas = rektbull_orders::accounts::DexBuy { buy, instructions: INSTRUCTIONS, used: used_at(&check), system_program: system_program::ID }.to_account_metas(None);
     metas.extend(t.venue_accounts.iter().cloned());
-    let data = rektbull_orders::instruction::DexBuy { amount_in: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone() }.data();
+    let data = rektbull_orders::instruction::DexBuy { amount_in: t.amount, min_out: t.min_out, deadline: t.deadline, venue_data: t.venue_data.clone(), check }.data();
     let exec = wd.exec.insecure_clone();
     // Transit's accounts closed after the buy: the executor opens them again, as before any buy.
     wd.token_account_at(wd.transit_wsol(), WSOL_MINT, tr, 0);

@@ -68,6 +68,8 @@ const DISC = {
   withdrawPosition: ix8('withdraw_position'),
   dexBuy: ix8('dex_buy'),
   dexSell: ix8('dex_sell'),
+  closeCheck: ix8('close_check'),
+  checkUsed: sha('account:CheckUsed').subarray(0, 8),
   budget: sha('account:Budget').subarray(0, 8),
   position: sha('account:Position').subarray(0, 8),
   budgetBought: sha('event:BudgetBought').subarray(0, 8),
@@ -96,6 +98,15 @@ const orderOf = (program, owner, nonce) => pda(program, [Buffer.from('order'), b
 const budgetOf = (program, owner, nonce) => pda(program, [Buffer.from('budget'), bytesOf(owner), u64le(nonce)]);
 const holdOf = (program, owner) => pda(program, [Buffer.from('hold'), bytesOf(owner)]);
 const positionOf = (program, owner, mint) => pda(program, [Buffer.from('position'), bytesOf(owner), bytesOf(mint)]);
+/**
+ * A checker's signature's once-only record (the program's CheckUsed, Opus 5.5 audit OS-2 and OS-3): at the SHA-256 of
+ * the signed message, made by the dex_buy or dex_sell that uses it, so the same signature can't be used twice.
+ * Returns { check, used }: the hash dex_buy and dex_sell take, and the record's address.
+ */
+async function checkRecordOf(program, message) {
+  const check = sha(Buffer.from(message));
+  return { check, used: await pda(program, [Buffer.from('check'), check]) };
+}
 /** pump.fun's and PumpSwap's per-trader volume account, and each one's Anchor event authority. */
 const volumeOf = (venue, user) => pda(venue, [Buffer.from('user_volume_accumulator'), bytesOf(user)]);
 const eventAuthorityOf = venue => pda(venue, [Buffer.from('__event_authority')]);
@@ -190,14 +201,18 @@ function budgetBuy({ amountIn, minOut, unwrapIn = false, venueData, venueAccount
     Buffer.concat([DISC.budgetBuy, u64le(amountIn), u64le(minOut), Buffer.from([unwrapIn ? 1 : 0]), vecU8(venueData)]));
 }
 
+/** The signature's once-only record (checkRecordOf), made by the trade, and the system program that makes it. */
+const checkBytes = check => { const c = Buffer.from(check); if (c.length !== 32) throw new Error('check is the signed message\'s SHA-256 (32 bytes)'); return c; };
+
 /**
- * dex_buy(amount_in, min_out, deadline, venue_data), signed by the executor: a budget's buy on a DEX pool or launchpad
- * beyond pump.fun. The accounts are budget_buy's, then the instructions sysvar, then the venue's. It must come right
- * after the checker's Ed25519 instruction (checkInstruction) for the same trade.
+ * dex_buy(amount_in, min_out, deadline, venue_data, check), signed by the executor: a budget's buy on a DEX pool or
+ * launchpad beyond pump.fun. The accounts are budget_buy's, then the instructions sysvar, the signature's once-only
+ * record (`used`, at `check`, the SHA-256 of the signed message: checkRecordOf) and the system program, then the
+ * venue's. It must come right after the checker's Ed25519 instruction (checkInstruction) for the same trade.
  */
-function dexBuy({ amountIn, minOut, deadline, venueData, venueAccounts, ...a }) {
-  return ix(a.program, [...buyAccounts(a), r(P.instructions), ...venueMetas(venueAccounts)],
-    Buffer.concat([DISC.dexBuy, u64le(amountIn), u64le(minOut), i64le(deadline), vecU8(venueData)]));
+function dexBuy({ amountIn, minOut, deadline, venueData, venueAccounts, check, used, ...a }) {
+  return ix(a.program, [...buyAccounts(a), r(P.instructions), w(used), r(P.system), ...venueMetas(venueAccounts)],
+    Buffer.concat([DISC.dexBuy, u64le(amountIn), u64le(minOut), i64le(deadline), vecU8(venueData), checkBytes(check)]));
 }
 
 /**
@@ -216,12 +231,26 @@ function budgetSell({ amount, minOut, venueData, venueAccounts, ...a }) {
 }
 
 /**
- * dex_sell(amount, min_out, deadline, venue_data), signed by the position's executor: a sale on a DEX pool or
- * launchpad beyond pump.fun, `transitWsol` always (they pay wrapped SOL). Right after the checker's instruction.
+ * dex_sell(amount, min_out, deadline, venue_data, check), signed by the position's executor: a sale on a DEX pool or
+ * launchpad beyond pump.fun, `transitWsol` always (they pay wrapped SOL). Right after the checker's instruction; the
+ * same once-only record as dex_buy.
  */
-function dexSell({ amount, minOut, deadline, venueData, venueAccounts, ...a }) {
-  return ix(a.program, [...sellAccounts(a), r(P.instructions), ...venueMetas(venueAccounts)],
-    Buffer.concat([DISC.dexSell, u64le(amount), u64le(minOut), i64le(deadline), vecU8(venueData)]));
+function dexSell({ amount, minOut, deadline, venueData, venueAccounts, check, used, ...a }) {
+  return ix(a.program, [...sellAccounts(a), r(P.instructions), w(used), r(P.system), ...venueMetas(venueAccounts)],
+    Buffer.concat([DISC.dexSell, u64le(amount), u64le(minOut), i64le(deadline), vecU8(venueData), checkBytes(check)]));
+}
+
+/**
+ * close_check, which anyone may send: a used signature's record closed once its deadline has passed (the signature
+ * can't be used again by then anyway), the rent back to `payer`, the executor that paid it (the record says which).
+ */
+const closeCheck = ({ program, used, payer }) => ix(program, [w(used), w(payer)], DISC.closeCheck);
+
+/** A CheckUsed record read back: { payer, deadline }, or null when it isn't one. */
+function decodeCheckUsed(data) {
+  const d = Buffer.from(data);
+  if (d.length < 8 + 32 + 8 || !d.subarray(0, 8).equals(DISC.checkUsed)) return null;
+  return { payer: b58(d.subarray(8, 40)), deadline: Number(d.readBigInt64LE(40)) };
 }
 
 /** The checker's signature may be good for at most this long (the program's MAX_CHECK_TTL). */
@@ -415,8 +444,8 @@ const feeOf = (amount, bps = 100n) => BigInt(amount) * BigInt(bps) / 10000n;
 
 module.exports = {
   P, WSOL, TOKEN_PROGRAMS, ORDER_SPACE, BUDGET_SPACE, POSITION_SPACE, DISC, NO_CHECKER, MAX_CHECK_TTL,
-  delegateOf, transitOf, orderOf, budgetOf, holdOf, positionOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
+  delegateOf, transitOf, orderOf, budgetOf, holdOf, positionOf, checkRecordOf, volumeOf, eventAuthorityOf, bondingCurveOf, ataOf,
   placeOrder, cancelOrder, fill, approveChecked, revoke, createAtaIdempotent, initVolume, cuLimit, cuPrice, syncNative, closeAccount, transfer,
-  placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition, dexBuy, dexSell, checkMessage, checkInstruction,
-  decodeOrder, filledEvents, ownData, minimumFor, feeOf, decodeBudget, decodePosition, budgetRoom, sellFloor, budgetEvents,
+  placeBudget, cancelBudget, budgetBuy, budgetSell, withdrawPosition, dexBuy, dexSell, closeCheck, checkMessage, checkInstruction,
+  decodeOrder, filledEvents, ownData, minimumFor, feeOf, decodeBudget, decodePosition, decodeCheckUsed, budgetRoom, sellFloor, budgetEvents,
 };

@@ -122,12 +122,16 @@ async function dexBuyInstructions({ check, ...a }) {
   const built = await buyInstructions({ ...a, unwrapIn: false });
   built.instructions.pop(); // the budget_buy, replaced by the checked dex_buy
   const [transitWsol, transitCoin, holdCoin, feeIn] = [built.transitWsol, built.transitCoin, built.holdCoin, built.feeIn];
+  const message = Buffer.from(check.message, 'base64');
+  const { check: hash, used } = await op.checkRecordOf(a.program, message);
+  built.used = used;
   built.instructions.push(
-    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message: Buffer.from(check.message, 'base64') }),
+    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message }),
     op.dexBuy({
       program: a.program, executor: a.executor, budget: a.budget, owner: a.owner, delegate: built.delegate, transit: built.transit, hold: built.hold, source: built.source,
       transitIn: transitWsol, outputMint: a.token, transitOut: transitCoin, holdOut: holdCoin, outputTokenProgram: a.tokenProgram, position: built.position,
       feeWallet: a.feeWallet, feeIn, venue: a.swap.programId, amountIn: a.amountIn, minOut: a.minOut, deadline: check.deadline, venueData: dataOf(a.swap), venueAccounts: venueAccountsOf(a.swap),
+      check: hash, used,
     }),
   );
   return built;
@@ -137,12 +141,16 @@ async function dexBuyInstructions({ check, ...a }) {
 async function dexSellInstructions({ check, ...a }) {
   const built = await sellInstructions({ ...a, wrappedOut: true });
   built.instructions.pop(); // the budget_sell, replaced by the checked dex_sell
+  const message = Buffer.from(check.message, 'base64');
+  const { check: hash, used } = await op.checkRecordOf(a.program, message);
+  built.used = used;
   built.instructions.push(
-    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message: Buffer.from(check.message, 'base64') }),
+    op.checkInstruction({ checker: check.checker, signature: Buffer.from(check.signature, 'base64'), message }),
     op.dexSell({
       program: a.program, executor: a.executor, position: built.position, owner: a.owner, hold: built.hold, transit: built.transit, mint: a.token, holdIn: built.holdCoin,
       transitIn: built.transitCoin, tokenProgram: a.tokenProgram, transitWsol: built.transitWsol, feeWallet: a.feeWallet, payer: a.payer, venue: a.swap.programId,
       amount: a.amount, minOut: a.minOut, deadline: check.deadline, venueData: dataOf(a.swap), venueAccounts: venueAccountsOf(a.swap),
+      check: hash, used,
     }),
   );
   return built;

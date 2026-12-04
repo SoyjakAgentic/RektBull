@@ -549,6 +549,35 @@ withdrawal. 15 findings: one High, three Medium. Each proof was re-run here and 
 | FR-B7 (Info) Nothing in the schema stopped two payouts at one nonce | A unique index on the asset, wallet and nonce of payouts on their way or sent |
 | FR-B8 (Info) Two confirmations at once gave a 500 | The second is refused (409) |
 
+### Opus 5.5 audit: DEX budgets (3 December 2026)
+
+Two Opus 5.5 reviewers, one per area, on what was built on 3 December: `RektBullDexBudgets.sol` (EVM DEX pools, PR
+#139) and the order program's `dex_buy` and `dex_sell` (Solana DEX pools and launchpads, PR #140). The executor key was
+assumed stolen. Every proof was re-run here and reproduced before anything changed; each is now a regression test
+(`contracts/test/dexBudgetsOpus.test.js`, on copies of Ethereum and Base; `solana/.../tests/opus_dex.rs`). No Critical
+or High finding. In both, the weakness was the same: a checker signature allowed more than the one trade it was made
+for, so one stolen key could do part of what should need both. Please review each fix.
+
+| Area | Finding | What changed | Regression test |
+|---|---|---|---|
+| DEX Budgets (EVM) | **OP-1** (Medium) A checker signature named no amount and no least out, and worked any number of times for 15 minutes. With the executor key alone, a published sale signature sold whole positions at their floor in a dumped pool (3 users, 21.6 WETH lost on a copy of Ethereum), and a published buy signature spent budgets at 4x the price | The `Check` signs the exact amount, the least out and a sequence number (the budget's `totalUsed` for a buy, the position's amount for a sale), and each digest is used once (`checkUsed`, `CheckUsed`). The checks service prices the trade itself (DexScreener's price of the coin against the quote asset's) and refuses a least out more than 20% under it. The trade service prices a trade by simulating it with a signature whose least out is the most there is, which can never fill; the buy's least-out check now comes after the impact and ceiling checks, so such a simulation still reports them | OP-1 (sale), OP-1 (buy) |
+| | OP-2 (Low) The impact and depth checks read the pool as it is: a move earlier in the block passes both | The signed least out, priced before the trade, holds the price; documented that these checks aren't manipulation-proof | OP-2 |
+| | OP-3 (Info) A signature made days ahead (a far deadline) worked days later | It names the budget's spend so far (or the position's coins), so it dies once the budget trades; documented | OP-3 |
+| | OP-4 (Low) Native coin forced in (SELFDESTRUCT) was counted as the next v4 trade's: it blocked smaller v4 buys and went to the next trader as a refund | Only the native coin a trade itself produced is wrapped | OP-4 |
+| | OP-6 (Info) The ceiling check could overflow | `Math.mulDiv`, rounded up | (covered by the suite) |
+| | OP-9 (Info) A Camelot v2 stable pair would be priced as x*y=k | Refused (`stableSwap()` true) | — (reasoned; no stable pair on the forks' venues) |
+| | OP-5, OP-7, OP-8, OP-10 (Info) v3/v4 depth is virtual; a cancelled budget's positions stay sellable until 30 days after its end; tokens sent to the contract stay there; the service must price independently and send privately | Documented in BUDGET_ORDERS.md ("What the checks don't do"); the service prices independently (OP-1) and already sends through private relays where set | — |
+| Solana DEX venues | **OS-1** (Medium) The executor key alone sold a DEX-bought position through the old `budget_sell`, with no checker signature, in a PumpSwap pool it opened itself, at the floor; `budget_sell` didn't require the canonical pool, as the docs said it did | A PumpSwap sale through `budget_sell` must name the coin's canonical pool first (as a buy must). A coin that isn't pump.fun's has neither curve nor canonical pool, so a DEX-bought position sells only through `dex_sell` | `os1_` (both) |
+| | OS-2 (Low) A sale's signature worked again once a buy brought the position back to the signed size, or after it closed and reopened | `dex_buy` and `dex_sell` take the signed message's SHA-256 and create a record at it (`CheckUsed`, Anchor `init`): a second use fails. `close_check` closes it after the deadline (anyone may send it; the rent goes back to the executor that paid it, about 0.0012 SOL), which the trade service does each pass (migration 072) | `os2_` (three, with the closing) |
+| | OS-3 (Info) A buy's signature worked again on a budget cancelled and placed again at the same address | The same record | `os3_` |
+| | OS-5 (Info) Coins parked in transit, more than a sale's amount, failed that sale (`Math`) | `sold` is counted as what was held plus what was parked, less what's left: the sale goes through and the parked coins end up in the hold | `os5_` |
+| | OS-4, OS-6 (Info) `min_liquidity` reads a vault anyone can add to (and on concentrated pools isn't depth at the price); the venues' own programs (all upgradeable) are the boundary; Solana positions have no sale end date | Documented in BUDGET_ORDERS.md ("What the program doesn't check") | — |
+
+The service follows: `src/trade/solanaOrderProgram.js` (the record, `close_check`), `src/trade/solanaBudgetTx.js`,
+`src/trade/sniper.js` (closing records), `src/checks/service.js` and `src/checks/evmCheck.js` (the exact trade and its
+price), `src/trade/dexBudgets.js` (simulate, then sign). `tests/budget_client.rs` now also compares the service's
+`dex_buy`, `dex_sell` and `close_check` with the program's own account lists and encoding.
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.
