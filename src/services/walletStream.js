@@ -80,7 +80,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -147,17 +147,22 @@ function plan() {
 }
 
 async function planOnce() {
-  if (!configured() || !env.databaseUrl) { stopAll(); return { off: true }; }
+  if (st.halted) return { off: true }; // halt() came first: a pass queued behind it does nothing
+  // Taken before the first wait: a stop while this pass waits (halt, the switch, a failed read) is seen after each one.
+  const epoch = st.epoch;
+  const stale = () => st.epoch !== epoch || st.halted;
+  if (!configured() || !env.databaseUrl) { stopAll(); await publish(); return { off: true }; }
   // The saved setting, read from the database each pass: a worker that just started has no copy of the admin settings
   // yet, and must not stream (send the followed wallets to the provider) on the default while the owner switched it off.
   // If it can't be read, the stream stops (its permission can't be checked) and the pass fails: the tracker polls.
   let saved;
   try { saved = await settings.read(SETTINGS_KEY); } catch (err) { stopAll(); throw err; }
   const s = { ...DEFAULTS, ...(saved || {}) };
-  if (!s.on || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); return { off: true }; }
+  if (stale()) return { stale: true };
+  if (!s.on || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); await publish(s); return { off: true }; }
   if (!(await lead())) return { standby: true };
-  const epoch = st.epoch;
-  const stale = () => st.epoch !== epoch || !st.leading; // stopped while this pass waited
+  // Stopped while it took the lock: it lets the lock go again and opens nothing.
+  if (stale()) { stopAll(); return { stale: true }; }
   st.wallets = (await require('./walletTracker').walletsWatched()).sort();
   if (st.used.date !== today()) await loadUsed();
   if (stale()) return { stale: true };
@@ -210,13 +215,20 @@ function liveHere(chain) {
   return !!x.connected && x.subscriptions >= st.expected[chain];
 }
 
+/**
+ * The state the admin panel and other workers read. It names the chains whose URL is set on this worker (never the
+ * URLs), since the web role that shows the panel doesn't hold the worker's secrets.
+ */
 function stateNow(s = get()) {
   return {
-    written_at: new Date().toISOString(), on: s.on, daily_budget: s.daily_budget, today: st.used.n, over_budget: st.overBudget,
+    written_at: new Date().toISOString(), configured: Object.keys(urls()), on: s.on, daily_budget: s.daily_budget, today: st.used.n, over_budget: st.overBudget,
     wallets: st.wallets.length, worker: `${require('os').hostname()}:${process.pid}`,
     chains: Object.fromEntries(Object.entries(st.conns).map(([chain, c]) => [chain, { ...c.status(), today: c.counts().total, live: liveHere(chain), filters: st.expected[chain] || 0 }])),
   };
 }
+
+/** Written by a worker that doesn't stream (no URL set, or switched off), so the panel says why. */
+const publish = (s = get()) => (env.databaseUrl ? cache.set(STATE_KEY, stateNow(s), STATE_TTL_S).catch(() => {}) : Promise.resolve());
 
 /**
  * How often the tracker should read each chain itself, in seconds: `backstop_s` while it's streamed, `poll_s`
@@ -359,6 +371,7 @@ function stopAll() {
 /** The worker's start: plans every 15 seconds (it does nothing until a URL is set). */
 function start() {
   if (st.timer) return;
+  st.halted = false;
   const run = () => {
     if (st.busy) return; // the last pass is still running (a slow database or node): skipped, not queued up
     st.busy = true;
@@ -368,24 +381,33 @@ function start() {
   st.timer.unref?.();
   run();
 }
-function halt() { clearInterval(st.timer); st.timer = null; stopAll(); }
+function halt() { st.halted = true; clearInterval(st.timer); st.timer = null; stopAll(); }
 
-/** For the admin panel (the web role reads what the worker wrote). */
+/**
+ * For the admin panel. The web role reads what the worker wrote: the URLs are the worker's secrets, so whether they're
+ * set (and on which chains) comes from the worker's state, and only without one from this process's own.
+ */
 async function health(now = Date.now()) {
   const name = 'Wallet Tracker: trades pushed over WebSocket';
   const s = get();
-  if (!configured()) return { name, state: 'not set', note: 'No RPC_WS_<CHAIN> is set (a wss:// URL): the tracker reads each chain every few seconds instead.' };
-  if (!s.on) return { name, state: 'off', note: `Switched off in the admin panel: the tracker reads each chain every ${s.poll_s} seconds.` };
   const x = await cache.get(STATE_KEY).catch(() => null);
-  const fresh = x && now - Date.parse(x.written_at) < 120_000;
+  const fresh = !!x && now - Date.parse(x.written_at) < 120_000;
+  const set = fresh && Array.isArray(x.configured) ? x.configured : Object.keys(urls());
+  const base = { name, configured: set.length > 0, configured_chains: set };
+  if (!set.length) {
+    return { ...base, state: 'not set', note: fresh
+      ? 'No RPC_WS_<CHAIN> is set on the worker (a wss:// URL): the tracker reads each chain every few seconds instead.'
+      : 'No word from the worker yet, and no RPC_WS_<CHAIN> is set here: the tracker reads each chain every few seconds.' };
+  }
+  if (!s.on) return { ...base, state: 'off', note: `Switched off in the admin panel: the tracker reads each chain every ${s.poll_s} seconds.` };
   const chains = x?.chains || {};
   if (fresh && x.over_budget) {
-    return { name, state: 'over budget', today: x.today || 0, budget: s.daily_budget, chains, worker: x.worker || null,
+    return { ...base, state: 'over budget', today: x.today || 0, budget: s.daily_budget, chains, worker: x.worker || null,
       note: `${(x.today || 0).toLocaleString('en-US')} of today's ${s.daily_budget.toLocaleString('en-US')} pushed logs used. Over budget: every chain is read every few seconds until tomorrow (no connection is open).` };
   }
   const live = fresh && Object.values(chains).some(c => c.connected);
   return {
-    name, state: live ? 'live' : 'down', today: x?.today || 0, budget: s.daily_budget, chains, worker: x?.worker || null,
+    ...base, state: live ? 'live' : 'down', today: x?.today || 0, budget: s.daily_budget, chains, worker: x?.worker || null,
     note: live
       ? `${(x.today || 0).toLocaleString('en-US')} of today's ${s.daily_budget.toLocaleString('en-US')} pushed logs used, ${x.wallets} followed wallets.${x.over_budget ? ' Over budget: every chain is read every few seconds until tomorrow.' : ''} ${Object.entries(chains).map(([c, v]) => `${c}: ${v.live ? `live (read itself every ${s.backstop_s} s)` : v.connected ? 'connected, subscribing' : 'down (read every few seconds)'}`).join('; ')}.`
       : 'No fresh state from the worker: the tracker reads each chain every few seconds until the stream is back.',

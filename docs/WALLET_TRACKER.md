@@ -75,10 +75,14 @@ RektBull's own node, instead of the tracker asking every few seconds:
   until it can.
 - **One plan at a time:** plans run in order, never overlapping (one still
   running when the next is due is skipped), and a plan the stream was stopped
-  under (switched off, the setting unreadable, the lock lost) opens nothing
-  more.
+  under (switched off, the setting unreadable, the lock lost, the worker
+  shutting down) opens nothing more.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
-  budget, `backstop_s`, `poll_s`); its health is on the Health tab.
+  budget, `backstop_s`, `poll_s`); its health is on the Health tab. A change
+  is merged with the saved setting under its lock, so changing the budget
+  never switches back on a stream someone switched off meanwhile. Which
+  chains have a URL comes from the worker's own state (the URLs are its
+  secrets, never copied to the web role that shows the panel).
 
 **What it costs** (Chainstack bills 1 request unit for each call and each
 pushed log, worked out 4 December 2026):

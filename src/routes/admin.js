@@ -221,13 +221,16 @@ router.put('/v1/admin/meme-stream', change, async (req, res) => {
 router.get('/v1/admin/wallet-stream', admin, async (_req, res) => {
   await settings.reload();
   const ws = require('../services/walletStream');
-  res.json({ settings: ws.get(), defaults: ws.DEFAULTS, limits: ws.LIMITS, configured: ws.configured(), chains: Object.keys(ws.urls()), health: await ws.health() });
+  const health = await ws.health(); // set or not, and where: the worker's own word (the URLs are its secrets)
+  res.json({ settings: ws.get(), defaults: ws.DEFAULTS, limits: ws.LIMITS, configured: health.configured, chains: health.configured_chains, health });
 });
 router.put('/v1/admin/wallet-stream', change, async (req, res) => {
   const reason = reasonOf(req);
   const ws = require('../services/walletStream');
-  const value = { ...(settings.get(ws.SETTINGS_KEY) || {}), ...ws.check(req.body || {}) };
-  await settings.set(ws.SETTINGS_KEY, value, { wallet: who(req), action: 'wallet_stream', reason });
+  const patch = ws.check(req.body || {});
+  // Merged with the saved value under the row's lock, not this process's copy: a budget change never brings back an
+  // "on" that someone switched off meanwhile.
+  await settings.set(ws.SETTINGS_KEY, before => ({ ...(before || {}), ...patch }), { wallet: who(req), action: 'wallet_stream', reason });
   res.json({ settings: ws.get() });
 });
 

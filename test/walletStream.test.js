@@ -404,6 +404,37 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await stream.plan(); await settle();
   assert.equal(sockets.length, 8, 'streaming again');
 
+  // Halted while a pass reads the saved setting: that pass (and any queued behind it) opens nothing.
+  stream._stopAll(); await settle();
+  const readNow = admin.read;
+  let letRead;
+  const reading2 = new Promise(res => { letRead = res; });
+  admin.read = async key => { await reading2; return readNow(key); };
+  let halted;
+  try {
+    halted = stream.plan();
+    await new Promise(res => setTimeout(res, 20));
+    stream.halt();
+    letRead();
+    assert.deepEqual(await halted, { stale: true });
+    assert.deepEqual(await stream.plan(), { off: true }, 'queued after the halt: nothing');
+  } finally { letRead(); admin.read = readNow; }
+  await settle();
+  assert.equal(sockets.length, 8, 'no connection after the halt');
+  assert.equal(stream._state.leading, false);
+  stream._state.halted = false; // as start() does
+  await stream.plan(); await settle();
+  assert.equal(sockets.length, 9);
+
+  // A partial change from the admin panel is merged with the saved value under its lock, not with this process's copy.
+  await db.query(`UPDATE admin_settings SET value = '{"on": false}' WHERE key = 'wallet_stream'`); // switched off elsewhere
+  assert.equal(stream.get().on, true, 'this process\'s copy still says on');
+  const out = await admin.set('wallet_stream', before => ({ ...(before || {}), daily_budget: 2000 }), { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  assert.deepEqual(out.after, { on: false, daily_budget: 2000 }, 'still off');
+  assert.equal(stream.get().on, false);
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+
   // 9. Switched off: the connection closes, and every chain is read every run.
   const sock4 = sockets[sockets.length - 1];
   await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
@@ -411,5 +442,15 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.equal(sock4.readyState, 3, 'closed');
   assert.equal((await stream.paces(['base'])).base, 5);
   assert.equal((await stream.health()).state, 'off');
+
+  // The panel runs on the web role, which doesn't hold the worker's URLs: whether they're set comes from the worker.
+  delete process.env.RPC_WS_BASE;
+  h = await stream.health();
+  assert.equal(h.state, 'off', 'the worker said Base is set, though this process has no URL');
+  assert.deepEqual(h.configured_chains, ['base']);
+  await cache.set('wallet:stream:state', { written_at: new Date().toISOString(), configured: [], on: true, chains: {} }, 40);
+  h = await stream.health();
+  assert.equal(h.state, 'not set');
+  assert.match(h.note, /on the worker/);
   await cache.set('unused', 1, 1); // the cache still answers
 });
