@@ -91,8 +91,10 @@ These need a GitHub App installed by an owner of the repository's organisation:
   reads each pull request for logic mistakes, with CLAUDE.md as its rules and `.coderabbit.yaml` for what to check in
   each part of the code. It sends the diff to CodeRabbit; the repository is public. Install its GitHub App
   (github.com/apps/coderabbitai) on the organisation, for this repository only. It reviews each pull request into
-  `main` on its own when it's opened, and again after each push (it did on the first one, #155, with the repository at
-  0 stars). A draft is reviewed once it's marked ready for review; a pull request into any other branch is reviewed
+  `main` on its own when it's opened, and again after every push (it did on the first one, #155, with the repository
+  at 0 stars). By default it would stop after five reviewed commits; `.coderabbit.yaml` turns that pause off
+  (`auto_pause_after_reviewed_commits: 0`), as the late fixes on a long pull request are the ones most worth a second
+  look. A draft is reviewed once it's marked ready for review; a pull request into any other branch is reviewed
   only when someone comments `@coderabbitai review` (CodeRabbit's defaults, which `.coderabbit.yaml` keeps: drafts
   aren't ready, and pull requests here go into `main`). The same comment asks for another review at any time. Its
   semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are

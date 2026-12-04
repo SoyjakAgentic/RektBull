@@ -23,6 +23,9 @@ reviews:
     - "!contracts/deployments/**"
     - "!brand/**"
   auto_review:
+    # Review every push. By default CodeRabbit stops after five reviewed commits, and the late fixes on a long pull
+    # request are the ones most worth a second look.
+    auto_pause_after_reviewed_commits: 0
     # Dependency bumps are checked by OSV-Scanner, Socket and the tests.
     ignore_usernames:
       - "dependabot[bot]"
