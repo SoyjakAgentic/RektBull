@@ -18,6 +18,7 @@ const evmStream = require('../src/providers/evmStream');
 const sockets = [];
 let subN = 0;
 let unsubAnswer = true; // false: the provider doesn't confirm an unsubscribe
+let subSilent = 0; // subscribes the provider makes but doesn't answer
 class FakeSocket {
   constructor(url) {
     this.url = url; this.readyState = 0; this.subs = new Map();
@@ -27,7 +28,10 @@ class FakeSocket {
   send(text) {
     const m = JSON.parse(text);
     let result = null;
-    if (m.method === 'eth_subscribe') { result = `0xs${++subN}`; this.subs.set(result, m.params[1]); }
+    if (m.method === 'eth_subscribe') {
+      result = `0xs${++subN}`; this.subs.set(result, m.params[1]);
+      if (subSilent > 0) { subSilent--; return; } // made, but no answer
+    }
     if (m.method === 'eth_unsubscribe') { if (unsubAnswer) this.subs.delete(m.params[0]); result = unsubAnswer; }
     setImmediate(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) }));
   }
@@ -133,6 +137,26 @@ test('evm stream: an unsubscribe the provider doesn\'t confirm reconnects with o
     assert.equal(sockets.length, 2, 'reconnected');
     assert.deepEqual([...sockets[1].subs.values()], [{ topics: ['0x01'] }], 'with only what\'s wanted');
   } finally { unsubAnswer = true; c.close(); evmStream._setSocket(null); }
+});
+
+test('evm stream: a subscribe the provider made but didn\'t answer reconnects with only what\'s wanted', async () => {
+  sockets.length = 0;
+  evmStream._setSocket(url => new FakeSocket(url));
+  evmStream._setRequestMs(100);
+  const awake = setInterval(() => {}, 1000); // the adapter's timers don't hold the process open
+  const c = evmStream.connect('base', 'wss://node.example/k', { onLog: () => {} });
+  try {
+    await settle();
+    subSilent = 1;
+    await c.sync({ a: { topics: ['0x01'] }, b: { topics: ['0x02'] } });
+    assert.equal(sockets[0].readyState, 3, 'closed: the provider may hold a filter under an id never learned');
+    assert.equal(sockets[0].subs.size, 1, '(it does, here)');
+    for (let i = 0; i < 40 && sockets.length < 2; i++) await new Promise(res => setTimeout(res, 100));
+    await settle();
+    assert.equal(sockets.length, 2, 'reconnected');
+    assert.deepEqual([...sockets[1].subs.values()], [{ topics: ['0x01'] }, { topics: ['0x02'] }], 'each wanted filter once');
+    assert.equal(c.status().subscriptions, 2);
+  } finally { clearInterval(awake); subSilent = 0; evmStream._setRequestMs(null); c.close(); evmStream._setSocket(null); }
 });
 
 test('wallet stream, end to end: pushed, read from the receipt, alerted once; the backstop; reconnects; the budget; the switch', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
