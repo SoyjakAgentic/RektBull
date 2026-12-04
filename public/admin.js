@@ -72,7 +72,7 @@
     const s = m.settings;
     const num = (k, label) => el('label', { class: 'inline' }, `${label} `, el('input', { type: 'number', step: '1', 'data-k': k, value: s[k], size: '8' }));
     const wrap = el('div', {},
-      el('p', { class: 'small' }, m.configured ? `${m.health.state}: ${m.health.note}` : 'Not set up: RPC_WS_<CHAIN> (the provider\'s WebSocket URL for each chain, in the environment\'s secret settings; on Base and BNB Chain the order triggers\' MEME_STREAM_WS_BASE and _BSC serve too).'),
+      el('p', { class: 'small' }, m.configured ? `${m.health.state}: ${m.health.note}` : 'Not set up: RPC_WS_<CHAIN> (the provider\'s WebSocket URL for each chain, in the environment\'s secret settings; the order triggers\' MEME_STREAM_WS_* are never used for it).'),
       el('label', { class: 'inline' }, el('input', { type: 'checkbox', 'data-k': 'on', checked: !!s.on }), ' On'), ' ',
       num('daily_budget', 'Pushed logs a day'), ' ', num('backstop_s', 'A streamed chain read itself every (s)'), ' ', num('poll_s', 'Any other chain read every (s)'), el('br'));
     const read = () => Object.fromEntries([...wrap.querySelectorAll('[data-k]')].map(i => [i.dataset.k, i.type === 'checkbox' ? i.checked : Number(i.value)]));

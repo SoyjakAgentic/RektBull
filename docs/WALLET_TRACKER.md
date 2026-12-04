@@ -32,9 +32,11 @@ RektBull's own node, instead of the tracker asking every few seconds:
   provider's `wss://` URL. Its key is in it, so it's a secret: the
   environment's secret settings, never the repo or chat. A plain `ws://` URL
   is ignored (it would send the key in the clear), except to a node on the
-  same machine. On Base and BNB Chain
-  the order triggers' `MEME_STREAM_WS_BASE` and `MEME_STREAM_WS_BSC` serve if
-  it isn't set.
+  same machine. Only these: the order triggers' `MEME_STREAM_WS_BASE` and
+  `MEME_STREAM_WS_BSC` are never used, so the tracker sends the followed
+  wallets to (and is billed on) a provider account only once the owner sets
+  its own URL (`RPC_WS_BASE` may be the same URL, if that's the account
+  wanted).
 - **The subscriptions:** two per 100 followed wallets (Transfers from them,
   Transfers to them), every followed wallet with alerts on, kept equal to the
   list every 15 seconds. One worker instance streams (a database lock).
@@ -67,7 +69,13 @@ RektBull's own node, instead of the tracker asking every few seconds:
   arrive (and count): the provider's plan is the hard cap.
 - **The saved setting** is read from the database on each plan, so a worker
   that just started never streams (sending the followed wallets to the
-  provider) while the owner has it switched off.
+  provider) while the owner has it switched off. If it can't be read, the
+  stream stops (its permission can't be checked) and every chain is polled
+  until it can.
+- **One plan at a time:** plans run in order, never overlapping (one still
+  running when the next is due is skipped), and a plan the stream was stopped
+  under (switched off, the setting unreadable, the lock lost) opens nothing
+  more.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
   budget, `backstop_s`, `poll_s`); its health is on the Health tab.
 

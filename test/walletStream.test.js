@@ -89,17 +89,19 @@ test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
   try {
     env.memeStreamWsBase = ''; env.memeStreamWsBsc = '';
     assert.equal(ws.configured(), false);
-    process.env.RPC_WS_ETHEREUM = 'wss://node.example/eth-key';
     env.memeStreamWsBsc = 'wss://node.example/bsc-key';
+    env.memeStreamWsBase = 'wss://node.example/base-key';
+    assert.equal(ws.configured(), false, 'the order triggers\' URLs are never used: the tracker has its own, set on purpose');
+    process.env.RPC_WS_ETHEREUM = 'wss://node.example/eth-key';
     process.env.RPC_WS_ROBINHOOD = 'wss://node.example/robinhood-key'; // no RPC_URLS_ROBINHOOD: not a chain the tracker reads
     process.env.RPC_WS_ARBITRUM = 'https://not-a-websocket';
-    env.memeStreamWsBase = 'ws://node.example/base-key'; // the key in the clear: never used
-    assert.deepEqual(ws.urls(), { ethereum: 'wss://node.example/eth-key', bsc: 'wss://node.example/bsc-key' }, 'its own, or the order triggers\' on BNB Chain and Base; only over TLS');
-    env.memeStreamWsBase = 'ws://127.0.0.1:8546';
+    process.env.RPC_WS_BSC = 'ws://node.example/bsc-key'; // the key in the clear: never used
+    assert.deepEqual(ws.urls(), { ethereum: 'wss://node.example/eth-key' }, 'only its own, and only over TLS');
+    process.env.RPC_WS_BASE = 'ws://127.0.0.1:8546';
     assert.equal(ws.urls().base, 'ws://127.0.0.1:8546', 'plain ws:// only to a node on this machine');
   } finally {
     Object.assign(env, { memeStreamWsBase: saved.base, memeStreamWsBsc: saved.bsc });
-    for (const k of ['RPC_WS_ETHEREUM', 'RPC_WS_ROBINHOOD', 'RPC_WS_ARBITRUM']) delete process.env[k];
+    for (const k of ['RPC_WS_ETHEREUM', 'RPC_WS_ROBINHOOD', 'RPC_WS_ARBITRUM', 'RPC_WS_BSC', 'RPC_WS_BASE']) delete process.env[k];
   }
   assert.deepEqual(ws.check({ on: 0, daily_budget: 50000, backstop_s: 30 }), { on: false, daily_budget: 50000, backstop_s: 30 });
   assert.throws(() => ws.check({ backstop_s: 90 }), /backstop_s must be a whole number from 10 to 60/, 'a minute of retries left within the tracker\'s two minutes');
@@ -303,8 +305,43 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await stream.plan(); await settle();
   assert.equal(sockets.length, 4, 'on again');
 
+  // The saved setting can't be read (the database down): the stream stops, since its permission can't be checked,
+  // and the pass fails; the tracker polls.
+  const readSetting = admin.read;
+  admin.read = async () => { throw new Error('database down'); };
+  try {
+    await assert.rejects(stream.plan(), /database down/);
+  } finally { admin.read = readSetting; }
+  await settle();
+  assert.equal(sockets[3].readyState, 3, 'closed');
+  assert.equal(stream._state.leading, false, 'and the lead let go');
+  assert.equal((await stream.paces(['base'])).base, 5);
+  await stream.plan(); await settle();
+  assert.equal(sockets.length, 5, 'back once it reads');
+
+  // Passes run one at a time; one the stream was stopped under (the lock lost, the switch) opens nothing more.
+  const watched = wt.walletsWatched;
+  let release, calls = 0;
+  const gate = new Promise(res => { release = res; });
+  wt.walletsWatched = async () => { calls++; await gate; return watched(); };
+  let p1, p2;
+  try {
+    p1 = stream.plan(); p2 = stream.plan();
+    for (let i = 0; i < 100 && !calls; i++) await new Promise(res => setTimeout(res, 10));
+    await new Promise(res => setTimeout(res, 50));
+    assert.equal(calls, 1, 'the second pass waits for the first');
+    stream._stopAll(); // stopped while the first pass waits
+    assert.equal(sockets[4].readyState, 3);
+    release();
+    assert.deepEqual(await p1, { stale: true }, 'it opens nothing');
+    assert.equal(sockets.length, 5);
+    await p2; await settle();
+    assert.equal(calls, 2, 'then the next pass, which decides afresh');
+    assert.equal(sockets.length, 6);
+  } finally { release(); wt.walletsWatched = watched; await Promise.allSettled([p1, p2]); }
+
   // 9. Switched off: the connection closes, and every chain is read every run.
-  const sock4 = sockets[3];
+  const sock4 = sockets[sockets.length - 1];
   await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
   assert.equal(sock4.readyState, 3, 'closed');

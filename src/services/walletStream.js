@@ -5,8 +5,9 @@
  * backstop, once a minute.
  *
  * - One connection per chain whose URL is set: RPC_WS_<CHAIN> (Chainstack's WebSocket URL, its key in it, so a secret
- *   in the environment's secret settings, never the repo or chat); on Base and BNB Chain, MEME_STREAM_WS_BASE and
- *   MEME_STREAM_WS_BSC serve if it isn't set.
+ *   in the environment's secret settings, never the repo or chat). Only that: the order triggers' MEME_STREAM_WS_*
+ *   are never used, so the tracker never sends the followed wallets to, or bills, their account unless the owner
+ *   sets RPC_WS_BASE or RPC_WS_BSC (to the same URL, if that's the account they want).
  * - Two filters per 100 followed wallets (Transfer from them, Transfer to them), every followed wallet with alerts
  *   on, kept equal to the list every 15 seconds.
  * - A pushed Transfer names a transaction. Its receipt (one request) gives every Transfer in it, so a swap is never
@@ -66,14 +67,12 @@ const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 // The URL carries the provider's key, so only wss:// (TLS) is used; plain ws:// only to this machine (a local node, no key on the wire).
 const usable = u => /^wss:\/\/[^\s]+$/.test(u || '') || /^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/[^\s]*)?$/.test(u || '');
 
-/** The WebSocket URL for each EVM chain the tracker reads: RPC_WS_<CHAIN>, or the meme stream's on Base and BNB Chain. */
+/** The WebSocket URL for each EVM chain the tracker reads: RPC_WS_<CHAIN>, set for the tracker itself. */
 function urls() {
   const out = {};
   for (const chain of require('./walletTracker').tracked()) {
-    const own = String(process.env[`RPC_WS_${chain.toUpperCase()}`] || '').trim();
-    const fallback = chain === 'base' ? env.memeStreamWsBase : chain === 'bsc' ? env.memeStreamWsBsc : '';
-    const url = usable(own) ? own : usable(fallback) ? fallback : null;
-    if (url) out[chain] = url;
+    const url = String(process.env[`RPC_WS_${chain.toUpperCase()}`] || '').trim();
+    if (usable(url)) out[chain] = url;
   }
   return out;
 }
@@ -81,7 +80,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -129,17 +128,32 @@ function filtersFor(wallets) {
   return filters;
 }
 
-/** One planning pass: who leads, which chains to stream and what to subscribe, and the state for the health view. */
-async function plan() {
+/**
+ * One planning pass: who leads, which chains to stream and what to subscribe, and the state for the health view.
+ * Passes run one at a time, in order (a pass never overlaps another), and one that the stream was stopped under
+ * (the switch, a failed read, the lock lost: stopAll, which moves `epoch` on) opens and subscribes nothing more.
+ */
+function plan() {
+  const p = st.queue.then(planOnce);
+  st.queue = p.catch(() => {});
+  return p;
+}
+
+async function planOnce() {
   if (!configured() || !env.databaseUrl) { stopAll(); return { off: true }; }
   // The saved setting, read from the database each pass: a worker that just started has no copy of the admin settings
   // yet, and must not stream (send the followed wallets to the provider) on the default while the owner switched it off.
-  // If it can't be read, this pass fails and nothing new is streamed: the tracker polls.
-  const s = { ...DEFAULTS, ...((await settings.read(SETTINGS_KEY)) || {}) };
+  // If it can't be read, the stream stops (its permission can't be checked) and the pass fails: the tracker polls.
+  let saved;
+  try { saved = await settings.read(SETTINGS_KEY); } catch (err) { stopAll(); throw err; }
+  const s = { ...DEFAULTS, ...(saved || {}) };
   if (!s.on || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); return { off: true }; }
   if (!(await lead())) return { standby: true };
+  const epoch = st.epoch;
+  const stale = () => st.epoch !== epoch || !st.leading; // stopped while this pass waited
   st.wallets = (await require('./walletTracker').walletsWatched()).sort();
   if (st.used.date !== today()) await loadUsed();
+  if (stale()) return { stale: true };
   st.budget = s.daily_budget;
   st.overBudget = fold() >= s.daily_budget;
   if (st.overBudget) {
@@ -153,6 +167,9 @@ async function plan() {
   const filters = !st.wallets.length ? {} : filtersFor(st.wallets);
   const chains = Object.keys(urls());
   for (const chain of chains) {
+    // Checked before each connection: stopped meanwhile, or a burst used the budget while the last one subscribed.
+    if (stale()) return { stale: true };
+    if (st.overBudget) break;
     if (!st.conns[chain]) {
       st.conns[chain] = evmStream.connect(chain, urls()[chain], {
         onLog: (key, log) => onLog(chain, log),
@@ -162,6 +179,7 @@ async function plan() {
     st.expected[chain] = Object.keys(filters).length;
     await st.conns[chain].sync(filters);
   }
+  if (stale()) return { stale: true };
   for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { fold(); st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; delete st.seen[chain]; }
   await saveUsed();
   // Pushed transactions whose receipt couldn't be read yet: again, for two minutes.
@@ -288,6 +306,7 @@ async function lead() {
   if (st.leading) {
     try { await st.lock.query('SELECT 1'); return true; } catch (err) { logger.warn('wallet stream lost its lock: stopping', { error: err.message }); stopAll(); return false; }
   }
+  await st.unlocking; // this process's own lock, just let go, is free before it's asked for again
   const client = await db.getPool().connect();
   try {
     const { rows: [r] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
@@ -310,14 +329,17 @@ function closeConns() {
 }
 
 function stopAll() {
+  st.epoch++; // a pass under way when the stream stops opens nothing more
   const had = Object.keys(st.conns).length > 0;
   closeConns();
   // Today's count is saved before the lock is let go, so the next leader starts from all of it.
   const saved = had ? saveUsed() : Promise.resolve();
+  // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
+  if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
-    saved.finally(() => client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release()));
+    st.unlocking = saved.finally(() => client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release()));
   }
   st.leading = false;
 }
@@ -325,7 +347,11 @@ function stopAll() {
 /** The worker's start: plans every 15 seconds (it does nothing until a URL is set). */
 function start() {
   if (st.timer) return;
-  const run = () => plan().catch(err => logger.warn('wallet stream: plan failed', { error: err.message }));
+  const run = () => {
+    if (st.busy) return; // the last pass is still running (a slow database or node): skipped, not queued up
+    st.busy = true;
+    plan().catch(err => logger.warn('wallet stream: plan failed', { error: err.message })).finally(() => { st.busy = false; });
+  };
   st.timer = setInterval(run, PLAN_MS);
   st.timer.unref?.();
   run();
@@ -336,7 +362,7 @@ function halt() { clearInterval(st.timer); st.timer = null; stopAll(); }
 async function health(now = Date.now()) {
   const name = 'Wallet Tracker: trades pushed over WebSocket';
   const s = get();
-  if (!configured()) return { name, state: 'not set', note: 'No RPC_WS_<CHAIN> is set (a wss:// URL; nor MEME_STREAM_WS_BASE or _BSC): the tracker reads each chain every few seconds instead.' };
+  if (!configured()) return { name, state: 'not set', note: 'No RPC_WS_<CHAIN> is set (a wss:// URL): the tracker reads each chain every few seconds instead.' };
   if (!s.on) return { name, state: 'off', note: `Switched off in the admin panel: the tracker reads each chain every ${s.poll_s} seconds.` };
   const x = await cache.get(STATE_KEY).catch(() => null);
   const fresh = x && now - Date.parse(x.written_at) < 120_000;
