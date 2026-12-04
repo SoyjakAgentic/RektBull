@@ -57,6 +57,8 @@ const LOCK_ID = 727041; // one streamer at a time, held while streaming (each lo
 const STATE_KEY = 'wallet:stream:state';
 const STATE_FRESH_MS = 45_000;
 const STATE_TTL_S = 40; // written every 15 s
+const SAVE_MS = 5000; // today's count saved this often while leading
+const FINAL_SAVE_TRIES = 5; // the count before the lock is let go
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
 const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
@@ -107,13 +109,34 @@ function fold() {
   }
   return st.used.n;
 }
-// Saved on every plan (an abrupt exit loses at most the last 15 seconds' count) and whenever it stops. The latest
-// save is kept, so stopping waits for one already under way (the budget's) before the lock is let go. Only the
-// leader saves: once stopAll() has let go (its own save is the last), a late save never overwrites the next leader's.
-function saveUsed() {
-  if (!st.leading) return st.saving;
+/**
+ * Today's count, written to the database itself (a failed write is seen, unlike the cache's best effort), and never
+ * lowered: a count already stored for the day that's higher stays. Saved every SAVE_MS while leading (an abrupt exit
+ * loses at most that much of the count, however long a plan runs), on every plan and when it stops, where it's tried
+ * again before the lock is let go. Saves run in order, and stopping waits for one under way (the budget's). Only the
+ * leader saves: once stopAll() has let go, a late save never touches the next leader's count.
+ */
+async function writeUsed(date, n) {
+  await db.query(
+    `INSERT INTO cache (key, value, expires_at) VALUES ($1, to_jsonb($2::bigint), now() + interval '2 days')
+     ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
+       value = CASE WHEN cache.expires_at <= now() THEN EXCLUDED.value
+                    ELSE to_jsonb(GREATEST(COALESCE((cache.value #>> '{}')::numeric, 0), $2::numeric)::bigint) END`,
+    [usedKey(date), n],
+  );
+}
+function saveUsed({ tries = 1 } = {}) {
+  if (!st.leading || !st.used.date) return st.saving;
   const date = st.used.date, n = st.used.n;
-  const p = st.saving.then(() => cache.set(usedKey(date), n, 2 * 86400)).catch(() => {});
+  const attempt = async () => {
+    for (let i = 1; ; i++) {
+      try { return await writeUsed(date, n); } catch (err) {
+        if (i >= tries) { logger.warn('wallet stream: today\'s count not saved', { error: err.message, tries }); return; }
+        await wait(500 * i);
+      }
+    }
+  };
+  const p = st.saving.then(attempt);
   st.saving = p;
   return p;
 }
@@ -362,7 +385,8 @@ function stopAll() {
   const had = Object.keys(st.conns).length > 0;
   closeConns();
   // Today's count is saved before the lock is let go, so the next leader starts from all of it.
-  const saved = had ? saveUsed() : st.saving;
+  // Tried again if it fails (if the database stays down, the lock goes with the connection anyway).
+  const saved = had ? saveUsed({ tries: FINAL_SAVE_TRIES }) : st.saving;
   // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
   if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {
@@ -384,9 +408,11 @@ function start() {
   };
   st.timer = setInterval(run, PLAN_MS);
   st.timer.unref?.();
+  st.saver = setInterval(() => { if (st.leading) { fold(); saveUsed(); } }, SAVE_MS); // apart from the plans, which can run long
+  st.saver.unref?.();
   run();
 }
-function halt() { st.halted = true; clearInterval(st.timer); st.timer = null; stopAll(); }
+function halt() { st.halted = true; clearInterval(st.timer); clearInterval(st.saver); st.timer = null; st.saver = null; stopAll(); }
 
 /**
  * For the admin panel. The web role reads what the worker wrote: the URLs are the worker's secrets, so whether they're

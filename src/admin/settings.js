@@ -51,6 +51,9 @@ async function read(key) {
 async function set(key, valueOrFn, { wallet, action, reason }) {
   if (!reason || !String(reason).trim()) throw Object.assign(new Error('Say why (reason).'), { status: 400 });
   const out = await db.tx(async c => {
+    // One writer per key at a time, also before the row exists (FOR UPDATE locks nothing then): each merges with
+    // what the last one committed. Two-number advisory keys are their own space, apart from the one-number locks.
+    await c.query('SELECT pg_advisory_xact_lock(727050, hashtext($1))', [key]);
     const { rows } = await c.query('SELECT value FROM admin_settings WHERE key = $1 FOR UPDATE', [key]);
     const before = rows[0]?.value ?? null;
     const value = typeof valueOrFn === 'function' ? valueOrFn(before) : valueOrFn;

@@ -457,15 +457,16 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   };
   // (a) Stopped before the budget's deferred close runs: it does nothing, and a new leader's count stays.
   await tripBudget();
-  const set0 = cache.set;
+  const q0 = db.query;
+  const isSave = (sql, params) => /^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:');
   let savesAfterStop = 0;
-  cache.set = (k, v, ttl) => { if (String(k).startsWith('wallet:stream:used:')) savesAfterStop++; return set0(k, v, ttl); };
+  db.query = (sql, params) => { if (isSave(sql, params)) savesAfterStop++; return q0.call(db, sql, params); };
   try {
     stream._stopAll();
     await settle();
     await stream._state.unlocking;
     await stream._state.saving;
-  } finally { cache.set = set0; }
+  } finally { db.query = q0; }
   assert.equal(savesAfterStop, 1, 'only the stop\'s own save: the budget\'s deferred one never runs after it');
   assert.ok(await lockFree(), 'let go');
   const counted = await usedRow();
@@ -474,10 +475,9 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.equal(await usedRow(), counted + 500, 'no late save over the next leader\'s count');
   // (b) The budget's save under way when the stop comes: the lock waits for it.
   await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
-  const set = cache.set;
   let letSave, block = false;
   const saving = new Promise(res => { letSave = res; });
-  cache.set = async (k, v, ttl) => { if (block && String(k).startsWith('wallet:stream:used:')) await saving; return set(k, v, ttl); };
+  db.query = async (sql, params) => { if (block && isSave(sql, params)) await saving; return q0.call(db, sql, params); };
   try {
     await tripBudget(() => { block = true; }); // only the budget's save waits
     await settle(); // the deferred close ran and its save waits
@@ -487,7 +487,39 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     letSave();
     await stream._state.unlocking;
     assert.ok(await lockFree(), 'then let go');
-  } finally { letSave(); cache.set = set; }
+  } finally { letSave(); db.query = q0; }
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+
+  // The final count is a real database write, tried again if it fails, before the lock is let go; and a stored count
+  // is never lowered.
+  const stored = await usedRow();
+  stream._state.used.n = stored + 7;
+  let fails = 2;
+  db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };
+  try {
+    stream._stopAll();
+    await stream._state.unlocking;
+  } finally { db.query = q0; }
+  assert.equal(fails, 0, 'failed twice');
+  assert.equal(await usedRow(), stream._state.used.n, 'then saved, before the lock went');
+  assert.ok(stream._state.used.n >= stored + 7);
+  assert.ok(await lockFree());
+  await stream.plan(); await settle();
+  const high = await usedRow();
+  assert.ok(high >= stored + 7);
+  stream._state.used.n = 1; // a lower count than what's stored
+  await stream._stopAll(); await stream._state.unlocking;
+  assert.equal(await usedRow(), high, 'never lowered');
+  await stream.plan(); await settle();
+
+  // Two admins' first changes to the setting at once (no row yet to lock): both kept.
+  await db.query(`DELETE FROM admin_settings WHERE key = 'wallet_stream'`);
+  await Promise.all([
+    admin.set('wallet_stream', b => ({ ...(b || {}), on: false }), { wallet: 'a1', action: 'wallet_stream', reason: 'test' }),
+    admin.set('wallet_stream', b => ({ ...(b || {}), daily_budget: 2000 }), { wallet: 'a2', action: 'wallet_stream', reason: 'test' }),
+  ]);
+  assert.deepEqual(await admin.read('wallet_stream'), { on: false, daily_budget: 2000 });
   await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
 

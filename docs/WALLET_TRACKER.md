@@ -61,8 +61,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
   day's budget back (a worker taking the lock reads it from the database, and
-  doesn't stream if it can't; the count is saved on every plan, so an abrupt
-  exit loses at most 15 seconds of it, and one letting go saves it first). It's checked on every pushed log: at it, the
+  doesn't stream if it can't; the count is written to the database every 5
+  seconds while it leads, whatever a plan is doing, so an abrupt exit loses at
+  most 5 seconds of it; it's never lowered; and one letting go saves it first,
+  trying again if the write fails). It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
   subscription at the provider, which an unsubscribe can't promise) and every
   chain is polled.
@@ -79,8 +81,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
   shutting down) opens nothing more.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
   budget, `backstop_s`, `poll_s`); its health is on the Health tab. A change
-  is merged with the saved setting under its lock, so changing the budget
-  never switches back on a stream someone switched off meanwhile. Which
+  sends only the fields changed on the form, merged with the saved setting
+  under a lock per setting (taken even before the setting is first saved),
+  so changing the budget never switches back on a stream someone switched
+  off meanwhile. Which
   chains have a URL comes from the worker's own state (the URLs are its
   secrets, never copied to the web role that shows the panel).
 
