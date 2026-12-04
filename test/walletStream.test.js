@@ -17,6 +17,7 @@ const evmStream = require('../src/providers/evmStream');
 
 const sockets = [];
 let subN = 0;
+let unsubAnswer = true; // false: the provider doesn't confirm an unsubscribe
 class FakeSocket {
   constructor(url) {
     this.url = url; this.readyState = 0; this.subs = new Map();
@@ -27,7 +28,7 @@ class FakeSocket {
     const m = JSON.parse(text);
     let result = null;
     if (m.method === 'eth_subscribe') { result = `0xs${++subN}`; this.subs.set(result, m.params[1]); }
-    if (m.method === 'eth_unsubscribe') { this.subs.delete(m.params[0]); result = true; }
+    if (m.method === 'eth_unsubscribe') { if (unsubAnswer) this.subs.delete(m.params[0]); result = unsubAnswer; }
     setImmediate(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) }));
   }
   push(sub, log) { this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: sub, result: log } }) }); }
@@ -106,6 +107,32 @@ test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
   assert.deepEqual(ws.check({ on: 0, daily_budget: 50000, backstop_s: 30 }), { on: false, daily_budget: 50000, backstop_s: 30 });
   assert.throws(() => ws.check({ backstop_s: 90 }), /backstop_s must be a whole number from 10 to 60/, 'a minute of retries left within the tracker\'s two minutes');
   assert.throws(() => ws.check({ poll_s: 1 }), /poll_s must be a whole number from 5 to 60/);
+
+  // The alert budget is one object, reset in place: a pass still recording under the last window charges the same one.
+  const wt = require('../src/services/walletTracker');
+  const first = wt.alertWindow(1e12);
+  first.left = 0;
+  const next = wt.alertWindow(1e12 + 6000);
+  assert.equal(next, first);
+  assert.equal(next.left, wt.ALERTS_PER_TICK);
+});
+
+test('evm stream: an unsubscribe the provider doesn\'t confirm reconnects with only what\'s wanted', async () => {
+  sockets.length = 0;
+  evmStream._setSocket(url => new FakeSocket(url));
+  const c = evmStream.connect('base', 'wss://node.example/k', { onLog: () => {} });
+  try {
+    await settle();
+    await c.sync({ a: { topics: ['0x01'] }, b: { topics: ['0x02'] } });
+    assert.equal(sockets[0].subs.size, 2);
+    unsubAnswer = false;
+    await c.sync({ a: { topics: ['0x01'] } });
+    assert.equal(sockets[0].readyState, 3, 'closed: the provider may still hold b, pushing and billing');
+    for (let i = 0; i < 40 && sockets.length < 2; i++) await new Promise(res => setTimeout(res, 100));
+    await settle();
+    assert.equal(sockets.length, 2, 'reconnected');
+    assert.deepEqual([...sockets[1].subs.values()], [{ topics: ['0x01'] }], 'with only what\'s wanted');
+  } finally { unsubAnswer = true; c.close(); evmStream._setSocket(null); }
 });
 
 test('wallet stream, end to end: pushed, read from the receipt, alerted once; the backstop; reconnects; the budget; the switch', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -319,6 +346,20 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await stream.plan(); await settle();
   assert.equal(sockets.length, 5, 'back once it reads');
 
+  // Taking the lead, the day's count can't be read: it doesn't lead (a count it can't check could reopen
+  // subscriptions over the budget), and leads once it can.
+  stream._stopAll(); await settle();
+  const query = db.query;
+  db.query = async (sql, params) => { if (/SELECT value FROM cache/.test(sql)) throw new Error('count unreadable'); return query.call(db, sql, params); };
+  try {
+    await assert.rejects(stream.plan(), /count unreadable/);
+  } finally { db.query = query; }
+  assert.equal(stream._state.leading, false);
+  assert.equal(sockets.length, 5, 'no connection');
+  await stream.plan(); await settle();
+  assert.equal(stream._state.leading, true);
+  assert.equal(sockets.length, 6);
+
   // Passes run one at a time; one the stream was stopped under (the lock lost, the switch) opens nothing more.
   const watched = wt.walletsWatched;
   let release, calls = 0;
@@ -334,11 +375,34 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     assert.equal(sockets[4].readyState, 3);
     release();
     assert.deepEqual(await p1, { stale: true }, 'it opens nothing');
-    assert.equal(sockets.length, 5);
+    assert.equal(sockets.length, 6);
     await p2; await settle();
     assert.equal(calls, 2, 'then the next pass, which decides afresh');
-    assert.equal(sockets.length, 6);
+    assert.equal(sockets.length, 7);
   } finally { release(); wt.walletsWatched = watched; await Promise.allSettled([p1, p2]); }
+
+  // A pushed trade still being read when the stream stops isn't recorded or alerted by it: the tracker's own reads
+  // (its cursor never moved for it) do that.
+  const sock7 = sockets[6];
+  const tradesBefore = (await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n;
+  const caught = [log(H(46), USDC, W, POOL, 70_000000n, 1003), log(H(46), MEME, POOL, W, 3000n * 10n ** 18n, 1003)];
+  receipts[H(46)] = { status: '0x1', from: W, to: ROUTER, blockNumber: '0x3eb', logs: caught };
+  const evm = rpc.evmRpc;
+  let hold;
+  const held = new Promise(res => { hold = res; });
+  let reading = false;
+  rpc.evmRpc = async (c, m, p) => { if (m === 'eth_getTransactionReceipt' && p[0] === H(46)) { reading = true; await held; } return evm(c, m, p); };
+  try {
+    sock7.push(sock7.subFor(f => f.topics[1] === null), caught[1]);
+    for (let i = 0; i < 50 && !reading; i++) await new Promise(res => setTimeout(res, 50));
+    assert.ok(reading, 'its receipt is being read');
+    stream._stopAll();
+    hold();
+    await stream._drain();
+  } finally { hold(); rpc.evmRpc = evm; }
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, tradesBefore, 'not recorded by the stopped stream');
+  await stream.plan(); await settle();
+  assert.equal(sockets.length, 8, 'streaming again');
 
   // 9. Switched off: the connection closes, and every chain is read every run.
   const sock4 = sockets[sockets.length - 1];

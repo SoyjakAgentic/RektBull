@@ -80,7 +80,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -107,7 +107,14 @@ function fold() {
   }
   return st.used.n;
 }
-const saveUsed = () => cache.set(usedKey(st.used.date), st.used.n, 2 * 86400).catch(() => {});
+// Saved on every plan (an abrupt exit loses at most the last 15 seconds' count) and whenever it stops. The latest
+// save is kept, so stopping waits for one already under way (the budget's) before the lock is let go.
+function saveUsed() {
+  const date = st.used.date, n = st.used.n;
+  const p = st.saving.then(() => cache.set(usedKey(date), n, 2 * 86400)).catch(() => {});
+  st.saving = p;
+  return p;
+}
 async function loadUsed() {
   const d = today();
   // From the database itself, not this process's in-memory copy, which can be an older count from when it last led.
@@ -278,6 +285,7 @@ async function receiptOf(chain, hash) {
 /** The pushed transactions on a chain: their trades read from their receipts, then recorded and alerted. */
 async function handle(chain, txs) {
   if (require('../admin/agentStates').isOff('wallet_tracker')) return { trades: 0 };
+  const epoch = st.epoch; // the stream stopped meanwhile (switched off, the lock lost): nothing recorded or alerted from here
   const wt = require('./walletTracker');
   const walletSet = new Set(st.wallets);
   const logs = [];
@@ -294,9 +302,11 @@ async function handle(chain, txs) {
     receipts.set(hash, r);
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
   }
-  if (!logs.length) return { trades: 0 };
+  if (!logs.length || st.epoch !== epoch) return { trades: 0 };
   const txOf = hash => cache.cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const found = await wt.tradesIn(chain, logs, walletSet, txOf, async hash => receipts.get(hash) || receiptOf(chain, hash));
+  // Left to the tracker's own reads (its cursor never moved for these), which the leader or the polling still do.
+  if (st.epoch !== epoch || require('../admin/agentStates').isOff('wallet_tracker')) return { trades: 0, stopped: true };
   return wt.record(chain, found, wt.alertWindow(), { source: 'stream' });
 }
 
@@ -315,7 +325,9 @@ async function lead() {
   client.on('error', () => stopAll());
   st.lock = client;
   st.leading = true;
-  await loadUsed(); // what this day used before (another worker, or before a restart)
+  // What this day used before (another worker, or before a restart). Unread, it doesn't lead: a count it can't check
+  // could reopen subscriptions over the day's budget.
+  try { await loadUsed(); } catch (err) { stopAll(); throw err; }
   logger.info('wallet stream: leading (followed wallets\' Transfers pushed over WebSocket)');
   return true;
 }
@@ -333,7 +345,7 @@ function stopAll() {
   const had = Object.keys(st.conns).length > 0;
   closeConns();
   // Today's count is saved before the lock is let go, so the next leader starts from all of it.
-  const saved = had ? saveUsed() : Promise.resolve();
+  const saved = had ? saveUsed() : st.saving;
   // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
   if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {

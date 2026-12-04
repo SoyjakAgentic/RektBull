@@ -61,7 +61,8 @@ RektBull's own node, instead of the tracker asking every few seconds:
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
   day's budget back (a worker taking the lock reads it from the database, and
-  one letting go saves it first). It's checked on every pushed log: at it, the
+  doesn't stream if it can't; the count is saved on every plan, so an abrupt
+  exit loses at most 15 seconds of it, and one letting go saves it first). It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
   subscription at the provider, which an unsubscribe can't promise) and every
   chain is polled.

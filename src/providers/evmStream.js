@@ -6,7 +6,8 @@
  * chat).
  *
  * - sync(filters) keeps the live subscriptions equal to `filters` ({ key: filter }):
- *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone.
+ *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone. An unsubscribe the provider
+ *   doesn't confirm closes the connection, which comes back with only what's wanted.
  * - Reconnects by itself (1 s, doubling to 30 s) and subscribes everything again.
  *   Nothing is replayed: the trade service's polling covers what happened meanwhile.
  * - Asks eth_chainId every 4 minutes: Chainstack closes a connection idle for an hour.
@@ -69,12 +70,22 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
     live.set(key, { id, filter });
     byId.set(id, key);
   }
+  /**
+   * Ends a subscription. Unless the provider confirms it, the connection is closed and opened again with only what's
+   * wanted, since a subscription the provider still holds keeps pushing (and billing) logs. Returns false then.
+   */
   async function unsubscribe(key) {
     const s = live.get(key);
     live.delete(key);
-    if (!s) return;
+    if (!s) return true;
     byId.delete(s.id);
-    await request('eth_unsubscribe', [s.id]).catch(() => {}); // a dead connection drops it anyway
+    const ok = await request('eth_unsubscribe', [s.id]).then(r => r === true, () => false);
+    if (!ok && ws && ws.readyState === 1) {
+      status.last_error = 'an unsubscribe was not confirmed: reconnecting';
+      logger.warn('evm stream: unsubscribe not confirmed; reconnecting with only the wanted subscriptions', { chain, key });
+      try { ws.close(); } catch { /* closing anyway */ }
+    }
+    return ok;
   }
 
   /** Makes the live subscriptions match `filters`. Failures are logged and retried on the next sync. */
@@ -83,7 +94,9 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
     for (const [k, f] of Object.entries(filters)) wanted.set(k, f);
     if (!status.connected) return;
     for (const key of [...live.keys()]) {
-      if (!wanted.has(key) || JSON.stringify(wanted.get(key)) !== JSON.stringify(live.get(key).filter)) await unsubscribe(key);
+      if (!wanted.has(key) || JSON.stringify(wanted.get(key)) !== JSON.stringify(live.get(key).filter)) {
+        if (!(await unsubscribe(key))) return; // reconnecting: it subscribes what's wanted once it's back
+      }
     }
     for (const [key, filter] of wanted) {
       if (live.has(key)) continue;

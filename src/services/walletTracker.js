@@ -546,7 +546,8 @@ const lastRead = new Map(); // chain -> when the tracker last read it itself (ms
  */
 let alerts = { at: 0, left: ALERTS_PER_TICK };
 function alertWindow(now = Date.now()) {
-  if (now - alerts.at >= 5000) alerts = { at: now, left: ALERTS_PER_TICK };
+  // Reset in place: a pass still recording under the last window charges the same budget, never a second one.
+  if (now - alerts.at >= 5000) { alerts.at = now; alerts.left = ALERTS_PER_TICK; }
   return alerts;
 }
 
