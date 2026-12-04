@@ -541,6 +541,16 @@ async function copySold(d) {
 const lastRead = new Map(); // chain -> when the tracker last read it itself (ms)
 
 /**
+ * How many more trades may be alerted now: ALERTS_PER_TICK every 5 seconds, shared by every chain and by the pushed
+ * trades (services/walletStream.js), as when every chain was read in one pass. The rest are recorded and shown.
+ */
+let alerts = { at: 0, left: ALERTS_PER_TICK };
+function alertWindow(now = Date.now()) {
+  if (now - alerts.at >= 5000) alerts = { at: now, left: ALERTS_PER_TICK };
+  return alerts;
+}
+
+/**
  * One pass over the chains that are due (the worker runs it every 5 seconds): a chain whose Transfers are pushed
  * (services/walletStream.js) is read itself every `backstop_s`, and at once after its connection opens; any other,
  * every `poll_s`.
@@ -555,7 +565,7 @@ async function tick() {
   const now = Date.now();
   // Polled every 5 seconds: every run (the job's own pace). Slower: when due, with a second's slack.
   const due = chains.filter(c => pace[c] <= 5 || now - (lastRead.get(c) || 0) >= pace[c] * 1000 - 1000);
-  const budget = { left: ALERTS_PER_TICK };
+  const budget = alertWindow();
   const marks = Object.fromEntries(due.map(c => [c, stream.mark(c)])); // the catch-ups these reads answer
   const out = await Promise.allSettled(due.map(c => tickChain(c, wallets, budget)));
   return out.map((r, i) => {
@@ -572,5 +582,5 @@ async function tick() {
 module.exports = {
   setAutoCopy, _lastRead: lastRead,
   follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  walletsWatched, tracked, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
+  walletsWatched, tracked, alertWindow, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
 };

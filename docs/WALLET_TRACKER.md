@@ -43,7 +43,9 @@ RektBull's own node, instead of the tracker asking every few seconds:
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
-  backstop reads what's final. A receipt the node doesn't have yet is asked for
+  backstop reads what's final. Alerts stay at most 20 every 5 seconds, shared
+  by every chain and the pushed trades (the rest are recorded and shown). A
+  receipt the node doesn't have yet is asked for
   again at once, then on each plan (every 15 seconds) for two minutes, besides
   the backstop.
 - **The backstop:** while a chain's subscriptions are all up, the tracker still
@@ -56,8 +58,11 @@ RektBull's own node, instead of the tracker asking every few seconds:
 - **The budget:** `daily_budget` pushed logs a day across all chains (300,000,
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
-  day's budget back. It's checked on every pushed log: at it, the
-  subscriptions are dropped until the next UTC day and every chain is polled.
+  day's budget back (a worker taking the lock reads it from the database, and
+  one letting go saves it first). It's checked on every pushed log: at it, the
+  connections are closed until the next UTC day (closing ends every
+  subscription at the provider, which an unsubscribe can't promise) and every
+  chain is polled.
   It's RektBull's own threshold, so a few logs already on their way still
   arrive (and count): the provider's plan is the hard cap.
 - **The saved setting** is read from the database on each plan, so a worker

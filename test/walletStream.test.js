@@ -251,34 +251,40 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.match(h.note, /2 followed wallets/);
   assert.match(h.note, /base: live \(read itself every 60 s\)/);
 
-  // 8. The daily budget: once used, the subscriptions are dropped and Base is read every run until tomorrow.
+  // 8. The daily budget: once used, mid-burst, the connection is closed (ending every subscription at the provider,
+  // which an unsubscribe can't promise), and Base is read every run until tomorrow.
   const sock2 = sockets[1];
   await admin.set('wallet_stream', { daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle(); // the plan takes the new budget
   const live2 = sock2.subFor(f => f.topics[1] === null);
   for (let i = 0; i < 1000; i++) sock2.push(live2, { removed: true });
   await settle();
-  assert.equal(sock2.subs.size, 0, 'over budget mid-burst: unsubscribed at once, not at the next plan');
+  assert.equal(sock2.readyState, 3, 'over budget mid-burst: closed at once, not at the next plan');
   await stream.plan(); await settle();
-  assert.equal(sock2.subs.size, 0, 'and stays so');
+  assert.equal(sockets.length, 2, 'and no new connection today');
   assert.equal((await stream.paces(['base'])).base, 5);
   h = await stream.health();
+  assert.equal(h.state, 'over budget');
   assert.match(h.note, /Over budget: every chain is read every few seconds until tomorrow/);
 
-  // Switching it off and on (or a restart, or another worker taking over) doesn't give the day's budget back.
+  // Switching it off and on (or a restart, or another worker taking over) doesn't give the day's budget back, even
+  // when this process's in-memory copy of the count is an older one.
   await admin.set('wallet_stream', { on: false, daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
-  assert.equal(sock2.readyState, 3, 'closed');
   stream._state.used = { date: null, n: 0 }; // as a fresh process would start: only the shared count to go on
+  cache._memSet(`wallet:stream:used:${new Date().toISOString().slice(0, 10)}`, 1, 3600); // a stale local copy
   await admin.set('wallet_stream', { on: true, daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
-  assert.equal(sockets.length, 3, 'connected again');
-  assert.equal(sockets[2].subs.size, 0, 'still over today\'s budget: nothing subscribed');
-  assert.equal((await stream.paces(['base'])).base, 0, 'a fresh connection still asks for a catch-up read');
+  assert.equal(sockets.length, 2, 'still over today\'s budget: no connection');
+  assert.ok(stream._state.used.n >= 1000, 'the count from the database');
 
-  // A read that started before a reconnect answers only the catch-up it started under; the reconnect's own stays.
+  // A bigger budget: streaming again, and the new connection asks for a catch-up read.
   await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
+  assert.equal(sockets.length, 3, 'connected again');
+  assert.equal((await stream.paces(['base'])).base, 0);
+
+  // A read that started before a reconnect answers only the catch-up it started under; the reconnect's own stays.
   const before = stream.mark('base');
   assert.ok(before > 0);
   stream._state.catchUp.set('base', before + 1); // the connection dropped and came back while the chain was read

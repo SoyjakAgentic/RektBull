@@ -111,7 +111,9 @@ function fold() {
 const saveUsed = () => cache.set(usedKey(st.used.date), st.used.n, 2 * 86400).catch(() => {});
 async function loadUsed() {
   const d = today();
-  const n = Number(await cache.get(usedKey(d)).catch(() => 0)) || 0;
+  // From the database itself, not this process's in-memory copy, which can be an older count from when it last led.
+  const { rows } = await db.query('SELECT value FROM cache WHERE key = $1 AND expires_at > now()', [usedKey(d)]);
+  const n = Number(rows[0]?.value) || 0;
   st.used = { date: d, n: Math.max(n, st.used.date === d ? st.used.n : 0) };
   st.seen = {};
 }
@@ -140,7 +142,15 @@ async function plan() {
   if (st.used.date !== today()) await loadUsed();
   st.budget = s.daily_budget;
   st.overBudget = fold() >= s.daily_budget;
-  const filters = st.overBudget || !st.wallets.length ? {} : filtersFor(st.wallets);
+  if (st.overBudget) {
+    // Over today's budget: no connection at all until tomorrow. Closing the socket ends every subscription at the
+    // provider, which an unsubscribe can't promise (one lost or unanswered leaves it billing).
+    closeConns();
+    await saveUsed();
+    await cache.set(STATE_KEY, stateNow(s), STATE_TTL_S).catch(() => {});
+    return { chains: [], wallets: st.wallets.length, over_budget: true };
+  }
+  const filters = !st.wallets.length ? {} : filtersFor(st.wallets);
   const chains = Object.keys(urls());
   for (const chain of chains) {
     if (!st.conns[chain]) {
@@ -220,7 +230,7 @@ function onLog(chain, log) {
   if (!st.overBudget && fold() >= st.budget) {
     st.overBudget = true;
     logger.warn('wallet stream: today\'s budget is used; every chain is read every few seconds until tomorrow', { used: st.used.n, budget: st.budget });
-    for (const c of Object.values(st.conns)) c.sync({}).catch(() => {});
+    setImmediate(() => { closeConns(); saveUsed(); }); // after this message is handled: the sockets close, ending every subscription
     return;
   }
   if (!log || log.removed || !log.transactionHash) return; // a block undone: the backstop reads what's final
@@ -269,7 +279,7 @@ async function handle(chain, txs) {
   if (!logs.length) return { trades: 0 };
   const txOf = hash => cache.cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const found = await wt.tradesIn(chain, logs, walletSet, txOf, async hash => receipts.get(hash) || receiptOf(chain, hash));
-  return wt.record(chain, found, { left: wt.ALERTS_PER_TICK }, { source: 'stream' });
+  return wt.record(chain, found, wt.alertWindow(), { source: 'stream' });
 }
 
 /* ── Leading, starting, stopping ── */
@@ -291,15 +301,23 @@ async function lead() {
   return true;
 }
 
-function stopAll() {
-  if (Object.keys(st.conns).length) { fold(); saveUsed(); }
+/** Closes every connection (counting what they used first); still leading. */
+function closeConns() {
+  fold();
   for (const c of Object.values(st.conns)) c.close();
   for (const b of Object.values(st.buffers)) clearTimeout(b.timer);
   st.conns = {}; st.expected = {}; st.buffers = {}; st.seen = {}; st.catchUp.clear(); st.retry.clear();
+}
+
+function stopAll() {
+  const had = Object.keys(st.conns).length > 0;
+  closeConns();
+  // Today's count is saved before the lock is let go, so the next leader starts from all of it.
+  const saved = had ? saveUsed() : Promise.resolve();
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
-    client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
+    saved.finally(() => client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release()));
   }
   st.leading = false;
 }
@@ -323,6 +341,10 @@ async function health(now = Date.now()) {
   const x = await cache.get(STATE_KEY).catch(() => null);
   const fresh = x && now - Date.parse(x.written_at) < 120_000;
   const chains = x?.chains || {};
+  if (fresh && x.over_budget) {
+    return { name, state: 'over budget', today: x.today || 0, budget: s.daily_budget, chains, worker: x.worker || null,
+      note: `${(x.today || 0).toLocaleString('en-US')} of today's ${s.daily_budget.toLocaleString('en-US')} pushed logs used. Over budget: every chain is read every few seconds until tomorrow (no connection is open).` };
+  }
   const live = fresh && Object.values(chains).some(c => c.connected);
   return {
     name, state: live ? 'live' : 'down', today: x?.today || 0, budget: s.daily_budget, chains, worker: x?.worker || null,
