@@ -90,8 +90,9 @@ These need a GitHub App installed by an owner of the repository's organisation:
 - **An AI pull-request reviewer: CodeRabbit** (chosen 4 December 2026; free for public repositories), as a trial. It
   reads each pull request for logic mistakes, with CLAUDE.md as its rules and `.coderabbit.yaml` for what to check in
   each part of the code. It sends the diff to CodeRabbit; the repository is public. Install its GitHub App
-  (github.com/apps/coderabbitai) on the organisation, for this repository only. Until the repository has 10 stars,
-  a review starts only when someone in the organisation comments `@coderabbitai review` on the pull request. Its
+  (github.com/apps/coderabbitai) on the organisation, for this repository only. It reviews each pull request on its
+  own when it's opened (it did on the first one, #155, with the repository at 0 stars); `@coderabbitai review` in a
+  comment asks for another review. Its
   semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are
   skipped, and only the organisation's members can direct it in comments. Its findings are checked against the code
   like any reviewer's; a security finding stays open until the owner decides.
