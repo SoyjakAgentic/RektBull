@@ -548,14 +548,25 @@ impossible:
 |---|---|
 | Per trade, per rolling period (amount and count), total, at most 30 days; the market-cap ceiling on what was paid; the coins only to the user's hold; exits only to the user, never below cost less `maxLossBps` | The contract, as for launchpads |
 | Only a pool a pinned factory records for the coin and the quote asset (a v4 pool: one with no hook, initialised); every call built by the contract, never a pool or calldata a caller names | The contract (fixed at deployment) |
-| **A second key's signature on every buy and every sale:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, and whether it's a buy or a sale, good for at most 15 minutes. A stolen executor key alone can't buy a coin the checks didn't pass, or sell a position into a pool someone set up (on a launchpad the curve sets the price; on a DEX only the floor would). The position keeps its checker, so its sales still work after the budget is cancelled. The user's own withdrawal needs neither key | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
+| **A second key's signature on every buy and every sale, of that exact trade, once:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, the side, the exact amount, the least it must deliver (which the checks service prices itself), and a sequence number (the budget's `totalUsed` for a buy, the position's amount for a sale), good for at most 15 minutes and used once (`checkUsed`; Opus 5.5 audit, OP-1). A stolen executor key alone can't buy a coin the checks didn't pass, reuse a published signature for another amount or a lower least out, or sell a position into a pool someone set up. The position keeps its checker, so its sales still work after the budget is cancelled. The user's own withdrawal needs neither key | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
 | The pool's depth on the quote side, at its current price, at least the budget's `minLiquidity` (v4 and Slipstream pools that exist with nothing in them are refused) | The contract |
-| At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included | The contract |
+| At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included. Not proof against manipulation: it reads the pool as it is, so a trade earlier in the same block moves its baseline (Opus 5.5 audit, OP-2); the signed least out is what holds the price | The contract |
 | Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the contract**: the page must say so |
 
 **The worst case,** which the page must state: with both RektBull keys, someone could spend a budget, within its
 limits, in pools they set up, and sell positions at their floor. **The most a user can lose is the budget** (in the
 quote asset and dollars). There is no owner, admin or upgrade path.
+
+**What the checks don't do** (the Opus 5.5 audit, for the page and the service):
+- The depth of a v3 or v4 pool is virtual (in-range liquidity at the current price), not the tokens in it, so the same
+  `minLiquidity` means less there than in a v2 pool (OP-5).
+- A signature made ahead of time works later only if the budget (or position) hasn't traded since: its sequence number
+  is the state it was signed for. The checks service signs only for a trade it is asked for now (OP-3).
+- Cancelling a budget doesn't end its positions: they stay sellable (at the floor at worst) until 30 days after the
+  budget's end. After a breach the user should end positions or withdraw (`endPosition`, `withdraw`) too (OP-7).
+- Tokens sent to the contract itself stay there: nothing sweeps them (OP-8). Native coin forced in (SELFDESTRUCT) is
+  never counted as a trade's (OP-4).
+- Camelot v2 stable pairs are refused (priced by another curve than x*y=k; OP-9).
 
 **A pool's age isn't checked.** Uniswap v3-style pools keep one price observation unless someone pays to keep more,
 so an age read from them isn't reliable; the checker's signature, the depth and the price-impact checks stand in.
@@ -563,9 +574,16 @@ so an age read from them isn't reliable; the checker's signature, the depth and 
 **Tests:** `contracts/test/dexBudgets.test.js`, on copies of all four chains (latest block): a buy and a sale in each
 venue's real pool (PEPE on Ethereum, ARB on Arbitrum, AERO on Base, CAKE on BNB Chain; VIRTUAL and PEPE in native v4
 pools, LINK in a WETH v4 pool); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
-deadline (a buy's signature never works for a sale, nor the reverse); a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
+deadline (a buy's signature never works for a sale, nor the reverse), nor another amount or least out, nor twice; a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
-a pool they opened through Uniswap v2's factory, refused without the checker.
+a pool they opened through Uniswap v2's factory, refused without the checker. `contracts/test/dexBudgetsOpus.test.js`: the
+Opus 5.5 audit's proofs, now refused (a published signature reused to sell at the floor or to buy at 4x, a front-run
+buy, a signature made days ahead, native coin forced in).
+
+**The service** (`src/trade/dexBudgets.js`, routes `/v1/dex/budgets`, migration 068): automatic copies of followed
+wallets, in the pool the wallet bought in (found through `poolOf`), each trade signed by the checks service; exits by
+the same rules as the other budgets. It is off until `DEX_BUDGETS_ENABLED=true`, `DEX_BUDGETS` and
+`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base and BNB Chain".
 
 ## Solana DEX pools and launchpads (built 3 December 2026)
 
@@ -573,7 +591,10 @@ The same decision on Solana: a budget's automatic copy trades on DEX pools and l
 order program itself (`solana/programs/rektbull-orders`), so it is audited with the rest. Two new instructions,
 `dex_buy` and `dex_sell`, run the same buy and sale as `budget_buy` and `budget_sell` (one body: the limits, the hold,
 the market-cap ceiling, the fee and the floor are the same code) after checks of their own. `budget_buy` and
-`budget_sell` are unchanged: still only pump.fun's curve and the coin's canonical PumpSwap pool, with no second key.
+`budget_sell` take no second key: only pump.fun's curve and the coin's canonical PumpSwap pool. A PumpSwap sale through
+`budget_sell` must name the canonical pool first, as a buy must (Opus 5.5 audit, OS-1: before, any PumpSwap pool did,
+so a stolen executor key alone could sell a DEX-bought position at its floor in a pool it opened). A coin that isn't
+pump.fun's has neither, so a position bought on a DEX venue sells only through `dex_sell`, with the checker.
 
 **Venues** (the program's `DEX_VENUES`; each pool layout was read from live pools on 3 December 2026, and
 `tests/dex_pools.json` holds a real one from each, from `solana/scripts/dex_pool_fixtures.py`):
@@ -597,7 +618,7 @@ Always against wrapped SOL: a budget spends wrapped SOL and its sales pay native
 | Only one of the venue's own single-pool swaps (the table above), with transit as the trader and transit's signature only | The program |
 | Only a pool account owned by the venue's program, of its pool type (its discriminator; Raydium AMM v4's by size), recording the coin and wrapped SOL (on a launchpad: the coin as its base, wrapped SOL as the quote; Meteora DBC's pools don't record the quote coin, so the quote vault's own coin is checked), at the place in the swap's accounts where that venue takes its pool. The venue itself checks that the vaults it's given are that pool's | The program |
 | A DEX pool's wrapped-SOL vault (one of the swap's accounts, a token account of wrapped SOL) holds at least the budget's `min_liquidity`. A launchpad's curve sets its own price, so it has no minimum | The program |
-| **A second key's signature on every trade:** the budget names a `checker` (RektBull's checks key, KMS, never the executor's or the owner's; the program refuses either), and the instruction just before must be Solana's Ed25519 program checking the checker's signature of this exact trade: the program, the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out, and a sequence number (the budget's spend so far, or the position's coins), so a signature works once; good for at most 15 minutes. The signature, key and message must all be inside that instruction. A position keeps its checker, so its sales still work after the budget is cancelled. A budget with no checker can't use these venues | The program (`verify_check`), and Solana, which refuses a transaction whose Ed25519 signature doesn't verify before any program runs |
+| **A second key's signature on every trade:** the budget names a `checker` (RektBull's checks key, KMS, never the executor's or the owner's; the program refuses either), and the instruction just before must be Solana's Ed25519 program checking the checker's signature of this exact trade: the program, the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out, and a sequence number (the budget's spend so far, or the position's coins); good for at most 15 minutes. The trade also creates a record at the SHA-256 of the signed message (`CheckUsed`, rent paid by the executor), so the same signature fails a second time even if the sequence number comes round again (Opus 5.5 audit, OS-2, OS-3); anyone may close the record after its deadline (`close_check`, the rent back to the executor), which the trade service does. The signature, key and message must all be inside that instruction. A position keeps its checker, so its sales still work after the budget is cancelled. A budget with no checker can't use these venues | The program (`verify_check`), and Solana, which refuses a transaction whose Ed25519 signature doesn't verify before any program runs |
 | Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the program**: the page must say so |
 
 **The worst case,** which the page must state: someone with both RektBull keys could spend a budget, within its
@@ -609,6 +630,14 @@ constant-product layouts, three concentrated-liquidity ones, bins, two curves), 
 a venue's own code. The checker signs the trade's least out, from its own quote moments before, so the price is
 vouched for by the second key; the market-cap ceiling still bounds it onchain.
 
+**What the program doesn't check** (the Opus 5.5 audit): `min_liquidity` reads the pool's wrapped-SOL vault, which
+anyone can add to, and on a concentrated-liquidity pool what's in the vault isn't depth at the price (OS-4): it is a
+rough guard, and the checker's priced least out is what holds. The venues' own programs are trusted to check that the
+vaults they're given are the pool's, and that their account order is as the program reads it (OS-6, reasoned from
+their public source); all eight can be upgraded by their teams, so the program's table of swaps, pool places and pool
+layouts must be checked again on any venue upgrade. A position's executor can sell it for as long as it's open (no end date, unlike the EVM
+contracts' 30 days after the budget): withdrawing is the user's way to end it.
+
 **Tests:** `tests/dex.rs`, in CI, with each venue's real pool account from mainnet at its own address and the
 stand-in exchange at each venue's address: a buy and a sale on every venue; wrapped SOL on either side of a DEX pool;
 a sale after the budget is cancelled; no trade without the checker's signature of exactly that trade (none, the
@@ -617,7 +646,11 @@ just before, a signature that doesn't verify), a signature used twice, a buy's u
 executor or owner as checker; someone's own copy of a pool, another venue's pool, another coin, no wrapped SOL, the
 vault missing or of another coin, a launchpad's quote that isn't wrapped SOL; a thin pool refused, a thin curve not;
 a route or a non-swap instruction, PumpSwap through `dex_buy`, a DEX venue through `budget_buy`; the limits, the
-ceiling and the floor.
+ceiling and the floor. `tests/opus_dex.rs`: the Opus 5.5 audit's proofs, now refused (a DEX position sold through
+`budget_sell` in a pool someone opened, a sale's signature used again after a buy restores the position or after it
+reopens, a buy's on a re-placed budget), the record's closing, and coins parked in transit not failing a sale.
+`tests/budget_client.rs` compares the service's `dex_buy`, `dex_sell` and `close_check` with the program's own account
+lists and argument encoding.
 
 ## The checks service (built 3 December 2026)
 
@@ -628,8 +661,8 @@ The second key on DEX trades lives in a service of its own, so a stolen trade-se
 | Where | Cloud Run `rektbull-checks` (`SERVICE_ROLE=checks`; `src/checks/service.js`, `src/routes/checks.js`) |
 | Keys | `KMS_SOLANA_CHECKER_KEY_VERSION` (Ed25519, Solana) and `KMS_CHECKER_KEY_VERSION` (secp256k1, EVM), in KMS; only its service account `rektbull-checks` may sign with them. Their addresses are `SOLANA_BUDGETS_CHECKER` and `DEX_BUDGETS_CHECKER`, which users' budgets name. It refuses to start signing with a key that is the executor's (or another RektBull trading key) |
 | Callers | Only the trade service: Cloud Run checks the ID token (the trade service is its only invoker), and the service checks it names `CHECKS_CALLER` (with none set, it answers no one in production) |
-| What it checks itself | The budget or position names its key; the coin's checks; the pool (owned by the venue, of this coin, deep enough; on EVM, a pool the contract's factories record, via `poolOf`); on Solana the least out against its own Jupiter quote; the sequence number from the chain |
-| What it signs | Solana: the program's check message (program, budget or position, coin, venue, pool, side, amount, least out, sequence, deadline). EVM: the contract's EIP-712 `Check` ("RektBull DEX Budgets", version 1: budget, coin, route, side, deadline), the digest computed by `src/checks/evmCheck.js` and checked against the contract's own `checkDigest` in its tests |
+| What it checks itself | The budget or position names its key; the amount is within the per-buy limit or the position; the coin's checks; the pool (owned by the venue, of this coin, deep enough; on EVM, a pool the contract's factories record, via `poolOf`); the least out against its own price, no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under it: on Solana Jupiter's quote, on EVM DexScreener's price of the coin against the quote asset's (a stablecoin at $1, WETH or WBNB from RektBull's prices); the sequence number from the chain |
+| What it signs | Solana: the program's check message (program, budget or position, coin, venue, pool, side, amount, least out, sequence, deadline). EVM: the contract's EIP-712 `Check` ("RektBull DEX Budgets", version 1: budget, coin, route, side, amount, least out, sequence, deadline), the digest computed by `src/checks/evmCheck.js` and checked against the contract's own `checkDigest` in its tests. On EVM the trade service prices a trade first by simulating it with a signature whose least out is the most there is (`simulate: true`): it can never fill, so it needs neither the coin's checks nor the price |
 | Records | Each decision in `check_decisions` (signed or refused, with its checks); each signature in `key_signatures` before it's made |
 
 A refusal comes back with its reason and the checks it ran (422); a check that couldn't run is a 503, and the trade
@@ -646,7 +679,7 @@ calls it in the same process.
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),
      off until the program is deployed;
    - automatic copy buys of coins that passed the checks: built, on pump.fun and PumpSwap (28 November 2026) and on
-     the Solana DEX pools and launchpads above, with the checks service (3 December 2026); EVM DEX pools next;
+     the Solana DEX pools and launchpads above, with the checks service, and in EVM DEX pools (3 December 2026);
    - exits by the user's take-profit and stop-loss (inside the rule), and
      selling when a followed wallet sells;
    - the budget screen, with the worst case in SOL and dollars, and the hold's

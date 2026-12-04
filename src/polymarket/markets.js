@@ -127,8 +127,8 @@ function presentBook(b) {
 }
 
 /** A wallet's positions and Polymarket's PnL for each. */
-async function positionsFor(wallet) {
-  const { positions, complete } = await pm.positions(wallet);
+async function positionsFor(wallet, { fresh = false } = {}) {
+  const { positions, complete } = await pm.positions(wallet, { fresh });
   const rows = positions.filter(p => !p.archived).map(p => ({
     asset_id: String(p.token_id), condition_id: p.condition_id, title: p.title, slug: p.slug, event_slug: p.event_slug, outcome: p.outcome, outcome_index: p.outcome_index,
     size: num(p.current_size), avg_price: num(p.avg_price), current_price: num(p.current_price), value_usd: num(p.current_value), cost_usd: num(p.total_cost_usdc),

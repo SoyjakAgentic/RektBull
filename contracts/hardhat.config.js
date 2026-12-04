@@ -8,10 +8,14 @@ const BASE_MAINNET_RPC = process.env.BASE_MAINNET_RPC_URL || 'https://mainnet.ba
 const FRAME_RPC = process.env.FRAME_RPC_URL || 'http://127.0.0.1:1248';
 const ETHEREUM_RPC = process.env.ETHEREUM_RPC_URL || 'https://ethereum-rpc.publicnode.com';
 const ARBITRUM_RPC = process.env.ARBITRUM_RPC_URL || 'https://arb1.arbitrum.io/rpc';
+// Copies of mainnet send each transaction with 30% more gas than its estimate, as the trade service does
+// (src/trade/dexBudgets.js and the others). An exact estimate can fall short on a live pool, which may record a
+// price observation in the block the transaction is mined in but not in the one it was estimated in.
+const FORK_GAS = { gasMultiplier: 1.3 };
 // Each chain the Trade Router is deployed on: a local copy (rehearsals and tests), the
 // hardware wallet through Frame (the deployment), and read-only (verification).
 const routerChain = (name, chainId, url) => ({
-  [`${name}MainnetFork`]: { type: 'edr-simulated', chainType: 'l1', hardfork: 'prague', chainId, forking: { url } },
+  [`${name}MainnetFork`]: { type: 'edr-simulated', chainType: 'l1', hardfork: 'prague', chainId, forking: { url }, ...FORK_GAS },
   [name]: { type: 'http', url: FRAME_RPC, chainId, accounts: 'remote' },
   [`${name}Read`]: { type: 'http', url, chainId, accounts: [] },
 });
@@ -38,6 +42,7 @@ export default defineConfig({
       hardfork: 'prague',
       chainId: 8453,
       forking: { url: BASE_MAINNET_RPC },
+      ...FORK_GAS,
     },
     // A blank local chain (no fork), for tests that need nothing deployed: the Meme Router's break-it tests.
     local: { type: 'edr-simulated', chainType: 'l1', hardfork: 'prague', chainId: 31337 },
@@ -48,6 +53,7 @@ export default defineConfig({
       hardfork: 'prague',
       chainId: 56,
       forking: { url: process.env.BSC_RPC_URL || 'https://bsc-rpc.publicnode.com' },
+      ...FORK_GAS,
     },
     ...routerChain('ethereum', 1, ETHEREUM_RPC),
     ...routerChain('arbitrum', 42161, ARBITRUM_RPC),

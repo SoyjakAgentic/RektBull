@@ -213,23 +213,25 @@ the stream is switched on. Each trade event gives:
     (`user_quote_amount_in`) to a position already open. A buy on PumpSwap
     never starts one.
 - **A coin counts as closed** once 99% of what was bought is sold: a win if
-  the position made money. A position still open after 7 days is dropped.
+  the position made money.
+- **Marked:** a position still open after 7 days, or on a coin RektBull stops
+  following (its PumpSwap pool didn't fit in the filter, or memory is full), is
+  closed at the last price RektBull saw for the coin, nothing if it saw none.
+  A wallet that never sells its losers doesn't look like a winner.
 - **Left out:**
   - a coin's creator trading it;
   - positions that started with a buy under 0.05 SOL;
   - buys within 2 seconds of a coin's creation (snipes, counted apart).
-- **Ranked:** wallets with at least 5 coins closed in the window and a profit,
-  by realised SOL. Each shows its return, coins and win rate, its best coin
-  and its share of the total, and when it was last active.
-- **Not ranked:** a wallet with over 500 trades in any day (a bot), or with
-  more snipes than counted coins.
+- **Windows, what a copier would have made, and badges:** see "Windows, copier
+  profit and badges" below.
 
 **Kept:**
-- Per wallet and UTC day, the sums in `wallet_pnl_daily`, written once a minute
-  by the worker that streams. These are public onchain facts, not tied to an
-  account, deleted after 35 days.
+- Per wallet and UTC hour (`wallet_pnl_hourly`, 2 days, for the 24-hour board)
+  and per wallet and UTC day (`wallet_pnl_daily`, 100 days), the sums, written
+  once a minute by the worker that streams. These are public onchain facts,
+  not tied to an account (`src/privacy/retention.js`).
 - Open positions stay in that worker's memory: at most 400,000, the least
-  recently traded dropped first. A restart starts them afresh, so sales of coins
+  recently traded marked first. A restart starts them afresh, so sales of coins
   bought before it aren't counted.
 
 **Follow** fills in the Wallet Tracker's form for the wallet, so the user gets
@@ -237,6 +239,136 @@ an alert within seconds of its next trade. Past profit says nothing sure about
 the next trade: copying a wallet buys after it, at a worse price, and some
 wallets trade to be copied. The card says so.
 
+
+## Windows, copier profit and badges (built 3 December 2026)
+
+The owner's plan of 3 December 2026 (with the defaults the owner didn't change:
+100 days of history, and the minimum coins below). Both chains, the same rules;
+`GET /v1/wallet-tracker/top?window=24h|7d|30d|90d&sort=copy|profit&chain=…`.
+
+- **Windows:** the last 24 hours (from the hourly sums: "hot right now", the
+  noisiest), 7, 30 and 90 days.
+- **To be ranked:** a profit, and at least 3 coins closed in 24 hours, 5 in 7
+  days, 10 in 30 days or 20 in 90 days (`RULES.min_coins`), so one lucky coin
+  can't top a board.
+- **What a copier would have made** (`copy_*` columns), the default order:
+  - the same money as the wallet, bought 3 seconds after its buy
+    (`RULES.copy_delay_s`) at the coin's price then: the last trade on the
+    coin by then, by anyone (the wallet's own, if nobody traded since), with
+    the same fees;
+  - sold in the same shares as the wallet sells (all of it when the wallet
+    closes), 3 seconds after each sale, the same way;
+  - worked out when the coin next trades after those 3 seconds, or, for a
+    closed position, after 2 minutes at the coin's last price
+    (`RULES.settle_s`);
+  - a marked position: what's still held, at the coin's last price.
+
+  So a wallet that wins by being first, and leaves copiers a worse price, ranks
+  low. `sort=profit` ranks by the wallet's own profit instead. The prices come
+  from the same stream: trades by anyone on the coin.
+- **Also left out:** an average hold (first buy to close) under 60 seconds
+  (`RULES.min_hold_s`): too fast to copy. That catches most MEV and
+  bundle-flipping bots. Rows from before this change have no hold time and
+  aren't judged on it.
+- **Shown with each wallet:** its own profit and return, a copier's profit and
+  return (over the coins worked out), coins and win rate, the profit factor
+  (what its winning coins made over what its losing ones lost), its average
+  hold, how many coins were marked, its best coin and that coin's share.
+- **Badges:**
+  - "Consistent": on the 7-, 30- and 90-day boards at once (the same order);
+  - "One big win": one coin made over 50% of its profit.
+- **Not yet caught,** and the rules say so: wallets a coin's creator funded
+  (bundles), and wash trading between someone's own wallets. Both need a
+  wallet's funding history, which the stream doesn't give.
+
+Tests: `test/walletRankings.test.js` (the copier's prices, marked positions,
+the hold rule, a rebuy while a copier settles, the hourly and daily sums, each
+window's minimum, the badges, the sort, retention at 2 and 100 days).
+
+## DEX pools (built 3 December 2026)
+
+Boards for the busiest DEX pools on Base, BNB Chain and Solana, in US dollars (`src/services/dexRankings.js`; the top
+card's "DEX pools: Base · BNB Chain · Solana"; `GET /v1/wallet-tracker/top?chain=dex_base|dex_bsc|dex_solana`). They
+cover Clanker's coins and Virtuals' graduated coins on Base, which trade in Uniswap pools, and any other coin busy
+enough.
+
+**Where the trades come from.** GeckoTerminal's free API: a pool's latest 300 trades (within 24 hours), each with the
+wallet that sent it, its side, amounts and dollar value. There are no RPC calls and no paid plan (the owner's choice:
+"busiest pools", not a paid feed).
+
+**Which pools.** Each hour, GeckoTerminal's top 60 pools by 24-hour dollar volume on each chain, keeping:
+
+- a coin traded against a base asset (WETH, WBNB, SOL, USDC, USDT, VIRTUAL and the like), not a base asset itself
+  (ETH, BNB, SOL, Bitcoin, stablecoins, staked ETH or SOL);
+- at least $100,000 and 500 trades in 24 hours;
+- an average trade under $25,000 (not a handful of giant trades);
+- not PumpSwap (pump.fun's own board covers it).
+
+**How often each is read.**
+
+- Each pool is read often enough that about half of its 300 listed trades are new at each read, at most every 10
+  minutes.
+- A pool that would need reading more than once a minute is left out. Its trades are mostly bots, and they can't be
+  read whole.
+- Pools are added, the most volume first and a chain at a time, until the reads reach the admin setting
+  `calls_per_minute` (6 by default). GeckoTerminal's free plan allows about 30 a minute, shared with the token page.
+- There are at most `max_pools` pools a chain (12 by default).
+
+**Missed trades.** When a read shows trades were missed (300 new, the oldest after the last one seen), the pool is
+read more often, and the gap is counted in the health view.
+
+**What's counted.**
+
+- Each trade is a buy or sell of the pool's coin at its dollar value. The pool's fee is in the price.
+- Trades go through the same ranker as pump.fun's, with the same rules, the copier, marks and badges, and positions
+  from $20.
+- Only trades from when RektBull started reading a pool count, so a restart never counts one twice.
+- A pool that drops out of the busiest has its coin's open positions counted as sold at the last price.
+
+**Running.**
+
+- One worker reads: a Postgres advisory lock (727040), held while it leads.
+- The worker's `dex_rankings` job runs every minute.
+- On by default; the admin panel can switch it off or change the budget (`GET`/`PUT /v1/admin/dex-rankings`, the
+  `dex_rankings` setting).
+- Its health is listed with the streams.
+
+**Not caught:** a wallet that buys in one pool and sells in another that isn't read. Its position is marked after 7
+days at the last price.
+
+Tests: `test/dexRankings.test.js` (the pool rules, the read budget, trades counted once, missed trades, a dropped
+pool, a worker's turn end to end) and the DEX part of `test/browser/topWallets.js`.
+
+## All venues (built 3 December 2026)
+
+The top card's "All venues" (`GET /v1/wallet-tracker/top?chain=all&window=…`, `src/services/allVenues.js`) puts each
+venue's board in one list of 50, in US dollars, by the wallet's own profit:
+
+- pump.fun and four.meme at SOL's and BNB's price now;
+- the busiest DEX pools on Base, BNB Chain and Solana, already in dollars;
+- Polymarket's board (docs/POLYMARKET.md, "Top traders, ranked by RektBull") in pUSD, when Polymarket is on.
+
+**How it ranks:**
+
+- By own profit, because what a copier would have made is worked out only on the meme venues. It's shown where there
+  is one.
+- Who is on it is each venue's own rules.
+- A wallet on two venues appears once for each.
+
+**When a venue is missing:** a venue whose board can't be read, or whose coin has no price now, is left out, and the
+card names it with why.
+
+**Buttons:** Follow (meme venues) fills in the follow form. Look (Polymarket) opens the trader on the Predictions page's
+copy card (`/predictions?copy=0x…`).
+
+**Base's launchpads aren't on it yet.**
+
+- **Virtuals' curve:** BondingV5 emits no event for a trade, and its curve is quiet. Checked onchain on 3 December
+  2026: 7 launches in 7 days, and the newest had no trade since. A board from it would stay empty.
+- **Clanker's coins and Virtuals' graduated coins:** they trade in Uniswap pools (v4 with Clanker's hook, and v2), and
+  are ranked with the busiest DEX pools (above) when they're busy enough.
+
+Tests: `test/allVenues.test.js` and the All venues part of `test/browser/topWallets.js`.
 
 ## Top wallets on four.meme (BNB Chain, built 25 November 2026)
 
@@ -266,14 +398,14 @@ Solana and BNB Chain; `GET /v1/wallet-tracker/top?chain=bsc`.
   - BNB Chain is streamed for this even before the Meme Router is deployed.
   - 0 switches it off.
 - **The same rules otherwise:**
-  - realised profit only;
+  - profit from what was sold (and what's marked after 7 days);
   - the coin's creator left out;
   - a first buy under 0.01 BNB left out (about the 0.05 SOL Solana uses);
   - buys within 2 seconds of a coin's creation counted apart as snipes;
-  - 5 coins closed to be ranked;
-  - bots and snipers left out.
+  - the same windows, minimums, copier's prices, marks and badges;
+  - bots, snipers and too-fast wallets left out.
 - **Kept:** in BNB, as gwei (nine decimals, like lamports), in the same
-  `wallet_pnl_daily` table with `chain = 'bsc'`. Positions are held in the
+  `wallet_pnl_daily` and `wallet_pnl_hourly` tables with `chain = 'bsc'`. Positions are held in the
   trade service's memory, as Solana's are in the worker's.
 - **Events in order:** the stream's events are handled one at a time, in the
   order the chain pushed them, so a coin's sale is never counted before its
@@ -309,3 +441,8 @@ audited and deployed.
 On Solana's DEX pools and launchpads (built 3 December 2026): a followed wallet's buy on Raydium, Orca or Meteora (or
 a LaunchLab or Meteora curve) is copied too, by reusing that wallet's own swap with the budget's accounts, and each
 trade is checked and signed by RektBull's checks service. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".
+
+On Ethereum, Arbitrum, Base and BNB Chain (built 3 December 2026): a followed wallet's buy in an ordinary DEX pool
+(Uniswap, SushiSwap, PancakeSwap, Camelot, Aerodrome) is copied with a copy budget in RektBull's DEX Budgets contract,
+in the same pool where the contract has it. A copy is refused when it would pay more than the budget's limit over that
+wallet's price. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".

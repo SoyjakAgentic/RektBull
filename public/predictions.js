@@ -101,24 +101,33 @@
     return p.signature_suffix ? sig + p.signature_suffix : sig;
   }
 
+  /**
+   * Signs a prepared order with the wallet and sends it from this browser to Polymarket, after Polymarket's own
+   * geoblock check; tells RektBull what Polymarket answered. Used here and by one-tap copies (predictions-copy.js).
+   */
+  async function sendOrder(p, msgId) {
+    const geo = await fetch(pm.config.geoblock_url).then(r => r.json()).catch(() => null);
+    if (geo?.blocked) throw new Error(`Polymarket doesn't accept orders from where you're connecting (${geo.country || 'your country'}).`);
+    const creds = await credentials();
+    say(msgId, 'Your wallet will show the order to sign…');
+    const body = JSON.parse(JSON.stringify(p.body));
+    body.order.signature = await signOrder(p);
+    body.owner = creds.key;
+    say(msgId, 'Sending to Polymarket…');
+    const answer = await clob('POST', '/order', body, creds);
+    await api('POST', `/v1/polymarket/orders/${p.id}/result`, { success: !!answer.success, order_id: answer.orderID, status: answer.status, error: answer.errorMsg || answer.error || null });
+    if (!answer.success) throw new Error(`Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}`);
+    say(msgId, `Sent: ${answer.status === 'matched' ? 'filled' : answer.status === 'live' ? 'resting on the book' : answer.status}.`, 'ok');
+    return answer;
+  }
+
   async function go() {
     const btn = $('o-go');
     btn.disabled = true;
     try {
       const p = pm.prepared;
       if (!p) throw new Error('Check the order first.');
-      const geo = await fetch(pm.config.geoblock_url).then(r => r.json()).catch(() => null);
-      if (geo?.blocked) throw new Error(`Polymarket doesn't accept orders from where you're connecting (${geo.country || 'your country'}).`);
-      const creds = await credentials();
-      say('order-msg', 'Your wallet will show the order to sign…');
-      const body = JSON.parse(JSON.stringify(p.body));
-      body.order.signature = await signOrder(p);
-      body.owner = creds.key;
-      say('order-msg', 'Sending to Polymarket…');
-      const answer = await clob('POST', '/order', body, creds);
-      await api('POST', `/v1/polymarket/orders/${p.id}/result`, { success: !!answer.success, order_id: answer.orderID, status: answer.status, error: answer.errorMsg || answer.error || null });
-      if (!answer.success) throw new Error(`Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}`);
-      say('order-msg', `Sent: ${answer.status === 'matched' ? 'filled' : answer.status === 'live' ? 'resting on the book' : answer.status}.`, 'ok');
+      await sendOrder(p, 'order-msg');
       pm.prepared = null; btn.hidden = true;
       await Promise.all([loadPositions(), loadBook()]);
     } catch (err) {
@@ -304,7 +313,7 @@
   $('w-approve').addEventListener('click', () => walletTransaction('approvals').then(loadWallet).catch(err => say('wallet-msg', err.message, 'bad')));
   $('w-creds').addEventListener('click', () => credentials(true).then(() => say('wallet-msg', 'Connected to Polymarket\'s order book. The credentials are kept in this tab only.', 'ok')).catch(err => say('wallet-msg', err.message, 'bad')));
   $('w-fund').addEventListener('click', fund);
-  Object.assign(pm, { signTyped, openMarket, showForm, prepare, sendPrepared });
+  Object.assign(pm, { signTyped, openMarket, showForm, prepare, sendPrepared, sendOrder, loadPositions });
   RB.state.pm = pm;
   init();
 })();

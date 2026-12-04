@@ -216,10 +216,25 @@ router.put('/v1/admin/meme-stream', change, async (req, res) => {
   res.json({ settings: ms.get() });
 });
 
+/* ── Wallet rankings in the busiest DEX pools (services/dexRankings.js): a switch and its read budget ── */
+
+router.get('/v1/admin/dex-rankings', admin, async (_req, res) => {
+  await settings.reload();
+  const dr = require('../services/dexRankings');
+  res.json({ settings: dr.get(), defaults: dr.DEFAULTS, limits: dr.LIMITS, rules: dr.RULES, health: dr.health() });
+});
+router.put('/v1/admin/dex-rankings', change, async (req, res) => {
+  const reason = reasonOf(req);
+  const dr = require('../services/dexRankings');
+  const value = { ...(settings.get(dr.SETTINGS_KEY) || {}), ...dr.check(req.body || {}) };
+  await settings.set(dr.SETTINGS_KEY, value, { wallet: who(req), action: 'dex_rankings', reason });
+  res.json({ settings: dr.get() });
+});
+
 /* ── AI forecasts: switches and numbers (forecasts/settings.js), and a run on demand (it spends AI usage) ── */
 
 const fsettings = require('../forecasts/settings');
-router.get('/v1/admin/forecasts', admin, async (_req, res) => { await settings.reload(); res.json({ settings: fsettings.get(), defaults: fsettings.DEFAULTS, track_record: await require('../forecasts/polymarket').trackRecord(), auto: await require('../polymarket/auto').adminSummary(), memes: await require('../memes/signals').trackRecord(), hyperliquid: await require('../hyperliquid/entries').trackRecord() }); });
+router.get('/v1/admin/forecasts', admin, async (_req, res) => { await settings.reload(); res.json({ settings: fsettings.get(), defaults: fsettings.DEFAULTS, track_record: await require('../forecasts/polymarket').trackRecord(), auto: await require('../polymarket/auto').adminSummary(), copy: await require('../polymarket/copy').adminSummary(), memes: await require('../memes/signals').trackRecord(), hyperliquid: await require('../hyperliquid/entries').trackRecord() }); });
 router.put('/v1/admin/forecasts', change, async (req, res) => {
   const reason = reasonOf(req);
   const value = req.body?.default ? null : { ...(settings.get('forecasts') || {}), ...fsettings.check(req.body || {}) };

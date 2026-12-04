@@ -46,6 +46,8 @@ async function main() {
     require('./services/pumpStream').start().catch(err => logger.warn('pump.fun stream did not start', { error: err.message }));
     job('hl_entries', 5 * 60 * 1000, () => require('./hyperliquid/entries').tick()); // entry rules once an hour, and their scoring (off until switched on)
     job('hl_markets', 5 * 60 * 1000, () => require('./hyperliquid/protect').snapshot()); // Hyperliquid's deep markets, for the open-interest alerts
+    job('dex_rankings', 60 * 1000, () => require('./services/dexRankings').tick()); // wallets ranked in the busiest DEX pools (GeckoTerminal; on unless switched off)
+    job('polymarket_rankings', 30 * 60 * 1000, () => require('./polymarket/rankings').tick()); // RektBull's boards of Polymarket traders, every 6 hours
     job('polymarket_auto', 15 * 60 * 1000, () => require('./polymarket/auto').tick()); // ends automated-trading keys past their stop date
     // DAO votes opening or closing for watched wallets (Safety Pro), hourly.
     job('governance_alerts', 60 * 60 * 1000, () => require('./services/governance').alertTick());
@@ -82,11 +84,14 @@ async function main() {
       await require('./trade/sniper').tick(); // the graduation sniper: checks, exits, and snipes the listener missed (off until SNIPER_ENABLED)
       await require('./trade/memeOrders').tick(); // orders on BNB Chain and Base, through the Meme Router (off until it's deployed)
       await require('./trade/memeBudgets').tick(); // budgets on BNB Chain and Base: snipes, copies and exits (off until the contract's deployed)
+      await require('./trade/dexBudgets').tick(); // copy budgets in DEX pools: copies and exits (off until DEX_BUDGETS_ENABLED)
       await require('./trade/autonomous').tick(); // send and confirm automatic trades
       await require('./yield/auto').tick(); // automatic yield rebalancing (does nothing unless YIELD_AUTO_ENABLED)
       await require('./hyperliquid/copy').tick(); // copy trading: read followed traders, queue their copies (does nothing unless HL_COPY_ENABLED)
       await require('./hyperliquid/auto').tick(); // automatic perps orders (does nothing unless HL_AUTO_ENABLED)
       await require('./aster/auto').tick(); // automatic Aster orders, copies included (does nothing unless ASTER_AUTO_ENABLED)
+      await require('./polymarket/auto').placePending(); // the AI's automatic Polymarket entries the worker planned (only this service holds the key)
+      await require('./polymarket/copy').tick(); // Polymarket traders followed: their trades, alerts and automatic copies (off until POLYMARKET_COPY_ENABLED)
     }), env.tradeTickMs);
     // Referral cash withdrawals: confirm, then send (does nothing until a payout key is set). A job of their own, so a
     // trade tick that fails never holds payouts up (final review, FR-B5).
@@ -96,6 +101,7 @@ async function main() {
     // The graduation sniper hears each checked coin's migration at once (Postgres NOTIFY from the stream's worker).
     require('./trade/sniper').listen().catch(err => logger.warn('sniper: not listening; the trade tick fires migrations instead', { error: err.message }));
     require('./trade/memeBudgets').listen().catch(err => logger.warn('meme budgets: not listening; the trade tick fires copies instead', { error: err.message }));
+    require('./trade/dexBudgets').listen().catch(err => logger.warn('dex budgets: not listening; the trade tick fires copies instead', { error: err.message }));
     logger.info('trade service started');
   }
   if (role === 'checks') {

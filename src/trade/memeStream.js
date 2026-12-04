@@ -81,7 +81,7 @@ function check(input) {
 }
 
 const PLAN_MS = 15_000;
-const LOCK_ID = 727004;
+const LOCK_ID = 727031; // one streamer at a time, held while streaming (each lock's number is its own: test/advisoryLocks.test.js)
 const STATE_KEY = 'meme:stream:state';
 const CALIBRATE_PCT = 30; // a pool's price must agree with DexScreener's within this to be used
 const INSIDER_STEP_PCT = 20; // the 6-hour check's step

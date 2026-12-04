@@ -10,13 +10,22 @@
  * user's limits are kept by RektBull here, not onchain, and the page says so.
  * Revoking cancels the key's open orders; RektBull also stops at once.
  *
- * What it places: only entries, from a researched AI forecast (forecasts/),
- * when the AI's probability beats the price by `auto_edge_pct` points at
- * medium or high confidence: a fill-and-kill buy at no worse than the
- * forecast's price limit, between `auto_min_order_usd` and the user's limits.
- * Positions are held to resolution or sold by the user. The fee, from Safety
- * Pro AI credits, is `auto_fee_pct` of what fills, at least `auto_fee_min_usd`,
- * charged only when an entry fills.
+ * What it places:
+ *   - the AI's entries (unless the user turned them off), from a researched
+ *     forecast (forecasts/), when the AI's probability beats the price by
+ *     `auto_edge_pct` points at medium or high confidence: a fill-and-kill buy
+ *     at no worse than the forecast's price limit, between `auto_min_order_usd`
+ *     and the user's limits. The fee, from Safety Pro AI credits, is
+ *     `auto_fee_pct` of what fills, at least `auto_fee_min_usd`, charged only
+ *     when an entry fills. The worker researches the forecast and writes its
+ *     plan; the trade service places it (queueForecast, placePending), as it
+ *     alone holds the key.
+ *   - copies of a trader the user follows (polymarket/copy.js, the owner's
+ *     widening of 3 December 2026): fill-and-kill buys within the user's price
+ *     limit over the trader's price, and sales of only what copying bought, to
+ *     follow the trader's exits. The money stays in the user's Polymarket
+ *     wallet. No AI-credit fee: the AI builder code is the fee.
+ * Every buy counts against the same per-order and 24-hour limits.
  *
  * Orders are signed by RektBull's key (KMS in production) with the Deposit
  * Wallet as maker and signer, wrapped for the Deposit Wallet and in the session
@@ -106,19 +115,19 @@ function disclosures() {
   return {
     duration: 'Polymarket gives a Session Key a fixed term of 180 days: it can\'t be shorter. RektBull stops placing anything at the earlier date you choose, and you can end the key on Polymarket at any time.',
     can_do: 'The key can place orders on Polymarket\'s order book for your Polymarket wallet. Polymarket doesn\'t let it withdraw your money.',
-    limits: 'Your per-order and daily limits, your stop date and the markets are enforced by RektBull\'s servers, not onchain: Polymarket has no such limits for Session Keys.',
-    what_it_does: `Only buys, from a researched AI forecast at medium or high confidence that beats the price by at least ${s.auto_edge_pct} points, as a fill-and-kill order at no worse than the forecast's limit price, at least $${s.auto_min_order_usd}. It never sells: positions are held until the market resolves, or you sell them yourself.`,
-    fee: `Two fees, both only when an automated buy fills: RektBull's AI builder fee of ${require('./builders').pct(require('./builders').ai().takerBps)} of what fills, charged by Polymarket on the fill, and RektBull's automation fee of ${s.auto_fee_pct}% of what fills, at least $${s.auto_fee_min_usd}, from your Safety Pro AI credits. Nothing is charged for an order that doesn't fill. Polymarket's own fee and the profit share on winnings redeemed through RektBull apply as usual.`,
+    limits: 'Your per-order and daily limits, your stop date, the markets and the traders copied are enforced by RektBull\'s servers, not onchain: Polymarket has no such limits for Session Keys.',
+    what_it_does: `Two things, each only if you turn it on. The AI's entries: buys from a researched AI forecast at medium or high confidence that beats the price by at least ${s.auto_edge_pct} points, as a fill-and-kill order at no worse than the forecast's limit price, at least $${s.auto_min_order_usd}; they're never sold for you. Copies of traders you follow: a fill-and-kill buy when the trader buys, at no more than their price plus your limit, and, if you choose, a fill-and-kill sale of what copying bought when the trader sells, at no less than their price minus your limit. It never sells anything else you hold, and the money from a sale stays in your Polymarket wallet.`,
+    fee: `RektBull's AI builder fee of ${require('./builders').pct(require('./builders').ai().takerBps)} of what fills, on every automated order (the AI's entries and copies, buys and sales), charged by Polymarket on the fill. The AI's entries also carry RektBull's automation fee of ${s.auto_fee_pct}% of what fills, at least $${s.auto_fee_min_usd}, from your Safety Pro AI credits; copies don't. Nothing is charged for an order that doesn't fill. Polymarket's own fee and the profit share on winnings redeemed through RektBull apply as usual.`,
     revoking: 'Ending the key stops RektBull at once, and Polymarket cancels any open orders it placed (this can take a few minutes).',
     servers: 'Automated orders are sent from RektBull\'s servers, not your browser, so RektBull checks your country when you turn this on and each time you come back, and stops if you\'re in a place where Polymarket isn\'t offered.',
     most_you_can_lose: 'What\'s in your Polymarket wallet. Keep there only what you are willing to let it trade.',
-    not_advice: 'The AI can be wrong. Check its public track record before turning this on. Not financial advice.',
+    not_advice: 'The AI can be wrong, and so can the traders you copy: past results don\'t predict future ones. Check the AI\'s public track record, and a trader\'s, before turning this on. Not financial advice.',
   };
 }
 
 const present = r => r && ({
   id: r.id, status: r.status, wallet: r.wallet, session_signer: r.session_signer, stop_at: r.stop_at, valid_until: new Date(Number(r.valid_until) * 1000).toISOString(),
-  max_order_usd: Number(r.max_order_usd), max_day_usd: Number(r.max_day_usd), country: r.country, created_at: r.created_at, ended_at: r.ended_at,
+  max_order_usd: Number(r.max_order_usd), max_day_usd: Number(r.max_day_usd), ai_entries: r.ai_entries !== false, country: r.country, created_at: r.created_at, ended_at: r.ended_at,
 });
 
 async function current(accountId) {
@@ -150,12 +159,13 @@ async function start(account, input, { country }) {
   if (!(maxOrder >= s.auto_min_order_usd && maxOrder <= 100000)) no(`max_order_usd must be $${s.auto_min_order_usd} to $100,000.`, 400, 'bad_request');
   if (!(maxDay >= maxOrder && maxDay <= 1000000)) no('max_day_usd must be at least max_order_usd.', 400, 'bad_request');
   if (!(Number.isInteger(days) && days >= 1 && days <= MAX_STOP_DAYS)) no(`stop_days must be 1 to ${MAX_STOP_DAYS}.`, 400, 'bad_request');
+  const aiEntries = input.ai_entries !== false; // off: the key is used for copying only
   const t = await wallets.prepare(account, 'session_authorize', { session_signer: env.polymarketSessionAddress, wallet_type: 'deposit' });
   await db.query(`UPDATE polymarket_sessions SET status = 'ended', ended_at = now() WHERE account_id = $1 AND status = 'pending'`, [account.id]);
   const id = crypto.randomUUID();
-  await db.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at)
-    VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now())`,
-  [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country]);
+  await db.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at, ai_entries)
+    VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now(), $12)`,
+  [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country, aiEntries]);
   return { session_id: id, ...t, disclosures: disclosures() };
 }
 
@@ -164,6 +174,13 @@ async function batchSettled(b) {
   if (b.kind === 'session_authorize') {
     await db.query(`UPDATE polymarket_sessions SET status = $2, ended_at = CASE WHEN $2 = 'failed' THEN now() END WHERE batch_id = $1 AND status = 'pending'`, [b.id, b.status === 'confirmed' ? 'active' : 'failed']);
   }
+}
+
+/** Whether the key places the AI's entries (copies are set per trader). Turning them off is never blocked. */
+async function setAiEntries(account, on) {
+  const { rows: [r] } = await db.query(`UPDATE polymarket_sessions SET ai_entries = $2 WHERE account_id = $1 AND status IN ('pending', 'active') RETURNING *`, [account.id, !!on]);
+  if (!r) no('There\'s no automatic trading to change: turn it on first.', 404, 'not_found');
+  return present(r);
 }
 
 /** Stops RektBull at once; returns the revocation for the user's key to sign, so Polymarket ends the key too. */
@@ -178,9 +195,38 @@ async function stop(account) {
 
 const feeFor = (filledUsd, s = fsettings()) => Math.round(Math.max(s.auto_fee_min_usd, filledUsd * s.auto_fee_pct / 100) * 100) / 100;
 
+/** What the key bought in the last 24 hours: the AI's entries and copied buys alike (sales don't count). */
 async function usedToday(sessionId) {
-  const { rows: [r] } = await db.query(`SELECT COALESCE(SUM(COALESCE(filled_usd, 0)), 0) AS u FROM polymarket_auto_orders WHERE session_id = $1 AND created_at > now() - interval '24 hours'`, [sessionId]);
+  // An order still 'sending' (or left so by a restart) counts at its full amount: the limit errs on the side of stopping.
+  const { rows: [r] } = await db.query(`SELECT
+      (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status = 'sending' THEN amount_usd END, 0)), 0) FROM polymarket_auto_orders WHERE session_id = $1 AND created_at > now() - interval '24 hours')
+    + (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status = 'sending' THEN amount_usd END, 0)), 0) FROM polymarket_copy_orders WHERE session_id = $1 AND side = 'BUY' AND created_at > now() - interval '24 hours') AS u`, [sessionId]);
   return Number(r.u);
+}
+
+/** Can this session sell to follow a trader's exit? A reason, or null. No region check: selling is never blocked. */
+async function exitBlockedReason(sess) {
+  if (sess.status !== 'active') return 'the key isn\'t active';
+  if (new Date(sess.stop_at) <= new Date()) return 'past the user\'s stop date';
+  if (Number(sess.valid_until) * 1000 <= Date.now() + 3600000) return 'Polymarket\'s 180 days are nearly up';
+  return null;
+}
+
+/**
+ * Signs `built` (an order orders.build made for the session's Deposit Wallet) with RektBull's key, wrapped for the
+ * wallet and in the session envelope, and posts it with the key's own CLOB credentials. `onHash` gets the order's hash
+ * first, to be kept before it's sent: its fills are matched to the account by it (polymarket/fills.js).
+ * Returns Polymarket's answer: { success, orderID, status, makingAmount, takingAmount, errorMsg }.
+ */
+async function sendAsSession(built, onHash) {
+  const signer = await sessionSigner();
+  const td = built.typed_data;
+  const { EIP712Domain, ...types } = td.types;
+  await onHash(ethers.TypedDataEncoder.hash(td.domain, { Order: orders.TYPES.Order }, built.order));
+  const inner = await signer.signTypedData(td.domain, types, td.message);
+  const signature = ethers.hexlify(orders.sessionEnvelope(env.polymarketSessionAddress, orders.wrapDepositWalletSignature(td, inner)));
+  const c = await clobCredentials();
+  return postOrder({ ...built.body, owner: c.key, order: { ...built.body.order, signature } });
 }
 
 /** Can this session trade right now? A reason, or null. */
@@ -224,17 +270,8 @@ async function place(sess, forecast, plan) {
       walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) > plan.priceLimit) return finish('refused', { error: `The price is now ${built.summary.price}, past the forecast's limit of ${plan.priceLimit}: the edge is gone. Nothing was sent.` });
-    // RektBull's key signs the Deposit Wallet's order; wrapped for the wallet, then in the session envelope.
-    const signer = await sessionSigner();
-    const td = built.typed_data;
-    const { EIP712Domain, ...types } = td.types;
-    // The order's hash, kept before it's sent: its fills are matched to this account by it (polymarket/fills.js).
-    await db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, ethers.TypedDataEncoder.hash(td.domain, { Order: orders.TYPES.Order }, built.order)]);
-    const inner = await signer.signTypedData(td.domain, types, td.message);
-    const signature = ethers.hexlify(orders.sessionEnvelope(env.polymarketSessionAddress, orders.wrapDepositWalletSignature(td, inner)));
-    const c = await clobCredentials();
-    const body = { ...built.body, owner: c.key, order: { ...built.body.order, signature } };
-    const answer = await postOrder(body);
+    // RektBull's key signs the Deposit Wallet's order; its hash is kept before it's sent.
+    const answer = await sendAsSession(built, hash => db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]));
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // makingAmount: the pUSD paid for a BUY (six decimals), when Polymarket matched any of it.
     const filledUsd = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
@@ -248,14 +285,38 @@ async function place(sess, forecast, plan) {
   }
 }
 
-/** For a researched forecast: an automated entry for every active session that may trade. */
+/** For a researched forecast: an automated entry for every active session that takes the AI's entries. */
 async function fromForecast(forecast, plan) {
   if (whyOff() || !fsettings().polymarket_auto) return 0;
-  const { rows } = await db.query(`SELECT * FROM polymarket_sessions WHERE status = 'active'`);
+  const { rows } = await db.query(`SELECT * FROM polymarket_sessions WHERE status = 'active' AND ai_entries`);
   let filled = 0;
   for (const sess of rows) {
     const r = await place(sess, forecast, plan).catch(err => { logger.error('automated Polymarket entry failed', { error: err.message }); return null; });
     if (r?.status === 'filled') filled++;
+  }
+  return filled;
+}
+
+/**
+ * The worker's side: a researched forecast's plan, written for the trade service to place (only it holds the key).
+ * A plan not placed within the hour is dropped: the price it was made for is gone.
+ */
+async function queueForecast(forecast, plan) {
+  if (whyOff() || !fsettings().polymarket_auto) return 0;
+  await db.query('UPDATE ai_forecasts SET auto_plan = $2 WHERE id = $1 AND auto_plan IS NULL', [forecast.id, JSON.stringify(plan)]);
+  return 1;
+}
+
+/** The trade service's side: places each queued plan once (claimed first, so two passes never place it twice). */
+async function placePending() {
+  if (whyOff()) return 0;
+  const { rows } = await db.query(`UPDATE ai_forecasts SET auto_done_at = now()
+    WHERE id IN (SELECT id FROM ai_forecasts WHERE auto_plan IS NOT NULL AND auto_done_at IS NULL ORDER BY created_at LIMIT 5)
+    RETURNING *, created_at > now() - interval '1 hour' AS fresh`);
+  let filled = 0;
+  for (const f of rows) {
+    if (!f.fresh) continue;
+    filled += await fromForecast(f, f.auto_plan).catch(err => { logger.error('automated Polymarket entries failed', { forecast: f.id, error: err.message }); return 0; });
   }
   return filled;
 }
@@ -276,6 +337,6 @@ async function adminSummary() {
 function publicConfig() { return { enabled: !whyOff(), session_signer: env.polymarketSessionAddress || null }; }
 
 module.exports = {
-  AutoRefused, disclosures, overview, start, stop, batchSettled, place, fromForecast, tick, publicConfig, adminSummary, feeFor, blockedReason,
-  setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
+  feeFor, blockedReason, exitBlockedReason, usedToday, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

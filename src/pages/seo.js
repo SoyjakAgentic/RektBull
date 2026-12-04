@@ -35,13 +35,14 @@ const PAGES = {
   '/developers': ['Crypto Safety API and MCP Server for Agents | RektBull', 'Give your app or AI agent RektBull\'s checks: a remote MCP server, a REST API with every fact sourced, and pay-per-call with x402 in USDC.'],
   '/about': ['About RektBull: How the Checks Work and Our Sources', 'Who runs RektBull, how each check works, every data source it uses, how the weekly digest is written and reviewed, and what RektBull never does.'],
   '/privacy': ['Privacy Policy | RektBull', 'What RektBull collects, why, how long it keeps it, who else sees it, and how to download or delete your data. RektBull never holds your keys.'],
+  '/terms': ['Terms of Use | RektBull', 'The terms for using RektBull: your wallet signs everything, checks carry no guarantee, you pay only for work delivered, and automatic trading has limits.'],
 };
 
 /** Short names for breadcrumbs and llms.txt. */
 const NAMES = {
   '/': 'Home', '/safety': 'Safety', '/extension': 'Extension', '/discover': 'Discover', '/agents': 'AI agents', '/markets': 'Markets',
   '/opportunities': 'Opportunities', '/portfolio': 'Portfolio', '/research': 'Research', '/find': 'Find money', '/governance': 'Governance',
-  '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy',
+  '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy', '/terms': 'Terms of use',
 };
 /** Pages that sit under another in the menu, for breadcrumbs. */
 const PARENT = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/predictions': '/trade' };
@@ -305,6 +306,7 @@ function llms(base, digests = []) {
     '## About',
     line('/about'),
     line('/privacy'),
+    line('/terms'),
     '',
   ].join('\n');
 }

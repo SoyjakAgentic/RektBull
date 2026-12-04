@@ -1,0 +1,13 @@
+# Updates to the GitHub Actions the workflows use (pinned to commits): only releases at least 14 days old, weekly.
+# Dependencies themselves are updated by hand, with the same two-week rule (docs/SECURITY_SCANNING.md).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ['*']

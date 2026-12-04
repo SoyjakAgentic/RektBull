@@ -1,0 +1,34 @@
+# gitleaks (the CI "secrets" job): the default rules, minus what was reviewed as public on 3 December 2026.
+# RektBull never keeps a key, seed phrase, xprv or API key in the repo (CLAUDE.md); keys live in KMS and the
+# environment's secret settings. Add an exception here only for something public, with the reason.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Blockchain addresses are public (the generic-api-key rule mistakes them for keys)"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  # EVM addresses: 20 bytes. A private key is 32 bytes (64 hex digits), so it never matches.
+  '''^0x[0-9a-fA-F]{40}$''',
+  # Solana addresses and signatures' accounts: 32 bytes in base58 (32-44 characters). A Solana secret key is
+  # 64 bytes (87-88 characters), so it never matches.
+  '''^[1-9A-HJ-NP-Za-km-z]{32,44}$''',
+]
+
+[[allowlists]]
+description = "Made-up values in tests"
+targetRules = ["generic-api-key"]
+paths = ['''^test/''']
+regexTarget = "secret"
+regexes = [
+  '''^s3cret-valu''',      # test/originLock.test.js: a wrong origin secret
+  '''^0123456789abcdef''', # test/seo*.test.js: an IndexNow key
+]
+
+[[allowlists]]
+description = "Environment variable names in the docs, not values"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/''', '''\.md$''']
+regexTarget = "secret"
+regexes = ['''^[A-Z][A-Z0-9_]+$''']

@@ -74,9 +74,11 @@ async function context(assetId, marketSlug) {
 }
 
 /**
- * Prepares one order for the account's wallet to sign. `source` is 'user', or 'rule' for a proposal being signed.
+ * Prepares one order for the account's wallet to sign. `source` is 'user', 'rule' for a proposal being signed, or
+ * 'copy' for a one-tap copy of a followed trader's trade (polymarket/copy.js), which brings its price bound:
+ * `maxPrice` for a buy, `minPrice` for a sale.
  */
-async function prepare(account, input = {}, { source = 'user', ruleId = null } = {}) {
+async function prepare(account, input = {}, { source = 'user', ruleId = null, copySignalId = null, maxPrice = null, minPrice = null } = {}) {
   const why = unavailable();
   if (why) throw Object.assign(new OrderRefused(why, 'not_available'), { status: 503 });
   if (!/^[0-9]{1,80}$/.test(String(input.asset_id || ''))) throw new OrderRefused('asset_id must be the outcome\'s numeric id');
@@ -91,14 +93,16 @@ async function prepare(account, input = {}, { source = 'user', ruleId = null } =
     walletType: w.wallet_type, wallet: w.wallet, signer: w.signer,
   });
   if (proposal && Number(built.summary.price) > Number(proposal.price_limit)) throw new OrderRefused(`That would pay up to ${built.summary.price}, more than the proposal's limit of ${Number(proposal.price_limit)}: the AI's edge would be gone. Use a limit price at or under it.`, 'past_proposal_limit');
+  if (maxPrice !== null && Number(built.summary.price) > maxPrice) throw new OrderRefused(`That would pay up to ${built.summary.price}, more than your copy limit of ${Math.round(maxPrice * 1000) / 1000} (the trader's price plus your limit): not chased. Use a smaller amount, or a limit order.`, 'past_copy_limit');
+  if (minPrice !== null && Number(built.summary.price) < minPrice) throw new OrderRefused(`That would sell down to ${built.summary.price}, under your copy limit of ${Math.round(minPrice * 1000) / 1000} (the trader's price minus your limit). Sell fewer shares, or use a limit order.`, 'past_copy_limit');
   const orderHash = ethers.TypedDataEncoder.hash({ name: 'Polymarket CTF Exchange', ...exchangeFor(book), chainId: CHAIN_ID }, { Order: orders.TYPES.Order }, built.order);
   const id = crypto.randomUUID();
   const s = built.summary;
   const prepared = { typed_data: built.typed_data, signature_suffix: built.signature_suffix, body: built.body, summary: s };
   await db.query(
-    `INSERT INTO polymarket_orders (id, account_id, wallet, signer, wallet_type, asset_id, condition_id, market_slug, title, outcome, side, order_type, price, shares, notional_usd, builder, order_hash, source, rule_id, prepared)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
-    [id, account.id, lower(w.wallet), lower(w.signer), w.wallet_type, String(input.asset_id), market.condition_id, market.slug, market.question, outcome.name, s.side, s.order_type, s.price, s.shares, s.notional_usd, b.code, orderHash, source, ruleId, JSON.stringify(prepared)],
+    `INSERT INTO polymarket_orders (id, account_id, wallet, signer, wallet_type, asset_id, condition_id, market_slug, title, outcome, side, order_type, price, shares, notional_usd, builder, order_hash, source, rule_id, prepared, copy_signal_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+    [id, account.id, lower(w.wallet), lower(w.signer), w.wallet_type, String(input.asset_id), market.condition_id, market.slug, market.question, outcome.name, s.side, s.order_type, s.price, s.shares, s.notional_usd, b.code, orderHash, source, ruleId, JSON.stringify(prepared), copySignalId],
   );
   return {
     id, wallet: w.wallet, signer: w.signer, wallet_type: w.wallet_type, market: { slug: market.slug, question: market.question, outcome: outcome.name },

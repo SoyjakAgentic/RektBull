@@ -1,0 +1,142 @@
+# RektBull's own Semgrep rules: CLAUDE.md's rules, checked on every push (scripts/semgrep.sh, the CI "semgrep" job).
+# Each rule names the CLAUDE.md rule it checks. A reviewed exception is a `// nosemgrep: <rule id>` comment on the line,
+# with the reason next to it.
+rules:
+  - id: rektbull-claude-only-in-ai-module
+    message: >-
+      Claude is called only from src/ai/claude.js (CLAUDE.md: "The Claude model is a setting ... called only from
+      src/ai/claude.js"), which records each call's cost and reads the model from the settings.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/, /public/]
+      exclude: [/src/ai/claude.js]
+    pattern-either:
+      - pattern: require('@anthropic-ai/sdk')
+      - pattern-regex: api\.anthropic\.com
+
+  - id: rektbull-kms-only-in-signers
+    message: >-
+      Google Cloud KMS is reached only through src/trade/kmsSigner.js and src/trade/solanaExecutor.js (CLAUDE.md:
+      RektBull's own keys live in KMS, used only by the services named for each key).
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+      exclude: [/src/trade/kmsSigner.js, /src/trade/solanaExecutor.js]
+    pattern-either:
+      - pattern: require('@google-cloud/kms')
+      - pattern: $C.asymmetricSign(...)
+
+  - id: rektbull-no-local-private-key
+    message: >-
+      A key held in the server's memory is only ever a DEV_* test key, refused in production first (CLAUDE.md: never
+      hold user keys; RektBull's own keys live in KMS). Production keys sign through KMS.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+    patterns:
+      - pattern-either:
+          - pattern: new ethers.Wallet(...)
+          - pattern: new Wallet(...)
+          - pattern: $W.fromPhrase(...)
+          - pattern: Keypair.fromSecretKey(...)
+          - pattern: $X.fromSeed($X.seedOf(...))
+          - pattern: fromSeed(seedOf(...))
+      - pattern-not-inside: |
+          if (env.nodeEnv === 'production') $STOP;
+          ...
+      - pattern-not-inside: |
+          if (<... env.nodeEnv !== 'production' ...>) $BODY;
+
+  - id: rektbull-no-card-processor
+    message: Crypto payments only (CLAUDE.md). No card processors.
+    severity: ERROR
+    languages: [javascript]
+    pattern-either:
+      - pattern: require('stripe')
+      - pattern: require('@stripe/stripe-js')
+      - pattern: require('braintree')
+      - pattern: require('@paypal/checkout-server-sdk')
+
+  - id: rektbull-no-eval
+    message: No code built from strings (eval, new Function) in the app or the pages.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/, /public/, /extension/, /snap/src/]
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: rektbull-request-into-sql
+    message: >-
+      A request's value reaches a query's SQL text. Pass it as a parameter ($1, $2, ...) instead.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.body
+          - pattern: $REQ.query
+          - pattern: $REQ.params
+          - pattern: $REQ.headers
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SQL, ...)
+              - pattern: $DB.query($SQL)
+          - focus-metavariable: $SQL
+
+  - id: rektbull-request-into-command-or-path
+    message: >-
+      A request's value reaches a shell command or a file path. Map it through a fixed list instead.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.body
+          - pattern: $REQ.query
+          - pattern: $REQ.params
+    pattern-sanitizers:
+      # Looked up in a fixed table (FONTS[req.params.file]): only the table's own values come out.
+      - patterns:
+          - pattern: $TABLE[$KEY]
+          - metavariable-regex:
+              metavariable: $TABLE
+              regex: ^[A-Z][A-Z0-9_]*$
+    pattern-sinks:
+      - pattern-either:
+          - pattern: require('child_process').$F(...)
+          - pattern: $CP.exec(...)
+          - pattern: $CP.execSync(...)
+          - pattern: $CP.spawn(...)
+          - pattern: fs.$F($PATH, ...)
+          - pattern: $RES.sendFile($PATH, ...)
+
+  - id: rektbull-request-into-redirect
+    message: >-
+      A request's value decides where a redirect goes (an open redirect, useful for phishing). Redirect only to a
+      fixed address or a checked one.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.body
+          - pattern: $REQ.query
+          - pattern: $REQ.params
+    pattern-sanitizers:
+      # A sponsored link's click (src/services/sponsored.js, follow): the request gives only a numeric id; the address
+      # is the https link an admin stored for it, re-checked against GoPlus's phishing list before each redirect.
+      - pattern: sponsored.follow(...)
+    pattern-sinks:
+      - pattern: $RES.redirect(...)

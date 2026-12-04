@@ -166,6 +166,9 @@ const env = {
   memeBudgetsExecutor: (process.env.MEME_BUDGETS_EXECUTOR || '').trim().toLowerCase(),
   // RektBullDexBudgets (docs/BUDGET_ORDERS.md, "DEX pools"): JSON, chain to contract ({"base":"0x…","ethereum":"0x…"}).
   // Off until the contract is audited and deployed. Its executor is the meme budgets' (MEME_BUDGETS_EXECUTOR).
+  // Copy budgets in DEX pools (src/trade/dexBudgets.js) are on only with DEX_BUDGETS_ENABLED=true, and need the checks
+  // service's key (DEX_BUDGETS_CHECKER) as well.
+  dexBudgetsEnabled: process.env.DEX_BUDGETS_ENABLED === 'true',
   dexBudgets: (() => { try { return JSON.parse(process.env.DEX_BUDGETS || '{}'); } catch { return {}; } })(),
   kmsMemeBudgetExecutorKeyVersion: process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION || '',
   sniperMinPoolUsd: Number(process.env.SNIPER_MIN_POOL_USD || 3000), // a graduated coin's pool, in dollars of its quote asset, at least
@@ -322,6 +325,14 @@ const env = {
   kmsPolymarketSessionKeyVersion: process.env.KMS_POLYMARKET_SESSION_KEY_VERSION || '',
   devPolymarketSessionKey: process.env.DEV_POLYMARKET_SESSION_KEY || '',
   polymarketAutoEnabled: process.env.POLYMARKET_AUTO_ENABLED === 'true',
+  // Copy trading on Polymarket (src/polymarket/copy.js): followed traders' trades, read from Polymarket's Data API by the
+  // trade service. POLYMARKET_COPY_ENABLED turns on following (and one-tap copies); automatic copies also need automatic
+  // trading above. At most POLYMARKET_COPY_MAX_LEADERS traders are read, each every POLYMARKET_COPY_POLL_MS; a trade older
+  // than POLYMARKET_COPY_MAX_AGE_S when it's read isn't copied automatically.
+  polymarketCopyEnabled: process.env.POLYMARKET_COPY_ENABLED === 'true',
+  polymarketCopyPollMs: Math.max(5000, int(process.env.POLYMARKET_COPY_POLL_MS, 15000)),
+  polymarketCopyMaxLeaders: Math.max(1, int(process.env.POLYMARKET_COPY_MAX_LEADERS, 200)),
+  polymarketCopyMaxAgeS: Math.max(30, int(process.env.POLYMARKET_COPY_MAX_AGE_S, 300)),
 
   // Payments: x402 (pay per call in USDC on Base)
   x402PayTo: (process.env.X402_PAY_TO || '').toLowerCase(),

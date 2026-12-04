@@ -1,0 +1,315 @@
+/**
+ * Copy trading on Polymarket (polymarket/copy.js): following a trader, their trades read into signals, alerts,
+ * one-tap copies the user's wallet signs (with their price bounds), automatic copies through RektBull's Session Key
+ * (buys within the key's limits and the price limit, sales of only what copying bought, in proportion, never stopped
+ * by the region), the AI builder code on automatic copies, fills matched to the account by the order's hash, and the
+ * AI's entries planned by the worker and placed by the trade service. Polymarket is a stand-in; keys are made at run
+ * time. The database parts need TEST_DATABASE_URL.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const { ethers } = require('ethers');
+
+const sessionKey = ethers.Wallet.createRandom();
+const DB = process.env.TEST_DATABASE_URL;
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '',
+  POLYMARKET_ENABLED: 'true', POLYMARKET_AUTO_ENABLED: 'true', POLYMARKET_COPY_ENABLED: 'true', POLYMARKET_SESSION_ADDRESS: sessionKey.address,
+  POLYMARKET_BUILDER_CODE: '0x' + 'aa'.repeat(32), POLYMARKET_AI_BUILDER_CODE: '0x' + 'bb'.repeat(32),
+  POLYMARKET_BUILDER_API_KEY: 'k', POLYMARKET_BUILDER_API_SECRET: 'c2VjcmV0', POLYMARKET_BUILDER_API_PASSPHRASE: 'p',
+});
+
+const copy = require('../src/polymarket/copy');
+const auto = require('../src/polymarket/auto');
+const pm = require('../src/providers/polymarket');
+const desk = require('../src/polymarket/desk');
+const markets = require('../src/polymarket/markets');
+const settings = require('../src/admin/settings');
+
+const ASSET = '94559586571241563470235664821564670251180951772614764383113614156422396181162';
+const LEADER = '0x' + '1e'.repeat(20);
+
+test('a trader is followed by their wallet, or a polymarket.com profile link with it; a username alone is refused', () => {
+  assert.equal(copy.leaderFrom(LEADER.toUpperCase().replace('0X', '0x')), LEADER);
+  assert.equal(copy.leaderFrom(`https://polymarket.com/profile/${LEADER}`), LEADER);
+  assert.equal(copy.leaderFrom(`https://polymarket.com/profile/${LEADER}?tab=activity`), LEADER);
+  assert.throws(() => copy.leaderFrom('@somebody'), /username alone/);
+  assert.throws(() => copy.leaderFrom('0x1234'), /40 hex/);
+});
+
+test('one transaction\'s fills in one outcome and side are one signal, at their average price', () => {
+  const t = (tx, side, size, price, ts = 100, token = ASSET) => ({ transaction_hash: tx, side, size, price, timestamp: ts, token_id: token, slug: 'alpha', outcome: 'Yes', title: 'Alpha?' });
+  const g = copy.groupTrades([t('0xA', 'BUY', 100, 0.5), t('0xA', 'BUY', 100, 0.6, 101), t('0xA', 'SELL', 10, 0.55), t('0xB', 'BUY', 5, 0.4, 200), t('0xC', 'BUY', 0, 0.4)]);
+  assert.equal(g.length, 3, 'the empty fill is dropped');
+  const a = g.find(x => x.tx_hash === '0xa' && x.side === 'BUY');
+  assert.equal(a.shares, 200); assert.equal(a.usd, 110); assert.equal(a.price, 0.55); assert.equal(a.traded_at, 101);
+  assert.equal(g[0].tx_hash, '0xb', 'newest first');
+});
+
+test('a trader\'s standing is their own row, whether the board answers with a list, one row, or nothing', async () => {
+  const get = pm.http.get;
+  const who = n => '0x' + String(n).repeat(40);
+  const answers = {
+    [who(1)]: { data: [{ user_id: who(1).toUpperCase().replace('0X', '0x'), user_name: 'Listed', pnl: 5 }] },
+    [who(2)]: { data: { user_id: who(2), user_name: 'Wrapped', pnl: 6 } },
+    [who(3)]: { user_id: who(3), user_name: 'Bare', pnl: 7 },
+    [who(4)]: { data: [{ user_id: who(9), user_name: 'Somebody else' }] },
+    [who(5)]: { data: [] },
+  };
+  pm.http.get = async (url, { params }) => ({ status: 200, data: answers[params.user] });
+  try {
+    assert.equal((await pm.standing(who(1), 'week')).user_name, 'Listed');
+    assert.equal((await pm.standing(who(2), 'week')).user_name, 'Wrapped');
+    assert.equal((await pm.standing(who(3), 'week')).user_name, 'Bare');
+    assert.equal(await pm.standing(who(4), 'week'), null, 'never another trader\'s row');
+    assert.equal(await pm.standing(who(5), 'week'), null);
+  } finally {
+    pm.http.get = get;
+  }
+});
+
+test('the disclosures: who keeps the rules, the fee, the most you can lose, and that traders aren\'t vetted', () => {
+  const s = copy.status();
+  assert.match(s.enforced_by_rektbull, /not onchain/);
+  assert.match(s.automatic, /what copying bought for that trader only/);
+  assert.match(s.automatic, /stays in your Polymarket wallet/);
+  assert.match(s.fee, /AI builder fee: 1% of what fills/); assert.match(s.fee, /no AI credits/); assert.match(s.fee, /One-tap copies carry the usual 0\.1%/);
+  assert.match(s.most_you_can_lose, /Polymarket wallet/);
+  assert.match(s.not_advice, /doesn't vet traders/);
+  assert.match(s.doesnt_copy, /isn't chased/);
+});
+
+test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  t.after(() => db.getPool().end());
+  settings.reset();
+  auto.setSignerForTests(sessionKey);
+
+  const owner = ethers.Wallet.createRandom();
+  const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING *', [owner.address.toLowerCase()]);
+  const WALLET = require('../src/polymarket/wallets').depositWalletAddress(owner.address);
+  const later = new Date(Date.now() + 30 * 86400000);
+  const newSession = async (over = {}) => (await db.query(
+    `INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, status, country, ai_entries)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11) RETURNING *`,
+    [crypto.randomUUID(), acct.id, acct.wallet, WALLET.toLowerCase(), sessionKey.address.toLowerCase(), Math.floor(Date.now() / 1000) + 170 * 86400, later,
+      over.max_order_usd ?? 40, over.max_day_usd ?? 70, over.country ?? 'MX', over.ai_entries ?? false])).rows[0];
+
+  // Stand-in Polymarket: the trader's trades, positions, the book and market, RektBull's key's credentials, the order.
+  let leaderTrades = [];
+  const positions = new Map(); // wallet -> size of ASSET
+  const real = { trades: pm.trades, context: desk.context, positionsFor: markets.positionsFor, book: pm.book, market: pm.market };
+  t.after(() => { Object.assign(pm, { trades: real.trades, book: real.book, market: real.market }); desk.context = real.context; markets.positionsFor = real.positionsFor; });
+  pm.trades = async () => ({ trades: leaderTrades, complete: true });
+  markets.positionsFor = async w => ({ positions: positions.has(w.toLowerCase()) ? [{ asset_id: ASSET, size: positions.get(w.toLowerCase()) }] : [], totals: {} });
+  const book = { asset_id: ASSET, position_system: 'ctf', neg_risk: false, tick_size: '0.01', min_order_size: '5', bids: [{ price: 0.5, size: 400 }, { price: 0.45, size: 400 }], asks: [{ price: 0.52, size: 500 }, { price: 0.6, size: 500 }], best_bid: 0.5, best_ask: 0.52 };
+  let endDate = new Date(Date.now() + 10 * 86400000).toISOString();
+  desk.context = async () => ({ book, market: { platform_fee: null, end_date: endDate, accepting_orders: true } });
+  const sent = [];
+  let answer = () => ({ status: 'matched', making: 40e6, taking: 76e6 });
+  pm.http.get = async url => (url.endsWith('/auth/derive-api-key') ? { status: 200, data: { apiKey: 'rk-key', secret: Buffer.from('s3cret').toString('base64'), passphrase: 'pp' } } : { status: 404, data: {} });
+  pm.http.post = async (url, body) => {
+    sent.push(JSON.parse(body));
+    const a = answer(JSON.parse(body));
+    return { status: 200, data: { success: true, orderID: `0xorder${sent.length}`, status: a.status, makingAmount: String(a.making), takingAmount: String(a.taking) } };
+  };
+  const now = () => Math.floor(Date.now() / 1000);
+  let txn = 0;
+  const trade = (side, size, price, ago = 0) => ({ transaction_hash: `0x${(++txn).toString(16).padStart(64, '0')}`, side, size, price, timestamp: now() - ago, token_id: ASSET, slug: 'alpha', event_slug: 'alpha-event', outcome: 'Yes', title: 'Will alpha happen?' });
+
+  let follow;
+  await t.test('following: refused for the user\'s own wallets and for automatic copies without a key; only what comes after counts', async () => {
+    await assert.rejects(copy.follow(acct, { leader: acct.wallet }), /your own wallet/);
+    await assert.rejects(copy.follow(acct, { leader: WALLET }), /your own wallet/);
+    await assert.rejects(copy.follow(acct, { leader: sessionKey.address }), /RektBull's key/);
+    await assert.rejects(copy.follow(acct, { leader: LEADER, automatic: true }), err => err.code === 'no_session');
+    await assert.rejects(copy.follow(acct, { leader: LEADER, order_usd: 2 }), /\$5/);
+    await assert.rejects(copy.follow(acct, { leader: LEADER, max_over_cents: 25 }), /0 to 20/);
+    leaderTrades = [trade('BUY', 100, 0.5, 3600)]; // before the follow: never copied
+    const r = await copy.follow(acct, { leader: LEADER, label: 'Whale', order_usd: 30 });
+    follow = r.follow;
+    assert.equal(follow.automatic, false); assert.equal(follow.max_over_cents, 3); assert.equal(follow.follow_sells, true);
+    await assert.rejects(copy.follow(acct, { leader: LEADER }), err => err.code === 'already_following');
+    await copy.watch(LEADER);
+    const { rows } = await db.query('SELECT * FROM polymarket_copy_signals');
+    assert.equal(rows.length, 0, 'what the trader did before the follow isn\'t read in');
+  });
+
+  await t.test('a new trade is a signal, alerted with a link to copy it; nothing is sent while copies aren\'t automatic', async () => {
+    leaderTrades = [trade('BUY', 60, 0.5), trade('BUY', 40, 0.51), ...leaderTrades];
+    leaderTrades[1].transaction_hash = leaderTrades[0].transaction_hash; // two fills, one transaction
+    assert.equal(await copy.watch(LEADER), 1);
+    const { rows: [a] } = await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'polymarket_copy'`);
+    assert.match(a.title, /Whale bought Yes at 50\.4¢ \(\$50\): Will alpha happen\?/);
+    assert.match(a.detail.link, /^\/predictions\?signal=\d+#copy-card$/);
+    assert.equal(a.detail.automatic, false);
+    const m = require('../src/alerts/format').message(a);
+    assert.equal(m.action, 'Review and copy');
+    assert.equal(await copy.watch(LEADER), 0, 'read again: not counted twice');
+    assert.equal(sent.length, 0);
+  });
+
+  await t.test('a one-tap copy: the user\'s own wallet, the main builder code, never past the trader\'s price plus the limit', async () => {
+    const { rows: [sig] } = await db.query(`SELECT * FROM polymarket_copy_signals WHERE traded_at > $1 ORDER BY id DESC LIMIT 1`, [now() - 600]);
+    pm.book = async () => ({ ...book, asset_id: ASSET, market: '0xcond', bids: book.bids.map(x => ({ price: String(x.price), size: String(x.size) })), asks: book.asks.map(x => ({ price: String(x.price), size: String(x.size) })) });
+    pm.market = async () => ({ id: '1', slug: 'alpha', question: 'Will alpha happen?', conditionId: '0xcond', outcomes: '["Yes","No"]', outcomePrices: '["0.52","0.48"]', clobTokenIds: JSON.stringify([ASSET, '2']), active: true, closed: false, acceptingOrders: true, orderPriceMinTickSize: 0.01, orderMinSize: 5, endDate: endDate });
+    const p = await copy.prepareCopy(acct, sig.id, { amount_usd: 20 });
+    assert.equal(p.body.order.builder, '0x' + 'aa'.repeat(32), 'the main code: the user decides a one-tap copy');
+    assert.equal(p.body.order.maker, WALLET, 'for the user\'s own Polymarket wallet');
+    assert.equal(p.typed_data.primaryType, 'TypedDataSign', 'which the user\'s own key signs (ERC-7739)');
+    assert.equal(p.copy.max_price, 0.534);
+    const { rows: [o] } = await db.query('SELECT * FROM polymarket_orders WHERE id = $1', [p.id]);
+    assert.equal(o.source, 'copy'); assert.equal(Number(o.copy_signal_id), Number(sig.id));
+    // $600 would walk the book up to 60¢: past 50.4¢ + 3¢.
+    await assert.rejects(copy.prepareCopy(acct, sig.id, { amount_usd: 600 }), err => err.code === 'past_copy_limit');
+    // A stranger can't copy from someone else's follows.
+    const { rows: [other] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'b2'.repeat(20)}') RETURNING *`);
+    await assert.rejects(copy.prepareCopy(other, sig.id, {}), err => err.code === 'not_following');
+  });
+
+  let sess;
+  await t.test('automatic copies: on only with an active key; a buy is fill-and-kill, the AI code, within the key\'s limits', async () => {
+    sess = await newSession();
+    const r = await copy.update(acct, follow.id, { automatic: true });
+    assert.equal(r.follow.automatic, true);
+    leaderTrades = [trade('BUY', 200, 0.5), ...leaderTrades];
+    assert.equal(await copy.watch(LEADER), 1);
+    assert.equal(sent.length, 1);
+    const b = sent[0];
+    assert.equal(b.orderType, 'FAK'); assert.equal(b.owner, 'rk-key');
+    assert.equal(b.order.side, 'BUY'); assert.equal(b.order.maker, WALLET); assert.equal(b.order.signer, WALLET); assert.equal(b.order.signatureType, 3);
+    assert.equal(b.order.builder, '0x' + 'bb'.repeat(32), 'automatic copies carry the AI builder code');
+    assert.ok(b.order.signature.endsWith('6492649264926492649264926492649264926492649264926492649264926492'), 'in the session envelope');
+    assert.ok(Number(b.order.makerAmount) <= 30e6, 'the follow\'s $30, under the key\'s $40');
+    const { rows: [o] } = await db.query('SELECT * FROM polymarket_copy_orders');
+    assert.equal(o.status, 'filled'); assert.equal(Number(o.filled_usd), 40); assert.equal(Number(o.filled_shares), 76);
+    assert.ok(o.order_hash, 'the hash kept before sending');
+    // Its fills are this account's, by that hash.
+    const fills = require('../src/polymarket/fills');
+    assert.equal(String(await fills.accountFor({ maker: WALLET.toLowerCase(), takerOrderHash: o.order_hash, tradeType: 'TAKER' })), String(acct.id));
+  });
+
+  await t.test('the 24-hour limit is shared, small trades are skipped, the price isn\'t chased, late trades aren\'t copied', async () => {
+    // $70 a day less $40 filled: $30 left, so the next buy is at most $30, and fills it all.
+    answer = () => ({ status: 'matched', making: 30e6, taking: 48e6 });
+    leaderTrades = [trade('BUY', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    const { rows: [o2] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(Number(o2.amount_usd), 30);
+    leaderTrades = [trade('BUY', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    const { rows: [o3] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o3.status, 'skipped'); assert.match(o3.error, /24-hour limit of \$70 is used up/);
+    await db.query(`UPDATE polymarket_copy_orders SET created_at = now() - interval '2 days'`);
+    assert.equal(await auto.usedToday(sess.id), 0);
+    // An order left 'sending' (the service stopped after posting it) counts at its full amount until it's settled.
+    await db.query(`UPDATE polymarket_copy_orders SET created_at = now(), filled_usd = NULL, status = 'sending' WHERE id = $1`, [o2.id]);
+    assert.equal(await auto.usedToday(sess.id), 30);
+    await db.query(`UPDATE polymarket_copy_orders SET created_at = now() - interval '2 days', filled_usd = 30, status = 'filled' WHERE id = $1`, [o2.id]);
+    const before =(await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n;
+    leaderTrades = [trade('BUY', 10, 0.5), ...leaderTrades]; // $5, under the $20 minimum
+    await copy.watch(LEADER);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n, before, 'not even recorded');
+    leaderTrades = [trade('BUY', 100, 0.45), ...leaderTrades]; // the book's 52¢ is past 45¢ + 3¢
+    await copy.watch(LEADER);
+    const { rows: [o4] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o4.status, 'refused'); assert.match(o4.error, /not chased/);
+    leaderTrades = [trade('BUY', 100, 0.5, 3600), ...leaderTrades]; // read an hour late (indexed late)
+    await db.query(`UPDATE polymarket_copy_leaders SET since = $1`, [now() - 3650]);
+    await db.query(`UPDATE polymarket_copy_follows SET created_at = now() - interval '2 hours'`); // made after the follow
+    await copy.watch(LEADER);
+    const { rows: [o5] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o5.status, 'skipped'); assert.match(o5.error, /too late to copy/);
+    endDate = new Date(Date.now() + 3600000).toISOString();
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    const { rows: [o6] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o6.status, 'refused'); assert.match(o6.error, /closes in 1 hours/);
+    endDate = new Date(Date.now() + 10 * 86400000).toISOString();
+  });
+
+  await t.test('a buy from a blocked country is skipped, but a sale still follows the trader, in proportion, of only what copying bought', async () => {
+    await db.query(`UPDATE polymarket_sessions SET country = 'US' WHERE id = $1`, [sess.id]);
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    const n = sent.length;
+    await copy.watch(LEADER);
+    const { rows: [blocked] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(blocked.status, 'skipped'); assert.match(blocked.error, /isn't offered in US/);
+    assert.equal(sent.length, n);
+    // Copying bought 76 + 48 = 124 shares; the user holds 200 (some bought by hand). The trader sells half of theirs.
+    positions.set(WALLET.toLowerCase(), 200);
+    positions.set(LEADER, 300);
+    answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    const s = sent.at(-1);
+    assert.equal(s.order.side, 'SELL'); assert.equal(s.order.builder, '0x' + 'bb'.repeat(32));
+    assert.equal(Number(s.order.makerAmount), 62e6, 'half of the 124 copying bought, not of the 200 held');
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 62);
+    // The trader sells out: the rest of what copying bought goes too, never the user's own 76.
+    positions.set(LEADER, 0);
+    positions.set(WALLET.toLowerCase(), 138);
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(Number(sent.at(-1).order.makerAmount), 62e6);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 0);
+    // Nothing more copied: the next sale isn't followed.
+    const m = sent.length;
+    leaderTrades = [trade('SELL', 10, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.length, m);
+  });
+
+  await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const n = sent.length;
+    leaderTrades = [trade('SELL', 50, 0.58), ...leaderTrades]; // the bids are 50¢, under 58¢ − 3¢
+    await copy.watch(LEADER);
+    const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o.status, 'refused'); assert.match(o.error, /nothing was sold/);
+    assert.equal(sent.length, n);
+  });
+
+  await t.test('the overview; stopping is never blocked, and an ended key turns automatic copies off', async () => {
+    const o = await copy.overview(acct);
+    assert.equal(o.follows.length, 1); assert.ok(o.signals.length >= 5); assert.ok(o.copies.length >= 5);
+    assert.equal(o.session.status, 'active');
+    await db.query(`UPDATE polymarket_sessions SET status = 'revoked'`);
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    const { rows: [f] } = await db.query('SELECT automatic FROM polymarket_copy_follows WHERE id = $1', [follow.id]);
+    assert.equal(f.automatic, false);
+    const s = await copy.stop(acct, follow.id);
+    assert.equal(s.follow.status, 'stopped');
+  });
+
+  await t.test('the AI\'s entries: the worker plans, the trade service places once; a key used only for copying takes none', async () => {
+    await settings.set('forecasts', { polymarket: true, polymarket_auto: true }, { wallet: '0xadmin', action: 'forecasts', reason: 'test' });
+    await db.query(`UPDATE polymarket_sessions SET status = 'ended'`);
+    await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
+    const copyOnly = await newSession({ ai_entries: false });
+    const { rows: [fc] } = await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)
+      VALUES ('polymarket', 'research', 'alpha', 'Will alpha happen?', 'Yes', $1, 0.7, 0.52, 'high', 'r', '[]', 'm', 0.1) RETURNING *`, [ASSET]);
+    answer = () => ({ status: 'matched', making: 40e6, taking: 76e6 });
+    const n = sent.length;
+    assert.equal(await auto.queueForecast(fc, { side: 'Yes', assetId: ASSET, priceLimit: 0.6 }), 1);
+    assert.equal(sent.length, n, 'the worker sends nothing');
+    assert.equal(await auto.placePending(), 0, 'the only key takes no AI entries');
+    assert.equal(sent.length, n);
+    assert.equal(await auto.placePending(), 0, 'placed once: the plan is done');
+    await db.query(`UPDATE polymarket_sessions SET ai_entries = true WHERE id = $1`, [copyOnly.id]);
+    const { rows: [fc2] } = await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)
+      VALUES ('polymarket', 'research', 'alpha', 'Will alpha happen?', 'Yes', $1, 0.7, 0.52, 'high', 'r', '[]', 'm', 0.1) RETURNING *`, [ASSET]);
+    await auto.queueForecast(fc2, { side: 'Yes', assetId: ASSET, priceLimit: 0.6 });
+    assert.equal(await auto.placePending(), 1);
+    assert.equal(sent.length, n + 1);
+    const off = await auto.setAiEntries(acct, false);
+    assert.equal(off.ai_entries, false);
+  });
+});

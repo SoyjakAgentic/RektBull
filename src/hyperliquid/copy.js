@@ -48,7 +48,7 @@ const auto = require('./auto');
 const H = require('../../public/hl-core.js');
 
 const MAX_FOLLOWS = 3; // traders one account may copy at once
-const LOCK_ID = 727003; // one watcher at a time (hyperliquid/auto.js: 727002)
+const LOCK_ID = 727003; // one watcher at a time (each lock's number is its own: test/advisoryLocks.test.js)
 
 class CopyRefused extends Error {
   constructor(message, status = 422, code = 'copy_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }

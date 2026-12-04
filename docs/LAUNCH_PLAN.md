@@ -451,8 +451,16 @@ checks the record and the listing. About 30 minutes, free.*
       don't count as regulated investment advice where we serve: a
       disclaimer states our position, but regulators look at what a feature
       does, so the review stays on this list.
-- [ ] Terms of use page (not written yet): no guarantees on checks, the
-      user signs everything, refunds as the payment gate does them.
+- [x] Terms of use page (`/terms`, written 3 December 2026): no guarantees
+      on checks, the user signs everything, refunds as the payment gate does
+      them, where each automatic permission's limits are enforced and the most
+      it can lose, Points and referrals, fair use.
+- [ ] The lawyer reviews `/terms` and adds what only they can decide: the
+      operator's legal name and address (`OPERATOR_NAME`), governing law and
+      where disputes are heard, the liability cap (drafted as the fees paid in
+      the last 12 months), whether unused credits are refunded (drafted: no way
+      to pay them out; write to us), and the wording on converting Points to a
+      token (drafted: per the terms published with any token).
 - [ ] Real-wallet testing ([REAL_WALLET_TESTING.md](REAL_WALLET_TESTING.md)):
       section 5 (one small real trade you sign on Base) before
       `TRADING_ENABLED=true`; the rest before automatic trading opens.
