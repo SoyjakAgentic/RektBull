@@ -125,7 +125,7 @@
   limits and the same code, on Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools and Meteora DLMM, DAMM v2 and
   DBC: only those venues' own single-pool swaps, only in a pool their program owns between the coin and wrapped SOL (a
   launchpad's: the coin's own curve), a DEX pool with at least the budget's `min_liquidity`, and every buy and every
-  sale needs the budget's checker's Ed25519 signature of that exact trade, minutes before: RektBull's checks key (KMS),
+  sale needs the budget's checker's Ed25519 signature of that exact trade, once, minutes before: RektBull's checks key (KMS),
   used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the
   page must say that someone with both RektBull keys could spend the budget, within its limits, in pools they set up:
   **the most a user can lose is the budget**.
@@ -148,7 +148,7 @@
   in the wrapped native coin, USDC or USDT. It buys only in a pool a DEX factory fixed at deployment records for the
   coin (Uniswap v2/v3, SushiSwap v2, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; Uniswap v4
   pools with no hook), with at least the budget's pool depth and at most its price impact, and every buy and
-  every sale needs the budget's checker's signature, for that budget, coin, pool and side, minutes before: RektBull's
+  every sale needs the budget's checker's signature of that exact trade (budget, coin, pool, side, amount and least out), once, minutes before: RektBull's
   checks key (KMS), used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the page must say
   that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
   user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are

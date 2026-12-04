@@ -1,7 +1,7 @@
 /**
  * Copy budgets in DEX pools (src/trade/dexBudgets.js), on the real database with a stand-in chain
  * (test/helpers/dexBudgetChain.js: an RPC answering as the DEX Budgets contract and the tokens, refusing any trade
- * without the checker's signature for exactly that budget, coin, pool and side), and the checks service in the same
+ * without the checker's signature for exactly that trade, once), and the checks service in the same
  * process with its own key:
  *   - off until set up, the checks service's key included;
  *   - a budget prepared (the wrap, the approval and openBudget naming the executor and the checks service, the pool
@@ -168,10 +168,14 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal(amountIn, 5n * E18 / 1000n);
   const delivered = (amountIn - amountIn / 100n) * 1000n;
   assert.equal(minOut, delivered * 8500n / 10000n, 'the contract\'s own price less the slippage');
-  const digest = service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: false, deadline });
+  // The checks service signed this exact buy: its amount, its least out, at the budget's spend so far (Opus 5.5 audit,
+  // OP-1); first a simulation's signature (a least out no trade meets), which priced it.
+  const digest = service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: false, amount: amountIn, minOut, seq: 0n, deadline });
   assert.equal(ethers.recoverAddress(digest, sig).toLowerCase(), checker.address.toLowerCase(), 'the checks service\'s signature of this buy');
-  const { rows: decisions } = await db.query(`SELECT verdict, side, coin FROM check_decisions WHERE chain = 'base'`);
-  assert.deepEqual(decisions, [{ verdict: 'signed', side: 'buy', coin: COIN }]);
+  const { rows: decisions } = await db.query(`SELECT verdict, side, coin, amount, min_out, checks FROM check_decisions WHERE chain = 'base' ORDER BY id`);
+  assert.deepEqual(decisions.map(x => [x.verdict, x.side, x.coin, x.amount, x.min_out]), [['signed', 'buy', COIN, amountIn.toString(), null], ['signed', 'buy', COIN, amountIn.toString(), minOut.toString()]]);
+  assert.ok(decisions[0].checks.some(c => c.check === 'simulation'), 'the first only for simulating');
+  assert.match(decisions[1].checks.find(c => c.check === 'price').detail, /least out \d+, at DexScreener's price \d+/);
   const { rows: [pos] } = await db.query('SELECT * FROM dex_budget_positions WHERE token = $1', [COIN]);
   assert.deepEqual([pos.route.venue, pos.pool, pos.copy_wallet], [AERO.venue, AERO_POOL, FOLLOWED]);
   assert.match((await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [s1])).rows[0].checks.find(c => c.check === 'pool').detail, /Aerodrome, the pool the wallet bought in/);
@@ -202,7 +206,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
   const gross = delivered / 900n;
   assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
-  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
 
   // ── 5. The settings, without a signature; cancelling and withdrawing are the user's calls ──

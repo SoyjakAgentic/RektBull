@@ -22,7 +22,8 @@ const BUDGETS = new ethers.Interface([
   'function recentOf(uint256 id) view returns ((uint64 at, uint192 amount)[32])',
   'function holdOf(address owner) view returns (address)',
   `function poolOf(address token, address quote, ${ROUTE} r) view returns (address)`,
-  `function checkDigest(uint256 id, address token, ${ROUTE} r, bool sell, uint64 deadline) view returns (bytes32)`,
+  `function checkDigest(uint256 id, address token, ${ROUTE} r, bool sell, uint256 amount, uint256 minOut, uint256 seq, uint64 deadline) view returns (bytes32)`,
+  'function checkUsed(bytes32 digest) view returns (bool)',
   'function venueOf(uint8 id) view returns ((uint8 lookup, uint8 swapKind, uint16 feeBps, address factory))',
   'function venueCount() view returns (uint256)',
   'function isQuote(address) view returns (bool)',
@@ -39,7 +40,7 @@ const BUDGETS = new ethers.Interface([
   'event PositionEnded(address indexed owner, address indexed token)',
   'error BadConfig()', 'error BadBudget()', 'error NotOwner()', 'error NotExecutor()', 'error Expired()', 'error NoMinimum()',
   'error OverTrade()', 'error OverPeriod()', 'error TooManyBuys()', 'error OverTotal()', 'error AboveMcap()', 'error CoinNotAllowed()',
-  'error VenueNotAllowed()', 'error NotChecked()', 'error ThinPool(uint256 depth, uint256 minimum)', 'error OverImpact(uint256 paid, uint256 atPoolPrice)',
+  'error VenueNotAllowed()', 'error NotChecked()', 'error CheckUsed()', 'error ThinPool(uint256 depth, uint256 minimum)', 'error OverImpact(uint256 paid, uint256 atPoolPrice)',
   'error PositionElsewhere()', 'error OverPosition()', 'error BelowMinimum(uint256 delivered, uint256 minimum)',
   'error BelowFloor(uint256 delivered, uint256 floor)', 'error NotAllowed()', 'error SellEnded()',
 ]);
