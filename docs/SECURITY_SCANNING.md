@@ -90,9 +90,11 @@ These need a GitHub App installed by an owner of the repository's organisation:
 - **An AI pull-request reviewer: CodeRabbit** (chosen 4 December 2026; free for public repositories), as a trial. It
   reads each pull request for logic mistakes, with CLAUDE.md as its rules and `.coderabbit.yaml` for what to check in
   each part of the code. It sends the diff to CodeRabbit; the repository is public. Install its GitHub App
-  (github.com/apps/coderabbitai) on the organisation, for this repository only. It reviews each pull request on its
-  own when it's opened (it did on the first one, #155, with the repository at 0 stars); `@coderabbitai review` in a
-  comment asks for another review. Its
+  (github.com/apps/coderabbitai) on the organisation, for this repository only. It reviews each pull request into
+  `main` on its own when it's opened, and again after each push (it did on the first one, #155, with the repository at
+  0 stars). A draft is reviewed once it's marked ready for review; a pull request into any other branch is reviewed
+  only when someone comments `@coderabbitai review` (CodeRabbit's defaults, which `.coderabbit.yaml` keeps: drafts
+  aren't ready, and pull requests here go into `main`). The same comment asks for another review at any time. Its
   semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are
   skipped, and only the organisation's members can direct it in comments. Its findings are checked against the code
   like any reviewer's; a security finding stays open until the owner decides.
