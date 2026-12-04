@@ -19,6 +19,7 @@
 //!   anyone, so a venue call signed by it can only reach what this fill put in it, and only that owner's.
 
 use anchor_lang::prelude::*;
+use solana_sha256_hasher::hash;
 use anchor_lang::solana_program::{
     instruction::{AccountMeta, Instruction},
     program::invoke_signed,
@@ -726,6 +727,9 @@ pub const MAX_CHECK_TTL: i64 = 900;
 /// What the checker signs starts with this, so a signature for anything else is never one.
 pub const CHECK_DOMAIN: &[u8; 16] = b"RektBull check 1";
 pub const CHECK_LEN: usize = 16 + 32 * 5 + 1 + 8 * 4;
+/// A checker's signature, once used, leaves an account at [CHECK_SEED, the SHA-256 of what it signed] (CheckUsed), so
+/// it can never be used again, whatever happens to the budget or position it named (Opus 5.5 audit, OS-2 and OS-3).
+pub const CHECK_SEED: &[u8] = b"check";
 
 /// What the budget's checker signs for one trade (Ed25519): this program, the budget (a buy) or the position (a sale),
 /// the coin, the venue, the pool, the side, the amount, the least out, `seq` (the budget's total so far for a buy, the
@@ -940,6 +944,7 @@ pub mod rektbull_orders {
         min_out: u64,
         deadline: i64,
         venue_data: Vec<u8>,
+        check: [u8; 32],
     ) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         let a = &ctx.accounts.buy;
@@ -951,6 +956,12 @@ pub mod rektbull_orders {
         require!(v.curve || depth >= b.min_liquidity, OrderError::ThinPool);
         let msg = check_message(&b.key(), &coin, a.venue.key, pool.key, false, amount_in, min_out, b.total_used, deadline);
         verify_check(&ctx.accounts.instructions, &b.checker, &msg, deadline, now)?;
+        // Once only: the account at this message's hash is made here, so a second use finds it made and fails.
+        require!(check == hash(&msg).to_bytes(), OrderError::NotChecked);
+        let payer = a.executor.key();
+        let used = &mut ctx.accounts.used;
+        used.payer = payer;
+        used.deadline = deadline;
         buy(&mut ctx.accounts.buy, &ctx.bumps.buy, ctx.remaining_accounts, amount_in, min_out, false, venue_data)
     }
 
@@ -968,6 +979,14 @@ pub mod rektbull_orders {
         let a = &ctx.accounts;
         require!(BUDGET_VENUES.contains(a.venue.key), OrderError::VenueNotAllowed);
         require!(is_sell(a.venue.key, &venue_data), OrderError::VenueNotAllowed);
+        // On PumpSwap, only the coin's canonical pool, as for buys: never a pool anyone opened, where a stolen executor
+        // key alone could sell a position (one bought on a DEX venue too) at its floor and keep the rest (Opus 5.5
+        // audit, OS-1). A coin pump.fun didn't make has no canonical pool and no curve, so its sales need dex_sell and
+        // the checker. PumpSwap's swaps take the pool first.
+        if *a.venue.key == PUMP_AMM {
+            let pool = ctx.remaining_accounts.first().ok_or(OrderError::VenueNotAllowed)?;
+            require_keys_eq!(*pool.key, canonical_pool(&a.position.mint), OrderError::VenueNotAllowed);
+        }
         sell(ctx.accounts, &ctx.bumps, ctx.remaining_accounts, amount, min_out, venue_data)
     }
 
@@ -981,6 +1000,7 @@ pub mod rektbull_orders {
         min_out: u64,
         deadline: i64,
         venue_data: Vec<u8>,
+        check: [u8; 32],
     ) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         let a = &ctx.accounts.sell;
@@ -990,7 +1010,21 @@ pub mod rektbull_orders {
         dex_pool(v, pool, &p.mint, ctx.remaining_accounts)?;
         let msg = check_message(&p.key(), &p.mint, a.venue.key, pool.key, true, amount, min_out, p.amount, deadline);
         verify_check(&ctx.accounts.instructions, &p.checker, &msg, deadline, now)?;
+        // Once only (see dex_buy): a later buy that brings the position back to the same coins, or a position closed
+        // and opened again, can't make this sale's signature good a second time (OS-2).
+        require!(check == hash(&msg).to_bytes(), OrderError::NotChecked);
+        let payer = a.executor.key();
+        let used = &mut ctx.accounts.used;
+        used.payer = payer;
+        used.deadline = deadline;
         sell(&mut ctx.accounts.sell, &ctx.bumps.sell, ctx.remaining_accounts, amount, min_out, venue_data)
+    }
+
+    /// Closes a used checker signature's account once its deadline has passed (it could no longer be used anyway), its
+    /// rent back to the executor who paid it. Anyone may call it.
+    pub fn close_check(ctx: Context<CloseCheck>) -> Result<()> {
+        require!(Clock::get()?.unix_timestamp > ctx.accounts.used.deadline, OrderError::CheckLive);
+        Ok(())
     }
 
     /// The owner withdraws a coin from their hold to their own account for it: everything the hold has of it.
@@ -1195,10 +1229,11 @@ fn sell<'info>(
     // it (third AI audit re-review, N-1); they end up in the owner's hold, outside the position.
     let mut hold_in = a.hold_in.clone();
     hold_in.reload()?;
+    // (Added before taken away: more coins parked there than the sale's amount must not fail it, Opus 5.5 audit OS-5.)
     let sold = held_before
-        .checked_sub(hold_in.amount)
-        .ok_or(OrderError::Math)?
         .checked_add(done.in_entry)
+        .ok_or(OrderError::Math)?
+        .checked_sub(hold_in.amount)
         .ok_or(OrderError::Math)?;
     require!(sold > 0 && sold <= amount, OrderError::BadFill);
     // The exit rule: the SOL that reached the owner (after the fee) is at least what those coins cost, less
@@ -1467,6 +1502,15 @@ pub struct CancelBudget<'info> {
     pub budget: Box<Account<'info, Budget>>,
 }
 
+/// A checker's signature that was used (dex_buy, dex_sell): who paid for this record, and the signature's deadline,
+/// after which close_check returns the rent.
+#[account]
+#[derive(InitSpace)]
+pub struct CheckUsed {
+    pub payer: Pubkey,
+    pub deadline: i64,
+}
+
 /// What a budget bought of one coin: the coins (in the owner's hold) and what they cost.
 #[account]
 #[derive(InitSpace)]
@@ -1586,20 +1630,41 @@ pub struct BudgetSell<'info> {
 
 /// A budget's buy beyond pump.fun: a buy's accounts and the instructions sysvar, where the checker's signature is read.
 #[derive(Accounts)]
+#[instruction(amount_in: u64, min_out: u64, deadline: i64, venue_data: Vec<u8>, check: [u8; 32])]
 pub struct DexBuy<'info> {
     pub buy: BudgetBuy<'info>,
     /// CHECK: the instructions sysvar (its address is checked).
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID @ OrderError::NotChecked)]
     pub instructions: UncheckedAccount<'info>,
+    /// The signature's once-only record: made here, so it fails when the signature was used before. `check` must be
+    /// the SHA-256 of the signed message (checked in the handler).
+    #[account(init, payer = buy.executor, space = 8 + CheckUsed::INIT_SPACE, seeds = [CHECK_SEED, check.as_ref()], bump)]
+    pub used: Box<Account<'info, CheckUsed>>,
+    pub system_program: Program<'info, System>,
 }
 
 /// A position's sale beyond pump.fun: a sale's accounts and the instructions sysvar.
 #[derive(Accounts)]
+#[instruction(amount: u64, min_out: u64, deadline: i64, venue_data: Vec<u8>, check: [u8; 32])]
 pub struct DexSell<'info> {
     pub sell: BudgetSell<'info>,
     /// CHECK: the instructions sysvar (its address is checked).
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID @ OrderError::NotChecked)]
     pub instructions: UncheckedAccount<'info>,
+    /// The signature's once-only record (see DexBuy).
+    #[account(init, payer = sell.executor, space = 8 + CheckUsed::INIT_SPACE, seeds = [CHECK_SEED, check.as_ref()], bump)]
+    pub used: Box<Account<'info, CheckUsed>>,
+    pub system_program: Program<'info, System>,
+}
+
+/// Closing a used signature's record after its deadline.
+#[derive(Accounts)]
+pub struct CloseCheck<'info> {
+    #[account(mut, close = payer, has_one = payer @ OrderError::BadFill)]
+    pub used: Account<'info, CheckUsed>,
+    /// CHECK: the executor who paid the record's rent (has_one above).
+    #[account(mut)]
+    pub payer: UncheckedAccount<'info>,
 }
 
 /// The owner's withdrawal of a coin from their hold.
@@ -1696,6 +1761,8 @@ pub enum OrderError {
     PoolNotAllowed,
     #[msg("the pool holds less wrapped SOL than the budget's minimum")]
     ThinPool,
+    #[msg("the checker's signature is still within its deadline")]
+    CheckLive,
 }
 
 #[cfg(test)]

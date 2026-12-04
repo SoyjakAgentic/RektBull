@@ -192,6 +192,14 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key(checker.address)]), format: 'der', type: 'spki' });
   assert.ok(crypto.verify(null, msg, pub, ed.data.subarray(48, 112)), 'signed by the checks service\'s key');
   assert.deepEqual(ed.data.subarray(16, 48), key(checker.address));
+  // The signature's once-only record (Opus 5.5 audit, OS-2 and OS-3): dex_buy takes the message's SHA-256 last and
+  // makes the record at it (after the instructions sysvar), so the same signature can't buy twice.
+  const rec = await op.checkRecordOf(PROGRAM, msg);
+  assert.deepEqual(db0.data.subarray(-32), crypto.createHash('sha256').update(msg).digest(), 'the signed message\'s hash, last');
+  const sysvarAt = db0.accounts.indexOf(op.P.instructions);
+  assert.deepEqual(db0.accounts.slice(sysvarAt, sysvarAt + 3), [op.P.instructions, rec.used, op.P.system], 'the sysvar, the record, the system program');
+  const { rows: [bt] } = await db.query(`SELECT check_record, extract(epoch FROM check_deadline)::bigint AS deadline FROM sol_budget_trades WHERE side = 'buy'`);
+  assert.deepEqual([bt.check_record, Number(bt.deadline)], [rec.used, deadline], 'kept, to close after its deadline');
   // The venue's accounts: the wallet's swap, with transit and its accounts in place of the wallet's.
   const venueAccounts = db0.accounts.slice(-leaderSwap.template.accounts.length);
   assert.equal(venueAccounts.at(-1), transit, 'transit trades');
@@ -224,4 +232,29 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   const [transitCoin, transitWsol] = await Promise.all([op.ataOf(transit, op.P.token, coin), op.ataOf(transit, op.P.token, op.WSOL)]);
   assert.deepEqual([sv.at(-3), sv.at(-2), sv.at(-1)], [transitCoin, transitWsol, transit], 'the coin in, the wrapped SOL out, transit trading');
   assert.equal((await db.query('SELECT exit_reason FROM sol_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
+  const srec = await op.checkRecordOf(PROGRAM, smsg);
+  assert.deepEqual(sale.ixs[sat].data.subarray(-32), srec.check, 'the sale\'s own once-only record');
+  assert.ok(sale.ixs[sat].accounts.includes(srec.used));
+
+  // 6. After their deadlines, the trade service closes the records, the rent back to the executor. The buy's landed
+  //    (its record is there, the executor's); the sale failed (no record): only marked done.
+  const checkUsed = (payer, dl) => Buffer.concat([op.DISC.checkUsed, key(payer), i64(dl)]);
+  put(rec.used, checkUsed(exec.address, deadline), PROGRAM);
+  await db.query(`UPDATE sol_budget_trades SET state = CASE WHEN side = 'buy' THEN 'landed' ELSE 'failed' END, check_deadline = now() - interval '1 minute'`);
+  const n0 = sent.length;
+  const execOf = async () => exec;
+  assert.equal(await sniper.closeChecks(sniper.config(), execOf), 1);
+  assert.equal(sent.length, n0 + 1, 'one transaction');
+  const closing = decode(sent.at(-1), {});
+  assert.deepEqual(Object.keys(closing.t.signatures), [exec.address]);
+  const cc = closing.ixs.filter(i => i.program === PROGRAM);
+  assert.equal(cc.length, 1);
+  assert.ok(cc[0].data.equals(op.DISC.closeCheck), 'close_check');
+  assert.deepEqual(cc[0].accounts, [rec.used, exec.address], 'the record, its rent to the executor that paid it');
+  const marks = (await db.query('SELECT side, check_closed_at IS NOT NULL AS done FROM sol_budget_trades ORDER BY id')).rows.map(r => `${r.side}:${r.done}`);
+  assert.deepEqual(marks, ['buy:false', 'sell:true'], 'the sale\'s record never existed; the buy\'s waits until it\'s read back gone');
+  chain.delete(rec.used);
+  assert.equal(await sniper.closeChecks(sniper.config(), execOf), 0);
+  assert.equal(sent.length, n0 + 1, 'nothing more to send');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM sol_budget_trades WHERE check_closed_at IS NULL')).rows[0].n, 0, 'all done');
 });

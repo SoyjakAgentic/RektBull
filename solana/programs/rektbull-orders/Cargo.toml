@@ -24,6 +24,8 @@ custom-panic = []
 # init-if-needed: a budget's first buy of a coin opens its position (BudgetBuy.position).
 anchor-lang = { version = "=0.32.3", features = ["init-if-needed"] }
 anchor-spl = { version = "=0.32.3", default-features = false, features = ["token", "token_2022", "associated_token"] }
+# SHA-256 (Solana's sol_sha256 syscall on chain): a checker signature's once-only record is at its message's hash.
+solana-sha256-hasher = "=2.3.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
