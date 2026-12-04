@@ -36,6 +36,17 @@ a settings change, not a rebuild, unless noted.
 | `max_insider_coins`: Meme Watch coins streamed per chain | 50, coins with an exit first | The rest get Meme Watch's 6-hour check instead of alerts within seconds | Raise in the admin panel |
 | `rankings_daily_budget`: four.meme events a day for the wallet rankings (BNB Chain), counted apart from `daily_budget` | 50,000 (four.meme sent about 10,000 a day of trades and creations when measured, 25 November 2026) | At it, the ranking stops counting until the next UTC day: partial on a busy day, and the page says so | Raise in the admin panel; 0 switches it off |
 
+## The Wallet Tracker's trades pushed (`services/walletStream.js`, admin panel: Controls, "Wallet Tracker over WebSocket")
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| `daily_budget`: pushed logs a day, all chains | 300,000 (about 9 million a month) | At it, the subscriptions stop until the next UTC day: every chain is read every `poll_s` seconds, so alerts still come within seconds, at the polling's cost | Raise in the admin panel; check the month's total against the plan |
+| `backstop_s`: how often a streamed chain is read itself | 60 seconds (10 to 90) | A pushed log that was lost is alerted up to a minute late | Lower in the admin panel (each read is 2 requests per 100 followed wallets, plus one) |
+| `poll_s`: how often a chain that isn't streamed is read | 5 seconds (5 to 60) | Slower alerts on chains without a WebSocket URL | Set `RPC_WS_<CHAIN>` instead |
+| Other Trade desk chains (Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism, Unichain) | Not read until `RPC_URLS_<CHAIN>` is set | Wallets aren't followed there | Set the chain's endpoint, and its WebSocket URL to stream it |
+
+Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how-a-trade-is-seen).
+
 ## Not built yet, to keep scope and cost down
 
 - **Wallet rankings on Base.** Virtuals' curve trades are emitted by a

@@ -1,0 +1,255 @@
+/**
+ * The Wallet Tracker, pushed (src/services/walletStream.js) and on every Trade desk chain (src/services/walletTracker.js):
+ * what's paid in on the other chains (Arc's native USDC with no wrapped form); the filters, URLs and settings; then on
+ * the real database with a stand-in chain and a stand-in WebSocket: the followed wallets subscribed; a pushed Transfer
+ * read from its transaction's receipt (every Transfer in it, nothing else), recorded and alerted once; the chain read
+ * itself only as a backstop while it's streamed, at once after a connection opens, every run while it's down; the
+ * daily budget; the switch.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+Object.assign(process.env, { DATABASE_URL: DB || '', JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test' });
+const env = require('../src/config/env');
+const evmStream = require('../src/providers/evmStream');
+
+const sockets = [];
+let subN = 0;
+class FakeSocket {
+  constructor(url) {
+    this.url = url; this.readyState = 0; this.subs = new Map();
+    sockets.push(this);
+    setImmediate(() => { this.readyState = 1; this.onopen?.(); });
+  }
+  send(text) {
+    const m = JSON.parse(text);
+    let result = null;
+    if (m.method === 'eth_subscribe') { result = `0xs${++subN}`; this.subs.set(result, m.params[1]); }
+    if (m.method === 'eth_unsubscribe') { this.subs.delete(m.params[0]); result = true; }
+    setImmediate(() => this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) }));
+  }
+  push(sub, log) { this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: sub, result: log } }) }); }
+  subFor(pred) { return [...this.subs.entries()].find(([, f]) => pred(f))?.[0]; }
+  close() { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.(); }
+}
+const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+
+const T = n => '0x' + n.toString(16).padStart(40, '0');
+const H = n => '0x' + n.toString(16).padStart(64, '0');
+const W = T(0xaa01), POOL = T(0xcc03), ROUTER = T(0xdd04), MEME = T(0xee05);
+const TRANSFER = ethers.id('Transfer(address,address,uint256)');
+const APPROVAL = ethers.id('Approval(address,address,uint256)');
+const pad = a => '0x' + a.slice(2).padStart(64, '0');
+let idx = 0;
+const log = (tx, token, from, to, amount, block = 100, topic = TRANSFER) => ({ address: token, transactionHash: tx, logIndex: '0x' + (idx++).toString(16), blockNumber: '0x' + block.toString(16), topics: [topic, pad(from), pad(to)], data: ethers.toBeHex(amount, 32) });
+
+test('wallet tracker on every Trade desk chain: what trades are paid in, from the Trade desk\'s own bases', async () => {
+  env.databaseUrl = '';
+  const wt = require('../src/services/walletTracker');
+  const { TRADE_CHAINS } = require('../src/trade/chains');
+  assert.deepEqual(wt.CHAINS, Object.keys(TRADE_CHAINS), 'every chain the Trade desk trades on');
+  assert.deepEqual(wt.NATIVE.robinhood, { symbol: 'ETH', wrapped: '0x0bd7d308f8e1639fab988df18a8011f41eacad73' });
+  assert.deepEqual(wt.NATIVE.polygon, { symbol: 'POL', wrapped: '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270' });
+  assert.deepEqual(wt.NATIVE.hyperevm, { symbol: 'HYPE', wrapped: '0x5555555555555555555555555555555555555555' });
+  assert.deepEqual(wt.NATIVE.arc, { symbol: 'USDC', wrapped: null, priced: '0x3600000000000000000000000000000000000000' }, 'Arc\'s native coin is USDC, priced as its ERC-20');
+  assert.deepEqual(Object.values(wt.QUOTE.robinhood).sort(), ['USDG', 'WETH']);
+  assert.deepEqual(Object.values(wt.QUOTE.monad).sort(), ['USDC', 'USDT0', 'WMON']);
+  assert.equal(wt.QUOTE.base['0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b'], 'VIRTUAL', 'the first four keep their own lists');
+
+  // On Polygon, MEME bought with WPOL is a buy paid in WPOL; WPOL is never the thing traded.
+  const WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270';
+  const none = async () => null;
+  const poly = await wt.tradesIn('polygon', [log(H(1), WPOL, W, POOL, 10n ** 18n), log(H(1), MEME, POOL, W, 5n)], new Set([W]), none, none);
+  assert.deepEqual(poly.map(t => [t.side, t.token, t.other.token]), [['buy', MEME, WPOL]]);
+  // On Arc a coin sent out with nothing back in the logs: no wrapped coin to have been unwrapped, so not a sale (and no error).
+  const arc = await wt.tradesIn('arc', [log(H(2), MEME, W, POOL, 5n)], new Set([W]), none, async () => ({ from: W, to: ROUTER, logs: [] }));
+  assert.deepEqual(arc, []);
+
+  // Which chains are read: the four with keyless log endpoints, and another once its own endpoint is set.
+  assert.deepEqual(wt.tracked(), ['base', 'ethereum', 'arbitrum', 'bsc']);
+  process.env.RPC_URLS_ROBINHOOD = 'https://node.example/robinhood-key';
+  try {
+    assert.deepEqual(wt.tracked(), ['base', 'ethereum', 'arbitrum', 'bsc', 'robinhood']);
+  } finally { delete process.env.RPC_URLS_ROBINHOOD; }
+});
+
+test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
+  const ws = require('../src/services/walletStream');
+  const wallets = Array.from({ length: 150 }, (_, i) => T(0x1000 + i));
+  const f = ws.filtersFor(wallets);
+  assert.deepEqual(Object.keys(f), ['out:0', 'in:0', 'out:1', 'in:1']);
+  assert.equal(f['out:0'].topics[1].length, 100);
+  assert.deepEqual(f['in:1'].topics.slice(0, 2), [TRANSFER, null]);
+  assert.equal(f['in:1'].topics[2].length, 50);
+  assert.equal(f['out:0'].topics[1][0], pad(T(0x1000)));
+
+  const saved = { base: env.memeStreamWsBase, bsc: env.memeStreamWsBsc };
+  try {
+    env.memeStreamWsBase = ''; env.memeStreamWsBsc = '';
+    assert.equal(ws.configured(), false);
+    process.env.RPC_WS_ETHEREUM = 'wss://node.example/eth-key';
+    env.memeStreamWsBsc = 'wss://node.example/bsc-key';
+    process.env.RPC_WS_ROBINHOOD = 'wss://node.example/robinhood-key'; // no RPC_URLS_ROBINHOOD: not a chain the tracker reads
+    process.env.RPC_WS_ARBITRUM = 'https://not-a-websocket';
+    assert.deepEqual(ws.urls(), { ethereum: 'wss://node.example/eth-key', bsc: 'wss://node.example/bsc-key' }, 'its own, or the order triggers\' on BNB Chain and Base');
+  } finally {
+    Object.assign(env, { memeStreamWsBase: saved.base, memeStreamWsBsc: saved.bsc });
+    for (const k of ['RPC_WS_ETHEREUM', 'RPC_WS_ROBINHOOD', 'RPC_WS_ARBITRUM']) delete process.env[k];
+  }
+  assert.deepEqual(ws.check({ on: 0, daily_budget: 50000, backstop_s: 30 }), { on: false, daily_budget: 50000, backstop_s: 30 });
+  assert.throws(() => ws.check({ backstop_s: 120 }), /backstop_s must be a whole number from 10 to 90/, 'never past the tracker\'s two minutes');
+  assert.throws(() => ws.check({ poll_s: 1 }), /poll_s must be a whole number from 5 to 60/);
+});
+
+test('wallet stream, end to end: pushed, read from the receipt, alerted once; the backstop; reconnects; the budget; the switch', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  env.databaseUrl = DB;
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  const cache = require('../src/lib/cache');
+  const admin = require('../src/admin/settings');
+  const wt = require('../src/services/walletTracker');
+  const stream = require('../src/services/walletStream');
+  const saved = { base: env.memeStreamWsBase, bsc: env.memeStreamWsBsc };
+  Object.assign(env, { memeStreamWsBase: '', memeStreamWsBsc: '' });
+  process.env.RPC_WS_BASE = 'wss://node.example/base-key';
+  sockets.length = 0;
+  evmStream._setSocket(url => new FakeSocket(url));
+
+  const rpc = require('../src/providers/rpc');
+  const prices = require('../src/providers/prices');
+  const orig = { rpc: rpc.evmRpc, logs: rpc.evmTopicLogs, usd: prices.usdPrices, scan: require('../src/services/tokenRisk').scanToken, forTrade: require('../src/services/launches').forTrade };
+  t.after(async () => {
+    stream.halt();
+    rpc.evmRpc = orig.rpc; rpc.evmTopicLogs = orig.logs; prices.usdPrices = orig.usd;
+    require('../src/services/tokenRisk').scanToken = orig.scan; require('../src/services/launches').forTrade = orig.forTrade;
+    evmStream._setSocket(null); Object.assign(env, saved); delete process.env.RPC_WS_BASE;
+    await db.getPool().end();
+  });
+
+  const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+  const ERC20 = new ethers.Interface(['function symbol() view returns (string)', 'function decimals() view returns (uint8)']);
+  let head = 1000;
+  const receipts = {};
+  const asked = { receipts: 0, logs: [] };
+  let priced = 0;
+  rpc.evmRpc = async (chain, method, params) => {
+    if (method === 'eth_blockNumber') return '0x' + (chain === 'base' ? head : 50).toString(16);
+    if (method === 'eth_getTransactionReceipt') { asked.receipts++; return receipts[params[0]] || null; }
+    if (method === 'eth_getTransactionByHash') return { from: W, to: ROUTER, value: '0x0' };
+    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + (Number(params[0]) * 2).toString(16) };
+    if (method === 'eth_call') {
+      const sel = params[0].data.slice(0, 10);
+      if (sel === ERC20.getFunction('symbol').selector) return ERC20.encodeFunctionResult('symbol', [params[0].to === MEME ? 'MEME' : 'X']);
+      return ERC20.encodeFunctionResult('decimals', [18]);
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  let blockLogs = [];
+  rpc.evmTopicLogs = async (chain, filter) => {
+    asked.logs.push(chain);
+    if (chain !== 'base') return [];
+    const dir = filter.topics[1] ? 1 : 2;
+    return blockLogs.filter(x => filter.topics[dir].includes(x.topics[dir]));
+  };
+  prices.usdPrices = async ids => { priced++; return Object.fromEntries(ids.filter(id => id.endsWith(USDC)).map(id => [id, 1])); };
+  require('../src/services/tokenRisk').scanToken = async () => ({ verdict: 'low', flags: [] });
+  require('../src/services/launches').forTrade = async () => ({ young: false });
+
+  const { rows: [a] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'ab'.repeat(20)}') RETURNING id`);
+  await wt.follow(a.id, { address: W, label: 'Smart money' });
+
+  // 1. The plan: Base's URL is set, so Base is streamed; W in both its filters.
+  await stream.plan(); await settle();
+  const sock = sockets[0];
+  assert.equal(sock.url, 'wss://node.example/base-key');
+  assert.equal(sock.subs.size, 2);
+  const outSub = sock.subFor(f => f.topics[1]?.includes(pad(W)));
+  const inSub = sock.subFor(f => f.topics[1] === null && f.topics[2].includes(pad(W)));
+  assert.ok(outSub && inSub, 'Transfers from W and to W');
+
+  // 2. Just connected: Base is read at once (the catch-up); the others every run, as before.
+  assert.deepEqual(await stream.paces(['base', 'ethereum']), { base: 0, ethereum: 5 });
+  let r = await wt.tick();
+  assert.deepEqual(r.find(x => x.chain === 'base'), { chain: 'base', blocks: 1, trades: 0 });
+  assert.deepEqual(await stream.paces(['base', 'ethereum']), { base: 60, ethereum: 5 }, 'caught up: a backstop read once a minute');
+  asked.logs.length = 0;
+  r = await wt.tick();
+  assert.equal(r.find(x => x.chain === 'base'), undefined, 'Base isn\'t read again within the minute');
+  assert.ok(r.find(x => x.chain === 'ethereum') && !asked.logs.includes('base'), 'Ethereum (not streamed) still is');
+
+  // 3. W swaps 100 USDC for MEME. Its two Transfers are pushed (one to each filter): one receipt, read for every
+  // Transfer in it and nothing else (W's approval of the router in the same transaction is no trade).
+  const swap = [log(H(42), USDC, W, POOL, 100_000000n, 1001), log(H(42), MEME, POOL, W, 5000n * 10n ** 18n, 1001), log(H(42), USDC, W, ROUTER, 10n ** 30n, 1001, APPROVAL)];
+  receipts[H(42)] = { status: '0x1', from: W, to: ROUTER, blockNumber: '0x3e9', logs: swap };
+  sock.push(outSub, swap[0]);
+  sock.push(inSub, swap[1]);
+  await stream._drain();
+  assert.equal(asked.receipts, 1, 'one receipt for the transaction');
+  let { rows: trades } = await db.query('SELECT * FROM wallet_trades');
+  assert.deepEqual(trades.map(x => [x.side, x.token, Number(x.amount), x.other.token, x.other.amount, Number(x.usd)]), [['buy', MEME, 5000, USDC, 100, 100]]);
+  let { rows: alerts } = await db.query('SELECT * FROM monitor_alerts');
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].title, 'Smart money bought MEME on Base');
+
+  // Pushed again (a reconnect resubscribing), a block undone, a reverted transaction: nothing new.
+  sock.push(inSub, swap[1]);
+  sock.push(inSub, { ...log(H(43), MEME, POOL, W, 7n, 1002), removed: true });
+  receipts[H(44)] = { status: '0x0', from: W, to: ROUTER, logs: [log(H(44), USDC, W, POOL, 5n, 1002), log(H(44), MEME, POOL, W, 7n, 1002)] };
+  sock.push(inSub, receipts[H(44)].logs[1]);
+  await stream._drain();
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, 1);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM monitor_alerts')).rows[0].n, 1);
+
+  // 4. The backstop, a minute later, reads the same blocks: the trade is known, so it isn't described (priced) or alerted again.
+  head = 1002;
+  blockLogs = swap.slice(0, 2);
+  wt._lastRead.set('base', Date.now() - 61_000);
+  const pricedBefore = priced;
+  r = await wt.tick();
+  assert.deepEqual(r.find(x => x.chain === 'base'), { chain: 'base', blocks: 2, trades: 0 });
+  assert.equal(priced, pricedBefore, 'a known trade isn\'t described again');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM monitor_alerts')).rows[0].n, 1);
+
+  // 5. A new followed wallet joins the filters on the next plan.
+  await wt.follow(a.id, { address: T(0x5001) });
+  await stream.plan(); await settle();
+  assert.ok(sock.subFor(f => f.topics[1]?.includes(pad(T(0x5001)))), 'subscribed');
+
+  // 6. The connection drops: Base is read every run until it's back, then at once, then once a minute.
+  sock.close();
+  assert.equal((await stream.paces(['base'])).base, 5);
+  for (let i = 0; i < 40 && sockets.length < 2; i++) await new Promise(res => setTimeout(res, 100));
+  await settle();
+  assert.equal(sockets.length, 2, 'reconnected');
+  assert.equal((await stream.paces(['base'])).base, 0, 'catching up');
+  await wt.tick();
+  assert.equal((await stream.paces(['base'])).base, 60);
+
+  // 7. The health view.
+  await stream.plan(); await settle();
+  let h = await stream.health();
+  assert.equal(h.state, 'live');
+  assert.match(h.note, /2 followed wallets/);
+  assert.match(h.note, /base: live \(read itself every 60 s\)/);
+
+  // 8. The daily budget: once used, the subscriptions are dropped and Base is read every run until tomorrow.
+  const sock2 = sockets[1];
+  await admin.set('wallet_stream', { daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  for (let i = 0; i < 1000; i++) sock2.push('0xnobody', {});
+  await stream.plan(); await settle();
+  assert.equal(sock2.subs.size, 0, 'over budget: unsubscribed');
+  assert.equal((await stream.paces(['base'])).base, 5);
+  h = await stream.health();
+  assert.match(h.note, /Over budget: every chain is read every few seconds until tomorrow/);
+
+  // 9. Switched off: the connection closes, and every chain is read every run.
+  await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+  assert.equal(sock2.readyState, 3, 'closed');
+  assert.equal((await stream.paces(['base'])).base, 5);
+  assert.equal((await stream.health()).state, 'off');
+  await cache.set('unused', 1, 1); // the cache still answers
+});

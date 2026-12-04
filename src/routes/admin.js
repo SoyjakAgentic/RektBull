@@ -216,6 +216,21 @@ router.put('/v1/admin/meme-stream', change, async (req, res) => {
   res.json({ settings: ms.get() });
 });
 
+/* ── The Wallet Tracker's trades pushed over WebSocket (services/walletStream.js): a switch, its budget and pace ── */
+
+router.get('/v1/admin/wallet-stream', admin, async (_req, res) => {
+  await settings.reload();
+  const ws = require('../services/walletStream');
+  res.json({ settings: ws.get(), defaults: ws.DEFAULTS, limits: ws.LIMITS, configured: ws.configured(), chains: Object.keys(ws.urls()), health: await ws.health() });
+});
+router.put('/v1/admin/wallet-stream', change, async (req, res) => {
+  const reason = reasonOf(req);
+  const ws = require('../services/walletStream');
+  const value = { ...(settings.get(ws.SETTINGS_KEY) || {}), ...ws.check(req.body || {}) };
+  await settings.set(ws.SETTINGS_KEY, value, { wallet: who(req), action: 'wallet_stream', reason });
+  res.json({ settings: ws.get() });
+});
+
 /* ── Wallet rankings in the busiest DEX pools (services/dexRankings.js): a switch and its read budget ── */
 
 router.get('/v1/admin/dex-rankings', admin, async (_req, res) => {

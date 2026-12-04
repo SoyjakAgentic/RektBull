@@ -1,6 +1,8 @@
 # Wallet Tracker (Trade desk, stage 3)
 
-Follow any wallets on Base, Ethereum, Arbitrum and BNB Chain. When one buys or
+Follow any wallets on the Trade desk's EVM chains (Base, Ethereum, Arbitrum and
+BNB Chain; Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism
+and Unichain once RektBull reads them) and on Solana. When one buys or
 sells a token, an alert arrives within seconds (Telegram, email or browser
 notification), with RektBull's token check (and, for a token under a week old,
 the bundle check) already run, and the buy ready on the Trade desk for the
@@ -11,7 +13,8 @@ user's own wallet to sign. RektBull never trades from an alert.
 - **Price:** following up to 5 wallets is free for any signed-in wallet; Safety
   Pro follows up to 25 (`SAFETY_PRO.follow.wallets`). Trades carry the usual 1%.
 - **Code:** `src/services/walletTracker.js`, the worker job `wallet_tracker`
-  (every 5 seconds; the `alerts` job now also runs every 5 seconds),
+  (every 5 seconds, reading the chains that are due; the `alerts` job now also
+  runs every 5 seconds), `src/services/walletStream.js` (the trades pushed),
   `public/follow.js`, migration `025_wallet_tracker.sql`.
 - **API:** `GET /v1/wallet-tracker`, `POST /v1/wallet-tracker/wallets`
   `{ address, label }`, `DELETE /v1/wallet-tracker/wallets/:id`,
@@ -20,10 +23,72 @@ user's own wallet to sign. RektBull never trades from an alert.
 
 ## How a trade is seen
 
-Every 5 seconds, for each chain, two `eth_getLogs` calls ask for the ERC-20
-`Transfer` events from and to any followed wallet (everyone's wallets in the
-same calls, 100 to a call) in the blocks since the last read. Per transaction
-and wallet:
+**Pushed, where the chain's WebSocket URL is set** (`src/services/walletStream.js`,
+built 4 December 2026). The chain pushes each followed wallet's `Transfer`
+events as they happen, over subscriptions (`eth_subscribe` "logs") on
+RektBull's own node, instead of the tracker asking every few seconds:
+
+- **The URLs:** `RPC_WS_<CHAIN>` (`RPC_WS_BASE`, `RPC_WS_ROBINHOOD`, …), the
+  provider's `wss://` URL. Its key is in it, so it's a secret: the
+  environment's secret settings, never the repo or chat. On Base and BNB Chain
+  the order triggers' `MEME_STREAM_WS_BASE` and `MEME_STREAM_WS_BSC` serve if
+  it isn't set.
+- **The subscriptions:** two per 100 followed wallets (Transfers from them,
+  Transfers to them), every followed wallet with alerts on, kept equal to the
+  list every 15 seconds. One worker instance streams (a database lock).
+- **A pushed Transfer names a transaction.** Its receipt (one request) gives
+  every Transfer in it, so a swap is never read from half its logs. The same
+  rules as below tell a trade from a transfer, and the trade is recorded and
+  alerted once: a trade both pushed and read by the backstop is acted on once
+  (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
+  backstop reads what's final.
+- **The backstop:** while a chain's subscriptions are all up, the tracker still
+  reads it itself every `backstop_s` (60) seconds from where it left off, so a
+  pushed log that was lost is caught within a minute. Right after a connection
+  opens or comes back, it reads at once, to catch up on what happened while it
+  was down.
+- **Polling, as before,** on a chain with no URL, while its connection is
+  down, or once the day's budget is used: every `poll_s` (5) seconds.
+- **The budget:** `daily_budget` pushed logs a day across all chains (300,000,
+  about 9 million a month). At it, the subscriptions are dropped until the
+  next UTC day and every chain is polled.
+- **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
+  budget, `backstop_s`, `poll_s`); its health is on the Health tab.
+
+**What it costs** (Chainstack bills 1 request unit for each call and each
+pushed log, worked out 4 December 2026):
+
+| | Polling every 5 seconds | Pushed, with the 1-minute backstop |
+|---|---|---|
+| 12 chains, up to 100 followed wallets | about 18.7 million a month | about 1.6 million a month for the backstop, plus the trades |
+| 12 chains, 1,000 followed wallets | about 131 million a month (about $1,660 over the $49 Growth plan's 20 million) | about 10.9 million for the backstop, plus about 1.2 million for the trades (20 transfers a day each: one pushed log and about one receipt) |
+| 12 chains, 5,000 followed wallets | about 627 million a month (about $9,100 over) | about 52 million for the backstop (about $480 over), plus about 6 million for the trades |
+
+A read is one `eth_blockNumber` and two `eth_getLogs` per 100 wallets, so the
+backstop costs a twelfth of polling every 5 seconds; the trades cost what's
+traded. Polling costs grow with the chains and the followed wallets whether or
+not anyone trades. `backstop_s` can go up to 90 seconds (a third less); past
+two minutes the tracker would start again from the newest block and skip what
+it missed, including a followed wallet's sale that a copy's stop-loss sells
+with. The keyless endpoints
+(`TOPIC_LOGS_RPC`) cost nothing but rate-limit, which is why production needs
+its own endpoints.
+
+**The chains:** every EVM chain the Trade desk trades on. Base, Ethereum,
+Arbitrum and BNB Chain are always read (keyless endpoints answer their log
+queries). Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism
+and Unichain are read once `RPC_URLS_<CHAIN>` is set (no keyless endpoint
+answers a log query by topics alone there); following wallets on them needs no
+change, since an EVM address is the same on every chain. On those chains, what
+trades are paid in is the Trade desk's own bases (`trade/chains.js`): the
+wrapped native coin (WPOL, WHYPE, WAVAX, WMON, WETH) and the dollars (USDC,
+USDT, USDT0, USDG). Arc's native coin is USDC, with no wrapped form, so a sale
+there for native USDC isn't seen (a swap for its ERC-20 USDC is).
+
+**A read** (the backstop, or polling): for each chain, two `eth_getLogs` calls
+ask for the ERC-20 `Transfer` events from and to any followed wallet
+(everyone's wallets in the same calls, 100 to a call) in the blocks since the
+last read. Per transaction and wallet, pushed or read:
 
 | What the logs show | Counted as | Extra lookup |
 | --- | --- | --- |
@@ -32,8 +97,8 @@ and wallet:
 | Only a token out | A sale, only if the wallet sent it and ETH or BNB came back: the router unwrapping WETH or WBNB (its `Withdrawal`, which also gives the amount), or four.meme's curve paying out | The receipt |
 | A token minted to the wallet or burnt from it | Not a trade (liquidity, vault or pool shares, a loan or its repayment) | None |
 
-ETH, WETH, BNB, WBNB, the main stablecoins and VIRTUAL are what trades are paid
-in (`QUOTE`), never reported as the thing traded. Each trade's worth is worked
+ETH, WETH, BNB, WBNB, the main stablecoins and VIRTUAL (on the other chains, the
+Trade desk's bases) are what trades are paid in (`QUOTE`), never reported as the thing traded. Each trade's worth is worked
 out from what was paid or received (DefiLlama prices), or else from the token's
 own price; "not priced" is shown as no dollar figure, never a guess.
 

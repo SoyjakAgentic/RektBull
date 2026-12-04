@@ -65,7 +65,9 @@ async function main() {
     job('agents_fast', 60 * 1000, () => require('./services/myAgents').tick({ fast: true })); // Perps Guard: every 5 minutes per account, 20 accounts a minute
     // Channel Poster: new drafts for project channels, sent to their admins to approve, every 30 minutes.
     job('channel_poster', 30 * 60 * 1000, () => require('./services/channelPoster').tick());
-    // The wallet tracker: followed wallets' trades, read from each chain every 5 seconds.
+    // The wallet tracker: followed wallets' trades. Pushed over WebSocket where RPC_WS_<CHAIN> is set (services/walletStream.js),
+    // with the chain read every minute as a backstop; read from each other chain every 5 seconds.
+    require('./services/walletStream').start();
     job('wallet_tracker', 5 * 1000, () => require('./services/walletTracker').tick());
     // Alerts out to Telegram, email and browser push, every 5 seconds (a followed wallet's trade is only a signal while it's fresh).
     job('alerts', 5 * 1000, () => require('./alerts/dispatch').tick());

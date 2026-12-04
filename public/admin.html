@@ -53,6 +53,13 @@
           <p id="meme-stream-msg" class="msg"></p>
         </section>
 
+        <section class="card" id="wallet-stream-card">
+          <h2>Wallet Tracker over WebSocket</h2>
+          <p class="muted small">Followed wallets' token transfers are pushed by each chain whose WebSocket URL is set, instead of the tracker asking every chain every few seconds, and the tracker reads a streamed chain itself only as a backstop (once a minute, and at once when its connection comes back). Each log pushed is a request on the RPC plan; at the daily budget, the subscriptions stop and every chain is read every few seconds until the next day. On by default; it does nothing until a URL is set.</p>
+          <div id="wallet-stream"></div>
+          <p id="wallet-stream-msg" class="msg"></p>
+        </section>
+
         <section class="card" id="switches-card">
           <h2>Services</h2>
           <p class="muted small">Pause any service without a deploy, or pause it and hide it from the site's menus, pages and search. Pausing stops new work only: selling, closing, cancelling, withdrawing, redeeming and revoking always stay open, and a paused paid check is refused before any charge. AI agents, the emergency stops and the AI forecasts and picks have their own switches.</p>
