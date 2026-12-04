@@ -35,8 +35,9 @@ const rpc = require('../providers/rpc');
 
 const SETTINGS_KEY = 'wallet_stream';
 const DEFAULTS = { on: true, daily_budget: 300000, backstop_s: 60, poll_s: 5 };
-// The backstop stays under the tracker's two minutes (MAX_BEHIND_S): further behind, it starts again from the newest block.
-const LIMITS = { daily_budget: [1000, 20000000], backstop_s: [10, 90], poll_s: [5, 60] };
+// The backstop stays at half the tracker's two minutes (MAX_BEHIND_S) at most: further behind, it starts again from the
+// newest block, so a backstop read that fails has a minute of retries (every run) before anything is skipped.
+const LIMITS = { daily_budget: [1000, 20000000], backstop_s: [10, 60], poll_s: [5, 60] };
 const get = () => ({ ...DEFAULTS, ...(settings.get(SETTINGS_KEY) || {}) });
 function check(input) {
   const out = {};
@@ -56,7 +57,8 @@ const STATE_KEY = 'wallet:stream:state';
 const STATE_FRESH_MS = 45_000;
 const STATE_TTL_S = 40; // written every 15 s
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
-const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more, then left to the backstop
+const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
+const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
 const WALLETS_PER_FILTER = 100;
 const TRANSFER = ethers.id('Transfer(address,address,uint256)');
 const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
@@ -79,7 +81,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -127,11 +129,16 @@ function filtersFor(wallets) {
 
 /** One planning pass: who leads, which chains to stream and what to subscribe, and the state for the health view. */
 async function plan() {
-  const s = get();
-  if (!s.on || !configured() || !env.databaseUrl || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); return { off: true }; }
+  if (!configured() || !env.databaseUrl) { stopAll(); return { off: true }; }
+  // The saved setting, read from the database each pass: a worker that just started has no copy of the admin settings
+  // yet, and must not stream (send the followed wallets to the provider) on the default while the owner switched it off.
+  // If it can't be read, this pass fails and nothing new is streamed: the tracker polls.
+  const s = { ...DEFAULTS, ...((await settings.read(SETTINGS_KEY)) || {}) };
+  if (!s.on || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); return { off: true }; }
   if (!(await lead())) return { standby: true };
   st.wallets = (await require('./walletTracker').walletsWatched()).sort();
   if (st.used.date !== today()) await loadUsed();
+  st.budget = s.daily_budget;
   st.overBudget = fold() >= s.daily_budget;
   const filters = st.overBudget || !st.wallets.length ? {} : filtersFor(st.wallets);
   const chains = Object.keys(urls());
@@ -147,6 +154,14 @@ async function plan() {
   }
   for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { fold(); st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; delete st.seen[chain]; }
   await saveUsed();
+  // Pushed transactions whose receipt couldn't be read yet: again, for two minutes.
+  const again = {};
+  for (const [k, since] of st.retry) {
+    if (Date.now() - since > RETRY_FOR_MS) { st.retry.delete(k); continue; }
+    const [c, hash] = k.split('|');
+    if (st.conns[c]) (again[c] ||= []).push(hash);
+  }
+  for (const [c, hashes] of Object.entries(again)) track(handle(c, hashes).catch(err => logger.warn('wallet stream: pushed trades not handled (the backstop reads them)', { chain: c, error: err.message })));
   // Shorter-lived than STATE_FRESH_MS: another worker's in-memory copy of it is never older than it allows.
   await cache.set(STATE_KEY, stateNow(s), STATE_TTL_S).catch(() => {});
   return { chains, wallets: st.wallets.length, over_budget: st.overBudget };
@@ -200,6 +215,14 @@ function read(chain, started = mark(chain)) {
 /* ── Handling what's pushed ── */
 
 function onLog(chain, log) {
+  // The budget, checked on every log (not only each plan): a burst stops the subscriptions as soon as it's used.
+  // It's RektBull's own threshold, so a few logs already on their way still arrive; the provider's plan is the hard cap.
+  if (!st.overBudget && fold() >= st.budget) {
+    st.overBudget = true;
+    logger.warn('wallet stream: today\'s budget is used; every chain is read every few seconds until tomorrow', { used: st.used.n, budget: st.budget });
+    for (const c of Object.values(st.conns)) c.sync({}).catch(() => {});
+    return;
+  }
   if (!log || log.removed || !log.transactionHash) return; // a block undone: the backstop reads what's final
   const b = st.buffers[chain] || (st.buffers[chain] = { txs: new Set(), timer: null });
   b.txs.add(String(log.transactionHash).toLowerCase());
@@ -221,7 +244,7 @@ async function receiptOf(chain, hash) {
     if (!r) throw new Error('no receipt yet');
     return r;
   });
-  try { return await ask(); } catch { await wait(RECEIPT_RETRY_MS); return ask(); }
+  try { return await ask(); } catch { await wait(st.retryMs); return ask(); }
 }
 
 /** The pushed transactions on a chain: their trades read from their receipts, then recorded and alerted. */
@@ -232,7 +255,13 @@ async function handle(chain, txs) {
   const logs = [];
   const receipts = new Map();
   for (const hash of txs) {
-    const r = await receiptOf(chain, hash).catch(err => { logger.warn('wallet stream: receipt not read (the backstop reads it)', { chain, tx: hash, error: err.message }); return null; });
+    const key = `${chain}|${hash}`;
+    const r = await receiptOf(chain, hash).catch(err => {
+      if (!st.retry.has(key)) st.retry.set(key, Date.now());
+      logger.warn('wallet stream: receipt not read yet (asked again on the next plans; the backstop reads it too)', { chain, tx: hash, error: err.message });
+      return null;
+    });
+    if (r) st.retry.delete(key);
     if (!r || r.status === '0x0') continue; // reverted: nothing moved
     receipts.set(hash, r);
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
@@ -266,7 +295,7 @@ function stopAll() {
   if (Object.keys(st.conns).length) { fold(); saveUsed(); }
   for (const c of Object.values(st.conns)) c.close();
   for (const b of Object.values(st.buffers)) clearTimeout(b.timer);
-  st.conns = {}; st.expected = {}; st.buffers = {}; st.seen = {}; st.catchUp.clear();
+  st.conns = {}; st.expected = {}; st.buffers = {}; st.seen = {}; st.catchUp.clear(); st.retry.clear();
   if (st.lock) {
     const client = st.lock;
     st.lock = null;

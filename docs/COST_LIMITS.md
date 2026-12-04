@@ -41,7 +41,7 @@ a settings change, not a rebuild, unless noted.
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
 | `daily_budget`: pushed logs a day, all chains | 300,000 (about 9 million a month) | At it, the subscriptions stop until the next UTC day: every chain is read every `poll_s` seconds, so alerts still come within seconds, at the polling's cost | Raise in the admin panel; check the month's total against the plan |
-| `backstop_s`: how often a streamed chain is read itself | 60 seconds (10 to 90) | A pushed log that was lost is alerted up to a minute late | Lower in the admin panel (each read is 2 requests per 100 followed wallets, plus one) |
+| `backstop_s`: how often a streamed chain is read itself | 60 seconds (10 to 60) | A pushed log that was lost is alerted up to a minute late | Lower in the admin panel (each read is 2 requests per 100 followed wallets, plus one) |
 | `poll_s`: how often a chain that isn't streamed is read | 5 seconds (5 to 60) | Slower alerts on chains without a WebSocket URL | Set `RPC_WS_<CHAIN>` instead |
 | Other Trade desk chains (Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism, Unichain) | Not read until `RPC_URLS_<CHAIN>` is set | Wallets aren't followed there | Set the chain's endpoint, and its WebSocket URL to stream it |
 

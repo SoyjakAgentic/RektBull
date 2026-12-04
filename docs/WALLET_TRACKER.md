@@ -43,7 +43,9 @@ RektBull's own node, instead of the tracker asking every few seconds:
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
-  backstop reads what's final.
+  backstop reads what's final. A receipt the node doesn't have yet is asked for
+  again at once, then on each plan (every 15 seconds) for two minutes, besides
+  the backstop.
 - **The backstop:** while a chain's subscriptions are all up, the tracker still
   reads it itself every `backstop_s` (60) seconds from where it left off, so a
   pushed log that was lost is caught within a minute. Right after a connection
@@ -54,8 +56,13 @@ RektBull's own node, instead of the tracker asking every few seconds:
 - **The budget:** `daily_budget` pushed logs a day across all chains (300,000,
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
-  day's budget back. At it, the subscriptions are dropped until the next UTC
-  day and every chain is polled.
+  day's budget back. It's checked on every pushed log: at it, the
+  subscriptions are dropped until the next UTC day and every chain is polled.
+  It's RektBull's own threshold, so a few logs already on their way still
+  arrive (and count): the provider's plan is the hard cap.
+- **The saved setting** is read from the database on each plan, so a worker
+  that just started never streams (sending the followed wallets to the
+  provider) while the owner has it switched off.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
   budget, `backstop_s`, `poll_s`); its health is on the Health tab.
 
@@ -71,10 +78,11 @@ pushed log, worked out 4 December 2026):
 A read is one `eth_blockNumber` and two `eth_getLogs` per 100 wallets, so the
 backstop costs a twelfth of polling every 5 seconds; the trades cost what's
 traded. Polling costs grow with the chains and the followed wallets whether or
-not anyone trades. `backstop_s` can go up to 90 seconds (a third less); past
-two minutes the tracker would start again from the newest block and skip what
-it missed, including a followed wallet's sale that a copy's stop-loss sells
-with. The keyless endpoints
+not anyone trades. `backstop_s` goes up to 60 seconds at most: past two
+minutes behind, the tracker starts again from the newest block and skips what
+it missed (including a followed wallet's sale that a copy's stop-loss sells
+with), so a backstop read that fails keeps a minute of retries, every 5
+seconds, before anything is skipped. The keyless endpoints
 (`TOPIC_LOGS_RPC`) cost nothing but rate-limit, which is why production needs
 its own endpoints.
 

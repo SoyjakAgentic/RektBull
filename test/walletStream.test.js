@@ -102,7 +102,7 @@ test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
     for (const k of ['RPC_WS_ETHEREUM', 'RPC_WS_ROBINHOOD', 'RPC_WS_ARBITRUM']) delete process.env[k];
   }
   assert.deepEqual(ws.check({ on: 0, daily_budget: 50000, backstop_s: 30 }), { on: false, daily_budget: 50000, backstop_s: 30 });
-  assert.throws(() => ws.check({ backstop_s: 120 }), /backstop_s must be a whole number from 10 to 90/, 'never past the tracker\'s two minutes');
+  assert.throws(() => ws.check({ backstop_s: 90 }), /backstop_s must be a whole number from 10 to 60/, 'a minute of retries left within the tracker\'s two minutes');
   assert.throws(() => ws.check({ poll_s: 1 }), /poll_s must be a whole number from 5 to 60/);
 });
 
@@ -206,6 +206,19 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, 1);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM monitor_alerts')).rows[0].n, 1);
 
+  // A receipt the node doesn't have yet: asked again on the next plan, and the trade is recorded then.
+  stream._state.retryMs = 10;
+  const late = [log(H(45), USDC, W, POOL, 50_000000n, 1002), log(H(45), MEME, POOL, W, 2500n * 10n ** 18n, 1002)];
+  sock.push(inSub, late[1]);
+  await stream._drain();
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, 1, 'not yet');
+  receipts[H(45)] = { status: '0x1', from: W, to: ROUTER, blockNumber: '0x3ea', logs: late };
+  await stream.plan(); await stream._drain();
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, 2, 'read on the next plan');
+  assert.equal(stream._state.retry.size, 0);
+  await db.query(`DELETE FROM wallet_trades WHERE tx_hash = $1`, [H(45)]);
+  await db.query(`DELETE FROM monitor_alerts WHERE detail->>'tx' = $1`, [H(45)]);
+
   // 4. The backstop, a minute later, reads the same blocks: the trade is known, so it isn't described (priced) or alerted again.
   head = 1002;
   blockLogs = swap.slice(0, 2);
@@ -241,9 +254,13 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   // 8. The daily budget: once used, the subscriptions are dropped and Base is read every run until tomorrow.
   const sock2 = sockets[1];
   await admin.set('wallet_stream', { daily_budget: 1000 }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
-  for (let i = 0; i < 1000; i++) sock2.push('0xnobody', {});
+  await stream.plan(); await settle(); // the plan takes the new budget
+  const live2 = sock2.subFor(f => f.topics[1] === null);
+  for (let i = 0; i < 1000; i++) sock2.push(live2, { removed: true });
+  await settle();
+  assert.equal(sock2.subs.size, 0, 'over budget mid-burst: unsubscribed at once, not at the next plan');
   await stream.plan(); await settle();
-  assert.equal(sock2.subs.size, 0, 'over budget: unsubscribed');
+  assert.equal(sock2.subs.size, 0, 'and stays so');
   assert.equal((await stream.paces(['base'])).base, 5);
   h = await stream.health();
   assert.match(h.note, /Over budget: every chain is read every few seconds until tomorrow/);
@@ -270,11 +287,21 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   stream.read('base', stream.mark('base'));
   assert.equal((await stream.paces(['base'])).base, 60);
 
-  // 9. Switched off: the connection closes, and every chain is read every run.
+  // The saved setting is what counts, not this process's copy of it (a worker that just started has none).
   const sock3 = sockets[2];
+  await db.query(`UPDATE admin_settings SET value = '{"on": false}' WHERE key = 'wallet_stream'`);
+  assert.equal(stream.get().on, true, 'the in-memory copy still says on');
+  await stream.plan(); await settle();
+  assert.equal(sock3.readyState, 3, 'closed: the database says off');
+  await admin.set('wallet_stream', { on: true }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
+  await stream.plan(); await settle();
+  assert.equal(sockets.length, 4, 'on again');
+
+  // 9. Switched off: the connection closes, and every chain is read every run.
+  const sock4 = sockets[3];
   await admin.set('wallet_stream', { on: false }, { wallet: 'admin', action: 'wallet_stream', reason: 'test' });
   await stream.plan(); await settle();
-  assert.equal(sock3.readyState, 3, 'closed');
+  assert.equal(sock4.readyState, 3, 'closed');
   assert.equal((await stream.paces(['base'])).base, 5);
   assert.equal((await stream.health()).state, 'off');
   await cache.set('unused', 1, 1); // the cache still answers
