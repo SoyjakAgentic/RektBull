@@ -129,7 +129,7 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   const robots = await get('/robots.txt');
   assert.match(robots.type, /text\/plain/);
   assert.ok(!/Disallow/.test(robots.body), 'nothing blocked: the pages fetch /v1 as they render');
-  for (const bot of ['*', 'GPTBot', 'OAI-SearchBot', 'ClaudeBot', 'Claude-SearchBot', 'PerplexityBot', 'Google-Extended']) assert.match(robots.body, new RegExp(`^User-agent: ${bot.replace('*', '\\*')}$`, 'm'), `${bot} welcome`);
+  for (const bot of ['*', 'GPTBot', 'OAI-SearchBot', 'ClaudeBot', 'Claude-SearchBot', 'PerplexityBot', 'Google-Extended']) assert.match(robots.body, new RegExp(`^User-agent: ${bot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'), `${bot} welcome`);
   assert.match(robots.body, /^Allow: \/$/m);
   assert.match(robots.body, /^Sitemap: https:\/\/rektbull\.test\/sitemap\.xml$/m);
   const llms = await get('/llms.txt');

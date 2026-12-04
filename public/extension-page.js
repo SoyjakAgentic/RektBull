@@ -23,8 +23,11 @@
     await loadTokens();
   });
 
-  // The MetaMask Snap: install it (MetaMask asks), then hand it a link token. ?snap=local:http://localhost:8081 for development.
-  const SNAP_ID = new URLSearchParams(location.search).get('snap') || 'npm:@rektbull/presign-check';
+  // The MetaMask Snap: install it (MetaMask asks), then hand it a link token. ?snap=local:http://localhost:8081 for
+  // development, and only a Snap served on this computer: a link can't make this page install someone else's Snap and
+  // hand it a link token.
+  const DEV_SNAP = new URLSearchParams(location.search).get('snap') || '';
+  const SNAP_ID = /^local:http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}$/.test(DEV_SNAP) ? DEV_SNAP : 'npm:@rektbull/presign-check';
   $('snap-link').addEventListener('click', async () => {
     const mm = (window.RB.state.wallets.find(w => /metamask/i.test(w.info.name)) || {}).provider || (window.ethereum?.isMetaMask ? window.ethereum : null);
     if (!mm) return say('snap-msg', 'MetaMask isn\'t installed in this browser.', 'bad');

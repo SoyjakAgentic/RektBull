@@ -441,12 +441,16 @@
   }
 
   const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} };
+  // The tab is one of these names, found in the list: a name from the address bar never picks the function itself
+  // ("#constructor" used to, and threw).
+  const TABS = Object.keys(LOADERS);
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
-    tab = LOADERS[name] ? name : 'dash';
+    const pick = TABS.find(t => t === name) || 'dash';
+    tab = pick;
     for (const p of document.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
     for (const a of document.querySelectorAll('[data-tab]')) a.setAttribute('aria-current', a.dataset.tab === tab ? 'page' : 'false');
-    LOADERS[tab]().catch(err => toast(err.message));
+    LOADERS[pick]().catch(err => toast(err.message));
   }
   for (const a of document.querySelectorAll('[data-tab]')) a.addEventListener('click', e => { e.preventDefault(); history.replaceState(null, '', `#${a.dataset.tab}`); showTab(a.dataset.tab); });
   $('health-reload').addEventListener('click', () => loadHealth().catch(err => toast(err.message)));
