@@ -440,13 +440,14 @@
     refChange(`Set ${x.code}'s partner rate to ${pct === '' ? 'standard' : `${pct}%`}`, 'PUT', `/v1/admin/referrals/${x.account_id}/partner`, { pct: pct === '' ? null : Number(pct) });
   }
 
-  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} };
+  // A Map: a tab name from the address bar can only pick one of these, never a name every object has.
+  const LOADERS = new Map(Object.entries({ dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} }));;
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
-    tab = LOADERS[name] ? name : 'dash';
+    tab = LOADERS.has(name) ? name : 'dash';
     for (const p of document.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
     for (const a of document.querySelectorAll('[data-tab]')) a.setAttribute('aria-current', a.dataset.tab === tab ? 'page' : 'false');
-    LOADERS[tab]().catch(err => toast(err.message));
+    LOADERS.get(tab)().catch(err => toast(err.message));
   }
   for (const a of document.querySelectorAll('[data-tab]')) a.addEventListener('click', e => { e.preventDefault(); history.replaceState(null, '', `#${a.dataset.tab}`); showTab(a.dataset.tab); });
   $('health-reload').addEventListener('click', () => loadHealth().catch(err => toast(err.message)));

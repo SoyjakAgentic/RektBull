@@ -72,7 +72,9 @@ const approvableRates = () => [...new Set([env.asterBuilderFeeRate, env.asterAut
 function parse(signed) {
   if (typeof signed !== 'string' || signed.length > 4000) bad('That isn\'t a signed Aster request');
   const pairs = signed.split('&').map(p => { const i = p.indexOf('='); return i < 0 ? bad('That isn\'t a signed Aster request') : [p.slice(0, i), p.slice(i + 1)]; });
-  const params = {};
+  // No prototype: a name every object has (__proto__, constructor) is a parameter like any other, so the shape check
+  // sees it and refuses it, rather than it reaching Aster unchecked.
+  const params = Object.create(null);
   for (const [k, v] of pairs) {
     if (Object.prototype.hasOwnProperty.call(params, k)) bad(`"${k}" appears twice`);
     if (!/^[A-Za-z0-9._-]*$/.test(k) || !/^[A-Za-z0-9._,/-]*$/.test(v)) bad('That request holds characters RektBull doesn\'t relay');

@@ -20,15 +20,15 @@
   const q = new URLSearchParams(location.search);
   const chain = String(q.get('chain') || '').toLowerCase();
   const token = String(q.get('token') || '').toLowerCase();
-  if (!NAMES[chain] || !/^0x[0-9a-f]{40}$/.test(token)) {
+  if (!Object.hasOwn(NAMES, chain) || !/^0x[0-9a-f]{40}$/.test(token)) {
     $('find-card').hidden = false;
-    if (NAMES[chain]) $('tp-chain').value = chain;
+    if (Object.hasOwn(NAMES, chain)) $('tp-chain').value = chain;
   }
   $('tp-form').addEventListener('submit', e => {
     e.preventDefault();
     const t = $('tp-token').value.trim();
     if (!/^0x[0-9a-fA-F]{40}$/.test(t)) return say('tp-msg', 'Paste the token\'s contract address (0x…).', 'bad');
-    location.href = `/token?chain=${$('tp-chain').value}&token=${t.toLowerCase()}`;
+    location.href = `/token?chain=${encodeURIComponent($('tp-chain').value)}&token=${encodeURIComponent(t.toLowerCase())}`;
   });
   if ($('find-card').hidden === false) return;
 

@@ -65,7 +65,7 @@ test('a buy must be large enough that its fee covers the gas RektBull pays', asy
       assert.equal((await autonomous.coversGas(eth, 5000, 200000n)).ok, true, 'the real estimate is used before sending');
       const testnet = { ...eth, chainId: 84532 };
       assert.deepEqual(await autonomous.coversGas(testnet, 1), { ok: true, minUsd: 0, gasUsd: 0 }, 'test networks are free');
-      assert.match(autonomous.sendProvider(eth)._getConnection().url, /rpc\.flashbots\.net/);
+      assert.equal(new URL(autonomous.sendProvider(eth)._getConnection().url).hostname, 'rpc.flashbots.net');
       assert.doesNotMatch(autonomous.sendProvider({ ...eth, sendRpc: undefined, chainId: 8453, name: 'base' })._getConnection().url, /flashbots/);
       autonomous.close();
     });
