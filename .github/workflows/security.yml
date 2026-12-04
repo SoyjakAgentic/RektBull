@@ -1,0 +1,89 @@
+name: security
+# Scanners on RektBull's own code and its dependencies (docs/SECURITY_SCANNING.md). Each fails on anything new that
+# nobody has reviewed; reviewed exceptions live next to the code with their reasons. Tools are pinned to releases at
+# least two weeks old, and every action to a commit.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays: new advisories and rules arrive without a push
+permissions:
+  contents: read
+jobs:
+  semgrep:
+    # Semgrep's public rule sets and RektBull's own rules (.semgrep/rektbull.yml), with .semgrep/triage.json.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7, 2026-10-21
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: pip install semgrep==1.185.0
+      - run: node scripts/semgrep.mjs
+
+  secrets:
+    # gitleaks over the whole history, with the public values reviewed in .gitleaks.toml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6, 2026-06-23
+        with:
+          go-version: '1.25'
+          cache: false
+      - # The tool names the Go release it needs; Go fetches that release itself (checked against Go's checksum database).
+        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+        env:
+          GOTOOLCHAIN: auto
+      - run: ~/go/bin/gitleaks git --no-banner --redact --config .gitleaks.toml .
+
+  dependencies:
+    # Known vulnerabilities in every lockfile (npm, Cargo, pip), from OSV (GitHub's advisories, RustSec, PyPA), with
+    # the reviewed exceptions in osv-scanner.toml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6, 2026-06-23
+        with:
+          go-version: '1.25'
+          cache: false
+      - # The tool names the Go release it needs; Go fetches that release itself (checked against Go's checksum database).
+        run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+        env:
+          GOTOOLCHAIN: auto
+      - run: ~/go/bin/osv-scanner scan source -r --config osv-scanner.toml .
+
+  codeql:
+    # GitHub's CodeQL (free for public repositories): data-flow analysis of the JavaScript, the Python analyzer and
+    # these workflows. Results go to the repository's Security tab, Code scanning.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+          config: |
+            paths-ignore:
+              - node_modules
+              - '**/node_modules'
+              - test/fixtures
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          category: /language:${{ matrix.language }}
