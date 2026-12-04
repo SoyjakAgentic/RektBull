@@ -105,10 +105,19 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
       reading RektBull's own pages.
     - `js/remote-property-injection` (src/aster/relay.js): after the fix above, the parameters go into an object with
       no prototype, and every name is checked against the action's own list before anything is relayed.
-  - **For the owner to decide:** `js/clear-text-storage-of-sensitive-data` (public/predictions.js): the Polymarket
-    trading page keeps the user's own Polymarket API key in the browser tab's `sessionStorage` (never sent to
-    RektBull), so it signs only once per tab. Those credentials can cancel orders and read the account; an order still
-    needs the wallet's signature.
+  - **Accepted by the owner (4 December 2026), dismissed in the Security tab as "Won't fix":**
+    `js/clear-text-storage-of-sensitive-data` (public/predictions.js). The Polymarket trading page keeps the user's
+    own Polymarket API credentials in the browser tab's `sessionStorage`, so the wallet signs for them once per tab
+    instead of on every page load. The reasons:
+    - They're derived in the browser from the user's own wallet signature and sent only to Polymarket's order book;
+      RektBull's server never receives them.
+    - They can cancel the user's orders and read their account, but can't place an order (each one needs the wallet's
+      own signature) or move money.
+    - They stay in that tab and go when it closes (a browser restoring a session may bring them back), and a refused
+      request (401) clears them.
+    - A script running on the page could take them from memory just the same while the tab is open, so keeping them
+      in memory only would cost a signature per page load without closing that route; the page's script policy is
+      what guards against it.
 
 ## Not run here, for the owner to decide
 
