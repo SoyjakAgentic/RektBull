@@ -68,7 +68,7 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
   - **Accepted, with reasons:**
     - `zod` inside Hardhat (no fix for zod 3);
     - `elliptic` inside the Snap's build tools (no fix released);
-    - `cross-spawn` inside Jest in `snap/` (Windows only), until 13 December 2026, when its fix is two weeks old: then
+    - `cross-spawn` inside Jest in `snap/` (two advisories, both Windows only), until 13 December 2026, when its fix is two weeks old: then
       merge Dependabot's pull request for it and remove the entry;
     - 11 advisories in the Solana SDK and Anchor dependency tree: unmaintained crates, and timing or signing issues in
       host-side crypto that the program doesn't use (it holds no keys and uses the runtime's syscalls). They clear

@@ -22,6 +22,11 @@ id = "GHSA-ghv9-86vm-4v8m"
 ignoreUntil = 2026-12-14T00:00:00Z
 reason = "cross-spawn 7.0.6 (command injection through batch files), only on Windows. In snap/ it comes only through Jest (jest-changed-files, execa), a test tool run on Linux CI, never in the Snap's bundle. The fix, 7.1.0 (28 November 2026), and Dependabot's 7.1.2 (#149, 29 November) are under two weeks old; on 13 December 7.1.2 is, so merge #149 then and remove this entry."
 
+[[IgnoredVulns]]
+id = "GHSA-m6qr-m48x-3xhh"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (argument injection through backslashes before a quote), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/, on Linux CI, never in the Snap's bundle; fixed in 7.1.0 (28 November 2026), under two weeks old. Merge #149 (7.1.2) on 13 December and remove this entry. (also CVE-2026-137198)"
+
 # ── solana/ (from Anchor 0.32 and the Solana 2 SDK; fixed when those upgrade) ──
 # A program on Solana holds no private keys and does its curve and hash maths through the runtime's own syscalls, so
 # timing and signing-oracle issues in host-side crypto crates don't reach it. The tests (LiteSVM) run on CI machines with
