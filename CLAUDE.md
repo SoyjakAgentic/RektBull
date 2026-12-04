@@ -171,3 +171,5 @@
   `test/browser/`, in Playwright's Chromium; `-- name` runs one) before pushing. The Solana program in `solana/` is Rust
   (Anchor 0.32): `cargo build-sbf --arch v0` then `cargo test -p rektbull-orders` there before pushing it.
 - Schema changes are new files in `migrations/`, never edits to applied ones.
+- Security scanners run in CI (docs/SECURITY_SCANNING.md: Semgrep with RektBull's own rules, gitleaks, OSV-Scanner,
+  CodeQL, Slither). A finding is fixed, or reviewed into that scanner's exceptions file with a reason; never silenced.
