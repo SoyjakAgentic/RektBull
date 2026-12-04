@@ -234,8 +234,10 @@ async function send({ instructions, cfg, exec, record, urgent = false, tables = 
   const signature = await exec.sign(ready.messageBytes, `solana_budget:${record.side}:${record.budget_id}`);
   const sigText = b58encode(signature);
   const wire = otx.withSignature(ready.tx, exec.address, signature);
-  await db.query(`INSERT INTO sol_budget_trades (budget_id, position_id, side, mint, amount_in, min_out, reason, signature, last_valid_block_height, sent_via) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-    [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, ready.tipped ? 'jito' : 'public']);
+  await db.query(`INSERT INTO sol_budget_trades (budget_id, position_id, side, mint, amount_in, min_out, reason, signature, last_valid_block_height, sent_via, check_record, check_deadline)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12))`,
+    [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, ready.tipped ? 'jito' : 'public',
+      record.check_record || null, record.check_deadline ?? null]);
   if (ready.tipped && (await privateSend.sendJito(wire)).ok) return sigText;
   try { await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]); } catch (err) {
     await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
@@ -314,7 +316,7 @@ async function buyInto(b, m, cfg, exec) {
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
     [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
       m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);
-  const signature = await send({ instructions: built.instructions, cfg, exec, tables: m.template?.tables || [], record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason } });
+  const signature = await send({ instructions: built.instructions, cfg, exec, tables: m.template?.tables || [], record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason, check_record: built.used, check_deadline: check?.deadline } });
   return { budget: b.id, sent: true, signature, amount: sol(amount) };
 }
 
@@ -429,7 +431,7 @@ async function sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why 
   const price = await orders.chain.priority(swap, UNITS.sell).catch(() => 0);
   const built = await btx.dexSellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: sellAmount, minOut, units: UNITS.sell, microLamports: price, check });
   await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
-  await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', tables: template.tables || [], record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: sellAmount, min_out: minOut, reason: why.reason } });
+  await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', tables: template.tables || [], record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: sellAmount, min_out: minOut, reason: why.reason, check_record: built.used, check_deadline: check.deadline } });
   return true;
 }
 
@@ -564,6 +566,46 @@ async function confirmTrades() {
   }
 }
 
+/** How many used-signature records one transaction closes (close_check: two accounts each, the executor paying). */
+const CLOSES_PER_TX = 8;
+
+/**
+ * The once-only records of checker signatures (dex_buy, dex_sell; Opus 5.5 audit OS-2, OS-3) closed once their
+ * deadline has passed, the rent (about 0.0012 SOL each) back to the executor that paid it. A trade that never landed
+ * made none: marked done. Only records this executor paid for are closed; the program refuses any other.
+ */
+async function closeChecks(cfg, execOf) {
+  const { rows } = await db.query(`SELECT id, check_record FROM sol_budget_trades WHERE check_record IS NOT NULL AND check_closed_at IS NULL AND state <> 'sent'
+    AND check_deadline < now() - interval '30 seconds' ORDER BY id LIMIT $1`, [CLOSES_PER_TX * 3]);
+  if (!rows.length) return 0;
+  const accts = await orders.chain.accounts(rows.map(t => t.check_record));
+  const done = []; const open = [];
+  for (const [i, t] of rows.entries()) {
+    const rec = accts[i] ? op.decodeCheckUsed(orders.chain.dataOf(accts[i])) : null;
+    if (!rec) done.push(t.id); // never made (the trade failed) or already closed
+    else if (rec.payer === cfg.executor) open.push(t);
+    else done.push(t.id); // not ours to close
+  }
+  if (done.length) await db.query('UPDATE sol_budget_trades SET check_closed_at = now() WHERE id = ANY($1)', [done]);
+  let closed = 0;
+  for (let i = 0; i < open.length; i += CLOSES_PER_TX) {
+    const batch = open.slice(i, i + CLOSES_PER_TX);
+    try {
+      const exec = await execOf();
+      const instructions = batch.map(t => op.closeCheck({ program: cfg.program, used: t.check_record, payer: exec.address }));
+      const bh = await orders.chain.latestBlockhash();
+      const ready = otx.compile({ payer: exec.address, instructions, ...bh, tables: {} });
+      const signature = await exec.sign(ready.messageBytes, 'solana_budget:close_check');
+      await rpc.solanaRpc('sendTransaction', [otx.withSignature(ready.tx, exec.address, signature), { encoding: 'base64', maxRetries: 3 }]);
+      // Marked done once the chain shows the records gone (the next pass reads them back).
+      closed += batch.length;
+    } catch (err) {
+      logger.warn('sniper: used-signature records not closed', { error: err.message });
+    }
+  }
+  return closed;
+}
+
 /** A position's row from the program's Position account: its coins and cost, or closed (sold out) when it's gone. */
 async function syncPosition(id, soldFor = null) {
   const { rows: [p] } = await db.query('SELECT * FROM sol_budget_positions WHERE id = $1', [id]);
@@ -629,6 +671,8 @@ async function tick() {
     return exec;
   };
   const sold = await exits(cfg, execOf);
+  // Bookkeeping, not trading: the executor's rent back from used signatures' records.
+  await closeChecks(cfg, execOf).catch(err => logger.warn('sniper: closing used-signature records failed', { error: err.message }));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   const checked = await runChecks();
   const { rows: missed } = await db.query(`SELECT mint FROM snipe_candidates WHERE state = 'passed' AND migrated_at IS NOT NULL AND fired_at IS NULL LIMIT 5`);
@@ -909,7 +953,7 @@ async function recent() {
 }
 
 module.exports = {
-  DEFAULTS, CHANNEL, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, STOP_MARGIN_PCT, config, onEvent, checkCoin, runChecks, recheck, fire, exits, exitReason, marketOf, confirmTrades, reconcile, tick, listen, unlisten,
+  DEFAULTS, CHANNEL, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, STOP_MARGIN_PCT, config, onEvent, checkCoin, runChecks, recheck, fire, exits, exitReason, marketOf, confirmTrades, closeChecks, reconcile, tick, listen, unlisten,
   onFollowedBuy, copySellSignal, fireCopy,
   prepare, confirm, cancel, withdraw, setExits, list, recent, defaults, disclosure, migrationMcap,
 };

@@ -80,20 +80,36 @@ async function build() {
   // A sale through it: `amount` coins from transit, `wsolOut` wrapped SOL to transit's wrapped-SOL account.
   const sell = async (amount, wsolOut) => {
     const swap = {
-      programId: op.P.pumpAmm, data: mockData(SELL, amount, wsolOut),
-      accounts: [m(transit, true, true), m(transitCoin, true), m(coin), m(vaultCoin, true), m(vaultWsol, true), m(op.WSOL), m(transitWsol, true), m(vault), m(op.P.token), m(op.P.token)],
+      programId: op.P.pumpAmm, data: mockData(SELL, amount, wsolOut, 0x80),
+      accounts: [m(await require('../../src/trade/pumpSwap').canonicalPool(coin), true), m(transit, true, true), m(transitCoin, true), m(coin), m(vaultCoin, true), m(vaultWsol, true), m(op.WSOL), m(transitWsol, true), m(vault), m(op.P.token), m(op.P.token)],
     };
     const s = await btx.sellInstructions({ program: PROGRAM, executor: exec.address, owner: user.address, token: coin, tokenProgram: op.P.token, feeWallet: FEE_WALLET, payer: exec.address, swap, amount, minOut: 1n, units: 400_000 });
     return signed(exec.address, s.instructions, ['exec']);
   };
   const withdraw = await btx.withdrawInstructions({ program: PROGRAM, owner: user.address, token: coin, tokenProgram: op.P.token, payer: exec.address });
   const cancel = btx.cancelInstructions({ program: PROGRAM, owner: user.address, budget });
+  // dex_buy, dex_sell and close_check as the service builds them (src/trade/solanaBudgetTx.js), for tests/budget_client.rs
+  // to compare with the program's own account lists and argument encoding (Opus 5.5 audit, OS-2 and OS-3: the
+  // signature's once-only record and its hash).
+  const pool = fromSeed(Buffer.alloc(32, 21)).address;
+  const venueSwap = { programId: op.P.raydiumCpmm, data: Buffer.from('0102030405').toString('base64'), accounts: [m(pool, true), m(transit, true, true), m(transitWsol, true), m(transitCoin, true)] };
+  const check = { checker: exec.address, signature: Buffer.alloc(64, 3).toString('base64'), message: Buffer.from('RektBull check 1: a stand-in message').toString('base64'), deadline: NOW + 120 };
+  const lastIx = built => { const i = built.instructions.at(-1); return { program: i.programAddress, accounts: i.accounts.map(x => ({ address: x.address, writable: !!(x.role & 1), signer: !!(x.role & 2) })), data: Buffer.from(i.data).toString('base64') }; };
+  const dexBuy = await btx.dexBuyInstructions({ program: PROGRAM, executor: exec.address, owner: user.address, budget, token: coin, tokenProgram: op.P.token, feeWallet: FEE_WALLET, swap: venueSwap, amountIn: SOL / 10n, minOut: 7n, units: 400_000, check });
+  const dexSell = await btx.dexSellInstructions({ program: PROGRAM, executor: exec.address, owner: user.address, token: coin, tokenProgram: op.P.token, feeWallet: FEE_WALLET, payer: exec.address, swap: venueSwap, amount: 5n, minOut: 6n, units: 400_000, check });
+  const close = op.closeCheck({ program: PROGRAM, used: dexBuy.used, payer: exec.address });
+  const dex = {
+    venue: op.P.raydiumCpmm, pool, message: check.message, deadline: check.deadline, venue_data: venueSwap.data,
+    buy: { amount_in: String(SOL / 10n), min_out: '7', ...lastIx(dexBuy) },
+    sell: { amount: '5', min_out: '6', ...lastIx(dexSell) },
+    close: lastIx({ instructions: [close] }),
+  };
   const fee = op.feeOf(SOL / 10n); // 1% of the 0.1 SOL that left the user: what the exchange used plus the fee
   const net = out => out - op.feeOf(out);
 
   return {
     about: 'Built by solana/scripts/budget_client_fixture.js from src/trade/solanaBudgetTx.js; run by tests/budget_client.rs. Test keys only.',
-    program: PROGRAM, fee_wallet: FEE_WALLET, now: NOW, user: user.address, executor: exec.address, coin, budget, position, hold, vault,
+    program: PROGRAM, fee_wallet: FEE_WALLET, now: NOW, user: user.address, executor: exec.address, coin, budget, position, hold, vault, dex,
     setup: {
       mints: [{ address: coin, decimals: 6, supply: String(SUPPLY) }, { address: op.WSOL, decimals: 9, supply: '0' }],
       token_accounts: [

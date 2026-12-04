@@ -137,7 +137,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
 
     bytes32 public constant CHECK_TYPEHASH =
         keccak256(
-            "Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,bool sell,uint64 deadline)"
+            "Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,bool sell,uint256 amount,uint256 minOut,uint256 seq,uint64 deadline)"
         );
 
     address public immutable FEE_WALLET;
@@ -234,6 +234,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     mapping(uint256 => Budget) public budgets;
     mapping(uint256 => Mark[MAX_BUYS]) private _recent;
     mapping(address owner => mapping(address token => Position)) public positions;
+    /// @notice Checker signatures already used, by their digest: each signs one trade, used once (Opus 5.5 audit, OP-1).
+    mapping(bytes32 digest => bool) public checkUsed;
 
     /// @dev The pool this contract is swapping in right now: the only caller its swap callbacks accept.
     address private _activePool;
@@ -270,6 +272,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     error CoinNotAllowed();
     error VenueNotAllowed();
     error NotChecked();
+    error CheckUsed();
     error ThinPool(uint256 depth, uint256 minimum);
     error OverImpact(uint256 paid, uint256 atPoolPrice);
     error PositionElsewhere();
@@ -334,21 +337,41 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     }
 
     /// @notice The EIP-712 digest a budget's checker signs for one buy or sale of a coin in one pool (for the service and
-    ///         tests). A sale's signature is never a buy's: `sell` is signed.
-    function checkDigest(uint256 id, address token, Route calldata r, bool sell, uint64 deadline) public view returns (bytes32) {
+    ///         tests): its side, its exact amount (a buy's amountIn, a sale's coins), the least it must deliver (the
+    ///         checker prices it), and `seq` (the budget's totalUsed for a buy, the position's amount for a sale), so a
+    ///         signature is good for that one trade only, and not once the budget or position has traded since
+    ///         (Opus 5.5 audit, OP-1 and OP-3).
+    function checkDigest(uint256 id, address token, Route calldata r, bool sell, uint256 amount, uint256 minOut, uint256 seq, uint64 deadline)
+        public
+        view
+        returns (bytes32)
+    {
         return _hashTypedDataV4(
-            keccak256(abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, sell, deadline))
+            keccak256(
+                abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, sell, amount, minOut, seq, deadline)
+            )
         );
     }
 
-    /// @dev The checker's signature, for this budget, coin, pool and side, good until `deadline` (at most MAX_CHECK_TTL).
-    function _checked(uint256 id, address token, Route calldata r, bool sell, uint64 deadline, bytes calldata sig, address checker)
-        internal
-        view
-    {
+    /// @dev The checker's signature of exactly this trade, good until `deadline` (at most MAX_CHECK_TTL), used once.
+    function _checked(
+        uint256 id,
+        address token,
+        Route calldata r,
+        bool sell,
+        uint256 amount,
+        uint256 minOut,
+        uint256 seq,
+        uint64 deadline,
+        bytes calldata sig,
+        address checker
+    ) internal {
         if (deadline < block.timestamp || deadline > block.timestamp + MAX_CHECK_TTL) revert NotChecked();
-        (address signer, ECDSA.RecoverError e,) = ECDSA.tryRecover(checkDigest(id, token, r, sell, deadline), sig);
+        bytes32 digest = checkDigest(id, token, r, sell, amount, minOut, seq, deadline);
+        (address signer, ECDSA.RecoverError e,) = ECDSA.tryRecover(digest, sig);
         if (e != ECDSA.RecoverError.NoError || signer != checker) revert NotChecked();
+        if (checkUsed[digest]) revert CheckUsed();
+        checkUsed[digest] = true;
     }
 
     /// @notice The pool a route names for `token` and `quote` (address zero if the factory has none). For a v4 route,
@@ -442,7 +465,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (block.timestamp > b.validUntil) revert Expired();
         if (amountIn == 0 || amountIn > b.perTradeMax) revert OverTrade();
         if (minOut == 0) revert NoMinimum();
-        _checked(id, token, r, false, deadline, checkerSig, b.checker);
+        _checked(id, token, r, false, amountIn, minOut, b.totalUsed, deadline, checkerSig, b.checker);
         uint256 total = uint256(b.totalUsed) + amountIn;
         if (total > b.totalMax) revert OverTotal();
         uint256 slot = _windowSlot(id, b, amountIn);
@@ -487,13 +510,17 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 paid = amountIn - refund;
 
         delivered = IERC20(token).balanceOf(hold) - heldBefore;
-        if (delivered == 0 || delivered < minOut) revert BelowMinimum(delivered, minOut);
+        if (delivered == 0) revert BelowMinimum(0, minOut);
         // The price impact: what the pool took, against the coins' worth at the pool's price before the buy.
         uint256 atPoolPrice = Math.mulDiv(delivered, spotNum, spotDen);
         if (squared) atPoolPrice = Math.mulDiv(atPoolPrice, spotNum, spotDen);
         if (used * 10_000 > atPoolPrice * (10_000 + b.maxImpactBps)) revert OverImpact(used, atPoolPrice);
         uint256 supply = IERC20(token).totalSupply();
-        if (paid * supply > b.maxMcap * delivered) revert AboveMcap();
+        // paid / delivered * supply, rounded up, with no overflow (Opus 5.5 audit, OP-6).
+        if (Math.mulDiv(paid, supply, delivered, Math.Rounding.Ceil) > b.maxMcap) revert AboveMcap();
+        // The least out last: a simulation with a least out no trade meets (the service's way of pricing a buy) still
+        // reports the impact and the ceiling first.
+        if (delivered < minOut) revert BelowMinimum(delivered, minOut);
 
         b.totalUsed = uint128(total);
         _recent[id][slot] = Mark({at: uint64(block.timestamp), amount: uint192(amountIn)});
@@ -529,7 +556,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (msg.sender != p.executor) revert NotExecutor();
         if (block.timestamp > p.sellUntil) revert SellEnded();
         if (minOut == 0) revert NoMinimum();
-        _checked(p.budgetId, token, r, true, deadline, checkerSig, p.checker);
+        // The position as last recorded (what the checker read), before the hold is looked at.
+        _checked(p.budgetId, token, r, true, amount, minOut, p.amount, deadline, checkerSig, p.checker);
         address quote = p.quote;
         Venue memory v = _venue(r.venue);
         address pool = _poolOf(v, token, quote, r);
@@ -657,6 +685,10 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         returns (uint256 depth, uint256 num, uint256 den, bool squared)
     {
         if (v.swapKind == SWAP_V2 || v.swapKind == SWAP_V2_PRICED) {
+            // Not a Camelot stable pair (priced by another curve than x*y=k; Opus 5.5 audit, OP-9). Pools without
+            // stableSwap() (Aerodrome's, refused as stable by their factory lookup) answer nothing here.
+            (bool isCamelot, bytes memory st) = pool.staticcall(abi.encodeWithSignature("stableSwap()"));
+            if (isCamelot && st.length == 32 && abi.decode(st, (uint256)) != 0) revert VenueNotAllowed();
             (bool ok, bytes memory out) = pool.staticcall(abi.encodeWithSignature("getReserves()"));
             if (!ok || out.length < 64) revert VenueNotAllowed();
             (uint256 r0, uint256 r1) = abi.decode(out, (uint256, uint256));
@@ -731,13 +763,15 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
             // A native pool's quote side is native: what's paid in is unwrapped first, what comes out is wrapped after.
             address cIn = r.native && buying ? address(0) : tokenIn;
             address cOut = r.native && !buying ? address(0) : tokenOut;
+            // Only this trade's native coin is wrapped after: any forced in earlier stays out of it (Opus 5.5 audit, OP-4).
+            uint256 nativeBefore = address(this).balance;
             if (cIn == address(0)) IWrappedNativeD(WRAPPED).withdraw(amountIn);
             _activePool = pool;
             IPoolManagerD(pool).unlock(abi.encode(key, cIn == key.currency0, cIn, cOut, amountIn, cOut == address(0) ? address(this) : to));
             _activePool = address(0);
             // Native left here (a buy's unused input, or a sale's output) is wrapped again and stays here: the caller
             // measures it (a refund to the owner, or the sale's proceeds).
-            uint256 native = address(this).balance;
+            uint256 native = address(this).balance - nativeBefore;
             if (native > 0) IWrappedNativeD(WRAPPED).deposit{value: native}();
         }
     }

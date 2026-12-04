@@ -2718,6 +2718,7 @@ dependencies = [
  "solana-message 4.6.0",
  "solana-program-runtime",
  "solana-runtime-transaction",
+ "solana-sha256-hasher 2.3.0",
  "solana-signer 3.0.1",
  "solana-svm-callback",
  "solana-svm-feature-set",

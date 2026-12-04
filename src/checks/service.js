@@ -12,9 +12,13 @@
  *     vault is in the swap, and a DEX pool holds at least the budget's depth (the chain, as the program reads it);
  *   - Solana: the least out is no more than CHECKS_MAX_PRICE_GAP_BPS under its own quote, Jupiter's best price for the
  *     same trade (the program can't measure price impact on these venues, so this signature vouches for it);
- *   - EVM: the pool is the one the contract finds for the coin on that venue (the contract checks depth and impact);
- *   - what it signs is good for CHECKS_TTL_SECONDS, and on Solana only once (the budget's spend so far, or the
- *     position's coins, read here from the chain).
+ *   - EVM: the pool is the one the contract finds for the coin on that venue (the contract checks depth and impact),
+ *     and the least out is no more than CHECKS_MAX_PRICE_GAP_BPS under its own price for the trade: DexScreener's price
+ *     of the coin against the quote asset's (Opus 5.5 audit, OP-1 and OP-2). A simulation's signature (the least out at
+ *     the most there is, which can never fill) needs neither the coin's checks nor the price;
+ *   - what it signs is one exact trade (its amount and least out), good for CHECKS_TTL_SECONDS and only once (the
+ *     budget's spend so far, or the position's coins, read here from the chain, are signed; the program and the
+ *     contract also record each signature used).
  * Every decision, signed or refused, is recorded (check_decisions), and every signature in key_signatures.
  */
 const { ethers } = require('ethers');
@@ -30,7 +34,8 @@ class CheckRefused extends Error {
 }
 
 const big = (x, what) => {
-  if (!/^\d{1,30}$/.test(String(x ?? ''))) throw new CheckRefused(`${what} isn't a whole number`);
+  // Up to uint256's 78 digits: an EVM coin's raw amounts can pass 10^30.
+  if (!/^\d{1,78}$/.test(String(x ?? ''))) throw new CheckRefused(`${what} isn't a whole number`);
   return BigInt(x);
 };
 
@@ -78,6 +83,7 @@ async function checkSolana(req, { now = () => Math.floor(Date.now() / 1000), ord
     const amount = big(req.amount, 'amount'); const minOut = big(req.minOut, 'minOut');
     d.amount = amount.toString(); d.minOut = minOut.toString();
     if (amount <= 0n || minOut <= 0n) throw new CheckRefused('the amount and the least out must be above zero');
+    if (amount >= 2n ** 64n || minOut >= 2n ** 64n) throw new CheckRefused('the amount and the least out are 64-bit on Solana');
     const data = Buffer.from(String(req.swap?.data || ''), 'base64');
     const s = dex.swapOf(d.venue, data);
     if (!s) throw new CheckRefused('it isn\'t one of the single-pool swaps of a venue budgets trade on');
@@ -151,6 +157,43 @@ const DEX_BUDGETS_ABI = [
   'function positions(address, address) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
   'function poolOf(address token, address quote, (uint8 venue, uint24 fee, int24 tickSpacing, bool native) r) view returns (address)',
 ];
+const ERC20_DECIMALS = ['function decimals() view returns (uint8)'];
+const MAX_UINT = ethers.MaxUint256;
+
+/**
+ * What a trade should bring at the market's price, from the checks service's own sources: DexScreener's price of the
+ * coin (its deepest pair) and the quote asset's (a stablecoin at $1, the wrapped native coin from RektBull's prices).
+ * A buy: the coins `amount` of the quote buys after the 1% fee. A sale: the quote `amount` coins bring, less the 1%.
+ */
+async function evmFairOut({ chain, params, provider, side, coin, quote, amount }) {
+  const q = String(quote).toLowerCase();
+  const stable = params.stableQuotes.map(a => a.toLowerCase()).includes(q);
+  const [coinDec, quoteDec, got, quoteUsd] = await Promise.all([
+    new ethers.Contract(coin, ERC20_DECIMALS, provider).decimals().then(Number),
+    new ethers.Contract(q, ERC20_DECIMALS, provider).decimals().then(Number),
+    require('../lib/cache').cached(`checks:evm:price:${chain}:${coin}`, 30, () => require('../providers/dexscreener').pairs(chain, [coin])),
+    stable ? 1 : require('../providers/prices').usdPrice(chain === 'bsc' ? 'coingecko:binancecoin' : 'coingecko:ethereum'),
+  ]);
+  const coinUsd = Number(got?.[coin]?.price_usd);
+  if (!(coinUsd > 0)) throw new Error('DexScreener has no price for the coin');
+  if (!(Number(quoteUsd) > 0)) throw new Error('the quote asset\'s price couldn\'t be read');
+  // In whole numbers: each price to 15 significant digits, scaled by 10^18 (a coin's price can be far below a cent).
+  const cu = scaled(coinUsd); const qu = scaled(Number(quoteUsd));
+  if (cu === 0n || qu === 0n) throw new Error('a price is too small to price the trade');
+  const [cd, qd] = [10n ** BigInt(coinDec), 10n ** BigInt(quoteDec)];
+  if (side === 'buy') return BigInt(amount) * 9900n / 10_000n * qu * cd / (cu * qd);
+  const out = BigInt(amount) * cu * qd / (qu * cd);
+  return out - out / 100n;
+}
+
+/** A positive number as a whole number of 10^-18 units, from its 15 significant digits (exact for what's written). */
+function scaled(x) {
+  const [m, e] = Number(x).toExponential(14).split('e');
+  const [i, f = ''] = m.split('.');
+  const exp = Number(e) - f.length + 18;
+  const digits = BigInt(i + f);
+  return exp >= 0 ? digits * 10n ** BigInt(exp) : digits / 10n ** BigInt(-exp);
+}
 const { evmCheckDigest } = require('./evmCheck');
 
 // The checks service's own connection to each chain (its own RPC reads, never the trade service's).
@@ -164,9 +207,11 @@ const evmProvider = (chain, chainId) => evmProviderFor(chain, chainId);
 
 /**
  * One EVM trade: { chain, budgetId, token, route: { venue, fee, tickSpacing, native }, side, owner (a sale's: the
- * position's owner) }. → { checker, signature, deadline }, or throws CheckRefused.
+ * position's owner), amount (a buy's amountIn, a sale's coins), minOut, or simulate: true (the least out at the most
+ * there is: a signature for pricing the trade by simulating it, which can never fill) }. → { checker, signature,
+ * deadline, seq }, or throws CheckRefused.
  */
-async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks } = {}) {
+async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks, fairOut = evmFairOut } = {}) {
   const checks = [];
   const side = req.side === 'sell' ? 'sell' : req.side === 'buy' ? 'buy' : null;
   const chain = String(req.chain || '');
@@ -181,15 +226,21 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     const route = { venue: Number(r.venue), fee: Number(r.fee || 0), tickSpacing: Number(r.tickSpacing || 0), native: !!r.native };
     if (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length) throw new CheckRefused('the route names no venue the contract has');
     const budgetId = big(req.budgetId, 'budgetId');
+    const simulate = req.simulate === true;
+    const amount = big(req.amount, 'amount');
+    const minOut = simulate ? MAX_UINT : big(req.minOut, 'minOut');
+    d.amount = amount.toString(); d.minOut = simulate ? null : minOut.toString();
+    if (amount <= 0n || minOut <= 0n) throw new CheckRefused('the amount and the least out must be above zero');
     const me = await keys.evmChecker(params.chainId);
     const p = provider || evmProvider(chain, params.chainId);
     const c = new ethers.Contract(contract, DEX_BUDGETS_ABI, p);
-    let quote;
+    let quote; let seq;
     if (side === 'buy') {
       const b = await c.budgets(budgetId);
       if (b.owner === ethers.ZeroAddress) throw new CheckRefused('no such budget');
       if (b.checker.toLowerCase() !== me.address) throw new CheckRefused('the budget doesn\'t name this service as its checker');
-      quote = b.quote;
+      if (amount > BigInt(b.perTradeMax)) throw new CheckRefused('it spends more than the budget\'s per-buy limit');
+      quote = b.quote; seq = BigInt(b.totalUsed);
     } else {
       // A sale needs only its position: it still sells after the budget is cancelled.
       if (!ethers.isAddress(String(req.owner || ''))) throw new CheckRefused('a sale names the position\'s owner');
@@ -197,23 +248,35 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
       if (pos.amount === 0n) throw new CheckRefused('no position in this coin');
       if (pos.budgetId !== budgetId) throw new CheckRefused('the position is another budget\'s');
       if (pos.checker.toLowerCase() !== me.address) throw new CheckRefused('the position doesn\'t name this service as its checker');
-      quote = pos.quote;
+      if (amount > BigInt(pos.amount)) throw new CheckRefused('it sells more than the position holds');
+      quote = pos.quote; seq = BigInt(pos.amount);
     }
     checks.push({ check: side === 'buy' ? 'budget' : 'position', ok: true, detail: 'names this service as its checker', source: `${chain} RPC (the contract)` });
     const pool = await c.poolOf(d.coin, quote, route);
     d.pool = pool.toLowerCase();
     if (pool === ethers.ZeroAddress) throw new CheckRefused(`${params.venues[route.venue - 1].name} has no pool for this coin and the budget's quote.`, checks);
     checks.push({ check: 'pool', ok: true, detail: `${params.venues[route.venue - 1].name}, found from its factory (the contract checks its depth and the price impact)`, source: `${chain} RPC (the contract)` });
-    if (side === 'buy') {
-      const cc = await coinCheck(chain, d.coin);
-      checks.push(...cc.checks);
-      if (!cc.passed) throw new CheckRefused(cc.reason, checks);
+    if (simulate) {
+      checks.push({ check: 'simulation', ok: true, detail: 'its least out is the most there is: it can only be simulated, never filled', source: 'the request' });
+    } else {
+      if (side === 'buy') {
+        const cc = await coinCheck(chain, d.coin);
+        checks.push(...cc.checks);
+        if (!cc.passed) throw new CheckRefused(cc.reason, checks);
+      }
+      // The price: the least out against the service's own price for the same trade (the contract's impact check reads
+      // the pool as it is, which a trade earlier in the block can move).
+      const fair = await fairOut({ chain, params, provider: p, side, coin: d.coin, quote, amount })
+        .catch(err => { throw new CheckRefused(`The price couldn't be checked: ${err.message}.`, checks); });
+      const floor = fair * BigInt(10_000 - env.checksMaxPriceGapBps) / 10_000n;
+      if (minOut < floor) throw new CheckRefused(`Its least out is more than ${env.checksMaxPriceGapBps / 100}% under DexScreener's price for the same trade (${minOut} against ${fair}).`, checks);
+      checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, at DexScreener's price ${fair}`, source: 'DexScreener (the coin), RektBull\'s prices (the quote asset)' });
     }
     const deadline = now() + env.checksTtlSeconds;
-    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', deadline });
-    const signature = await me.signDigest(digest, `dex_check:${chain}:${side}:${budgetId}`);
+    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', amount, minOut, seq, deadline });
+    const signature = await me.signDigest(digest, `dex_check:${chain}:${side}:${budgetId}${simulate ? ':simulation' : ''}`);
     await record({ ...d, verdict: 'signed', checks, deadline });
-    return { checker: me.address, signature, deadline, checks };
+    return { checker: me.address, signature, deadline, seq: seq.toString(), checks };
   } catch (err) {
     await record({ ...d, verdict: 'refused', reason: err.message, checks: err.checks || checks });
     if (err instanceof CheckRefused) throw err;
@@ -222,6 +285,6 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
 }
 
 module.exports = {
-  checkSolana, checkEvm, evmCheckDigest, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
+  checkSolana, checkEvm, evmCheckDigest, evmFairOut, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
   _setEvmProvider: fn => { evmProviders.clear(); evmProviderFor = fn || rpcEvmProvider; },
 };

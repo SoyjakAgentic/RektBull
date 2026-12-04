@@ -172,37 +172,58 @@ test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the
   params.base.chainId = 84532;
   t.after(() => { params.base.chainId = chainId; });
   const passed = { result: { passed: true, checks: [] } };
-  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result };
+  // The service's own price for the trade: 10 out (the stand-in for DexScreener's price against the quote's).
+  const fair = { out: 10n, asked: [] };
+  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result, fairOut: async a => { fair.asked.push(a); return fair.out; } };
   const route = { venue: 2, fee: 3000, tickSpacing: 0, native: false };
-  const r = await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps);
-  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, deadline: 1_800_000_120 });
-  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the checker signed the contract\'s Check for this budget, coin, pool and side');
-  assert.equal(r.deadline, 1_800_000_120);
-  const s = await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps);
-  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, deadline: 1_800_000_120 }), s.signature), checker.address);
+  const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '1', minOut: '9' };
+  const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '9' };
+  const r = await service.checkEvm(BUY, deps);
+  // One exact trade, at the budget's spend so far, signed once (Opus 5.5 audit, OP-1).
+  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 1n, minOut: 9n, seq: 0n, deadline: 1_800_000_120 });
+  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the checker signed the contract\'s Check for this exact buy');
+  assert.deepEqual([r.deadline, r.seq], [1_800_000_120, '0']);
+  assert.deepEqual([fair.asked[0].side, fair.asked[0].amount, fair.asked[0].quote], ['buy', 1n, weth], 'priced by the service itself');
+  const s = await service.checkEvm(SELL, deps);
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, amount: 5n, minOut: 9n, seq: 5n, deadline: 1_800_000_120 }), s.signature), checker.address, 'a sale at the position\'s coins');
+  // A least out more than CHECKS_MAX_PRICE_GAP_BPS (20%) under the service's price: refused, either side.
+  await assert.rejects(service.checkEvm({ ...BUY, minOut: '7' }, deps), /more than 20% under DexScreener's price for the same trade \(7 against 10\)/);
+  await assert.rejects(service.checkEvm({ ...SELL, minOut: '7' }, deps), /more than 20% under DexScreener's price/);
+  fair.out = null;
+  deps.fairOut = async () => { throw new Error('DexScreener has no price for the coin'); };
+  await assert.rejects(service.checkEvm(BUY, deps), /The price couldn't be checked: DexScreener has no price for the coin/);
+  // A simulation's signature (a least out no trade meets) needs no price, and no coin check: it can never fill.
+  passed.result = { passed: false, checks: [], reason: 'not checked' };
+  const sim = await service.checkEvm({ ...BUY, minOut: undefined, simulate: true }, deps);
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 1n, minOut: ethers.MaxUint256, seq: 0n, deadline: 1_800_000_120 }), sim.signature), checker.address);
+  passed.result = { passed: true, checks: [] };
+  deps.fairOut = async () => 10n;
+  // More than the per-buy limit, or than the position holds: refused.
+  await assert.rejects(service.checkEvm({ ...BUY, amount: '2' }, deps), /per-buy limit/);
+  await assert.rejects(service.checkEvm({ ...SELL, amount: '6' }, deps), /more than the position holds/);
   // A sale works with the budget gone: only the position is read.
   state.budgetOwner = ethers.ZeroAddress;
-  await service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps);
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /no such budget/);
+  await service.checkEvm(SELL, deps);
+  await assert.rejects(service.checkEvm(BUY, deps), /no such budget/);
   state.budgetOwner = owner;
   // Refused: no pool on that venue, a budget or position naming another checker, another budget's position, a coin that fails.
   state.pool = ethers.ZeroAddress;
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /has no pool for this coin/);
+  await assert.rejects(service.checkEvm(BUY, deps), /has no pool for this coin/);
   state.pool = pool;
   state.budgetChecker = owner;
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /doesn't name this service/);
+  await assert.rejects(service.checkEvm(BUY, deps), /doesn't name this service/);
   state.posBudget = 8n;
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner }, deps), /another budget's/);
+  await assert.rejects(service.checkEvm(SELL, deps), /another budget's/);
   state.budgetChecker = checker.address;
   passed.result = { passed: false, checks: [], reason: 'The token check found a high risk: owner can mint.' };
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /owner can mint/);
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route: { ...route, venue: 99 }, side: 'buy' }, deps), /no venue the contract has/);
+  await assert.rejects(service.checkEvm(BUY, deps), /owner can mint/);
+  await assert.rejects(service.checkEvm({ ...BUY, route: { ...route, venue: 99 } }, deps), /no venue the contract has/);
   // Never an executor's key, and a dev key only on a test network.
   Object.assign(env, { memeBudgetsExecutor: checker.address.toLowerCase() }); keys._reset();
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /an executor's/);
+  await assert.rejects(service.checkEvm(BUY, deps), /an executor's/);
   Object.assign(env, { memeBudgetsExecutor: '' }); keys._reset();
   params.base.chainId = 8453;
-  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy' }, deps), /only sign on test networks/);
+  await assert.rejects(service.checkEvm(BUY, deps), /only sign on test networks/);
 });
 
 test('the checks route answers only the trade service, and the trade service reaches it in-process only when one process runs all', async t => {
@@ -226,4 +247,27 @@ test('the checks route answers only the trade service, and the trade service rea
   await assert.rejects(client.solana({}), client.ChecksUnavailable, 'the trade service never signs checks itself');
   Object.assign(env, { serviceRole: 'all', solanaOrdersProgramId: '' });
   await assert.rejects(client.solana({ side: 'buy' }), err => err.refused === true && /order program isn't set up/.test(err.message));
+});
+
+test('the checks service\'s own EVM price: DexScreener\'s price of the coin against the quote asset\'s, after the 1% fee', async t => {
+  const dexs = require('../src/providers/dexscreener');
+  const prices = require('../src/providers/prices');
+  const orig = { pairs: dexs.pairs, usd: prices.usdPrice };
+  t.after(() => { dexs.pairs = orig.pairs; prices.usdPrice = orig.usd; });
+  const coin = ethers.Wallet.createRandom().address.toLowerCase();
+  const params = require('../src/trade/dexBudgetParams').PARAMS.base;
+  const usdc = params.stableQuotes[0].toLowerCase();
+  const dec = new ethers.Interface(['function decimals() view returns (uint8)']);
+  const provider = { call: async x => dec.encodeFunctionResult('decimals', [x.to.toLowerCase() === usdc ? 6 : 18]) };
+  dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: 0.5 }]));
+  prices.usdPrice = async id => (id === 'coingecko:ethereum' ? 2500 : null);
+  const fair = a => service.evmFairOut({ chain: 'base', params, provider, coin, ...a });
+  // 100 USDC buys 99 USDC's worth after the fee: 198 coins at $0.50. 10 coins bring $5 of USDC, less 1%.
+  assert.equal(await fair({ side: 'buy', quote: usdc, amount: 100_000_000n }), 198n * 10n ** 18n);
+  assert.equal(await fair({ side: 'sell', quote: usdc, amount: 10n * 10n ** 18n }), 4_950_000n);
+  // In WETH at $2,500: 1 WETH buys $2,475 of coins (4,950); 5,000 coins bring 1 WETH, less 1%.
+  assert.equal(await fair({ side: 'buy', quote: params.wrapped, amount: 10n ** 18n }), 4950n * 10n ** 18n);
+  assert.equal(await fair({ side: 'sell', quote: params.wrapped, amount: 5000n * 10n ** 18n }), 99n * 10n ** 16n);
+  dexs.pairs = async () => ({});
+  await assert.rejects(fair({ side: 'buy', quote: usdc, amount: 1n, coin: ethers.Wallet.createRandom().address.toLowerCase() }), /DexScreener has no price/);
 });

@@ -30,9 +30,13 @@ describe('the DEX budget service\'s calls, against the DEX Budgets contract on a
     return r.length === 1 ? r[0] : r;
   };
   const now = async () => (await ethers.provider.getBlock('latest')).timestamp;
-  const signed = async (budgetId, r, sell) => {
+  // The checker signs one exact trade: its amount, its least out, and the budget's totalUsed (a buy) or the position's
+  // amount (a sale) as of now (Opus 5.5 audit, OP-1). With the least out at the most there is, it's a simulation's:
+  // it can never fill.
+  const signed = async (budgetId, r, sell, amount, minOut) => {
     const deadline = BigInt((await now()) + 120);
-    const digest = evmCheckDigest({ chainId: (await ethers.provider.getNetwork()).chainId, contract, budgetId, token: AERO, route: r, sell, deadline });
+    const seq = sell ? (await read('positions', [user.address, AERO])).amount : (await read('budgets', [budgetId])).totalUsed;
+    const digest = evmCheckDigest({ chainId: (await ethers.provider.getNetwork()).chainId, contract, budgetId, token: AERO, route: r, sell, amount, minOut, seq, deadline });
     return { deadline, sig: checker.signingKey.sign(digest).serialized };
   };
 
@@ -88,38 +92,51 @@ describe('the DEX budget service\'s calls, against the DEX Budgets contract on a
     assert.equal(tx.room(b, await read('recentOf', [id]), await now()).amount, E18 / 100n, 'room: the per-buy limit');
   });
 
-  it('a buy priced by simulating it with the checker\'s signature, then sent; a sale priced by an impossible minimum, then sent', async function () {
+  it('a buy priced by simulating it with an impossible minimum, then signed at its least out and sent; a sale the same way', async function () {
     if (!ethers || !route) return;
     const r = route;
-    const b = await signed(id, r, false);
+    const sim = await signed(id, r, false, E18 / 100n, tx.MAX_UINT);
     // Without the signature: refused, and the service reads why.
     let err = null;
-    try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, 1n, b.deadline, '0x') }); } catch (e) { err = e; }
+    try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, tx.MAX_UINT, sim.deadline, '0x') }); } catch (e) { err = e; }
     assert.equal(tx.budgetError(tx.revertData(err))?.name, 'NotChecked');
-    const raw = await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, 1n, b.deadline, b.sig) });
-    const delivered = BigInt(tx.BUDGETS.decodeFunctionResult('buy', raw)[0]);
+    err = null;
+    try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, tx.MAX_UINT, sim.deadline, sim.sig) }); } catch (e) { err = e; }
+    const be = tx.budgetError(tx.revertData(err));
+    assert.equal(be?.name, 'BelowMinimum', 'a simulation\'s signature never fills');
+    const delivered = BigInt(be.args[0]);
     assert.ok(delivered > 0n);
-    const receipt = await (await executor.sendTransaction({ to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, delivered * 99n / 100n, b.deadline, b.sig) })).wait();
+    // The simulation's signature doesn't buy at any other least out; the one signed for this least out does.
+    try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, 1n, sim.deadline, sim.sig) }); err = null; } catch (e) { err = e; }
+    assert.equal(tx.budgetError(tx.revertData(err))?.name, 'NotChecked');
+    const minOut = delivered * 99n / 100n;
+    const b = await signed(id, r, false, E18 / 100n, minOut);
+    const receipt = await (await executor.sendTransaction({ to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, minOut, b.deadline, b.sig) })).wait();
     const bought = tx.events(receipt.logs, contract).find(e => e.name === 'BudgetBought');
     assert.equal(String(bought.args.pool).toLowerCase(), r.pool);
     const pos = await read('positions', [user.address, AERO]);
     assert.equal(pos.checker, checker.address, 'the position keeps its checker');
-    // The sale: an impossible minimum says what it would bring; then it's sent with that, less a little.
-    const s = await signed(id, r, true);
+    // Used once: the same signature can't buy again.
+    err = null;
+    try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.buyData(id, AERO, r, E18 / 100n, minOut, b.deadline, b.sig) }); } catch (e) { err = e; }
+    assert.ok(['CheckUsed', 'NotChecked'].includes(tx.budgetError(tx.revertData(err))?.name), 'a used signature');
+    // The sale: an impossible minimum says what it would bring; then it's signed for that, less a little, and sent.
+    const s = await signed(id, r, true, pos.amount, tx.MAX_UINT);
     err = null;
     try { await ethers.provider.call({ from: executor.address, to: contract, data: tx.sellData(user.address, AERO, r, pos.amount, tx.MAX_UINT, s.deadline, s.sig) }); } catch (e) { err = e; }
     const e = tx.budgetError(tx.revertData(err));
     assert.equal(e?.name, 'BelowMinimum');
     const back = BigInt(e.args[0]);
     assert.ok(back > (E18 / 100n) * 9n / 10n, `most of it back (${back})`);
-    const sold = await (await executor.sendTransaction({ to: contract, data: tx.sellData(user.address, AERO, r, pos.amount, back * 99n / 100n, s.deadline, s.sig) })).wait();
+    const s2 = await signed(id, r, true, pos.amount, back * 99n / 100n);
+    const sold = await (await executor.sendTransaction({ to: contract, data: tx.sellData(user.address, AERO, r, pos.amount, back * 99n / 100n, s2.deadline, s2.sig) })).wait();
     assert.ok(tx.events(sold.logs, contract).find(x => x.name === 'BudgetSold'));
     assert.equal((await read('positions', [user.address, AERO])).budgetId, 0n);
   });
 
   it('the user\'s withdraw and cancel, as the service encodes them', async function () {
     if (!ethers || !route) return;
-    const b = await signed(id, route, false);
+    const b = await signed(id, route, false, E18 / 100n, 1n);
     await (await executor.sendTransaction({ to: contract, data: tx.buyData(id, AERO, route, E18 / 100n, 1n, b.deadline, b.sig) })).wait();
     const w = await send(user, tx.withdrawCall(contract, AERO));
     assert.ok(tx.events(w.logs, contract).find(x => x.name === 'PositionWithdrawn'));
