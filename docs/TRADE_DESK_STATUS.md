@@ -1,10 +1,66 @@
-# Trade desk: where we stopped
+# Trade desk: what's left before launch, and what's built
 
-*Paused on 2026-11-02 so the Safety desk could catch up; **switched back on
-for launch on 2026-11-04**. Trades the user signs open at launch on Base;
-automatic trading opens once the Trade Router is deployed on Base
-([LAUNCH_PLAN.md](LAUNCH_PLAN.md) sections 0 and 8). Design:
-[SESSION_KEYS.md](SESSION_KEYS.md).*
+*Updated 4 December 2026. At launch, users trade from their own wallets, signing each trade: on Base, and on the
+other chains in [CHAINS.md](CHAINS.md). Every automatic feature is built and switched off until its own steps below
+are done. The launch as a whole (the Safety desk, the site, deployment, legal):
+[LAUNCH_PLAN.md](LAUNCH_PLAN.md). The design: [SESSION_KEYS.md](SESSION_KEYS.md).*
+
+## What's left
+
+### 1. Before launch (the owner)
+
+1. **Real-wallet testing** ([REAL_WALLET_TESTING.md](REAL_WALLET_TESTING.md)) with MetaMask, Safe and Coinbase. It
+   answers two questions nothing else can:
+   - Does Coinbase let a website add the Spend Permission Manager as an owner (step 4.3)? If not, the Coinbase path
+     needs Coinbase's own permission screen.
+   - How does MetaMask actually show the delegation signature (step 2.7)?
+2. **One small real trade on Base mainnet that you sign yourself** (the checklist's section 5). It needs the 0x API
+   key and your wallet, not the router or the audit.
+3. **Deployment, the launch checks and the legal review:** [LAUNCH_PLAN.md](LAUNCH_PLAN.md) sections 3 to 5 and 7.
+
+### 2. The audit: one booking, and every automatic feature on a contract waits for it
+
+The Trade Router passed (November 2026). Still to audit ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), section 1):
+
+- `RektBullYieldRouter.sol`, again, with its changes since November 2026;
+- `RektBullMemeRouter.sol`;
+- the Solana order program, with budgets and its DEX venues (`dex_buy`, `dex_sell`);
+- `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol`;
+- `RektBullDexBudgets.sol`.
+
+None of them holds real funds until every finding is fixed or explicitly accepted.
+
+### 3. Switching on, one feature at a time
+
+Each is off until its steps are done. The steps are the owner's unless they say otherwise.
+
+| Feature | Waits for | Then | Details |
+|---|---|---|---|
+| Automatic trading on the Trade Router: Base, then Ethereum and Arbitrum | Real-wallet testing | Deploy each router from your hardware wallet (the scripts are ready and rehearsed); the KMS session key and the trade service, with one Base Sepolia transaction signed by it; `SESSION_KEY_ADDRESS` and `AUTO_TRADING_NETWORKS`; `_DEPLOY_TRADE=true` | [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md), [LAUNCH_PLAN.md](LAUNCH_PLAN.md) section 8 |
+| Automatic yield rebalancing | The Yield Router's re-audit | Deploy it, set `YIELD_ROUTERS`, test with MetaMask's EIP-7702 prompt, the setup page (code, section 4), `YIELD_AUTO_ENABLED`, the legal review | [YIELD_ROUTER.md](YIELD_ROUTER.md) |
+| Limit orders, stop-losses and take-profits on BNB Chain and Base (the Meme Router) | The audit | Deploy it; the executor's KMS key; `MEME_ORDERS_ENABLED`, `MEME_ROUTERS`, `MEME_ORDERS_EXECUTOR` | [MEME_ROUTER.md](MEME_ROUTER.md) |
+| Solana orders, the graduation sniper and automatic copy buys on Solana | The audit | The program's keypair made offline; deployed from your hardware wallet, then made final; the lookup table; the executor's KMS key; a devnet run; the Yellowstone stream; a few days of watching graduations before setting the sniper's defaults | [SOLANA_ORDERS.md](SOLANA_ORDERS.md) "Deploying", [SNIPER.md](SNIPER.md) "Before switching it on" |
+| The sniper and automatic copy buys on BNB Chain and Base launchpads | The audit | Deploy the Meme Budgets contract; `MEME_BUDGETS_ENABLED`, `MEME_BUDGETS`, `MEME_BUDGETS_EXECUTOR`, `KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION` | [SNIPER.md](SNIPER.md) "BNB Chain and Base" |
+| Automatic copy buys in DEX pools on Ethereum, Arbitrum, Base and BNB Chain | The audit | Deploy the DEX Budgets contract; the checks service and its key; `DEX_BUDGETS_ENABLED`, `DEX_BUDGETS`, `DEX_BUDGETS_CHECKER` | [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools", [DEPLOY.md](DEPLOY.md) "The checks service and its keys" |
+| Hyperliquid perps | Nothing | First the region headers on the load balancer (`GEO_COUNTRY_HEADER`, `GEO_SUBDIVISION_HEADER`; without them everyone is blocked), then `HL_ENABLED`. Automatic and copy trading: the KMS agent key and `HL_AGENT_ADDRESS`, a testnet run, 100 USDC on the builder address, `HL_AUTO_ENABLED` | [HYPERLIQUID.md](HYPERLIQUID.md) |
+| Aster perps | Nothing | Register the builder and keep 100 ASTER on it; `ASTER_BUILDER_ADDRESS`, `ASTER_ENABLED`; a small live test. Automatic and copy trading: the KMS key, a fixed outbound address (`ASTER_AGENT_IP_WHITELIST`), `ASTER_AUTO_ENABLED`, `HL_COPY_ENABLED` | [ASTER.md](ASTER.md) |
+| Polymarket | Nothing | The builder profile and its rates on polymarket.com, `POLYMARKET_BUILDER_CODE`, the Builder API key in Secret Manager, `POLYMARKET_ENABLED`, a first real trade. Automatic AI trading and copying: the KMS session key, `POLYMARKET_SESSION_ADDRESS`, `POLYMARKET_AUTO_ENABLED` and the admin switch. AI proposals only once the forecasts beat the market | [POLYMARKET.md](POLYMARKET.md), [AI_PROPOSALS.md](AI_PROPOSALS.md) |
+| Cross-chain swaps | Nothing | The Relay API key; the LI.FI integrator registered (until then, Relay only) | [CROSSCHAIN.md](CROSSCHAIN.md) |
+| Referral payouts | Nothing | The two KMS payout keys and their addresses; the float sent from the fee wallet | [REFERRALS.md](REFERRALS.md) |
+| Meme coin picks offered to users | A few hundred picks scored | "Offer meme proposals" in the admin panel | [MEME_PROPOSALS.md](MEME_PROPOSALS.md) |
+| The Telegram Mini App | Nothing | BotFather's menu button | [TELEGRAM_APP.md](TELEGRAM_APP.md) |
+
+### 4. Code not built yet
+
+| Item | Notes |
+|---|---|
+| The setup page for automatic yield rebalancing | The API is built |
+| Zora and Flaunch coins in budgets (Base) | They trade only through their own v4 hooks, priced in other coins: a two-step buy and a reviewed hook, decided separately ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)) |
+| Aster: Points on its fills, take-profit and stop-loss from the page, Telegram commands | [ASTER.md](ASTER.md), "Not yet" |
+| Signing in the Telegram Mini App without leaving Telegram (WalletConnect) | Waits for the owner's decision on its licence ([MOBILE.md](MOBILE.md)) |
+| Automatic trading for Phantom's EVM side | Waits for Phantom to support EIP-7702 delegations |
+| Milestone 5: Solana with Phantom (Squads Smart Account or Swig) | **For the owner to decide whether it's still wanted:** Solana's automatic trading now runs through the order program (orders and budgets), whose limits are onchain |
+| Verifying the testnet contracts on Basescan | Harmless; nice for testers |
 
 ## Done
 
@@ -33,39 +89,18 @@ Coinbase contracts), the end-to-end test of all three wallets
 (`test/autonomous.e2e.js`), the browser test (`test/browser/tradePage.js`).
 All green in CI when we stopped.
 
-## Blocked on people, not code (do these before any more trade-desk code)
+### Built since, each off until section 3
 
-1. **Real-wallet testing.** Go through [REAL_WALLET_TESTING.md](REAL_WALLET_TESTING.md)
-   with MetaMask, Safe and Coinbase. Two open questions only this answers:
-   - Does Coinbase let a website add the Spend Permission Manager as an owner
-     (step 4.3)? If not, the Coinbase path needs Coinbase's own permission screen.
-   - How MetaMask actually shows the delegation signature (step 2.7).
-2. ✅ **The audit** (milestone 0b): the owner reports the Trade Router
-   passed (November 2026). The Yield Router's audit is next; both are then
-   deployed together, guided.
-3. **Google Cloud KMS.** The KMS signer has only run against a stand-in.
-   Create the key ring and key, give only the trade service's account
-   signing rights, and sign one Base Sepolia transaction with it.
-4. **One small real approve-each trade on Base mainnet** (checklist section 5).
-   This path doesn't need the router or the audit.
-5. **The mainnet deployment** itself, from the owner's hardware wallet:
-   [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md). Everything for it is ready.
-
-## Not done yet (code)
-
-| Item | Notes |
-|---|---|
-| Mainnet router deployment | ✅ **Prepared** for Base (2026-11-08), Ethereum and Arbitrum (2026-11-11): parameters confirmed onchain, a hardware-wallet deploy script with pre-flight checks, a verify script, rehearsed on a fork of each chain in CI. The owner runs it: [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md) |
-| Verify the testnet contracts on Basescan | Not done; harmless, nice for testers |
-| ✅ Milestone 4: Ethereum and Arbitrum | **Built** (2026-11-11): `contracts/config/ethereum.json` and `arbitrum.json` (tokens, feeds and heartbeats confirmed onchain and against Chainlink's directory; no sequencer on Ethereum), one deploy script for all three chains (`deploy:<chain>`), rehearsed on a fork of each in CI; automatic trades on Ethereum go through Flashbots Protect, one in flight at a time; a buy must cover the gas RektBull pays; trades the user signs on all three chains; the Trade page picks the network. Deploying each router is the owner's step: [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md) |
-| Predictions: switch on | Register RektBull's builder profile on polymarket.com, set the fee rates there, and set `POLYMARKET_BUILDER_CODE` and the rates to match; add the Builder API key to Secret Manager; check the first real trade (POLYMARKET.md, "What to check") |
-| Predictions: automatic trading | Waiting on the owner: Session Keys can't be capped onchain, and orders sent from RektBull's servers could get around Polymarket's own geoblock (POLYMARKET.md) |
-| Perps: switch on | Create the KMS agent key (trade service only) and set `HL_AGENT_ADDRESS`; fund the builder address with 100 USDC on Hyperliquid (it can't collect fees below that); try it on Hyperliquid's testnet; set `GEO_COUNTRY_HEADER` and `GEO_SUBDIVISION_HEADER` on the load balancer first: the venues' own region lists are on from the start, so without them everyone is blocked (docs/HYPERLIQUID.md, ADMIN.md) |
-| Milestone 5: Solana with Phantom | Squads Smart Account or Swig; needs a devnet proof first (SESSION_KEYS section 3) |
-| Orders on Solana: switch on | **Built** (24 November 2026): limit buys, stop-losses, take-profits and Meme Watch exits through the order program, with the order screen and the fill service (SOLANA_ORDERS.md, "The trade service"). Off until the program is audited and deployed: then the executor's KMS key, the lookup table, a devnet run, and the settings (SOLANA_ORDERS.md, "Deploying") |
-| Phantom (EVM side) for automatic trading | Approve-each works; automatic depends on Phantom supporting EIP-7702 delegations |
-| ✅ Share the wallet code between pages | Done: `/trade` uses `public/common.js` and the shared header |
-| ✅ Automatic trading's network from settings | Done: `/trade` offers every network in `AUTO_TRADING_NETWORKS` (Base first), the test network when there's none on mainnet, and says it isn't open when there's none at all |
+| Built | What | Where |
+|---|---|---|
+| 11 November 2026 | Milestone 4: Ethereum and Arbitrum (Flashbots Protect on Ethereum), one deploy script for all three chains | [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md) |
+| 30 November 2026 | Trades the user signs on eight more chains, chosen by measured volume (Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism, Unichain) | [CHAINS.md](CHAINS.md) |
+| 11 to 24 November 2026 | Limit orders, stop-losses, take-profits and trailing stops: the Meme Router (BNB Chain and Base) and the Solana order program | [MEME_ROUTER.md](MEME_ROUTER.md), [SOLANA_ORDERS.md](SOLANA_ORDERS.md) |
+| 28 November to 3 December 2026 | Budgets: the graduation sniper and automatic copy buys on Solana (pump.fun, PumpSwap, Raydium, Orca, Meteora), BNB Chain and Base launchpads, and DEX pools on Ethereum, Arbitrum, Base and BNB Chain, with the checks service | [BUDGET_ORDERS.md](BUDGET_ORDERS.md), [SNIPER.md](SNIPER.md) |
+| 26 November to 3 December 2026 | Copy trading: one-tap copies the user signs, automatic copies within a budget, copying Hyperliquid traders (onto Hyperliquid or Aster) and Polymarket traders, and wallet rankings over 24 hours to 90 days | [WALLET_TRACKER.md](WALLET_TRACKER.md) |
+| 30 November 2026 | Aster perps | [ASTER.md](ASTER.md) |
+| 30 November to 1 December 2026 | CoW Swap orders and cross-chain swaps (Relay, LI.FI) | [COWSWAP.md](COWSWAP.md), [CROSSCHAIN.md](CROSSCHAIN.md) |
+| 17 November to 2 December 2026 | Points, referrals and referral payouts | [POINTS.md](POINTS.md), [REFERRALS.md](REFERRALS.md) |
 
 ## Known issues
 
@@ -79,9 +114,5 @@ All green in CI when we stopped.
 ## How to pick it back up
 
 1. Read this file, then SESSION_KEYS.md section 7.
-2. Run `npm test`, `cd contracts && npm test`, and
-   `TEST_DATABASE_URL=… node --test test/autonomous.e2e.js`. If the Base
-   Sepolia fork tests fail on stale feeds, see `TEST_FEED_MAX_AGE` in
-   `contracts/scripts/deploy.js`.
-3. Start with whichever of "Blocked on people" has been done; their results
-   decide what code comes next.
+2. Run the tests (CLAUDE.md lists them).
+3. Start with whichever item in sections 1 and 2 is done; its result decides what comes next.
