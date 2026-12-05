@@ -44,12 +44,24 @@ const COPY_MAX_AGE_S = 300; // the Wallet Tracker reads BNB Chain and Base every
 const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
 const pastDeadline = async notAfter => notAfter != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [notAfter])).rows[0].late;
 const SOLD_SINCE = 'The wallet it copied has sold the coin since.';
-// Whether the followed wallet sold the coin after the buy being copied (recorded after it: wallet_trades is written
-// before any signal or sale reaches the budgets). SQL, for a position's own upsert too; $1 chain, $2 wallet, $3 token,
-// $4 the copied buy's transaction.
+// Whether the followed wallet sold the coin in the copied buy's block or a later one (wallet_trades is written before any
+// signal or sale reaches the budgets). By block, not by when each was recorded: a sale whose receipt was read late is
+// recorded after later buys. A sale in the buy's own block counts: two trades in one block can't be ordered from what's
+// recorded, and a buy its wallet may have sold already isn't worth copying. SQL, for a position's own writes too;
+// $1 chain, $2 wallet, $3 token, $4 the copied buy's transaction.
 const SOLD_SINCE_SQL = (c, w, tk, tx) => `EXISTS (SELECT 1 FROM wallet_trades s WHERE s.chain = ${c} AND s.wallet = ${w} AND s.token = ${tk} AND s.side = 'sell'
-  AND s.id > (SELECT max(id) FROM wallet_trades WHERE chain = ${c} AND tx_hash = ${tx} AND wallet = ${w} AND token = ${tk} AND side = 'buy'))`;
+  AND s.block >= (SELECT max(block) FROM wallet_trades WHERE chain = ${c} AND tx_hash = ${tx} AND wallet = ${w} AND token = ${tk} AND side = 'buy'))`;
 const soldSince = async (chain, wallet, token, tx) => (await db.query(`SELECT ${SOLD_SINCE_SQL('$1::text', '$2::text', '$3::text', '$4::text')} AS sold`, [chain, wallet, token, tx])).rows[0].sold;
+// After a copy's buy and position are recorded: a sale the tracker recorded while that commit was under way (its
+// copySellSignal found no position yet, and the position's own write didn't see the sale) is requested now.
+async function soldWhileRecorded(chain, positionId, m) {
+  if (!positionId || !m.copiedTx || !m.copyWallet) return;
+  const { rowCount } = await db.query(
+    `UPDATE meme_budget_positions SET sell_requested = $5, next_attempt_at = NULL
+      WHERE id = $1 AND state = 'open' AND sell_requested IS NULL AND ${SOLD_SINCE_SQL('$2::text', '$3::text', '$4::text', '$6::text')}`,
+    [positionId, chain, m.copyWallet, m.token, `the wallet it copied (${short(m.copyWallet)}) sold`, m.copiedTx]);
+  if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, m.token]).catch(() => {});
+}
 const LOCK_ID = 727004; // one sender at a time for the executor's nonces
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -268,8 +280,9 @@ async function send(chain, contract, exec, data, record) {
   const hash = ethers.keccak256(raw);
   // Recorded with its position in one transaction, which commits only while a copy's deadline (record.notAfter) still
   // holds, checked last, once signed and written: past it, rolled back, so nothing is recorded (its position neither)
-  // nor sent (its nonce is still free: nextNonce counts only what was recorded and the node's own pending count). What's
-  // left between that check and the send is the commit itself.
+  // nor sent (its nonce is still free: nextNonce counts only what was recorded and the node's own pending count). The
+  // check comes just before the commit, so a commit that ends after the deadline still stands, and its buy is sent a
+  // moment late (within its least out).
   const late = new Error('past its deadline');
   const recorded = await db.tx(async c => {
     const positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
@@ -345,9 +358,11 @@ async function buyInto(b, m, contract, exec) {
   // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
   if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
-  // A sale by the wallet it copies, recorded after the copied buy (while this one was prepared, say, before the position
-  // was there to take it), is kept: the position opens with it requested, and an open one's own request isn't cleared.
-  const openPosition = async (q = db) => (await q.query(
+  // A sale by the wallet it copies, in the copied buy's block or later (while this one was prepared, say, before the
+  // position was there to take it), is kept: the position opens, or stays, with it requested. An open position's request
+  // from an earlier sale is dropped (its wallet bought again). One recorded while this commits: soldWhileRecorded.
+  let positionId = null;
+  const openPosition = async (q = db) => (positionId = (await q.query(
     `INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, venue, quote, copy_wallet, sell_requested)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN ${SOLD_SINCE_SQL('$3', '$10', '$5', '$12::text')} THEN $11::text END)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
@@ -357,11 +372,12 @@ async function buyInto(b, m, contract, exec) {
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = EXCLUDED.sell_requested,
        next_attempt_at = CASE WHEN EXCLUDED.sell_requested IS NULL THEN meme_budget_positions.next_attempt_at END RETURNING id`,
     [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, m.venue, b.quote, m.copyWallet || null,
-      `the wallet it copied (${short(m.copyWallet || '')}) sold`, m.copiedTx || null])).rows[0].id;
+      `the wallet it copied (${short(m.copyWallet || '')}) sold`, m.copiedTx || null])).rows[0].id);
   const hash = await send(chain, contract, exec, tx.buyData(id, m.token, m.venue, amount, minOut > 0n ? minOut : 1n),
     { budget_id: b.id, openPosition, side: 'buy', token: m.token, venue: m.venue, amount_in: amount, min_out: minOut, reason: m.reason, notAfter: m.notAfter });
   // Past the deadline once signed: neither its position nor the trade recorded, nor sent.
   if (hash === null) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
+  await soldWhileRecorded(chain, positionId, m).catch(err => logger.warn('meme budgets: a sale during the copy wasn\'t checked', { chain, token: m.token, error: err.message }));
   return { budget: b.id, sent: true, hash, amount: amount.toString() };
 }
 

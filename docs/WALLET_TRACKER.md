@@ -233,13 +233,18 @@ every lookup on the way, so a buy checked just in time can't start a copy late.
 The signal keeps its deadline (`not_after`), and the copy services check it
 again when they take the signal, once their checks are done, once each buy is
 simulated, and last inside the database transaction that records the signed
-buy and its position, which commits only while the deadline holds (past it,
-rolled back: nothing recorded, the position as it was, nothing sent; what's
-left before the send is the commit itself): a signal taken late buys nothing,
-and a deadline that passes partway stops the buys still to come. A buy the
-copied wallet has sold since (its sale recorded after the buy) isn't copied,
-and a sale that comes while a copy is prepared still reaches the position: it
-opens, or stays, with the sale requested. (While a release goes out or is rolled back, a
+buy and its position, just before it commits (past it, rolled back: nothing
+recorded, the position as it was, nothing sent; a commit that ends after the
+deadline still stands, so a buy can be sent a moment late, within its least
+out): a signal taken late buys nothing, and a deadline that passes partway
+stops the buys still to come. A buy the copied wallet has sold since isn't
+copied: a sale in the buy's block or a later one, by block rather than by when
+each was recorded (a sale whose receipt was read late is recorded after later
+buys); a sale in the buy's own block counts, as two trades in one block can't
+be ordered. A sale that comes while a copy is prepared still reaches the
+position: it opens, or stays, with the sale requested, and one recorded while
+the buy itself is being recorded (when the sale's own signal finds no position
+yet) is requested just after that commits. (While a release goes out or is rolled back, a
 copy service from before `not_after` (migration 073) may take signals and ignore
 `not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
 from when the signal was written, checked when it's taken; a signal is written
@@ -247,10 +252,13 @@ up to two minutes after the buy, so for those minutes a copy can start about
 seven minutes after the copied buy, or later after that service's own checks.)
 A buy sent in time can still land later (a private send then sent publicly, or
 a slow block), and so can a buy whose worker stopped between recording it and
-sending it: the confirmation worker sends every recorded buy once the private
-relays' grace is over, because it can't tell one never sent from one a relay
-already holds, and leaving its nonce unused would hold up every later
-transaction from that key, exits included. What such a buy pays is bounded by
+sending it, when private relays are set up: the confirmation worker sends every
+recorded private buy once the relays' grace is over, because it can't tell one
+never sent from one a relay already holds, and leaving its nonce unused would
+hold up every later transaction from that key, exits included. Without private
+relays, a buy recorded but never sent stays unsent: its nonce came from the
+node's own pending count, so the next transaction takes it, and the buy is
+marked failed once it's gone 30 minutes unseen. What such a buy pays is bounded by
 its least out, simulated in time, and on DEX Budgets by the checks service's
 own deadline. Every buy is still recorded and
 alerted (within the alert budget, like every trade: past it, recorded and shown,

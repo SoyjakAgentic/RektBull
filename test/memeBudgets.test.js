@@ -268,6 +268,43 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   const sentBeforeSold = chain.sent.length;
   assert.match((await budgets.fireCopy(soldFirst)).skipped, /has sold the coin since/);
   assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // By block, not by when each was recorded: a sale in the buy's own block, recorded before it, still counts (two trades
+  // in one block can't be ordered)...
+  const sameBlock = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'c5'.repeat(32));
+  await tradeRow('0x' + 'c6'.repeat(32), 'sell', 910);
+  await tradeRow('0x' + 'c5'.repeat(32), 'buy', 910);
+  assert.match((await budgets.fireCopy(sameBlock)).skipped || '', /has sold the coin since/, 'a sale in the same block counts');
+  assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // ...and one from an earlier block, recorded after the buy (its receipt read late), doesn't stop the copy.
+  const laterBuy = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'c7'.repeat(32));
+  await tradeRow('0x' + 'c7'.repeat(32), 'buy', 920);
+  await tradeRow('0x' + 'c8'.repeat(32), 'sell', 919);
+  const copied = await budgets.fireCopy(laterBuy);
+  assert.equal(copied.sent, 1, `an earlier sale recorded late: copied (${JSON.stringify(copied)})`);
+  assert.equal((await db.query('SELECT sell_requested FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null, 'and no sale requested');
+  // A sale recorded while the buy and its position are committed: the sale's own signal finds no open position yet (this
+  // one is reopened by that commit), and the position's write didn't see the sale; it's requested just after the commit.
+  const held = (await db.query('SELECT cost, amount, opened_at FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  await db.query(`UPDATE meme_budget_positions SET state = 'closed' WHERE id = $1`, [pos.id]);
+  const duringCommit = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'c9'.repeat(32));
+  await tradeRow('0x' + 'c9'.repeat(32), 'buy', 930);
+  const txBefore = db.tx;
+  let signalled = null;
+  db.tx = fn => txBefore.call(db, async c => {
+    const r = await fn(c);
+    if (signalled === null) { await tradeRow('0x' + 'ca'.repeat(32), 'sell', 931); signalled = await budgets.copySellSignal('bsc', FOLLOWED, FOUR); }
+    return r;
+  });
+  let duringR;
+  try { duringR = await budgets.fireCopy(duringCommit); } finally { db.tx = txBefore; }
+  assert.equal(duringR.sent, 1, JSON.stringify(duringR));
+  assert.equal(signalled, 0, 'the sale\'s signal found no open position');
+  const after = (await db.query('SELECT state, sell_requested, next_attempt_at FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.equal(after.state, 'open');
+  assert.match(after.sell_requested || '', /sold/, 'the sale is requested once the buy is recorded');
+  assert.equal(after.next_attempt_at, null, 'to be tried now');
+  // (The position as it was, for what follows.)
+  await db.query(`UPDATE meme_budget_positions SET sell_requested = NULL, cost = $2, amount = $3, opened_at = $4 WHERE id = $1`, [pos.id, held.cost, held.amount, held.opened_at]);
   // (The buy sent above, never landed here, out of the way of the exits below.)
   await db.query(`DELETE FROM meme_budget_trades WHERE state = 'sent' AND side = 'buy' AND tx_hash <> $1`, [trade.tx_hash]);
   cache._memory.clear(); await db.query('DELETE FROM cache');
