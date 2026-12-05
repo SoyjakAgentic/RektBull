@@ -336,7 +336,7 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
 
   // The alerts don't wait for the copies' block-time lookups: a buy whose block time takes 3 s is alerted before it's
   // in. A block time that can't be read is asked for once in a batch, however many of its buys are in that block; all
-  // of a batch's lookups end within LOOKUP.ms (a time not in by then: not copied). And no block time is asked for when
+  // of a batch's lookups end within LOOKUP.ms (a time not in by then: not copied; none started after it). And no block time is asked for when
   // nobody copies the wallet automatically, or when copying is off.
   {
     const myAgents = require('../src/services/myAgents');
@@ -357,10 +357,10 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       return blockTimes(chain, method, params);
     };
     const realLookup = wt.LOOKUP.ms;
-    const run = async (how, buys) => {
+    const run = async (how, buys, { blocks = 1 } = {}) => {
       lookup = how;
-      head += 3;
-      blockLogs = Array.from({ length: buys }, () => log(H(500 + n++), MEME, POOL, W, 5n * 10n ** 18n, head - 1));
+      head += 3 + blocks;
+      blockLogs = Array.from({ length: buys }, (_, i) => log(H(500 + n++), MEME, POOL, W, 5n * 10n ** 18n, head - 1 - (i % blocks)));
       events.length = 0;
       asked.length = 0;
       wt.alertWindow().left = wt.ALERTS_PER_TICK; // (the earlier reads may have spent this window's alerts)
@@ -378,9 +378,10 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       assert.equal(events.filter(e => e === 'alert').length, 6, 'alerted');
 
       wt.LOOKUP.ms = 300;
-      const took = await run('late', 1);
+      const took = await run('late', 6, { blocks: 6 });
       assert.ok(took < 2000, `the lookups end within LOOKUP.ms (the read took ${took} ms)`);
-      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: its block time wasn\'t in');
+      assert.equal(asked.length, 4, 'four lookups at a time, and none started once the time is up');
+      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: their block times weren\'t in');
       wt.LOOKUP.ms = realLookup;
       await new Promise(r => setTimeout(r, 2600)); // (the late answer, for nothing)
 

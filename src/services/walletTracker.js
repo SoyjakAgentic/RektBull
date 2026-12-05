@@ -570,19 +570,24 @@ async function sendAlerts(chain, fresh, budget, source) {
 /**
  * The buys whose block is at most MAX_BEHIND_S old by its own time, each with its deadline (notAfter: that block's
  * time plus MAX_BEHIND_S, in seconds); the rest are logged and left uncopied. Each block is asked for once per batch,
- * a failure too, several at a time, and all of them within LOOKUP.ms: a time not read by then counts as unknown.
+ * a failure too, several at a time, and all of them within LOOKUP.ms: a time not read by then counts as unknown, and
+ * no lookup starts after it.
  */
 async function youngEnough(chain, buys) {
   const until = Date.now() + LOOKUP.ms;
   const times = new Map(); // block -> its time, or why it couldn't be read
   const timeOf = block => {
     if (!times.has(block)) {
-      times.set(block, within(cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
+      // None started once the time is up (here, or after the cache was read): an answer then would be of no use.
+      const late = () => new Error(`the block times for copies took longer than ${LOOKUP.ms / 1000} seconds`);
+      const left = until - Date.now();
+      times.set(block, left <= 0 ? Promise.resolve(late()) : within(cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
+        if (Date.now() >= until) throw late();
         const b = await rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + block.toString(16), false]);
         const t = Number(b?.timestamp);
         if (!Number.isFinite(t) || t <= 0) throw new Error(`${chain}: block ${block} time unreadable`); // never cached
         return t;
-      }), Math.max(0, until - Date.now()), 'the block times for copies').catch(err => err));
+      }), left, 'the block times for copies').catch(err => err));
     }
     return times.get(block);
   };

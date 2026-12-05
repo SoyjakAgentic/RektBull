@@ -231,8 +231,8 @@ buying: a signal taken late buys nothing. Every buy is still recorded and
 alerted (within the alert budget, like every trade: past it, recorded and shown,
 not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
 service is on, and someone copies that wallet automatically), each block once
-in a batch, a failure too, and all within 10 seconds (a time not in by then:
-not copied). The alerts don't wait for them: a batch's copies and its alerts go
+in a batch, a failure too, four at a time, and all within 10 seconds (a time
+not in by then: not copied; no lookup starts after it). The alerts don't wait for them: a batch's copies and its alerts go
 at once.
 
 ## Copying a buy (one tap, built 26 November 2026)
