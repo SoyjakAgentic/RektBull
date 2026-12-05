@@ -161,6 +161,8 @@ async function loadUsed() {
   const { rows } = await db.query('SELECT value FROM cache WHERE key = $1 AND expires_at > now()', [usedKey(d)]);
   const n = Number(rows[0]?.value) || 0;
   st.used = { date: d, n: Math.max(n, st.used.date === d ? st.used.n : 0) };
+  // What the database holds is saved already: only a count above it is owed before the lock is let go.
+  if (st.saved.date !== d || n > st.saved.n) st.saved = { date: d, n };
   st.seen = {};
 }
 
@@ -366,14 +368,16 @@ async function handle(chain, txs) {
   // When each was first asked, taken now: a retry still under way when a plan expires its entry never adds it back
   // (nor with a new time), so nothing is asked for longer than RETRY_FOR_MS.
   const firstAsked = new Map(txs.map(hash => [hash, st.retry.get(`${chain}|${hash}`) ?? Date.now()]));
+  // A stopped stream's retries were cleared with it (and a new one's may have the same hashes): from a stream that's
+  // gone, nothing is asked again or settled.
   const askAgain = hash => {
     const key = `${chain}|${hash}`, since = firstAsked.get(hash);
-    if (!st.retry.has(key) && Date.now() - since <= RETRY_FOR_MS) st.retry.set(key, since);
+    if (st.epoch === epoch && !st.retry.has(key) && Date.now() - since <= RETRY_FOR_MS) st.retry.set(key, since);
   };
+  const forget = hash => { if (st.epoch === epoch) st.retry.delete(`${chain}|${hash}`); };
   let logs = [];
   const receipts = new Map();
   for (const hash of txs) {
-    const key = `${chain}|${hash}`;
     const r = await receiptOf(chain, hash).catch(err => {
       askAgain(hash);
       logger.warn('wallet stream: receipt not read yet (asked again on the next plans; the backstop reads it too)', { chain, tx: hash, error: err.message });
@@ -381,12 +385,12 @@ async function handle(chain, txs) {
     });
     // Its retry entry (and the time it was first asked) stays until it's settled: reverted, no Transfer in it, or its
     // age checked. So a check that keeps failing doesn't keep the transaction past RETRY_FOR_MS.
-    if (r?.status === '0x0') st.retry.delete(key);
+    if (r?.status === '0x0') forget(hash);
     if (!r || r.status === '0x0') continue; // reverted: nothing moved
     receipts.set(hash, r);
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
   }
-  const settled = () => { for (const hash of receipts.keys()) st.retry.delete(`${chain}|${hash}`); };
+  const settled = () => { for (const hash of receipts.keys()) forget(hash); };
   if (!logs.length) { settled(); return { trades: 0 }; }
   if (st.epoch !== epoch) return { trades: 0 };
   // Fresh only, by the tracker's own rule (its reads skip what's over 50 blocks and MAX_BEHIND_S behind): an older

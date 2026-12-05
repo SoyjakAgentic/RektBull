@@ -701,6 +701,58 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   } finally { db.query = q2; }
   await stream.plan(); await settle();
 
+  // A new lead (a fresh process: no save of its own) counts what it read from the database as saved: only what it
+  // counted since (its own subscriptions, here) is owed before it lets go, its saves failing.
+  stream._stopAll(); await stream._state.unlocking; await settle();
+  stream._state.saved = { date: null, n: 0 };
+  const dbCount = await usedRow();
+  const q3 = db.query;
+  db.query = async (sql, params) => {
+    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) throw new Error('write failed');
+    return q3.call(db, sql, params);
+  };
+  let unlocked;
+  try {
+    await stream.plan(); await settle();
+    assert.equal(stream._state.leading, true);
+    assert.deepEqual(stream._state.saved, { date: new Date().toISOString().slice(0, 10), n: dbCount }, 'what the database holds is saved');
+    stream._stopAll();
+    unlocked = stream._state.unlocking;
+    await new Promise(res => setTimeout(res, 300));
+    assert.equal(await lockFree(), false, 'kept until what it counted since is saved');
+  } finally { db.query = q3; }
+  await unlocked;
+  assert.ok(await lockFree(), 'let go once saved');
+  await stream.plan(); await settle();
+
+  // A check from a stream that has stopped (its age check answered after the stop) neither settles nor asks again a
+  // retry that a new stream holds for the same transaction.
+  const sockB = sockets[sockets.length - 1];
+  const fresh2 = [log(H(92), USDC, W, POOL, 30_000000n, 1003), log(H(92), MEME, POOL, W, 1000n * 10n ** 18n, 1003)];
+  receipts[H(92)] = { status: '0x1', from: W, to: ROUTER, blockNumber: '0x3eb', logs: fresh2 };
+  for (const answer of ['ok', 'fails']) {
+    let release, asked;
+    const gate = new Promise(res => { release = res; });
+    const askedHead = new Promise(res => { asked = res; });
+    cache.cached = (key, ttl, fn) => (key.startsWith('tracker:head:')
+      ? (asked(), gate.then(() => (answer === 'ok' ? cachedNow(key, ttl, fn) : Promise.reject(new Error('node down')))))
+      : cachedNow(key, ttl, fn));
+    try {
+      const sock = answer === 'ok' ? sockB : sockets[sockets.length - 1];
+      sock.push(sock.subFor(f => f.topics[1] === null), fresh2[1]);
+      await askedHead; // its age check waits
+      stream._stopAll(); await stream._state.unlocking;
+      if (answer === 'ok') stream._state.retry.set(`base|${H(92)}`, Date.now()); // the new stream's own retry
+      release();
+      await stream._drain();
+    } finally { cache.cached = cachedNow; }
+    if (answer === 'ok') assert.ok(stream._state.retry.has(`base|${H(92)}`), 'the new stream\'s retry kept');
+    else assert.equal(stream._state.retry.has(`base|${H(92)}`), false, 'not asked again by a stream that\'s gone');
+    stream._state.retry.clear();
+    await stream.plan(); await settle();
+    assert.equal(stream._state.leading, true);
+  }
+
   // Two admins' first changes to the setting at once (no row yet to lock): both kept.
   await db.query(`DELETE FROM admin_settings WHERE key = 'wallet_stream'`);
   await Promise.all([

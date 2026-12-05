@@ -54,7 +54,9 @@ RektBull's own node, instead of the tracker asking every few seconds:
   skips every block in between, recent ones included (a trade pushed then is
   still taken; one whose push was lost too is missed, with no alert). If its age can't be checked
   (the node doesn't answer), it's asked again on the next plans, for two
-  minutes from when it was first asked, as a receipt not read yet is. Alerts stay at most 20 every 5 seconds, shared
+  minutes from when it was first asked, as a receipt not read yet is. A check
+  that answers after the stream stopped changes nothing: what it was asking is
+  left to the backstop, and a new stream's own retries stay as they are. Alerts stay at most 20 every 5 seconds, shared
   by every chain and the pushed trades (the rest are recorded and shown). A
   receipt the node doesn't have yet is asked for
   again at once, then on each plan (every 15 seconds) for two minutes, besides
@@ -75,7 +77,7 @@ RektBull's own node, instead of the tracker asking every few seconds:
   loses what was counted since the last write that went through: about 5
   seconds while the database answers, more while writes fail or are slow;
   it's never lowered; and one letting go after streaming, with more counted than
-  it last saved, keeps the lock, so no other worker streams, until the count
+  it last saved or read from the database, keeps the lock, so no other worker streams, until the count
   is saved, trying again and again, unless the lock's
   own database connection is lost, which lets the lock go with it, or the
   worker is shutting down). It's checked on every pushed log: at it, the
