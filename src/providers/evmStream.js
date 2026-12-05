@@ -1,13 +1,14 @@
 /**
  * Event logs pushed over a WebSocket (eth_subscribe "logs"), one connection per
- * chain, for trade/memeStream.js. The URL is the provider's WebSocket endpoint
- * (Chainstack's, with its key in the URL: MEME_STREAM_WS_BASE and
- * MEME_STREAM_WS_BSC, in the environment's secret settings, never the repo or
- * chat).
+ * chain, for trade/memeStream.js (MEME_STREAM_WS_BASE, MEME_STREAM_WS_BSC) and the
+ * Wallet Tracker (services/walletStream.js, RPC_WS_<CHAIN>). The URL is the
+ * provider's WebSocket endpoint (Chainstack's, with its key in the URL), in the
+ * environment's secret settings, never the repo or chat.
  *
  * - sync(filters) keeps the live subscriptions equal to `filters` ({ key: filter }):
- *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone. An unsubscribe the provider
- *   doesn't confirm closes the connection, which comes back with only what's wanted.
+ *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone, one sync at a time. An
+ *   unsubscribe the provider doesn't confirm, or a subscribe it doesn't answer, closes the connection, which comes
+ *   back with only what's wanted.
  * - Reconnects by itself (1 s, doubling to 30 s) and subscribes everything again.
  *   Nothing is replayed: the trade service's polling covers what happened meanwhile.
  * - Asks eth_chainId every 4 minutes: Chainstack closes a connection idle for an hour.
@@ -102,17 +103,31 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
     return ok;
   }
 
-  /** Makes the live subscriptions match `filters`. Failures are logged and retried on the next sync. */
-  async function sync(filters) {
+  /**
+   * Makes the live subscriptions match `filters`. Failures are logged and retried on the next sync. One sync at a
+   * time per connection, each on what's wanted when it runs: two at once (the caller's and a reconnect's) could both
+   * subscribe a key before either is answered, leaving one subscription this side has no id for, still billing.
+   */
+  let syncing = Promise.resolve();
+  function sync(filters) {
     wanted.clear();
     for (const [k, f] of Object.entries(filters)) wanted.set(k, f);
+    const p = syncing.then(reconcile);
+    syncing = p.catch(() => {});
+    return p;
+  }
+  async function reconcile() {
     if (!status.connected) return;
+    const sock = ws;
+    const moved = () => ws !== sock || !status.connected; // closed or reopened meanwhile: the reopening's sync does it
     for (const key of [...live.keys()]) {
+      if (moved()) return;
       if (!wanted.has(key) || JSON.stringify(wanted.get(key)) !== JSON.stringify(live.get(key).filter)) {
         if (!(await unsubscribe(key))) return; // reconnecting: it subscribes what's wanted once it's back
       }
     }
-    for (const [key, filter] of wanted) {
+    for (const [key, filter] of [...wanted]) {
+      if (moved()) return;
       if (live.has(key)) continue;
       const ok = await subscribe(key, filter).catch(err => { logger.warn('evm stream: not subscribed', { chain, key, error: err.message }); return !err.noAnswer; });
       if (!ok) return; // reconnecting: it subscribes what's wanted once it's back
