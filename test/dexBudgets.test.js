@@ -213,6 +213,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.ok(slow, 'in time when written');
     assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
   } finally { adminServices.isPaused = realPaused; }
+  // And when it passes while a buy is prepared (a slow simulation): that buy isn't recorded or signed, nor any after it.
+  budgets._setProvider(() => {
+    const p = chain.provider(), slow = Object.create(p);
+    slow.call = async (t, ...r) => { if (String(t.from || '').toLowerCase() === executor) await new Promise(res => setTimeout(res, 1200)); return p.call(t, ...r); };
+    return slow;
+  });
+  try {
+    const prep = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b3'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    const r = await budgets.fireCopy(prep);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
+  } finally { budgets._setProvider(() => chain.provider()); }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);

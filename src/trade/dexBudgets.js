@@ -40,9 +40,10 @@ const COPY_CHANNEL = 'rektbull_dex_copy';
 const EXIT_CHANNEL = 'rektbull_dex_exit';
 const COPY_MAX_AGE_S = 300;
 // A signal from the wallet tracker carries its buy's deadline (not_after: the buy's block time plus two minutes); past
-// it, by the database's clock, it isn't taken, and it's checked again once the checks are done, just before the buys.
+// it, by the database's clock, it isn't taken; checked again once the checks are done, and before each buy is recorded
+// and signed (the buys after it then stop).
 const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
-const pastDeadline = async sg => sg.not_after != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [sg.not_after])).rows[0].late;
+const pastDeadline = async notAfter => notAfter != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [notAfter])).rows[0].late;
 const LOCK_ID = 727004; // the meme budgets' sender lock: one executor key, one nonce sequence
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -343,6 +344,8 @@ async function buyInto(b, m, contract, exec) {
   if (minOut <= 0n) minOut = 1n;
   const c = await checked({ ...req, minOut: minOut.toString() });
   if (c.refused) return { budget: b.id, skipped: c.refused };
+  // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
+  if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   const { rows: [p] } = await db.query(
     `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
@@ -435,17 +438,18 @@ async function fireCopy(id) {
   const exec = await executor(chain);
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
   const routes = {};
-  if (await pastDeadline(sg)) return skip(PAST_DEADLINE, cc.checks);
+  if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, cc.checks);
   const results = await withSender(async () => {
     const out = [];
     for (const b of budgets) {
       routes[b.quote] ||= await routeFor(chain, contract, sg.token, b.quote, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
       const rt = routes[b.quote];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
-      out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet }, contract, exec).catch(err => {
+      out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, notAfter: sg.not_after }, contract, exec).catch(err => {
         logger.error('dex budgets: a buy failed', { budget: b.id, token: sg.token, error: err.message });
         return { budget: b.id, error: err.message };
       }));
+      if (out.at(-1).late) break;
     }
     return out;
   }) || [{ skipped: 'another sender held the lock: the next pass buys' }];

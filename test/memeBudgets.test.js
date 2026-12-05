@@ -201,6 +201,18 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.ok(slow, 'in time when written');
     assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
   } finally { adminServices.isPaused = realPaused; }
+  // And when it passes while a buy is prepared (a slow simulation): that buy isn't recorded or signed, nor any after it.
+  const plainProvider = name => chain.provider({ bsc: 56, base: 8453 }[name]);
+  budgets._setProvider(name => {
+    const p = plainProvider(name), slow = Object.create(p);
+    slow.call = async (t, ...r) => { if (String(t.from || '').toLowerCase() === executor) await new Promise(res => setTimeout(res, 1200)); return p.call(t, ...r); };
+    return slow;
+  });
+  try {
+    const prep = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b3'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 });
+    const r = await budgets.fireCopy(prep);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
+  } finally { budgets._setProvider(plainProvider); }
   assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
   cache._memory.clear(); await db.query('DELETE FROM cache');
   const sentBefore = chain.sent.length;

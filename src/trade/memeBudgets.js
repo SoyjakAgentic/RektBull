@@ -39,9 +39,10 @@ const COPY_CHANNEL = 'rektbull_meme_copy'; // a followed wallet bought, and some
 const EXIT_CHANNEL = 'rektbull_meme_exit'; // a followed wallet sold: its copies sell now
 const COPY_MAX_AGE_S = 300; // the Wallet Tracker reads BNB Chain and Base every few seconds; an older signal isn't a copy
 // A signal from the wallet tracker carries its buy's deadline (not_after: the buy's block time plus two minutes); past
-// it, by the database's clock, it isn't taken, and it's checked again once the checks are done, just before the buys.
+// it, by the database's clock, it isn't taken; checked again once the checks are done, and before each buy is recorded
+// and signed (the buys after it then stop).
 const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
-const pastDeadline = async sg => sg.not_after != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [sg.not_after])).rows[0].late;
+const pastDeadline = async notAfter => notAfter != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [notAfter])).rows[0].late;
 const LOCK_ID = 727004; // one sender at a time for the executor's nonces
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -322,6 +323,8 @@ async function buyInto(b, m, contract, exec) {
   if (sim.delivered === undefined) return { budget: b.id, skipped: `the contract refuses it: ${sim.error}` };
   if (amount * supply > BigInt(ob.maxMcap) * sim.delivered) return { budget: b.id, skipped: 'its market cap is above the budget\'s ceiling' };
   const minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+  // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
+  if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   const { rows: [p] } = await db.query(
     `INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, venue, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
@@ -359,6 +362,7 @@ async function buyFor(chain, budgets, m, cfg) {
         logger.error('meme budgets: a buy failed', { budget: b.id, token: m.token, error: err.message });
         return { budget: b.id, error: err.message };
       }));
+      if (results.at(-1).late) break;
     }
     return results;
   });
@@ -503,8 +507,8 @@ async function fireCopy(id) {
   if (!r.passed) return skip(r.reason, r.checks);
   const budgets = await budgetsFor(sg.chain, 'copy', r.market.quote.address, sg.wallet);
   if (!budgets.length) return skip(`No copy budget in ${r.market.quote.symbol} follows this wallet.`, r.checks);
-  if (await pastDeadline(sg)) return skip(PAST_DEADLINE, r.checks);
-  const results = await buyFor(sg.chain, budgets, { token: sg.token, symbol: r.symbol, venue: r.market.venue, reason: 'copy', copyWallet: sg.wallet }, cfg);
+  if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, r.checks);
+  const results = await buyFor(sg.chain, budgets, { token: sg.token, symbol: r.symbol, venue: r.market.venue, reason: 'copy', copyWallet: sg.wallet, notAfter: sg.not_after }, cfg);
   const sent = results.filter(x => x.sent).length;
   await db.query(`UPDATE meme_copy_signals SET state = $2, checks = $3, reason = $4 WHERE id = $1`, [id, sent ? 'bought' : 'skipped', JSON.stringify(r.checks), sent ? null : (results[0]?.skipped || results[0]?.error || 'no budget could buy it')]);
   return { sent, results };
