@@ -363,12 +363,19 @@ async function handle(chain, txs) {
   const epoch = st.epoch; // the stream stopped meanwhile (switched off, the lock lost): nothing recorded or alerted from here
   const wt = require('./walletTracker');
   const walletSet = new Set(st.wallets);
+  // When each was first asked, taken now: a retry still under way when a plan expires its entry never adds it back
+  // (nor with a new time), so nothing is asked for longer than RETRY_FOR_MS.
+  const firstAsked = new Map(txs.map(hash => [hash, st.retry.get(`${chain}|${hash}`) ?? Date.now()]));
+  const askAgain = hash => {
+    const key = `${chain}|${hash}`, since = firstAsked.get(hash);
+    if (!st.retry.has(key) && Date.now() - since <= RETRY_FOR_MS) st.retry.set(key, since);
+  };
   let logs = [];
   const receipts = new Map();
   for (const hash of txs) {
     const key = `${chain}|${hash}`;
     const r = await receiptOf(chain, hash).catch(err => {
-      if (!st.retry.has(key)) st.retry.set(key, Date.now());
+      askAgain(hash);
       logger.warn('wallet stream: receipt not read yet (asked again on the next plans; the backstop reads it too)', { chain, tx: hash, error: err.message });
       return null;
     });
@@ -392,7 +399,7 @@ async function handle(chain, txs) {
     const maxBehind = far.length ? Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head)) : Infinity;
     old = new Set(far.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
   } catch (err) {
-    for (const hash of receipts.keys()) { const key = `${chain}|${hash}`; if (!st.retry.has(key)) st.retry.set(key, Date.now()); } // first asked: kept
+    for (const hash of receipts.keys()) askAgain(hash);
     logger.warn('wallet stream: pushed transactions not checked for age yet (asked again on the next plans; the backstop reads them too)', { chain, error: err.message });
     return { trades: 0 };
   }

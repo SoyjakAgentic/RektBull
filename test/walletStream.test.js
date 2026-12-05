@@ -668,6 +668,21 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   cache.cached = (key, ttl, fn) => (key.startsWith('tracker:head:') ? Promise.reject(new Error('node down')) : cachedNow(key, ttl, fn));
   try { await stream.plan(); await stream._drain(); } finally { cache.cached = cachedNow; }
   assert.equal(stream._state.retry.get(`base|${H(91)}`), firstAsked, 'not renewed');
+  // Expired by a plan while a retry's age check is still under way: that retry never adds it back.
+  let failHead;
+  const pendingHead = new Promise((res, rej) => { failHead = () => rej(new Error('node down')); });
+  pendingHead.catch(() => {});
+  stream._state.retry.set(`base|${H(91)}`, Date.now() - 119_800);
+  cache.cached = (key, ttl, fn) => (key.startsWith('tracker:head:') ? pendingHead : cachedNow(key, ttl, fn));
+  try {
+    await stream.plan(); // starts the retry, whose age check waits
+    await new Promise(res => setTimeout(res, 300));
+    stream._state.retry.delete(`base|${H(91)}`); // the next plan expired it meanwhile
+    failHead();
+    await stream._drain();
+  } finally { cache.cached = cachedNow; }
+  assert.equal(stream._state.retry.has(`base|${H(91)}`), false, 'not added back');
+  stream._state.retry.set(`base|${H(91)}`, Date.now()); // pushed again, say: asked on the next plan
   await stream.plan(); await stream._drain();
   assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, tradesNow + 1, 'recorded on the next plan');
 
