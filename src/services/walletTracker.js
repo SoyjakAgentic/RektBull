@@ -459,10 +459,10 @@ async function pool(items, n, fn) {
 async function tickChain(chain, wallets, budget) {
   // The cursor, and the database's clock before the newest block is asked for: every block after it came after that
   // moment, so it's what the cursor is stamped with (not the write's time, which is after the read's work).
+  const askedAt = Date.now(); // before the query: its own wait counts toward the last read's age
   const { rows: [cur] } = await db.query(
     `SELECT clock_timestamp() AS seen_at, c.block, EXTRACT(EPOCH FROM clock_timestamp() - c.updated_at)::float AS since_s
        FROM (SELECT 1) one LEFT JOIN wallet_tracker_cursors c ON c.chain = $1`, [chain]);
-  const askedAt = Date.now();
   const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
   let from = cur.block != null ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };

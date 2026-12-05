@@ -232,7 +232,7 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
   let n = 0;
   for (const answer of ['no time', 'refused']) {
-    for (const lastRead of ['recent', 'old', 'slow lookup']) {
+    for (const lastRead of ['recent', 'old', 'slow lookup', 'slow answer']) {
       head = 1004 + 60 + 50;
       logsAsked.length = 0;
       autoCopied.length = 0;
@@ -240,14 +240,23 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       const buy = H(200 + n++), sale = H(200 + n++);
       blockLogs = [log(buy, MEME, POOL, W, 5n * 10n ** 18n, 1050), log(sale, MEME, W, POOL, 1n * 10n ** 18n, 1060), log(sale, USDC, POOL, W, 1_000000n, 1060)];
       await db.query(`UPDATE wallet_tracker_cursors SET block = 1004, updated_at = now() - make_interval(secs => $1) WHERE chain = 'base'`,
-        [{ recent: 30, old: wt.MAX_BEHIND_S + 30, 'slow lookup': wt.MAX_BEHIND_S - 0.5 }[lastRead]]);
+        [{ recent: 30, old: wt.MAX_BEHIND_S + 30, 'slow lookup': wt.MAX_BEHIND_S - 0.5, 'slow answer': wt.MAX_BEHIND_S - 0.5 }[lastRead]]);
+      // A slow answer from the database to the cursor's query: its wait counts too.
+      const realQuery = db.query;
+      if (lastRead === 'slow answer') {
+        db.query = async (...a) => {
+          const r = await realQuery.apply(db, a);
+          if (String(a[0]).includes('clock_timestamp() AS seen_at')) await new Promise(res => setTimeout(res, 1500));
+          return r;
+        };
+      }
       const blockTimes = rpc.evmRpc;
       rpc.evmRpc = async (chain, method, params) => {
         if (method !== 'eth_getBlockByNumber') return blockTimes(chain, method, params);
         if (lastRead === 'slow lookup') await new Promise(r => setTimeout(r, 1500));
         return answer === 'no time' ? {} : Promise.reject(new Error('refused'));
       };
-      try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
+      try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; db.query = realQuery; }
       const base = logsAsked.filter(x => x.chain === 'base');
       assert.deepEqual([base[0]?.from, base[0]?.to], [lastRead === 'recent' ? 1005 : head, head],
         `${lastRead === 'recent' ? 'on from the cursor' : 'from the newest block'} (${answer}, last read ${lastRead})`);
