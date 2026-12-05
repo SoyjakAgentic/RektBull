@@ -84,7 +84,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, saved: { date: null, n: 0 }, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -135,7 +135,11 @@ function saveUsed({ tries = 1, hold = null } = {}) {
   const date = st.used.date, n = st.used.n;
   const attempt = async () => {
     for (let i = 1; ; i++) {
-      try { await writeUsed(date, n); return true; } catch (err) {
+      try {
+        await writeUsed(date, n);
+        if (st.saved.date !== date || n > st.saved.n) st.saved = { date, n }; // what the database is known to hold
+        return true;
+      } catch (err) {
         if (i === tries) logger.warn(hold ? 'wallet stream: today\'s count not saved yet; the lock is kept (no worker streams) until it is' : 'wallet stream: today\'s count not saved', { error: err.message, tries });
         if (i >= tries) {
           // Shutting down (halt): the lock goes with the process's connections. Its own connection gone, the lock went
@@ -248,6 +252,7 @@ async function planOnce() {
   if (stale()) return { stale: true };
   if (st.overBudget) return overBudget();
   for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { fold(); st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; delete st.seen[chain]; }
+  fold(); // what the subscribes just counted too
   await saveUsed();
   // Pushed transactions whose receipt couldn't be read yet: again, for two minutes.
   const again = {};
@@ -367,12 +372,16 @@ async function handle(chain, txs) {
       logger.warn('wallet stream: receipt not read yet (asked again on the next plans; the backstop reads it too)', { chain, tx: hash, error: err.message });
       return null;
     });
-    if (r) st.retry.delete(key);
+    // Its retry entry (and the time it was first asked) stays until it's settled: reverted, no Transfer in it, or its
+    // age checked. So a check that keeps failing doesn't keep the transaction past RETRY_FOR_MS.
+    if (r?.status === '0x0') st.retry.delete(key);
     if (!r || r.status === '0x0') continue; // reverted: nothing moved
     receipts.set(hash, r);
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
   }
-  if (!logs.length || st.epoch !== epoch) return { trades: 0 };
+  const settled = () => { for (const hash of receipts.keys()) st.retry.delete(`${chain}|${hash}`); };
+  if (!logs.length) { settled(); return { trades: 0 }; }
+  if (st.epoch !== epoch) return { trades: 0 };
   // Fresh only, by the tracker's own rule (its reads skip what's over 50 blocks and MAX_BEHIND_S behind): an older
   // transaction isn't a signal (a subscription pushes only new blocks, so it's a provider replaying it), whether
   // recorded before or not. If that can't be checked, the transactions are asked again on the next plans.
@@ -383,10 +392,11 @@ async function handle(chain, txs) {
     const maxBehind = far.length ? Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head)) : Infinity;
     old = new Set(far.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
   } catch (err) {
-    for (const hash of receipts.keys()) { const key = `${chain}|${hash}`; if (!st.retry.has(key)) st.retry.set(key, Date.now()); }
+    for (const hash of receipts.keys()) { const key = `${chain}|${hash}`; if (!st.retry.has(key)) st.retry.set(key, Date.now()); } // first asked: kept
     logger.warn('wallet stream: pushed transactions not checked for age yet (asked again on the next plans; the backstop reads them too)', { chain, error: err.message });
     return { trades: 0 };
   }
+  settled();
   if (old.size) {
     logger.warn('wallet stream: pushed transactions too old to be a signal, left out', { chain, txs: [...old] });
     logs = logs.filter(l => !old.has(l.transactionHash));
@@ -437,9 +447,11 @@ function stopAll() {
   closeConns();
   // Today's count is saved before the lock is let go, so the next leader starts from all of it: tried again until it
   // is, while the lock's connection holds (if that connection is lost, the lock goes with it anyway).
-  // Owed by a lead that opened connections, open now or not (the budget may have closed them, its one save failing);
-  // not by one that never streamed (the lock taken, then the count unreadable), which lets go at once.
-  const saved = st.lock && st.streamed ? saveUsed({ tries: FINAL_SAVE_TRIES, hold: st.lock }) : st.saving;
+  // Owed by a lead that opened connections, open now or not (the budget may have closed them, its one save failing),
+  // and only while it counted more than the database is known to hold: one that never streamed (the lock taken, then
+  // the count unreadable), or whose count is already saved, lets go at once (after a save under way).
+  const owed = st.streamed && st.used.date && !(st.saved.date === st.used.date && st.saved.n >= st.used.n);
+  const saved = st.lock && owed ? saveUsed({ tries: FINAL_SAVE_TRIES, hold: st.lock }) : st.saving;
   // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
   if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {

@@ -662,8 +662,29 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   } finally { cache.cached = cachedNow; }
   assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, tradesNow, 'not yet');
   assert.ok(stream._state.retry.has(`base|${H(91)}`), 'kept to ask again');
+  // Still unchecked on the next plan: the time it was first asked stays, so two minutes on it's dropped.
+  const firstAsked = Date.now() - 60_000;
+  stream._state.retry.set(`base|${H(91)}`, firstAsked);
+  cache.cached = (key, ttl, fn) => (key.startsWith('tracker:head:') ? Promise.reject(new Error('node down')) : cachedNow(key, ttl, fn));
+  try { await stream.plan(); await stream._drain(); } finally { cache.cached = cachedNow; }
+  assert.equal(stream._state.retry.get(`base|${H(91)}`), firstAsked, 'not renewed');
   await stream.plan(); await stream._drain();
   assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, tradesNow + 1, 'recorded on the next plan');
+
+  // A count already saved isn't owed again: stopping lets go at once, even while writes fail.
+  await stream.plan(); await settle();
+  assert.equal(stream._state.leading, true);
+  const q2 = db.query;
+  db.query = async (sql, params) => {
+    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) throw new Error('write failed');
+    return q2.call(db, sql, params);
+  };
+  try {
+    stream._stopAll();
+    await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 1000))]);
+    assert.ok(await lockFree(), 'let go at once: nothing counted since the last save');
+  } finally { db.query = q2; }
+  await stream.plan(); await settle();
 
   // Two admins' first changes to the setting at once (no row yet to lock): both kept.
   await db.query(`DELETE FROM admin_settings WHERE key = 'wallet_stream'`);
