@@ -12,7 +12,7 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 |---|---|---|---|
 | `semgrep` | Semgrep 1.185.0 (open-source, runs without an account; no code leaves the CI machine) | Semgrep's public rule sets for JavaScript, Node, Express, Python, Rust, Solidity, Dockerfiles, GitHub Actions and secrets (warnings and errors); RektBull's own rules (below) | `.semgrep/triage.json` |
 | `secrets` | gitleaks 8.30.1 | Keys, tokens and passwords anywhere in the git history | `.gitleaks.toml` (public addresses, made-up test values) |
-| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml`; each entry expires and is looked at again |
+| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml` in the lockfile's own directory (`contracts/`, `snap/`, `solana/`), which covers only that directory's lockfiles; each entry expires and is looked at again |
 | `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
 
@@ -43,7 +43,7 @@ findings it would have made are simply missing.
 ```sh
 pip install semgrep==1.185.0 && node scripts/semgrep.mjs
 go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks git --redact --config .gitleaks.toml .
-go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r --config osv-scanner.toml .
+go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r .
 ```
 
 ## When a scanner fails
@@ -52,7 +52,8 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
 2. A vulnerable dependency: update it, or add an npm `overrides` entry for the fixed release, if that release is at
    least two weeks old. Run the tests; for `snap/`, also check that `snap.manifest.json` still matches its bundle.
 3. Only if it can't reach users, or it's a false alarm, add it to that scanner's exceptions file with the reason.
-   Never to get CI green without reading it.
+   Never to get CI green without reading it. A dependency's goes in the `osv-scanner.toml` next to the lockfile it was
+   found in: the same package in another directory is a separate review.
 4. CodeQL alerts are reviewed in the Security tab; dismiss one there only with a reason.
 
 ## The first run (3 December 2026)
@@ -122,11 +123,16 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
 ## Since the first run
 
 - **5 December 2026:** two advisories published on 4 December, both in `snap/`'s test tools (Jest), accepted with
-  reasons in `osv-scanner.toml`:
+  reasons in `snap/osv-scanner.toml`:
   - a third `cross-spawn` advisory (Windows only), fixed in 7.1.1, which Dependabot's 7.1.2 includes: until 13
     December, like the other two;
   - `glob` 7.2.3 dropping an absolute ignore pattern under a path with braces: fixed only in glob 14.0.6, which no Jest
     release uses (Jest 29 needs glob 7, Jest 30 glob 10), so it's looked at again by 1 March 2027.
+- **5 December 2026:** the exceptions were split by directory (from CodeRabbit's review of #162). One
+  `osv-scanner.toml` passed with `--config` applied every exception to every lockfile, so a package reviewed in
+  `snap/`'s test tools would also have been ignored in the app's own lockfile. Now `contracts/`, `snap/` and `solana/`
+  each have their own file, OSV-Scanner applies each only to the lockfiles in its directory (it doesn't look in parent
+  directories), and the root and `analyzer/` have none.
 
 ## Not run here, for the owner to decide
 
