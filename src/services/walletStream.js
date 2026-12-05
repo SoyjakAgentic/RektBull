@@ -58,7 +58,9 @@ const STATE_KEY = 'wallet:stream:state';
 const STATE_FRESH_MS = 45_000;
 const STATE_TTL_S = 40; // written every 15 s
 const SAVE_MS = 5000; // today's count saved this often while leading
-const FINAL_SAVE_TRIES = 5; // the count before the lock is let go
+const FINAL_SAVE_TRIES = 5; // the count before the lock is let go (then on, every 10 s at most, while the lock holds)
+const SAVE_RETRY_MAX_MS = 10_000;
+const RECHECK_MS = 5000; // a pass still opening connections this long after it read the setting reads it again
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
 const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
@@ -82,7 +84,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -111,10 +113,13 @@ function fold() {
 }
 /**
  * Today's count, written to the database itself (a failed write is seen, unlike the cache's best effort), and never
- * lowered: a count already stored for the day that's higher stays. Saved every SAVE_MS while leading (an abrupt exit
- * loses at most that much of the count, however long a plan runs), on every plan and when it stops, where it's tried
- * again before the lock is let go. Saves run in order, and stopping waits for one under way (the budget's). Only the
- * leader saves: once stopAll() has let go, a late save never touches the next leader's count.
+ * lowered: a count already stored for the day that's higher stays. A save is tried every SAVE_MS while leading,
+ * however long a plan runs, so an abrupt exit loses what was counted since the last save that went through: about
+ * 5 seconds while the database answers, more while writes fail or are slow. Also saved on every plan, and when the
+ * stream stops: then the lock is let go only once the count is saved (tried again and again while the lock's own
+ * connection holds it; if that connection is gone, so is the lock). Saves run in order, and stopping waits for one
+ * under way (the budget's). Only the leader saves: once stopAll() has let go, a late save never touches the next
+ * leader's count. Resolves to whether this save went through.
  */
 async function writeUsed(date, n) {
   await db.query(
@@ -125,14 +130,20 @@ async function writeUsed(date, n) {
     [usedKey(date), n],
   );
 }
-function saveUsed({ tries = 1 } = {}) {
+function saveUsed({ tries = 1, hold = null } = {}) {
   if (!st.leading || !st.used.date) return st.saving;
   const date = st.used.date, n = st.used.n;
   const attempt = async () => {
     for (let i = 1; ; i++) {
-      try { return await writeUsed(date, n); } catch (err) {
-        if (i >= tries) { logger.warn('wallet stream: today\'s count not saved', { error: err.message, tries }); return; }
-        await wait(500 * i);
+      try { await writeUsed(date, n); return true; } catch (err) {
+        if (i === tries) logger.warn(hold ? 'wallet stream: today\'s count not saved yet; the lock is kept (no worker streams) until it is' : 'wallet stream: today\'s count not saved', { error: err.message, tries });
+        if (i >= tries) {
+          // Shutting down (halt): the lock goes with the process's connections. Its own connection gone, the lock went
+          // with it. Either way, nothing left to hold.
+          if (!hold || st.halted) return false;
+          if (!(await hold.query('SELECT 1').then(() => true, () => false))) return false;
+        }
+        await wait(Math.min(st.saveRetryMs * i, SAVE_RETRY_MAX_MS));
       }
     }
   };
@@ -180,11 +191,16 @@ async function planOnce() {
   // The saved setting, read from the database each pass: a worker that just started has no copy of the admin settings
   // yet, and must not stream (send the followed wallets to the provider) on the default while the owner switched it off.
   // If it can't be read, the stream stops (its permission can't be checked) and the pass fails: the tracker polls.
-  let saved;
-  try { saved = await settings.read(SETTINGS_KEY); } catch (err) { stopAll(); throw err; }
-  const s = { ...DEFAULTS, ...(saved || {}) };
+  const readSetting = async () => {
+    let saved;
+    try { saved = await settings.read(SETTINGS_KEY); } catch (err) { stopAll(); throw err; }
+    return { ...DEFAULTS, ...(saved || {}) };
+  };
+  const switchedOff = x => !x.on || require('../admin/agentStates').isOff('wallet_tracker');
+  let s = await readSetting();
+  let readAt = Date.now();
   if (stale()) return { stale: true };
-  if (!s.on || require('../admin/agentStates').isOff('wallet_tracker')) { stopAll(); await publish(s); return { off: true }; }
+  if (switchedOff(s)) { stopAll(); await publish(s); return { off: true }; }
   if (!(await lead())) return { standby: true };
   // Stopped while it took the lock: it lets the lock go again and opens nothing.
   if (stale()) { stopAll(); return { stale: true }; }
@@ -207,6 +223,14 @@ async function planOnce() {
     // Checked before each connection: stopped meanwhile, or a burst used the budget while the last one subscribed.
     if (stale()) return { stale: true };
     if (st.overBudget) break;
+    // A slow pass (a node slow to answer) doesn't open or subscribe on an old reading of the setting: switched off
+    // since, it stops here.
+    if (Date.now() - readAt >= st.recheckMs) {
+      s = await readSetting();
+      readAt = Date.now();
+      if (stale()) return { stale: true };
+      if (switchedOff(s)) { stopAll(); await publish(s); return { off: true }; }
+    }
     if (!st.conns[chain]) {
       st.conns[chain] = evmStream.connect(chain, urls()[chain], {
         onLog: (key, log) => onLog(chain, log),
@@ -328,7 +352,7 @@ async function handle(chain, txs) {
   const epoch = st.epoch; // the stream stopped meanwhile (switched off, the lock lost): nothing recorded or alerted from here
   const wt = require('./walletTracker');
   const walletSet = new Set(st.wallets);
-  const logs = [];
+  let logs = [];
   const receipts = new Map();
   for (const hash of txs) {
     const key = `${chain}|${hash}`;
@@ -343,6 +367,17 @@ async function handle(chain, txs) {
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
   }
   if (!logs.length || st.epoch !== epoch) return { trades: 0 };
+  // Fresh only, as the tracker's own reads: a transaction from further back than MAX_BEHIND_S isn't a signal (a
+  // subscription pushes only new blocks, so an old one is a provider replaying it), whether recorded before or not.
+  const head = Number(await cache.cached(`tracker:head:${chain}`, 5, () => rpc.evmRpc(chain, 'eth_blockNumber', [])));
+  const maxBehind = Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head));
+  const old = new Set(logs.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
+  if (old.size) {
+    logger.warn('wallet stream: pushed transactions too old to be a signal, left out', { chain, txs: [...old], head });
+    logs = logs.filter(l => !old.has(l.transactionHash));
+    if (!logs.length) return { trades: 0, old: old.size };
+  }
+  if (st.epoch !== epoch) return { trades: 0 };
   const txOf = hash => cache.cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const found = await wt.tradesIn(chain, logs, walletSet, txOf, async hash => receipts.get(hash) || receiptOf(chain, hash));
   // Left to the tracker's own reads (its cursor never moved for these), which the leader or the polling still do.
@@ -384,9 +419,10 @@ function stopAll() {
   st.epoch++; // a pass under way when the stream stops opens nothing more
   const had = Object.keys(st.conns).length > 0;
   closeConns();
-  // Today's count is saved before the lock is let go, so the next leader starts from all of it.
-  // Tried again if it fails (if the database stays down, the lock goes with the connection anyway).
-  const saved = had ? saveUsed({ tries: FINAL_SAVE_TRIES }) : st.saving;
+  // Today's count is saved before the lock is let go, so the next leader starts from all of it: tried again until it
+  // is, while the lock's connection holds (if that connection is lost, the lock goes with it anyway).
+  // Whenever it leads, open connections or not: the budget may have closed them, its one save failing.
+  const saved = st.lock ? saveUsed({ tries: FINAL_SAVE_TRIES, hold: st.lock }) : st.saving;
   // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
   if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {
