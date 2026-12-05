@@ -84,12 +84,21 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
-  let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node)
+  let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
+  let populateWaits = 0, signed = 0;
+  // A deadline a few seconds off, and a wait that ends just past it: the checks before a slow step have time, and the
+  // deadline has passed once that step ends, however fast or slow the machine.
+  const soon = () => Date.now() / 1000 + 2;
+  const untilPast = notAfter => new Promise(r => setTimeout(r, Math.max(0, notAfter * 1000 + 50 - Date.now())));
   budgets._setExecutor(async () => ({
     address: executor,
     signer: {
-      populateTransaction: async c => (slowPopulate && await new Promise(r => setTimeout(r, slowPopulate)), { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
-      signTransaction: t2 => exec.signTransaction(t2),
+      populateTransaction: async c => {
+        const ms = typeof slowPopulate === 'function' ? slowPopulate() : slowPopulate;
+        if (ms > 0) { populateWaits++; await new Promise(r => setTimeout(r, ms)); }
+        return { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 };
+      },
+      signTransaction: t2 => (signed++, exec.signTransaction(t2)),
     },
   }));
   chain.native.set(executor, E18);
@@ -208,30 +217,42 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match((await budgets.fireCopy(pastDue.rows[0].id)).skipped, /The copied buy was over 2 minutes old/, 'past its deadline when taken');
   const adminServices = require('../src/admin/services');
   const realPaused = adminServices.isPaused;
-  adminServices.isPaused = async (...a) => { await new Promise(r => setTimeout(r, 1200)); return realPaused.apply(adminServices, a); };
+  let pausedWaits = 0, checkedAt = 0;
+  adminServices.isPaused = async (...a) => { pausedWaits++; await untilPast(checkedAt); return realPaused.apply(adminServices, a); };
   try {
-    const slow = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b2'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    checkedAt = soon();
+    const slow = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b2'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: checkedAt });
     assert.ok(slow, 'in time when written');
     assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
+    assert.ok(pausedWaits, 'the checks were slow');
   } finally { adminServices.isPaused = realPaused; }
   // And when it passes while a buy is prepared (a slow simulation): that buy isn't recorded or signed, nor any after it.
+  let simWaits = 0, simAt = 0;
   budgets._setProvider(() => {
     const p = chain.provider(), slow = Object.create(p);
-    slow.call = async (t, ...r) => { if (String(t.from || '').toLowerCase() === executor) await new Promise(res => setTimeout(res, 1200)); return p.call(t, ...r); };
+    slow.call = async (t, ...r) => { if (String(t.from || '').toLowerCase() === executor) { simWaits++; await untilPast(simAt); } return p.call(t, ...r); };
     return slow;
   });
   try {
-    const prep = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b3'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    const signedBefore = signed, sentBeforeSim = chain.sent.length, tradesBeforeSim = (await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n;
+    simAt = soon();
+    const prep = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b3'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: simAt });
     const r = await budgets.fireCopy(prep);
     assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
+    assert.ok(simWaits, 'the simulation was slow');
+    assert.equal(signed, signedBefore, 'nothing signed');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBeforeSim, 'nothing recorded');
+    assert.equal(chain.sent.length, sentBeforeSim, 'nothing sent');
   } finally { budgets._setProvider(() => chain.provider()); }
   // And when it passes while the transaction is prepared (a slow node), once signed: neither recorded nor sent.
-  slowPopulate = 1200;
+  const populatedAt = soon(), waitsBefore = populateWaits;
+  slowPopulate = () => populatedAt * 1000 + 50 - Date.now();
   try {
     const tradesBefore = (await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, sentBefore2 = chain.sent.length;
-    const signedLate = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b4'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    const signedLate = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b4'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: populatedAt });
     const r = await budgets.fireCopy(signedLate);
     assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the transaction was prepared: ${JSON.stringify(r)}`);
+    assert.ok(populateWaits > waitsBefore, 'the node was slow');
     assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
     assert.equal(chain.sent.length, sentBefore2, 'not sent');
   } finally { slowPopulate = 0; }
@@ -248,14 +269,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     return budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: h, usd: 300, amount_whole: 100 }, opts);
   };
   const tx0 = db.tx, q0 = db.query;
-  const slowRecord = async (sql, go) => { if (/INSERT INTO dex_budget_trades/.test(typeof sql === 'string' ? sql : sql?.text)) await new Promise(r => setTimeout(r, 1200)); return go(); };
+  let recordWaits = 0, recordAt = 0;
+  const slowRecord = async (sql, go) => { if (/INSERT INTO dex_budget_trades/.test(typeof sql === 'string' ? sql : sql?.text)) { recordWaits++; await untilPast(recordAt); } return go(); };
   db.query = (sql, params) => slowRecord(sql, () => q0.call(db, sql, params));
   db.tx = fn => tx0.call(db, async c => { c.query = (sql, ...rest) => slowRecord(sql, () => Object.getPrototypeOf(c).query.call(c, sql, ...rest)); try { return await fn(c); } finally { delete c.query; } });
   try {
     const posBefore = (await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
     const tradesBefore = (await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n;
-    const r = await budgets.fireCopy(await signal('0x' + 'b5'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 }));
+    recordAt = soon();
+    const r = await budgets.fireCopy(await signal('0x' + 'b5'.repeat(32), { notAfter: recordAt }));
     assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while it was recorded: ${JSON.stringify(r)}`);
+    assert.ok(recordWaits, 'the record was slow');
     assert.equal((await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
     assert.deepEqual((await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0], posBefore, 'the position as it was');
   } finally { db.tx = tx0; db.query = q0; }
@@ -299,6 +323,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const copied = await budgets.fireCopy(laterBuy);
   assert.equal(copied.sent, 1, `an earlier sale recorded late: copied (${JSON.stringify(copied)})`);
   assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null, 'and no sale requested');
+  // The position keeps the copied buy, so a later sale by its wallet is found on every pass, even if the moment it was
+  // recorded was missed (a restart between the buy's commit and its check, say): not the earlier sale, the later one.
+  assert.equal((await db.query('SELECT copied_tx FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].copied_tx, '0x' + 'c7'.repeat(32));
+  assert.equal(await budgets.missedSales(), 0, 'not the earlier sale');
+  await tradeRow('0x' + 'cb'.repeat(32), 'sell', 921);
+  assert.equal(await budgets.missedSales(), 1, 'a later one');
+  const swept = (await db.query('SELECT sell_requested, next_attempt_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.match(swept.sell_requested || '', /sold/, 'requested');
+  assert.equal(swept.next_attempt_at, null, 'to be tried now');
+  assert.equal(await budgets.missedSales(), 0, 'once');
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
   // A sale recorded while the buy and its position are committed: the sale's own signal finds no open position yet (this
   // one is reopened by that commit), and the position's write didn't see the sale; it's requested just after the commit.
   const held = (await db.query('SELECT cost, amount, opened_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
@@ -322,6 +357,23 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal(after.next_attempt_at, null, 'to be tried now');
   // (The position as it was, for what follows.)
   await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL, cost = $2, amount = $3, opened_at = $4 WHERE id = $1`, [pos.id, held.cost, held.amount, held.opened_at]);
+  // The wallet sells after the signal's first check and before a budget's buy (while the sender's lock was awaited,
+  // or an earlier budget's buy was sent): checked again before each budget's buy, so nothing is bought.
+  const waited = await signal('0x' + 'cc'.repeat(32));
+  await tradeRow('0x' + 'cc'.repeat(32), 'buy', 940);
+  const qBefore = db.query, sentBeforeWait = chain.sent.length;
+  let checks = 0;
+  db.query = async (sql, params) => {
+    const r = await qBefore.call(db, sql, params);
+    if (/ AS sold$/.test(typeof sql === 'string' ? sql : '') && ++checks === 1) await qBefore.call(db, `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ($1, $2, $3, 941, 'sell', $4)`, ['base', FOLLOWED, '0x' + 'cd'.repeat(32), COIN]);
+    return r;
+  };
+  let waitedR;
+  try { waitedR = await budgets.fireCopy(waited); } finally { db.query = qBefore; }
+  assert.ok(checks >= 2, `checked again: ${JSON.stringify(waitedR)}`);
+  assert.match(waitedR.results?.[0]?.skipped || '', /has sold the coin since/, JSON.stringify(waitedR));
+  assert.equal(waitedR.sent, 0);
+  assert.equal(chain.sent.length, sentBeforeWait, 'nothing sent');
   // (The buy sent above, never landed here, out of the way of what follows; the budget as it was.)
   await db.query(`DELETE FROM dex_budget_trades WHERE state = 'sent' AND side = 'buy'`);
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });

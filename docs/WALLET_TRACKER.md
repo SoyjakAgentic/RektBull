@@ -176,6 +176,83 @@ own price; "not priced" is shown as no dollar figure, never a guess.
 bundler); a sale into a pool that pays native ETH without WETH (some Uniswap v4
 pools).
 
+**Falling behind:** a read that starts more than 50 blocks behind the newest
+block estimates how old those blocks are, and if that's more than two minutes it
+starts again from the newest block. The estimate comes from the chain's pace (its
+average time per block over its last 1,000 blocks, from their own block times,
+kept for an hour; Base makes one about every 0.2 seconds now), not from the missed
+blocks' own times, so the cutoff isn't exact: if the pace has changed within the
+hour, a read can skip blocks a little under two minutes old, or read on through
+some a little older. A read 50 blocks behind or less reads on from where it was,
+without that check. If the node doesn't give block times, the time of the last
+read that moved the cursor is used instead: the database's clock just before that
+read asked for the newest block (not when it finished; a read that finds no new
+block moves neither the cursor nor this time). If that was under two minutes ago,
+counting the wait for the block times, the read goes on from where it was (a sale
+or an alert in those blocks isn't lost). That time doesn't bound the blocks' age:
+a node can give a newest block that's minutes old, and the blocks after it, read
+once it catches up, can be as old. So on that read the trades are recorded and
+alerted and a sale fires the copies' exits, but no buy starts an automatic copy.
+If it was longer ago, how old the missed blocks are can't be told, so they're
+treated as too old (a trade in them could start a copy at today's prices) and the
+read starts again from the newest block too. Blocks skipped either way aren't
+read: a sale in them that the stream didn't push doesn't fire the copies' exits
+(each copy's own take-profit, stop-loss and time limit still apply). A chain
+that can't be read keeps its place, so the next read picks up what was missed.
+
+**Automatic copies only of fresh buys:** whatever the read, a buy starts an
+automatic copy (a copy budget's: Meme Budgets on BNB Chain and Base, DEX Budgets
+on Ethereum, Arbitrum, Base and BNB Chain) only if
+its own block is at most two minutes old by that block's time. The newest
+block's number isn't enough (a node can give one that's minutes old), and
+neither is how far behind the read was (a read 50 blocks behind or less isn't
+dated at all). A buy whose block time can't be read isn't copied. The copy
+signal carries the buy's deadline (its block's time plus two minutes), and the
+signal is written only if the database's clock is still before it then, after
+every lookup on the way, so a buy checked just in time can't start a copy late.
+The signal keeps its deadline (`not_after`), and the copy services check it
+again when they take the signal, once their checks are done, once each buy is
+simulated, and last inside the database transaction that records the signed
+buy and its position, just before it commits (past it, rolled back: nothing
+recorded, the position as it was, nothing sent; a commit that ends after the
+deadline still stands, so a buy can be sent a moment late, within its least
+out): a signal taken late buys nothing, and a deadline that passes partway
+stops the buys still to come. A buy the copied wallet has sold since isn't
+copied (checked when the signal is taken, and again before each budget's buy):
+a sale in the buy's block or a later one, by block rather than by when
+each was recorded (a sale whose receipt was read late is recorded after later
+buys); a sale in the buy's own block counts, as two trades in one block can't
+be ordered. A sale that comes while a copy is prepared still reaches the
+position: it opens, or stays, with the sale requested, and one recorded while
+the buy itself is being recorded (when the sale's own signal finds no position
+yet) is requested just after that commits. And every pass of the copy
+services looks again for such a sale on each open copy (its position keeps the
+copied buy's transaction, migration 074), so one whose moment was missed (a
+restart just after the commit, say) is still requested. (While a release goes out or is rolled back, a
+copy service from before `not_after` (migration 073) may take signals and ignore
+`not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
+from when the signal was written, checked when it's taken; a signal is written
+up to two minutes after the buy, so for those minutes a copy can start about
+seven minutes after the copied buy, or later after that service's own checks.)
+A buy sent in time can still land later (a private send then sent publicly, or
+a slow block), and so can a buy whose worker stopped between recording it and
+sending it, when private relays are set up: the confirmation worker sends every
+recorded private buy once the relays' grace is over, because it can't tell one
+never sent from one a relay already holds, and leaving its nonce unused would
+hold up every later transaction from that key, exits included. Without private
+relays, a buy recorded but never sent stays unsent: its nonce came from the
+node's own pending count, so the next transaction takes it, and the buy is
+marked failed once it's gone 30 minutes unseen. What such a buy pays is bounded by
+its least out, simulated in time, and on DEX Budgets by the checks service's
+own deadline. Every buy is still recorded and
+alerted (within the alert budget, like every trade: past it, recorded and shown,
+not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
+service is on, and someone copies that wallet automatically and has a copy
+budget open on that chain), each block once
+in a batch, a failure too, four at a time, and all within 10 seconds (a time
+not in by then: not copied; no lookup starts after it). The alerts don't wait for them: a batch's copies and its alerts go
+at once.
+
 ## Solana (built 23 November 2026, with the Yellowstone stream)
 
 `src/services/solanaTracker.js`.
@@ -202,72 +279,6 @@ pools).
   - the token check and, for a young token, the bundle check, on a buy alert;
   - the alert, with Solscan's link and the buy ready on the Trade desk;
   - at most 60 alerts a minute, the rest recorded and shown, not alerted.
-
-**Falling behind:** a read that starts more than 50 blocks behind the newest
-block checks how old those blocks are, and if that's more than two minutes it
-starts again from the newest block (the chain's pace is measured from its own
-blocks; Base makes one about every 0.2 seconds now). A read 50 blocks behind or
-less reads on from where it was, without that check. If the node doesn't give
-block times, the time the last read asked for the newest block is used instead
-(the database's clock just before it asked, not when the read finished): every
-missed block came after it, so if that was under two minutes ago, counting the
-wait for the block times, the read goes on from where it was (a sale or an alert
-in those blocks isn't lost). That time isn't proof of the trades' age (a node can
-give a newest block that's minutes old), so on that read the trades are recorded
-and alerted and a sale fires the copies' exits, but no buy starts an automatic
-copy. If it was longer ago, how old
-the missed blocks are can't be told, so they're treated as too old (a trade in
-them could start a copy at today's prices) and the read starts again from the
-newest block too. A chain
-that can't be read keeps its place, so the next read picks up what was missed.
-
-**Automatic copies only of fresh buys:** whatever the read, a buy starts an
-automatic copy (a copy budget's, on BNB Chain, Base or any EVM chain) only if
-its own block is at most two minutes old by that block's time. The newest
-block's number isn't enough (a node can give one that's minutes old), and
-neither is how far behind the read was (a read 50 blocks behind or less isn't
-dated at all). A buy whose block time can't be read isn't copied. The copy
-signal carries the buy's deadline (its block's time plus two minutes), and the
-signal is written only if the database's clock is still before it then, after
-every lookup on the way, so a buy checked just in time can't start a copy late.
-The signal keeps its deadline (`not_after`), and the copy services check it
-again when they take the signal, once their checks are done, once each buy is
-simulated, and last inside the database transaction that records the signed
-buy and its position, just before it commits (past it, rolled back: nothing
-recorded, the position as it was, nothing sent; a commit that ends after the
-deadline still stands, so a buy can be sent a moment late, within its least
-out): a signal taken late buys nothing, and a deadline that passes partway
-stops the buys still to come. A buy the copied wallet has sold since isn't
-copied: a sale in the buy's block or a later one, by block rather than by when
-each was recorded (a sale whose receipt was read late is recorded after later
-buys); a sale in the buy's own block counts, as two trades in one block can't
-be ordered. A sale that comes while a copy is prepared still reaches the
-position: it opens, or stays, with the sale requested, and one recorded while
-the buy itself is being recorded (when the sale's own signal finds no position
-yet) is requested just after that commits. (While a release goes out or is rolled back, a
-copy service from before `not_after` (migration 073) may take signals and ignore
-`not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
-from when the signal was written, checked when it's taken; a signal is written
-up to two minutes after the buy, so for those minutes a copy can start about
-seven minutes after the copied buy, or later after that service's own checks.)
-A buy sent in time can still land later (a private send then sent publicly, or
-a slow block), and so can a buy whose worker stopped between recording it and
-sending it, when private relays are set up: the confirmation worker sends every
-recorded private buy once the relays' grace is over, because it can't tell one
-never sent from one a relay already holds, and leaving its nonce unused would
-hold up every later transaction from that key, exits included. Without private
-relays, a buy recorded but never sent stays unsent: its nonce came from the
-node's own pending count, so the next transaction takes it, and the buy is
-marked failed once it's gone 30 minutes unseen. What such a buy pays is bounded by
-its least out, simulated in time, and on DEX Budgets by the checks service's
-own deadline. Every buy is still recorded and
-alerted (within the alert budget, like every trade: past it, recorded and shown,
-not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
-service is on, and someone copies that wallet automatically and has a copy
-budget open on that chain), each block once
-in a batch, a failure too, four at a time, and all within 10 seconds (a time
-not in by then: not copied; no lookup starts after it). The alerts don't wait for them: a batch's copies and its alerts go
-at once.
 
 ## Copying a buy (one tap, built 26 November 2026)
 

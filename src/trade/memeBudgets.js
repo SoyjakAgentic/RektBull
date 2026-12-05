@@ -62,6 +62,17 @@ async function soldWhileRecorded(chain, positionId, m) {
     [positionId, chain, m.copyWallet, m.token, `the wallet it copied (${short(m.copyWallet)}) sold`, m.copiedTx]);
   if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, m.token]).catch(() => {});
 }
+// Every pass: an open copy whose wallet has sold since the copied buy (by block), with no sale requested. The tracker's
+// signal and soldWhileRecorded request it as it's recorded; this finds one they missed (a restart between the buy's
+// commit and its check, the check's query failing), and is the same check, on what's stored with the position.
+async function missedSales() {
+  const { rows } = await db.query(
+    `SELECT id, chain, copy_wallet, token, copied_tx FROM meme_budget_positions p
+      WHERE state = 'open' AND sell_requested IS NULL AND copy_wallet IS NOT NULL AND copied_tx IS NOT NULL
+        AND ${SOLD_SINCE_SQL('p.chain', 'p.copy_wallet', 'p.token', 'p.copied_tx')} LIMIT 200`);
+  for (const p of rows) await soldWhileRecorded(p.chain, p.id, { token: p.token, copyWallet: p.copy_wallet, copiedTx: p.copied_tx });
+  return rows.length;
+}
 const LOCK_ID = 727004; // one sender at a time for the executor's nonces
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -360,12 +371,13 @@ async function buyInto(b, m, contract, exec) {
   // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
   // A sale by the wallet it copies, in the copied buy's block or later (while this one was prepared, say, before the
   // position was there to take it), is kept: the position opens, or stays, with it requested. An open position's request
-  // from an earlier sale is dropped (its wallet bought again). One recorded while this commits: soldWhileRecorded.
+  // from an earlier sale is dropped (its wallet bought again). One recorded while this commits: soldWhileRecorded, and
+  // missedSales on every pass after.
   let positionId = null;
   const openPosition = async (q = db) => (positionId = (await q.query(
-    `INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, venue, quote, copy_wallet, sell_requested)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN ${SOLD_SINCE_SQL('$3', '$10', '$5', '$12::text')} THEN $11::text END)
-     ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
+    `INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, venue, quote, copy_wallet, sell_requested, copied_tx)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN ${SOLD_SINCE_SQL('$3', '$10', '$5', '$12::text')} THEN $11::text END, $12::text)
+     ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, copied_tx = EXCLUDED.copied_tx, quote = EXCLUDED.quote,
        state = 'open', opened_at = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.opened_at ELSE now() END,
        cost = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.cost ELSE 0 END,
        amount = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.amount ELSE 0 END,
@@ -401,6 +413,9 @@ async function buyFor(chain, budgets, m, cfg) {
   const out = await withSender(async () => {
     const results = [];
     for (const b of budgets) {
+      // A copy, again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier
+      // buys sent. (A graduation snipe copies no one.)
+      if (m.copiedTx && await soldSince(chain, m.copyWallet, m.token, m.copiedTx)) { results.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
       results.push(await buyInto(b, m, cfg.contracts[chain], exec).catch(err => {
         logger.error('meme budgets: a buy failed', { budget: b.id, token: m.token, error: err.message });
         return { budget: b.id, error: err.message };
@@ -732,6 +747,7 @@ async function tick() {
   if (cfg.off || !env.databaseUrl) return { skipped: cfg.off || 'no database' };
   await reconcile();
   await confirmTrades();
+  await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
   const sold = await exits(cfg);
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   for (const chain of Object.keys(cfg.contracts)) await watchGraduations(chain).catch(err => logger.warn('meme budgets: graduations not read', { chain, error: err.message }));
@@ -1000,7 +1016,7 @@ async function recent(chain) {
 
 module.exports = {
   DEFAULTS, SOL_DEFAULTS, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, LOCK_ID,
-  config, ready, contractCheck, marketOf, simulate, simulateBuy, checkCoin, quotesOf, watchGraduations, runChecks, fire, onFollowedBuy, copySellSignal, fireCopy,
+  config, ready, contractCheck, marketOf, simulate, simulateBuy, checkCoin, quotesOf, watchGraduations, runChecks, fire, onFollowedBuy, copySellSignal, missedSales, fireCopy,
   exitReason, exits, confirmTrades, syncPosition, reconcile, tick, listen, unlisten,
   prepare, confirm, cancel, withdraw, setExits, list, recent, defaults, disclosure, graduationMcap,
   _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },
