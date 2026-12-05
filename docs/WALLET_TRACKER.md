@@ -45,10 +45,13 @@ RektBull's own node, instead of the tracker asking every few seconds:
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
-  backstop reads what's final. A pushed transaction from further back than
-  two minutes isn't a signal (a subscription pushes only new blocks, so it's a
-  provider replaying an old one), and is left out, as the tracker's own reads
-  leave it. Alerts stay at most 20 every 5 seconds, shared
+  backstop reads what's final. A pushed transaction more than 50 blocks
+  and more than two minutes behind the chain's newest block isn't a signal (a
+  subscription pushes only new blocks, so it's a provider replaying an old one),
+  and is left out: the same rule the tracker's own reads use to skip what they
+  fell behind on (within 50 blocks, both take it). If its age can't be checked
+  (the node doesn't answer), it's asked again on the next plans for two
+  minutes, as a receipt not read yet is. Alerts stay at most 20 every 5 seconds, shared
   by every chain and the pushed trades (the rest are recorded and shown). A
   receipt the node doesn't have yet is asked for
   again at once, then on each plan (every 15 seconds) for two minutes, besides
@@ -68,8 +71,8 @@ RektBull's own node, instead of the tracker asking every few seconds:
   every 5 seconds while it leads, whatever a plan is doing, so an abrupt exit
   loses what was counted since the last write that went through: about 5
   seconds while the database answers, more while writes fail or are slow;
-  it's never lowered; and one letting go keeps the lock, so no other worker
-  streams, until the count is saved, trying again and again, unless the lock's
+  it's never lowered; and one letting go after streaming keeps the lock, so no
+  other worker streams, until the count is saved, trying again and again, unless the lock's
   own database connection is lost, which lets the lock go with it, or the
   worker is shutting down). It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
@@ -81,7 +84,8 @@ RektBull's own node, instead of the tracker asking every few seconds:
   that just started never streams (sending the followed wallets to the
   provider) while the owner has it switched off. A plan still opening
   connections 5 seconds after it read the setting (a node slow to answer)
-  reads it again before the next one. If it can't be read, the stream stops
+  reads it again before the next one, and a budget lowered meanwhile applies
+  from there; the budget is checked again right before each connection. If it can't be read, the stream stops
   (its permission can't be checked) and every chain is polled until it can.
 - **One plan at a time:** plans run in order, never overlapping (one still
   running when the next is due is skipped); on each connection, one change of

@@ -84,7 +84,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -207,31 +207,36 @@ async function planOnce() {
   st.wallets = (await require('./walletTracker').walletsWatched()).sort();
   if (st.used.date !== today()) await loadUsed();
   if (stale()) return { stale: true };
-  st.budget = s.daily_budget;
-  st.overBudget = fold() >= s.daily_budget;
-  if (st.overBudget) {
-    // Over today's budget: no connection at all until tomorrow. Closing the socket ends every subscription at the
-    // provider, which an unsubscribe can't promise (one lost or unanswered leaves it billing).
+  // Over today's budget: no connection at all until tomorrow. Closing the socket ends every subscription at the
+  // provider, which an unsubscribe can't promise (one lost or unanswered leaves it billing).
+  const overBudget = async () => {
     closeConns();
     await saveUsed();
     await cache.set(STATE_KEY, stateNow(s), STATE_TTL_S).catch(() => {});
     return { chains: [], wallets: st.wallets.length, over_budget: true };
-  }
+  };
+  const budgetFrom = x => { st.budget = x.daily_budget; st.overBudget = st.overBudget || fold() >= x.daily_budget; };
+  st.budget = s.daily_budget;
+  st.overBudget = fold() >= s.daily_budget;
+  if (st.overBudget) return overBudget();
   const filters = !st.wallets.length ? {} : filtersFor(st.wallets);
   const chains = Object.keys(urls());
   for (const chain of chains) {
-    // Checked before each connection: stopped meanwhile, or a burst used the budget while the last one subscribed.
-    if (stale()) return { stale: true };
-    if (st.overBudget) break;
     // A slow pass (a node slow to answer) doesn't open or subscribe on an old reading of the setting: switched off
-    // since, it stops here.
+    // since, it stops here, and a budget lowered since applies from here.
     if (Date.now() - readAt >= st.recheckMs) {
       s = await readSetting();
       readAt = Date.now();
       if (stale()) return { stale: true };
       if (switchedOff(s)) { stopAll(); await publish(s); return { off: true }; }
+      budgetFrom(s);
     }
+    // Checked right before each connection, after every wait: stopped meanwhile, or the budget used (a burst while the
+    // last one subscribed or the setting was read).
+    if (stale()) return { stale: true };
+    if (st.overBudget) return overBudget();
     if (!st.conns[chain]) {
+      st.streamed = true; // from here this lead may have counted logs: it owes a save before it lets go
       st.conns[chain] = evmStream.connect(chain, urls()[chain], {
         onLog: (key, log) => onLog(chain, log),
         onStatus: x => { if (x.connected) st.catchUp.set(chain, ++st.seq); }, // opened or back: read the chain at once, from where it left off
@@ -241,6 +246,7 @@ async function planOnce() {
     await st.conns[chain].sync(filters);
   }
   if (stale()) return { stale: true };
+  if (st.overBudget) return overBudget();
   for (const chain of Object.keys(st.conns)) if (!chains.includes(chain)) { fold(); st.conns[chain].close(); delete st.conns[chain]; delete st.expected[chain]; delete st.seen[chain]; }
   await saveUsed();
   // Pushed transactions whose receipt couldn't be read yet: again, for two minutes.
@@ -367,13 +373,22 @@ async function handle(chain, txs) {
     for (const l of r.logs || []) if (l.topics?.[0] === TRANSFER) logs.push({ ...l, transactionHash: l.transactionHash || hash, blockNumber: l.blockNumber || r.blockNumber });
   }
   if (!logs.length || st.epoch !== epoch) return { trades: 0 };
-  // Fresh only, as the tracker's own reads: a transaction from further back than MAX_BEHIND_S isn't a signal (a
-  // subscription pushes only new blocks, so an old one is a provider replaying it), whether recorded before or not.
-  const head = Number(await cache.cached(`tracker:head:${chain}`, 5, () => rpc.evmRpc(chain, 'eth_blockNumber', [])));
-  const maxBehind = Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head));
-  const old = new Set(logs.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
+  // Fresh only, by the tracker's own rule (its reads skip what's over 50 blocks and MAX_BEHIND_S behind): an older
+  // transaction isn't a signal (a subscription pushes only new blocks, so it's a provider replaying it), whether
+  // recorded before or not. If that can't be checked, the transactions are asked again on the next plans.
+  let old;
+  try {
+    const head = Number(await cache.cached(`tracker:head:${chain}`, 5, () => rpc.evmRpc(chain, 'eth_blockNumber', [])));
+    const far = logs.filter(l => head - Number(l.blockNumber) > 50);
+    const maxBehind = far.length ? Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head)) : Infinity;
+    old = new Set(far.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
+  } catch (err) {
+    for (const hash of receipts.keys()) { const key = `${chain}|${hash}`; if (!st.retry.has(key)) st.retry.set(key, Date.now()); }
+    logger.warn('wallet stream: pushed transactions not checked for age yet (asked again on the next plans; the backstop reads them too)', { chain, error: err.message });
+    return { trades: 0 };
+  }
   if (old.size) {
-    logger.warn('wallet stream: pushed transactions too old to be a signal, left out', { chain, txs: [...old], head });
+    logger.warn('wallet stream: pushed transactions too old to be a signal, left out', { chain, txs: [...old] });
     logs = logs.filter(l => !old.has(l.transactionHash));
     if (!logs.length) return { trades: 0, old: old.size };
   }
@@ -400,6 +415,7 @@ async function lead() {
   client.on('error', () => stopAll());
   st.lock = client;
   st.leading = true;
+  st.streamed = false;
   // What this day used before (another worker, or before a restart). Unread, it doesn't lead: a count it can't check
   // could reopen subscriptions over the day's budget.
   try { await loadUsed(); } catch (err) { stopAll(); throw err; }
@@ -421,8 +437,9 @@ function stopAll() {
   closeConns();
   // Today's count is saved before the lock is let go, so the next leader starts from all of it: tried again until it
   // is, while the lock's connection holds (if that connection is lost, the lock goes with it anyway).
-  // Whenever it leads, open connections or not: the budget may have closed them, its one save failing.
-  const saved = st.lock ? saveUsed({ tries: FINAL_SAVE_TRIES, hold: st.lock }) : st.saving;
+  // Owed by a lead that opened connections, open now or not (the budget may have closed them, its one save failing);
+  // not by one that never streamed (the lock taken, then the count unreadable), which lets go at once.
+  const saved = st.lock && st.streamed ? saveUsed({ tries: FINAL_SAVE_TRIES, hold: st.lock }) : st.saving;
   // And the shared state says nothing is streamed, so no worker paces its reads on a stream that's gone.
   if (had) cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   if (st.lock) {
