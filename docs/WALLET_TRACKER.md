@@ -241,9 +241,16 @@ copied wallet has sold since (its sale recorded after the buy) isn't copied,
 and a sale that comes while a copy is prepared still reaches the position: it
 opens, or stays, with the sale requested. (While a release goes out or is rolled back, a
 copy service from before `not_after` (migration 073) may take signals and ignore
-`not_after`: it applies only its own five-minute limit, `COPY_MAX_AGE_S`, so
-for those minutes a copy can start up to five minutes after the copied buy.) A buy sent in time can still land later (a
-private send then sent publicly, or a slow block); what it pays is bounded by
+`not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
+from when the signal was written, checked when it's taken; a signal is written
+up to two minutes after the buy, so for those minutes a copy can start about
+seven minutes after the copied buy, or later after that service's own checks.)
+A buy sent in time can still land later (a private send then sent publicly, or
+a slow block), and so can a buy whose worker stopped between recording it and
+sending it: the confirmation worker sends every recorded buy once the private
+relays' grace is over, because it can't tell one never sent from one a relay
+already holds, and leaving its nonce unused would hold up every later
+transaction from that key, exits included. What such a buy pays is bounded by
 its least out, simulated in time, and on DEX Budgets by the checks service's
 own deadline. Every buy is still recorded and
 alerted (within the alert budget, like every trade: past it, recorded and shown,

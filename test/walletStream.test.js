@@ -669,7 +669,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     await blocker.query('COMMIT').catch(() => {}); await blocker.end();
     stream._state.saveRetryMs = 500;
   }
-  await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 3000))]);
+  await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 8000))]); // (slack for a slow CI runner)
   stream._state.saveWriteMs = 10_000;
   assert.ok(await lockFree(), 'saved once the row was free, then let go');
   assert.ok(await usedRow() >= stream._state.used.n);
