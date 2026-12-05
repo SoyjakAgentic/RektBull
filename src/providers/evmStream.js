@@ -6,7 +6,8 @@
  * chat).
  *
  * - sync(filters) keeps the live subscriptions equal to `filters` ({ key: filter }):
- *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone.
+ *   new keys are subscribed, missing ones unsubscribed, unchanged ones left alone. An unsubscribe the provider
+ *   doesn't confirm closes the connection, which comes back with only what's wanted.
  * - Reconnects by itself (1 s, doubling to 30 s) and subscribes everything again.
  *   Nothing is replayed: the trade service's polling covers what happened meanwhile.
  * - Asks eth_chainId every 4 minutes: Chainstack closes a connection idle for an hour.
@@ -19,6 +20,7 @@ const usage = require('./usage');
 const KEEPALIVE_MS = 4 * 60_000;
 const FLUSH_MS = 60_000;
 const MAX_BACKOFF_MS = 30_000;
+let requestMs = 15_000; // a request with no answer by then has failed (its answer may still come: see subscribe)
 
 let makeSocket = url => new WebSocket(url); // Node 22's own WebSocket
 
@@ -59,22 +61,45 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
       const id = nextId++;
       pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
-      setTimeout(() => { if (pending.delete(id)) reject(new Error(`${method}: no answer in 15 s`)); }, 15_000).unref?.();
+      setTimeout(() => { if (pending.delete(id)) reject(Object.assign(new Error(`${method}: no answer in ${requestMs / 1000} s`), { noAnswer: true })); }, requestMs).unref?.();
     });
   }
 
+  /**
+   * Subscribes. A subscribe with no answer in time may still have been made at the provider, under an id this side
+   * never learns (pushing and billing, and never unsubscribed): the connection is closed and opened again with only
+   * what's wanted, as for an unconfirmed unsubscribe. A refusal (an error answer) made nothing, so it's retried.
+   */
   async function subscribe(key, filter) {
     count(key);
-    const id = await request('eth_subscribe', ['logs', filter]);
-    live.set(key, { id, filter });
-    byId.set(id, key);
+    try {
+      const id = await request('eth_subscribe', ['logs', filter]);
+      live.set(key, { id, filter });
+      byId.set(id, key);
+      return true;
+    } catch (err) {
+      if (err.noAnswer) rotate('a subscribe was not answered', key);
+      throw err;
+    }
   }
+  function rotate(why, key) {
+    if (!ws || ws.readyState !== 1) return;
+    status.last_error = `${why}: reconnecting`;
+    logger.warn(`evm stream: ${why}; reconnecting with only the wanted subscriptions`, { chain, key });
+    try { ws.close(); } catch { /* closing anyway */ }
+  }
+  /**
+   * Ends a subscription. Unless the provider confirms it, the connection is closed and opened again with only what's
+   * wanted, since a subscription the provider still holds keeps pushing (and billing) logs. Returns false then.
+   */
   async function unsubscribe(key) {
     const s = live.get(key);
     live.delete(key);
-    if (!s) return;
+    if (!s) return true;
     byId.delete(s.id);
-    await request('eth_unsubscribe', [s.id]).catch(() => {}); // a dead connection drops it anyway
+    const ok = await request('eth_unsubscribe', [s.id]).then(r => r === true, () => false);
+    if (!ok) rotate('an unsubscribe was not confirmed', key);
+    return ok;
   }
 
   /** Makes the live subscriptions match `filters`. Failures are logged and retried on the next sync. */
@@ -83,11 +108,14 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
     for (const [k, f] of Object.entries(filters)) wanted.set(k, f);
     if (!status.connected) return;
     for (const key of [...live.keys()]) {
-      if (!wanted.has(key) || JSON.stringify(wanted.get(key)) !== JSON.stringify(live.get(key).filter)) await unsubscribe(key);
+      if (!wanted.has(key) || JSON.stringify(wanted.get(key)) !== JSON.stringify(live.get(key).filter)) {
+        if (!(await unsubscribe(key))) return; // reconnecting: it subscribes what's wanted once it's back
+      }
     }
     for (const [key, filter] of wanted) {
       if (live.has(key)) continue;
-      await subscribe(key, filter).catch(err => logger.warn('evm stream: not subscribed', { chain, key, error: err.message }));
+      const ok = await subscribe(key, filter).catch(err => { logger.warn('evm stream: not subscribed', { chain, key, error: err.message }); return !err.noAnswer; });
+      if (!ok) return; // reconnecting: it subscribes what's wanted once it's back
     }
   }
 
@@ -151,4 +179,4 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
   };
 }
 
-module.exports = { connect, _setSocket: fn => { makeSocket = fn || (url => new WebSocket(url)); } };
+module.exports = { connect, _setSocket: fn => { makeSocket = fn || (url => new WebSocket(url)); }, _setRequestMs: ms => { requestMs = ms || 15_000; } };

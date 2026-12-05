@@ -45,13 +45,18 @@ async function read(key) {
 
 /**
  * Sets key to value (null removes it: back to the default) and logs it, with
- * who, why, and what it was before.
+ * who, why, and what it was before. value may be a function of the saved value,
+ * called under the row's lock (a partial change merged with what's saved now).
  */
-async function set(key, value, { wallet, action, reason }) {
+async function set(key, valueOrFn, { wallet, action, reason }) {
   if (!reason || !String(reason).trim()) throw Object.assign(new Error('Say why (reason).'), { status: 400 });
   const out = await db.tx(async c => {
+    // One writer per key at a time, also before the row exists (FOR UPDATE locks nothing then): each merges with
+    // what the last one committed. Two-number advisory keys are their own space, apart from the one-number locks.
+    await c.query('SELECT pg_advisory_xact_lock(727050, hashtext($1))', [key]);
     const { rows } = await c.query('SELECT value FROM admin_settings WHERE key = $1 FOR UPDATE', [key]);
     const before = rows[0]?.value ?? null;
+    const value = typeof valueOrFn === 'function' ? valueOrFn(before) : valueOrFn;
     if (value === null) await c.query('DELETE FROM admin_settings WHERE key = $1', [key]);
     else {
       await c.query(
@@ -64,7 +69,7 @@ async function set(key, value, { wallet, action, reason }) {
       [wallet, action, key, before === null ? null : JSON.stringify(before), value === null ? null : JSON.stringify(value), String(reason).trim().slice(0, 500)]);
     return { before, after: value };
   });
-  if (value === null) cache.delete(key); else cache.set(key, value);
+  if (out.after === null) cache.delete(key); else cache.set(key, out.after);
   return out;
 }
 

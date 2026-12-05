@@ -67,6 +67,26 @@
     $('meme-stream').replaceChildren(wrap);
   }
 
+  /** The Wallet Tracker's trades pushed over WebSocket: the switch, the budget, how often a chain is read itself. */
+  function walletStream(m) {
+    const s = m.settings;
+    const num = (k, label) => el('label', { class: 'inline' }, `${label} `, el('input', { type: 'number', step: '1', 'data-k': k, value: s[k], size: '8' }));
+    const wrap = el('div', {},
+      el('p', { class: 'small' }, m.configured ? `${m.health.state}: ${m.health.note}` : 'Not set up: RPC_WS_<CHAIN> (the provider\'s WebSocket URL for each chain, in the environment\'s secret settings; the order triggers\' MEME_STREAM_WS_* are never used for it).'),
+      el('label', { class: 'inline' }, el('input', { type: 'checkbox', 'data-k': 'on', checked: !!s.on }), ' On'), ' ',
+      num('daily_budget', 'Pushed logs a day'), ' ', num('backstop_s', 'A streamed chain read itself every (s)'), ' ', num('poll_s', 'Any other chain read every (s)'), el('br'));
+    // Only what was changed here is sent, so a form loaded earlier never writes back a value someone changed since.
+    const read = () => Object.fromEntries([...wrap.querySelectorAll('[data-k]')]
+      .map(i => [i.dataset.k, i.type === 'checkbox' ? i.checked : Number(i.value)])
+      .filter(([k, v]) => v !== (k === 'on' ? !!s.on : Number(s[k]))));
+    wrap.append(el('button', { class: 'btn', type: 'button', onclick: () => {
+      const body = read();
+      if (!Object.keys(body).length) return say('wallet-stream-msg', 'Nothing changed.', 'bad');
+      change('wallet-stream-msg', 'Wallet Tracker over WebSocket: new settings', 'PUT', '/v1/admin/wallet-stream', body);
+    } }, 'Save'));
+    $('wallet-stream').replaceChildren(wrap);
+  }
+
   function forecasts(f) {
     const s = f.settings;
     const box = (k, label) => el('label', { class: 'inline' }, el('input', { type: 'checkbox', 'data-k': k, checked: !!s[k] }), ` ${label}`);
@@ -473,6 +493,7 @@
       rewards(await api('GET', '/v1/admin/rewards'));
       forecasts(await api('GET', '/v1/admin/forecasts'));
       memeStream(await api('GET', '/v1/admin/meme-stream'));
+      walletStream(await api('GET', '/v1/admin/wallet-stream'));
       showTab(tab);
     } catch (err) {
       $('panel').hidden = true;

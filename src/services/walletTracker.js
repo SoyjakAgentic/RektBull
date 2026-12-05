@@ -4,12 +4,18 @@
  * check (and, for a token under a week old, the bundle check) already run and
  * the buy ready on the Trade desk for your own wallet to sign.
  *
- * How a trade is seen, on Base, Ethereum, Arbitrum and BNB Chain: every few
- * seconds, two eth_getLogs per chain ask for the ERC-20 Transfer events from
- * and to any followed wallet in the blocks since the last read (wallets in
- * groups of 100, everyone's in the same calls). Those queries name no contract,
- * so they go to your own RPC_URLS_<CHAIN> first, then keyless endpoints that
- * answer them (providers/chains.js TOPIC_LOGS_RPC). Per transaction and wallet:
+ * How a trade is seen, on every EVM chain the Trade desk trades on (Base,
+ * Ethereum, Arbitrum and BNB Chain always; Robinhood Chain, Polygon, HyperEVM,
+ * Avalanche, Monad, Arc, Optimism and Unichain once their RPC_URLS_<CHAIN> is
+ * set): where the chain's WebSocket URL is set, the chain pushes each followed
+ * wallet's Transfer events as they happen (services/walletStream.js), and the
+ * tracker reads the chain itself once a minute as a backstop; elsewhere, every
+ * few seconds. A read is two eth_getLogs per chain asking for the ERC-20
+ * Transfer events from and to any followed wallet in the blocks since the last
+ * read (wallets in groups of 100, everyone's in the same calls). Those queries
+ * name no contract, so they go to your own RPC_URLS_<CHAIN> first, then keyless
+ * endpoints that answer them (providers/chains.js TOPIC_LOGS_RPC). Per
+ * transaction and wallet:
  *
  *   - it received a token and gave something in the same transaction: a swap,
  *     so a buy of what came in (and a sale of what went out);
@@ -20,8 +26,9 @@
  *     ETH or BNB came back, which its receipt shows (the router unwrapping WETH
  *     or WBNB, with the amount, or four.meme's curve paying out); otherwise it
  *     was a transfer, a deposit or a repayment;
- *   - ETH, WETH, BNB, WBNB, stablecoins and VIRTUAL are what trades are paid
- *     in, not what is traded; a token minted to the wallet or burnt from it
+ *   - ETH, WETH, BNB, WBNB, stablecoins and VIRTUAL (and on the other chains,
+ *     the Trade desk's own bases: the wrapped native coin and the dollars) are
+ *     what trades are paid in, not what is traded; a token minted to the wallet or burnt from it
  *     (pool or vault shares, a loan's debt token, an LP token) means it isn't
  *     a trade.
  *
@@ -52,6 +59,9 @@ const { cached } = require('../lib/cache');
 const passes = require('../payments/passes');
 const { SAFETY_PRO } = require('../payments/catalog');
 const { TRADE_CHAINS } = require('../trade/chains');
+const { topicLogsRpcUrls } = require('../providers/chains');
+
+const lower = a => String(a || '').toLowerCase();
 const agentStates = require('../admin/agentStates');
 
 class TrackerRefused extends Error {
@@ -60,7 +70,9 @@ class TrackerRefused extends Error {
 
 const FREE_WALLETS = 5;
 const PRO_WALLETS = SAFETY_PRO.follow.wallets;
-const CHAINS = ['base', 'ethereum', 'arbitrum', 'bsc'];
+// Every EVM chain the Trade desk trades on. One is read once it has endpoints that answer Transfer logs by topic alone:
+// keyless ones on the first four (TOPIC_LOGS_RPC), your own RPC_URLS_<CHAIN> on the rest (tracked(), below).
+const CHAINS = Object.keys(TRADE_CHAINS);
 // Further behind than two minutes, the read starts again from the newest block: a late alert isn't a signal.
 const MAX_BEHIND_S = 120;
 const WALLETS_PER_CALL = 100;
@@ -78,8 +90,24 @@ const QUOTE = {
   bsc: { '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c': 'WBNB', '0x55d398326f99059ff775485246999027b3197955': 'USDT', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d': 'USDC', '0xe9e7cea3dedca5984780bafc599bd69add087d56': 'BUSD' },
 };
 const NATIVE = { base: { symbol: 'ETH', wrapped: '0x4200000000000000000000000000000000000006' }, ethereum: { symbol: 'ETH', wrapped: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2' }, arbitrum: { symbol: 'ETH', wrapped: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1' }, bsc: { symbol: 'BNB', wrapped: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c' } };
+// The other chains: from the Trade desk's own bases (trade/chains.js, each read onchain). What trades are paid in is
+// every base but the native coin; the native coin is the base at the native address, wrapped as W<symbol>. Arc's native
+// coin is USDC itself (18 decimals natively, 6 as its ERC-20 at 0x3600…), with no wrapped form: its price is USDC's.
+const NATIVE_ADDRESS = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+for (const [chain, c] of Object.entries(TRADE_CHAINS)) {
+  if (QUOTE[chain]) continue;
+  const bases = Object.entries(c.bases);
+  QUOTE[chain] = Object.fromEntries(bases.filter(([, b]) => lower(b.address) !== NATIVE_ADDRESS).map(([sym, b]) => [lower(b.address), sym]));
+  const native = bases.find(([, b]) => lower(b.address) === NATIVE_ADDRESS);
+  const wrapped = native && c.bases[`W${native[0]}`];
+  NATIVE[chain] = native
+    ? { symbol: native[0], wrapped: wrapped ? lower(wrapped.address) : null }
+    : { symbol: 'USDC', wrapped: null, priced: lower(c.bases.USDC.address) };
+}
 
-const lower = a => String(a || '').toLowerCase();
+/** The chains read now: those with endpoints that answer Transfer logs by topic alone (providers/chains.js). */
+const tracked = () => CHAINS.filter(c => topicLogsRpcUrls(c).length > 0);
+
 const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 const pad32 = a => '0x' + lower(a).slice(2).padStart(64, '0');
 const unpad = t => '0x' + String(t).slice(-40).toLowerCase();
@@ -103,7 +131,7 @@ async function limitFor(accountId) {
 async function follow(accountId, { address, label } = {}) {
   const w = parseAddress(address);
   if (w.family === 'solana' && !require('../providers/yellowstone').configured()) {
-    throw new TrackerRefused('Following Solana wallets needs RektBull\'s Solana stream, which isn\'t switched on here yet. Wallets on Base, Ethereum, Arbitrum and BNB Chain (0x…) can be followed now.', 503);
+    throw new TrackerRefused(`Following Solana wallets needs RektBull's Solana stream, which isn't switched on here yet. Wallets on ${chainList(tracked())} (0x…) can be followed now.`, 503);
   }
   const { pro, limit } = await limitFor(accountId);
   const { rows: [{ n }] } = await db.query('SELECT count(*)::int AS n FROM followed_wallets WHERE account_id = $1 AND address <> $2', [accountId, w.address]);
@@ -180,6 +208,7 @@ async function unfollow(accountId, id) {
 /** A chain's name and transaction links: the Trade desk's EVM chains, and Solana (its own module, trade/solana.js). */
 const SOLANA = { label: 'Solana', explorerTx: sig => `https://solscan.io/tx/${sig}` };
 const chainOf = c => (c === 'solana' ? SOLANA : TRADE_CHAINS[c]);
+const chainList = cs => { const n = cs.map(c => TRADE_CHAINS[c].label); return n.length > 1 ? `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}` : n[0] || 'no chain yet'; };
 
 const tradeLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy#trade-card`;
 /** A buy alert's copy: the Trade desk prefilled with the follower's settings. The user's wallet still signs it. */
@@ -211,9 +240,9 @@ async function list(accountId) {
   return {
     wallets: wallets.rows.map(w => ({ id: w.id, address: w.address, family: w.family, label: w.label, created_at: w.created_at, copy: copyOf(w), auto_copy: !!w.auto_copy })),
     copy_limits: { min_usd: COPY_USD.min, max_usd: COPY_USD.max }, limit, free_limit: FREE_WALLETS, pro_limit: PRO_WALLETS, safety_pro: pro, alerts_on: on,
-    chains: [...CHAINS.map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
+    chains: [...tracked().map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
     trades: trades.map(t => presentTrade(t, t.label)),
-    source: 'Token transfers read from each chain every few seconds (ERC-20 Transfer events); on Solana, each followed wallet\'s transactions as the chain confirms them (Yellowstone gRPC). A check that couldn\'t run says why',
+    source: 'Token transfers (ERC-20 Transfer events) pushed by the chain as they happen where RektBull streams it, and read from each chain every few seconds where it doesn\'t (once a minute as a backstop where it does); on Solana, each followed wallet\'s transactions as the chain confirms them (Yellowstone gRPC). A check that couldn\'t run says why',
     note: 'A wallet\'s trades are information, not advice. Wallets that did well before can lose everything on the next trade, and some wallets trade to be copied.',
   };
 }
@@ -293,7 +322,7 @@ async function tradesIn(chain, logs, walletSet, txOf, receiptOf) {
       // WETH or WBNB, or four.meme's curve paying out). Otherwise it's a transfer, a deposit or a repayment.
       const r = await receiptOf(e.tx).catch(() => null);
       if (!r || lower(r.from) !== e.wallet || gave.some(([t]) => t === lower(r.to))) continue;
-      const unwrapped = (r.logs || []).filter(l => lower(l.address) === NATIVE[chain].wrapped && l.topics?.[0] === WITHDRAWAL);
+      const unwrapped = NATIVE[chain]?.wrapped ? (r.logs || []).filter(l => lower(l.address) === NATIVE[chain].wrapped && l.topics?.[0] === WITHDRAWAL) : [];
       const curve = chain === 'bsc' && (r.logs || []).some(l => lower(l.address) === FOURMEME_MANAGER);
       if (!unwrapped.length && !curve) continue;
       native = { native: true, amount: unwrapped.length ? BigInt(unwrapped[unwrapped.length - 1].data) : null };
@@ -320,7 +349,7 @@ async function describe(t) {
   // Worth: from what was paid or received when that's priced (ETH, a stablecoin), else from the token's own price.
   let usd = null;
   try {
-    const otherId = other.native ? `${t.chain}:${NATIVE[t.chain].wrapped}` : `${t.chain}:${other.token}`;
+    const otherId = other.native ? `${t.chain}:${NATIVE[t.chain].wrapped || NATIVE[t.chain].priced}` : `${t.chain}:${other.token}`;
     const tokenId = `${t.chain}:${t.token}`;
     const p = await within(prices.usdPrices([otherId, tokenId]), 5000, 'DefiLlama');
     if (other.amount !== null && p[otherId]) usd = other.amount * p[otherId];
@@ -441,11 +470,27 @@ async function tickChain(chain, wallets, budget) {
   const txOf = hash => cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const receiptOf = hash => cached(`tracker:receipt:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionReceipt', [hash]));
   const found = await module.exports.tradesIn(chain, logs, new Set(wallets), txOf, receiptOf);
+  const { trades } = await record(chain, found, budget);
+  await db.query(
+    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, now())
+     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = now()`, [chain, head]);
+  return { chain, blocks: head - from + 1, trades };
+}
 
-  // Recorded first (a trade seen before is skipped), then the checks for the new buys, each token once and
-  // several at a time, so one slow check doesn't hold up the rest; then one alert per follower.
+/**
+ * Records the trades found on a chain (read by tickChain, or pushed: services/walletStream.js) and acts on the new
+ * ones. Recorded first (a trade seen before is skipped, so one both pushed and read is acted on once), then the copy
+ * signals, then the checks for the new buys, each token once and several at a time, so one slow check doesn't hold
+ * up the rest; then one alert per follower.
+ */
+async function record(chain, found, budget, { source = 'read' } = {}) {
+  if (!found.length) return { trades: 0 };
+  // Those recorded already (the backstop reading what the stream had) aren't described again.
+  const { rows: known } = await db.query(
+    `SELECT tx_hash, wallet, token, side FROM wallet_trades WHERE chain = $1 AND tx_hash = ANY($2::text[])`, [chain, [...new Set(found.map(d => d.tx))]]);
+  const seen = new Set(known.map(k => `${k.tx_hash}|${k.wallet}|${k.token}|${k.side}`));
   const fresh = [];
-  for (const d of await pool(found, 4, describe)) {
+  for (const d of await pool(found.filter(d => !seen.has(`${d.tx}|${d.wallet}|${d.token}|${d.side}`)), 4, describe)) {
     const { rows } = await db.query(
       `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token, symbol, amount, other, usd)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (chain, tx_hash, wallet, token, side) DO NOTHING RETURNING id`,
@@ -460,16 +505,13 @@ async function tickChain(chain, wallets, budget) {
   for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
-  if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, not_alerted: fresh.length - toAlert.length });
+  if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, source, not_alerted: fresh.length - toAlert.length });
   const buys = [...new Set(toAlert.filter(d => d.side === 'buy').map(d => d.token))];
   const checks = Object.fromEntries(await pool(buys, 4, async token => [token, await checksFor(chain, token)]));
   for (const d of toAlert) {
     for (const f of await followersOf(d.wallet)) await require('./myAgents').raise(f.account_id, [alertFor(d, f, checks[d.token] || null)]);
   }
-  await db.query(
-    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = now()`, [chain, head]);
-  return { chain, blocks: head - from + 1, trades: fresh.length };
+  return { trades: fresh.length };
 }
 
 /**
@@ -496,21 +538,50 @@ async function copySold(d) {
   return 0;
 }
 
-/** One pass over every chain (the worker runs it every few seconds). */
+const lastRead = new Map(); // chain -> when the tracker last read it itself (ms)
+
+/**
+ * How many more trades may be alerted now: ALERTS_PER_TICK every 5 seconds, shared by every chain and by the pushed
+ * trades (services/walletStream.js), as when every chain was read in one pass. The rest are recorded and shown.
+ */
+let alerts = { at: 0, left: ALERTS_PER_TICK };
+function alertWindow(now = Date.now()) {
+  // Reset in place: a pass still recording under the last window charges the same budget, never a second one.
+  if (now - alerts.at >= 5000) { alerts.at = now; alerts.left = ALERTS_PER_TICK; }
+  return alerts;
+}
+
+/**
+ * One pass over the chains that are due (the worker runs it every 5 seconds): a chain whose Transfers are pushed
+ * (services/walletStream.js) is read itself every `backstop_s`, and at once after its connection opens; any other,
+ * every `poll_s`.
+ */
 async function tick() {
   if (agentStates.isOff('wallet_tracker')) return [];
   const wallets = await walletsWatched();
   if (!wallets.length) return [];
-  const budget = { left: ALERTS_PER_TICK };
-  const out = await Promise.allSettled(CHAINS.map(c => tickChain(c, wallets, budget)));
+  const stream = require('./walletStream');
+  const chains = tracked();
+  const pace = await stream.paces(chains);
+  const now = Date.now();
+  // Polled every 5 seconds: every run (the job's own pace). Slower: when due, with a second's slack.
+  const due = chains.filter(c => pace[c] <= 5 || now - (lastRead.get(c) || 0) >= pace[c] * 1000 - 1000);
+  const budget = alertWindow();
+  const marks = Object.fromEntries(due.map(c => [c, stream.mark(c)])); // the catch-ups these reads answer
+  const out = await Promise.allSettled(due.map(c => tickChain(c, wallets, budget)));
   return out.map((r, i) => {
-    if (r.status === 'rejected') logger.warn('wallet tracker: a chain couldn\'t be read', { chain: CHAINS[i], error: r.reason.message });
-    return r.status === 'fulfilled' ? r.value : { chain: CHAINS[i], error: r.reason.message };
+    if (r.status === 'rejected') {
+      logger.warn('wallet tracker: a chain couldn\'t be read', { chain: due[i], error: r.reason.message });
+      return { chain: due[i], error: r.reason.message };
+    }
+    lastRead.set(due[i], now);
+    stream.read(due[i], marks[due[i]]);
+    return r.value;
   });
 }
 
 module.exports = {
-  setAutoCopy,
-  follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  TrackerRefused, CHAINS, QUOTE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
+  setAutoCopy, _lastRead: lastRead,
+  follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
+  walletsWatched, tracked, alertWindow, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
 };
