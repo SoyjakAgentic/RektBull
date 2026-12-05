@@ -466,6 +466,7 @@ async function tickChain(chain, wallets, budget) {
   const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
   let from = cur.block != null ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
+  let copyBuys = true;
   if (head - from > 50) {
     // Block times unreadable: every missed block came after the last read asked for the newest block (the cursor), so
     // if that was within MAX_BEHIND_S they're all young enough and the read goes on from the cursor (a sale or an
@@ -477,6 +478,10 @@ async function tickChain(chain, wallets, budget) {
     const lastRead = Number(cur.since_s) + (Date.now() - askedAt) / 1000;
     const tooOld = err ? !(lastRead <= MAX_BEHIND_S) : !(head - from <= Math.ceil(MAX_BEHIND_S / pace));
     if (err) logger.warn('wallet tracker: block times unreadable', { chain, error: err.message, last_read_s: lastRead, reading_on: !tooOld });
+    // Read on without block times: the last read's time is no proof of the trades' age (a node can give a newest
+    // block that's minutes old), so they're recorded, alerted and their sales fire the copies' exits, but no buy in
+    // them starts an automatic copy.
+    if (err && !tooOld) copyBuys = false;
     if (tooOld) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
@@ -486,7 +491,7 @@ async function tickChain(chain, wallets, budget) {
   const txOf = hash => cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const receiptOf = hash => cached(`tracker:receipt:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionReceipt', [hash]));
   const found = await module.exports.tradesIn(chain, logs, new Set(wallets), txOf, receiptOf);
-  const { trades } = await record(chain, found, budget);
+  const { trades } = await record(chain, found, budget, { copyBuys });
   await db.query(
     `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, $3)
      ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = EXCLUDED.updated_at`, [chain, head, cur.seen_at]);
@@ -499,7 +504,7 @@ async function tickChain(chain, wallets, budget) {
  * signals, then the checks for the new buys, each token once and several at a time, so one slow check doesn't hold
  * up the rest; then one alert per follower.
  */
-async function record(chain, found, budget, { source = 'read' } = {}) {
+async function record(chain, found, budget, { source = 'read', copyBuys = true } = {}) {
   if (!found.length) return { trades: 0 };
   // Those recorded already (the backstop reading what the stream had) aren't described again.
   const { rows: known } = await db.query(
@@ -516,9 +521,12 @@ async function record(chain, found, budget, { source = 'read' } = {}) {
   // Every sale fires the copies' stop-losses that sell with this wallet, alerted or not.
   for (const d of fresh.filter(x => x.side === 'sell')) await copySold(d);
   // Every buy on BNB Chain or Base that someone copies automatically, with a copy budget (trade/memeBudgets.js).
-  if (['base', 'bsc'].includes(chain)) for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
+  // Not when the buys' age can't be told (copyBuys false: read without block times): they're recorded and alerted only.
+  const buysToCopy = copyBuys ? fresh.filter(x => x.side === 'buy') : [];
+  if (!copyBuys && fresh.some(x => x.side === 'buy')) logger.warn('wallet tracker: buys of unknown age; not copied automatically', { chain, source, buys: fresh.filter(x => x.side === 'buy').length });
+  if (['base', 'bsc'].includes(chain)) for (const d of buysToCopy) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
   // And on every EVM chain, with a copy budget in DEX pools (trade/dexBudgets.js): the pool it bought in and its price.
-  for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
+  for (const d of buysToCopy) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
   if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, source, not_alerted: fresh.length - toAlert.length });

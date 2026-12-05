@@ -207,7 +207,10 @@ block times, the time the last read asked for the newest block is used instead
 (the database's clock just before it asked, not when the read finished): every
 missed block came after it, so if that was under two minutes ago, counting the
 wait for the block times, the read goes on from where it was (a sale or an alert
-in those blocks isn't lost). If it was longer ago, how old
+in those blocks isn't lost). That time isn't proof of the trades' age (a node can
+give a newest block that's minutes old), so on that read the trades are recorded
+and alerted and a sale fires the copies' exits, but no buy starts an automatic
+copy. If it was longer ago, how old
 the missed blocks are can't be told, so they're treated as too old (a trade in
 them could start a copy at today's prices) and the read starts again from the
 newest block too. A chain

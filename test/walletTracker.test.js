@@ -223,10 +223,22 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // or an alert in them isn't lost). Last read longer ago: how old they are can't be told, so none of their trades is
   // read (one could start a copy at today's prices); the read starts again from the newest block, and isn't stuck on it.
   // The last read's age is taken when it's decided, so a slow lookup counts (just under two minutes, then 1.5 s more).
+  // Read on without block times, a buy is recorded and alerted but starts no automatic copy (its age can't be told:
+  // the node's newest block may have been minutes old), and a sale still fires the copies' exits.
+  const memeB = require('../src/trade/memeBudgets'), dexB = require('../src/trade/dexBudgets');
+  const realMemeBuy = memeB.onFollowedBuy, realDexBuy = dexB.onFollowedBuy;
+  const autoCopied = [];
+  memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
+  dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
+  let n = 0;
   for (const answer of ['no time', 'refused']) {
     for (const lastRead of ['recent', 'old', 'slow lookup']) {
       head = 1004 + 60 + 50;
       logsAsked.length = 0;
+      autoCopied.length = 0;
+      copySales.length = 0;
+      const buy = H(200 + n++), sale = H(200 + n++);
+      blockLogs = [log(buy, MEME, POOL, W, 5n * 10n ** 18n, 1050), log(sale, MEME, W, POOL, 1n * 10n ** 18n, 1060), log(sale, USDC, POOL, W, 1_000000n, 1060)];
       await db.query(`UPDATE wallet_tracker_cursors SET block = 1004, updated_at = now() - make_interval(secs => $1) WHERE chain = 'base'`,
         [{ recent: 30, old: wt.MAX_BEHIND_S + 30, 'slow lookup': wt.MAX_BEHIND_S - 0.5 }[lastRead]]);
       const blockTimes = rpc.evmRpc;
@@ -240,7 +252,27 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       assert.deepEqual([base[0]?.from, base[0]?.to], [lastRead === 'recent' ? 1005 : head, head],
         `${lastRead === 'recent' ? 'on from the cursor' : 'from the newest block'} (${answer}, last read ${lastRead})`);
       assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
+      // (The stand-in node gives these logs for any range, so even the read from the newest block finds them.)
+      const seenTrades = (await db.query(`SELECT side FROM wallet_trades WHERE chain = 'base' AND tx_hash = ANY($1) ORDER BY side`, [[buy, sale]])).rows.map(x => x.side);
+      if (lastRead === 'recent') {
+        assert.deepEqual(seenTrades, ['buy', 'sell'], `recorded (${answer})`);
+        assert.deepEqual(autoCopied, [], `no automatic copy of a buy of unknown age (${answer})`);
+        assert.equal(copySales.length, 1, `the sale fires the copies' exits (${answer})`);
+      }
     }
+  }
+  memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy;
+  blockLogs = [];
+
+  // With block times, a buy found by the read starts the automatic copies as before.
+  {
+    head += 10;
+    autoCopied.length = 0;
+    memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
+    dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
+    blockLogs = [log(H(299), MEME, POOL, W, 5n * 10n ** 18n, head)];
+    try { await wt.tick(); } finally { memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; }
+    assert.deepEqual(autoCopied.map(x => x[0]), ['meme', 'dex']);
   }
 
   // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
