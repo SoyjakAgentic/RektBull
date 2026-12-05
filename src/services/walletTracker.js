@@ -457,20 +457,26 @@ async function pool(items, n, fn) {
 
 /** Reads one chain from where it was left, records the trades, and raises the alerts. */
 async function tickChain(chain, wallets, budget) {
-  const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
+  // The cursor, and the database's clock before the newest block is asked for: every block after it came after that
+  // moment, so it's what the cursor is stamped with (not the write's time, which is after the read's work).
   const { rows: [cur] } = await db.query(
-    `SELECT block, EXTRACT(EPOCH FROM now() - updated_at)::float AS since_s FROM wallet_tracker_cursors WHERE chain = $1`, [chain]);
-  let from = cur ? Number(cur.block) + 1 : head;
+    `SELECT clock_timestamp() AS seen_at, c.block, EXTRACT(EPOCH FROM clock_timestamp() - c.updated_at)::float AS since_s
+       FROM (SELECT 1) one LEFT JOIN wallet_tracker_cursors c ON c.chain = $1`, [chain]);
+  const askedAt = Date.now();
+  const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
+  let from = cur.block != null ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
   if (head - from > 50) {
-    // Block times unreadable: every missed block came after the last read (the cursor was the newest block then), so
+    // Block times unreadable: every missed block came after the last read asked for the newest block (the cursor), so
     // if that was within MAX_BEHIND_S they're all young enough and the read goes on from the cursor (a sale or an
     // alert in them isn't lost). Otherwise how old they are can't be told, so they're treated as too old (their
     // trades could start copies at today's prices) and the read starts again from the newest block, as when it's too
     // far behind. Never stuck on it either: the next read goes on from there.
     const { pace, err } = await secondsPerBlock(chain, head).then(p => ({ pace: p }), e => ({ err: e || new Error('no answer') }));
-    const tooOld = err ? !(Number(cur?.since_s) <= MAX_BEHIND_S) : !(head - from <= Math.ceil(MAX_BEHIND_S / pace));
-    if (err) logger.warn('wallet tracker: block times unreadable', { chain, error: err.message, last_read_s: cur?.since_s, reading_on: !tooOld });
+    // The last read's age now, after the lookup's wait, not when the cursor was read.
+    const lastRead = Number(cur.since_s) + (Date.now() - askedAt) / 1000;
+    const tooOld = err ? !(lastRead <= MAX_BEHIND_S) : !(head - from <= Math.ceil(MAX_BEHIND_S / pace));
+    if (err) logger.warn('wallet tracker: block times unreadable', { chain, error: err.message, last_read_s: lastRead, reading_on: !tooOld });
     if (tooOld) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
@@ -482,8 +488,8 @@ async function tickChain(chain, wallets, budget) {
   const found = await module.exports.tradesIn(chain, logs, new Set(wallets), txOf, receiptOf);
   const { trades } = await record(chain, found, budget);
   await db.query(
-    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = now()`, [chain, head]);
+    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, $3)
+     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = EXCLUDED.updated_at`, [chain, head, cur.seen_at]);
   return { chain, blocks: head - from + 1, trades };
 }
 

@@ -222,21 +222,43 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // ago: every missed block came after it, so they're all young enough and the read goes on from the cursor (a sale
   // or an alert in them isn't lost). Last read longer ago: how old they are can't be told, so none of their trades is
   // read (one could start a copy at today's prices); the read starts again from the newest block, and isn't stuck on it.
+  // The last read's age is taken when it's decided, so a slow lookup counts (just under two minutes, then 1.5 s more).
   for (const answer of ['no time', 'refused']) {
-    for (const lastRead of ['recent', 'old']) {
+    for (const lastRead of ['recent', 'old', 'slow lookup']) {
       head = 1004 + 60 + 50;
       logsAsked.length = 0;
       await db.query(`UPDATE wallet_tracker_cursors SET block = 1004, updated_at = now() - make_interval(secs => $1) WHERE chain = 'base'`,
-        [lastRead === 'recent' ? 30 : wt.MAX_BEHIND_S + 30]);
+        [{ recent: 30, old: wt.MAX_BEHIND_S + 30, 'slow lookup': wt.MAX_BEHIND_S - 0.5 }[lastRead]]);
       const blockTimes = rpc.evmRpc;
-      rpc.evmRpc = async (chain, method, params) => (method !== 'eth_getBlockByNumber' ? blockTimes(chain, method, params)
-        : answer === 'no time' ? {} : Promise.reject(new Error('refused')));
+      rpc.evmRpc = async (chain, method, params) => {
+        if (method !== 'eth_getBlockByNumber') return blockTimes(chain, method, params);
+        if (lastRead === 'slow lookup') await new Promise(r => setTimeout(r, 1500));
+        return answer === 'no time' ? {} : Promise.reject(new Error('refused'));
+      };
       try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
       const base = logsAsked.filter(x => x.chain === 'base');
       assert.deepEqual([base[0]?.from, base[0]?.to], [lastRead === 'recent' ? 1005 : head, head],
         `${lastRead === 'recent' ? 'on from the cursor' : 'from the newest block'} (${answer}, last read ${lastRead})`);
       assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
     }
+  }
+
+  // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
+  {
+    head += 2;
+    let askedAt;
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (chain === 'base' && method === 'eth_blockNumber') askedAt = (await db.query('SELECT clock_timestamp() AS t')).rows[0].t;
+      return blockTimes(chain, method, params);
+    };
+    const logsOf = rpc.evmTopicLogs;
+    rpc.evmTopicLogs = async (...a) => { await new Promise(r => setTimeout(r, 300)); return logsOf(...a); }; // a slow read
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; rpc.evmTopicLogs = logsOf; }
+    const { rows: [c] } = await db.query(`SELECT block, updated_at, clock_timestamp() - updated_at > interval '0.3 s' AS slow FROM wallet_tracker_cursors WHERE chain = 'base'`);
+    assert.equal(Number(c.block), head);
+    assert.ok(askedAt && c.updated_at <= askedAt, 'stamped before the newest block was asked for');
+    assert.equal(c.slow, true, 'not the time the write was made');
   }
   await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
 
