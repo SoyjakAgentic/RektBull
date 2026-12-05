@@ -189,6 +189,19 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   const s3 = await budgets.onFollowedBuy('bsc', FOLLOWED, GRAD, '0x' + 'ad'.repeat(32));
   assert.match((await budgets.fireCopy(s3)).skipped, /emergency stop/);
   await stops.set('auto_trading', false, { wallet: '0x' + 'ad'.repeat(20), reason: 'test over' });
+  // A signal fired past its buy's deadline (not_after), when it's taken or once the checks are done: nothing bought.
+  const sentBeforeLate = chain.sent.length;
+  const pastDue = await db.query(`INSERT INTO meme_copy_signals (chain, wallet, token, tx_hash, not_after) VALUES ('bsc', $1, $2, $3, now() - interval '1 second') RETURNING id`, [FOLLOWED, FOUR, '0x' + 'b1'.repeat(32)]);
+  assert.match((await budgets.fireCopy(pastDue.rows[0].id)).skipped, /The copied buy was over 2 minutes old/, 'past its deadline when taken');
+  const adminServices = require('../src/admin/services');
+  const realPaused = adminServices.isPaused;
+  adminServices.isPaused = async (...a) => { await new Promise(r => setTimeout(r, 1200)); return realPaused.apply(adminServices, a); };
+  try {
+    const slow = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b2'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 });
+    assert.ok(slow, 'in time when written');
+    assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
+  } finally { adminServices.isPaused = realPaused; }
+  assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
   cache._memory.clear(); await db.query('DELETE FROM cache');
   const sentBefore = chain.sent.length;
 

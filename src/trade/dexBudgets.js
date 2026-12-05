@@ -39,6 +39,10 @@ const { TradeBlocked } = require('./zeroex');
 const COPY_CHANNEL = 'rektbull_dex_copy';
 const EXIT_CHANNEL = 'rektbull_dex_exit';
 const COPY_MAX_AGE_S = 300;
+// A signal from the wallet tracker carries its buy's deadline (not_after: the buy's block time plus two minutes); past
+// it, by the database's clock, it isn't taken, and it's checked again once the checks are done, just before the buys.
+const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
+const pastDeadline = async sg => sg.not_after != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [sg.not_after])).rows[0].late;
 const LOCK_ID = 727004; // the meme budgets' sender lock: one executor key, one nonce sequence
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -368,8 +372,8 @@ async function onFollowedBuy(chain, d, { notAfter = null } = {}) {
     const pools = receipt ? tx.poolsIn(chain, receipt.logs) : null;
     const usdPerCoin = d.usd && d.amount_whole ? Number(d.usd) / Number(d.amount_whole) : null;
     const { rows: [sg] } = await db.query(
-      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin)
-       SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::numeric
+      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin, not_after)
+       SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::numeric, to_timestamp($7::float8)
         WHERE $7::float8 IS NULL OR extract(epoch FROM clock_timestamp()) <= $7::float8
        ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
       [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null, notAfter]);
@@ -395,7 +399,7 @@ async function copySellSignal(chain, wallet, token) {
 async function fireCopy(id) {
   const cfg = config();
   if (cfg.off) return { skipped: cfg.off };
-  const { rows: [sg] } = await db.query(`UPDATE dex_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *`, [id]);
+  const { rows: [sg] } = await db.query(`UPDATE dex_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *, clock_timestamp() > not_after AS late`, [id]);
   if (!sg) return { skipped: 'not a pending signal, or already taken' };
   const skip = async (reason, checks = null) => {
     await db.query(`UPDATE dex_copy_signals SET state = 'skipped', reason = $2, checks = $3 WHERE id = $1`, [id, reason, checks ? JSON.stringify(checks) : null]);
@@ -404,6 +408,7 @@ async function fireCopy(id) {
   const chain = sg.chain;
   if (!cfg.contracts[chain]) return skip(`Copy budgets in DEX pools aren't open on ${CHAINS[chain]?.label || chain}.`);
   if (Date.now() - new Date(sg.created_at).getTime() > COPY_MAX_AGE_S * 1000) return skip(`It was over ${COPY_MAX_AGE_S / 60} minutes old: a late copy isn't a copy.`);
+  if (sg.late) return skip(PAST_DEADLINE);
   if (await require('../admin/stops').isStopped('auto_trading')) return skip('Automatic trading is stopped (RektBull\'s emergency stop).');
   if (await require('../admin/services').isPaused('sniper')) return skip('Automatic buys are paused by RektBull.');
   const contract = cfg.contracts[chain];
@@ -430,6 +435,7 @@ async function fireCopy(id) {
   const exec = await executor(chain);
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
   const routes = {};
+  if (await pastDeadline(sg)) return skip(PAST_DEADLINE, cc.checks);
   const results = await withSender(async () => {
     const out = [];
     for (const b of budgets) {

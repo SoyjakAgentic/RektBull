@@ -38,6 +38,10 @@ const { TradeBlocked } = require('./zeroex');
 const COPY_CHANNEL = 'rektbull_meme_copy'; // a followed wallet bought, and someone copies it (payload: the signal's id)
 const EXIT_CHANNEL = 'rektbull_meme_exit'; // a followed wallet sold: its copies sell now
 const COPY_MAX_AGE_S = 300; // the Wallet Tracker reads BNB Chain and Base every few seconds; an older signal isn't a copy
+// A signal from the wallet tracker carries its buy's deadline (not_after: the buy's block time plus two minutes); past
+// it, by the database's clock, it isn't taken, and it's checked again once the checks are done, just before the buys.
+const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
+const pastDeadline = async sg => sg.not_after != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [sg.not_after])).rows[0].late;
 const LOCK_ID = 727004; // one sender at a time for the executor's nonces
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -456,8 +460,8 @@ async function onFollowedBuy(chain, wallet, token, txHash, { notAfter = null } =
         WHERE f.address = $1 AND f.auto_copy LIMIT 1`, [wallet, chain]);
     if (!any) return null;
     const { rows: [sg] } = await db.query(
-      `INSERT INTO meme_copy_signals (chain, wallet, token, tx_hash)
-       SELECT $1::text, $2::text, $3::text, $4::text
+      `INSERT INTO meme_copy_signals (chain, wallet, token, tx_hash, not_after)
+       SELECT $1::text, $2::text, $3::text, $4::text, to_timestamp($5::float8)
         WHERE $5::float8 IS NULL OR extract(epoch FROM clock_timestamp()) <= $5::float8
        ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`, [chain, wallet, token, txHash, notAfter]);
     if (sg) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sg.id)]);
@@ -482,7 +486,7 @@ async function copySellSignal(chain, wallet, token) {
 async function fireCopy(id) {
   const cfg = config();
   if (cfg.off) return { skipped: cfg.off };
-  const { rows: [sg] } = await db.query(`UPDATE meme_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *`, [id]);
+  const { rows: [sg] } = await db.query(`UPDATE meme_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *, clock_timestamp() > not_after AS late`, [id]);
   if (!sg) return { skipped: 'not a pending signal, or already taken' };
   const skip = async (reason, checks = null) => {
     await db.query(`UPDATE meme_copy_signals SET state = 'skipped', reason = $2, checks = $3 WHERE id = $1`, [id, reason, checks ? JSON.stringify(checks) : null]);
@@ -490,6 +494,7 @@ async function fireCopy(id) {
   };
   if (!cfg.contracts[sg.chain]) return skip(`Budgets aren't open on ${CHAINS[sg.chain]?.label || sg.chain}.`);
   if (Date.now() - new Date(sg.created_at).getTime() > COPY_MAX_AGE_S * 1000) return skip(`It was over ${COPY_MAX_AGE_S / 60} minutes old: a late copy isn't a copy.`);
+  if (sg.late) return skip(PAST_DEADLINE);
   if (await require('../admin/stops').isStopped('auto_trading')) return skip('Automatic trading is stopped (RektBull\'s emergency stop).');
   if (await require('../admin/services').isPaused('sniper')) return skip('Automatic buys are paused by RektBull.');
   const check = await contractCheck(sg.chain, cfg.contracts[sg.chain]);
@@ -498,6 +503,7 @@ async function fireCopy(id) {
   if (!r.passed) return skip(r.reason, r.checks);
   const budgets = await budgetsFor(sg.chain, 'copy', r.market.quote.address, sg.wallet);
   if (!budgets.length) return skip(`No copy budget in ${r.market.quote.symbol} follows this wallet.`, r.checks);
+  if (await pastDeadline(sg)) return skip(PAST_DEADLINE, r.checks);
   const results = await buyFor(sg.chain, budgets, { token: sg.token, symbol: r.symbol, venue: r.market.venue, reason: 'copy', copyWallet: sg.wallet }, cfg);
   const sent = results.filter(x => x.sent).length;
   await db.query(`UPDATE meme_copy_signals SET state = $2, checks = $3, reason = $4 WHERE id = $1`, [id, sent ? 'bought' : 'skipped', JSON.stringify(r.checks), sent ? null : (results[0]?.skipped || results[0]?.error || 'no budget could buy it')]);

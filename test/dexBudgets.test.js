@@ -202,6 +202,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match((await budgets.fireCopy(s2)).results[0].skipped, /would pay 20\d\.\d% over the copied wallet's price \(the budget allows 10%\)/);
   const s3 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'ac'.repeat(32), usd: 1, amount_whole: 1 });
   assert.match((await budgets.fireCopy(s3)).results[0].skipped, /No pool to buy in: no pool of it with WETH/);
+  // A signal fired past its buy's deadline (not_after), when it's taken or once the checks are done: nothing bought.
+  const pastDue = await db.query(`INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, not_after) VALUES ('base', $1, $2, $3, now() - interval '1 second') RETURNING id`, [FOLLOWED, COIN, '0x' + 'b1'.repeat(32)]);
+  assert.match((await budgets.fireCopy(pastDue.rows[0].id)).skipped, /The copied buy was over 2 minutes old/, 'past its deadline when taken');
+  const adminServices = require('../src/admin/services');
+  const realPaused = adminServices.isPaused;
+  adminServices.isPaused = async (...a) => { await new Promise(r => setTimeout(r, 1200)); return realPaused.apply(adminServices, a); };
+  try {
+    const slow = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b2'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    assert.ok(slow, 'in time when written');
+    assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
+  } finally { adminServices.isPaused = realPaused; }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
