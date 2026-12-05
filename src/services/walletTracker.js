@@ -53,6 +53,7 @@
 const { ethers } = require('ethers');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const env = require('../config/env');
 const rpc = require('../providers/rpc');
 const prices = require('../providers/prices');
 const { cached } = require('../lib/cache');
@@ -75,6 +76,7 @@ const PRO_WALLETS = SAFETY_PRO.follow.wallets;
 const CHAINS = Object.keys(TRADE_CHAINS);
 // Further behind than two minutes, the read starts again from the newest block: a late alert isn't a signal.
 const MAX_BEHIND_S = 120;
+const LOOKUP = { ms: 10000 }; // the block-time lookups for one batch's automatic copies, all told (a setting for the tests)
 const WALLETS_PER_CALL = 100;
 const CHECK_MS = 8000; // the token and bundle checks an alert carries; past this it says they run on the Trade desk
 const ALERTS_PER_TICK = 20; // a wallet trading in bursts: the rest are recorded and shown, not alerted
@@ -500,9 +502,8 @@ async function tickChain(chain, wallets, budget) {
 
 /**
  * Records the trades found on a chain (read by tickChain, or pushed: services/walletStream.js) and acts on the new
- * ones. Recorded first (a trade seen before is skipped, so one both pushed and read is acted on once), then the copy
- * signals, then the checks for the new buys, each token once and several at a time, so one slow check doesn't hold
- * up the rest; then one alert per follower.
+ * ones. Recorded first (a trade seen before is skipped, so one both pushed and read is acted on once), then the copies
+ * and the alerts at once, neither waiting for the other: a slow block-time lookup for a copy holds up no alert.
  */
 async function record(chain, found, budget, { source = 'read', copyBuys = true } = {}) {
   if (!found.length) return { trades: 0 };
@@ -518,20 +519,44 @@ async function record(chain, found, budget, { source = 'read', copyBuys = true }
       [chain, d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]);
     if (rows.length) fresh.push(d);
   }
+  const [copied, alerted] = await Promise.allSettled([startCopies(chain, fresh, { source, copyBuys }), sendAlerts(chain, fresh, budget, source)]);
+  for (const r of [copied, alerted]) if (r.status === 'rejected') throw r.reason;
+  return { trades: fresh.length };
+}
+
+/** The copies' side of record(): the exits a sale fires, then the automatic copies of fresh buys. */
+async function startCopies(chain, fresh, { source, copyBuys }) {
   // Every sale fires the copies' stop-losses that sell with this wallet, alerted or not.
   for (const d of fresh.filter(x => x.side === 'sell')) await copySold(d);
-  // Every buy on BNB Chain or Base that someone copies automatically, with a copy budget (trade/memeBudgets.js).
-  // Not when the buys' age can't be told (copyBuys false: read without block times): they're recorded and alerted only.
-  // And only a buy whose own block is at most MAX_BEHIND_S old, by that block's time: not the newest block's number
-  // (a node can give one minutes old) nor how far behind the read was. A block time that can't be read: not copied.
-  const newBuys = fresh.filter(x => x.side === 'buy');
-  if (!copyBuys && newBuys.length) logger.warn('wallet tracker: buys of unknown age; not copied automatically', { chain, source, buys: newBuys.length });
-  const buysToCopy = copyBuys ? await youngEnough(chain, newBuys) : [];
+  // Every buy someone copies automatically, with a copy budget: on BNB Chain or Base (trade/memeBudgets.js), and on
+  // every EVM chain in DEX pools (trade/dexBudgets.js). Not when the buys' age can't be told (copyBuys false: read
+  // without block times): they're recorded and alerted only. And only a buy whose own block is at most MAX_BEHIND_S
+  // old, by that block's time: not the newest block's number (a node can give one minutes old) nor how far behind the
+  // read was. A block time that can't be read: not copied.
+  const newBuys = await copiedAutomatically(chain, fresh.filter(x => x.side === 'buy'));
+  if (!newBuys.length) return;
+  if (!copyBuys) return logger.warn('wallet tracker: buys of unknown age; not copied automatically', { chain, source, buys: newBuys.length });
+  const buysToCopy = await youngEnough(chain, newBuys);
   // Each signal carries its buy's deadline (notAfter): it's created only if that hasn't passed when the row is written,
-  // however long the checks above and the handlers' own lookups took.
+  // however long the lookups above and the handlers' own took.
   if (['base', 'bsc'].includes(chain)) for (const { d, notAfter } of buysToCopy) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx, { notAfter });
-  // And on every EVM chain, with a copy budget in DEX pools (trade/dexBudgets.js): the pool it bought in and its price.
   for (const { d, notAfter } of buysToCopy) await require('../trade/dexBudgets').onFollowedBuy(chain, d, { notAfter });
+}
+
+/**
+ * The buys that may start an automatic copy: a copy service is on here, and someone copies the wallet automatically.
+ * Only these need their block's time (the handlers check the budgets themselves).
+ */
+async function copiedAutomatically(chain, buys) {
+  if (!buys.length || !((env.memeBudgetsEnabled && ['base', 'bsc'].includes(chain)) || env.dexBudgetsEnabled)) return [];
+  const { rows } = await db.query(
+    `SELECT DISTINCT address FROM followed_wallets WHERE address = ANY($1::text[]) AND auto_copy`, [[...new Set(buys.map(d => d.wallet))]]);
+  const copied = new Set(rows.map(r => r.address));
+  return buys.filter(d => copied.has(d.wallet));
+}
+
+/** The alerts' side of record(): the checks for the new buys, each token once and several at a time, then one alert per follower. */
+async function sendAlerts(chain, fresh, budget, source) {
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
   if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, source, not_alerted: fresh.length - toAlert.length });
@@ -540,28 +565,36 @@ async function record(chain, found, budget, { source = 'read', copyBuys = true }
   for (const d of toAlert) {
     for (const f of await followersOf(d.wallet)) await require('./myAgents').raise(f.account_id, [alertFor(d, f, checks[d.token] || null)]);
   }
-  return { trades: fresh.length };
 }
 
 /**
  * The buys whose block is at most MAX_BEHIND_S old by its own time, each with its deadline (notAfter: that block's
- * time plus MAX_BEHIND_S, in seconds); the rest are logged and left uncopied.
+ * time plus MAX_BEHIND_S, in seconds); the rest are logged and left uncopied. Each block is asked for once per batch,
+ * a failure too, several at a time, and all of them within LOOKUP.ms: a time not read by then counts as unknown.
  */
 async function youngEnough(chain, buys) {
-  const timeOf = block => cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
-    const b = await rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + Number(block).toString(16), false]);
-    const t = Number(b?.timestamp);
-    if (!Number.isFinite(t) || t <= 0) throw new Error(`${chain}: block ${block} time unreadable`); // never cached
-    return t;
-  });
-  const out = [];
-  for (const d of buys) {
-    const t = Number.isSafeInteger(Number(d.block)) && Number(d.block) > 0 ? await timeOf(d.block).catch(err => err) : new Error('no block');
+  const until = Date.now() + LOOKUP.ms;
+  const times = new Map(); // block -> its time, or why it couldn't be read
+  const timeOf = block => {
+    if (!times.has(block)) {
+      times.set(block, within(cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
+        const b = await rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + block.toString(16), false]);
+        const t = Number(b?.timestamp);
+        if (!Number.isFinite(t) || t <= 0) throw new Error(`${chain}: block ${block} time unreadable`); // never cached
+        return t;
+      }), Math.max(0, until - Date.now()), 'the block times for copies').catch(err => err));
+    }
+    return times.get(block);
+  };
+  // Each buy's age is taken as soon as its block's time is in.
+  const checked = await pool(buys, 4, async d => {
+    const t = Number.isSafeInteger(Number(d.block)) && Number(d.block) > 0 ? await timeOf(Number(d.block)) : new Error('no block');
     const age = t instanceof Error ? null : Date.now() / 1000 - t;
-    if (age !== null && age <= MAX_BEHIND_S) out.push({ d, notAfter: t + MAX_BEHIND_S });
-    else logger.warn('wallet tracker: buy too old or of unknown age; not copied automatically', { chain, tx: d.tx, block: d.block, age_s: age, error: t instanceof Error ? t.message : undefined });
-  }
-  return out;
+    if (age !== null && age <= MAX_BEHIND_S) return { d, notAfter: t + MAX_BEHIND_S };
+    logger.warn('wallet tracker: buy too old or of unknown age; not copied automatically', { chain, tx: d.tx, block: d.block, age_s: age, error: t instanceof Error ? t.message : undefined });
+    return null;
+  });
+  return checked.filter(Boolean);
 }
 
 /**
@@ -633,5 +666,5 @@ async function tick() {
 module.exports = {
   setAutoCopy, _lastRead: lastRead,
   follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
+  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, LOOKUP, KEEP_DAYS, ALERTS_PER_TICK,
 };

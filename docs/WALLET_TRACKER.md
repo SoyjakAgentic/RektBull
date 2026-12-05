@@ -226,7 +226,11 @@ signal carries the buy's deadline (its block's time plus two minutes), and the
 signal is written only if the database's clock is still before it then, after
 every lookup on the way, so a buy checked just in time can't start a copy late.
 Every buy is still recorded and alerted, and every sale still fires the copies'
-exits.
+exits. Block times are asked for only for buys that could start a copy (a copy
+service is on, and someone copies that wallet automatically), each block once
+in a batch, a failure too, and all within 10 seconds (a time not in by then:
+not copied). The alerts don't wait for them: a batch's copies and its alerts go
+at once.
 
 ## Copying a buy (one tap, built 26 November 2026)
 

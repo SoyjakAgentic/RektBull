@@ -229,6 +229,12 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // the node's newest block may have been minutes old), and a sale still fires the copies' exits.
   const memeB = require('../src/trade/memeBudgets'), dexB = require('../src/trade/dexBudgets');
   const realMemeBuy = memeB.onFollowedBuy, realDexBuy = dexB.onFollowedBuy;
+  // b copies W automatically, with both copy services on (the handlers, stood in for, check the budgets themselves).
+  const env = require('../src/config/env');
+  const realFlags = [env.memeBudgetsEnabled, env.dexBudgetsEnabled];
+  env.memeBudgetsEnabled = env.dexBudgetsEnabled = true;
+  t.after(() => { [env.memeBudgetsEnabled, env.dexBudgetsEnabled] = realFlags; });
+  await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
   const autoCopied = [];
   memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
   dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
@@ -326,6 +332,69 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
     assert.ok(firstTaken.every(x => !x.ok), 'its deadline passed during the wait: no copy');
     const secondTaken = taken.filter(x => !firstTaken.includes(x));
     assert.deepEqual(secondTaken.map(x => [x.kind, x.ok]), [['meme', true], ['dex', true]], 'the second buy, fresh, is copied');
+  }
+
+  // The alerts don't wait for the copies' block-time lookups: a buy whose block time takes 3 s is alerted before it's
+  // in. A block time that can't be read is asked for once in a batch, however many of its buys are in that block; all
+  // of a batch's lookups end within LOOKUP.ms (a time not in by then: not copied). And no block time is asked for when
+  // nobody copies the wallet automatically, or when copying is off.
+  {
+    const myAgents = require('../src/services/myAgents');
+    const realRaise = myAgents.raise;
+    const events = [];
+    myAgents.raise = async (...a) => { events.push('alert'); return realRaise.apply(myAgents, a); };
+    memeB.onFollowedBuy = async () => { events.push('copy'); };
+    dexB.onFollowedBuy = async () => { events.push('copy'); };
+    const blockTimes = rpc.evmRpc;
+    const asked = [];
+    let lookup;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (method !== 'eth_getBlockByNumber' || chain !== 'base') return blockTimes(chain, method, params);
+      asked.push(Number(params[0]));
+      if (lookup === 'refused') throw new Error('refused');
+      await new Promise(r => setTimeout(r, lookup === 'slow' ? 3000 : 2500));
+      events.push('block time');
+      return blockTimes(chain, method, params);
+    };
+    const realLookup = wt.LOOKUP.ms;
+    const run = async (how, buys) => {
+      lookup = how;
+      head += 3;
+      blockLogs = Array.from({ length: buys }, () => log(H(500 + n++), MEME, POOL, W, 5n * 10n ** 18n, head - 1));
+      events.length = 0;
+      asked.length = 0;
+      wt.alertWindow().left = wt.ALERTS_PER_TICK; // (the earlier reads may have spent this window's alerts)
+      const started = Date.now();
+      try { await wt.tick(); } finally { blockLogs = []; }
+      return Date.now() - started;
+    };
+    try {
+      await run('slow', 1);
+      assert.deepEqual(events, ['alert', 'alert', 'block time', 'copy', 'copy'], 'both followers alerted before the block time is in; then the copies');
+
+      await run('refused', 3);
+      assert.deepEqual(asked, [head - 1], 'one lookup for the three buys in that block');
+      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: their age can\'t be told');
+      assert.equal(events.filter(e => e === 'alert').length, 6, 'alerted');
+
+      wt.LOOKUP.ms = 300;
+      const took = await run('late', 1);
+      assert.ok(took < 2000, `the lookups end within LOOKUP.ms (the read took ${took} ms)`);
+      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: its block time wasn\'t in');
+      wt.LOOKUP.ms = realLookup;
+      await new Promise(r => setTimeout(r, 2600)); // (the late answer, for nothing)
+
+      await db.query(`UPDATE followed_wallets SET auto_copy = false WHERE account_id = $1 AND address = $2`, [b.id, W]);
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'nobody copies W automatically: no block time asked for');
+      await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
+      env.memeBudgetsEnabled = env.dexBudgetsEnabled = false;
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'copying off: no block time asked for');
+    } finally {
+      myAgents.raise = realRaise; rpc.evmRpc = blockTimes; memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy;
+      wt.LOOKUP.ms = realLookup; env.memeBudgetsEnabled = env.dexBudgetsEnabled = true;
+    }
   }
 
   // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
