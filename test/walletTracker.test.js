@@ -382,7 +382,12 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       assert.equal(events.filter(e => e === 'alert').length, 6, 'alerted');
 
       wt.LOOKUP.ms = 300;
-      const took = await run('late', 6, { blocks: 6 });
+      // With the clock running behind the timers (a timer can fire before the clock shows its time; here the clock runs
+      // 10% slow), none starts once the time is up either.
+      const realNow = Date.now, from = realNow();
+      Date.now = () => from + Math.floor((realNow() - from) * 0.9);
+      let took;
+      try { took = await run('late', 6, { blocks: 6 }); } finally { Date.now = realNow; }
       assert.ok(took < 2000, `the lookups end within LOOKUP.ms (the read took ${took} ms)`);
       assert.equal(asked.length, 4, 'four lookups at a time, and none started once the time is up');
       assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: their block times weren\'t in');
