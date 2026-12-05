@@ -317,6 +317,27 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
     assert.ok(askedAt && c.updated_at <= askedAt, 'stamped before the newest block was asked for');
     assert.equal(c.slow, true, 'not the time the write was made');
   }
+
+  // A slow read, then the next read far behind with block times unreadable: the slow read's work doesn't make the
+  // missed blocks look younger. Its stamp is moved back as if it were (two minutes less 1 s) ago; counted from the
+  // stamp (before the newest block was asked for, 1.5 s before the write), that's past two minutes, so the read
+  // starts again from the newest block. Counted from the write's time it would have read on.
+  {
+    head += 2;
+    const logsOf = rpc.evmTopicLogs;
+    rpc.evmTopicLogs = async (...a) => { await new Promise(r => setTimeout(r, 1500)); return logsOf(...a); }; // a slow read
+    try { await wt.tick(); } finally { rpc.evmTopicLogs = logsOf; }
+    await db.query(`UPDATE wallet_tracker_cursors SET updated_at = updated_at - make_interval(secs => $1) WHERE chain = 'base'`, [wt.MAX_BEHIND_S - 1]);
+    head += 60;
+    logsAsked.length = 0;
+    // No pace kept from the reads above: the lookup is made, and refused.
+    require('../src/lib/cache')._memory.delete('tracker:pace:base');
+    await db.query(`DELETE FROM cache WHERE key = 'tracker:pace:base'`);
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => (method === 'eth_getBlockByNumber' ? Promise.reject(new Error('refused')) : blockTimes(chain, method, params));
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
+    assert.deepEqual([logsAsked.find(x => x.chain === 'base')?.from, logsAsked.find(x => x.chain === 'base')?.to], [head, head], 'a slow read then a failed lookup: from the newest block');
+  }
   await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
 
   // Far behind (the worker was down): starts again from the newest block instead of alerting old trades.
