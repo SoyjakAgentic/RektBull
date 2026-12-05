@@ -441,7 +441,9 @@ async function followersOf(address) {
 function secondsPerBlock(chain, head) {
   return cached(`tracker:pace:${chain}`, 3600, async () => {
     const [a, b] = await Promise.all([head, head - 1000].map(n => rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + n.toString(16), false])));
-    return Math.max(0.05, (Number(a.timestamp) - Number(b.timestamp)) / 1000);
+    const s = (Number(a?.timestamp) - Number(b?.timestamp)) / 1000;
+    if (!Number.isFinite(s)) throw new Error(`${chain}: block times unreadable`); // never cached as a pace
+    return Math.max(0.05, s);
   });
 }
 

@@ -594,6 +594,23 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.equal(await usedRow(), stream._state.used.n, 'saved, then let go');
   assert.ok(await lockFree());
 
+  // The lock's connection stops answering while the count can't be saved: the hold ends at the check's deadline, and
+  // the lock is let go (unlocked, or its connection closed), not kept hanging.
+  await stream.plan(); await settle();
+  const lk = stream._state.lock;
+  stream._state.saveRetryMs = 5; stream._state.lockCheckMs = 100;
+  stream._state.used.n += 3;
+  lk.query = (sql, ...rest) => (sql === 'SELECT 1' ? new Promise(() => {}) : Object.getPrototypeOf(lk).query.call(lk, sql, ...rest));
+  db.query = async (sql, params) => { if (isSave(sql, params)) throw new Error('write failed'); return q0.call(db, sql, params); };
+  try {
+    stream._stopAll();
+    await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 2000))]);
+    assert.ok(await lockFree(), 'let go at the deadline');
+  } finally { db.query = q0; delete lk.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; }
+  await stream.plan(); await settle();
+  await stream._stopAll(); await stream._state.unlocking;
+  assert.ok(await lockFree());
+
   // The budget closed the connections and its one save failed: the stop still saves, before letting go.
   fails = 0;
   db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };
@@ -771,6 +788,32 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     await stream.plan(); await settle();
     assert.equal(stream._state.leading, true);
   }
+
+  // An age check answered with something that isn't a number (no newest block, a block with no time) checks
+  // nothing: the transaction isn't recorded, and is asked again.
+  const replay = [log(H(93), USDC, W, POOL, 40_000000n, head - 500), log(H(93), MEME, POOL, W, 900n * 10n ** 18n, head - 500)];
+  receipts[H(93)] = { status: '0x1', from: W, to: ROUTER, blockNumber: '0x' + (head - 500).toString(16), logs: replay };
+  const tradesPre = (await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n;
+  const wtMod = require('../src/services/walletTracker');
+  const paceNow = wtMod.secondsPerBlock;
+  for (const bad of ['head', 'pace']) {
+    if (bad === 'head') cache.cached = (key, ttl, fn) => (key.startsWith('tracker:head:') ? Promise.resolve(null) : cachedNow(key, ttl, fn));
+    else wtMod.secondsPerBlock = async () => NaN;
+    try {
+      const sock = sockets[sockets.length - 1];
+      sock.push(sock.subFor(f => f.topics[1] === null), replay[1]);
+      await stream._drain();
+    } finally { cache.cached = cachedNow; wtMod.secondsPerBlock = paceNow; }
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM wallet_trades')).rows[0].n, tradesPre, `not recorded (${bad})`);
+    assert.ok(stream._state.retry.has(`base|${H(93)}`), `asked again (${bad})`);
+    stream._state.retry.clear();
+  }
+  // And a pace the node gives no block times for is never kept.
+  const getBlock = rpc.evmRpc;
+  rpc.evmRpc = async (chain, method, params) => (method === 'eth_getBlockByNumber' ? {} : getBlock(chain, method, params));
+  try {
+    await assert.rejects(wtMod.secondsPerBlock('polygon', 5000), /block times unreadable/);
+  } finally { rpc.evmRpc = getBlock; }
 
   // A stop while a save of the same count is under way: once that save goes through, nothing is owed, so the lock is
   // let go at once, though every later write fails.

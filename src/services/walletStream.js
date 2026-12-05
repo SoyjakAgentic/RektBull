@@ -61,6 +61,7 @@ const SAVE_MS = 5000; // today's count saved this often while leading
 const FINAL_SAVE_TRIES = 5; // the count before the lock is let go (then on, every 10 s at most, while the lock holds)
 const SAVE_RETRY_MAX_MS = 10_000;
 const RECHECK_MS = 5000; // a pass still opening connections this long after it read the setting reads it again
+const LOCK_CHECK_MS = 10_000; // the lock's connection, asked if it's still there: no answer by then counts as gone
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
 const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
@@ -84,7 +85,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, saved: { date: null, n: 0 }, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, lockCheckMs: LOCK_CHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, saved: { date: null, n: 0 }, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -147,7 +148,7 @@ function saveUsed({ tries = 1, hold = null } = {}) {
           // Shutting down (halt): the lock goes with the process's connections. Its own connection gone, the lock went
           // with it. Either way, nothing left to hold.
           if (!hold || st.halted) return false;
-          if (!(await hold.query('SELECT 1').then(() => true, () => false))) return false;
+          if (!(await within(hold.query('SELECT 1'), st.lockCheckMs).then(() => true, () => false))) return false;
         }
         await wait(Math.min(st.saveRetryMs * i, SAVE_RETRY_MAX_MS));
       }
@@ -350,6 +351,7 @@ function onLog(chain, log) {
 }
 
 const wait = ms => new Promise(r => setTimeout(r, ms).unref?.());
+const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw new Error(`no answer in ${ms / 1000} s`); })]);
 
 /** The receipt of a pushed transaction (its every log), asked once more if the node hasn't got it yet. */
 async function receiptOf(chain, hash) {
@@ -401,8 +403,12 @@ async function handle(chain, txs) {
   let old;
   try {
     const head = Number(await cache.cached(`tracker:head:${chain}`, 5, () => rpc.evmRpc(chain, 'eth_blockNumber', [])));
+    // An answer that isn't a number checks nothing: it's asked again, as a lookup that failed is.
+    if (!(Number.isSafeInteger(head) && head > 0) || logs.some(l => !Number.isSafeInteger(Number(l.blockNumber)))) throw new Error('newest block or block number unreadable');
     const far = logs.filter(l => head - Number(l.blockNumber) > 50);
-    const maxBehind = far.length ? Math.ceil(wt.MAX_BEHIND_S / await wt.secondsPerBlock(chain, head)) : Infinity;
+    const pace = far.length ? await wt.secondsPerBlock(chain, head) : 1;
+    if (!(pace > 0)) throw new Error('block times unreadable');
+    const maxBehind = far.length ? Math.ceil(wt.MAX_BEHIND_S / pace) : Infinity;
     old = new Set(far.filter(l => head - Number(l.blockNumber) > maxBehind).map(l => l.transactionHash));
   } catch (err) {
     for (const hash of receipts.keys()) askAgain(hash);
@@ -470,7 +476,9 @@ function stopAll() {
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
-    st.unlocking = saved.finally(() => client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release()));
+    // Unlocked within a deadline, or the connection is closed (which lets the lock go with it), never kept hanging.
+    st.unlocking = saved.finally(() => within(client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]), st.lockCheckMs)
+      .then(() => client.release(), err => client.release(err)).catch(() => {}));
   }
   st.leading = false;
 }
