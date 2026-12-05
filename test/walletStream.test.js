@@ -174,6 +174,25 @@ test('evm stream: a sync while another runs (a reconnect\'s and the caller\'s) s
   } finally { c.close(); evmStream._setSocket(null); }
 });
 
+test('evm stream: a filter dropped while a subscribe waits for its answer is never sent', async () => {
+  sockets.length = 0;
+  evmStream._setSocket(url => new FakeSocket(url));
+  const c = evmStream.connect('base', 'wss://node.example/k', { onLog: () => {} });
+  try {
+    await c.sync({}); // not connected yet
+    await settle(); // opened, its own sync done
+    const sent = [];
+    const send = sockets[0].send.bind(sockets[0]);
+    sockets[0].send = text => { const m = JSON.parse(text); if (m.method === 'eth_subscribe') sent.push(m.params[1]); send(text); };
+    const first = c.sync({ a: { topics: ['0x01'] }, b: { topics: ['0x02'] } }); // a's subscribe goes out, its answer due
+    await new Promise(res => setImmediate(res));
+    const second = c.sync({ a: { topics: ['0x01'] }, c: { topics: ['0x03'] } }); // b dropped meanwhile, c added
+    await Promise.all([first, second]); await settle();
+    assert.deepEqual(sent.map(f => f.topics[0]), ['0x01', '0x03'], 'b never sent');
+    assert.equal(sockets[0].subs.size, 2);
+  } finally { c.close(); evmStream._setSocket(null); }
+});
+
 test('wallet stream, end to end: pushed, read from the receipt, alerted once; the backstop; reconnects; the budget; the switch', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   env.databaseUrl = DB;
   const db = require('../src/config/db');

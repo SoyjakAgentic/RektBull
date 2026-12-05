@@ -128,7 +128,9 @@ function connect(chain, url, { onLog, onStatus = () => {} } = {}) {
     }
     for (const [key, filter] of [...wanted]) {
       if (moved()) return;
-      if (live.has(key)) continue;
+      // What's wanted can change while a subscribe waits for its answer: a filter dropped or replaced meanwhile is
+      // never sent (it would bill, and name wallets no longer followed); the sync queued with the change adds the new.
+      if (live.has(key) || wanted.get(key) !== filter) continue;
       const ok = await subscribe(key, filter).catch(err => { logger.warn('evm stream: not subscribed', { chain, key, error: err.message }); return !err.noAnswer; });
       if (!ok) return; // reconnecting: it subscribes what's wanted once it's back
     }
