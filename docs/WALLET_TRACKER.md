@@ -216,6 +216,14 @@ them could start a copy at today's prices) and the read starts again from the
 newest block too. A chain
 that can't be read keeps its place, so the next read picks up what was missed.
 
+**Automatic copies only of fresh buys:** whatever the read, a buy starts an
+automatic copy (a copy budget's, on BNB Chain, Base or any EVM chain) only if
+its own block is at most two minutes old by that block's time. The newest
+block's number isn't enough (a node can give one that's minutes old), and
+neither is how far behind the read was (a read 50 blocks behind or less isn't
+dated at all). A buy whose block time can't be read isn't copied. Every buy is
+still recorded and alerted, and every sale still fires the copies' exits.
+
 ## Copying a buy (one tap, built 26 November 2026)
 
 The owner's call, 26 November 2026: copying a followed wallet's meme coin buys

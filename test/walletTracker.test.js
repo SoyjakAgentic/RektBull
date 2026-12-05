@@ -111,12 +111,14 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   let head = 1000;
   const logsAsked = [];
   let blockLogs = [];
+  const stale = {}; // block -> its time, for a block older than the stand-in node's pace says
   const ERC20 = new ethers.Interface(['function symbol() view returns (string)', 'function decimals() view returns (uint8)']);
   rpc.evmRpc = async (chain, method, params) => {
     if (method === 'eth_blockNumber') return '0x' + (chain === 'base' ? head : 50).toString(16);
     if (method === 'eth_getTransactionByHash') return { from: W, to: ROUTER, value: '0x6f05b59d3b20000' };
     if (method === 'eth_getTransactionReceipt') return { from: W, to: ROUTER, logs: [] };
-    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + (Number(params[0]) * 2).toString(16) }; // a block every 2 seconds
+    // A block every 2 seconds, the newest one now (unless a block's time is set: stale[n]).
+    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + (stale[Number(params[0])] ?? (Math.floor(Date.now() / 1000) - (head - Number(params[0])) * 2)).toString(16) };
     if (method === 'eth_call') {
       const sel = params[0].data.slice(0, 10);
       if (sel === ERC20.getFunction('symbol').selector) return ERC20.encodeFunctionResult('symbol', [params[0].to === MEME ? 'MEME' : 'X']);
@@ -273,15 +275,29 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy;
   blockLogs = [];
 
-  // With block times, a buy found by the read starts the automatic copies as before.
-  {
-    head += 10;
-    autoCopied.length = 0;
-    memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
-    dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
-    blockLogs = [log(H(299), MEME, POOL, W, 5n * 10n ** 18n, head)];
-    try { await wt.tick(); } finally { memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; }
-    assert.deepEqual(autoCopied.map(x => x[0]), ['meme', 'dex']);
+  // A buy starts the automatic copies only if its own block is at most two minutes old, by that block's time: not the
+  // newest block's number (a node can give one minutes old) nor how far behind the read is. Here the reads are 10
+  // blocks behind (no pace lookup) and 60 behind (dated by the pace).
+  for (const gap of [10, 60]) {
+    for (const [what, blockTime, copied] of [
+      ['a fresh buy', null, true],
+      ['an old buy (a stale newest block)', Math.floor(Date.now() / 1000) - wt.MAX_BEHIND_S - 200, false],
+      ['a buy whose block time can\'t be read', 0, false],
+    ]) {
+      head += gap;
+      const block = head - 1;
+      autoCopied.length = 0;
+      if (blockTime !== null) stale[block] = blockTime;
+      memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
+      dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
+      const tx = H(300 + n++);
+      blockLogs = [log(tx, MEME, POOL, W, 5n * 10n ** 18n, block)];
+      logsAsked.length = 0;
+      try { await wt.tick(); } finally { memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; delete stale[block]; }
+      assert.equal(logsAsked.find(x => x.chain === 'base')?.from, head - gap + 1, `read on from the cursor (${gap} behind)`);
+      assert.equal((await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE tx_hash = $1`, [tx])).rows[0].n, 1, `${what}: recorded`);
+      assert.deepEqual(autoCopied.map(x => x[0]), copied ? ['meme', 'dex'] : [], `${what}, ${gap} blocks behind`);
+    }
   }
 
   // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
