@@ -583,5 +583,5 @@ async function tick() {
 module.exports = {
   setAutoCopy, _lastRead: lastRead,
   follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  walletsWatched, tracked, alertWindow, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
+  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
 };

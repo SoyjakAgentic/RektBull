@@ -45,7 +45,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
-  backstop reads what's final. Alerts stay at most 20 every 5 seconds, shared
+  backstop reads what's final. A pushed transaction from further back than
+  two minutes isn't a signal (a subscription pushes only new blocks, so it's a
+  provider replaying an old one), and is left out, as the tracker's own reads
+  leave it. Alerts stay at most 20 every 5 seconds, shared
   by every chain and the pushed trades (the rest are recorded and shown). A
   receipt the node doesn't have yet is asked for
   again at once, then on each plan (every 15 seconds) for two minutes, besides
@@ -61,10 +64,14 @@ RektBull's own node, instead of the tracker asking every few seconds:
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
   day's budget back (a worker taking the lock reads it from the database, and
-  doesn't stream if it can't; the count is written to the database every 5
-  seconds while it leads, whatever a plan is doing, so an abrupt exit loses at
-  most 5 seconds of it; it's never lowered; and one letting go saves it first,
-  trying again if the write fails). It's checked on every pushed log: at it, the
+  doesn't stream if it can't; a write of the count to the database is tried
+  every 5 seconds while it leads, whatever a plan is doing, so an abrupt exit
+  loses what was counted since the last write that went through: about 5
+  seconds while the database answers, more while writes fail or are slow;
+  it's never lowered; and one letting go keeps the lock, so no other worker
+  streams, until the count is saved, trying again and again, unless the lock's
+  own database connection is lost, which lets the lock go with it, or the
+  worker is shutting down). It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
   subscription at the provider, which an unsubscribe can't promise) and every
   chain is polled.
@@ -72,11 +79,15 @@ RektBull's own node, instead of the tracker asking every few seconds:
   arrive (and count): the provider's plan is the hard cap.
 - **The saved setting** is read from the database on each plan, so a worker
   that just started never streams (sending the followed wallets to the
-  provider) while the owner has it switched off. If it can't be read, the
-  stream stops (its permission can't be checked) and every chain is polled
-  until it can.
+  provider) while the owner has it switched off. A plan still opening
+  connections 5 seconds after it read the setting (a node slow to answer)
+  reads it again before the next one. If it can't be read, the stream stops
+  (its permission can't be checked) and every chain is polled until it can.
 - **One plan at a time:** plans run in order, never overlapping (one still
-  running when the next is due is skipped), and a plan the stream was stopped
+  running when the next is due is skipped); on each connection, one change of
+  its subscriptions at a time (a plan's and a reconnect's never both subscribe
+  the same filter, which would leave one the provider bills for and RektBull
+  has no id to end); and a plan the stream was stopped
   under (switched off, the setting unreadable, the lock lost, the worker
   shutting down) opens nothing more.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
@@ -113,7 +124,12 @@ Arbitrum and BNB Chain are always read (keyless endpoints answer their log
 queries). Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism
 and Unichain are read once `RPC_URLS_<CHAIN>` is set (no keyless endpoint
 answers a log query by topics alone there); following wallets on them needs no
-change, since an EVM address is the same on every chain. On those chains, what
+change, since an EVM address is the same on every chain. That URL is the same
+one the Trade desk and the rest of RektBull use there, so setting it for them
+also starts the tracker's reads on that chain: the followed wallets go to that
+provider in the reads' filters, and the reads are billed on that account,
+whether the stream is on or not (switching the Wallet Tracker agent off stops
+them). On those chains, what
 trades are paid in is the Trade desk's own bases (`trade/chains.js`): the
 wrapped native coin (WPOL, WHYPE, WAVAX, WMON, WETH) and the dollars (USDC,
 USDT, USDT0, USDG). Arc's native coin is USDC, with no wrapped form, so a sale
