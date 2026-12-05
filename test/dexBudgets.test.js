@@ -240,6 +240,55 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
   assert.equal(chain.sent.length, sent, 'nothing sent');
 
+  // The deadline passes while the buy and its position are being recorded: the record is rolled back, nothing is sent,
+  // and the open position is left as it was.
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: checker.address, quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  const signal = async (h, opts) => {
+    chain.receipts.set(h, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+    return budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: h, usd: 300, amount_whole: 100 }, opts);
+  };
+  const tx0 = db.tx, q0 = db.query;
+  const slowRecord = async (sql, go) => { if (/INSERT INTO dex_budget_trades/.test(typeof sql === 'string' ? sql : sql?.text)) await new Promise(r => setTimeout(r, 1200)); return go(); };
+  db.query = (sql, params) => slowRecord(sql, () => q0.call(db, sql, params));
+  db.tx = fn => tx0.call(db, async c => { c.query = (sql, ...rest) => slowRecord(sql, () => Object.getPrototypeOf(c).query.call(c, sql, ...rest)); try { return await fn(c); } finally { delete c.query; } });
+  try {
+    const posBefore = (await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+    const tradesBefore = (await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n;
+    const r = await budgets.fireCopy(await signal('0x' + 'b5'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 }));
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while it was recorded: ${JSON.stringify(r)}`);
+    assert.equal((await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.deepEqual((await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0], posBefore, 'the position as it was');
+  } finally { db.tx = tx0; db.query = q0; }
+  assert.equal(chain.sent.length, sent, 'nothing sent');
+
+  // The wallet it copies sells while a copy of its earlier buy is prepared: the sale reaches the position, and the
+  // buy's own write of it doesn't clear it.
+  const tradeRow = (txh, side, block) => db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, $3, $4, $5)`, [FOLLOWED, txh, block, side, COIN]);
+  await tradeRow('0x' + 'c1'.repeat(32), 'buy', 900);
+  slowPopulate = 1200;
+  let soldMidway;
+  try {
+    const firing = budgets.fireCopy(await signal('0x' + 'c1'.repeat(32)));
+    await new Promise(r => setTimeout(r, 600)); // the buy's transaction is being prepared
+    await tradeRow('0x' + 'c2'.repeat(32), 'sell', 901);
+    soldMidway = await budgets.copySellSignal('base', FOLLOWED, COIN);
+    const r = await firing;
+    assert.equal(r.sent, 1, JSON.stringify(r));
+  } finally { slowPopulate = 0; }
+  assert.equal(soldMidway, 1, 'the sale reached the open position');
+  assert.match((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested || '', /sold/, 'and the buy\'s write of the position kept it');
+  // A buy the wallet has sold since (recorded after it) isn't copied at all.
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  const soldFirst = await signal('0x' + 'c1'.repeat(31) + 'c3');
+  await tradeRow('0x' + 'c1'.repeat(31) + 'c3', 'buy', 902);
+  await tradeRow('0x' + 'c4'.repeat(32), 'sell', 903);
+  const sentBeforeSold = chain.sent.length;
+  assert.match((await budgets.fireCopy(soldFirst)).skipped, /has sold the coin since/);
+  assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // (The buy sent above, never landed here, out of the way of what follows; the budget as it was.)
+  await db.query(`DELETE FROM dex_budget_trades WHERE state = 'sent' AND side = 'buy'`);
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+
   // ── 4. The wallet sells: the copy sells in the same pool, with the checks service's signature of that sale ──
   chain.setPosition(owner, COIN, { budgetId: 7n, executor, checker: checker.address, maxLossBps: 5000, quote: WETH, cost: amountIn, amount: delivered });
   await budgets.syncPosition(pos.id);

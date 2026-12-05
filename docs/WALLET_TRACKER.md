@@ -232,9 +232,14 @@ signal is written only if the database's clock is still before it then, after
 every lookup on the way, so a buy checked just in time can't start a copy late.
 The signal keeps its deadline (`not_after`), and the copy services check it
 again when they take the signal, once their checks are done, once each buy is
-simulated, and once it's signed, before it (or its position) is recorded and
-sent: a signal taken late buys nothing, and a deadline that passes partway
-stops the buys still to come. (While a release goes out or is rolled back, a
+simulated, and last inside the database transaction that records the signed
+buy and its position, which commits only while the deadline holds (past it,
+rolled back: nothing recorded, the position as it was, nothing sent; what's
+left before the send is the commit itself): a signal taken late buys nothing,
+and a deadline that passes partway stops the buys still to come. A buy the
+copied wallet has sold since (its sale recorded after the buy) isn't copied,
+and a sale that comes while a copy is prepared still reaches the position: it
+opens, or stays, with the sale requested. (While a release goes out or is rolled back, a
 copy service from before `not_after` (migration 073) may take signals and ignore
 `not_after`: it applies only its own five-minute limit, `COPY_MAX_AGE_S`, so
 for those minutes a copy can start up to five minutes after the copied buy.) A buy sent in time can still land later (a

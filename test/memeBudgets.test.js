@@ -225,6 +225,51 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.equal(chain.sent.length, sentBefore2, 'not sent');
   } finally { slowPopulate = 0; }
   assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
+  // And when it passes while the buy and its position are being recorded: the record is rolled back, nothing is sent,
+  // and the open position is left as it was.
+  const tx0 = db.tx, q0 = db.query;
+  const slowRecord = async (sql, go) => { if (/INSERT INTO meme_budget_trades/.test(typeof sql === 'string' ? sql : sql?.text)) await new Promise(r => setTimeout(r, 1200)); return go(); };
+  db.query = (sql, params) => slowRecord(sql, () => q0.call(db, sql, params));
+  db.tx = fn => tx0.call(db, async c => { c.query = (sql, ...rest) => slowRecord(sql, () => Object.getPrototypeOf(c).query.call(c, sql, ...rest)); try { return await fn(c); } finally { delete c.query; } });
+  try {
+    const posBefore = (await q0.call(db, 'SELECT * FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0];
+    const tradesBefore = (await q0.call(db, 'SELECT count(*)::int AS n FROM meme_budget_trades')).rows[0].n;
+    const recordedLate = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b5'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 });
+    const r = await budgets.fireCopy(recordedLate);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while it was recorded: ${JSON.stringify(r)}`);
+    assert.equal((await q0.call(db, 'SELECT count(*)::int AS n FROM meme_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.deepEqual((await q0.call(db, 'SELECT * FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0], posBefore, 'the position as it was');
+  } finally { db.tx = tx0; db.query = q0; }
+  assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
+
+  // The wallet it copies sells while a copy of its earlier buy is prepared: the sale reaches the position, and the
+  // buy's own write of it doesn't clear it.
+  const tradeRow = (txh, side, block) => db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('bsc', $1, $2, $3, $4, $5)`, [FOLLOWED, txh, block, side, FOUR]);
+  await tradeRow('0x' + 'c1'.repeat(32), 'buy', 900);
+  slowPopulate = 1200;
+  let soldMidway;
+  try {
+    const sig = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'c1'.repeat(32));
+    const firing = budgets.fireCopy(sig);
+    await new Promise(r => setTimeout(r, 600)); // the buy's transaction is being prepared
+    await tradeRow('0x' + 'c2'.repeat(32), 'sell', 901);
+    soldMidway = await budgets.copySellSignal('bsc', FOLLOWED, FOUR);
+    const r = await firing;
+    assert.equal(r.sent, 1, JSON.stringify(r));
+  } finally { slowPopulate = 0; }
+  assert.equal(soldMidway, 1, 'the sale reached the open position');
+  const { rows: [kept] } = await db.query('SELECT sell_requested FROM meme_budget_positions WHERE id = $1', [pos.id]);
+  assert.match(kept.sell_requested || '', /sold/, 'and the buy\'s write of the position kept it');
+  // A buy the wallet has sold since (recorded after it) isn't copied at all.
+  await db.query(`UPDATE meme_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  const soldFirst = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'c1'.repeat(31) + 'c3');
+  await tradeRow('0x' + 'c1'.repeat(31) + 'c3', 'buy', 902);
+  await tradeRow('0x' + 'c4'.repeat(32), 'sell', 903);
+  const sentBeforeSold = chain.sent.length;
+  assert.match((await budgets.fireCopy(soldFirst)).skipped, /has sold the coin since/);
+  assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // (The buy sent above, never landed here, out of the way of the exits below.)
+  await db.query(`DELETE FROM meme_budget_trades WHERE state = 'sent' AND side = 'buy' AND tx_hash <> $1`, [trade.tx_hash]);
   cache._memory.clear(); await db.query('DELETE FROM cache');
   const sentBefore = chain.sent.length;
 
