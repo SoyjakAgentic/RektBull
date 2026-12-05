@@ -84,10 +84,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
+  let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node)
   budgets._setExecutor(async () => ({
     address: executor,
     signer: {
-      populateTransaction: async c => ({ to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
+      populateTransaction: async c => (slowPopulate && await new Promise(r => setTimeout(r, slowPopulate)), { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
       signTransaction: t2 => exec.signTransaction(t2),
     },
   }));
@@ -224,6 +225,16 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     const r = await budgets.fireCopy(prep);
     assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
   } finally { budgets._setProvider(() => chain.provider()); }
+  // And when it passes while the transaction is prepared (a slow node), once signed: neither recorded nor sent.
+  slowPopulate = 1200;
+  try {
+    const tradesBefore = (await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, sentBefore2 = chain.sent.length;
+    const signedLate = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b4'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.8 });
+    const r = await budgets.fireCopy(signedLate);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the transaction was prepared: ${JSON.stringify(r)}`);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.equal(chain.sent.length, sentBefore2, 'not sent');
+  } finally { slowPopulate = 0; }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);

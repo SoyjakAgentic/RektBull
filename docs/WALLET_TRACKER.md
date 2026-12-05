@@ -226,9 +226,13 @@ signal carries the buy's deadline (its block's time plus two minutes), and the
 signal is written only if the database's clock is still before it then, after
 every lookup on the way, so a buy checked just in time can't start a copy late.
 The signal keeps its deadline (`not_after`), and the copy services check it
-again when they take the signal, once their checks are done, and before each
-buy is recorded and signed, after it's simulated: a signal taken late buys
-nothing, and a deadline that passes partway stops the buys still to come. Every buy is still recorded and
+again when they take the signal, once their checks are done, once each buy is
+simulated, and once it's signed, before it (or its position) is recorded and
+sent: a signal taken late buys nothing, and a deadline that passes partway
+stops the buys still to come. A buy sent in time can still land later (a
+private send then sent publicly, or a slow block); what it pays is bounded by
+its least out, simulated in time, and on DEX Budgets by the checks service's
+own deadline. Every buy is still recorded and
 alerted (within the alert budget, like every trade: past it, recorded and shown,
 not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
 service is on, and someone copies that wallet automatically), each block once

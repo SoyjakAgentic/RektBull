@@ -240,7 +240,8 @@ async function nextNonce(chain, address, p) {
 
 /**
  * Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock).
- * BNB Chain: to the privacy RPCs first, then the usual way if every one refuses. Returns the hash, or null.
+ * BNB Chain: to the privacy RPCs first, then the usual way if every one refuses. Returns the hash, or null for a copy
+ * past its deadline once signed (record.notAfter), neither recorded nor sent.
  */
 async function send(chain, contract, exec, data, record) {
   const p = provider(chain);
@@ -257,11 +258,15 @@ async function send(chain, contract, exec, data, record) {
   const unsigned = ethers.Transaction.from({ ...t, from: undefined });
   await require('./signers').logSignature(exec.address, unsigned.unsignedHash, `meme_budget:${record.side}:${record.budget_id}`);
   const raw = await exec.signer.signTransaction(t);
+  // A copy's deadline, checked again once it's signed: past it, nothing is recorded (its position neither) nor sent (its
+  // nonce is still free: nextNonce counts only what was recorded and the node's own pending count).
+  if (await pastDeadline(record.notAfter)) return null;
   const hash = ethers.keccak256(raw);
+  const positionId = record.openPosition ? await record.openPosition() : (record.position_id || null);
   await db.query(
     `INSERT INTO meme_budget_trades (budget_id, position_id, chain, side, token, venue, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-    [record.budget_id, record.position_id || null, chain, record.side, record.token, record.venue, record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+    [record.budget_id, positionId, chain, record.side, record.token, record.venue, record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE meme_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
@@ -325,16 +330,19 @@ async function buyInto(b, m, contract, exec) {
   const minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
   // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
   if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
-  const { rows: [p] } = await db.query(
+  // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
+  const openPosition = async () => (await db.query(
     `INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, venue, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
        state = 'open', opened_at = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.opened_at ELSE now() END,
        cost = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.cost ELSE 0 END,
        amount = CASE WHEN meme_budget_positions.state = 'open' THEN meme_budget_positions.amount ELSE 0 END,
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
-    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, m.venue, b.quote, m.copyWallet || null]);
+    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, m.venue, b.quote, m.copyWallet || null])).rows[0].id;
   const hash = await send(chain, contract, exec, tx.buyData(id, m.token, m.venue, amount, minOut > 0n ? minOut : 1n),
-    { budget_id: b.id, position_id: p.id, side: 'buy', token: m.token, venue: m.venue, amount_in: amount, min_out: minOut, reason: m.reason });
+    { budget_id: b.id, openPosition, side: 'buy', token: m.token, venue: m.venue, amount_in: amount, min_out: minOut, reason: m.reason, notAfter: m.notAfter });
+  // Past the deadline once signed: neither its position nor the trade recorded, nor sent.
+  if (hash === null) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   return { budget: b.id, sent: true, hash, amount: amount.toString() };
 }
 

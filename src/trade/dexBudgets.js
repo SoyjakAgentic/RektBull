@@ -267,7 +267,10 @@ async function nextNonce(chain, address, p) {
   return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
 }
 
-/** Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). */
+/**
+ * Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). Returns
+ * the hash, or null for a copy past its deadline once signed (record.notAfter), neither recorded nor sent.
+ */
 async function send(chain, contract, exec, data, record) {
   const p = provider(chain);
   const relays = privateSend.relays(chain);
@@ -283,11 +286,15 @@ async function send(chain, contract, exec, data, record) {
   const unsigned = ethers.Transaction.from({ ...t, from: undefined });
   await require('./signers').logSignature(exec.address, unsigned.unsignedHash, `dex_budget:${record.side}:${record.budget_id}`);
   const raw = await exec.signer.signTransaction(t);
+  // A copy's deadline, checked again once it's signed: past it, nothing is recorded (its position neither) nor sent (its
+  // nonce is still free: nextNonce counts only what was recorded and the node's own pending count).
+  if (await pastDeadline(record.notAfter)) return null;
   const hash = ethers.keccak256(raw);
+  const positionId = record.openPosition ? await record.openPosition() : (record.position_id || null);
   await db.query(
     `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-    [record.budget_id, record.position_id || null, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+    [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
@@ -346,16 +353,19 @@ async function buyInto(b, m, contract, exec) {
   if (c.refused) return { budget: b.id, skipped: c.refused };
   // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
   if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
-  const { rows: [p] } = await db.query(
+  // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
+  const openPosition = async () => (await db.query(
     `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
      ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
        state = 'open', opened_at = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.opened_at ELSE now() END,
        cost = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.cost ELSE 0 END,
        amount = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.amount ELSE 0 END,
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
-    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null]);
+    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null])).rows[0].id;
   const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut, c.deadline, c.signature),
-    { budget_id: b.id, position_id: p.id, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy' });
+    { budget_id: b.id, openPosition, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy', notAfter: m.notAfter });
+  // Past the deadline once signed: neither its position nor the trade recorded, nor sent.
+  if (hash === null) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   return { budget: b.id, sent: true, hash, amount: amount.toString() };
 }
 

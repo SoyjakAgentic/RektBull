@@ -61,10 +61,11 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   const chain = standIn();
   budgets._setProvider(name => chain.provider({ bsc: 56, base: 8453 }[name]));
   let nonce = 0;
+  let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node)
   budgets._setExecutor(async name => ({
     address: executor,
     signer: {
-      populateTransaction: async c => ({ to: c.to, data: c.data, value: 0n, chainId: { bsc: 56, base: 8453 }[name], nonce: c.nonce ?? nonce++, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
+      populateTransaction: async c => (slowPopulate && await new Promise(r => setTimeout(r, slowPopulate)), { to: c.to, data: c.data, value: 0n, chainId: { bsc: 56, base: 8453 }[name], nonce: c.nonce ?? nonce++, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
       signTransaction: t2 => exec.signTransaction(t2),
     },
   }));
@@ -213,6 +214,16 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     const r = await budgets.fireCopy(prep);
     assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
   } finally { budgets._setProvider(plainProvider); }
+  // And when it passes while the transaction is prepared (a slow node), once signed: neither recorded nor sent.
+  slowPopulate = 1200;
+  try {
+    const tradesBefore = (await db.query('SELECT count(*)::int AS n FROM meme_budget_trades')).rows[0].n, sentBefore2 = chain.sent.length;
+    const signedLate = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b4'.repeat(32), { notAfter: Date.now() / 1000 + 0.8 });
+    const r = await budgets.fireCopy(signedLate);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the transaction was prepared: ${JSON.stringify(r)}`);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM meme_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.equal(chain.sent.length, sentBefore2, 'not sent');
+  } finally { slowPopulate = 0; }
   assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
   cache._memory.clear(); await db.query('DELETE FROM cache');
   const sentBefore = chain.sent.length;
