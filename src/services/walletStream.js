@@ -135,6 +135,8 @@ function saveUsed({ tries = 1, hold = null } = {}) {
   const date = st.used.date, n = st.used.n;
   const attempt = async () => {
     for (let i = 1; ; i++) {
+      // Saved meanwhile (a save queued ahead of this one, of the same count): nothing left to write, or to hold for.
+      if (st.saved.date === date && st.saved.n >= n) return true;
       try {
         await writeUsed(date, n);
         if (st.saved.date !== date || n > st.saved.n) st.saved = { date, n }; // what the database is known to hold

@@ -772,6 +772,33 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     assert.equal(stream._state.leading, true);
   }
 
+  // A stop while a save of the same count is under way: once that save goes through, nothing is owed, so the lock is
+  // let go at once, though every later write fails.
+  let gateWrite, reached;
+  const writeGate = new Promise(res => { gateWrite = res; });
+  const writeReached = new Promise(res => { reached = res; });
+  let writes = 0;
+  const q4 = db.query;
+  db.query = async (sql, params) => {
+    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) {
+      if (++writes === 1) { reached(); await writeGate; return q4.call(db, sql, params); } // the plan's save, held
+      throw new Error('write failed');
+    }
+    return q4.call(db, sql, params);
+  };
+  try {
+    stream._state.used.n += 3; // counted since the last save
+    const planning = stream.plan();
+    await writeReached;
+    stream._stopAll();
+    gateWrite();
+    await planning;
+    await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 1000))]);
+    assert.ok(await lockFree(), 'let go once the save under way went through');
+    assert.equal(writes, 1, 'not written again');
+  } finally { db.query = q4; }
+  await stream.plan(); await settle();
+
   // Two admins' first changes to the setting at once (no row yet to lock): both kept.
   await db.query(`DELETE FROM admin_settings WHERE key = 'wallet_stream'`);
   await Promise.all([
