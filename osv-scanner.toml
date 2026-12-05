@@ -27,6 +27,16 @@ id = "GHSA-m6qr-m48x-3xhh"
 ignoreUntil = 2026-12-14T00:00:00Z
 reason = "cross-spawn 7.0.6 (argument injection through backslashes before a quote), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/, on Linux CI, never in the Snap's bundle; fixed in 7.1.0 (28 November 2026), under two weeks old. Merge #149 (7.1.2) on 13 December and remove this entry. (also CVE-2026-137198)"
 
+[[IgnoredVulns]]
+id = "GHSA-w3gc-668g-rf8f"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (command injection when a batch file's command isn't a plain name or path), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/ (execa), on Linux CI, never in the Snap's bundle; fixed in 7.1.1, which #149's 7.1.2 includes, under two weeks old. Merge #149 on 13 December and remove this entry. (also CVE-2026-137197)"
+
+[[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "glob 7.2.3 drops an absolute ignore pattern when the root or cwd path contains braces. In snap/ only through Jest 29 (jest-config, jest-runtime, @jest/reporters, test-exclude), a test tool, never in the Snap's bundle; it runs in a checkout whose path has no braces, and nothing here relies on glob's ignore for safety. Fixed only in glob 14.0.6 (4 December 2026): Jest 29 needs glob 7 and Jest 30 uses glob 10, both affected, and an override to 14 would break Jest (glob 9 changed its API). Look again when a Jest release uses a fixed glob. (also CVE-2026-144291)"
+
 # ── solana/ (from Anchor 0.32 and the Solana 2 SDK; fixed when those upgrade) ──
 # A program on Solana holds no private keys and does its curve and hash maths through the runtime's own syscalls, so
 # timing and signing-oracle issues in host-side crypto crates don't reach it. The tests (LiteSVM) run on CI machines with
