@@ -30,7 +30,7 @@ reviews:
     ignore_usernames:
       - "dependabot[bot]"
   tools:
-    # These run in CI with reviewed exceptions (.semgrep/triage.json, .gitleaks.toml, osv-scanner.toml); CodeRabbit's
+    # These run in CI with reviewed exceptions (.semgrep/triage.json, .gitleaks.toml, each directory's osv-scanner.toml); CodeRabbit's
     # own copies don't know those exceptions and would raise reviewed findings again.
     semgrep:
       enabled: false
