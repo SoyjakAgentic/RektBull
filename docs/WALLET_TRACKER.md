@@ -80,7 +80,8 @@ RektBull's own node, instead of the tracker asking every few seconds:
   it's never lowered; and one letting go after streaming, with more counted than
   it last saved or read from the database, keeps the lock, so no other worker streams, until the count
   is saved, trying again and again (a write with no answer in 10 seconds
-  counts as failed), unless the lock's
+  counts as failed, and its database connection is closed, so writes that hang
+  never take the pool's connections from everything else), unless the lock's
   own database connection is lost, which lets the lock go with it, or doesn't
   answer within 10 seconds (then the lock is let go, or that connection closed,
   which lets it go too), or the
@@ -199,8 +200,10 @@ pools).
 
 **Falling behind:** a read that's more than two minutes behind starts again from
 the newest block (the chain's pace is measured from its own blocks; Base makes
-one about every 0.2 seconds now). If the node won't give block times, how far
-is too far can't be told, so the read goes on from where it left off. A chain
+one about every 0.2 seconds now). If the node won't give block times, how old
+the missed blocks are can't be told, so they're treated as too old (a trade in
+them could start a copy at today's prices) and the read starts again from the
+newest block too. A chain
 that can't be read keeps its place, so the next read picks up what was missed.
 
 ## Copying a buy (one tap, built 26 November 2026)

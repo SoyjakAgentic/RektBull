@@ -218,16 +218,21 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   assert.deepEqual(l.trades[0].other, { token: USDC, symbol: 'USDC', amount: 250 });
   assert.equal((await wt.list(c.id)).alerts_on, false);
 
-  // Far behind, with block times the node won't give: how far is too far can't be told, so the reads go on from
-  // where they left off (never stopped by the pace).
-  head = 1004 + 60 + 50;
-  logsAsked.length = 0;
-  const blockTimes = rpc.evmRpc;
-  rpc.evmRpc = async (chain, method, params) => (method === 'eth_getBlockByNumber' ? {} : blockTimes(chain, method, params));
-  try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
-  assert.equal(logsAsked.filter(x => x.chain === 'base')[0]?.from, 1005, 'read on from the cursor');
-  assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
-  await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
+  // Far behind, with block times the node won't give (missing, or the request refused): how old the missed blocks are
+  // can't be told, so none of their trades is read (one could start a copy at today's prices); the read starts again
+  // from the newest block, and isn't stuck on it.
+  for (const answer of ['no time', 'refused']) {
+    head = 1004 + 60 + 50;
+    logsAsked.length = 0;
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => (method !== 'eth_getBlockByNumber' ? blockTimes(chain, method, params)
+      : answer === 'no time' ? {} : Promise.reject(new Error('refused')));
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
+    const base = logsAsked.filter(x => x.chain === 'base');
+    assert.deepEqual([base[0]?.from, base[0]?.to], [head, head], `from the newest block (${answer})`);
+    assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
+    await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
+  }
 
   // Far behind (the worker was down): starts again from the newest block instead of alerting old trades.
   head = 1004 + 60 + 50; // two minutes at a block every 2 seconds is 60 blocks

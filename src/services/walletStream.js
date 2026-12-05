@@ -124,13 +124,16 @@ function fold() {
  * leader's count. Resolves to whether this save went through.
  */
 async function writeUsed(date, n) {
-  await db.query(
-    `INSERT INTO cache (key, value, expires_at) VALUES ($1, to_jsonb($2::bigint), now() + interval '2 days')
+  // With a read deadline of its own: past it, the pool closes that connection rather than keep it waiting, so writes
+  // that hang never pile up and take the pool's connections from everything else.
+  await db.query({
+    query_timeout: st.saveWriteMs,
+    text: `INSERT INTO cache (key, value, expires_at) VALUES ($1, to_jsonb($2::bigint), now() + interval '2 days')
      ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
        value = CASE WHEN cache.expires_at <= now() THEN EXCLUDED.value
                     ELSE to_jsonb(GREATEST(COALESCE((cache.value #>> '{}')::numeric, 0), $2::numeric)::bigint) END`,
-    [usedKey(date), n],
-  );
+    values: [usedKey(date), n],
+  });
 }
 function saveUsed({ tries = 1, hold = null } = {}) {
   if (!st.leading || !st.used.date) return st.saving;

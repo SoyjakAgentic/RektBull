@@ -39,6 +39,11 @@ class FakeSocket {
   subFor(pred) { return [...this.subs.entries()].find(([, f]) => pred(f))?.[0]; }
   close() { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.(); }
 }
+// A write of the day's count (a query string, or a config with its own read deadline).
+const usedWrite = (sql, params) => {
+  const text = typeof sql === 'string' ? sql : sql?.text;
+  return /^\s*INSERT INTO cache/.test(text || '') && String((params ?? sql?.values)?.[0]).startsWith('wallet:stream:used:');
+};
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
 
 const T = n => '0x' + n.toString(16).padStart(40, '0');
@@ -524,7 +529,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   // (a) Stopped before the budget's deferred close runs: it does nothing, and a new leader's count stays.
   await tripBudget();
   const q0 = db.query;
-  const isSave = (sql, params) => /^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:');
+  const isSave = (sql, params) => usedWrite(sql, params);
   let savesAfterStop = 0;
   db.query = (sql, params) => { if (isSave(sql, params)) savesAfterStop++; return q0.call(db, sql, params); };
   try {
@@ -627,6 +632,33 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     assert.ok(await lockFree(), 'let go: the hung write didn\'t stall it');
   } finally { db.query = q0; delete lk2.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; stream._state.saveWriteMs = 10_000; }
 
+  // Writes that really hang (another connection holds the count's row): each one's connection is closed at its
+  // deadline, so retries never take the pool's connections from everything else; once the row is free, it's saved.
+  await stream.plan(); await settle();
+  const { Client } = require('pg');
+  const blocker = new Client({ connectionString: DB });
+  await blocker.connect();
+  const usedKeyNow = `wallet:stream:used:${new Date().toISOString().slice(0, 10)}`;
+  await blocker.query('BEGIN');
+  await blocker.query('SELECT 1 FROM cache WHERE key = $1 FOR UPDATE', [usedKeyNow]);
+  stream._state.saveRetryMs = 5; stream._state.saveWriteMs = 150;
+  stream._state.used.n += 3;
+  try {
+    stream._stopAll();
+    await new Promise(res => setTimeout(res, 2500)); // more retries than the pool has connections
+    const t0 = Date.now();
+    await Promise.race([db.query('SELECT 1'), new Promise((res, rej) => setTimeout(() => rej(new Error('pool exhausted')), 1000))]);
+    assert.ok(Date.now() - t0 < 1000, 'the pool still answers');
+    assert.equal(await lockFree(), false, 'held: the count isn\'t saved');
+  } finally {
+    await blocker.query('COMMIT').catch(() => {}); await blocker.end();
+    stream._state.saveRetryMs = 500;
+  }
+  await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 3000))]);
+  stream._state.saveWriteMs = 10_000;
+  assert.ok(await lockFree(), 'saved once the row was free, then let go');
+  assert.ok(await usedRow() >= stream._state.used.n);
+
   // The budget closed the connections and its one save failed: the stop still saves, before letting go.
   fails = 0;
   db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };
@@ -690,7 +722,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   const q1 = db.query;
   db.query = async (sql, params) => {
     if (/SELECT value FROM cache/.test(sql)) throw new Error('count unreadable');
-    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) throw new Error('write failed');
+    if (usedWrite(sql, params)) throw new Error('write failed');
     return q1.call(db, sql, params);
   };
   try {
@@ -743,7 +775,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   assert.equal(stream._state.leading, true);
   const q2 = db.query;
   db.query = async (sql, params) => {
-    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) throw new Error('write failed');
+    if (usedWrite(sql, params)) throw new Error('write failed');
     return q2.call(db, sql, params);
   };
   try {
@@ -760,7 +792,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   const dbCount = await usedRow();
   const q3 = db.query;
   db.query = async (sql, params) => {
-    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) throw new Error('write failed');
+    if (usedWrite(sql, params)) throw new Error('write failed');
     return q3.call(db, sql, params);
   };
   let unlocked;
@@ -839,7 +871,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   let writes = 0;
   const q4 = db.query;
   db.query = async (sql, params) => {
-    if (/^\s*INSERT INTO cache/.test(sql) && String(params?.[0]).startsWith('wallet:stream:used:')) {
+    if (usedWrite(sql, params)) {
       if (++writes === 1) { reached(); await writeGate; return q4.call(db, sql, params); } // the plan's save, held
       throw new Error('write failed');
     }

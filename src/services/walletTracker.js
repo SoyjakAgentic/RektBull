@@ -462,12 +462,14 @@ async function tickChain(chain, wallets, budget) {
   let from = cur ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
   if (head - from > 50) {
-    // Block times unreadable: how far is too far can't be told, so the reads go on from where they left off.
+    // Block times unreadable: how old the missed blocks are can't be told, so they're treated as too old (their
+    // trades could start copies at today's prices) and the read starts again from the newest block, as when it's
+    // too far behind. Never stuck on it either: the next read goes on from there.
     const pace = await secondsPerBlock(chain, head).catch(err => {
-      logger.warn('wallet tracker: block times unreadable; reading on from where it left off', { chain, error: err.message });
+      logger.warn('wallet tracker: block times unreadable; starting again from the newest block', { chain, error: err.message });
       return null;
     });
-    if (pace && head - from > Math.ceil(MAX_BEHIND_S / pace)) {
+    if (!pace || head - from > Math.ceil(MAX_BEHIND_S / pace)) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
     }
