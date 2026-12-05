@@ -119,6 +119,15 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
       in memory only would cost a signature per page load without closing that route; the page's script policy is
       what guards against it.
 
+## Since the first run
+
+- **5 December 2026:** two advisories published on 4 December, both in `snap/`'s test tools (Jest), accepted with
+  reasons in `osv-scanner.toml`:
+  - a third `cross-spawn` advisory (Windows only), fixed in 7.1.1, which Dependabot's 7.1.2 includes: until 13
+    December, like the other two;
+  - `glob` 7.2.3 dropping an absolute ignore pattern under a path with braces: fixed only in glob 14.0.6, which no Jest
+    release uses (Jest 29 needs glob 7, Jest 30 glob 10), so it's looked at again by 1 March 2027.
+
 ## Not run here, for the owner to decide
 
 These need a GitHub App installed by an owner of the repository's organisation:
