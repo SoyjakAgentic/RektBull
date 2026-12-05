@@ -198,9 +198,14 @@ pools).
   - the alert, with Solscan's link and the buy ready on the Trade desk;
   - at most 60 alerts a minute, the rest recorded and shown, not alerted.
 
-**Falling behind:** a read that's more than two minutes behind starts again from
-the newest block (the chain's pace is measured from its own blocks; Base makes
-one about every 0.2 seconds now). If the node won't give block times, how old
+**Falling behind:** a read that starts more than 50 blocks behind the newest
+block checks how old those blocks are, and if that's more than two minutes it
+starts again from the newest block (the chain's pace is measured from its own
+blocks; Base makes one about every 0.2 seconds now). A read 50 blocks behind or
+less reads on from where it was, without that check. If the node doesn't give
+block times, the time of the last read is used instead: every missed block came
+after it, so if it was under two minutes ago the read goes on from where it was
+(a sale or an alert in those blocks isn't lost). If it was longer ago, how old
 the missed blocks are can't be told, so they're treated as too old (a trade in
 them could start a copy at today's prices) and the read starts again from the
 newest block too. A chain

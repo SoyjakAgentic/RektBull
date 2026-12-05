@@ -218,21 +218,27 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   assert.deepEqual(l.trades[0].other, { token: USDC, symbol: 'USDC', amount: 250 });
   assert.equal((await wt.list(c.id)).alerts_on, false);
 
-  // Far behind, with block times the node won't give (missing, or the request refused): how old the missed blocks are
-  // can't be told, so none of their trades is read (one could start a copy at today's prices); the read starts again
-  // from the newest block, and isn't stuck on it.
+  // Far behind, with block times the node won't give (missing, or the request refused). Last read under two minutes
+  // ago: every missed block came after it, so they're all young enough and the read goes on from the cursor (a sale
+  // or an alert in them isn't lost). Last read longer ago: how old they are can't be told, so none of their trades is
+  // read (one could start a copy at today's prices); the read starts again from the newest block, and isn't stuck on it.
   for (const answer of ['no time', 'refused']) {
-    head = 1004 + 60 + 50;
-    logsAsked.length = 0;
-    const blockTimes = rpc.evmRpc;
-    rpc.evmRpc = async (chain, method, params) => (method !== 'eth_getBlockByNumber' ? blockTimes(chain, method, params)
-      : answer === 'no time' ? {} : Promise.reject(new Error('refused')));
-    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
-    const base = logsAsked.filter(x => x.chain === 'base');
-    assert.deepEqual([base[0]?.from, base[0]?.to], [head, head], `from the newest block (${answer})`);
-    assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
-    await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
+    for (const lastRead of ['recent', 'old']) {
+      head = 1004 + 60 + 50;
+      logsAsked.length = 0;
+      await db.query(`UPDATE wallet_tracker_cursors SET block = 1004, updated_at = now() - make_interval(secs => $1) WHERE chain = 'base'`,
+        [lastRead === 'recent' ? 30 : wt.MAX_BEHIND_S + 30]);
+      const blockTimes = rpc.evmRpc;
+      rpc.evmRpc = async (chain, method, params) => (method !== 'eth_getBlockByNumber' ? blockTimes(chain, method, params)
+        : answer === 'no time' ? {} : Promise.reject(new Error('refused')));
+      try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
+      const base = logsAsked.filter(x => x.chain === 'base');
+      assert.deepEqual([base[0]?.from, base[0]?.to], [lastRead === 'recent' ? 1005 : head, head],
+        `${lastRead === 'recent' ? 'on from the cursor' : 'from the newest block'} (${answer}, last read ${lastRead})`);
+      assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
+    }
   }
+  await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
 
   // Far behind (the worker was down): starts again from the newest block instead of alerting old trades.
   head = 1004 + 60 + 50; // two minutes at a block every 2 seconds is 60 blocks

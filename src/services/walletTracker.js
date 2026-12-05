@@ -458,18 +458,20 @@ async function pool(items, n, fn) {
 /** Reads one chain from where it was left, records the trades, and raises the alerts. */
 async function tickChain(chain, wallets, budget) {
   const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
-  const { rows: [cur] } = await db.query('SELECT block FROM wallet_tracker_cursors WHERE chain = $1', [chain]);
+  const { rows: [cur] } = await db.query(
+    `SELECT block, EXTRACT(EPOCH FROM now() - updated_at)::float AS since_s FROM wallet_tracker_cursors WHERE chain = $1`, [chain]);
   let from = cur ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
   if (head - from > 50) {
-    // Block times unreadable: how old the missed blocks are can't be told, so they're treated as too old (their
-    // trades could start copies at today's prices) and the read starts again from the newest block, as when it's
-    // too far behind. Never stuck on it either: the next read goes on from there.
-    const pace = await secondsPerBlock(chain, head).catch(err => {
-      logger.warn('wallet tracker: block times unreadable; starting again from the newest block', { chain, error: err.message });
-      return null;
-    });
-    if (!pace || head - from > Math.ceil(MAX_BEHIND_S / pace)) {
+    // Block times unreadable: every missed block came after the last read (the cursor was the newest block then), so
+    // if that was within MAX_BEHIND_S they're all young enough and the read goes on from the cursor (a sale or an
+    // alert in them isn't lost). Otherwise how old they are can't be told, so they're treated as too old (their
+    // trades could start copies at today's prices) and the read starts again from the newest block, as when it's too
+    // far behind. Never stuck on it either: the next read goes on from there.
+    const { pace, err } = await secondsPerBlock(chain, head).then(p => ({ pace: p }), e => ({ err: e || new Error('no answer') }));
+    const tooOld = err ? !(Number(cur?.since_s) <= MAX_BEHIND_S) : !(head - from <= Math.ceil(MAX_BEHIND_S / pace));
+    if (err) logger.warn('wallet tracker: block times unreadable', { chain, error: err.message, last_read_s: cur?.since_s, reading_on: !tooOld });
+    if (tooOld) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
     }
