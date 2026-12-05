@@ -229,12 +229,16 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // the node's newest block may have been minutes old), and a sale still fires the copies' exits.
   const memeB = require('../src/trade/memeBudgets'), dexB = require('../src/trade/dexBudgets');
   const realMemeBuy = memeB.onFollowedBuy, realDexBuy = dexB.onFollowedBuy;
-  // b copies W automatically, with both copy services on (the handlers, stood in for, check the budgets themselves).
+  // b copies W automatically, with a copy budget open on Base and both copy services on (the handlers, stood in for,
+  // check the budgets again themselves).
   const env = require('../src/config/env');
   const realFlags = [env.memeBudgetsEnabled, env.dexBudgetsEnabled];
   env.memeBudgetsEnabled = env.dexBudgetsEnabled = true;
   t.after(() => { [env.memeBudgetsEnabled, env.dexBudgetsEnabled] = realFlags; });
   await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
+  const { rows: [dexBudget] } = await db.query(
+    `INSERT INTO dex_budgets (account_id, chain, contract, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until, state)
+     VALUES ($1, 'base', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'33'.repeat(20)}', '0x${'44'.repeat(20)}', 'WETH', 18, 1, 1, 3600, 1, 1, 1, 1, 100, 100, now() + interval '1 day', 'open') RETURNING id`, [b.id]);
   const autoCopied = [];
   memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
   dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
@@ -337,7 +341,7 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // The alerts don't wait for the copies' block-time lookups: a buy whose block time takes 3 s is alerted before it's
   // in. A block time that can't be read is asked for once in a batch, however many of its buys are in that block; all
   // of a batch's lookups end within LOOKUP.ms (a time not in by then: not copied; none started after it). And no block time is asked for when
-  // nobody copies the wallet automatically, or when copying is off.
+  // nobody copies the wallet automatically (auto_copy, with a copy budget open on that chain), or when copying is off.
   {
     const myAgents = require('../src/services/myAgents');
     const realRaise = myAgents.raise;
@@ -389,6 +393,20 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
       await run('slow', 1);
       assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'nobody copies W automatically: no block time asked for');
       await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
+      // auto_copy on, but no copy budget open on Base: no block time asked for either.
+      await db.query(`UPDATE dex_budgets SET state = 'cancelled' WHERE id = $1`, [dexBudget.id]);
+      await db.query(
+        `INSERT INTO meme_budgets (account_id, chain, contract, owner, executor, quote, quote_symbol, kind, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, state)
+         VALUES ($1, 'base', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'44'.repeat(20)}', 'WETH', $2, 1, 1, 3600, 1, 1, 1, 100, now() + interval '1 day', 'open'),
+                ($1, 'bsc', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'55'.repeat(20)}', 'WBNB', 'copy', 1, 1, 3600, 1, 1, 1, 100, now() + interval '1 day', 'open')`, [b.id, 'snipe']);
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'no open copy budget on Base (a closed one, a sniping one, one on BNB Chain): no block time asked for');
+      // A meme copy budget open on Base counts as well.
+      await db.query(`UPDATE meme_budgets SET kind = 'copy' WHERE account_id = $1 AND chain = 'base'`, [b.id]);
+      await run('slow', 1);
+      assert.equal(asked.length, 1, 'a meme copy budget on Base: asked for');
+      await db.query(`DELETE FROM meme_budgets WHERE account_id = $1`, [b.id]);
+      await db.query(`UPDATE dex_budgets SET state = 'open' WHERE id = $1`, [dexBudget.id]);
       env.memeBudgetsEnabled = env.dexBudgetsEnabled = false;
       await run('slow', 1);
       assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'copying off: no block time asked for');

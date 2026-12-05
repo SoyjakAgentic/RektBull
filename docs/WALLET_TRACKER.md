@@ -80,12 +80,17 @@ RektBull's own node, instead of the tracker asking every few seconds:
   it's never lowered; and one letting go after streaming, with more counted than
   it last saved or read from the database, keeps the lock, so no other worker streams, until the count
   is saved, trying again and again (a write with no answer in 10 seconds
-  counts as failed, and its database connection is closed, so writes that hang
-  never take the pool's connections from everything else), unless the lock's
-  own database connection is lost, which lets the lock go with it, or doesn't
-  answer within 10 seconds (then the lock is let go, or that connection closed,
-  which lets it go too), or the
-  worker is shutting down). It's checked on every pushed log: at it, the
+  counts as failed; the timer's writes go through the pool, whose connection is
+  then closed, so writes that hang never take its connections from everything
+  else; the final ones go through the lock's own connection, one after another),
+  unless the lock's own database connection is lost, which lets the lock go
+  with it, or doesn't answer within 10 seconds (then the lock is let go, or that
+  connection closed, which lets it go too), or the
+  worker is shutting down). Since the final write goes through the lock's own
+  connection, the lock goes only once that write has ended, committed or not,
+  even when the worker gives up on it: the database ends a connection's session,
+  and so its lock, only after the statement under way, so a next leader never
+  reads a lower count that a late write then raises under it. It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
   subscription at the provider, which an unsubscribe can't promise) and every
   chain is polled.
@@ -229,13 +234,17 @@ The signal keeps its deadline (`not_after`), and the copy services check it
 again when they take the signal, once their checks are done, once each buy is
 simulated, and once it's signed, before it (or its position) is recorded and
 sent: a signal taken late buys nothing, and a deadline that passes partway
-stops the buys still to come. A buy sent in time can still land later (a
+stops the buys still to come. (While a release goes out or is rolled back, a
+copy service from before `not_after` (migration 073) may take signals and ignore
+`not_after`: it applies only its own five-minute limit, `COPY_MAX_AGE_S`, so
+for those minutes a copy can start up to five minutes after the copied buy.) A buy sent in time can still land later (a
 private send then sent publicly, or a slow block); what it pays is bounded by
 its least out, simulated in time, and on DEX Budgets by the checks service's
 own deadline. Every buy is still recorded and
 alerted (within the alert budget, like every trade: past it, recorded and shown,
 not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
-service is on, and someone copies that wallet automatically), each block once
+service is on, and someone copies that wallet automatically and has a copy
+budget open on that chain), each block once
 in a batch, a failure too, four at a time, and all within 10 seconds (a time
 not in by then: not copied; no lookup starts after it). The alerts don't wait for them: a batch's copies and its alerts go
 at once.

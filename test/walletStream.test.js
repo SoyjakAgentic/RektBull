@@ -44,6 +44,11 @@ const usedWrite = (sql, params) => {
   const text = typeof sql === 'string' ? sql : sql?.text;
   return /^\s*INSERT INTO cache/.test(text || '') && String((params ?? sql?.values)?.[0]).startsWith('wallet:stream:used:');
 };
+// The lock's own connection, whose saves (the stop's) are stubbed: returns the undo.
+const onLockSaves = (lk, fn) => {
+  lk.query = (sql, ...rest) => (usedWrite(sql, rest[0]) ? fn() : Object.getPrototypeOf(lk).query.call(lk, sql, ...rest));
+  return () => { delete lk.query; };
+};
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
 
 const T = n => '0x' + n.toString(16).padStart(40, '0');
@@ -530,14 +535,22 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await tripBudget();
   const q0 = db.query;
   const isSave = (sql, params) => usedWrite(sql, params);
+  // The count's writes stubbed alike, through the pool (the budget's, the timer's) or the lock's own connection (the
+  // stop's). Returns the undo.
+  const onSaves = fn => {
+    const lk = stream._state.lock, lq = lk && lk.query;
+    db.query = (sql, params) => (isSave(sql, params) ? fn(() => q0.call(db, sql, params)) : q0.call(db, sql, params));
+    if (lk) lk.query = (sql, ...rest) => (isSave(sql, rest[0]) ? fn(() => lq.call(lk, sql, ...rest)) : lq.call(lk, sql, ...rest));
+    return () => { db.query = q0; if (lk) delete lk.query; };
+  };
   let savesAfterStop = 0;
-  db.query = (sql, params) => { if (isSave(sql, params)) savesAfterStop++; return q0.call(db, sql, params); };
+  let undo = onSaves(go => { savesAfterStop++; return go(); });
   try {
     stream._stopAll();
     await settle();
     await stream._state.unlocking;
     await stream._state.saving;
-  } finally { db.query = q0; }
+  } finally { undo(); }
   assert.equal(savesAfterStop, 1, 'only the stop\'s own save: the budget\'s deferred one never runs after it');
   assert.ok(await lockFree(), 'let go');
   const counted = await usedRow();
@@ -567,11 +580,12 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   const stored = await usedRow();
   stream._state.used.n = stored + 7;
   let fails = 2;
-  db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };
+  const failing = async go => { if (fails > 0) { fails--; throw new Error('write failed'); } return go(); };
+  undo = onSaves(failing);
   try {
     stream._stopAll();
     await stream._state.unlocking;
-  } finally { db.query = q0; }
+  } finally { undo(); }
   assert.equal(fails, 0, 'failed twice');
   assert.equal(await usedRow(), stream._state.used.n, 'then saved, before the lock went');
   assert.ok(stream._state.used.n >= stored + 7);
@@ -588,13 +602,13 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   stream._state.saveRetryMs = 5;
   stream._state.used.n = high + 3;
   fails = 8;
-  db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };
+  undo = onSaves(failing);
   try {
     stream._stopAll();
     for (let i = 0; i < 100 && fails > 2; i++) await new Promise(res => setTimeout(res, 10));
     assert.equal(await lockFree(), false, 'held past the stop\'s five tries');
     await stream._state.unlocking;
-  } finally { db.query = q0; stream._state.saveRetryMs = 500; }
+  } finally { undo(); stream._state.saveRetryMs = 500; }
   assert.equal(fails, 0);
   assert.equal(await usedRow(), stream._state.used.n, 'saved, then let go');
   assert.ok(await lockFree());
@@ -605,13 +619,12 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   const lk = stream._state.lock;
   stream._state.saveRetryMs = 5; stream._state.lockCheckMs = 100;
   stream._state.used.n += 3;
-  lk.query = (sql, ...rest) => (sql === 'SELECT 1' ? new Promise(() => {}) : Object.getPrototypeOf(lk).query.call(lk, sql, ...rest));
-  db.query = async (sql, params) => { if (isSave(sql, params)) throw new Error('write failed'); return q0.call(db, sql, params); };
+  lk.query = (sql, ...rest) => (sql === 'SELECT 1' ? new Promise(() => {}) : isSave(sql, rest[0]) ? Promise.reject(new Error('write failed')) : Object.getPrototypeOf(lk).query.call(lk, sql, ...rest));
   try {
     stream._stopAll();
     await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 2000))]);
     assert.ok(await lockFree(), 'let go at the deadline');
-  } finally { db.query = q0; delete lk.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; }
+  } finally { delete lk.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; }
   await stream.plan(); await settle();
   await stream._stopAll(); await stream._state.unlocking;
   assert.ok(await lockFree());
@@ -622,18 +635,20 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   const lk2 = stream._state.lock;
   stream._state.saveRetryMs = 5; stream._state.lockCheckMs = 100; stream._state.saveWriteMs = 100;
   stream._state.used.n += 3;
-  db.query = async (sql, params) => (isSave(sql, params) ? new Promise(() => {}) : q0.call(db, sql, params));
+  let gone = false;
+  lk2.query = (sql, ...rest) => (isSave(sql, rest[0]) ? new Promise(() => {}) : gone && sql === 'SELECT 1' ? Promise.reject(new Error('gone')) : Object.getPrototypeOf(lk2).query.call(lk2, sql, ...rest));
   try {
     stream._stopAll();
     await new Promise(res => setTimeout(res, 300));
     assert.equal(await lockFree(), false, 'held while its connection answers');
-    lk2.query = (sql, ...rest) => (sql === 'SELECT 1' ? Promise.reject(new Error('gone')) : Object.getPrototypeOf(lk2).query.call(lk2, sql, ...rest));
+    gone = true;
     await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 2000))]);
     assert.ok(await lockFree(), 'let go: the hung write didn\'t stall it');
-  } finally { db.query = q0; delete lk2.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; stream._state.saveWriteMs = 10_000; }
+  } finally { delete lk2.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; stream._state.saveWriteMs = 10_000; }
 
-  // Writes that really hang (another connection holds the count's row): each one's connection is closed at its
-  // deadline, so retries never take the pool's connections from everything else; once the row is free, it's saved.
+  // The stop's writes that really hang (another connection holds the count's row): they wait one after another on the
+  // lock's own connection, so retries never take the pool's connections from everything else; once the row is free,
+  // it's saved.
   await stream.plan(); await settle();
   const { Client } = require('pg');
   const blocker = new Client({ connectionString: DB });
@@ -658,6 +673,31 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   stream._state.saveWriteMs = 10_000;
   assert.ok(await lockFree(), 'saved once the row was free, then let go');
   assert.ok(await usedRow() >= stream._state.used.n);
+
+  // Halted while the stop's write is held up the same way: the stop gives up, but the lock isn't let go while that
+  // write could still land. It goes once the write has ended (here, saved), so a next leader never reads a lower count
+  // and has it raised under it later.
+  await stream.plan(); await settle();
+  const blocker2 = new Client({ connectionString: DB });
+  await blocker2.connect();
+  await blocker2.query('BEGIN');
+  await blocker2.query('SELECT 1 FROM cache WHERE key = $1 FOR UPDATE', [usedKeyNow]);
+  stream._state.saveRetryMs = 5; stream._state.saveWriteMs = 100; stream._state.lockCheckMs = 100;
+  stream._state.used.n += 3;
+  try {
+    stream._state.halted = true;
+    stream._stopAll();
+    await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 3000))]);
+    await new Promise(res => setTimeout(res, 200));
+    assert.equal(await lockFree(), false, 'given up, but held while the write is under way');
+    assert.ok(await usedRow() < stream._state.used.n, 'not saved yet');
+  } finally {
+    await blocker2.query('COMMIT').catch(() => {}); await blocker2.end();
+    stream._state.halted = false; stream._state.saveRetryMs = 500; stream._state.saveWriteMs = 10_000; stream._state.lockCheckMs = 10_000;
+  }
+  for (let i = 0; i < 150 && !(await lockFree()); i++) await new Promise(res => setTimeout(res, 20));
+  assert.ok(await lockFree(), 'let go once the write ended');
+  assert.equal(await usedRow(), stream._state.used.n, 'which landed first');
 
   // The budget closed the connections and its one save failed: the stop still saves, before letting go.
   fails = 0;
@@ -778,11 +818,12 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     if (usedWrite(sql, params)) throw new Error('write failed');
     return q2.call(db, sql, params);
   };
+  const undo2 = onLockSaves(stream._state.lock, () => Promise.reject(new Error('write failed')));
   try {
     stream._stopAll();
     await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 1000))]);
     assert.ok(await lockFree(), 'let go at once: nothing counted since the last save');
-  } finally { db.query = q2; }
+  } finally { db.query = q2; undo2(); }
   await stream.plan(); await settle();
 
   // A new lead (a fresh process: no save of its own) counts what it read from the database as saved: only what it
@@ -795,16 +836,17 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     if (usedWrite(sql, params)) throw new Error('write failed');
     return q3.call(db, sql, params);
   };
-  let unlocked;
+  let unlocked, undo3 = () => {};
   try {
     await stream.plan(); await settle();
     assert.equal(stream._state.leading, true);
     assert.deepEqual(stream._state.saved, { date: new Date().toISOString().slice(0, 10), n: dbCount }, 'what the database holds is saved');
+    undo3 = onLockSaves(stream._state.lock, () => Promise.reject(new Error('write failed')));
     stream._stopAll();
     unlocked = stream._state.unlocking;
     await new Promise(res => setTimeout(res, 300));
     assert.equal(await lockFree(), false, 'kept until what it counted since is saved');
-  } finally { db.query = q3; }
+  } finally { db.query = q3; undo3(); }
   await unlocked;
   assert.ok(await lockFree(), 'let go once saved');
   await stream.plan(); await settle();
@@ -877,6 +919,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     }
     return q4.call(db, sql, params);
   };
+  const undo4 = onLockSaves(stream._state.lock, () => { writes++; return Promise.reject(new Error('write failed')); });
   try {
     stream._state.used.n += 3; // counted since the last save
     const planning = stream.plan();
@@ -887,7 +930,7 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
     await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 1000))]);
     assert.ok(await lockFree(), 'let go once the save under way went through');
     assert.equal(writes, 1, 'not written again');
-  } finally { db.query = q4; }
+  } finally { db.query = q4; undo4(); }
   await stream.plan(); await settle();
 
   // Two admins' first changes to the setting at once (no row yet to lock): both kept.

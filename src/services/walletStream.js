@@ -122,18 +122,24 @@ function fold() {
  * connection holds it; if that connection is gone, so is the lock). Saves run in order, and stopping waits for one
  * under way (the budget's). Only the leader saves: once stopAll() has let go, a late save never touches the next
  * leader's count. Resolves to whether this save went through.
+ *
+ * The stop's own save goes through the lock's connection (`via`), not the pool. A connection runs its statements one
+ * after another, and its session (and so the lock) ends only once the statement under way has, so the lock is let go,
+ * unlocked or with its connection closed, only after that write has ended, committed or not: never while it might
+ * still land, under a next leader that already read a lower count. (A save through the pool given up on at its
+ * deadline can still land late, but with a count no higher than the stop's, which never lowers a stored one.)
  */
-async function writeUsed(date, n) {
-  // With a read deadline of its own: past it, the pool closes that connection rather than keep it waiting, so writes
-  // that hang never pile up and take the pool's connections from everything else.
-  await db.query({
-    query_timeout: st.saveWriteMs,
-    text: `INSERT INTO cache (key, value, expires_at) VALUES ($1, to_jsonb($2::bigint), now() + interval '2 days')
+async function writeUsed(date, n, via = null) {
+  const text = `INSERT INTO cache (key, value, expires_at) VALUES ($1, to_jsonb($2::bigint), now() + interval '2 days')
      ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
        value = CASE WHEN cache.expires_at <= now() THEN EXCLUDED.value
-                    ELSE to_jsonb(GREATEST(COALESCE((cache.value #>> '{}')::numeric, 0), $2::numeric)::bigint) END`,
-    values: [usedKey(date), n],
-  });
+                    ELSE to_jsonb(GREATEST(COALESCE((cache.value #>> '{}')::numeric, 0), $2::numeric)::bigint) END`;
+  const values = [usedKey(date), n];
+  // No read deadline on the lock's connection: its later statements (a retry, the unlock) wait behind this one.
+  if (via) { await via.query(text, values); return; }
+  // With a read deadline of its own: past it, the pool closes that connection rather than keep it waiting, so writes
+  // that hang never pile up and take the pool's connections from everything else.
+  await db.query({ query_timeout: st.saveWriteMs, text, values });
 }
 function saveUsed({ tries = 1, hold = null } = {}) {
   if (!st.leading || !st.used.date) return st.saving;
@@ -143,7 +149,9 @@ function saveUsed({ tries = 1, hold = null } = {}) {
       // Saved meanwhile (a save queued ahead of this one, of the same count): nothing left to write, or to hold for.
       if (st.saved.date === date && st.saved.n >= n) return true;
       try {
-        await within(writeUsed(date, n), st.saveWriteMs); // a hung write never stalls the hold, its checks or a halt
+        // A hung write never stalls a halt; held, the check below waits behind it, and past its deadline the lock's
+        // connection is closed: the lock then goes when that write ends, not before.
+        await within(writeUsed(date, n, hold), st.saveWriteMs);
         if (st.saved.date !== date || n > st.saved.n) st.saved = { date, n }; // what the database is known to hold
         return true;
       } catch (err) {

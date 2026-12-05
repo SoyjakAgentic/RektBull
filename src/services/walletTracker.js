@@ -548,9 +548,16 @@ async function startCopies(chain, fresh, { source, copyBuys }) {
  * Only these need their block's time (the handlers check the budgets themselves).
  */
 async function copiedAutomatically(chain, buys) {
-  if (!buys.length || !((env.memeBudgetsEnabled && ['base', 'bsc'].includes(chain)) || env.dexBudgetsEnabled)) return [];
+  const meme = env.memeBudgetsEnabled && ['base', 'bsc'].includes(chain), dex = !!env.dexBudgetsEnabled;
+  if (!buys.length || !(meme || dex)) return [];
+  // Followed with auto_copy by an account that has a copy budget open on this chain (the handlers' own condition), so
+  // switching auto_copy on alone makes no lookups.
   const { rows } = await db.query(
-    `SELECT DISTINCT address FROM followed_wallets WHERE address = ANY($1::text[]) AND auto_copy`, [[...new Set(buys.map(d => d.wallet))]]);
+    `SELECT DISTINCT f.address FROM followed_wallets f
+      WHERE f.address = ANY($1::text[]) AND f.auto_copy AND (
+        ($2 AND EXISTS (SELECT 1 FROM meme_budgets b WHERE b.account_id = f.account_id AND b.kind = 'copy' AND b.state = 'open' AND b.valid_until > now() AND b.chain = $4))
+        OR ($3 AND EXISTS (SELECT 1 FROM dex_budgets b WHERE b.account_id = f.account_id AND b.state = 'open' AND b.valid_until > now() AND b.chain = $4)))`,
+    [[...new Set(buys.map(d => d.wallet))], meme, dex, chain]);
   const copied = new Set(rows.map(r => r.address));
   return buys.filter(d => copied.has(d.wallet));
 }
