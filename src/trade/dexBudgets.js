@@ -299,7 +299,8 @@ async function nextNonce(chain, address, p) {
 
 /**
  * Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). Returns
- * the hash, or null for a copy past its deadline once signed (record.notAfter), neither recorded nor sent.
+ * the hash, or null for a copy past its deadline once signed (record.notAfter), neither recorded nor sent (or, every
+ * private relay refusing it, past it then: recorded as failed, not sent).
  */
 async function send(chain, contract, exec, data, record) {
   const p = provider(chain);
@@ -323,8 +324,9 @@ async function send(chain, contract, exec, data, record) {
   // check comes just before the commit, so a commit that ends after the deadline still stands, and its buy is sent a
   // moment late (within its least out).
   const late = new Error('past its deadline');
+  let positionId = null;
   const recorded = await db.tx(async c => {
-    const positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
+    positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
     await c.query(
       `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
@@ -336,6 +338,14 @@ async function send(chain, contract, exec, data, record) {
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
+    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, only while a copy's
+    // deadline still holds. Past it, not sent: marked failed (its nonce is free again: nextNonce counts only trades still
+    // sent, and none was signed after it under the lock) and its position read back from the chain.
+    if (await pastDeadline(record.notAfter)) {
+      await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, 'not sent: every private relay refused it, and its deadline had passed']);
+      if (positionId) await syncPosition(positionId).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
+      return null;
+    }
     await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1', [hash]);
   }
   try { await p.broadcastTransaction(raw); } catch (err) {
@@ -410,7 +420,8 @@ async function buyInto(b, m, contract, exec) {
       `the wallet it copied (${short(m.copyWallet || '')}) sold`, m.copiedTx || null])).rows[0].id);
   const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut, c.deadline, c.signature),
     { budget_id: b.id, openPosition, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy', notAfter: m.notAfter });
-  // Past the deadline once signed: neither its position nor the trade recorded, nor sent.
+  // Past the deadline once signed: neither its position nor the trade recorded, nor sent. (Or recorded, and past it once
+  // every private relay refused it: marked failed, not sent.)
   if (hash === null) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   await soldWhileRecorded(chain, positionId, m).catch(err => logger.warn('dex budgets: a sale during the copy wasn\'t checked', { chain, token: m.token, error: err.message }));
   return { budget: b.id, sent: true, hash, amount: amount.toString() };

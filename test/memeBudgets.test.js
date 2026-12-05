@@ -265,6 +265,33 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.deepEqual((await q0.call(db, 'SELECT * FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0], posBefore, 'the position as it was');
   } finally { db.tx = tx0; db.query = q0; }
   assert.equal(chain.sent.length, sentBeforeLate, 'nothing sent');
+  // Every private relay refuses the buy (or doesn't answer) until its deadline has passed: not sent publicly either,
+  // and marked failed.
+  const privateSend = require('../src/trade/privateSend');
+  const posBeforeRelay = (await db.query('SELECT * FROM meme_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  let relayAt = 0, relayAsked = 0;
+  env.memePrivateSend = { bsc: ['https://relay.example'] };
+  privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); return { error: { message: 'refused' } }; });
+  // (A nonce of its own: with relays the nonce is the chain's pending count, which this stand-in keeps at 0.)
+  budgets._setProvider(name => { const p = plainProvider(name), q = Object.create(p); q.getTransactionCount = async () => 100_000; return q; });
+  try {
+    const sentBeforeRelay = chain.sent.length;
+    relayAt = soon();
+    const r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b6'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `past its deadline once the relays refused it: ${JSON.stringify(r)}`);
+    assert.equal(chain.sent.length, sentBeforeRelay, 'not sent publicly');
+    const t = (await db.query(`SELECT state, error FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    assert.equal(t.state, 'failed');
+    assert.match(t.error, /every private relay refused it, and its deadline had passed/);
+  } finally {
+    env.memePrivateSend = {};
+    privateSend._setTransport(async () => { throw new Error('no relay in this test'); });
+    budgets._setProvider(plainProvider);
+  }
+  // (The position as it was, for what follows.)
+  await db.query(`DELETE FROM meme_budget_positions WHERE id = $1`, [pos.id]);
+  await db.query(`INSERT INTO meme_budget_positions SELECT * FROM json_populate_record(NULL::meme_budget_positions, $1)`, [JSON.stringify(posBeforeRelay)]);
 
   // The wallet it copies sells while a copy of its earlier buy is prepared: the sale reaches the position, and the
   // buy's own write of it doesn't clear it.
