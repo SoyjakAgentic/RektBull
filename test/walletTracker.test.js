@@ -300,6 +300,34 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
     }
   }
 
+  // Each copy carries its buy's deadline (its block's time plus two minutes), checked when the signal's row is written
+  // (test/memeBudgets.test.js, test/dexBudgets.test.js): a buy checked under 2 s short of two minutes old, then a slow
+  // block time (2.5 s) for the next buy, is past its deadline by the time its copy would start, so none starts. The stand-ins here
+  // apply the same rule the database does.
+  {
+    head += 5;
+    const nowS = Math.floor(Date.now() / 1000);
+    const first = head - 3, second = head - 1;
+    const firstTime = nowS - (wt.MAX_BEHIND_S - 2);
+    stale[first] = firstTime;
+    const taken = [];
+    const handler = kind => async (...a) => { const { notAfter } = a[a.length - 1]; taken.push({ kind, notAfter, ok: Date.now() / 1000 <= notAfter }); };
+    memeB.onFollowedBuy = handler('meme');
+    dexB.onFollowedBuy = handler('dex');
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (method === 'eth_getBlockByNumber' && Number(params[0]) === second) await new Promise(r => setTimeout(r, 2500));
+      return blockTimes(chain, method, params);
+    };
+    blockLogs = [log(H(400), MEME, POOL, W, 5n * 10n ** 18n, first), log(H(401), MEME, POOL, W, 5n * 10n ** 18n, second)];
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; delete stale[first]; }
+    const firstTaken = taken.filter(x => x.notAfter === firstTime + wt.MAX_BEHIND_S);
+    assert.equal(firstTaken.length, 2, 'both handlers are given the first buy\'s deadline: its block\'s time plus two minutes');
+    assert.ok(firstTaken.every(x => !x.ok), 'its deadline passed during the wait: no copy');
+    const secondTaken = taken.filter(x => !firstTaken.includes(x));
+    assert.deepEqual(secondTaken.map(x => [x.kind, x.ok]), [['meme', true], ['dex', true]], 'the second buy, fresh, is copied');
+  }
+
   // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
   {
     head += 2;

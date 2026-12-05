@@ -446,14 +446,20 @@ async function fire(chain, token) {
 /* ── Copy buys ── */
 
 /** The Wallet Tracker: a followed wallet bought `token` on BNB Chain or Base. A signal when someone copies it. Never throws. */
-async function onFollowedBuy(chain, wallet, token, txHash) {
+// notAfter (seconds since 1970): the buy's own deadline (its block's time plus the tracker's MAX_BEHIND_S). The signal
+// is created only if the database's clock is still before it when the row is written.
+async function onFollowedBuy(chain, wallet, token, txHash, { notAfter = null } = {}) {
   if (!env.memeBudgetsEnabled || !env.databaseUrl || !CHAINS[chain]) return null;
   try {
     const { rows: [any] } = await db.query(
       `SELECT 1 FROM followed_wallets f JOIN meme_budgets b ON b.account_id = f.account_id AND b.kind = 'copy' AND b.state = 'open' AND b.valid_until > now() AND b.chain = $2
         WHERE f.address = $1 AND f.auto_copy LIMIT 1`, [wallet, chain]);
     if (!any) return null;
-    const { rows: [sg] } = await db.query(`INSERT INTO meme_copy_signals (chain, wallet, token, tx_hash) VALUES ($1, $2, $3, $4) ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`, [chain, wallet, token, txHash]);
+    const { rows: [sg] } = await db.query(
+      `INSERT INTO meme_copy_signals (chain, wallet, token, tx_hash)
+       SELECT $1::text, $2::text, $3::text, $4::text
+        WHERE $5::float8 IS NULL OR extract(epoch FROM clock_timestamp()) <= $5::float8
+       ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`, [chain, wallet, token, txHash, notAfter]);
     if (sg) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sg.id)]);
     return sg ? Number(sg.id) : null;
   } catch (err) {

@@ -221,8 +221,12 @@ automatic copy (a copy budget's, on BNB Chain, Base or any EVM chain) only if
 its own block is at most two minutes old by that block's time. The newest
 block's number isn't enough (a node can give one that's minutes old), and
 neither is how far behind the read was (a read 50 blocks behind or less isn't
-dated at all). A buy whose block time can't be read isn't copied. Every buy is
-still recorded and alerted, and every sale still fires the copies' exits.
+dated at all). A buy whose block time can't be read isn't copied. The copy
+signal carries the buy's deadline (its block's time plus two minutes), and the
+signal is written only if the database's clock is still before it then, after
+every lookup on the way, so a buy checked just in time can't start a copy late.
+Every buy is still recorded and alerted, and every sale still fires the copies'
+exits.
 
 ## Copying a buy (one tap, built 26 November 2026)
 

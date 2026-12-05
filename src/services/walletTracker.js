@@ -527,9 +527,11 @@ async function record(chain, found, budget, { source = 'read', copyBuys = true }
   const newBuys = fresh.filter(x => x.side === 'buy');
   if (!copyBuys && newBuys.length) logger.warn('wallet tracker: buys of unknown age; not copied automatically', { chain, source, buys: newBuys.length });
   const buysToCopy = copyBuys ? await youngEnough(chain, newBuys) : [];
-  if (['base', 'bsc'].includes(chain)) for (const d of buysToCopy) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
+  // Each signal carries its buy's deadline (notAfter): it's created only if that hasn't passed when the row is written,
+  // however long the checks above and the handlers' own lookups took.
+  if (['base', 'bsc'].includes(chain)) for (const { d, notAfter } of buysToCopy) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx, { notAfter });
   // And on every EVM chain, with a copy budget in DEX pools (trade/dexBudgets.js): the pool it bought in and its price.
-  for (const d of buysToCopy) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
+  for (const { d, notAfter } of buysToCopy) await require('../trade/dexBudgets').onFollowedBuy(chain, d, { notAfter });
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
   if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, source, not_alerted: fresh.length - toAlert.length });
@@ -541,7 +543,10 @@ async function record(chain, found, budget, { source = 'read', copyBuys = true }
   return { trades: fresh.length };
 }
 
-/** The buys whose block is at most MAX_BEHIND_S old by its own time; the rest are logged and left uncopied. */
+/**
+ * The buys whose block is at most MAX_BEHIND_S old by its own time, each with its deadline (notAfter: that block's
+ * time plus MAX_BEHIND_S, in seconds); the rest are logged and left uncopied.
+ */
 async function youngEnough(chain, buys) {
   const timeOf = block => cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
     const b = await rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + Number(block).toString(16), false]);
@@ -553,7 +558,7 @@ async function youngEnough(chain, buys) {
   for (const d of buys) {
     const t = Number.isSafeInteger(Number(d.block)) && Number(d.block) > 0 ? await timeOf(d.block).catch(err => err) : new Error('no block');
     const age = t instanceof Error ? null : Date.now() / 1000 - t;
-    if (age !== null && age <= MAX_BEHIND_S) out.push(d);
+    if (age !== null && age <= MAX_BEHIND_S) out.push({ d, notAfter: t + MAX_BEHIND_S });
     else logger.warn('wallet tracker: buy too old or of unknown age; not copied automatically', { chain, tx: d.tx, block: d.block, age_s: age, error: t instanceof Error ? t.message : undefined });
   }
   return out;

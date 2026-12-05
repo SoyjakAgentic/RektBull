@@ -151,10 +151,25 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.approve(WETH, owner, CONTRACT, E18);
   await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, FOLLOWED]);
 
+  // A buy's deadline (notAfter: its block's time plus the tracker's two minutes) passing while the handler waits for
+  // the buy's receipt: no signal. The database's clock is checked when the row is written, not before the wait.
+  {
+    const lateTx = '0x' + 'a9'.repeat(32);
+    chain.receipts.set(lateTx, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+    const p = chain.provider();
+    const slow = Object.create(p);
+    slow.getTransactionReceipt = async (...a) => { await new Promise(r => setTimeout(r, 1200)); return p.getTransactionReceipt(...a); };
+    budgets._setProvider(() => slow);
+    try {
+      assert.equal(await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: lateTx, usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.5 }), null, 'its deadline passed during the wait');
+    } finally { budgets._setProvider(() => chain.provider()); }
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_copy_signals WHERE tx_hash = $1', [lateTx])).rows[0].n, 0);
+  }
+
   // ── 2. The wallet buys in Aerodrome's pool: copied there (not the deeper v2 pool), signed by the checks service ──
   const leaderTx = '0x' + 'aa'.repeat(32);
   chain.receipts.set(leaderTx, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
-  const s1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: leaderTx, usd: 300, amount_whole: 100 });
+  const s1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: leaderTx, usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 60 });
   const { rows: [sg] } = await db.query('SELECT * FROM dex_copy_signals WHERE id = $1', [s1]);
   assert.deepEqual(sg.pools.addresses, [AERO_POOL, COIN]);
   assert.equal(Number(sg.usd_per_coin), 3);

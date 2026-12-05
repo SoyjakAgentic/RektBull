@@ -139,7 +139,10 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   // ── 2. A followed wallet's buy, copied: checked, priced by the contract, sent ──
   await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, FOLLOWED]);
   chain.buyRate.set(FOUR, 10_000_000n); // 10 million coin units per wei: a 100 BNB market cap, under the 500 BNB ceiling
-  const sig = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'aa'.repeat(32));
+  // Past its deadline (notAfter: its block's time plus the tracker's two minutes) when the row would be written: no signal.
+  assert.equal(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'a9'.repeat(32), { notAfter: Date.now() / 1000 - 1 }), null, 'past its deadline');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM meme_copy_signals WHERE tx_hash = $1`, ['0x' + 'a9'.repeat(32)])).rows[0].n, 0);
+  const sig = await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'aa'.repeat(32), { notAfter: Date.now() / 1000 + 60 });
   assert.ok(sig);
   assert.equal(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'aa'.repeat(32)), null, 'each buy once');
   const fired = await budgets.fireCopy(sig);

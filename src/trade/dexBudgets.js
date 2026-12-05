@@ -355,7 +355,9 @@ async function buyInto(b, m, contract, exec) {
 /* ── Copy buys ── */
 
 /** The Wallet Tracker: a followed wallet bought `token`. A signal when someone copies it with a DEX budget. Never throws. */
-async function onFollowedBuy(chain, d) {
+// notAfter (seconds since 1970): the buy's own deadline (its block's time plus the tracker's MAX_BEHIND_S). The signal
+// is created only if the database's clock is still before it when the row is written, after every wait above.
+async function onFollowedBuy(chain, d, { notAfter = null } = {}) {
   if (!env.dexBudgetsEnabled || !env.databaseUrl || !CHAINS[chain]) return null;
   try {
     const { rows: [any] } = await db.query(
@@ -366,8 +368,11 @@ async function onFollowedBuy(chain, d) {
     const pools = receipt ? tx.poolsIn(chain, receipt.logs) : null;
     const usdPerCoin = d.usd && d.amount_whole ? Number(d.usd) / Number(d.amount_whole) : null;
     const { rows: [sg] } = await db.query(
-      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
-      [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null]);
+      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin)
+       SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::numeric
+        WHERE $7::float8 IS NULL OR extract(epoch FROM clock_timestamp()) <= $7::float8
+       ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
+      [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null, notAfter]);
     if (sg) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sg.id)]);
     return sg ? Number(sg.id) : null;
   } catch (err) {
