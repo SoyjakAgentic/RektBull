@@ -62,6 +62,7 @@ const FINAL_SAVE_TRIES = 5; // the count before the lock is let go (then on, eve
 const SAVE_RETRY_MAX_MS = 10_000;
 const RECHECK_MS = 5000; // a pass still opening connections this long after it read the setting reads it again
 const LOCK_CHECK_MS = 10_000; // the lock's connection, asked if it's still there: no answer by then counts as gone
+const SAVE_WRITE_MS = 10_000; // a write of the count with no answer by then counts as failed (it may still land: never lowers)
 const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
 const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
@@ -85,7 +86,7 @@ const configured = () => Object.keys(urls()).length > 0;
 
 /* ── State ── */
 
-const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, lockCheckMs: LOCK_CHECK_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, saved: { date: null, n: 0 }, timer: null, pending: new Set(), wallets: [] };
+const st = { epoch: 0, halted: false, queue: Promise.resolve(), busy: false, unlocking: Promise.resolve(), saving: Promise.resolve(), conns: {}, expected: {}, catchUp: new Map(), seq: 0, buffers: {}, retry: new Map(), retryMs: RECEIPT_RETRY_MS, saveRetryMs: 500, recheckMs: RECHECK_MS, lockCheckMs: LOCK_CHECK_MS, saveWriteMs: SAVE_WRITE_MS, budget: DEFAULTS.daily_budget, overBudget: false, used: { date: null, n: 0 }, seen: {}, lock: null, leading: false, streamed: false, saved: { date: null, n: 0 }, timer: null, pending: new Set(), wallets: [] };
 
 function track(p) {
   st.pending.add(p);
@@ -139,7 +140,7 @@ function saveUsed({ tries = 1, hold = null } = {}) {
       // Saved meanwhile (a save queued ahead of this one, of the same count): nothing left to write, or to hold for.
       if (st.saved.date === date && st.saved.n >= n) return true;
       try {
-        await writeUsed(date, n);
+        await within(writeUsed(date, n), st.saveWriteMs); // a hung write never stalls the hold, its checks or a halt
         if (st.saved.date !== date || n > st.saved.n) st.saved = { date, n }; // what the database is known to hold
         return true;
       } catch (err) {

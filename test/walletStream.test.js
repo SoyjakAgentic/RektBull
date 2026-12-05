@@ -611,6 +611,22 @@ test('wallet stream, end to end: pushed, read from the receipt, alerted once; th
   await stream._stopAll(); await stream._state.unlocking;
   assert.ok(await lockFree());
 
+  // A write of the count that never answers: it counts as failed at its deadline, so the hold still checks the lock's
+  // connection, and lets go once that's gone.
+  await stream.plan(); await settle();
+  const lk2 = stream._state.lock;
+  stream._state.saveRetryMs = 5; stream._state.lockCheckMs = 100; stream._state.saveWriteMs = 100;
+  stream._state.used.n += 3;
+  db.query = async (sql, params) => (isSave(sql, params) ? new Promise(() => {}) : q0.call(db, sql, params));
+  try {
+    stream._stopAll();
+    await new Promise(res => setTimeout(res, 300));
+    assert.equal(await lockFree(), false, 'held while its connection answers');
+    lk2.query = (sql, ...rest) => (sql === 'SELECT 1' ? Promise.reject(new Error('gone')) : Object.getPrototypeOf(lk2).query.call(lk2, sql, ...rest));
+    await Promise.race([stream._state.unlocking, new Promise(res => setTimeout(res, 2000))]);
+    assert.ok(await lockFree(), 'let go: the hung write didn\'t stall it');
+  } finally { db.query = q0; delete lk2.query; stream._state.saveRetryMs = 500; stream._state.lockCheckMs = 10_000; stream._state.saveWriteMs = 10_000; }
+
   // The budget closed the connections and its one save failed: the stop still saves, before letting go.
   fails = 0;
   db.query = async (sql, params) => { if (isSave(sql, params) && fails > 0) { fails--; throw new Error('write failed'); } return q0.call(db, sql, params); };

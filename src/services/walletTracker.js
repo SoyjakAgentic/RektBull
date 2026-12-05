@@ -462,8 +462,12 @@ async function tickChain(chain, wallets, budget) {
   let from = cur ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
   if (head - from > 50) {
-    const maxBehind = Math.ceil(MAX_BEHIND_S / await secondsPerBlock(chain, head));
-    if (head - from > maxBehind) {
+    // Block times unreadable: how far is too far can't be told, so the reads go on from where they left off.
+    const pace = await secondsPerBlock(chain, head).catch(err => {
+      logger.warn('wallet tracker: block times unreadable; reading on from where it left off', { chain, error: err.message });
+      return null;
+    });
+    if (pace && head - from > Math.ceil(MAX_BEHIND_S / pace)) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
     }
