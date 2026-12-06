@@ -104,7 +104,7 @@ function standIn(chain = 'base') {
     getFeeData: async () => ({ maxFeePerGas: 1_000_000_000n, gasPrice: 1_000_000_000n }),
     getTransactionCount: async () => 0,
     getTransactionReceipt: async h => s.receipts.get(h) || null,
-    broadcastTransaction: async raw => { s.sent.push({ raw, tx: ethers.Transaction.from(raw) }); },
+    broadcastTransaction: async raw => { if (s.broadcastError) throw s.broadcastError; s.sent.push({ raw, tx: ethers.Transaction.from(raw) }); },
     call: async c => answer(c),
     // What the checks service's ethers.Contract uses.
     getNetwork: async () => new ethers.Network(chain, params.PARAMS[chain].chainId),

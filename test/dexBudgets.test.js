@@ -322,6 +322,27 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
     assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
     await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // The public send errs after the relays: kept as sent when the node already has it or its nonce is used; any other
+    // error fails it, even after a relay timed out (so an exit isn't held for 30 minutes behind a nonce nothing holds).
+    const publicErr = async (relay, error, state, what, hh) => {
+      relayAt = soon(); relayAsked = 0;
+      privateSend._setTransport(relay);
+      // The error as ethers makes it from the node's reply ("already known" becomes "could not coalesce error").
+      const rpc = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: error } });
+      rpc.destroy();
+      let r; try { r = await budgets.fireCopy(await signal('0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.equal((await last()).state, state, what);
+      await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
+    };
+    const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
+    const timesOut = async () => { relayAsked++; throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); };
+    await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
+    await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
+    await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
+    await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
+    await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });

@@ -43,6 +43,12 @@ const COPY_MAX_AGE_S = 300;
 // it, by the database's clock, it isn't taken; checked again once the checks are done, and before each buy is recorded
 // and signed (the buys after it then stop).
 const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
+// A send refused because the node already has the transaction, or its nonce is already used.
+const ALREADY_OUT = /already known|known transaction|nonce too low|nonce has already been used/i;
+// ethers wraps a reply it doesn't recognize ("already known" among them) as "could not coalesce error", keeping the
+// node's own words in err.error, so those are read too.
+const alreadyOut = err => [err?.shortMessage, err?.message, err?.error?.message, err?.info?.error?.message]
+  .some(m => typeof m === 'string' && ALREADY_OUT.test(m));
 const pastDeadline = async notAfter => notAfter != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [notAfter])).rows[0].late;
 const SOLD_SINCE = 'The wallet it copied has sold the coin since.';
 // Whether the followed wallet sold the coin in the copied buy's block or a later one (wallet_trades is written before any
@@ -359,7 +365,13 @@ async function send(chain, contract, exec, data, record) {
     await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1', [hash]);
   }
   try { await p.broadcastTransaction(raw); } catch (err) {
-    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${err.shortMessage || err.message}`.slice(0, 500)]);
+    const m = err.shortMessage || err.message || String(err);
+    // Not failed when it's already out: the node has it, or its nonce is used (most likely by this very transaction).
+    // It stays sent, so the confirmation worker follows it and nextNonce keeps its nonce. Any other error (even after
+    // a relay that didn't answer plainly) fails it as before: keeping it would hold its nonce, and every later trade
+    // and exit behind it, for up to 30 minutes on a transaction nothing may hold.
+    if (alreadyOut(err)) { logger.warn('dex budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${m}`.slice(0, 500)]);
   }
   return hash;
 }
@@ -635,7 +647,7 @@ async function confirmTrades() {
         if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
-          if (!/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
+          if (!alreadyOut(err)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
       } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
