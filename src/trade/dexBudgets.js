@@ -344,10 +344,8 @@ async function send(chain, contract, exec, data, record) {
     return true;
   }).catch(err => { if (err === late) return false; throw err; });
   if (!recorded) return null;
-  let unsure = false;
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
-    unsure = sent.unsure;
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
     // Every relay refused it (or didn't answer): sent publicly, its first send that can land, only while a copy's
     // deadline still holds. Past it, and only if every relay plainly refused it (one that timed out may hold it, so
@@ -364,10 +362,11 @@ async function send(chain, contract, exec, data, record) {
   }
   try { await p.broadcastTransaction(raw); } catch (err) {
     const m = err.shortMessage || err.message || String(err);
-    // Not failed while it may still land: the node already has it or its nonce is used (most likely by this very
-    // transaction), or a relay that didn't answer plainly may hold it. It stays sent, so the confirmation worker
-    // follows it (and fails it if it isn't seen in 30 minutes) and nextNonce keeps its nonce.
-    if (unsure || ALREADY_OUT.test(m)) { logger.warn('dex budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
+    // Not failed when it's already out: the node has it, or its nonce is used (most likely by this very transaction).
+    // It stays sent, so the confirmation worker follows it and nextNonce keeps its nonce. Any other error (even after
+    // a relay that didn't answer plainly) fails it as before: keeping it would hold its nonce, and every later trade
+    // and exit behind it, for up to 30 minutes on a transaction nothing may hold.
+    if (ALREADY_OUT.test(m)) { logger.warn('dex budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
     await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${m}`.slice(0, 500)]);
   }
   return hash;
