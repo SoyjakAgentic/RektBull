@@ -34,7 +34,8 @@ Object.assign(process.env, {
 
   // The stand-in Aster.
   const sent = [];
-  const agents = []; const builders = [];
+  // The wallet approved RektBull's builder before, at a lower rate than this server's: raising it is UpdateBuilder.
+  const agents = []; const builders = [{ builderAddress: BUILDER, maxFeeRate: '0.00005' }];
   let position = null;
   const form = s => Object.fromEntries(s.split('&').map(p => p.split('=')));
   require('../../src/providers/aster').setTransport(async ({ method, path, query, body }) => {
@@ -127,8 +128,10 @@ Object.assign(process.env, {
     await page.locator('#order-msg', { hasText: 'Approve RektBull\'s fee first' }).waitFor();
     await page.click('#fee-approve');
     await page.locator('#fee-status', { hasText: 'Approved: at most 0.01% of each fill' }).waitFor();
-    assert.deepEqual([sent.at(-1 - sent.slice().reverse().findIndex(s => s.path === '/fapi/v3/approveBuilder')).p.builder], [BUILDER]);
-    console.log('✔ fee approved');
+    const raise = sent.filter(s => s.path === '/fapi/v3/updateBuilder').at(-1);
+    assert.deepEqual([raise.p.builder, raise.p.maxFeeRate], [BUILDER, '0.0001'], 'the earlier, lower approval raised with UpdateBuilder');
+    assert.equal(sent.filter(s => s.path === '/fapi/v3/approveBuilder').length, 0, 'not a second ApproveBuilder');
+    console.log('✔ fee approved (an earlier, lower approval raised)');
 
     // A market order, signed by the browser's key, with RektBull's builder and rate.
     await page.locator('#o-plan', { hasText: 'RektBull\'s fee: 0.01%' }).waitFor();

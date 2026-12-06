@@ -109,7 +109,7 @@ const PAGES = {
     faq: [
       ['Does it trade for me?', 'No. Each alert links a fix on the Perps page: a stop-loss placed a few typical hourly moves from the price and always before liquidation, or closing half the position. The trading key in your browser signs it, and every such order is reduce-only: it can close, never open or add.'],
       ['Does it predict prices?', 'No. It checks your positions against stated rules. It never says which way a market will go.'],
-      ['What does it cost?', 'Checking and alerts are free. A fix you sign from a proposal carries RektBull\'s proposal fee on what fills (0.05% by default, instead of 0.025% on your own orders), taken by Hyperliquid only if it fills. Nothing here is financial advice.'],
+      ['What does it cost?', 'Checking and alerts are free. A fix you sign from a proposal carries RektBull\'s proposal fee on what fills (0.05% by default, instead of the 0.025% default on your own orders), taken by Hyperliquid only if it fills. Nothing here is financial advice.'],
     ],
   },
   wallet_tracker: {
