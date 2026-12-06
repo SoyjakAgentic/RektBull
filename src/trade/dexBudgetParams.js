@@ -5,7 +5,7 @@
  * coin's pool there, and how that pool swaps) are fixed in it. This one list is read by the checks on copies of each
  * chain (contracts/test/dexBudgets*.test.js), by the trade service, and by the deployment.
  *
- * Every factory below was read onchain on 3 December 2026: each returned its pool for the chain's wrapped native coin
+ * Every factory below was read onchain on 3 December 2026 (Robinhood Chain's on 6 December): each returned its pool for the chain's wrapped native coin
  * and USDC (Uniswap v2 and v3, SushiSwap v2, PancakeSwap v2 and v3, Camelot v2 and v3, Aerodrome's classic factory and
  * Slipstream's first factory); Slipstream's second factory has no WETH/USDC pool at tick spacing 100 but is
  * Aerodrome's newer concentrated-liquidity factory. Uniswap v4's PoolManager has code at each address.
@@ -78,6 +78,23 @@ const PARAMS = {
       v3('PancakeSwap v3', PCS_V3),
       v3('Uniswap v3', '0xdb1d10011ad0ff90774d0c6bb92e5c5c8b4461f7'),
       v4('0x28e2ea090877bf75740558f6bfb36a5ffee9e9df'),
+    ],
+  },
+  // Robinhood Chain (added 6 December 2026): only venues whose code is the same as a deployment already listed here,
+  // read onchain that day (each contract's code with its own address masked: Uniswap's factory and PoolManager keep
+  // their own address in their code). Uniswap v2's factory is Base's; Uniswap v3's and SushiSwap v3's are Uniswap v3's
+  // factory, as on Arbitrum; the PoolManager is Base's and Arbitrum's. The chain's dollar is Paxos's USDG.
+  // Not included: Aero and Ramses v3 pools there swap like Slipstream and Uniswap v3, but their factories' code is
+  // their own (Aero's has an owner and a pool implementation it names), so they need a review of their own first.
+  robinhood: {
+    chainId: 4663,
+    wrapped: bases('robinhood').WETH.address,
+    stableQuotes: [bases('robinhood').USDG.address],
+    venues: [
+      v2('Uniswap v2', '0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f', 30),
+      v3('Uniswap v3', '0x1f7d7550b1b028f7571e69a784071f0205fd2efa'),
+      v3('SushiSwap v3', '0xe51960f1b45f1c9fb6d166e6a884f866fc70433b'),
+      v4('0x8366a39cc670b4001a1121b8f6a443a643e40951'),
     ],
   },
 };

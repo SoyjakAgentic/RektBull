@@ -531,9 +531,24 @@ model; the user's coins sit in a hold (`RektBullMemeHold`, unchanged) that this 
 | Arbitrum | Uniswap v2, SushiSwap v2, Camelot v2, Uniswap v3, PancakeSwap v3, Camelot v3, Uniswap v4 (no hook) | WETH, USDC, USDT |
 | Base | Uniswap v2, Uniswap v3, PancakeSwap v3, Aerodrome (classic volatile pools), Aerodrome Slipstream (both factories), Uniswap v4 (no hook) | WETH, USDC |
 | BNB Chain | PancakeSwap v2, Uniswap v2, PancakeSwap v3, Uniswap v3, Uniswap v4 (no hook) | WBNB, USDT, USDC |
+| Robinhood Chain (added 6 December 2026) | Uniswap v2, Uniswap v3, SushiSwap v3, Uniswap v4 (no hook) | WETH, USDG |
 
 Uniswap v4 pools paired with native ETH (or BNB) are supported: the contract unwraps for the swap and wraps what comes
 back, and nothing native is left in it.
+
+**Robinhood Chain** (the owner's choice, 6 December 2026: the same contract, per pool type, before any route through an
+aggregator). Only venues whose code is the same as a deployment above, compared onchain on 6 December 2026 with each
+contract's own address masked (Uniswap's factory and PoolManager keep their address in their code): Uniswap v2's factory
+is Base's, Uniswap v3's and SushiSwap v3's are Uniswap v3's factory as on Arbitrum, and the PoolManager is Base's and
+Arbitrum's. No new contract code: the same lookups and swaps. Its dollar is Paxos's USDG (6 decimals; no USDC there yet).
+Most of its v4 pools pair a coin with USDG, and many have an unusual fee and tick spacing (0.8% and 80, say): the
+service finds those from the copied wallet's own swap (SNIPER.md, "On Ethereum, Arbitrum, Base, BNB Chain and Robinhood
+Chain"). Not included there yet:
+- **Aero** (Slipstream-style pools) and **Ramses v3** (Uniswap v3-style): they swap as venues above do, but their
+  factories' code is their own, and Aero's factory has an owner and names the pool implementation it clones. Each needs
+  a review of its own (who can change what) before its factory is fixed in a deployment.
+- **Metric** and the smaller venues (Alandale, Nami, Topaz, Up v3, Giga v3, Swaphood v3): another design, or too little
+  in them to be worth a review now.
 
 **Not included:** Zora and Flaunch coins on Base. Both trade only through their own v4 hooks and are priced in other
 coins (Zora's content coins in their creator coin, creator coins in ZORA; Flaunch in flETH), so a buy is a route
@@ -573,7 +588,8 @@ so an age read from them isn't reliable; the checker's signature, the depth and 
 
 **Tests:** `contracts/test/dexBudgets.test.js`, on copies of all four chains (latest block): a buy and a sale in each
 venue's real pool (PEPE on Ethereum, ARB on Arbitrum, AERO on Base, CAKE on BNB Chain; VIRTUAL and PEPE in native v4
-pools, LINK in a WETH v4 pool); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
+pools, LINK in a WETH v4 pool; on Robinhood Chain, VIRTUAL in Uniswap v2 and v3, SUSHI in SushiSwap v3, and VIRTUAL/USDG in a
+v4 pool, with USDG as the quote); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
 deadline (a buy's signature never works for a sale, nor the reverse), nor another amount or least out, nor twice; a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
 a pool they opened through Uniswap v2's factory, refused without the checker. `contracts/test/dexBudgetsOpus.test.js`: the
@@ -583,7 +599,7 @@ buy, a signature made days ahead, native coin forced in).
 **The service** (`src/trade/dexBudgets.js`, routes `/v1/dex/budgets`, migration 068): automatic copies of followed
 wallets, in the pool the wallet bought in (found through `poolOf`), each trade signed by the checks service; exits by
 the same rules as the other budgets. It is off until `DEX_BUDGETS_ENABLED=true`, `DEX_BUDGETS` and
-`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base and BNB Chain".
+`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain".
 
 ## Solana DEX pools and launchpads (built 3 December 2026)
 
@@ -673,7 +689,7 @@ calls it in the same process.
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
    section 8), `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base, and
-   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base and BNB Chain, and the Solana program's DEX venues
+   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain, and the Solana program's DEX venues
    (`dex_buy`, `dex_sell`).
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),

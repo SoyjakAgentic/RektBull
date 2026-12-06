@@ -106,16 +106,62 @@ function v4PoolId(token, quote, route) {
   return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [c0, c1, route.fee, route.tickSpacing, ethers.ZeroAddress])).toLowerCase();
 }
 
-/** The pools a transaction swapped in, from its receipt: every log's emitter, and the pool ids the v4 PoolManagers named. */
+/**
+ * The pools a transaction swapped in, from its receipt: every log's emitter, the pool ids the v4 PoolManagers named,
+ * and (v4Fees) the fee each v4 pool's Swap event says it charged, which finds a pool whose fee and tick spacing aren't
+ * the usual ones (v4RouteOf).
+ */
 function poolsIn(chain, logs) {
   const managers = new Set((PARAMS[chain]?.venues || []).filter(v => v.lookup === LOOKUP.v4).map(v => v.factory.toLowerCase()));
-  const addresses = new Set(); const ids = new Set();
+  const addresses = new Set(); const ids = new Set(); const v4Fees = {};
   for (const l of logs || []) {
     const a = String(l.address).toLowerCase();
     addresses.add(a);
-    if (managers.has(a) && l.topics?.[1]) ids.add(String(l.topics[1]).toLowerCase());
+    if (managers.has(a) && l.topics?.[1]) {
+      const id = String(l.topics[1]).toLowerCase();
+      ids.add(id);
+      if (String(l.topics[0]).toLowerCase() === V4_SWAP && typeof l.data === 'string' && l.data.length === 2 + 64 * 6) {
+        const fee = Number(BigInt('0x' + l.data.slice(2 + 64 * 5)));
+        if (fee > 0 && fee <= 1_000_000) v4Fees[id] = fee;
+      }
+    }
   }
-  return { addresses: [...addresses], v4: [...ids] };
+  return { addresses: [...addresses], v4: [...ids], v4Fees };
+}
+
+// Uniswap v4's Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96,
+// uint128 liquidity, int24 tick, uint24 fee).
+const V4_SWAP = ethers.id('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)').toLowerCase();
+const MAX_TICK_SPACING = 32767; // Uniswap v4's TickMath.MAX_TICK_SPACING
+
+/**
+ * The hookless v4 route whose pool id is `id`, for a pool with this fee: its tick spacing found by trying each one the
+ * PoolManager allows, and native ETH or the wrapped coin, until the id matches exactly (a keccak of the whole key, so a
+ * match can't be wrong). null when none does (a pool with a hook, or a fee its Swap event didn't show).
+ */
+const v4Found = new Map(); // (chain, token, quote, id, fee) → route or null: a miss tries every tick spacing (~0.4s)
+function v4RouteOf(chain, token, quote, id, fee) {
+  const k = [chain, token, quote, id, fee].map(x => String(x).toLowerCase()).join(':');
+  if (v4Found.has(k)) return v4Found.get(k);
+  const r = findV4Route(chain, token, quote, id, fee);
+  if (v4Found.size >= 2000) v4Found.delete(v4Found.keys().next().value);
+  v4Found.set(k, r);
+  return r;
+}
+function findV4Route(chain, token, quote, id, fee) {
+  const p = PARAMS[chain];
+  const venue = (p?.venues || []).findIndex(v => v.lookup === LOOKUP.v4) + 1;
+  if (!venue || !(fee > 0 && fee <= 1_000_000) || !/^0x[0-9a-f]{64}$/.test(String(id))) return null;
+  const natives = String(quote).toLowerCase() === p.wrapped.toLowerCase() ? [false, true] : [false];
+  for (const native of natives) {
+    const key = ethers.getBytes(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'],
+      (() => { const q = native ? ethers.ZeroAddress : quote; const [c0, c1] = BigInt(token) < BigInt(q) ? [token, q] : [q, token]; return [c0, c1, fee, 0, ethers.ZeroAddress]; })()));
+    for (let t = 1; t <= MAX_TICK_SPACING; t++) {
+      key[125] = (t >> 16) & 0xff; key[126] = (t >> 8) & 0xff; key[127] = t & 0xff; // the tick spacing word's last 3 bytes
+      if (ethers.keccak256(key) === id) return { venue, fee, tickSpacing: t, native, name: p.venues[venue - 1].name };
+    }
+  }
+  return null;
 }
 
 const venueName = (chain, route) => {
@@ -129,5 +175,5 @@ module.exports = {
   BUDGETS, ERC20, MAX_IMPACT_BPS, MAX_BUYS: meme.MAX_BUYS, MAX_UINT: meme.MAX_UINT,
   openCall, cancelCall, withdrawCall, approveCall: meme.approveCall, wrapCall: meme.wrapCall, buyData, sellData, budgetError, revertData: meme.revertData,
   room: meme.room, floorOf: meme.floorOf, events, plain: meme.plain, tuple,
-  V3_FEES, SLIPSTREAM_TICKS, V4_POOLS, candidates, v4PoolId, poolsIn, venueName,
+  V3_FEES, SLIPSTREAM_TICKS, V4_POOLS, candidates, v4PoolId, poolsIn, v4RouteOf, venueName,
 };

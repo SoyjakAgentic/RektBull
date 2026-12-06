@@ -1,5 +1,5 @@
 /**
- * Copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
+ * Copy budgets in DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
  * "Copy buys on any venue"): a followed wallet's buys copied within limits RektBull's DEX Budgets contract enforces,
  * and their exits. The DEX twin of trade/memeBudgets.js, which keeps the launchpads.
  *
@@ -108,13 +108,14 @@ const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 6 : 
 const two = n => { if (!n) return 0; const p = 10 ** (1 - Math.floor(Math.log10(Math.abs(n)))); return Math.round(n * p) / p; };
 
 /** The chains, with what the page and the explorer links need. */
-const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc'].map(c => [c, {
+const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc', 'robinhood'].map(c => [c, {
   chainId: params.PARAMS[c].chainId, label: TRADE_CHAINS[c].label, explorerTx: TRADE_CHAINS[c].explorerTx, native: c === 'bsc' ? 'BNB' : 'ETH',
 }]));
 
-// The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18).
+// The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18; Robinhood Chain's
+// dollar is Paxos's USDG).
 const STABLES = {
-  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]],
+  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]], robinhood: [['USDG', 6]],
 };
 /** The quote assets per chain: the wrapped native coin, then the stablecoins, in the contract's order. */
 function quotesOf(chain) {
@@ -185,7 +186,7 @@ async function contractCheck(chain, contract) {
 async function ready(chain) {
   const cfg = config();
   if (cfg.off) throw refuse(cfg.off, 503);
-  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base, bsc or robinhood.', 400);
   if (!cfg.contracts[chain]) throw refuse(`Copy budgets in DEX pools on ${CHAINS[chain].label} aren't open yet.`, 503);
   const check = await contractCheck(chain, cfg.contracts[chain]);
   if (!check.ok) throw refuse(check.why, 503);
@@ -214,12 +215,20 @@ async function routesOf(chain, contract, token, quote) {
  */
 async function routeFor(chain, contract, token, quote, seen = null) {
   const routes = await routesOf(chain, contract, token, quote);
-  if (!routes.length) return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has` };
   if (seen) {
     const addrs = new Set(seen.addresses || []); const ids = new Set(seen.v4 || []);
     const hit = routes.find(r => (r.v4Id ? ids.has(r.v4Id) : addrs.has(r.pool)));
     if (hit) return { route: hit, matched: true };
+    // A hookless v4 pool with a fee and tick spacing other than the usual ones: found from the id and fee the wallet's
+    // own swap named, then read through the contract's lookup like every other route (it must be initialised).
+    for (const id of ids) {
+      const r = tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
+      if (!r) continue;
+      const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).catch(() => ZERO)).toLowerCase();
+      if (pool !== ZERO) return { route: { ...r, pool, v4Id: id }, matched: true };
+    }
   }
+  if (!routes.length) return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has` };
   const pools = routes.filter(r => !r.v4Id);
   if (!pools.length) return { none: 'its only pools are Uniswap v4 pools the copied wallet didn\'t use' };
   const depth = await Promise.all(pools.map(r => read(chain, quote, ERC20, 'balanceOf', [r.pool]).then(BigInt).catch(() => 0n)));
@@ -754,7 +763,7 @@ const num = (v, lo, hi, dflt, name) => {
 
 /** What the budget screen starts from, per chain and quote asset: Solana's defaults in dollars, in the quote asset. */
 async function defaults(chain, quoteAddress = null) {
-  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base, bsc or robinhood.', 400);
   const q = quoteAddress ? quoteBy(chain, quoteAddress) : quotesOf(chain)[0];
   if (!q) throw refuse(`quote must be one of ${quotesOf(chain).map(x => x.symbol).join(', ')} on ${CHAINS[chain].label}.`, 400);
   const [solUsd, qUsd] = await Promise.all([require('../providers/prices').usdPrice('coingecko:solana').catch(() => null), quoteUsd(q)]);

@@ -58,7 +58,44 @@ test('off until set up, and the routes a coin may trade on', () => {
   assert.equal(id, ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [ethers.ZeroAddress, COIN, 3000, 60, ethers.ZeroAddress])));
   const manager = params.PARAMS.base.venues.find(v => v.name === 'Uniswap v4').factory;
   const seen = tx.poolsIn('base', [{ address: AERO_POOL, topics: [] }, { address: manager, topics: ['0x01', id] }]);
-  assert.deepEqual(seen, { addresses: [AERO_POOL, manager.toLowerCase()], v4: [id] });
+  assert.deepEqual(seen, { addresses: [AERO_POOL, manager.toLowerCase()], v4: [id], v4Fees: {} });
+});
+
+test('Robinhood Chain: its venues and quote assets, and a v4 pool with an unusual fee found from the wallet\'s own swap', async () => {
+  const p = params.PARAMS.robinhood;
+  assert.deepEqual(p.venues.map(v => v.name), ['Uniswap v2', 'Uniswap v3', 'SushiSwap v3', 'Uniswap v4']);
+  assert.deepEqual(budgets.quotesOf('robinhood').map(q => [q.symbol, q.decimals]), [['WETH', 18], ['USDG', 6]]);
+  assert.equal(budgets.CHAINS.robinhood.chainId, 4663);
+  const usdg = p.stableQuotes[0].toLowerCase();
+  // ORBIO/USDG on Robinhood Chain's PoolManager: fee 0.8%, tick spacing 80, no hook (its id read onchain, 6 December 2026).
+  const ORBIO = '0xaa07a0e9209e16ac99708c3ec70159c6ef3128a3';
+  const ORBIO_ID = '0xea9f200e13055b82f175f44f592c4c13dd8c9d9320a66487d3c5cd90d68550ef';
+  assert.equal(tx.candidates('robinhood', usdg).some(r => r.fee === 8000), false, 'not among the usual pairs');
+  // Its Swap event names the pool and the fee charged.
+  const manager = p.venues[3].factory;
+  const word = n => ethers.toBeHex(BigInt.asUintN(256, BigInt(n)), 32).slice(2);
+  const swap = { address: manager, topics: [ethers.id('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'), ORBIO_ID, '0x' + '00'.repeat(12) + 'ab'.repeat(20)], data: '0x' + [-1000, 5000, 2n ** 96n, 10n ** 18n, -60, 8000].map(word).join('') };
+  const seen = tx.poolsIn('robinhood', [swap]);
+  assert.deepEqual(seen.v4Fees, { [ORBIO_ID]: 8000 });
+  assert.deepEqual(tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, 8000), { venue: 4, fee: 8000, tickSpacing: 80, native: false, name: 'Uniswap v4' });
+  // With native ETH when the quote is WETH; nothing for a pool with a hook, or with no fee seen.
+  const nativeId = tx.v4PoolId(ORBIO, p.wrapped, { fee: 2690, tickSpacing: 54, native: true });
+  assert.equal(tx.v4RouteOf('robinhood', ORBIO, p.wrapped, nativeId, 2690).native, true);
+  const hooked = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [usdg, ORBIO, 3000, 60, '0x' + '11'.repeat(20)]));
+  assert.equal(tx.v4RouteOf('robinhood', ORBIO, usdg, hooked, 3000), null);
+  assert.equal(tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, undefined), null);
+  // The copy buys in that pool once the contract's lookup finds it; until then it isn't a route.
+  const chain = standIn('robinhood');
+  budgets._setProvider(() => chain.provider());
+  try {
+    const robin = CONTRACT;
+    const none = await budgets.routeFor('robinhood', robin, ORBIO, usdg, seen);
+    assert.ok(none.none, 'not initialised: no route');
+    chain.pools.set([ORBIO, usdg, 4, 8000, 80, false].map(x => String(x).toLowerCase()).join(':'), manager);
+    const got = await budgets.routeFor('robinhood', robin, ORBIO, usdg, seen);
+    assert.equal(got.matched, true);
+    assert.deepEqual([got.route.venue, got.route.fee, got.route.tickSpacing, got.route.native, got.route.v4Id], [4, 8000, 80, false, ORBIO_ID]);
+  } finally { budgets._setProvider(null); }
 });
 
 test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s pool with the checks service\'s signature, refusals, the sale', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

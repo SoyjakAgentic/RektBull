@@ -827,7 +827,7 @@ router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Wat
 router.use(require('./sniper')); // the graduation sniper: budgets in the order program, automatic buys at graduation and exits
 router.use(require('./memeOrders')); // the same on BNB Chain and Base (the Meme Router)
 router.use(require('./memeBudgets')); // budgets on BNB Chain and Base (the Meme Budgets contract): the sniper and copy buys
-router.use(require('./dexBudgets')); // copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (the DEX Budgets contract)
+router.use(require('./dexBudgets')); // copy budgets in DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (the DEX Budgets contract)
 router.use(require('./crosschain')); // cross-chain swaps: Relay first, then LI.FI
 router.use(require('./cow')); // CoW Swap: swaps signed as orders, settled by CoW's solvers
 router.use(require('./polymarket'));
