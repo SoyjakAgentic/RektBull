@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!--#meta-->
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+  <!--#header-->
+
+  <section class="pagehead">
+    <div class="wrap">
+      <span class="eyebrow">Trade desk · Perps · GMX</span>
+      <h1>Perpetuals on GMX, <em>from your own wallet</em></h1>
+      <p>Browse GMX's perp markets on Arbitrum and trade them straight from your wallet. RektBull prepares each order; your wallet sends it to GMX's own contracts, and GMX pays everything back to your wallet only. There's no account to deposit into and no key to hand over.</p>
+      <p><!--svc-inline:perps--><a href="/perps">Hyperliquid perps are here.</a><!--/svc-inline:perps--> <!--svc-inline:aster--><a href="/aster">Aster perps are here.</a><!--/svc-inline:aster--></p>
+    </div>
+  </section>
+  <main class="tool">
+    <p class="notice" role="note"><strong>Not financial advice.</strong> Perpetuals use leverage: a small move against you can lose all the collateral in a position, and RektBull never picks a market or a side. Every figure here is read from GMX's API and GMX's contracts on Arbitrum.</p>
+    <p id="off" class="msg bad" hidden></p>
+
+    <section class="card" id="markets-card">
+      <h2>Markets</h2>
+      <div class="row"><input id="m-filter" placeholder="Find a market, e.g. ETH" autocomplete="off" spellcheck="false" aria-label="Find a market"></div>
+      <div class="tablewrap"><table class="rank" id="m-table">
+        <thead><tr><th>Market</th><th class="num">Price</th><th class="num">Open interest (long / short)</th><th class="num">Room to open (long / short)</th></tr></thead>
+        <tbody id="markets"><tr><td colspan="4" class="muted">Reading GMX's markets…</td></tr></tbody>
+      </table></div>
+      <p id="markets-msg" class="msg small muted"></p>
+    </section>
+
+    <section class="card" id="connect-card">
+      <h2>Your wallet</h2>
+      <p class="muted">Sign in with the wallet you'll trade from. It needs USDC on Arbitrum for collateral and a little ETH on Arbitrum for GMX's execution fee (most of it comes back). Funding and borrowing rates are on <a id="gmx-link" href="https://app.gmx.io/#/trade" rel="noopener" target="_blank">GMX itself</a>.</p>
+      <div id="wallets" class="row"></div>
+      <button id="signin" class="primary" disabled>Sign in with this wallet</button>
+      <p id="connect-msg" class="msg"></p>
+      <p id="region-msg" class="msg bad" hidden></p>
+    </section>
+
+    <section class="card" id="account-card" hidden>
+      <h2>Balance and positions</h2>
+      <p id="balance" class="small"></p>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>Market</th><th class="num">Size</th><th class="num">Collateral</th><th class="num">Entry</th><th class="num">Price</th><th class="num">Profit or loss</th><th></th></tr></thead>
+        <tbody id="positions"></tbody>
+      </table></div>
+      <h3>Open orders</h3>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>Market</th><th>Side</th><th>Type</th><th class="num">Size</th><th class="num">Trigger</th><th></th></tr></thead>
+        <tbody id="orders"></tbody>
+      </table></div>
+      <p id="account-note" class="small muted"></p>
+      <p id="account-msg" class="msg small"></p>
+    </section>
+
+    <section class="card" id="order-card" hidden>
+      <h2>Open a position</h2>
+      <div class="grid">
+        <label>Market<select id="o-market"></select></label>
+        <label>Side<select id="o-side"><option value="long">Long</option><option value="short">Short</option></select></label>
+        <label>Collateral (USDC)<input id="o-collateral" type="number" min="2" step="1" inputmode="decimal" placeholder="20"></label>
+        <label>Leverage<input id="o-lev" type="number" min="1.1" max="50" step="0.1" value="3"></label>
+        <label>Most slippage (%)<input id="o-slip" type="number" min="0.01" max="3" step="0.05" value="0.5"></label>
+        <label>Take-profit price (optional)<input id="o-tp" type="number" step="any" inputmode="decimal"></label>
+        <label>Stop-loss price (optional)<input id="o-sl" type="number" step="any" inputmode="decimal"></label>
+      </div>
+      <p id="o-plan" class="small muted"></p>
+      <p id="fee-note" class="small muted"></p>
+      <div class="row"><button id="o-go" class="primary">Prepare and send from my wallet</button></div>
+      <p class="small muted">Your wallet shows each step: an approval for exactly this order's USDC to GMX's Router (only if it isn't approved already, never an unlimited one), then the order. GMX's keepers fill it at GMX's price within seconds, or cancel it and send the USDC back if the price moved past your slippage.</p>
+      <p id="order-msg" class="msg"></p>
+    </section>
+  </main>
+  <!--#footer:Figures from GMX's API and GMX's contracts on Arbitrum. Perpetuals can lose all the collateral in a position. Not financial advice.-->
+  <script src="/vendor/ethers.umd.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/gmx.js"></script>
+</body>
+</html>

@@ -245,6 +245,15 @@ const env = {
   asterAutoPriceBandBps: Math.min(500, Math.max(5, int(process.env.ASTER_AUTO_PRICE_BAND_BPS, 50))),
   asterAutoMinDayVolumeUsd: int(process.env.ASTER_AUTO_MIN_DAY_VOLUME_USD, 5000000),
 
+  // GMX v2 perps on Arbitrum (docs/GMX.md). Off until switched on. Manual trading only: the user's wallet sends every
+  // order to GMX's own contracts. RektBull's fee is GMX's UI fee: GMX_UI_FEE_RECEIVER is RektBull's PUBLIC receiver
+  // address, whose rate is set onchain by that address (ExchangeRouter.setUiFeeFactor; GMX's cap is 0.1%). The server
+  // prepares no order while that rate is above GMX_UI_FEE_TENTHS_BPS (tenths of a basis point: 10 = 0.01%).
+  gmxEnabled: process.env.GMX_ENABLED === 'true',
+  gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
+  gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 10,
+  gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',
   hlNetwork: process.env.HL_NETWORK === 'testnet' ? 'testnet' : 'mainnet',
