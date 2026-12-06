@@ -601,7 +601,8 @@ async function exits(cfg) {
     `SELECT p.*, b.take_profit_x, b.max_hold_hours, b.stop_loss_pct, b.max_loss_bps, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id
       WHERE p.state = 'open' AND CAST(p.amount AS NUMERIC) > 0 AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= now())
         AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent')
-      ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK]);
+        AND b.contract = ($2::jsonb ->> p.chain)
+      ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK, JSON.stringify(cfg.contracts)]); // only this deployment's: others can't fill the batch
   let sold = 0;
   const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, String(why).slice(0, 500), wait]);
   for (const p of rows) {

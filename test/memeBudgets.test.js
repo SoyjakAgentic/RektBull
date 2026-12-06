@@ -505,7 +505,15 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   // The price doubles: the take-profit (2×) sells all of it, never under the floor.
   chain.sellRate.set(FOUR, 4_500_000n);
   await db.query('UPDATE meme_budget_positions SET next_attempt_at = NULL');
+  // A full batch of older positions, due, on a contract that's no longer configured (an earlier deployment): they
+  // can't keep this one's sale waiting.
+  const bcols = 'account_id, chain, owner, executor, quote, quote_symbol, kind, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until';
+  const { rows: [oldDeploy] } = await db.query(`INSERT INTO meme_budgets (contract, ${bcols}) SELECT $2, ${bcols} FROM meme_budgets WHERE id = $1 RETURNING id`, [pos.budget_id, '0x' + 'e7'.repeat(20)]);
+  await db.query(`INSERT INTO meme_budget_positions (budget_id, account_id, chain, owner, token, venue, quote, cost, amount, opened_at)
+    SELECT $2, account_id, chain, owner, '0x' || lpad(to_hex(n), 40, '0'), venue, quote, cost, amount, opened_at - n * interval '1 minute'
+      FROM meme_budget_positions, generate_series(1, 20) n WHERE id = $1`, [pos.id, oldDeploy.id]);
   assert.equal(await budgets.exits(budgets.config()), 1);
+  await db.query('DELETE FROM meme_budgets WHERE id = $1', [oldDeploy.id]);
   const sellTx = chain.sent.at(-1);
   const [sOwner, sToken, sVenue, sAmount, sMin] = tx.BUDGETS.decodeFunctionData('sell', sellTx.tx.data);
   assert.equal(sOwner.toLowerCase(), owner);

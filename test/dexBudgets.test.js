@@ -528,8 +528,16 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.sellRate.set(COIN, 900n); // 0.0055 WETH back before the fee: above the floor
   await db.query('UPDATE dex_budget_trades SET state = \'landed\'');
   assert.equal(await budgets.copySellSignal('base', FOLLOWED, COIN), 1);
+  // A full batch of older positions, due, on a contract that's no longer configured (an earlier deployment): they
+  // can't keep this one's sale waiting.
+  const bcols = 'account_id, chain, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until';
+  const { rows: [gone] } = await db.query(`INSERT INTO dex_budgets (contract, ${bcols}) SELECT $2, ${bcols} FROM dex_budgets WHERE id = $1 RETURNING id`, [pos.budget_id, '0x' + 'e7'.repeat(20)]);
+  await db.query(`INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, quote, cost, amount, opened_at)
+    SELECT $2, account_id, chain, owner, '0x' || lpad(to_hex(n), 40, '0'), route, quote, cost, amount, opened_at - n * interval '1 minute'
+      FROM dex_budget_positions, generate_series(1, 20) n WHERE id = $1`, [pos.id, gone.id]);
   assert.equal(await budgets.exits(budgets.config()), 1);
-  const sale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+  await db.query('DELETE FROM dex_budgets WHERE id = $1', [gone.id]);
+  const sale =tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
   assert.equal(sale.name, 'sell');
   const [sOwner, sToken, sRoute, sAmount, sMin, sDeadline, sSig] = sale.args;
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
