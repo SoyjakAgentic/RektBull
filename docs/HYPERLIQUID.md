@@ -128,7 +128,7 @@ positions, within the user's automatic-trading limits. Code:
 - **Through automatic trading.** Each order is an automatic order
   (`hl_auto_intents`, `notify_chat` set). It goes through every limit and every
   check above, and its result comes back to the chat.
-- **The fee.** The user decided the trade, so it carries their own 0.01%, not
+- **The fee.** The user decided the trade, so it carries their own 0.025%, not
   the rates on trades RektBull decides.
 - **Regions.** Telegram doesn't say where a user is. So the place recorded on
   their last visit to the Perps page is checked against both region lists
@@ -176,7 +176,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Open copies stay open with their stop-loss, or are closed too if the user
   asks: those closes are the user's decision, so they carry the user's own
-  0.01%. When the automatic-trading approval ends, copying stops.
+  0.025%. When the automatic-trading approval ends, copying stops.
 - **Pausing** "Perps copy trading" (or Perps) in the admin panel stops new
   copies and new follows. A trader's closes are still copied. The automatic
   trading emergency stop stops everything, as above.
@@ -229,7 +229,7 @@ copy trading's (`hl_auto_intents.source = 'agent'`). They carry:
   for, and it earns more only when the trade made money.
 - **Not on trades the user decides.** An order the user queued for the agent
   to send (`source = 'user'`, from the page or the API), and every order the
-  user signs, carry the user's own 0.01%, even when a proposal guided them.
+  user signs, carry the user's own 0.025%, even when a proposal guided them.
   Trailing stops and limit orders the user set are the user's own.
 - **At a profit or a loss:** by Hyperliquid's own unrealized profit and loss
   on the position when the close is sent. A take-profit trigger on a decided
@@ -248,7 +248,7 @@ copy trading's (`hl_auto_intents.source = 'agent'`). They carry:
 - **Points:** decided fills earn their rebate at the rate charged.
 
 **The proposal fee.** An order from a proposal carries RektBull's proposal fee,
-`HL_PROPOSAL_FEE_TENTHS_BPS` (50 = 0.05%), instead of the 0.01% on the user's
+`HL_PROPOSAL_FEE_TENTHS_BPS` (50 = 0.05%), instead of the 0.025% on the user's
 own orders. Hyperliquid sets the builder fee per order, so this needs no
 second builder address.
 - **The approval:** the user's wallet approves the higher rate once, as a
@@ -259,7 +259,7 @@ second builder address.
   every order in it is reduce-only, in that proposal's market. Anything else
   at 0.05% is refused (`wrong_fee`).
 - **Opting out:** the page says the user can place the same order themselves
-  in the order form, at 0.01%.
+  in the order form, at 0.025%.
 
 **Market alerts** (`GET /v1/hyperliquid/alerts`, open to everyone, the "Market
 alerts" card) cover the deep markets only (open interest and 24-hour volume of
@@ -414,8 +414,8 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
 
 ## The fee
 
-This is a Hyperliquid builder code: 0.01% of each fill by default, which is
-what Axiom charges. Orders from a RektBull proposal carry 0.05% instead (see
+This is a Hyperliquid builder code: 0.025% of each fill by default, level
+with Axiom's. Orders from a RektBull proposal carry 0.05% instead (see
 above). It's taken by Hyperliquid on fills only, after the user approves it
 once. See [PAYMENTS.md](PAYMENTS.md#perps-fees-hyperliquid-builder-code).
 
