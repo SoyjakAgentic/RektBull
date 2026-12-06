@@ -1,6 +1,6 @@
 {
   "about": "Slither findings on RektBull's own contracts that were reviewed and accepted, each with the reason. scripts/slither.mjs fails CI on any Medium or High finding not listed here. A finding is matched by its detector, file and function (or variable). Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
-  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes; 2026-11-29 for RektBullMemeBudgets; 2026-12-03 for RektBullDexBudgets",
+  "reviewed": "2026-11-11, Slither 0.11.6; 2026-11-15 after the second AI audit's fixes; 2026-11-29 for RektBullMemeBudgets; 2026-12-03 for RektBullDexBudgets; 2026-12-06 for its 0x route",
   "accepted": [
     {
       "check": "arbitrary-send-erc20", "file": "contracts/RektBullMemeRouter.sol", "where": "RektBullMemeRouter.fill",
@@ -181,6 +181,26 @@
     {
       "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets.unlockCallback",
       "reason": "settle() returns what was paid; the debt is the swap's own delta, paid in full just before it, and the PoolManager itself refuses to end the unlock with a debt left."
+    },
+    {
+      "check": "uninitialized-local", "file": "contracts/RektBullDexBudgets.sol", "where": "v",
+      "reason": "Declared in buy (and v in sell) for both routes but read only on the pool route, which assigns them first: v = _venue(r.venue) and (depth, spotNum, spotDen, squared) = _state(...) in the else branch of `if (viaZeroEx)`; the price-impact check that reads spotNum, spotDen and squared runs only `if (!viaZeroEx)`, and _swap(v, ...) only on the pool route. Through 0x (venue 255) none is read. Solidity zero-initialises locals in any case. Covered by dexBudgets.test.js (every venue) and dexBudgetsZeroEx.test.js (the 0x route)."
+    },
+    {
+      "check": "uninitialized-local", "file": "contracts/RektBullDexBudgets.sol", "where": "spotNum",
+      "reason": "Declared in buy (and v in sell) for both routes but read only on the pool route, which assigns them first: v = _venue(r.venue) and (depth, spotNum, spotDen, squared) = _state(...) in the else branch of `if (viaZeroEx)`; the price-impact check that reads spotNum, spotDen and squared runs only `if (!viaZeroEx)`, and _swap(v, ...) only on the pool route. Through 0x (venue 255) none is read. Solidity zero-initialises locals in any case. Covered by dexBudgets.test.js (every venue) and dexBudgetsZeroEx.test.js (the 0x route)."
+    },
+    {
+      "check": "uninitialized-local", "file": "contracts/RektBullDexBudgets.sol", "where": "spotDen",
+      "reason": "Declared in buy (and v in sell) for both routes but read only on the pool route, which assigns them first: v = _venue(r.venue) and (depth, spotNum, spotDen, squared) = _state(...) in the else branch of `if (viaZeroEx)`; the price-impact check that reads spotNum, spotDen and squared runs only `if (!viaZeroEx)`, and _swap(v, ...) only on the pool route. Through 0x (venue 255) none is read. Solidity zero-initialises locals in any case. Covered by dexBudgets.test.js (every venue) and dexBudgetsZeroEx.test.js (the 0x route)."
+    },
+    {
+      "check": "uninitialized-local", "file": "contracts/RektBullDexBudgets.sol", "where": "squared",
+      "reason": "Declared in buy (and v in sell) for both routes but read only on the pool route, which assigns them first: v = _venue(r.venue) and (depth, spotNum, spotDen, squared) = _state(...) in the else branch of `if (viaZeroEx)`; the price-impact check that reads spotNum, spotDen and squared runs only `if (!viaZeroEx)`, and _swap(v, ...) only on the pool route. Through 0x (venue 255) none is read. Solidity zero-initialises locals in any case. Covered by dexBudgets.test.js (every venue) and dexBudgetsZeroEx.test.js (the 0x route)."
+    },
+    {
+      "check": "unused-return", "file": "contracts/RektBullDexBudgets.sol", "where": "RektBullDexBudgets._swap0x",
+      "reason": "AllowanceHolder.exec returns the Settler's return data, deliberately unused: the Settler reverts when its own minimum out isn't met, and buy and sell never trust a reported amount. They measure the hold's coin balance (a buy) or the contract's quote balance (a sale) before and after, refund what wasn't spent, and require at least the checker-signed least out (BelowMinimum). The approval to AllowanceHolder is exactly the amount lent and is set back to 0 after the call. Covered by dexBudgetsZeroEx.test.js: calldata paying someone else, pulling more than lent, funds left unspent."
     }
   ]
 }
