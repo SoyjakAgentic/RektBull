@@ -1,6 +1,6 @@
 /**
  * RektBull DEX Budgets (contracts/contracts/RektBullDexBudgets.sol): automatic copy buys in ordinary DEX pools, on
- * copies of Ethereum, Arbitrum, Base and BNB Chain (read-only public RPCs; nothing is sent to a real chain), with the
+ * copies of Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (read-only public RPCs; nothing is sent to a real chain), with the
  * deployment parameters the service uses (src/trade/dexBudgetParams.js).
  *
  *   npx hardhat test test/dexBudgets.test.js
@@ -52,7 +52,8 @@ async function fork(name) {
   }
 }
 
-// The pools each chain's test trades in: a coin, a venue (by name), and the fee or tick spacing to try, first found.
+// The pools each chain's test trades in: a coin, a venue (by name), and the fee or tick spacing to try, first found;
+// a venue may name a coin of its own (a third item) when the chain's coin has no pool there.
 const ROUTES = {
   ethereum: { net: 'ethereumMainnetFork', coin: '0x6982508145454ce325ddbe47a25d4ec3d2311933', tries: [ // PEPE
     ['Uniswap v2', [{}]],
@@ -72,6 +73,11 @@ const ROUTES = {
     ['PancakeSwap v2', [{}]],
     ['PancakeSwap v3', [{ fee: 2500 }, { fee: 500 }]],
   ] },
+  robinhood: { net: 'robinhoodMainnetFork', coin: '0xc6911796042b15d7fa4f6cde69e245ddcd3d9c31', tries: [ // VIRTUAL
+    ['Uniswap v2', [{}]],
+    ['Uniswap v3', [{ fee: 3000 }, { fee: 500 }]],
+    ['SushiSwap v3', [{ fee: 3000 }], '0x0bb40d7fbae7f0c69bc5910c601987dce697d85f'], // SUSHI: the deepest coin pool there with WETH
+  ] },
 };
 
 for (const [chain, spec] of Object.entries(ROUTES)) {
@@ -89,11 +95,11 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
       coin = new ethers.Contract(spec.coin, ERC20, ethers.provider);
       await (await weth.deposit({ value: 5n * E18 })).wait();
       await (await weth.approve(budgets.target, ethers.MaxUint256)).wait();
-      for (const [name, options] of spec.tries) {
+      for (const [name, options, own] of spec.tries) {
         const venue = P.venueId(chain, name);
         for (const o of options) {
           const r = { venue, fee: o.fee || 0, tickSpacing: o.tickSpacing || 0, native: false };
-          if ((await budgets.poolOf(spec.coin, weth.target, r)) !== ZERO) { routes.push([name, r]); break; }
+          if ((await budgets.poolOf(own || spec.coin, weth.target, r)) !== ZERO) { routes.push([name, r, own || spec.coin]); break; }
         }
       }
     });
@@ -125,24 +131,25 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
       if (!ethers) return;
       const id = await open();
       const hold = await budgets.holdOf(user.address);
-      for (const [name, r] of routes) {
+      for (const [name, r, token] of routes) {
         const amountIn = E18 / 100n;
         const d = await deadline();
         const feeBefore = await weth.balanceOf(feeWallet.address);
-        const heldBefore = await coin.balanceOf(hold);
-        await (await budgets.connect(executor).buy(id, spec.coin, r, amountIn, 1n, d, await sign(id, spec.coin, r, d, checker, false, amountIn))).wait();
-        const got = (await coin.balanceOf(hold)) - heldBefore;
+        const c = new ethers.Contract(token, ERC20, ethers.provider);
+        const heldBefore = await c.balanceOf(hold);
+        await (await budgets.connect(executor).buy(id, token, r, amountIn, 1n, d, await sign(id, token, r, d, checker, false, amountIn))).wait();
+        const got = (await c.balanceOf(hold)) - heldBefore;
         assert.ok(got > 0n, `${name}: coins in the hold`);
         assert.equal((await weth.balanceOf(feeWallet.address)) - feeBefore, amountIn / 100n, `${name}: 1% fee`);
         // The sale: everything bought, back to the user in WETH, after the fee.
         const userBefore = await weth.balanceOf(user.address);
-        const pos = await budgets.positions(user.address, spec.coin);
-        await failsWith(budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, ...(await (async () => { const d2 = await deadline(); return [d2, await sign(id, spec.coin, r, d2, checker, false, pos.amount)]; })())), /NotChecked/, budgets.interface); // a buy's signature isn't a sale's
-        await failsWith(budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, await deadline(), '0x'), /NotChecked/, budgets.interface);
-        await (await budgets.connect(executor).sell(user.address, spec.coin, r, pos.amount, 1n, ...(await sellSigned(id, spec.coin, r, pos.amount)))).wait();
+        const pos = await budgets.positions(user.address, token);
+        await failsWith(budgets.connect(executor).sell(user.address, token, r, pos.amount, 1n, ...(await (async () => { const d2 = await deadline(); return [d2, await sign(id, token, r, d2, checker, false, pos.amount)]; })())), /NotChecked/, budgets.interface); // a buy's signature isn't a sale's
+        await failsWith(budgets.connect(executor).sell(user.address, token, r, pos.amount, 1n, await deadline(), '0x'), /NotChecked/, budgets.interface);
+        await (await budgets.connect(executor).sell(user.address, token, r, pos.amount, 1n, ...(await sellSigned(id, token, r, pos.amount)))).wait();
         const back = (await weth.balanceOf(user.address)) - userBefore;
         assert.ok(back > amountIn * 9n / 10n, `${name}: most of it back (${back})`);
-        assert.equal((await budgets.positions(user.address, spec.coin)).budgetId, 0n, `${name}: the position closed`);
+        assert.equal((await budgets.positions(user.address, token)).budgetId, 0n, `${name}: the position closed`);
       }
     });
 
@@ -366,5 +373,51 @@ describe('DEX Budgets on a copy of Base: a v4 pool that exists with nothing in i
     const d = BigInt(now + 300);
     const sig = checker.signingKey.sign(await budgets.checkDigest(id, cbBTC, r, false, E18 / 100n, 1n, 0n, d)).serialized;
     await failsWith(budgets.connect(executor).buy(id, cbBTC, r, E18 / 100n, 1n, d, sig), /ThinPool/, budgets.interface);
+  });
+});
+
+// Robinhood Chain's dollar, USDG (6 decimals), as the quote: a buy and a sale in a Uniswap v4 pool with no hook,
+// VIRTUAL/USDG (fee 0.3%, tick spacing 60; most of the chain's v4 pools pair a coin with USDG). The test's USDG comes
+// from the chain's deepest WETH/USDG pool, impersonated on the copy.
+describe('DEX Budgets on a copy of Robinhood Chain: Uniswap v4 with USDG', function () {
+  const USDG_FROM = '0x52e65b17fb6e5ba00ed806f37afcd2daa50271ca'; // Uniswap v3 WETH/USDG
+  const VIRTUAL = '0xc6911796042b15d7fa4f6cde69e245ddcd3d9c31';
+  const U = 10n ** 6n;
+  it('buys with USDG, the coins to the hold and the fee in USDG; sells back to the user in USDG', async function () {
+    const ethers = await fork('robinhoodMainnetFork');
+    if (!ethers) return;
+    const [, user, executor, feeWallet] = await ethers.getSigners();
+    const checker = ethers.Wallet.createRandom();
+    const budgets = await ethers.deployContract('RektBullDexBudgets', [P.constructorConfig('robinhood', feeWallet.address)]);
+    const usdg = new ethers.Contract(P.PARAMS.robinhood.stableQuotes[0], ERC20, user);
+    await ethers.provider.send('hardhat_impersonateAccount', [USDG_FROM]);
+    await ethers.provider.send('hardhat_setBalance', [USDG_FROM, '0x' + E18.toString(16)]);
+    await (await usdg.connect(await ethers.getSigner(USDG_FROM)).transfer(user.address, 1_000n * U)).wait();
+    await (await usdg.approve(budgets.target, ethers.MaxUint256)).wait();
+    const now = (await ethers.provider.getBlock('latest')).timestamp;
+    await (await budgets.connect(user).openBudget({
+      executor: executor.address, checker: checker.address, quote: usdg.target, perTradeMax: 100n * U, periodMax: 500n * U,
+      periodSecs: DAY, maxBuys: 10, totalMax: 1_000n * U, maxMcap: 10n ** 30n, minLiquidity: 100n * U, maxImpactBps: 300,
+      validUntil: now + 7 * DAY, maxLossBps: 10_000,
+    })).wait();
+    const id = await budgets.budgetCount();
+    const r = { venue: P.venueId('robinhood', 'Uniswap v4'), fee: 3000, tickSpacing: 60, native: false };
+    assert.equal((await budgets.poolOf(VIRTUAL, usdg.target, r)).toLowerCase(), P.PARAMS.robinhood.venues.at(-1).factory, 'the pool is initialised');
+    const amount = 10n * U;
+    const userBefore = await usdg.balanceOf(user.address);
+    let d = BigInt(now + 300);
+    await failsWith(budgets.connect(executor).buy(id, VIRTUAL, { ...r, fee: 500, tickSpacing: 10 }, amount, 1n, d,
+      checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, false, amount, 1n, 0n, d)).serialized), /NotChecked/, budgets.interface);
+    await (await budgets.connect(executor).buy(id, VIRTUAL, r, amount, 1n, d, checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, false, amount, 1n, 0n, d)).serialized)).wait();
+    const got = await new ethers.Contract(VIRTUAL, ERC20, ethers.provider).balanceOf(await budgets.holdOf(user.address));
+    assert.ok(got > 0n, 'coins in the hold');
+    assert.equal(await usdg.balanceOf(feeWallet.address), amount / 100n, '1% fee, in USDG');
+    assert.equal(await usdg.balanceOf(budgets.target), 0n, 'no USDG left in the contract');
+    d = BigInt((await ethers.provider.getBlock('latest')).timestamp + 300);
+    await (await budgets.connect(executor).sell(user.address, VIRTUAL, r, got, 1n, d,
+      checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, true, got, 1n, (await budgets.positions(user.address, VIRTUAL)).amount, d)).serialized)).wait();
+    const back = (await usdg.balanceOf(user.address)) - (userBefore - amount);
+    assert.ok(back > amount * 9n / 10n, `most of it back in USDG (${back})`);
+    assert.equal((await budgets.positions(user.address, VIRTUAL)).budgetId, 0n, 'the position closed');
   });
 });

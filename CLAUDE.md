@@ -142,10 +142,11 @@
   four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
   say so.
   **The same exception on DEX pools, approved by the owner (3 December 2026)**: the `RektBullDexBudgets` contract
-  (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain, enforces
+  (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain (and Robinhood
+  Chain, approved by the owner 6 December 2026, only on venues whose code matches one already listed), enforces
   the same limits onchain (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling
   on what was paid, the coins only to the user's hold, exits only to the user and never below cost less `maxLossBps`),
-  in the wrapped native coin, USDC or USDT. It buys only in a pool a DEX factory fixed at deployment records for the
+  in the wrapped native coin, USDC or USDT (USDG on Robinhood Chain). It buys only in a pool a DEX factory fixed at deployment records for the
   coin (Uniswap v2/v3, SushiSwap v2, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; Uniswap v4
   pools with no hook), with at least the budget's pool depth and at most its price impact, and every buy and
   every sale needs the budget's checker's signature of that exact trade (budget, coin, pool, side, amount and least out), once, minutes before: RektBull's

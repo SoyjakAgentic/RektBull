@@ -1,4 +1,4 @@
-/* Copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
+/* Copy budgets in DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
  * "Copy buys on any venue"): a budget the user's wallet opens in RektBull's DEX Budgets contract, automatic copies of the
  * wallets they follow, the copy settings and exits. The wallet sends every opening, cancel and withdrawal; this page
  * never sees a key. */
@@ -9,7 +9,7 @@
   const $ = id => document.getElementById(id);
   if (!$('dex-budgets')) return;
   let d = null;
-  const QUOTES = { ethereum: ['WETH', 'USDC', 'USDT'], arbitrum: ['WETH', 'USDC', 'USDT'], base: ['WETH', 'USDC'], bsc: ['WBNB', 'USDT', 'USDC'] };
+  const QUOTES = { ethereum: ['WETH', 'USDC', 'USDT'], arbitrum: ['WETH', 'USDC', 'USDT'], base: ['WETH', 'USDC'], bsc: ['WBNB', 'USDT', 'USDC'], robinhood: ['WETH', 'USDG'] };
   const val = id => ($(id).value === '' ? null : Number($(id).value));
   const usd = n => (d?.quote_usd ? ` (about $${Math.round(n * d.quote_usd).toLocaleString('en-US')})` : '');
   const msg = (m, k) => say('db-msg', m, k);

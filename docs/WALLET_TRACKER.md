@@ -205,7 +205,7 @@ sales included, aren't read.
 
 **Automatic copies only of fresh buys:** whatever the read, a buy starts an
 automatic copy (a copy budget's: Meme Budgets on BNB Chain and Base, DEX Budgets
-on Ethereum, Arbitrum, Base and BNB Chain) only if
+on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain) only if
 its own block is at most two minutes old by that block's time. The newest
 block's number isn't enough (a node can give one that's minutes old), and
 neither is how far behind the read was (a read 50 blocks behind or less isn't
@@ -670,7 +670,8 @@ On Solana's DEX pools and launchpads (built 3 December 2026): a followed wallet'
 a LaunchLab or Meteora curve) is copied too, by reusing that wallet's own swap with the budget's accounts, and each
 trade is checked and signed by RektBull's checks service. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".
 
-On Ethereum, Arbitrum, Base and BNB Chain (built 3 December 2026): a followed wallet's buy in an ordinary DEX pool
+On Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (built 3 December 2026; Robinhood Chain 6 December): a
+followed wallet's buy in an ordinary DEX pool
 (Uniswap, SushiSwap, PancakeSwap, Camelot, Aerodrome) is copied with a copy budget in RektBull's DEX Budgets contract,
 in the same pool where the contract has it. A copy is refused when it would pay more than the budget's limit over that
 wallet's price. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".

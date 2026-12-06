@@ -8,11 +8,12 @@ const BASE_MAINNET_RPC = process.env.BASE_MAINNET_RPC_URL || 'https://mainnet.ba
 const FRAME_RPC = process.env.FRAME_RPC_URL || 'http://127.0.0.1:1248';
 const ETHEREUM_RPC = process.env.ETHEREUM_RPC_URL || 'https://ethereum-rpc.publicnode.com';
 const ARBITRUM_RPC = process.env.ARBITRUM_RPC_URL || 'https://arb1.arbitrum.io/rpc';
+const ROBINHOOD_RPC = process.env.ROBINHOOD_RPC_URL || 'https://rpc.mainnet.chain.robinhood.com';
 // Copies of mainnet send each transaction with 30% more gas than its estimate, as the trade service does
 // (src/trade/dexBudgets.js and the others). An exact estimate can fall short on a live pool, which may record a
 // price observation in the block the transaction is mined in but not in the one it was estimated in.
 const FORK_GAS = { gasMultiplier: 1.3 };
-// Each chain the Trade Router is deployed on: a local copy (rehearsals and tests), the
+// Each chain a contract is deployed on (the Trade Router; DEX Budgets on Robinhood Chain): a local copy (rehearsals and tests), the
 // hardware wallet through Frame (the deployment), and read-only (verification).
 const routerChain = (name, chainId, url) => ({
   [`${name}MainnetFork`]: { type: 'edr-simulated', chainType: 'l1', hardfork: 'prague', chainId, forking: { url }, ...FORK_GAS },
@@ -57,6 +58,7 @@ export default defineConfig({
     },
     ...routerChain('ethereum', 1, ETHEREUM_RPC),
     ...routerChain('arbitrum', 42161, ARBITRUM_RPC),
+    ...routerChain('robinhood', 4663, ROBINHOOD_RPC),
     baseSepolia: {
       type: 'http',
       url: BASE_SEPOLIA_RPC,
