@@ -244,8 +244,13 @@ copy service from before `not_after` (migration 073) may take signals and ignore
 from when the signal was written, checked when it's taken; a signal is written
 up to two minutes after the buy, so for those minutes a copy can start about
 seven minutes after the copied buy, or later after that service's own checks.)
-A buy that every private relay refuses (or leaves unanswered) is sent publicly
-only while its deadline still holds; past it, it's marked failed and not sent.
+A buy that every private relay plainly refuses (an error answer or an HTTP 4xx)
+is sent publicly only while its deadline still holds; past it, it's marked failed
+and not sent, unless the confirmation worker has already sent it publicly. A relay
+that times out, drops the connection or answers with a 5xx may hold the buy all
+the same, so then it's sent publicly as before, even past its deadline (still
+within its least out), and stays tracked: marking it failed would free its nonce
+for another trade while it could still land.
 A buy sent in time can still land later (a private send then sent publicly, or
 a slow block), and so can a buy whose worker stopped between recording it and
 sending it, when private relays are set up: the confirmation worker sends every

@@ -301,12 +301,34 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     const t = (await db.query(`SELECT state, error FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
     assert.equal(t.state, 'failed');
     assert.match(t.error, /every private relay refused it, and its deadline had passed/);
+    await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // A relay that times out may hold it: past its deadline all the same, it's sent as before and stays tracked (its
+    // nonce kept), not marked failed.
+    const last = async () => (await db.query(`SELECT id, state, error FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); });
+    const sentBeforeTimeout = chain.sent.length;
+    const r2 = await budgets.fireCopy(await signal('0x' + 'b7'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r2)}`);
+    assert.ok(!r2.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r2)}`);
+    assert.equal(chain.sent.length, sentBeforeTimeout + 1, 'sent publicly, as before');
+    assert.equal((await last()).state, 'sent', 'still tracked');
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // confirmTrades sends it publicly while the relays are still refusing it: it stays sent.
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = (SELECT max(id) FROM dex_budget_trades)`); await untilPast(relayAt); return { error: { message: 'refused' } }; });
+    const r3 = await budgets.fireCopy(await signal('0x' + 'b8'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r3)}`);
+    assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
+    assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });
   }
   // (The position as it was, for what follows.)
-  await db.query(`DELETE FROM dex_budget_positions WHERE id = $1`, [pos.id]);
+  await db.query(`DELETE FROM dex_budget_trades WHERE error = 'test: out of the way'`);
+  await db.query(`DELETE FROM dex_budget_positions WHERE id = $1 OR (chain = $2 AND owner = $3 AND token = $4)`, [pos.id, posBeforeRelay.chain, posBeforeRelay.owner, posBeforeRelay.token]);
   await db.query(`INSERT INTO dex_budget_positions SELECT * FROM json_populate_record(NULL::dex_budget_positions, $1)`, [JSON.stringify(posBeforeRelay)]);
 
   // The wallet it copies sells while a copy of its earlier buy is prepared: the sale reaches the position, and the

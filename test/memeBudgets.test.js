@@ -273,7 +273,8 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   env.memePrivateSend = { bsc: ['https://relay.example'] };
   privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); return { error: { message: 'refused' } }; });
   // (A nonce of its own: with relays the nonce is the chain's pending count, which this stand-in keeps at 0.)
-  budgets._setProvider(name => { const p = plainProvider(name), q = Object.create(p); q.getTransactionCount = async () => 100_000; return q; });
+  let pending = 100_000;
+  budgets._setProvider(name => { const p = plainProvider(name), q = Object.create(p); q.getTransactionCount = async () => pending; return q; });
   try {
     const sentBeforeRelay = chain.sent.length;
     relayAt = soon();
@@ -284,6 +285,29 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     const t = (await db.query(`SELECT state, error FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
     assert.equal(t.state, 'failed');
     assert.match(t.error, /every private relay refused it, and its deadline had passed/);
+    await db.query(`UPDATE meme_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
+    // A relay that times out may hold it: past its deadline all the same, it's sent as before and stays tracked (its
+    // nonce kept), not marked failed.
+    pending++;
+    const last = async () => (await db.query(`SELECT id, state, error FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); });
+    const sentBeforeTimeout = chain.sent.length;
+    const r2 = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b7'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r2)}`);
+    assert.ok(!r2.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r2)}`);
+    assert.equal(chain.sent.length, sentBeforeTimeout + 1, 'sent publicly, as before');
+    assert.equal((await last()).state, 'sent', 'still tracked');
+    await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
+    // confirmTrades sends it publicly while the relays are still refusing it: it stays sent.
+    pending++;
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE meme_budget_trades SET public_at = now() WHERE id = (SELECT max(id) FROM meme_budget_trades)`); await untilPast(relayAt); return { error: { message: 'refused' } }; });
+    const r3 = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'b8'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r3)}`);
+    assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
+    assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
+    await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });

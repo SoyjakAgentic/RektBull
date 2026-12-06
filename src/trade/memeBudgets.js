@@ -317,10 +317,13 @@ async function send(chain, contract, exec, data, record) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE meme_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
     // Every relay refused it (or didn't answer): sent publicly, its first send that can land, only while a copy's
-    // deadline still holds. Past it, not sent: marked failed (its nonce is free again: nextNonce counts only trades still
-    // sent, and none was signed after it under the lock) and its position read back from the chain.
-    if (await pastDeadline(record.notAfter)) {
-      await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, 'not sent: every private relay refused it, and its deadline had passed']);
+    // deadline still holds. Past it, and only if every relay plainly refused it (one that timed out may hold it, so
+    // then it's sent as before, a late buy still within its least out, and stays tracked with its nonce): not sent,
+    // marked failed (its nonce is free again: nextNonce counts only trades still sent, and none was signed after it
+    // under the lock) and its position read back from the chain. Not if confirmTrades has already sent it publicly.
+    if (!sent.unsure && await pastDeadline(record.notAfter)) {
+      const marked = await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL`, [hash, 'not sent: every private relay refused it, and its deadline had passed']);
+      if (!marked.rowCount) return hash;
       if (positionId) await syncPosition(positionId).catch(err => logger.warn('meme budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
       return null;
     }
@@ -685,7 +688,8 @@ async function confirmTrades() {
     if (!receipt) {
       const age = Date.now() - new Date(t.created_at).getTime();
       if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
-        await db.query('UPDATE meme_budget_trades SET public_at = now() WHERE id = $1', [t.id]);
+        // Claimed only while still sent and not yet broadcast: a buy its sender has just marked not sent isn't.
+        if (!(await db.query(`UPDATE meme_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
           if (!/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
