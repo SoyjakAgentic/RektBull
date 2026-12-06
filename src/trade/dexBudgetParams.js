@@ -26,6 +26,12 @@ const UNI_V3 = '0x1f98431c8ad98523631ae4a59f267346ea31f984'; // Ethereum and Arb
 const PCS_V3 = '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'; // the same on every chain
 const bases = chain => TRADE_CHAINS[chain].bases;
 
+// 0x (the contract's venue ZEROEX, 255): only for a coin no venue below has. AllowanceHolder (Cancun chains; the same
+// code at the same address on all five, read 6 December 2026) and the Settler registry (0x's Deployer), whose
+// ownerOf(2) names the Settler an AllowanceHolder call reaches. Both are fixed in the contract; Settler is read from the
+// registry at each trade, as 0x asks integrators to (never a Settler address written down).
+const ZEROEX = { venue: 255, allowanceHolder: '0x0000000000001ff3684f28c67538d4d072c22734', registry: '0x00000000000004533fe15556b1e086bb1a72ceae', settlerFeature: 2 };
+
 // A venue's id in the contract is its place in the list, from 1.
 const PARAMS = {
   ethereum: {
@@ -113,7 +119,8 @@ const constructorConfig = (chain, feeWallet) => {
   return {
     feeWallet, feeBps: FEE_BPS, wrapped: p.wrapped, stableQuotes: p.stableQuotes,
     venues: p.venues.map(({ lookup, swapKind, feeBps, factory }) => ({ lookup, swapKind, feeBps, factory })),
+    zeroExAllowanceHolder: ZEROEX.allowanceHolder, zeroExRegistry: ZEROEX.registry,
   };
 };
 
-module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, venueId, constructorConfig };
+module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, ZEROEX, venueId, constructorConfig };

@@ -7,7 +7,7 @@
  */
 const { ethers } = require('ethers');
 const meme = require('./memeBudgetTx');
-const { PARAMS, LOOKUP } = require('./dexBudgetParams');
+const { PARAMS, LOOKUP, ZEROEX } = require('./dexBudgetParams');
 
 const ROUTE = '(uint8 venue, uint24 fee, int24 tickSpacing, bool native)';
 const BUDGETS = new ethers.Interface([
@@ -15,14 +15,14 @@ const BUDGETS = new ethers.Interface([
   'function cancelBudget(uint256 id)',
   'function withdraw(address token)',
   'function endPosition(address token)',
-  `function buy(uint256 id, address token, ${ROUTE} r, uint256 amountIn, uint256 minOut, uint64 deadline, bytes checkerSig) returns (uint256 delivered)`,
-  `function sell(address owner, address token, ${ROUTE} r, uint256 amount, uint256 minOut, uint64 deadline, bytes checkerSig) returns (uint256 delivered)`,
+  `function buy(uint256 id, address token, ${ROUTE} r, uint256 amountIn, uint256 minOut, uint64 deadline, bytes checkerSig, bytes swapData) returns (uint256 delivered)`,
+  `function sell(address owner, address token, ${ROUTE} r, uint256 amount, uint256 minOut, uint64 deadline, bytes checkerSig, bytes swapData) returns (uint256 delivered)`,
   'function budgets(uint256 id) view returns (address owner, uint64 validUntil, uint16 maxLossBps, uint16 maxImpactBps, uint8 maxBuys, address executor, uint32 periodSecs, address checker, address quote, uint128 perTradeMax, uint128 periodMax, uint128 totalMax, uint128 totalUsed, uint128 minLiquidity, uint256 maxMcap)',
   'function positions(address owner, address token) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
   'function recentOf(uint256 id) view returns ((uint64 at, uint192 amount)[32])',
   'function holdOf(address owner) view returns (address)',
   `function poolOf(address token, address quote, ${ROUTE} r) view returns (address)`,
-  `function checkDigest(uint256 id, address token, ${ROUTE} r, bool sell, uint256 amount, uint256 minOut, uint256 seq, uint64 deadline) view returns (bytes32)`,
+  `function checkDigest(uint256 id, address token, ${ROUTE} r, bool sell, uint256 amount, uint256 minOut, uint256 seq, uint64 deadline, bytes32 data) view returns (bytes32)`,
   'function checkUsed(bytes32 digest) view returns (bool)',
   'function venueOf(uint8 id) view returns ((uint8 lookup, uint8 swapKind, uint16 feeBps, address factory))',
   'function venueCount() view returns (uint256)',
@@ -56,8 +56,9 @@ const cancelCall = (contract, id) => call(contract, BUDGETS.encodeFunctionData('
 const withdrawCall = (contract, token) => call(contract, BUDGETS.encodeFunctionData('withdraw', [token]), 'Withdraw the coins to your wallet');
 
 /** The executor's calls, each carrying the checker's signature and its deadline. */
-const buyData = (id, token, route, amountIn, minOut, deadline, sig) => BUDGETS.encodeFunctionData('buy', [id, token, tuple(route), amountIn, minOut, deadline, sig]);
-const sellData = (owner, token, route, amount, minOut, deadline, sig) => BUDGETS.encodeFunctionData('sell', [owner, token, tuple(route), amount, minOut, deadline, sig]);
+// `swapData`: a trade through 0x (venue ZEROEX), its Settler calldata, signed by the checker; a pool trade, none.
+const buyData = (id, token, route, amountIn, minOut, deadline, sig, swapData = '0x') => BUDGETS.encodeFunctionData('buy', [id, token, tuple(route), amountIn, minOut, deadline, sig, swapData]);
+const sellData = (owner, token, route, amount, minOut, deadline, sig, swapData = '0x') => BUDGETS.encodeFunctionData('sell', [owner, token, tuple(route), amount, minOut, deadline, sig, swapData]);
 
 function budgetError(data) {
   const hex = typeof data === 'string' ? data.match(/0x[0-9a-fA-F]{8,}/)?.[0] : null;
@@ -166,6 +167,7 @@ async function findV4Route(chain, token, quote, id, fee) {
 }
 
 const venueName = (chain, route) => {
+  if (Number(route.venue) === ZEROEX.venue) return '0x';
   const v = PARAMS[chain]?.venues[Number(route.venue) - 1];
   if (!v) return 'an unknown venue';
   const tier = v.lookup === LOOKUP.getPoolFee || v.lookup === LOOKUP.v4 ? ` ${(Number(route.fee) / 10_000).toString()}%` : v.lookup === LOOKUP.getPoolTick ? ` (tick spacing ${route.tickSpacing})` : '';

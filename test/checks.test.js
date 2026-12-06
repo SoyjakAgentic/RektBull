@@ -271,3 +271,92 @@ test('the checks service\'s own EVM price: DexScreener\'s price of the coin agai
   dexs.pairs = async () => ({});
   await assert.rejects(fair({ side: 'buy', quote: usdc, amount: 1n, coin: ethers.Wallet.createRandom().address.toLowerCase() }), /DexScreener has no price/);
 });
+
+test('through 0x: the checks service reads the calldata itself (who it pays, what it buys), checks the depth and the price impact, and signs the calldata\'s hash', async t => {
+  const saved = { ...env };
+  t.after(() => { Object.assign(env, saved); keys._reset(); });
+  const zx = require('../src/trade/dexBudgetZeroEx');
+  const contract = ethers.Wallet.createRandom().address.toLowerCase();
+  const checker = new ethers.Wallet('0x' + '11'.repeat(32));
+  Object.assign(env, { dexBudgets: { base: contract }, devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', dexBudgetsChecker: checker.address.toLowerCase(),
+    nodeEnv: 'test', databaseUrl: '', memeBudgetsExecutor: '', memeOrdersExecutor: '', sessionKeyAddress: '', checksTtlSeconds: 120, checksMaxPriceGapBps: 2000 });
+  keys._reset();
+  const iface = new ethers.Interface(service.DEX_BUDGETS_ABI);
+  const token = ethers.Wallet.createRandom().address.toLowerCase(); const owner = ethers.Wallet.createRandom().address; const weth = '0x4200000000000000000000000000000000000006';
+  const hold = ethers.Wallet.createRandom().address.toLowerCase();
+  const asked = [];
+  const provider = {
+    call: async tx => {
+      const p = iface.parseTransaction({ data: tx.data });
+      asked.push(p.name);
+      // maxImpactBps 300 (3%), minLiquidity 2 WETH.
+      if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 2n * 10n ** 18n, 1]);
+      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 1, 5n]);
+      if (p.name === 'holdOf') { assert.equal(p.args[0], owner, 'the budget owner\'s hold'); return iface.encodeFunctionResult('holdOf', [hold]); }
+      throw new Error(`unexpected ${p.name}`);
+    },
+  };
+  const params = require('../src/trade/dexBudgetParams').PARAMS;
+  const chainId = params.base.chainId;
+  params.base.chainId = 84532;
+  t.after(() => { params.base.chainId = chainId; });
+  const depth = { ok: true, haveUsd: 9000, wantUsd: 7000 };
+  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => ({ passed: true, checks: [] }), fairOut: async () => 100n, depthOf: async () => depth };
+  const settlerCall = (recipient, buyToken) => zx.SETTLER.encodeFunctionData('execute', [[recipient, buyToken, 1n], ['0x1234'], ethers.ZeroHash]);
+  const buyData = settlerCall(hold, token);
+  const route = { venue: 255, fee: 0, tickSpacing: 0, native: false };
+  const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '50', minOut: '97', swapData: buyData };
+  const r = await service.checkEvm(BUY, deps);
+  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120, swapData: buyData });
+  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the check names the calldata\'s hash');
+  assert.notEqual(digest, service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120 }), 'and so is good for no other calldata');
+  assert.ok(!asked.includes('poolOf'), 'no listed pool is looked for');
+  assert.deepEqual(r.checks.map(c => c.check), ['budget', 'route', 'depth', 'price']);
+  // The calldata must pay the coins to the owner's hold, and buy this coin.
+  const other = ethers.Wallet.createRandom().address;
+  await assert.rejects(service.checkEvm({ ...BUY, swapData: settlerCall(other, token) }, deps), /The 0x calldata was refused: the 0x calldata pays/);
+  await assert.rejects(service.checkEvm({ ...BUY, swapData: settlerCall(hold, weth) }, deps), /The 0x calldata was refused: the 0x calldata buys/);
+  await assert.rejects(service.checkEvm({ ...BUY, swapData: '0xdeadbeef' }, deps), /isn't a Settler execute call/);
+  await assert.rejects(service.checkEvm({ ...BUY, swapData: undefined }, deps), /needs its Settler calldata/);
+  await assert.rejects(service.checkEvm({ ...BUY, route: { venue: 2, fee: 3000, tickSpacing: 0, native: false } }, deps), /only a trade through 0x carries calldata/);
+  // The price impact is the budget's (3%), tighter than the usual gap (20%): 96 is more than 3% under 100.
+  await assert.rejects(service.checkEvm({ ...BUY, minOut: '96' }, deps), /more than 3% under DexScreener's price for the same trade \(96 against 100\): over the budget's price impact through 0x/);
+  // The depth: under the budget's, refused; unreadable, refused.
+  depth.ok = false; depth.haveUsd = 1000;
+  await assert.rejects(service.checkEvm(BUY, deps), /about \$1000 on the quote side, under the budget's depth of \$7000/);
+  depth.ok = true;
+  deps.depthOf = async () => { throw new Error('DexScreener has no liquidity for the coin'); };
+  await assert.rejects(service.checkEvm(BUY, deps), /liquidity couldn't be checked: DexScreener has no liquidity/);
+  deps.depthOf = async () => depth;
+  // A simulation still reads the calldata (but needs no price or depth).
+  await assert.rejects(service.checkEvm({ ...BUY, minOut: undefined, simulate: true, swapData: settlerCall(other, token) }, deps), /pays/);
+  await service.checkEvm({ ...BUY, minOut: undefined, simulate: true }, deps);
+  // A sale: the proceeds in the quote asset, to the contract (which pays the owner after the fee); the usual gap only.
+  const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '81', swapData: settlerCall(contract, weth) };
+  const s = await service.checkEvm(SELL, deps);
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, amount: 5n, minOut: 81n, seq: 5n, deadline: 1_800_000_120, swapData: SELL.swapData }), s.signature), checker.address);
+  await assert.rejects(service.checkEvm({ ...SELL, swapData: settlerCall(owner, weth) }, deps), /pays/, 'not straight to the owner: the contract takes its fee first');
+  await assert.rejects(service.checkEvm({ ...SELL, minOut: '79' }, deps), /more than 20% under/);
+});
+
+test('through 0x, the depth: DexScreener\'s liquidity for the coin (the quote side, half of it) against the budget\'s, at the quote asset\'s price', async t => {
+  const dexs = require('../src/providers/dexscreener');
+  const prices = require('../src/providers/prices');
+  const orig = { pairs: dexs.pairs, usd: prices.usdPrice };
+  t.after(() => { dexs.pairs = orig.pairs; prices.usdPrice = orig.usd; });
+  const params = require('../src/trade/dexBudgetParams').PARAMS.base;
+  const usdc = params.stableQuotes[0].toLowerCase();
+  const dec = new ethers.Interface(['function decimals() view returns (uint8)']);
+  const provider = { call: async x => dec.encodeFunctionResult('decimals', [x.to.toLowerCase() === usdc ? 6 : 18]) };
+  prices.usdPrice = async () => 3000;
+  const coin = ethers.Wallet.createRandom().address.toLowerCase();
+  dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: 1, liquidity_usd: 20_000 }]));
+  const depth = a => service.zeroExDepth({ chain: 'base', params, provider, coin, ...a });
+  // 2 WETH at $3,000 is $6,000; $10,000 on the quote side.
+  assert.deepEqual(await depth({ quote: params.wrapped, minLiquidity: 2n * 10n ** 18n }), { ok: true, haveUsd: 10_000, wantUsd: 6000 });
+  assert.equal((await depth({ quote: params.wrapped, minLiquidity: 4n * 10n ** 18n })).ok, false);
+  assert.deepEqual(await depth({ quote: usdc, minLiquidity: 10_001n * 10n ** 6n }), { ok: false, haveUsd: 10_000, wantUsd: 10_001 });
+  const lonely = ethers.Wallet.createRandom().address.toLowerCase();
+  dexs.pairs = async () => ({});
+  await assert.rejects(service.zeroExDepth({ chain: 'base', params, provider, coin: lonely, quote: usdc, minLiquidity: 1n }), /DexScreener has no liquidity/);
+});

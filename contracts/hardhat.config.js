@@ -24,8 +24,11 @@ const routerChain = (name, chainId, url) => ({
 export default defineConfig({
   plugins: [hardhatEthers, hardhatNodeTestRunner],
   solidity: {
-    version: '0.8.24',
-    settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' },
+    compilers: [{ version: '0.8.24', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } }],
+    // DEX Budgets is optimized for size: at 200 runs it is over the 24,576-byte limit on contract code.
+    overrides: {
+      'contracts/RektBullDexBudgets.sol': { version: '0.8.24', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
+    },
   },
   networks: {
     // Tests run on a copy of Base Sepolia, against MetaMask's real deployed contracts.

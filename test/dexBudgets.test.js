@@ -11,6 +11,8 @@
  *   - a copy that would pay far over the wallet's price, a budget naming another checker (the checks service
  *     refuses it), a coin with no pool in the budget's quote: nothing sent;
  *   - the wallet selling: the copy sold in the same pool, with the checks service's signature of that sale;
+ *   - a coin no venue the contract has holds a pool of: bought and sold through 0x once a 0x API key is set, the
+ *     coins to the user's hold and the proceeds to the contract, with the checks service's signature of the calldata;
  *   - the copy settings changed without a signature; cancelling and withdrawing.
  */
 const test = require('node:test');
@@ -114,6 +116,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   Object.assign(env, {
     dexBudgetsEnabled: true, dexBudgets: { base: CONTRACT }, memeBudgetsExecutor: executor, dexBudgetsChecker: checker.address.toLowerCase(), memePrivateSend: {},
     devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', serviceRole: 'all', checksServiceUrl: '', checksTtlSeconds: 120, sniperSlippageBps: 1500, memeOrdersExecutor: '', sessionKeyAddress: '',
+    zeroExApiKey: '', checksMaxPriceGapBps: 2000,
   });
   const keys = require('../src/checks/keys');
   const service = require('../src/checks/service');
@@ -188,6 +191,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match(prep.disclosure.dex, /Someone with both of RektBull's keys .* could spend your budget, within its limits, in pools they set up.*The most you can lose is still your budget\./);
   assert.match(prep.disclosure.checks_rule, /at most 10% over what that wallet paid.*RektBull's service, not the contract/);
   assert.match(prep.disclosure.contract, /a second key's signature \(RektBull's checks service\) on every buy and sale/);
+  assert.match(prep.disclosure.zero_ex, /through 0x instead.*checked by RektBull's checks service, from DexScreener's prices, not by the contract\. Your limits, the ceiling and the floor are still the contract's/);
   // Opened: its receipt's BudgetOpened, which must be the budget prepared.
   const openHash = '0x' + '1'.repeat(64);
   const opened = [7n, owner, executor, checker.address, WETH, p.perTradeMax, p.periodMax, p.periodSecs, p.maxBuys, p.totalMax, p.maxMcap, p.minLiquidity, p.maxImpactBps, p.validUntil, p.maxLossBps];
@@ -545,6 +549,82 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
   assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
+
+  // ── 4b. A coin no venue the contract has holds a pool of: through 0x once a 0x API key is set (above, with none, no
+  // pool to buy in). One quote for exactly what the contract trades, checked by the trade service and again by the
+  // checks service, which signs the calldata's hash; the coins to the user's hold, a sale's proceeds to the contract ──
+  {
+    const zeroex = require('../src/trade/zeroex');
+    const zxm = require('../src/trade/dexBudgetZeroEx');
+    const hold = chain.holdOf(owner);
+    const asked = [];
+    let payTo = null; // a quote paying someone else
+    let quotedSettler = null; // a quote for another Settler than the registry's now
+    const realTransport = zeroex.setTransport(async (_path, q) => {
+      asked.push(q);
+      const settler = quotedSettler || chain.settler;
+      const data = zxm.SETTLER.encodeFunctionData('execute', [[payTo || q.recipient || q.taker, q.buyToken, 1n], ['0x'], ethers.ZeroHash]);
+      return { liquidityAvailable: true, buyAmount: '1000', minBuyAmount: '900', transaction: { to: params.ZEROEX.allowanceHolder, data: zxm.AH.encodeFunctionData('exec', [settler, q.sellToken, q.sellAmount, settler, data]), value: '0' } };
+    });
+    const realPairs = dexs.pairs;
+    dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: coinUsd, liquidity_usd: 1_000_000 }]));
+    try {
+      chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: checker.address, quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+      chain.buyRate.set(LONELY, 1000n);
+      Object.assign(env, { zeroExApiKey: 'stand-in' });
+      // 0x quoting another Settler than its registry names now (it's moving to a new one), or paying someone else: not bought.
+      const sentBefore0x = chain.sent.length;
+      quotedSettler = '0x' + '5f'.repeat(20);
+      const zs0 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zs0)).results[0].skipped, /0x couldn't route it: 0x quoted another Settler than its registry names now/);
+      quotedSettler = null;
+      payTo = FOLLOWED;
+      const zs1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd2'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zs1)).results[0].skipped, /0x couldn't route it: the 0x calldata pays/);
+      assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
+      payTo = null;
+      // Bought through 0x.
+      const zs = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd3'.repeat(32), usd: 300, amount_whole: 100 });
+      const zr = await budgets.fireCopy(zs);
+      assert.equal(zr.sent, 1, JSON.stringify(zr));
+      const zb = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+      const [, zToken, zRoute, zAmount, zMin, zDeadline, zSig, zData] = zb.args;
+      assert.deepEqual([zb.name, zToken.toLowerCase(), Number(zRoute.venue)], ['buy', LONELY, 255]);
+      assert.deepEqual(zxm.readSettlerCall(zData), { recipient: hold, buyToken: LONELY, minAmountOut: 1n, actions: 1 }, 'the coins to the owner\'s hold');
+      assert.deepEqual([asked.at(-1).taker, asked.at(-1).recipient, asked.at(-1).sellAmount, asked.at(-1).slippageBps], [CONTRACT, hold, String(zAmount - zAmount / 100n), 250], 'a quote for what the contract trades, less the fee');
+      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: false, amount: zAmount, minOut: zMin, seq: 0n, deadline: zDeadline, swapData: zData }), zSig).toLowerCase(), checker.address.toLowerCase(), 'the checks service signed this calldata');
+      const zDelivered = (zAmount - zAmount / 100n) * 1000n;
+      assert.equal(zMin, zDelivered * 9750n / 10000n, 'its slippage half the budget\'s 5% price impact');
+      const { rows: [zSig2] } = await db.query(`SELECT checks, pool FROM check_decisions WHERE coin = $1 AND min_out IS NOT NULL ORDER BY id DESC LIMIT 1`, [LONELY]);
+      assert.deepEqual(zSig2.checks.filter(x => ['route', 'depth', 'price'].includes(x.check)).map(x => x.check), ['route', 'depth', 'price']);
+      const { rows: [zsg] } = await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [zs]);
+      assert.match(zsg.checks.find(x => x.check === 'pool').detail, /^0x: no venue the contract has holds a pool of it, so through 0x/);
+      const { rows: [zpos] } = await db.query('SELECT id, route, pool FROM dex_budget_positions WHERE token = $1', [LONELY]);
+      assert.deepEqual([zpos.route.venue, zpos.pool], [255, null]);
+      // Sold through 0x: the proceeds to the contract, which pays the owner after the fee.
+      chain.setPosition(owner, LONELY, { budgetId: 7n, executor, checker: checker.address, maxLossBps: 5000, quote: WETH, cost: zAmount, amount: zDelivered });
+      await budgets.syncPosition(zpos.id);
+      chain.sellRate.set(LONELY, 900n);
+      await db.query('UPDATE dex_budget_trades SET state = \'landed\' WHERE token = $1', [LONELY]);
+      assert.equal(await budgets.copySellSignal('base', FOLLOWED, LONELY), 1);
+      assert.equal(await budgets.exits(budgets.config()), 1);
+      const zsale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+      const [zo, zt, zsr, zsa, zsm, zsd, zss, zsData] = zsale.args;
+      assert.deepEqual([zsale.name, zo.toLowerCase(), zt.toLowerCase(), Number(zsr.venue), zsa], ['sell', owner, LONELY, 255, zDelivered]);
+      assert.deepEqual([zxm.readSettlerCall(zsData).recipient, zxm.readSettlerCall(zsData).buyToken], [CONTRACT, WETH], 'the proceeds to the contract');
+      assert.deepEqual([asked.at(-1).sellToken, asked.at(-1).buyToken, asked.at(-1).sellAmount, asked.at(-1).recipient], [LONELY, WETH, String(zDelivered), undefined]);
+      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: true, amount: zDelivered, minOut: zsm, seq: zDelivered, deadline: zsd, swapData: zsData }), zss).toLowerCase(), checker.address.toLowerCase());
+      const listed0x = await budgets.list(account);
+      assert.equal(listed0x.positions.find(x => x.token === LONELY).venue, '0x');
+      await db.query('DELETE FROM dex_budget_trades WHERE token = $1', [LONELY]);
+      await db.query('DELETE FROM dex_budget_positions WHERE token = $1', [LONELY]);
+      chain.setPosition(owner, LONELY, null);
+    } finally {
+      zeroex.setTransport(realTransport);
+      dexs.pairs = realPairs;
+      Object.assign(env, { zeroExApiKey: '' });
+    }
+  }
 
   // ── 5. The settings, without a signature; cancelling and withdrawing are the user's calls ──
   const set = await budgets.setSettings(account, prep.budget.id, { max_slip_pct: 25, take_profit_x: 3 });

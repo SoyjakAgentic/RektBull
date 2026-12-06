@@ -156,6 +156,7 @@ const DEX_BUDGETS_ABI = [
   'function budgets(uint256) view returns (address owner, uint64 validUntil, uint16 maxLossBps, uint16 maxImpactBps, uint8 maxBuys, address executor, uint32 periodSecs, address checker, address quote, uint128 perTradeMax, uint128 periodMax, uint128 totalMax, uint128 totalUsed, uint128 minLiquidity, uint256 maxMcap)',
   'function positions(address, address) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
   'function poolOf(address token, address quote, (uint8 venue, uint24 fee, int24 tickSpacing, bool native) r) view returns (address)',
+  'function holdOf(address owner) view returns (address)',
 ];
 const ERC20_DECIMALS = ['function decimals() view returns (uint8)'];
 const MAX_UINT = ethers.MaxUint256;
@@ -196,6 +197,27 @@ function scaled(x) {
 }
 const { evmCheckDigest } = require('./evmCheck');
 
+/**
+ * A buy through 0x: is the coin's market deep enough for the budget? DexScreener's liquidity across its pairs on this
+ * chain (both sides, in dollars; the quote side is half) against the budget's minLiquidity, in the quote asset's units,
+ * at its price. -> { ok, haveUsd, wantUsd }.
+ */
+async function zeroExDepth({ chain, params, provider, coin, quote, minLiquidity }) {
+  const q = String(quote).toLowerCase();
+  const stable = params.stableQuotes.map(a => a.toLowerCase()).includes(q);
+  const [quoteDec, got, quoteUsd] = await Promise.all([
+    new ethers.Contract(q, ERC20_DECIMALS, provider).decimals().then(Number),
+    require('../lib/cache').cached(`checks:evm:price:${chain}:${coin}`, 30, () => require('../providers/dexscreener').pairs(chain, [coin])),
+    stable ? 1 : require('../providers/prices').usdPrice(chain === 'bsc' ? 'coingecko:binancecoin' : 'coingecko:ethereum'),
+  ]);
+  const liq = Number(got?.[coin]?.liquidity_usd);
+  if (!Number.isFinite(liq) || liq < 0) throw new Error('DexScreener has no liquidity for the coin');
+  if (!(Number(quoteUsd) > 0)) throw new Error('the quote asset\'s price couldn\'t be read');
+  const wantUsd = Number(minLiquidity) / 10 ** quoteDec * Number(quoteUsd);
+  const haveUsd = liq / 2;
+  return { ok: haveUsd >= wantUsd, haveUsd, wantUsd };
+}
+
 // The checks service's own connection to each chain (its own RPC reads, never the trade service's).
 const evmProviders = new Map();
 const rpcEvmProvider = (chain, chainId) => {
@@ -208,10 +230,16 @@ const evmProvider = (chain, chainId) => evmProviderFor(chain, chainId);
 /**
  * One EVM trade: { chain, budgetId, token, route: { venue, fee, tickSpacing, native }, side, owner (a sale's: the
  * position's owner), amount (a buy's amountIn, a sale's coins), minOut, or simulate: true (the least out at the most
- * there is: a signature for pricing the trade by simulating it, which can never fill) }. → { checker, signature,
- * deadline, seq }, or throws CheckRefused.
+ * there is: a signature for pricing the trade by simulating it, which can never fill), and, through 0x (venue 255),
+ * swapData: the Settler calldata, signed as part of the check }. → { checker, signature, deadline, seq }, or throws
+ * CheckRefused.
+ *
+ * Through 0x the contract checks neither the pool's depth nor the price impact (it can't see where 0x routes), so they
+ * are this service's: the calldata must pay a buy's coins to the owner's hold and a sale's proceeds to the contract;
+ * a buy needs DexScreener's liquidity for the coin at least the budget's depth (the quote side, so half of it), and
+ * its least out within the budget's price impact of DexScreener's price as well as within the usual gap.
  */
-async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks, fairOut = evmFairOut } = {}) {
+async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks, fairOut = evmFairOut, depthOf = zeroExDepth } = {}) {
   const checks = [];
   const side = req.side === 'sell' ? 'sell' : req.side === 'buy' ? 'buy' : null;
   const chain = String(req.chain || '');
@@ -223,8 +251,14 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     if (!params || !ethers.isAddress(contract || '')) throw new CheckRefused(`DEX budgets aren't set up on ${chain} here (DEX_BUDGETS)`);
     if (!ethers.isAddress(d.coin)) throw new CheckRefused('the token isn\'t an address');
     const r = req.route || {};
-    const route = { venue: Number(r.venue), fee: Number(r.fee || 0), tickSpacing: Number(r.tickSpacing || 0), native: !!r.native };
-    if (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length) throw new CheckRefused('the route names no venue the contract has');
+    const zx = require('../trade/dexBudgetZeroEx');
+    const viaZeroEx = zx.isZeroEx(r);
+    const route = viaZeroEx ? { ...zx.ROUTE } : { venue: Number(r.venue), fee: Number(r.fee || 0), tickSpacing: Number(r.tickSpacing || 0), native: !!r.native };
+    if (!viaZeroEx && (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length)) throw new CheckRefused('the route names no venue the contract has');
+    const swapData = viaZeroEx ? String(req.swapData || '') : '0x';
+    if (viaZeroEx && !/^0x([0-9a-fA-F]{2})+$/.test(swapData)) throw new CheckRefused('a trade through 0x needs its Settler calldata (swapData)');
+    if (!viaZeroEx && req.swapData != null && req.swapData !== '0x') throw new CheckRefused('only a trade through 0x carries calldata');
+    if (viaZeroEx) d.venue = '0x';
     const budgetId = big(req.budgetId, 'budgetId');
     const simulate = req.simulate === true;
     const amount = big(req.amount, 'amount');
@@ -234,9 +268,10 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     const me = await keys.evmChecker(params.chainId);
     const p = provider || evmProvider(chain, params.chainId);
     const c = new ethers.Contract(contract, DEX_BUDGETS_ABI, p);
-    let quote; let seq;
+    let quote; let seq; let budget = null;
     if (side === 'buy') {
       const b = await c.budgets(budgetId);
+      budget = b;
       if (b.owner === ethers.ZeroAddress) throw new CheckRefused('no such budget');
       if (b.checker.toLowerCase() !== me.address) throw new CheckRefused('the budget doesn\'t name this service as its checker');
       if (amount > BigInt(b.perTradeMax)) throw new CheckRefused('it spends more than the budget\'s per-buy limit');
@@ -252,10 +287,21 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
       quote = pos.quote; seq = BigInt(pos.amount);
     }
     checks.push({ check: side === 'buy' ? 'budget' : 'position', ok: true, detail: 'names this service as its checker', source: `${chain} RPC (the contract)` });
-    const pool = await c.poolOf(d.coin, quote, route);
-    d.pool = pool.toLowerCase();
-    if (pool === ethers.ZeroAddress) throw new CheckRefused(`${params.venues[route.venue - 1].name} has no pool for this coin and the budget's quote.`, checks);
-    checks.push({ check: 'pool', ok: true, detail: `${params.venues[route.venue - 1].name}, found from its factory (the contract checks its depth and the price impact)`, source: `${chain} RPC (the contract)` });
+    if (viaZeroEx) {
+      // Read the calldata on its own: what it buys and who it pays (a buy: the coin, to the owner's hold; a sale: the
+      // quote asset, to the contract, which pays the owner after the fee). The contract measures what arrived there.
+      const want = side === 'buy'
+        ? { buyToken: d.coin, recipient: String(await c.holdOf(budget.owner)).toLowerCase() }
+        : { buyToken: String(quote).toLowerCase(), recipient: String(contract).toLowerCase() };
+      try { zx.readSettlerCall(swapData, want); } catch (err) { throw new CheckRefused(`The 0x calldata was refused: ${err.message}.`, checks); }
+      d.pool = '0x';
+      checks.push({ check: 'route', ok: true, detail: `through 0x, its calldata ${side === 'buy' ? 'buying the coin for the owner\'s hold' : 'selling for the quote asset, to the contract'} (this service checks the depth and the price; the contract the limits and what arrived)`, source: `${chain} RPC (the contract's hold) and the calldata itself` });
+    } else {
+      const pool = await c.poolOf(d.coin, quote, route);
+      d.pool = pool.toLowerCase();
+      if (pool === ethers.ZeroAddress) throw new CheckRefused(`${params.venues[route.venue - 1].name} has no pool for this coin and the budget's quote.`, checks);
+      checks.push({ check: 'pool', ok: true, detail: `${params.venues[route.venue - 1].name}, found from its factory (the contract checks its depth and the price impact)`, source: `${chain} RPC (the contract)` });
+    }
     if (simulate) {
       checks.push({ check: 'simulation', ok: true, detail: 'its least out is the most there is: it can only be simulated, never filled', source: 'the request' });
     } else {
@@ -268,12 +314,20 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
       // the pool as it is, which a trade earlier in the block can move).
       const fair = await fairOut({ chain, params, provider: p, side, coin: d.coin, quote, amount })
         .catch(err => { throw new CheckRefused(`The price couldn't be checked: ${err.message}.`, checks); });
-      const floor = fair * BigInt(10_000 - env.checksMaxPriceGapBps) / 10_000n;
-      if (minOut < floor) throw new CheckRefused(`Its least out is more than ${env.checksMaxPriceGapBps / 100}% under DexScreener's price for the same trade (${minOut} against ${fair}).`, checks);
+      // Through 0x a buy's price impact is this check's: within the budget's limit as well as the usual gap.
+      const gap = viaZeroEx && side === 'buy' ? Math.min(env.checksMaxPriceGapBps, Number(budget.maxImpactBps)) : env.checksMaxPriceGapBps;
+      const floor = fair * BigInt(10_000 - gap) / 10_000n;
+      if (minOut < floor) throw new CheckRefused(`Its least out is more than ${gap / 100}% under DexScreener's price for the same trade (${minOut} against ${fair})${gap < env.checksMaxPriceGapBps ? ': over the budget\'s price impact through 0x' : ''}.`, checks);
+      if (viaZeroEx && side === 'buy') {
+        const depth = await depthOf({ chain, params, provider: p, coin: d.coin, quote, minLiquidity: BigInt(budget.minLiquidity) })
+          .catch(err => { throw new CheckRefused(`The coin's liquidity couldn't be checked: ${err.message}.`, checks); });
+        if (!depth.ok) throw new CheckRefused(`Its markets hold about $${Math.round(depth.haveUsd)} on the quote side, under the budget's depth of $${Math.round(depth.wantUsd)}.`, checks);
+        checks.push({ check: 'depth', ok: true, detail: `about $${Math.round(depth.haveUsd)} on the quote side across its pairs, at least the budget's $${Math.round(depth.wantUsd)}`, source: 'DexScreener (liquidity), RektBull\'s prices (the quote asset)' });
+      }
       checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, at DexScreener's price ${fair}`, source: 'DexScreener (the coin), RektBull\'s prices (the quote asset)' });
     }
     const deadline = now() + env.checksTtlSeconds;
-    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', amount, minOut, seq, deadline });
+    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', amount, minOut, seq, deadline, swapData });
     const signature = await me.signDigest(digest, `dex_check:${chain}:${side}:${budgetId}${simulate ? ':simulation' : ''}`);
     await record({ ...d, verdict: 'signed', checks, deadline });
     return { checker: me.address, signature, deadline, seq: seq.toString(), checks };
@@ -285,6 +339,6 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
 }
 
 module.exports = {
-  checkSolana, checkEvm, evmCheckDigest, evmFairOut, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
+  checkSolana, checkEvm, evmCheckDigest, evmFairOut, zeroExDepth, coinChecks, CheckRefused, DEX_BUDGETS_ABI,
   _setEvmProvider: fn => { evmProviders.clear(); evmProviderFor = fn || rpcEvmProvider; },
 };

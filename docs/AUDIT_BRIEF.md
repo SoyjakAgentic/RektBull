@@ -173,6 +173,17 @@ Please look hard at these:
       contract becomes `_activePool`?
     - **Solidly pools.** Aerodrome's and Camelot v2's own `getAmountOut` prices the swap; can a pool from those
       factories return an amount that drains the input without delivering?
+    - **Through 0x (venue 255, added 6 December 2026, the owner's decision; [BUDGET_ORDERS.md](BUDGET_ORDERS.md)
+      "Through 0x").** `_swap0x` approves AllowanceHolder (fixed at deployment) for exactly the trade's amount, calls
+      `exec` with the Settler the registry (fixed at deployment) names now (`ownerOf(2)`) as operator and target and the
+      checker-signed calldata (its keccak256 is the `Check`'s `data`), then sets the approval back to 0. The contract
+      measures the hold's coins (a buy) or its own quote balance (a sale) before and after. Can signed calldata, or a
+      Settler 0x names, take more than the amount lent, leave an allowance behind, pay anyone but the hold or the
+      contract in a way the balance checks miss, reenter `buy`/`sell`/`withdraw` (AllowanceHolder's transient
+      allowance; the coin's own hooks), or reach the user's other tokens? The depth and price-impact checks don't run
+      there (the checker's signed least out stands in): is that boundary stated rightly? A registry pause makes
+      `ownerOf` revert: does anything other than 0x trades stop? The contract is compiled at 1 optimizer run to fit
+      24,576 bytes (`hardhat.config.js` overrides): check nothing relies on gas-specific behaviour.
 12. **The Solana program's DEX venues (`dex_buy`, `dex_sell`, added 3 December 2026).**
     - **The checker's signature** (`verify_check`): the Ed25519 instruction just before, one signature, its key,
       signature and message all inside it (offsets with instruction index `u16::MAX`). Can its offsets, another

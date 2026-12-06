@@ -24,7 +24,7 @@ let transport = async (path, params) => {
     params, headers: { '0x-api-key': env.zeroExApiKey, '0x-version': 'v2' }, timeout: 15000,
   })).data);
 };
-const setTransport = fn => { transport = fn; };
+const setTransport = fn => { const was = transport; transport = fn; return was; };
 
 const feeParams = fee => (fee ? { swapFeeBps: fee.bps, swapFeeRecipient: fee.recipient, swapFeeToken: fee.token } : {});
 
@@ -42,10 +42,11 @@ async function withFee(path, params, fee) {
 /**
  * A quote: { sellAmount, buyAmount, minBuyAmount, taxBps, fee, feeAmount, transaction, allowanceSpender, raw }.
  * indicative: a price only (no wallet, no transaction), for previews and sell-back checks.
+ * recipient: who receives what's bought, when not the taker (DEX Budgets: the user's hold, the contract the taker).
  */
-async function quote({ chainId, sellToken, buyToken, sellAmount, taker, slippageBps, fee, indicative = false, fundedInBatch = false }) {
+async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipient, slippageBps, fee, indicative = false, fundedInBatch = false }) {
   const { data: q, fee: appliedFee } = await withFee(`/swap/allowance-holder/${indicative ? 'price' : 'quote'}`, {
-    chainId, sellToken, buyToken, sellAmount: String(sellAmount), slippageBps, ...(taker ? { taker } : {}),
+    chainId, sellToken, buyToken, sellAmount: String(sellAmount), slippageBps, ...(taker ? { taker } : {}), ...(recipient ? { recipient } : {}),
   }, fee);
   if (q.liquidityAvailable === false || !q.buyAmount || (!indicative && !q.transaction)) throw new TradeBlocked('0x found no liquidity for this trade.');
   // fundedInBatch: the wallet receives what it sells here earlier in the same batch (a curve sale), so 0x can't see it yet.

@@ -49,6 +49,7 @@
       el('p', { class: 'small' }, `Never above a ${b.ceiling} ${s} market cap, pools at least ${b.min_pool} ${s} deep, at most ${b.max_impact_pct}% price impact; never sells for less than its cost less ${b.max_loss_pct}%. Until ${new Date(b.valid_until).toLocaleDateString()}.${room}`),
       el('p', { class: 'small notice' }, b.disclosure.worst_case),
       el('p', { class: 'small notice' }, b.disclosure.dex),
+      b.disclosure.zero_ex ? el('p', { class: 'small muted' }, b.disclosure.zero_ex) : null,
       el('div', { class: 'row small' },
         el('label', {}, 'Over the wallet\'s price (%)', el('input', { type: 'number', min: '0', max: '100', step: '1', value: b.max_slip_pct, id: `db-e-slip-${b.id}` })),
         el('label', {}, 'Sell at (×)', el('input', { type: 'number', min: '1.01', step: '0.1', value: b.take_profit_x, id: `db-e-tp-${b.id}` })),
@@ -94,7 +95,7 @@
       msg('Preparing your budget and checking it with the contract…');
       const p = await api('POST', '/v1/dex/budgets', body);
       const x = p.disclosure;
-      if (!window.confirm([x.worst_case, x.dex, x.checks_rule, x.contract, x.exits, x.any_price, p.costs.fee].filter(Boolean).join('\n\n') + '\n\nOpen the budget? Your wallet sends it next.')) return msg('Not opened.');
+      if (!window.confirm([x.worst_case, x.dex, x.checks_rule, x.contract, x.zero_ex, x.exits, x.any_price, p.costs.fee].filter(Boolean).join('\n\n') + '\n\nOpen the budget? Your wallet sends it next.')) return msg('Not opened.');
       const hashes = await send(p.calls);
       const hash = hashes[hashes.length - 1];
       for (let i = 0; i < 20; i++) {
