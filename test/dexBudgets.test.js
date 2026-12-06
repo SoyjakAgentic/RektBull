@@ -77,13 +77,13 @@ test('Robinhood Chain: its venues and quote assets, and a v4 pool with an unusua
   const swap = { address: manager, topics: [ethers.id('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'), ORBIO_ID, '0x' + '00'.repeat(12) + 'ab'.repeat(20)], data: '0x' + [-1000, 5000, 2n ** 96n, 10n ** 18n, -60, 8000].map(word).join('') };
   const seen = tx.poolsIn('robinhood', [swap]);
   assert.deepEqual(seen.v4Fees, { [ORBIO_ID]: 8000 });
-  assert.deepEqual(tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, 8000), { venue: 4, fee: 8000, tickSpacing: 80, native: false, name: 'Uniswap v4' });
+  assert.deepEqual(await tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, 8000), { venue: 4, fee: 8000, tickSpacing: 80, native: false, name: 'Uniswap v4' });
   // With native ETH when the quote is WETH; nothing for a pool with a hook, or with no fee seen.
   const nativeId = tx.v4PoolId(ORBIO, p.wrapped, { fee: 2690, tickSpacing: 54, native: true });
-  assert.equal(tx.v4RouteOf('robinhood', ORBIO, p.wrapped, nativeId, 2690).native, true);
+  assert.equal((await tx.v4RouteOf('robinhood', ORBIO, p.wrapped, nativeId, 2690)).native, true);
   const hooked = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [usdg, ORBIO, 3000, 60, '0x' + '11'.repeat(20)]));
-  assert.equal(tx.v4RouteOf('robinhood', ORBIO, usdg, hooked, 3000), null);
-  assert.equal(tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, undefined), null);
+  assert.equal(await tx.v4RouteOf('robinhood', ORBIO, usdg, hooked, 3000), null);
+  assert.equal(await tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, undefined), null);
   // The copy buys in that pool once the contract's lookup finds it; until then it isn't a route.
   const chain = standIn('robinhood');
   budgets._setProvider(() => chain.provider());
@@ -548,4 +548,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual(tx.BUDGETS.decodeFunctionData('withdraw', w.calls.calls[0].data).map(String).map(x => x.toLowerCase()), [COIN]);
   const listed = await budgets.list(account);
   assert.equal(listed.positions[0].venue, 'Aerodrome');
+
+  // ── 6. A copy budget on Robinhood Chain is kept too (migration 075 widens 068's chain list); not another chain ──
+  const cols = 'account_id, contract, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until';
+  const { rows: [robin] } = await db.query(`INSERT INTO dex_budgets (chain, ${cols}) SELECT 'robinhood', ${cols} FROM dex_budgets LIMIT 1 RETURNING id`);
+  assert.ok(robin, 'a Robinhood Chain budget saved');
+  await db.query('DELETE FROM dex_budgets WHERE id = $1', [robin.id]);
+  await assert.rejects(db.query(`INSERT INTO dex_budgets (chain, ${cols}) SELECT 'solana', ${cols} FROM dex_budgets LIMIT 1`), /dex_budgets_chain_check/);
 });

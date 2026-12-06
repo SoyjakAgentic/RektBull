@@ -213,6 +213,7 @@ async function routesOf(chain, contract, token, quote) {
  * most of the quote asset (v4 pools share one PoolManager, so only the wallet's own counts there). { route, matched } or
  * { none: why }. The contract checks the pool's depth and the price impact on every buy.
  */
+const V4_SEARCHES = 4; // at most this many of the swap's v4 pools searched for an unusual tick spacing
 async function routeFor(chain, contract, token, quote, seen = null) {
   const routes = await routesOf(chain, contract, token, quote);
   if (seen) {
@@ -221,8 +222,8 @@ async function routeFor(chain, contract, token, quote, seen = null) {
     if (hit) return { route: hit, matched: true };
     // A hookless v4 pool with a fee and tick spacing other than the usual ones: found from the id and fee the wallet's
     // own swap named, then read through the contract's lookup like every other route (it must be initialised).
-    for (const id of ids) {
-      const r = tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
+    for (const id of [...ids].slice(0, V4_SEARCHES)) {
+      const r = await tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
       if (!r) continue;
       const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).catch(() => ZERO)).toLowerCase();
       if (pool !== ZERO) return { route: { ...r, pool, v4Id: id }, matched: true };
@@ -538,7 +539,12 @@ async function fireCopy(id) {
   const symbol = await read(chain, sg.token, ERC20, 'symbol').catch(() => null);
   const exec = await executor(chain);
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
+  // The pool for each quote asset, found before the sender's lock (every budget's buys and exits wait on it): reading
+  // the routes, and finding a v4 pool with an unusual tick spacing, take time nothing else should wait for.
   const routes = {};
+  for (const q of new Set(budgets.map(b => b.quote))) {
+    routes[q] = await routeFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+  }
   if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, cc.checks);
   if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) return skip(SOLD_SINCE, cc.checks);
   const results = await withSender(async () => {
@@ -546,7 +552,6 @@ async function fireCopy(id) {
     for (const b of budgets) {
       // Again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier buys sent.
       if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) { out.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
-      routes[b.quote] ||= await routeFor(chain, contract, sg.token, b.quote, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
       const rt = routes[b.quote];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
       out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, copiedTx: sg.tx_hash, notAfter: sg.not_after }, contract, exec).catch(err => {

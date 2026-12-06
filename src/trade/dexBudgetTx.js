@@ -140,15 +140,15 @@ const MAX_TICK_SPACING = 32767; // Uniswap v4's TickMath.MAX_TICK_SPACING
  * match can't be wrong). null when none does (a pool with a hook, or a fee its Swap event didn't show).
  */
 const v4Found = new Map(); // (chain, token, quote, id, fee) → route or null: a miss tries every tick spacing (~0.4s)
-function v4RouteOf(chain, token, quote, id, fee) {
+async function v4RouteOf(chain, token, quote, id, fee) {
   const k = [chain, token, quote, id, fee].map(x => String(x).toLowerCase()).join(':');
   if (v4Found.has(k)) return v4Found.get(k);
-  const r = findV4Route(chain, token, quote, id, fee);
+  const r = await findV4Route(chain, token, quote, id, fee);
   if (v4Found.size >= 2000) v4Found.delete(v4Found.keys().next().value);
   v4Found.set(k, r);
   return r;
 }
-function findV4Route(chain, token, quote, id, fee) {
+async function findV4Route(chain, token, quote, id, fee) {
   const p = PARAMS[chain];
   const venue = (p?.venues || []).findIndex(v => v.lookup === LOOKUP.v4) + 1;
   if (!venue || !(fee > 0 && fee <= 1_000_000) || !/^0x[0-9a-f]{64}$/.test(String(id))) return null;
@@ -157,6 +157,7 @@ function findV4Route(chain, token, quote, id, fee) {
     const key = ethers.getBytes(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'],
       (() => { const q = native ? ethers.ZeroAddress : quote; const [c0, c1] = BigInt(token) < BigInt(q) ? [token, q] : [q, token]; return [c0, c1, fee, 0, ethers.ZeroAddress]; })()));
     for (let t = 1; t <= MAX_TICK_SPACING; t++) {
+      if (t % 2048 === 0) await new Promise(resolve => setImmediate(resolve)); // the rest of the service runs meanwhile
       key[125] = (t >> 16) & 0xff; key[126] = (t >> 8) & 0xff; key[127] = t & 0xff; // the tick spacing word's last 3 bytes
       if (ethers.keccak256(key) === id) return { venue, fee, tickSpacing: t, native, name: p.venues[venue - 1].name };
     }
