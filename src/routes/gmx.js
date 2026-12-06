@@ -42,6 +42,9 @@ router.get('/v1/gmx/config', (req, res) => {
     fee: receiver
       ? { receiver, max_pct: Number(maxFactor) / 1e28, note: 'RektBull\'s fee is GMX\'s UI fee: a share of the position size each order opens or closes, fixed into the order when it\'s created and taken by GMX only when the order executes. It isn\'t a token approval and nothing is taken if the order is cancelled.' }
       : { receiver: null, max_pct: 0, note: 'No fee receiver is set (GMX_UI_FEE_RECEIVER), so orders carry no RektBull fee.' },
+    referral: env.gmxReferralCode && env.gmxReferralOwner
+      ? { code: env.gmxReferralCode, note: `Orders carry RektBull's GMX referral code (${env.gmxReferralCode}) when your wallet has no code of its own: GMX gives you its referral discount on its own position fee, and RektBull a share of that fee. GMX keeps any code you already have.` }
+      : { code: null, note: null },
     region: { blocked: r.blocked, country: r.country, message: r.reason },
   });
 });

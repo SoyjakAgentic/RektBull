@@ -23,7 +23,9 @@
   nothing at a loss, accepted only from the trade service. GMX v2 perps on Arbitrum (docs/GMX.md) carry GMX's UI fee:
   every order the user's own wallet sends to GMX's contracts names RektBull's receiver (`GMX_UI_FEE_RECEIVER`), whose
   rate (0.025%, set onchain by the receiver; GMX's cap is 0.1%) GMX fixes into the order when it's created and takes from
-  its size only when it executes; no order is prepared while that rate is above `GMX_UI_FEE_TENTHS_BPS`. Each order pays
+  its size only when it executes; no order is prepared while that rate is above `GMX_UI_FEE_TENTHS_BPS`. For a trader with
+  no GMX referral code of their own, orders also carry RektBull's (`GMX_REFERRAL_CODE`, only while GMX records it as
+  `GMX_REFERRAL_OWNER`'s): GMX gives the trader a discount on its own fee and RektBull a share of it. Each order pays
   only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the
   user's wallet signs, and Polymarket charges the builder fee (0.1% by

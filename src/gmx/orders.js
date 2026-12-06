@@ -4,8 +4,10 @@
  *
  * Every order:
  *  - pays only the user: `receiver` and `cancellationReceiver` are the wallet itself (GMX refuses any other receiver for
- *    a subaccount, and RektBull never names one), no callback contract, no swap path, no referral code (a code would
- *    replace the one the trader set on GMX);
+ *    a subaccount, and RektBull never names one), no callback contract, no swap path;
+ *  - carries RektBull's GMX referral code (GMX_REFERRAL_CODE) only for a trader with no code of their own (GMX itself
+ *    never replaces one: ReferralUtils.setTraderReferralCode), and only while GMX records it as GMX_REFERRAL_OWNER's.
+ *    It gives the trader GMX's referral discount on GMX's own position fee and RektBull the affiliate share of it;
  *  - names RektBull's UI fee receiver (GMX_UI_FEE_RECEIVER): GMX fixes the receiver's rate into the order when it's
  *    created and takes the fee only when the order executes. The rate is read onchain first, and RektBull prepares no
  *    order while it's higher than GMX_UI_FEE_TENTHS_BPS allows;
@@ -16,10 +18,12 @@
  * Collateral is native USDC. An open asks for one exact USDC approval to GMX's Router when the allowance is short
  * (the Router moves it into GMX's order vault in the same transaction as the order); never an unlimited one.
  */
+const { ethers } = require('ethers');
 const C = require('./constants');
 const chain = require('./chain');
 const markets = require('./markets');
 const env = require('../config/env');
+const logger = require('../config/logger');
 
 class OrderRefused extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
@@ -80,7 +84,7 @@ function acceptable(price, buying, slip) {
 }
 
 /** The order's parameters, as GMX's ExchangeRouter.createOrder takes them. */
-function params({ wallet, receiverFee, market, type, isLong, sizeUsd, collateral = 0n, trigger = 0n, acceptablePrice, fee, autoCancel = false }) {
+function params({ wallet, receiverFee, referralCode = ZERO32, market, type, isLong, sizeUsd, collateral = 0n, trigger = 0n, acceptablePrice, fee, autoCancel = false }) {
   const decrease = type !== C.ORDER_TYPE.MarketIncrease;
   return {
     addresses: {
@@ -93,11 +97,37 @@ function params({ wallet, receiverFee, market, type, isLong, sizeUsd, collateral
     },
     orderType: type,
     decreasePositionSwapType: decrease ? C.SWAP_TYPE.SwapPnlTokenToCollateralToken : C.SWAP_TYPE.NoSwap,
-    isLong, shouldUnwrapNativeToken: false, autoCancel, referralCode: ZERO32, dataList: [],
+    isLong, shouldUnwrapNativeToken: false, autoCancel, referralCode, dataList: [],
   };
 }
 
 const enc = (fn, args) => C.EXCHANGE_ROUTER.encodeFunctionData(fn, args);
+
+/**
+ * RektBull's referral code for this trader's orders, or none: none is set on this server; GMX doesn't record the code
+ * as GMX_REFERRAL_OWNER's (unregistered, or someone else's: a trader must never be given a code whose rewards go
+ * elsewhere); or the trader has a code of their own, which GMX keeps (so RektBull sends none and says so).
+ */
+async function referral(wallet) {
+  const name = env.gmxReferralCode;
+  if (!name || !env.gmxReferralOwner) return { code: ZERO32, summary: null };
+  const code32 = ethers.encodeBytes32String(name);
+  const [info, own] = await Promise.all([chain.referralCode(code32), chain.traderReferralCode(wallet)]);
+  if (info.owner !== env.gmxReferralOwner) {
+    logger.warn('GMX referral code not sent: GMX does not record it as GMX_REFERRAL_OWNER\'s', { code: name, owner: info.owner });
+    return { code: ZERO32, summary: null };
+  }
+  // Of GMX's own position fee: totalRebate back, discountShare of it to the trader (ReferralUtils.getReferralInfo).
+  const discountPct = (info.total_rebate_bps * info.discount_share_bps) / 1e6;
+  const rewardPct = info.total_rebate_bps / 100 - discountPct;
+  if (own !== ZERO32 && own.toLowerCase() !== code32.toLowerCase()) {
+    return { code: ZERO32, summary: { code: name, applies: false, note: 'Your own GMX referral code stays on your account; RektBull sends none.' } };
+  }
+  return {
+    code: code32,
+    summary: { code: name, applies: true, discount_pct: discountPct, reward_pct: rewardPct, note: `RektBull's GMX referral code (${name}): ${discountPct}% off GMX's own position fee, and ${rewardPct}% of it to RektBull from GMX. GMX keeps a code you already have; you can change it on GMX at any time.` },
+  };
+}
 
 /** What every prepare needs: the market (prices read now), GMX's settings, the fee rate checked. */
 async function context(marketAddress) {
@@ -132,7 +162,7 @@ function trigger({ ctx, wallet, isLong, kind, price, sizeUsd, slip, fee }) {
   if (!above && raw >= mid) refuse('bad_trigger', `The ${kind === 'take_profit' ? 'take-profit' : 'stop-loss'} for a ${isLong ? 'long' : 'short'} must be below the price now.`);
   const type = kind === 'take_profit' ? C.ORDER_TYPE.LimitDecrease : C.ORDER_TYPE.StopLossDecrease;
   return params({
-    wallet, receiverFee: ctx.receiver, market: m.market, type, isLong, sizeUsd, trigger: raw,
+    wallet, receiverFee: ctx.receiver, referralCode: ctx.referral.code, market: m.market, type, isLong, sizeUsd, trigger: raw,
     acceptablePrice: acceptable(raw, !isLong, slip), fee, autoCancel: true, // cancelled by GMX when the position closes
   });
 }
@@ -150,7 +180,7 @@ async function open(wallet, body = {}) {
   const lev = Number(body.leverage);
   if (!Number.isFinite(lev) || lev < 1.1) refuse('bad_leverage', 'Leverage must be at least 1.1×.');
   const slip = slippage(body.slippage_bps);
-  const ctx = await context(body.market);
+  const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
   const { m, s } = ctx;
 
   // GMX's own leverage limit for this market (1 / its minimum collateral factor), and the server's. GMX checks it after
@@ -172,7 +202,7 @@ async function open(wallet, body = {}) {
   const inc = executionFee(s, 'increase');
   const dec = executionFee(s, 'decrease');
   const orders = [params({
-    wallet, receiverFee: ctx.receiver, market: m.market, type: C.ORDER_TYPE.MarketIncrease, isLong, sizeUsd, collateral,
+    wallet, receiverFee: ctx.receiver, referralCode: ctx.referral.code, market: m.market, type: C.ORDER_TYPE.MarketIncrease, isLong, sizeUsd, collateral,
     acceptablePrice: acceptable(isLong ? m.max_price : m.min_price, isLong, slip), fee: inc.fee,
   })];
   if (body.take_profit) orders.push(trigger({ ctx, wallet, isLong, kind: 'take_profit', price: body.take_profit, sizeUsd, slip, fee: dec.fee }));
@@ -201,7 +231,7 @@ async function open(wallet, body = {}) {
       action: 'open', market: m.market, symbol: m.symbol, side, leverage: lev, collateral_usdc: Number(collateral) / 1e6, size_usd: usd(sizeUsd),
       price: m.price, acceptable_price: markets.priceUsd(orders[0].numbers.acceptablePrice, m.index_decimals), slippage_bps: Number(slip),
       execution_fee_eth: Number(value) / 1e18, take_profit: body.take_profit || null, stop_loss: body.stop_loss || null,
-      max_leverage: maxLev, fee: feeNote(ctx.receiver, ctx.feeFactor), source: C.SOURCE,
+      max_leverage: maxLev, fee: feeNote(ctx.receiver, ctx.feeFactor), referral: ctx.referral.summary, source: C.SOURCE,
     },
   };
 }
@@ -224,7 +254,7 @@ async function close(wallet, body = {}) {
   const pct = body.percent === undefined || body.percent === null || body.percent === '' ? 100 : Number(body.percent);
   if (!Number.isInteger(pct) || pct < 1 || pct > 100) refuse('bad_percent', 'Close from 1% to 100% of the position.');
   const slip = slippage(body.slippage_bps);
-  const ctx = await context(body.market);
+  const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
   const { m, s } = ctx;
   const p = await position(wallet, m.market, isLong);
   const sizeUsd = pct === 100 ? p.size_usd : (p.size_usd * BigInt(pct)) / 100n;
@@ -232,7 +262,7 @@ async function close(wallet, body = {}) {
   if (pct < 100 && p.size_usd - sizeUsd < s.MIN_POSITION_SIZE_USD) refuse('too_small', `That would leave less than GMX's smallest position ($${usd(s.MIN_POSITION_SIZE_USD)}): close all of it instead.`);
   const dec = executionFee(s, 'decrease');
   const o = params({
-    wallet, receiverFee: ctx.receiver, market: m.market, type: C.ORDER_TYPE.MarketDecrease, isLong, sizeUsd, collateral,
+    wallet, receiverFee: ctx.receiver, referralCode: ctx.referral.code, market: m.market, type: C.ORDER_TYPE.MarketDecrease, isLong, sizeUsd, collateral,
     acceptablePrice: acceptable(isLong ? m.min_price : m.max_price, !isLong, slip), fee: dec.fee,
   });
   return {
@@ -240,7 +270,7 @@ async function close(wallet, body = {}) {
     calls: [{ to: C.ADDRESSES.exchangeRouter, data: enc('multicall', [[enc('sendWnt', [C.ADDRESSES.orderVault, dec.fee]), enc('createOrder', [o])]]), value: '0x' + dec.fee.toString(16), label: `Close ${pct}% of your ${side} on ${m.symbol}` }],
     summary: {
       action: 'close', market: m.market, symbol: m.symbol, side, percent: pct, size_usd: usd(sizeUsd), price: m.price, slippage_bps: Number(slip),
-      execution_fee_eth: Number(dec.fee) / 1e18, fee: feeNote(ctx.receiver, ctx.feeFactor), source: C.SOURCE,
+      execution_fee_eth: Number(dec.fee) / 1e18, fee: feeNote(ctx.receiver, ctx.feeFactor), referral: ctx.referral.summary, source: C.SOURCE,
     },
   };
 }
@@ -252,7 +282,7 @@ async function protect(wallet, body = {}) {
   if (body.kind !== 'take_profit' && body.kind !== 'stop_loss') refuse('bad_kind', 'Pick a take-profit or a stop-loss.');
   const isLong = side === 'long';
   const slip = slippage(body.slippage_bps);
-  const ctx = await context(body.market);
+  const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
   const p = await position(wallet, ctx.m.market, isLong);
   const dec = executionFee(ctx.s, 'decrease');
   const o = trigger({ ctx, wallet, isLong, kind: body.kind, price: body.price, sizeUsd: p.size_usd, slip, fee: dec.fee });
@@ -260,7 +290,7 @@ async function protect(wallet, body = {}) {
   return {
     chain_id: C.CHAIN_HEX, atomic: false,
     calls: [{ to: C.ADDRESSES.exchangeRouter, data: enc('multicall', [[enc('sendWnt', [C.ADDRESSES.orderVault, dec.fee]), enc('createOrder', [o])]]), value: '0x' + dec.fee.toString(16), label: `Set a ${what} at $${body.price} on your ${side} on ${ctx.m.symbol}` }],
-    summary: { action: body.kind, market: ctx.m.market, symbol: ctx.m.symbol, side, price: Number(body.price), size_usd: usd(p.size_usd), execution_fee_eth: Number(dec.fee) / 1e18, fee: feeNote(ctx.receiver, ctx.feeFactor), source: C.SOURCE },
+    summary: { action: body.kind, market: ctx.m.market, symbol: ctx.m.symbol, side, price: Number(body.price), size_usd: usd(p.size_usd), execution_fee_eth: Number(dec.fee) / 1e18, fee: feeNote(ctx.receiver, ctx.feeFactor), referral: ctx.referral.summary, source: C.SOURCE },
   };
 }
 
@@ -277,4 +307,4 @@ async function cancel(wallet, body = {}) {
   };
 }
 
-module.exports = { open, close, protect, cancel, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+module.exports = { open, close, protect, cancel, referral, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };

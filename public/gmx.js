@@ -130,7 +130,7 @@
       if ($('o-tp').value.trim()) body.take_profit = $('o-tp').value.trim();
       if ($('o-sl').value.trim()) body.stop_loss = $('o-sl').value.trim();
       const prep = await send(body, 'order-msg');
-      say('order-msg', `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)}. GMX's keepers fill it within seconds (or cancel it, and the USDC comes back). ${prep.summary.fee.note}`, 'ok');
+      say('order-msg', `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)}. GMX's keepers fill it within seconds (or cancel it, and the USDC comes back). ${prep.summary.fee.note}${prep.summary.referral ? ' ' + prep.summary.referral.note : ''}`, 'ok');
       reloadSoon();
     } catch (err) { say('order-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }
@@ -143,7 +143,7 @@
       st.config = await api('GET', '/v1/gmx/config');
       $('gmx-link').href = st.config.app_url;
       $('o-lev').max = String(st.config.max_leverage);
-      $('fee-note').textContent = st.config.fee.note;
+      $('fee-note').textContent = st.config.fee.note + (st.config.referral?.note ? ' ' + st.config.referral.note : '');
       if (!st.config.enabled) { $('off').hidden = false; $('off').textContent = 'GMX perps aren\'t switched on on this server yet.'; return; }
       if (st.config.region.blocked) { $('region-msg').hidden = false; $('region-msg').textContent = st.config.region.message; }
       await loadMarkets();

@@ -52,6 +52,8 @@ function install({ U, RECEIVER }) {
       [C.uiFeeFactorKey(RECEIVER)]: 10n ** 26n, // 0.01%, as RektBull's receiver sets it
     },
     usdc: 1000n * 10n ** 6n, allowance: 0n, eth: 10n ** 17n, positions: [], orders: [],
+    // GMX's ReferralStorage: code owners, traders' codes, and the tiers as they are live (tier 0: 10% back, half to the trader).
+    referral: { owners: {}, traderCodes: {}, referrerTiers: {}, discountShares: {}, tiers: { 0: [1000n, 5000n], 1: [2000n, 5000n], 2: [2500n, 4000n] } },
   };
   const calls = [];
   rpc.evmRpc = async (chain, method, params) => {
@@ -80,6 +82,16 @@ function install({ U, RECEIVER }) {
       assert.equal(d.args[0].toLowerCase(), C.ADDRESSES.dataStore);
       if (d.name === 'getAccountPositions') return C.READER.encodeFunctionResult('getAccountPositions', [chainState.positions]);
       return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders]);
+    }
+    if (to === C.ADDRESSES.referralStorage) {
+      const d = C.REFERRAL_STORAGE.parseTransaction({ data });
+      const r = chainState.referral;
+      const a = String(d.args[0]).toLowerCase();
+      if (d.name === 'codeOwners') return C.REFERRAL_STORAGE.encodeFunctionResult('codeOwners', [r.owners[a] || ethers.ZeroAddress]);
+      if (d.name === 'traderReferralCodes') return C.REFERRAL_STORAGE.encodeFunctionResult('traderReferralCodes', [r.traderCodes[a] || ethers.ZeroHash]);
+      if (d.name === 'referrerTiers') return C.REFERRAL_STORAGE.encodeFunctionResult('referrerTiers', [r.referrerTiers[a] || 0n]);
+      if (d.name === 'referrerDiscountShares') return C.REFERRAL_STORAGE.encodeFunctionResult('referrerDiscountShares', [r.discountShares[a] || 0n]);
+      if (d.name === 'tiers') return C.REFERRAL_STORAGE.encodeFunctionResult('tiers', r.tiers[Number(d.args[0])] || [0n, 0n]);
     }
     throw new Error(`unexpected call to ${to}`);
   };
