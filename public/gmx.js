@@ -43,6 +43,8 @@
     say(msgId, 'Preparing…');
     const prep = await api('POST', '/v1/gmx/orders', body);
     await RB.switchChain(prep.chain_id);
+    // Again: another account may have been connected while the order was prepared, and it must not send this one.
+    if (String(RB.state.address).toLowerCase() !== st.wallet) throw new Error(`Switch your wallet to ${short(st.wallet)}, the one you signed in with.`);
     say(msgId, `Your wallet will show ${prep.calls.length === 1 ? 'one step' : `${prep.calls.length} steps`}: ${prep.calls.map(c => c.label).join('; then ')}.`);
     await RB.sendCalls(prep, m => say(msgId, m));
     return prep;

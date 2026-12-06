@@ -99,6 +99,7 @@ test('open: one multicall that pays only the wallet, names RektBull\'s receiver,
     assert.equal(Number(p.decreasePositionSwapType), C.SWAP_TYPE.SwapPnlTokenToCollateralToken, 'profit comes back as USDC');
   }
   assert.deepEqual([prep.summary.fee.receiver, prep.summary.fee.rate_pct], [RECEIVER, 0.01]);
+  assert.equal(prep.summary.acceptable_price, 2011.005, 'the summary shows the acceptable price in dollars');
 
   // Enough allowance already: no approval asked.
   chainState.allowance = 20000000n;
@@ -116,9 +117,10 @@ test('open: the refusals', async () => {
   await refused(orders.open(U, { ...ok, market: '0x' + '11'.repeat(20) }), 'unknown_market');
   await refused(orders.open(U, { ...ok, side: 'up' }), 'bad_side');
   await refused(orders.open(U, { ...ok, collateral: '-1' }), 'bad_amount');
-  await refused(orders.open(U, { ...ok, collateral: '0.5' }), 'too_small'); // GMX's $1 minimum
+  await refused(orders.open(U, { ...ok, collateral: '1.99' }), 'too_small'); // twice GMX's $1 minimum, for its fees
   await refused(orders.open(U, { ...ok, leverage: 51 }), 'too_much_leverage'); // RektBull's 50× (GMX allows 200× here)
-  await refused(orders.open(U, { ...ok, market: BTC_MARKET, leverage: 26 }), 'too_much_leverage'); // GMX's 25× on this market
+  await refused(orders.open(U, { ...ok, market: BTC_MARKET, leverage: 22.6 }), 'too_much_leverage'); // 10% under GMX's 25× on this market
+  assert.equal((await orders.open(U, { ...ok, market: BTC_MARKET, leverage: 22.5 })).summary.max_leverage, 22.5);
   await refused(orders.open(U, { ...ok, slippage_bps: 301 }), 'bad_slippage');
   await refused(orders.open(U, { ...ok, side: 'short', collateral: '500', leverage: 3 }), 'no_liquidity'); // $1,000 of room for shorts
   await refused(orders.open(U, { ...ok, take_profit: '1900' }), 'bad_trigger'); // a long's take-profit below the price

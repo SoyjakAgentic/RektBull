@@ -153,13 +153,17 @@ async function open(wallet, body = {}) {
   const ctx = await context(body.market);
   const { m, s } = ctx;
 
-  // GMX's own leverage limit for this market (1 / its minimum collateral factor), and the server's.
+  // GMX's own leverage limit for this market (1 / its minimum collateral factor), and the server's. GMX checks it after
+  // taking its fees from the collateral, so RektBull stays 10% under it: an order right at GMX's limit would be
+  // cancelled at execution, and the user would pay the keeper for nothing.
   const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
-  const maxLev = Math.min(env.gmxMaxLeverage, gmxMax || env.gmxMaxLeverage);
-  if (lev > maxLev) refuse('too_much_leverage', `The most leverage here is ${maxLev}× (${gmxMax ? `GMX allows ${gmxMax}× on ${m.symbol}` : 'this server\'s limit'}${gmxMax && env.gmxMaxLeverage < gmxMax ? `, RektBull ${env.gmxMaxLeverage}×` : ''}).`);
+  const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
+  const maxLev = Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage);
+  if (lev > maxLev) refuse('too_much_leverage', `The most leverage here is ${maxLev}× (${gmxMax ? `GMX allows ${gmxMax}× on ${m.symbol} before its fees; RektBull leaves room for them` : 'this server\'s limit'}${gmxRoom && env.gmxMaxLeverage < gmxRoom ? `, and RektBull's cap is ${env.gmxMaxLeverage}×` : ''}).`);
 
   const collateralUsd = collateral * 10n ** BigInt(30 - C.USDC_DECIMALS); // USDC counted at $1, as GMX's minimums are
-  if (collateralUsd < s.MIN_COLLATERAL_USD) refuse('too_small', `GMX needs at least $${usd(s.MIN_COLLATERAL_USD)} of collateral.`);
+  // Twice GMX's minimum: GMX checks the minimum after its fees come out of the collateral.
+  if (collateralUsd < 2n * s.MIN_COLLATERAL_USD) refuse('too_small', `GMX needs at least $${usd(s.MIN_COLLATERAL_USD)} of collateral after its fees; RektBull asks for at least $${usd(2n * s.MIN_COLLATERAL_USD)}.`);
   const sizeUsd = (collateralUsd * BigInt(Math.round(lev * 100))) / 100n;
   if (sizeUsd < s.MIN_POSITION_SIZE_USD) refuse('too_small', `GMX's smallest position is $${usd(s.MIN_POSITION_SIZE_USD)}.`);
   const room = isLong ? m.liquidity_long_usd : m.liquidity_short_usd;
@@ -195,7 +199,7 @@ async function open(wallet, body = {}) {
     chain_id: C.CHAIN_HEX, atomic: false, calls,
     summary: {
       action: 'open', market: m.market, symbol: m.symbol, side, leverage: lev, collateral_usdc: Number(collateral) / 1e6, size_usd: usd(sizeUsd),
-      price: m.price, acceptable_price: usd(orders[0].numbers.acceptablePrice) * 10 ** m.index_decimals, slippage_bps: Number(slip),
+      price: m.price, acceptable_price: markets.priceUsd(orders[0].numbers.acceptablePrice, m.index_decimals), slippage_bps: Number(slip),
       execution_fee_eth: Number(value) / 1e18, take_profit: body.take_profit || null, stop_loss: body.stop_loss || null,
       max_leverage: maxLev, fee: feeNote(ctx.receiver, ctx.feeFactor), source: C.SOURCE,
     },

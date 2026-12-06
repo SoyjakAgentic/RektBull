@@ -65,8 +65,10 @@ and update `constants.js` if not; an order sent to a router that lost its roles 
   price less the slippage for what sells; for a take-profit or stop-loss, its trigger price less (or plus) the slippage.
   Slippage is 0.5% unless the user picks another, at most 3%.
 
-RektBull refuses to prepare an open with leverage above GMX's own limit for the market (1 / `MIN_COLLATERAL_FACTOR`) or
-`GMX_MAX_LEVERAGE` (50×), below GMX's minimums (`MIN_COLLATERAL_USD`, `MIN_POSITION_SIZE_USD`), larger than GMX's room
+RektBull refuses to prepare an open with leverage above 90% of GMX's own limit for the market (1 /
+`MIN_COLLATERAL_FACTOR`) or `GMX_MAX_LEVERAGE` (50×), with collateral under twice GMX's `MIN_COLLATERAL_USD` (GMX checks
+both after its fees come out of the collateral, so an order right at either would be cancelled and the user would pay
+the keeper for nothing), below `MIN_POSITION_SIZE_USD`, larger than GMX's room
 to open on that side, without the USDC or the ETH for the execution fee, on a GMX price more than five minutes old, or
 with a take-profit or stop-loss on the wrong side of the price. GMX's limit can also tighten with open interest; an
 order over it is cancelled by GMX and the collateral comes back.
