@@ -294,6 +294,16 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
         ? { buyToken: d.coin, recipient: String(await c.holdOf(budget.owner)).toLowerCase() }
         : { buyToken: String(quote).toLowerCase(), recipient: String(contract).toLowerCase() };
       try { zx.readSettlerCall(swapData, want); } catch (err) { throw new CheckRefused(`The 0x calldata was refused: ${err.message}.`, checks); }
+      // A buy goes through 0x only for a coin no venue the contract has holds a pool of in the quote asset, asked of the
+      // contract's own lookup for every route; one that can't be read refuses it. (A sale isn't refused for a pool that
+      // appeared since the buy: anyone can open one, and a position must never be kept from selling by it.)
+      if (side === 'buy') {
+        const all = require('../trade/dexBudgetTx').candidates(chain, quote);
+        const found = await Promise.all(all.map(x => c.poolOf(d.coin, quote, { venue: x.venue, fee: x.fee, tickSpacing: x.tickSpacing, native: x.native })))
+          .catch(err => { throw new CheckRefused(`The venues' pools couldn't be read to allow 0x: ${err.shortMessage || err.message}.`, checks); });
+        const listed = all.find((x, i) => found[i] !== ethers.ZeroAddress);
+        if (listed) throw new CheckRefused(`${listed.name} has a pool for this coin and the budget's quote: it is bought there, not through 0x.`, checks);
+      }
       d.pool = '0x';
       checks.push({ check: 'route', ok: true, detail: `through 0x, its calldata ${side === 'buy' ? 'buying the coin for the owner\'s hold' : 'selling for the quote asset, to the contract'} (this service checks the depth and the price; the contract the limits and what arrived)`, source: `${chain} RPC (the contract's hold) and the calldata itself` });
     } else {

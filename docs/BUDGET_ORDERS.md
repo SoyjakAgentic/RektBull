@@ -608,7 +608,11 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
 0x, as its venue `ZEROEX` (255), instead of adding a venue at a time:
 
 - **Only when no listed venue has a pool** of the coin with the budget's quote asset (`routeFor`, `src/trade/dexBudgets.js`),
-  and only when `ZEROEX_API_KEY` is set. A coin with a listed pool is always bought there.
+  and only when `ZEROEX_API_KEY` is set. A coin with a listed pool is always bought there. A pool lookup that can't be read
+  (an RPC error) is never taken for no pool: the copy is skipped. The checks service enforces the rule on its own: it asks
+  the contract's `poolOf` for every route before signing a 0x buy, and refuses one while any has a pool, or when any can't
+  be read. A position bought through 0x sells through 0x, and its sale isn't refused for a pool opened since (anyone can
+  open one, and that mustn't keep a position from selling); the floor and the price gap still hold.
 - **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
   five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the
   coins that reached the contract) and set back to 0 after. AllowanceHolder lends that amount, for that one call, to the
@@ -624,8 +628,9 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   before using it (`src/trade/dexBudgetZeroEx.js`), and the checks service reads it again on its own before signing.
 - **What the contract no longer checks there:** the pool's depth and the price impact (it can't see where 0x routes).
   **The checks service checks them instead**, and the page says so: a buy needs DexScreener's liquidity for the coin,
-  the quote side (half of it), at least the budget's depth, and its least out within the budget's `maxImpactBps` of
-  DexScreener's price (as well as within `CHECKS_MAX_PRICE_GAP_BPS`); a sale, the usual gap. The trade service allows
+  summed across all its pairs (not only the pool 0x routes through), the quote side (half of it), at least the budget's
+  depth, and its least out within the budget's `maxImpactBps` of DexScreener's price (as well as within
+  `CHECKS_MAX_PRICE_GAP_BPS`); a sale, only the usual gap (and the contract's floor). The trade service allows
   half the budget's impact for slippage on these buys, leaving half for the trade's own impact. Everything else is
   the contract's as before: the limits, the market-cap ceiling on what was paid, the coins only to the hold, exits only
   to the user and never below cost less `maxLossBps`.

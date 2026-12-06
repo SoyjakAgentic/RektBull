@@ -285,6 +285,7 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
   const token = ethers.Wallet.createRandom().address.toLowerCase(); const owner = ethers.Wallet.createRandom().address; const weth = '0x4200000000000000000000000000000000000006';
   const hold = ethers.Wallet.createRandom().address.toLowerCase();
   const asked = [];
+  const pools = { at: null, fail: false }; // a listed venue's pool for the coin (by venue), or an unreadable lookup
   const provider = {
     call: async tx => {
       const p = iface.parseTransaction({ data: tx.data });
@@ -293,6 +294,10 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
       if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 2n * 10n ** 18n, 1]);
       if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 1, 5n]);
       if (p.name === 'holdOf') { assert.equal(p.args[0], owner, 'the budget owner\'s hold'); return iface.encodeFunctionResult('holdOf', [hold]); }
+      if (p.name === 'poolOf') {
+        if (pools.fail) throw new Error('RPC timeout');
+        return iface.encodeFunctionResult('poolOf', [Number(p.args[2].venue) === pools.at ? '0x' + 'a2'.repeat(20) : ethers.ZeroAddress]);
+      }
       throw new Error(`unexpected ${p.name}`);
     },
   };
@@ -310,7 +315,14 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
   const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120, swapData: buyData });
   assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the check names the calldata\'s hash');
   assert.notEqual(digest, service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120 }), 'and so is good for no other calldata');
-  assert.ok(!asked.includes('poolOf'), 'no listed pool is looked for');
+  const venues = require('../src/trade/dexBudgetTx').candidates('base', weth);
+  assert.equal(asked.filter(n => n === 'poolOf').length, venues.length, 'every listed route asked: none has a pool');
+  // A buy goes through 0x only for a coin no listed venue has a pool of; a lookup that can't be read refuses it.
+  pools.at = venues.at(-1).venue;
+  await assert.rejects(service.checkEvm(BUY, deps), new RegExp(`${venues.at(-1).name} has a pool for this coin and the budget's quote: it is bought there, not through 0x`));
+  pools.at = null; pools.fail = true;
+  await assert.rejects(service.checkEvm(BUY, deps), /The venues' pools couldn't be read to allow 0x/);
+  pools.fail = false;
   assert.deepEqual(r.checks.map(c => c.check), ['budget', 'route', 'depth', 'price']);
   // The calldata must pay the coins to the owner's hold, and buy this coin.
   const other = ethers.Wallet.createRandom().address;
@@ -333,7 +345,9 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
   await service.checkEvm({ ...BUY, minOut: undefined, simulate: true }, deps);
   // A sale: the proceeds in the quote asset, to the contract (which pays the owner after the fee); the usual gap only.
   const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '81', swapData: settlerCall(contract, weth) };
+  pools.at = venues[0].venue; // a pool that appeared since the buy: the sale isn't kept from selling by it
   const s = await service.checkEvm(SELL, deps);
+  pools.at = null;
   assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, amount: 5n, minOut: 81n, seq: 5n, deadline: 1_800_000_120, swapData: SELL.swapData }), s.signature), checker.address);
   await assert.rejects(service.checkEvm({ ...SELL, swapData: settlerCall(owner, weth) }, deps), /pays/, 'not straight to the owner: the contract takes its fee first');
   await assert.rejects(service.checkEvm({ ...SELL, minOut: '79' }, deps), /more than 20% under/);

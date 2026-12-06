@@ -191,7 +191,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match(prep.disclosure.dex, /Someone with both of RektBull's keys .* could spend your budget, within its limits, in pools they set up.*The most you can lose is still your budget\./);
   assert.match(prep.disclosure.checks_rule, /at most 10% over what that wallet paid.*RektBull's service, not the contract/);
   assert.match(prep.disclosure.contract, /a second key's signature \(RektBull's checks service\) on every buy and sale/);
-  assert.match(prep.disclosure.zero_ex, /through 0x instead.*checked by RektBull's checks service, from DexScreener's prices, not by the contract\. Your limits, the ceiling and the floor are still the contract's/);
+  assert.match(prep.disclosure.zero_ex, /through 0x instead.*the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener.*summed across all its pairs.*A sale is checked only against DexScreener's price \(within 20%\)\. Your limits, the ceiling and the floor are still the contract's/);
   // Opened: its receipt's BudgetOpened, which must be the budget prepared.
   const openHash = '0x' + '1'.repeat(64);
   const opened = [7n, owner, executor, checker.address, WETH, p.perTradeMax, p.periodMax, p.periodSecs, p.maxBuys, p.totalMax, p.maxMcap, p.minLiquidity, p.maxImpactBps, p.validUntil, p.maxLossBps];
@@ -581,6 +581,13 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       payTo = FOLLOWED;
       const zs1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd2'.repeat(32), usd: 300, amount_whole: 100 });
       assert.match((await budgets.fireCopy(zs1)).results[0].skipped, /0x couldn't route it: the 0x calldata pays/);
+      // The venues' pools unreadable (an RPC error): not taken for no pool, so not through 0x; skipped.
+      const UNREAD = '0x' + 'c2'.repeat(20);
+      chain.hold(UNREAD, ethers.ZeroAddress, 0n);
+      chain.poolOfFails = true;
+      const zsU = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: UNREAD, tx: '0x' + 'd4'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsU)).results[0].skipped, /No pool to buy in: its pools couldn't be read/);
+      chain.poolOfFails = false;
       assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       payTo = null;
       // Bought through 0x.

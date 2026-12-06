@@ -60,7 +60,7 @@ function standIn(chain = 'base') {
         case 'budgets': return out(...(s.budgets.get(k(c.args[0])) || emptyBudget));
         case 'recentOf': return out(Array(32).fill([0n, 0n]));
         case 'positions': return out(...(s.positions.get(k(c.args[0], c.args[1])) || emptyPos));
-        case 'poolOf': return out(s.pools.get(routeKey(c.args[0], c.args[1], c.args[2])) || ethers.ZeroAddress);
+        case 'poolOf': if (s.poolOfFails) throw new Error('RPC timeout'); return out(s.pools.get(routeKey(c.args[0], c.args[1], c.args[2])) || ethers.ZeroAddress);
         case 'openBudget': return out(s.nextId);
         case 'buy': {
           const [id, token, r, amountIn, minOut, deadline, sig, swapData] = c.args;

@@ -200,12 +200,14 @@ async function ready(chain) {
 
 /**
  * The routes the contract can trade `token` on in `quote`, kept a minute: those its venues' factories have a pool for
- * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }].
+ * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }]. Throws (and keeps
+ * nothing) when any lookup can't be read: a lookup that failed isn't a pool that isn't there, and with no pool a copy
+ * goes through 0x.
  */
 async function routesOf(chain, contract, token, quote) {
   return cached(`dex:budgets:routes:${chain}:${token}:${quote}`, 60, async () => {
     const all = tx.candidates(chain, quote);
-    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase()).catch(() => ZERO)));
+    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase())));
     return all.map((r, i) => ({ ...r, pool: pools[i], ...(params.PARAMS[chain].venues[r.venue - 1].lookup === params.LOOKUP.v4 ? { v4Id: tx.v4PoolId(token, quote, r) } : {}) }))
       .filter(r => r.pool !== ZERO);
   });
@@ -230,7 +232,7 @@ async function routeFor(chain, contract, token, quote, seen = null) {
     for (const id of [...ids].slice(0, V4_SEARCHES)) {
       const r = await tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
       if (!r) continue;
-      const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).catch(() => ZERO)).toLowerCase();
+      const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)])).toLowerCase(); // unreadable: thrown, never 0x
       if (pool !== ZERO) return { route: { ...r, pool, v4Id: id }, matched: true };
     }
   }
@@ -825,7 +827,7 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
     dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
-    zero_ex: `A coin none of those venues has a pool of in ${symbol} is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the pool depth (${minPool} ${symbol}) and the price impact (${maxImpactPct}%) are checked by RektBull's checks service, from DexScreener's prices, not by the contract. Your limits, the ceiling and the floor are still the contract's.`,
+    zero_ex: `A coin none of those venues has a pool of in ${symbol} is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A sale is checked only against DexScreener's price (within ${env.checksMaxPriceGapBps / 100}%). Your limits, the ceiling and the floor are still the contract's.`,
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };

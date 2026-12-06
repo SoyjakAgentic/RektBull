@@ -155,8 +155,9 @@
   contract calls only 0x's AllowanceHolder (fixed at deployment), lent exactly the trade's amount for that call, to reach the
   Settler 0x's own registry (fixed at deployment) names at that moment, with calldata the checker signed (its hash is in the
   signature); the coins go only to the user's hold and a sale's proceeds only to the contract, which measures what arrived, takes
-  the fee and pays the user. There the pool depth and price impact are the checks service's (its signed least out), not the
-  contract's, and the page must say so. Anyone can open a pool at any price on a DEX, so the page must say
+  the fee and pays the user; the checks service refuses a 0x buy while any listed venue has a pool (a sale isn't refused for
+  one opened since). There a buy's pool depth (the coin's liquidity across its pairs) and price impact are the checks service's
+  (its signed least out), a sale's price only its gap from DexScreener's, not the contract's, and the page must say so. Anyone can open a pool at any price on a DEX, so the page must say
   that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
   user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are
   the trade service's rules, not the contract's.
