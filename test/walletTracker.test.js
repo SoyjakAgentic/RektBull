@@ -111,12 +111,14 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   let head = 1000;
   const logsAsked = [];
   let blockLogs = [];
+  const stale = {}; // block -> its time, for a block older than the stand-in node's pace says
   const ERC20 = new ethers.Interface(['function symbol() view returns (string)', 'function decimals() view returns (uint8)']);
   rpc.evmRpc = async (chain, method, params) => {
     if (method === 'eth_blockNumber') return '0x' + (chain === 'base' ? head : 50).toString(16);
     if (method === 'eth_getTransactionByHash') return { from: W, to: ROUTER, value: '0x6f05b59d3b20000' };
     if (method === 'eth_getTransactionReceipt') return { from: W, to: ROUTER, logs: [] };
-    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + (Number(params[0]) * 2).toString(16) }; // a block every 2 seconds
+    // A block every 2 seconds, the newest one now (unless a block's time is set: stale[n]).
+    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + (stale[Number(params[0])] ?? (Math.floor(Date.now() / 1000) - (head - Number(params[0])) * 2)).toString(16) };
     if (method === 'eth_call') {
       const sel = params[0].data.slice(0, 10);
       if (sel === ERC20.getFunction('symbol').selector) return ERC20.encodeFunctionResult('symbol', [params[0].to === MEME ? 'MEME' : 'X']);
@@ -217,6 +219,247 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   assert.deepEqual([l.trades[1].label, l.trades[1].buy, l.trades[1].page], ['Smart money', `/trade?chain=base&token=${MEME}&side=buy#trade-card`, `/token?chain=base&token=${MEME}`]);
   assert.deepEqual(l.trades[0].other, { token: USDC, symbol: 'USDC', amount: 250 });
   assert.equal((await wt.list(c.id)).alerts_on, false);
+
+  // Far behind, with block times the node won't give (missing, or the request refused). Last read under two minutes
+  // ago: every missed block came after it, so they're all young enough and the read goes on from the cursor (a sale
+  // or an alert in them isn't lost). Last read longer ago: how old they are can't be told, so none of their trades is
+  // read (one could start a copy at today's prices); the read starts again from the newest block, and isn't stuck on it.
+  // The last read's age is taken when it's decided, so a slow lookup counts (just under two minutes, then 1.5 s more).
+  // Read on without block times, a buy is recorded and alerted but starts no automatic copy (its age can't be told:
+  // the node's newest block may have been minutes old), and a sale still fires the copies' exits.
+  const memeB = require('../src/trade/memeBudgets'), dexB = require('../src/trade/dexBudgets');
+  const realMemeBuy = memeB.onFollowedBuy, realDexBuy = dexB.onFollowedBuy;
+  // b copies W automatically, with a copy budget open on Base and both copy services on (the handlers, stood in for,
+  // check the budgets again themselves).
+  const env = require('../src/config/env');
+  const realFlags = [env.memeBudgetsEnabled, env.dexBudgetsEnabled];
+  env.memeBudgetsEnabled = env.dexBudgetsEnabled = true;
+  t.after(() => { [env.memeBudgetsEnabled, env.dexBudgetsEnabled] = realFlags; });
+  await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
+  const { rows: [dexBudget] } = await db.query(
+    `INSERT INTO dex_budgets (account_id, chain, contract, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until, state)
+     VALUES ($1, 'base', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'33'.repeat(20)}', '0x${'44'.repeat(20)}', 'WETH', 18, 1, 1, 3600, 1, 1, 1, 1, 100, 100, now() + interval '1 day', 'open') RETURNING id`, [b.id]);
+  const autoCopied = [];
+  memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
+  dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
+  let n = 0;
+  for (const answer of ['no time', 'refused']) {
+    for (const lastRead of ['recent', 'old', 'slow lookup', 'slow answer']) {
+      head = 1004 + 60 + 50;
+      logsAsked.length = 0;
+      autoCopied.length = 0;
+      copySales.length = 0;
+      const buy = H(200 + n++), sale = H(200 + n++);
+      blockLogs = [log(buy, MEME, POOL, W, 5n * 10n ** 18n, 1050), log(sale, MEME, W, POOL, 1n * 10n ** 18n, 1060), log(sale, USDC, POOL, W, 1_000000n, 1060)];
+      await db.query(`UPDATE wallet_tracker_cursors SET block = 1004, updated_at = now() - make_interval(secs => $1) WHERE chain = 'base'`,
+        [{ recent: 30, old: wt.MAX_BEHIND_S + 30, 'slow lookup': wt.MAX_BEHIND_S - 0.5, 'slow answer': wt.MAX_BEHIND_S - 0.5 }[lastRead]]);
+      // A slow answer from the database to the cursor's query: its wait counts too.
+      const realQuery = db.query;
+      if (lastRead === 'slow answer') {
+        db.query = async (...a) => {
+          const r = await realQuery.apply(db, a);
+          if (String(a[0]).includes('clock_timestamp() AS seen_at')) await new Promise(res => setTimeout(res, 1500));
+          return r;
+        };
+      }
+      const blockTimes = rpc.evmRpc;
+      rpc.evmRpc = async (chain, method, params) => {
+        if (method !== 'eth_getBlockByNumber') return blockTimes(chain, method, params);
+        if (lastRead === 'slow lookup') await new Promise(r => setTimeout(r, 1500));
+        return answer === 'no time' ? {} : Promise.reject(new Error('refused'));
+      };
+      try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; db.query = realQuery; }
+      const base = logsAsked.filter(x => x.chain === 'base');
+      assert.deepEqual([base[0]?.from, base[0]?.to], [lastRead === 'recent' ? 1005 : head, head],
+        `${lastRead === 'recent' ? 'on from the cursor' : 'from the newest block'} (${answer}, last read ${lastRead})`);
+      assert.equal(Number((await db.query(`SELECT block FROM wallet_tracker_cursors WHERE chain = 'base'`)).rows[0].block), head);
+      // (The stand-in node gives these logs for any range, so even the read from the newest block finds them.)
+      const seenTrades = (await db.query(`SELECT side FROM wallet_trades WHERE chain = 'base' AND tx_hash = ANY($1) ORDER BY side`, [[buy, sale]])).rows.map(x => x.side);
+      if (lastRead === 'recent') {
+        assert.deepEqual(seenTrades, ['buy', 'sell'], `recorded (${answer})`);
+        assert.deepEqual(autoCopied, [], `no automatic copy of a buy of unknown age (${answer})`);
+        assert.equal(copySales.length, 1, `the sale fires the copies' exits (${answer})`);
+      }
+    }
+  }
+  memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy;
+  blockLogs = [];
+
+  // A buy starts the automatic copies only if its own block is at most two minutes old, by that block's time: not the
+  // newest block's number (a node can give one minutes old) nor how far behind the read is. Here the reads are 10
+  // blocks behind (no pace lookup) and 60 behind (dated by the pace).
+  for (const gap of [10, 60]) {
+    for (const [what, blockTime, copied] of [
+      ['a fresh buy', null, true],
+      ['an old buy (a stale newest block)', Math.floor(Date.now() / 1000) - wt.MAX_BEHIND_S - 200, false],
+      ['a buy whose block time can\'t be read', 0, false],
+    ]) {
+      head += gap;
+      const block = head - 1;
+      autoCopied.length = 0;
+      if (blockTime !== null) stale[block] = blockTime;
+      memeB.onFollowedBuy = async (...a) => { autoCopied.push(['meme', ...a]); };
+      dexB.onFollowedBuy = async (...a) => { autoCopied.push(['dex', ...a]); };
+      const tx = H(300 + n++);
+      blockLogs = [log(tx, MEME, POOL, W, 5n * 10n ** 18n, block)];
+      logsAsked.length = 0;
+      try { await wt.tick(); } finally { memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; delete stale[block]; }
+      assert.equal(logsAsked.find(x => x.chain === 'base')?.from, head - gap + 1, `read on from the cursor (${gap} behind)`);
+      assert.equal((await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE tx_hash = $1`, [tx])).rows[0].n, 1, `${what}: recorded`);
+      assert.deepEqual(autoCopied.map(x => x[0]), copied ? ['meme', 'dex'] : [], `${what}, ${gap} blocks behind`);
+    }
+  }
+
+  // Each copy carries its buy's deadline (its block's time plus two minutes), checked when the signal's row is written
+  // (test/memeBudgets.test.js, test/dexBudgets.test.js): a buy checked under 2 s short of two minutes old, then a slow
+  // block time (2.5 s) for the next buy, is past its deadline by the time its copy would start, so none starts. The stand-ins here
+  // apply the same rule the database does.
+  {
+    head += 5;
+    const nowS = Math.floor(Date.now() / 1000);
+    const first = head - 3, second = head - 1;
+    const firstTime = nowS - (wt.MAX_BEHIND_S - 2);
+    stale[first] = firstTime;
+    const taken = [];
+    const handler = kind => async (...a) => { const { notAfter } = a[a.length - 1]; taken.push({ kind, notAfter, ok: Date.now() / 1000 <= notAfter }); };
+    memeB.onFollowedBuy = handler('meme');
+    dexB.onFollowedBuy = handler('dex');
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (method === 'eth_getBlockByNumber' && Number(params[0]) === second) await new Promise(r => setTimeout(r, 2500));
+      return blockTimes(chain, method, params);
+    };
+    blockLogs = [log(H(400), MEME, POOL, W, 5n * 10n ** 18n, first), log(H(401), MEME, POOL, W, 5n * 10n ** 18n, second)];
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy; blockLogs = []; delete stale[first]; }
+    const firstTaken = taken.filter(x => x.notAfter === firstTime + wt.MAX_BEHIND_S);
+    assert.equal(firstTaken.length, 2, 'both handlers are given the first buy\'s deadline: its block\'s time plus two minutes');
+    assert.ok(firstTaken.every(x => !x.ok), 'its deadline passed during the wait: no copy');
+    const secondTaken = taken.filter(x => !firstTaken.includes(x));
+    assert.deepEqual(secondTaken.map(x => [x.kind, x.ok]), [['meme', true], ['dex', true]], 'the second buy, fresh, is copied');
+  }
+
+  // The alerts don't wait for the copies' block-time lookups: a buy whose block time takes 3 s is alerted before it's
+  // in. A block time that can't be read is asked for once in a batch, however many of its buys are in that block; all
+  // of a batch's lookups end within LOOKUP.ms (a time not in by then: not copied; none started after it). And no block time is asked for when
+  // nobody copies the wallet automatically (auto_copy, with a copy budget open on that chain), or when copying is off.
+  {
+    const myAgents = require('../src/services/myAgents');
+    const realRaise = myAgents.raise;
+    const events = [];
+    myAgents.raise = async (...a) => { events.push('alert'); return realRaise.apply(myAgents, a); };
+    memeB.onFollowedBuy = async () => { events.push('copy'); };
+    dexB.onFollowedBuy = async () => { events.push('copy'); };
+    const blockTimes = rpc.evmRpc;
+    const asked = [];
+    let lookup;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (method !== 'eth_getBlockByNumber' || chain !== 'base') return blockTimes(chain, method, params);
+      asked.push(Number(params[0]));
+      if (lookup === 'refused') throw new Error('refused');
+      await new Promise(r => setTimeout(r, lookup === 'slow' ? 3000 : 2500));
+      events.push('block time');
+      return blockTimes(chain, method, params);
+    };
+    const realLookup = wt.LOOKUP.ms;
+    const run = async (how, buys, { blocks = 1 } = {}) => {
+      lookup = how;
+      head += 3 + blocks;
+      blockLogs = Array.from({ length: buys }, (_, i) => log(H(500 + n++), MEME, POOL, W, 5n * 10n ** 18n, head - 1 - (i % blocks)));
+      events.length = 0;
+      asked.length = 0;
+      wt.alertWindow().left = wt.ALERTS_PER_TICK; // (the earlier reads may have spent this window's alerts)
+      const started = Date.now();
+      try { await wt.tick(); } finally { blockLogs = []; }
+      return Date.now() - started;
+    };
+    try {
+      await run('slow', 1);
+      assert.deepEqual(events, ['alert', 'alert', 'block time', 'copy', 'copy'], 'both followers alerted before the block time is in; then the copies');
+
+      await run('refused', 3);
+      assert.deepEqual(asked, [head - 1], 'one lookup for the three buys in that block');
+      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: their age can\'t be told');
+      assert.equal(events.filter(e => e === 'alert').length, 6, 'alerted');
+
+      wt.LOOKUP.ms = 300;
+      // With the clock running behind the timers (a timer can fire before the clock shows its time; here the clock runs
+      // 10% slow), none starts once the time is up either.
+      const realNow = Date.now, from = realNow();
+      Date.now = () => from + Math.floor((realNow() - from) * 0.9);
+      let took;
+      try { took = await run('late', 6, { blocks: 6 }); } finally { Date.now = realNow; }
+      assert.ok(took < 2000, `the lookups end within LOOKUP.ms (the read took ${took} ms)`);
+      assert.equal(asked.length, 4, 'four lookups at a time, and none started once the time is up');
+      assert.equal(events.filter(e => e === 'copy').length, 0, 'not copied: their block times weren\'t in');
+      wt.LOOKUP.ms = realLookup;
+      await new Promise(r => setTimeout(r, 2600)); // (the late answer, for nothing)
+
+      await db.query(`UPDATE followed_wallets SET auto_copy = false WHERE account_id = $1 AND address = $2`, [b.id, W]);
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'nobody copies W automatically: no block time asked for');
+      await db.query(`UPDATE followed_wallets SET auto_copy = true WHERE account_id = $1 AND address = $2`, [b.id, W]);
+      // auto_copy on, but no copy budget open on Base: no block time asked for either.
+      await db.query(`UPDATE dex_budgets SET state = 'cancelled' WHERE id = $1`, [dexBudget.id]);
+      await db.query(
+        `INSERT INTO meme_budgets (account_id, chain, contract, owner, executor, quote, quote_symbol, kind, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, state)
+         VALUES ($1, 'base', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'44'.repeat(20)}', 'WETH', $2, 1, 1, 3600, 1, 1, 1, 100, now() + interval '1 day', 'open'),
+                ($1, 'bsc', '0x${'11'.repeat(20)}', '0x${'cd'.repeat(20)}', '0x${'22'.repeat(20)}', '0x${'55'.repeat(20)}', 'WBNB', 'copy', 1, 1, 3600, 1, 1, 1, 100, now() + interval '1 day', 'open')`, [b.id, 'snipe']);
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'no open copy budget on Base (a closed one, a sniping one, one on BNB Chain): no block time asked for');
+      // A meme copy budget open on Base counts as well.
+      await db.query(`UPDATE meme_budgets SET kind = 'copy' WHERE account_id = $1 AND chain = 'base'`, [b.id]);
+      await run('slow', 1);
+      assert.equal(asked.length, 1, 'a meme copy budget on Base: asked for');
+      await db.query(`DELETE FROM meme_budgets WHERE account_id = $1`, [b.id]);
+      await db.query(`UPDATE dex_budgets SET state = 'open' WHERE id = $1`, [dexBudget.id]);
+      env.memeBudgetsEnabled = env.dexBudgetsEnabled = false;
+      await run('slow', 1);
+      assert.deepEqual([asked, events], [[], ['alert', 'alert']], 'copying off: no block time asked for');
+    } finally {
+      myAgents.raise = realRaise; rpc.evmRpc = blockTimes; memeB.onFollowedBuy = realMemeBuy; dexB.onFollowedBuy = realDexBuy;
+      wt.LOOKUP.ms = realLookup; env.memeBudgetsEnabled = env.dexBudgetsEnabled = true;
+    }
+  }
+
+  // The cursor is stamped with the time from before the newest block was asked for, not when the read's work ends.
+  {
+    head += 2;
+    let askedAt;
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => {
+      if (chain === 'base' && method === 'eth_blockNumber') askedAt = (await db.query('SELECT clock_timestamp() AS t')).rows[0].t;
+      return blockTimes(chain, method, params);
+    };
+    const logsOf = rpc.evmTopicLogs;
+    rpc.evmTopicLogs = async (...a) => { await new Promise(r => setTimeout(r, 300)); return logsOf(...a); }; // a slow read
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; rpc.evmTopicLogs = logsOf; }
+    const { rows: [c] } = await db.query(`SELECT block, updated_at, clock_timestamp() - updated_at > interval '0.3 s' AS slow FROM wallet_tracker_cursors WHERE chain = 'base'`);
+    assert.equal(Number(c.block), head);
+    assert.ok(askedAt && c.updated_at <= askedAt, 'stamped before the newest block was asked for');
+    assert.equal(c.slow, true, 'not the time the write was made');
+  }
+
+  // A slow read, then the next read far behind with block times unreadable: the slow read's work doesn't make the
+  // missed blocks look younger. Its stamp is moved back as if it were (two minutes less 1 s) ago; counted from the
+  // stamp (before the newest block was asked for, 1.5 s before the write), that's past two minutes, so the read
+  // starts again from the newest block. Counted from the write's time it would have read on.
+  {
+    head += 2;
+    const logsOf = rpc.evmTopicLogs;
+    rpc.evmTopicLogs = async (...a) => { await new Promise(r => setTimeout(r, 1500)); return logsOf(...a); }; // a slow read
+    try { await wt.tick(); } finally { rpc.evmTopicLogs = logsOf; }
+    await db.query(`UPDATE wallet_tracker_cursors SET updated_at = updated_at - make_interval(secs => $1) WHERE chain = 'base'`, [wt.MAX_BEHIND_S - 1]);
+    head += 60;
+    logsAsked.length = 0;
+    // No pace kept from the reads above: the lookup is made, and refused.
+    require('../src/lib/cache')._memory.delete('tracker:pace:base');
+    await db.query(`DELETE FROM cache WHERE key = 'tracker:pace:base'`);
+    const blockTimes = rpc.evmRpc;
+    rpc.evmRpc = async (chain, method, params) => (method === 'eth_getBlockByNumber' ? Promise.reject(new Error('refused')) : blockTimes(chain, method, params));
+    try { await wt.tick(); } finally { rpc.evmRpc = blockTimes; }
+    assert.deepEqual([logsAsked.find(x => x.chain === 'base')?.from, logsAsked.find(x => x.chain === 'base')?.to], [head, head], 'a slow read then a failed lookup: from the newest block');
+  }
+  await db.query(`UPDATE wallet_tracker_cursors SET block = 1004 WHERE chain = 'base'`);
 
   // Far behind (the worker was down): starts again from the newest block instead of alerting old trades.
   head = 1004 + 60 + 50; // two minutes at a block every 2 seconds is 60 blocks

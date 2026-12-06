@@ -45,7 +45,19 @@ RektBull's own node, instead of the tracker asking every few seconds:
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
-  backstop reads what's final. Alerts stay at most 20 every 5 seconds, shared
+  backstop reads what's final. A pushed transaction more than 50 blocks
+  and more than two minutes behind the chain's newest block isn't a signal (a
+  subscription pushes only new blocks, so it's a provider replaying an old one),
+  and is left out. These are the limits the tracker's own reads use, but
+  applied to each pushed transaction: the reads apply them to where they start,
+  so a read that fell that far behind starts again from the newest block and
+  skips every block in between, recent ones included (a trade pushed then is
+  still taken; one whose push was lost too is missed, with no alert). If its age can't be checked
+  (the node doesn't answer, or answers with something that isn't a block
+  number or a block time), it's asked again on the next plans, for two
+  minutes from when it was first asked, as a receipt not read yet is. A check
+  that answers after the stream stopped changes nothing: what it was asking is
+  left to the backstop, and a new stream's own retries stay as they are. Alerts stay at most 20 every 5 seconds, shared
   by every chain and the pushed trades (the rest are recorded and shown). A
   receipt the node doesn't have yet is asked for
   again at once, then on each plan (every 15 seconds) for two minutes, besides
@@ -61,10 +73,24 @@ RektBull's own node, instead of the tracker asking every few seconds:
   about 9 million a month), counted in the shared cache, so switching the
   stream off and on, a restart or another worker taking over doesn't give the
   day's budget back (a worker taking the lock reads it from the database, and
-  doesn't stream if it can't; the count is written to the database every 5
-  seconds while it leads, whatever a plan is doing, so an abrupt exit loses at
-  most 5 seconds of it; it's never lowered; and one letting go saves it first,
-  trying again if the write fails). It's checked on every pushed log: at it, the
+  doesn't stream if it can't; a write of the count to the database is tried
+  every 5 seconds while it leads, whatever a plan is doing, so an abrupt exit
+  loses what was counted since the last write that went through: about 5
+  seconds while the database answers, more while writes fail or are slow;
+  it's never lowered; and one letting go after streaming, with more counted than
+  it last saved or read from the database, keeps the lock, so no other worker streams, until the count
+  is saved, trying again and again (a write with no answer in 10 seconds
+  counts as failed; the timer's writes go through the pool, whose connection is
+  then closed, so writes that hang never take its connections from everything
+  else; the final ones go through the lock's own connection, one after another),
+  unless the lock's own database connection is lost, which lets the lock go
+  with it, or doesn't answer within 10 seconds (then the lock is let go, or that
+  connection closed, which lets it go too), or the
+  worker is shutting down). Since the final write goes through the lock's own
+  connection, the lock goes only once that write has ended, committed or not,
+  even when the worker gives up on it: the database ends a connection's session,
+  and so its lock, only after the statement under way, so a next leader never
+  reads a lower count that a late write then raises under it. It's checked on every pushed log: at it, the
   connections are closed until the next UTC day (closing ends every
   subscription at the provider, which an unsubscribe can't promise) and every
   chain is polled.
@@ -72,11 +98,16 @@ RektBull's own node, instead of the tracker asking every few seconds:
   arrive (and count): the provider's plan is the hard cap.
 - **The saved setting** is read from the database on each plan, so a worker
   that just started never streams (sending the followed wallets to the
-  provider) while the owner has it switched off. If it can't be read, the
-  stream stops (its permission can't be checked) and every chain is polled
-  until it can.
+  provider) while the owner has it switched off. A plan still opening
+  connections 5 seconds after it read the setting (a node slow to answer)
+  reads it again before the next one, and a budget lowered meanwhile applies
+  from there; the budget is checked again right before each connection. If it can't be read, the stream stops
+  (its permission can't be checked) and every chain is polled until it can.
 - **One plan at a time:** plans run in order, never overlapping (one still
-  running when the next is due is skipped), and a plan the stream was stopped
+  running when the next is due is skipped); on each connection, one change of
+  its subscriptions at a time (a plan's and a reconnect's never both subscribe
+  the same filter, which would leave one the provider bills for and RektBull
+  has no id to end); and a plan the stream was stopped
   under (switched off, the setting unreadable, the lock lost, the worker
   shutting down) opens nothing more.
 - **The admin panel:** Controls, "Wallet Tracker over WebSocket" (on, the
@@ -113,7 +144,12 @@ Arbitrum and BNB Chain are always read (keyless endpoints answer their log
 queries). Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism
 and Unichain are read once `RPC_URLS_<CHAIN>` is set (no keyless endpoint
 answers a log query by topics alone there); following wallets on them needs no
-change, since an EVM address is the same on every chain. On those chains, what
+change, since an EVM address is the same on every chain. That URL is the same
+one the Trade desk and the rest of RektBull use there, so setting it for them
+also starts the tracker's reads on that chain: the followed wallets go to that
+provider in the reads' filters, and the reads are billed on that account,
+whether the stream is on or not (switching the Wallet Tracker agent off stops
+them). On those chains, what
 trades are paid in is the Trade desk's own bases (`trade/chains.js`): the
 wrapped native coin (WPOL, WHYPE, WAVAX, WMON, WETH) and the dollars (USDC,
 USDT, USDT0, USDG). Arc's native coin is USDC, with no wrapped form, so a sale
@@ -139,6 +175,100 @@ own price; "not priced" is shown as no dollar figure, never a guess.
 **Not seen:** a trade paid in ETH from a smart-contract wallet (sent by a
 bundler); a sale into a pool that pays native ETH without WETH (some Uniswap v4
 pools).
+
+**Falling behind:** a read that starts more than 50 blocks behind the newest
+block estimates how old those blocks are, and if that's more than two minutes it
+starts again from the newest block. The estimate comes from the chain's pace (its
+average time per block over its last 1,000 blocks, from their own block times,
+kept for an hour; Base makes one about every 0.2 seconds now), not from the missed
+blocks' own times, so the cutoff isn't exact: if the pace has changed within the
+hour, a read can skip blocks a little under two minutes old, or read on through
+some a little older. A read 50 blocks behind or less reads on from where it was,
+without that check. If the node doesn't give block times, the time of the last
+read that moved the cursor is used instead: the database's clock just before that
+read asked for the newest block (not when it finished; a read that finds no new
+block moves neither the cursor nor this time). If that was under two minutes ago,
+counting the wait for the block times, the read goes on from where it was (a sale
+or an alert in those blocks isn't lost). That time doesn't bound the blocks' age:
+a node can give a newest block that's minutes old, and the blocks after it, read
+once it catches up, can be as old. So on that read the trades are recorded and
+alerted and a sale fires the copies' exits, but no buy starts an automatic copy.
+If it was longer ago, how old the missed blocks are can't be told, so they're
+treated as too old (a trade in them could start a copy at today's prices) and the
+read starts again from the newest block too. Blocks skipped either way aren't
+read: a sale in them that the stream didn't push doesn't fire the copies' exits
+(each copy's own take-profit, stop-loss and time limit still apply). A chain
+that can't be read keeps its place, so the next read picks up what was missed,
+subject to the same check: if by then it's more than 50 blocks and two minutes
+behind, it starts again from the newest block, and the missed blocks' trades,
+sales included, aren't read.
+
+**Automatic copies only of fresh buys:** whatever the read, a buy starts an
+automatic copy (a copy budget's: Meme Budgets on BNB Chain and Base, DEX Budgets
+on Ethereum, Arbitrum, Base and BNB Chain) only if
+its own block is at most two minutes old by that block's time. The newest
+block's number isn't enough (a node can give one that's minutes old), and
+neither is how far behind the read was (a read 50 blocks behind or less isn't
+dated at all). A buy whose block time can't be read isn't copied. The copy
+signal carries the buy's deadline (its block's time plus two minutes), and the
+signal is written only if the database's clock is still before it then, after
+every lookup on the way, so a buy checked just in time can't start a copy late.
+The signal keeps its deadline (`not_after`), and the copy services check it
+again when they take the signal, once their checks are done, once each buy is
+simulated, and last inside the database transaction that records the signed
+buy and its position, just before it commits (past it, rolled back: nothing
+recorded, the position as it was, nothing sent; a commit that ends after the
+deadline still stands, so a buy can be sent a moment late, within its least
+out): a signal taken late buys nothing, and a deadline that passes partway
+stops the buys still to come. A buy the copied wallet has sold since isn't
+copied (checked when the signal is taken, and again before each budget's buy):
+a sale in the buy's block or a later one, by block rather than by when
+each was recorded (a sale whose receipt was read late is recorded after later
+buys); a sale in the buy's own block counts, as two trades in one block can't
+be ordered. A sale that comes while a copy is prepared still reaches the
+position: it opens, or stays, with the sale requested, and one recorded while
+the buy itself is being recorded (when the sale's own signal finds no position
+yet) is requested just after that commits. And every pass of the copy
+services looks again for such a sale on each open copy (its position keeps the
+copied buy's transaction and block, migration 074; the block because the tracker's
+own record of the buy goes after 35 days and a copy can stay open longer), so one
+whose moment was missed (a restart just after the commit, say) is still requested.
+It's checked on the position as it is when it's written, so a newer copy recorded
+on it meanwhile is judged by its own buy. A copy opened before migration 074 (no
+block kept) isn't swept: its sale is requested only as the tracker records it.
+When another followed wallet's buy is copied into a position whose sale is already
+requested (two wallets, one budget, one coin), the request stays; it's dropped
+only when the same wallet buys again. (While a release goes out or is rolled back, a
+copy service from before `not_after` (migration 073) may take signals and ignore
+`not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
+from when the signal was written, checked when it's taken; a signal is written
+up to two minutes after the buy, so for those minutes a copy can start about
+seven minutes after the copied buy, or later after that service's own checks.)
+A buy that every private relay plainly refuses (an error answer or an HTTP 4xx)
+is sent publicly only while its deadline still holds; past it, it's marked failed
+and not sent, unless the confirmation worker has already sent it publicly. A relay
+that times out, drops the connection or answers with a 5xx may hold the buy all
+the same, so then it's sent publicly as before, even past its deadline (still
+within its least out), and stays tracked: marking it failed would free its nonce
+for another trade while it could still land.
+A buy sent in time can still land later (a private send then sent publicly, or
+a slow block), and so can a buy whose worker stopped between recording it and
+sending it, when private relays are set up: the confirmation worker sends every
+recorded private buy once the relays' grace is over, because it can't tell one
+never sent from one a relay already holds, and leaving its nonce unused would
+hold up every later transaction from that key, exits included. Without private
+relays, a buy recorded but never sent stays unsent: its nonce came from the
+node's own pending count, so the next transaction takes it, and the buy is
+marked failed once it's gone 30 minutes unseen. What such a buy pays is bounded by
+its least out, simulated in time, and on DEX Budgets by the checks service's
+own deadline. Every buy is still recorded and
+alerted (within the alert budget, like every trade: past it, recorded and shown,
+not alerted), and every sale still fires the copies' exits. Block times are asked for only for buys that could start a copy (a copy
+service is on, and someone copies that wallet automatically and has a copy
+budget open on that chain), each block once
+in a batch, a failure too, four at a time, and all within 10 seconds (a time
+not in by then: not copied; no lookup starts after it). The alerts don't wait for them: a batch's copies and its alerts go
+at once.
 
 ## Solana (built 23 November 2026, with the Yellowstone stream)
 
@@ -166,11 +296,6 @@ pools).
   - the token check and, for a young token, the bundle check, on a buy alert;
   - the alert, with Solscan's link and the buy ready on the Trade desk;
   - at most 60 alerts a minute, the rest recorded and shown, not alerted.
-
-**Falling behind:** a read that's more than two minutes behind starts again from
-the newest block (the chain's pace is measured from its own blocks; Base makes
-one about every 0.2 seconds now). A chain that can't be read keeps its place,
-so the next read picks up what was missed.
 
 ## Copying a buy (one tap, built 26 November 2026)
 

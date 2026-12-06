@@ -25,7 +25,19 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
     if (url.includes('48')) return { error: { message: 'already known' } };
     throw Object.assign(new Error('down'), { response: { status: 503 } });
   });
-  assert.deepEqual(await ps.sendEvm('bsc', '0x02'), { accepted: ['48 Club'], refused: [{ relay: 'BlockRazor', error: 'HTTP 503' }] });
+  // (A 5xx may have reached it: unsure.)
+  assert.deepEqual(await ps.sendEvm('bsc', '0x02'), { accepted: ['48 Club'], refused: [{ relay: 'BlockRazor', error: 'HTTP 503' }], unsure: true });
+  // A plain refusal (a JSON-RPC error, an HTTP 4xx) is sure; a timeout or a lost connection isn't.
+  ps._setTransport(async url => {
+    if (url.includes('48')) return { error: { message: 'nonce too low' } };
+    throw Object.assign(new Error('bad request'), { response: { status: 400 } });
+  });
+  assert.deepEqual(await ps.sendEvm('bsc', '0x02'), { accepted: [], refused: [{ relay: '48 Club', error: 'nonce too low' }, { relay: 'BlockRazor', error: 'HTTP 400' }], unsure: false });
+  ps._setTransport(async url => {
+    if (url.includes('48')) return { error: { message: 'refused' } };
+    throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} });
+  });
+  assert.equal((await ps.sendEvm('bsc', '0x02')).unsure, true, 'a relay that timed out may hold it');
 
   // The tip: Jito's tip floor in SOL, the 75th percentile when urgent, at least 1,000 lamports, at most the cap.
   env.solanaJitoTipMaxLamports = 200_000;
