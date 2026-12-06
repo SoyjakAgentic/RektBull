@@ -131,7 +131,7 @@ const FAQ = {
   ],
   '/gmx': [
     ['Can RektBull move my money on GMX?', 'No. RektBull prepares each order and your own wallet sends it to GMX\'s contracts on Arbitrum. Every order pays out only to your wallet, and the only approval asked is for exactly the USDC of the order you\'re placing, to GMX\'s Router.'],
-    ['What does RektBull charge on GMX?', 'GMX\'s UI fee: a share of the position size each order opens or closes (0.01% by default), fixed into the order when it\'s created and taken by GMX only when the order executes. Nothing is taken if it\'s cancelled. GMX\'s own fees and the network\'s are separate.'],
+    ['What does RektBull charge on GMX?', 'GMX\'s UI fee: a share of the position size each order opens or closes (0.025% by default), fixed into the order when it\'s created and taken by GMX only when the order executes. Nothing is taken if it\'s cancelled. GMX\'s own fees and the network\'s are separate.'],
     ['What is the execution fee?', 'A little ETH that pays GMX\'s keepers to fill the order. RektBull works it out from GMX\'s own settings with room for gas prices to move; GMX sends back what the keeper doesn\'t use.'],
   ],
   '/aster': [

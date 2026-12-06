@@ -22,7 +22,7 @@
   carries `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit,
   nothing at a loss, accepted only from the trade service. GMX v2 perps on Arbitrum (docs/GMX.md) carry GMX's UI fee:
   every order the user's own wallet sends to GMX's contracts names RektBull's receiver (`GMX_UI_FEE_RECEIVER`), whose
-  rate (0.01%, set onchain by the receiver; GMX's cap is 0.1%) GMX fixes into the order when it's created and takes from
+  rate (0.025%, set onchain by the receiver; GMX's cap is 0.1%) GMX fixes into the order when it's created and takes from
   its size only when it executes; no order is prepared while that rate is above `GMX_UI_FEE_TENTHS_BPS`. Each order pays
   only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the

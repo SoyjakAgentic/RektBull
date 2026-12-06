@@ -80,7 +80,9 @@ GMX lets an interface name a **UI fee receiver** in each order. The receiver set
 live). GMX fixes the receiver's rate into the order **when it's created** and takes the fee from the order's size when
 it **executes**; a cancelled order pays nothing. The receiver claims what's built up with `ExchangeRouter.claimUiFees`.
 
-- The rate is meant to be **0.01%** (`GMX_UI_FEE_TENTHS_BPS=10`), the same as Hyperliquid's and Aster's manual fee.
+- The rate is meant to be **0.025%** (`GMX_UI_FEE_TENTHS_BPS=25`), the same as Hyperliquid's and Aster's manual fee, and
+  in line with what trading terminals charge on Hyperliquid (Axiom 0.024%, measured by WatchCrypto from Hyperliquid's
+  fills, 23 to 29 November 2026).
 - Before preparing any order, the server reads the receiver's rate from GMX's DataStore (`UI_FEE_FACTOR` for the
   receiver, capped at `MAX_UI_FEE_FACTOR`, as GMX caps it) and **prepares nothing while it's above
   `GMX_UI_FEE_TENTHS_BPS`**, so a rate set too high onchain can't reach a user.
@@ -100,8 +102,8 @@ cancelling and reading never stop.
 ## Setting it up
 
 1. **The receiver.** Pick RektBull's UI fee receiver: a Ledger account is fine (it only sets its rate and claims).
-   From it, on Arbitrum, call `ExchangeRouter.setUiFeeFactor(100000000000000000000000000)` (1e26 = 0.01%). Set
-   `GMX_UI_FEE_RECEIVER` to its address and, if not 0.01%, `GMX_UI_FEE_TENTHS_BPS`.
+   From it, on Arbitrum, call `ExchangeRouter.setUiFeeFactor(250000000000000000000000000)` (2.5e26 = 0.025%). Set
+   `GMX_UI_FEE_RECEIVER` to its address and, if not 0.025%, `GMX_UI_FEE_TENTHS_BPS`.
 2. Set `GMX_ENABLED=true`.
 3. **Test it live with a small position** before telling anyone: open $10 at 2× with a stop-loss, check the order
    shows RektBull's receiver and rate on GMX, close it, and later claim the fees with `claimUiFees`.

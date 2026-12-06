@@ -372,8 +372,8 @@ RektBull's **UI fee receiver** (`GMX_UI_FEE_RECEIVER`, a public address). GMX fi
 when it's created and takes the fee from the order's size **only when it executes**; a cancelled order pays nothing.
 
 - **The rate is set onchain by the receiver** (`ExchangeRouter.setUiFeeFactor`), capped by GMX at 0.1%; it's meant to
-  be 0.01%. The server reads it before preparing any order and prepares nothing while it's above
-  `GMX_UI_FEE_TENTHS_BPS` (10 = 0.01%).
+  be 0.025%. The server reads it before preparing any order and prepares nothing while it's above
+  `GMX_UI_FEE_TENTHS_BPS` (25 = 0.025%).
 - **No approval for the fee**: the only approval is the order's own USDC, exactly, to GMX's Router, for trading.
 - The receiver claims what's built up with `ExchangeRouter.claimUiFees`. Points and referral credit on GMX fees aren't
   counted yet.
