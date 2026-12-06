@@ -152,8 +152,12 @@ These need a GitHub App installed by an owner of the repository's organisation:
   its review allowance runs out, a push isn't reviewed: CodeRabbit then posts a rate-limit comment and a passing check
   titled "Review rate limited" (passing by design); `@coderabbitai rate limit` says when to ask again. Its
   semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are
-  skipped, and only the organisation's members can direct it in comments. Its findings are checked against the code
-  like any reviewer's; a security finding stays open until the owner decides.
+  skipped, and only the organisation's members can direct it in comments. Since 6 December 2026 it reports only bugs
+  and security problems (the owner's choice: doc wording, test polish, unlikely edge cases and design notes held pull
+  requests back): the `quiet` profile, instructions saying what counts, and its generated tests, title and description
+  checks, effort estimates and related-issue and label suggestions turned off. Its findings are checked against the
+  code like any reviewer's, and acted on only where the risk is real (money spent or lost, a wrong trade or exit,
+  security, data loss, or a bug that would happen in use); a security finding stays open until the owner decides.
 - **Snyk and Endor Labs:** not needed for now. They repeat OSV and Dependabot; Endor's reachability analysis would help
   only if dependency alerts become noisy.
 

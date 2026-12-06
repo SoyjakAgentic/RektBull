@@ -4,15 +4,31 @@
 # against the code before anything changes, and a security finding stays open until the owner decides.
 language: en-GB
 tone_instructions: >-
-  Plain English, short sentences. Say what is wrong, where, and what would go wrong for a user or for RektBull.
-  Name the rule in CLAUDE.md a change breaks. No praise, no filler.
+  Report only bugs and security problems, in plain short sentences: what is wrong, where, and what would go wrong.
+  No style, wording, docs, test polish or design comments. No praise.
 
 reviews:
-  profile: chill
+  # Only bugs and security (the owner's choice, 6 December 2026): the quietest profile, and the "**" instructions below
+  # say what counts. Doc wording, test polish, unlikely edge cases and design notes held pull requests back.
+  profile: quiet
   poem: false
   in_progress_fortune: false
   sequence_diagrams: false
   suggested_reviewers: false
+  estimate_code_review_effort: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  finishing_touches:
+    unit_tests:
+      enabled: false
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
   # Generated or recorded files: lockfiles (checked by OSV-Scanner and Socket), recorded API responses, the Snap's
   # bundle checksum, and deployment records.
   path_filters:
@@ -41,7 +57,12 @@ reviews:
   path_instructions:
     - path: "**"
       instructions: >-
-        RektBull never holds user funds or user keys: agents may prepare transactions, the user signs. The server must
+        Comment only on a bug or a security problem: something that would go wrong when the code runs, such as money
+        spent, charged or paid wrongly or lost, a wrong trade or exit, a key or secret exposed, a permission widened,
+        data lost, or a crash or wrong result in normal use. Don't comment on style, naming, wording, documentation,
+        comments, test structure or coverage, refactoring, architecture, or edge cases that need an unlikely chain of
+        events; and don't repeat a finding already answered on the pull request. If unsure it's a real bug, leave it
+        out. RektBull never holds user funds or user keys: agents may prepare transactions, the user signs. The server must
         never receive a private key, xprv or mnemonic. RektBull's own keys live in Google Cloud KMS and are used only
         by the trade service (the checks key only by the checks service). Payments are crypto only (no card
         processors). Flag any change that moves money to an address other than the user's own, widens what an
@@ -100,8 +121,12 @@ reviews:
         true. No secrets or private endpoints in client code; escape anything shown from user or API input.
     - path: "test/**"
       instructions: >-
-        Tests are never skipped, disabled or weakened to get green. Flag a test that no longer checks what its name
-        says.
+        Report only a test that is skipped, disabled or weakened so that a real bug would pass. No comments on test
+        style, naming, structure, coverage or flakiness that hasn't happened.
+    - path: "**/*.md"
+      instructions: >-
+        Report only text that tells users something false about money, fees, keys, permissions or limits, compared
+        with the code. No comments on wording, style, structure or completeness.
     - path: ".github/workflows/**"
       instructions: >-
         Every action is pinned to a full commit SHA with its version in a comment, at least two weeks old; permissions
