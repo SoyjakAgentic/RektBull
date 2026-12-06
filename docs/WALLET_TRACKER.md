@@ -250,7 +250,11 @@ and not sent, unless the confirmation worker has already sent it publicly. A rel
 that times out, drops the connection or answers with a 5xx may hold the buy all
 the same, so then it's sent publicly as before, even past its deadline (still
 within its least out), and stays tracked: marking it failed would free its nonce
-for another trade while it could still land.
+for another trade while it could still land. For the same reason, a public send
+that errs doesn't mark a buy failed when the node says it already has it or its
+nonce is used (most likely by this very buy), or when a relay may hold it; it
+stays sent, and the confirmation worker follows it and fails it only if it isn't
+seen within 30 minutes.
 A buy sent in time can still land later (a private send then sent publicly, or
 a slow block), and so can a buy whose worker stopped between recording it and
 sending it, when private relays are set up: the confirmation worker sends every

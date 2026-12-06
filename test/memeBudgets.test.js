@@ -308,6 +308,24 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
     assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
     await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
+    // The public send errs after the relays: kept as sent when the node already has it or its nonce is used, or when
+    // a relay that timed out may hold it; failed only when nothing may hold it.
+    const publicErr = async (relay, error, state, what, hh) => {
+      pending++;
+    relayAt = soon(); relayAsked = 0;
+      privateSend._setTransport(relay);
+      chain.broadcastError = Object.assign(new Error(error), { shortMessage: error });
+      let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.equal((await last()).state, state, what);
+      await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way: the next is the same buy)
+    };
+    const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
+    const timesOut = async () => { relayAsked++; throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); };
+    await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
+    await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
+    await publicErr(timesOut, 'insufficient funds for gas', 'sent', 'a relay that timed out may hold it', 'e3');
+    await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });

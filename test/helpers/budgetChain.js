@@ -117,7 +117,7 @@ function standIn() {
       getFeeData: async () => ({ maxFeePerGas: 1_000_000_000n, gasPrice: 1_000_000_000n }),
       getTransactionCount: async () => 0,
       getTransactionReceipt: async h => s.receipts.get(h) || null,
-      broadcastTransaction: async raw => { s.sent.push({ chain, raw, tx: ethers.Transaction.from(raw) }); },
+      broadcastTransaction: async raw => { if (s.broadcastError) throw s.broadcastError; s.sent.push({ chain, raw, tx: ethers.Transaction.from(raw) }); },
       call: async c => { s.calls.push({ to: c.to.toLowerCase() }); return answer(c); },
     };
   };
