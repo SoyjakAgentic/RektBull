@@ -314,7 +314,10 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       pending++;
     relayAt = soon(); relayAsked = 0;
       privateSend._setTransport(relay);
-      chain.broadcastError = Object.assign(new Error(error), { shortMessage: error });
+      // The error as ethers makes it from the node's reply ("already known" becomes "could not coalesce error").
+      const rpc = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: error } });
+      rpc.destroy();
       let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
       assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
       assert.equal((await last()).state, state, what);
