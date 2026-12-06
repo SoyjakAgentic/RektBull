@@ -17,6 +17,8 @@ const require = createRequire(import.meta.url);
 const P = require('../../src/trade/dexBudgetParams.js');
 
 const E18 = 10n ** 18n;
+// A pool trade's swap calldata is empty: its checks sign the keccak256 of nothing.
+const NO_DATA = '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470';
 const DAY = 86400;
 const ERC20 = [
   'function balanceOf(address) view returns (uint256)', 'function approve(address,uint256) returns (bool)',
@@ -73,15 +75,15 @@ async function ethereumSetup() {
   // The checker signs one exact trade at the budget's spend so far (a buy) or the position's coins (a sale).
   const sign = async (id, token, route, sell, amount, minOut, deadline, owner = null) => {
     const seq = sell ? (await budgets.positions(owner, token)).amount : (await budgets.budgets(id)).totalUsed;
-    return checker.signingKey.sign(await budgets.checkDigest(id, token, route, sell, amount, minOut, seq, deadline)).serialized;
+    return checker.signingKey.sign(await budgets.checkDigest(id, token, route, sell, amount, minOut, seq, deadline, NO_DATA)).serialized;
   };
   // The service's way to price a trade: simulated with a least out no trade meets (its signature can never fill).
   const simulate = async (args) => {
     const { id, token = PEPE, route = r, sell = false, amount, deadline, owner } = args;
     const sig = await sign(id, token, route, sell, amount, ethers.MaxUint256, deadline, owner);
     try {
-      if (sell) await budgets.connect(executor).sell.staticCall(owner, token, route, amount, ethers.MaxUint256, deadline, sig);
-      else await budgets.connect(executor).buy.staticCall(id, token, route, amount, ethers.MaxUint256, deadline, sig);
+      if (sell) await budgets.connect(executor).sell.staticCall(owner, token, route, amount, ethers.MaxUint256, deadline, sig, '0x');
+      else await budgets.connect(executor).buy.staticCall(id, token, route, amount, ethers.MaxUint256, deadline, sig, '0x');
     } catch (e) {
       const err = budgets.interface.parseError(String(e.data || '').match(/0x[0-9a-f]{8,}/i)?.[0] || '0x');
       if (err?.name === 'BelowMinimum') return err.args[0];
@@ -94,14 +96,14 @@ async function ethereumSetup() {
     const d = (await now()) + 120n;
     const minOut = (await simulate({ id, amount, deadline: d })) * 99n / 100n;
     const sig = await sign(id, PEPE, r, false, amount, minOut, d);
-    await (await budgets.connect(executor).buy(id, PEPE, r, amount, minOut, d, sig)).wait();
+    await (await budgets.connect(executor).buy(id, PEPE, r, amount, minOut, d, sig, '0x')).wait();
     return { d, sig, minOut, amount };
   };
   const honestSale = async (id, owner, amount) => {
     const d = (await now()) + 120n;
     const minOut = (await simulate({ id, sell: true, owner, amount, deadline: d })) * 99n / 100n;
     const sig = await sign(id, PEPE, r, true, amount, minOut, d, owner);
-    await (await budgets.connect(executor).sell(owner, PEPE, r, amount, minOut, d, sig)).wait();
+    await (await budgets.connect(executor).sell(owner, PEPE, r, amount, minOut, d, sig, '0x')).wait();
     return { d, sig, minOut, amount };
   };
   // The attacker trades in the pair directly (transfer in, swap out), as anyone can.
@@ -161,9 +163,9 @@ describe('Opus 5.5 audit, OP-1 to OP-3: a checker signature is one exact trade, 
     for (const p of positions) {
       const before = await weth.balanceOf(p.user.address);
       // The whole rest, at least 1: not what was signed.
-      await failsWith(budgets.connect(executor).sell(p.user.address, PEPE, r, p.amount, 1n, p.sale.d, p.sale.sig), /NotChecked/, budgets.interface);
+      await failsWith(budgets.connect(executor).sell(p.user.address, PEPE, r, p.amount, 1n, p.sale.d, p.sale.sig, '0x'), /NotChecked/, budgets.interface);
       // The signed amount and least out again: the position has changed since (and the signature was used).
-      await failsWith(budgets.connect(executor).sell(p.user.address, PEPE, r, p.sale.amount, p.sale.minOut, p.sale.d, p.sale.sig), /NotChecked|CheckUsed/, budgets.interface);
+      await failsWith(budgets.connect(executor).sell(p.user.address, PEPE, r, p.sale.amount, p.sale.minOut, p.sale.d, p.sale.sig, '0x'), /NotChecked|CheckUsed/, budgets.interface);
       assert.equal((await budgets.positions(p.user.address, PEPE)).amount, p.amount, 'the position is untouched');
       assert.equal(await weth.balanceOf(p.user.address), before);
     }
@@ -188,9 +190,9 @@ describe('Opus 5.5 audit, OP-1 to OP-3: a checker signature is one exact trade, 
     const coins = await pairSwap(attacker, weth.target, start.q); // PEPE's price x4
     for (const o of opened) {
       const used = (await budgets.budgets(o.id)).totalUsed;
-      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, trade, 1n, o.b.d, o.b.sig), /NotChecked/, budgets.interface);
-      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, o.b.amount, 1n, o.b.d, o.b.sig), /NotChecked/, budgets.interface);
-      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, o.b.amount, o.b.minOut, o.b.d, o.b.sig), /NotChecked|CheckUsed/, budgets.interface);
+      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, trade, 1n, o.b.d, o.b.sig, '0x'), /NotChecked/, budgets.interface);
+      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, o.b.amount, 1n, o.b.d, o.b.sig, '0x'), /NotChecked/, budgets.interface);
+      await failsWith(budgets.connect(executor).buy(o.id, PEPE, r, o.b.amount, o.b.minOut, o.b.d, o.b.sig, '0x'), /NotChecked|CheckUsed/, budgets.interface);
       assert.equal((await budgets.budgets(o.id)).totalUsed, used, 'nothing more spent');
     }
     await pairSwap(attacker, PEPE, coins);
@@ -209,10 +211,10 @@ describe('Opus 5.5 audit, OP-1 to OP-3: a checker signature is one exact trade, 
     const sig = await sign(id, PEPE, r, false, trade, minOut, d);
     await (await weth.connect(attacker).deposit({ value: q0 })).wait();
     const coins = await pairSwap(attacker, weth.target, q0);
-    await failsWith(budgets.connect(executor).buy(id, PEPE, r, trade, minOut, d, sig), /BelowMinimum/, budgets.interface);
+    await failsWith(budgets.connect(executor).buy(id, PEPE, r, trade, minOut, d, sig, '0x'), /BelowMinimum/, budgets.interface);
     await pairSwap(attacker, PEPE, coins);
     // Back at the price it was signed for, it goes through.
-    await (await budgets.connect(executor).buy(id, PEPE, r, trade, minOut, d, sig)).wait();
+    await (await budgets.connect(executor).buy(id, PEPE, r, trade, minOut, d, sig, '0x')).wait();
   });
 
   it('OP-3: a signature made days ahead dies once the budget trades in between (it names the budget\'s spend so far)', async function () {
@@ -226,7 +228,7 @@ describe('Opus 5.5 audit, OP-1 to OP-3: a checker signature is one exact trade, 
     await honestBuy(id, E18 / 100n);
     await ethers.provider.send('evm_increaseTime', [10 * DAY - 600]);
     await ethers.provider.send('evm_mine', []);
-    await failsWith(budgets.connect(executor).buy(id, PEPE, r, E18 / 100n, 1n, later, sig), /NotChecked/, budgets.interface);
+    await failsWith(budgets.connect(executor).buy(id, PEPE, r, E18 / 100n, 1n, later, sig, '0x'), /NotChecked/, budgets.interface);
   });
 });
 
@@ -249,14 +251,14 @@ describe('Opus 5.5 audit, OP-4: native coin forced into the contract (copy of Ba
     })).wait();
     const id = await budgets.budgetCount();
     const d = now + 120n;
-    const signFor = async (amount) => checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, false, amount, 1n, (await budgets.budgets(id)).totalUsed, d)).serialized;
+    const signFor = async (amount) => checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, false, amount, 1n, (await budgets.budgets(id)).totalUsed, d, NO_DATA)).serialized;
     const fed = E18 / 20n;
     const feeder = await ethers.getContractFactory('OpusForceFeed', griefer);
     await (await griefer.sendTransaction(await feeder.getDeployTransaction(budgets.target, { value: fed }))).wait();
     assert.equal(await ethers.provider.getBalance(budgets.target), fed, 'native coin in the contract, receive() never asked');
     // A 0.01 WETH buy goes through, and the user pays for what they bought, not less: the 0.05 isn't theirs.
     const before = await weth.balanceOf(user.address);
-    const tx = await (await budgets.connect(executor).buy(id, VIRTUAL, r, E18 / 100n, 1n, d, await signFor(E18 / 100n))).wait();
+    const tx = await (await budgets.connect(executor).buy(id, VIRTUAL, r, E18 / 100n, 1n, d, await signFor(E18 / 100n), '0x')).wait();
     const ev = tx.logs.map((l) => { try { return budgets.interface.parseLog(l); } catch { return null; } }).find((e) => e?.name === 'BudgetBought');
     const spent = before - (await weth.balanceOf(user.address));
     assert.equal(ev.args.paid, spent, 'paid is the user\'s net spend');
@@ -264,7 +266,7 @@ describe('Opus 5.5 audit, OP-4: native coin forced into the contract (copy of Ba
     assert.equal(await ethers.provider.getBalance(budgets.target), fed, 'the forced coin is left alone');
     // A bigger buy doesn't hand it out either.
     const before2 = await weth.balanceOf(user.address);
-    await (await budgets.connect(executor).buy(id, VIRTUAL, r, E18 / 10n, 1n, d, await signFor(E18 / 10n))).wait();
+    await (await budgets.connect(executor).buy(id, VIRTUAL, r, E18 / 10n, 1n, d, await signFor(E18 / 10n), '0x')).wait();
     assert.ok(before2 - (await weth.balanceOf(user.address)) > E18 / 10n - fed, 'no forced coin refunded as the user\'s');
     assert.equal(await ethers.provider.getBalance(budgets.target), fed);
   });
@@ -293,11 +295,11 @@ describe('Opus 5.5 audit, sound: a pool from Aerodrome Slipstream\'s second fact
     const id = await budgets.budgetCount();
     const d = now + 120n;
     await (await budgets.connect(executor).buy(id, MEY, r, E18 / 1000n, 1n, d,
-      checker.signingKey.sign(await budgets.checkDigest(id, MEY, r, false, E18 / 1000n, 1n, 0n, d)).serialized)).wait();
+      checker.signingKey.sign(await budgets.checkDigest(id, MEY, r, false, E18 / 1000n, 1n, 0n, d, NO_DATA)).serialized, '0x')).wait();
     const pos = await budgets.positions(user.address, MEY);
     assert.ok(pos.amount > 0n);
     await (await budgets.connect(executor).sell(user.address, MEY, r, pos.amount, 1n, d,
-      checker.signingKey.sign(await budgets.checkDigest(id, MEY, r, true, pos.amount, 1n, pos.amount, d)).serialized)).wait();
+      checker.signingKey.sign(await budgets.checkDigest(id, MEY, r, true, pos.amount, 1n, pos.amount, d, NO_DATA)).serialized, '0x')).wait();
     assert.equal((await budgets.positions(user.address, MEY)).budgetId, 0n);
   });
 });

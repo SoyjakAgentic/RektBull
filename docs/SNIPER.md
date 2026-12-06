@@ -183,6 +183,11 @@ asset.
    the tick spacing is the one whose pool key hashes to that id exactly (`v4RouteOf`); the contract's `poolOf` must
    then find it. If the wallet bought elsewhere (another quote asset, another venue),
    it picks the pool holding the most of the quote asset; that excludes v4 pools, which share one PoolManager.
+   **If no venue the contract has holds a pool of the coin** with the budget's quote asset, it goes **through 0x**
+   (docs/BUDGET_ORDERS.md, "Through 0x"; only with `ZEROEX_API_KEY` set): one 0x quote for exactly what the contract
+   trades, the contract as taker and the coins to the user's hold, read back before it's used. There the checks service
+   checks the pool depth and price impact (from DexScreener), not the contract, and the slippage is half the budget's
+   price impact. A coin 0x reports a transfer tax on isn't bought this way.
 3. **The checks.** First the coin's checks (the token check, the bundle and insider check). Then the checks service
    checks again on its own and signs this budget, coin, route and side (`checks.evm`).
 4. **The price.** The contract simulates the buy with that signature. It returns the coins it would deliver after its

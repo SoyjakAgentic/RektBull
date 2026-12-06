@@ -601,6 +601,56 @@ wallets, in the pool the wallet bought in (found through `poolOf`), each trade s
 the same rules as the other budgets. It is off until `DEX_BUDGETS_ENABLED=true`, `DEX_BUDGETS` and
 `DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain".
 
+### Through 0x (built 6 December 2026)
+
+The owner's decision of 6 December 2026: a copied wallet may follow any coin on these chains, and many coins have no
+pool on the venues above (a smaller DEX, or a pool in another quote asset). For those only, the contract trades through
+0x, as its venue `ZEROEX` (255), instead of adding a venue at a time:
+
+- **Only when no listed venue has a pool** of the coin with the budget's quote asset (`routeFor`, `src/trade/dexBudgets.js`),
+  and only when `ZEROEX_API_KEY` is set. A coin with a listed pool is always bought there. A pool lookup that can't be read
+  (an RPC error) is never taken for no pool: the copy is skipped. The checks service enforces the rule on its own: it asks
+  the contract's `poolOf` for every route before signing a 0x buy, and refuses one while any has a pool, or when any can't
+  be read. A position bought through 0x sells through 0x, and its sale isn't refused for a pool opened since (anyone can
+  open one, and that mustn't keep a position from selling); the floor and the price gap still hold.
+- **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
+  five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the
+  coins that reached the contract) and set back to 0 after. AllowanceHolder lends that amount, for that one call, to the
+  **Settler** 0x's own registry (`0x00000000000004533Fe15556B1E086BB1A72cEae`, fixed at deployment) names at that moment
+  (`ownerOf(2)`): never a Settler address written down, as 0x asks integrators. While 0x moves to a new Settler, its API
+  may quote the old one for a while: that quote isn't used, and the next pass tries again. A paused registry reverts,
+  so 0x trades stop and pool trades don't.
+- **The calldata is signed.** The `Check` the checker signs now names `data`, the keccak256 of the calldata (a pool
+  trade signs the hash of empty calldata), so a stolen executor key can't change where 0x routes or who it pays.
+- **Who is paid.** A buy's calldata pays the coins to the user's hold; a sale's pays the quote asset to the contract,
+  which takes the fee and pays the user. The contract measures what reached the hold (a buy) or itself (a sale):
+  calldata paying anyone else delivers nothing, and the least out refuses it. The trade service reads the calldata back
+  before using it (`src/trade/dexBudgetZeroEx.js`), and the checks service reads it again on its own before signing.
+- **What the contract no longer checks there:** the pool's depth and the price impact (it can't see where 0x routes).
+  **The checks service checks them instead**, and the page says so: a buy needs DexScreener's liquidity for the coin,
+  summed across all its pairs (not only the pool 0x routes through), the quote side (half of it), at least the budget's
+  depth, and its least out within the budget's `maxImpactBps` of DexScreener's price (as well as within
+  `CHECKS_MAX_PRICE_GAP_BPS`); a sale, only the usual gap (and the contract's floor). The trade service allows
+  half the budget's impact for slippage on these buys, leaving half for the trade's own impact. Everything else is
+  the contract's as before: the limits, the market-cap ceiling on what was paid, the coins only to the hold, exits only
+  to the user and never below cost less `maxLossBps`.
+- **The worst case is unchanged:** someone with both RektBull keys could spend a budget, within its limits, at a bad
+  price through 0x, as in pools they set up. **The most a user can lose is the budget.**
+- **Coins that tax transfers** aren't bought through 0x (0x reports the tax in its quote): the contract lends 0x only what
+  reached it, less than the quoted amount, so a sale could fail. A sale still tries; each is simulated before it's sent.
+- **Size.** The contract is compiled at 1 optimizer run (`contracts/hardhat.config.js`, an override for this file only)
+  to stay under the 24,576-byte limit on contract code; the other contracts are unchanged at 200.
+
+**Tests:** `contracts/test/dexBudgetsZeroEx.test.js`, on a copy of Base: a buy and a sale of AERO through the real
+AllowanceHolder, registry and Settler (a Uniswap v3 path), the fee, no approval or WETH left behind, the calldata and
+the signature good once and for nothing else; the limits, the ceiling and the least out through 0x; and with a
+stand-in Settler, calldata paying someone else, pulling more than lent, leaving funds unspent (refunded, fee only on
+what was used), a sale paying only the owner, a paused registry, a deployment without 0x, half a 0x configuration.
+`test/dexBudgetZeroEx.test.js` and `test/checks.test.js`: the quote read back and the checks service's own checks;
+`test/dexBudgets.test.js`: a copy bought and sold through 0x end to end.
+
+**Needs the audit** before any deployment, like the rest of the contract ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), item 11).
+
 ## Solana DEX pools and launchpads (built 3 December 2026)
 
 The same decision on Solana: a budget's automatic copy trades on DEX pools and launchpads beyond pump.fun, in the

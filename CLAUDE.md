@@ -150,7 +150,14 @@
   coin (Uniswap v2/v3, SushiSwap v2, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; Uniswap v4
   pools with no hook), with at least the budget's pool depth and at most its price impact, and every buy and
   every sale needs the budget's checker's signature of that exact trade (budget, coin, pool, side, amount and least out), once, minutes before: RektBull's
-  checks key (KMS), used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the page must say
+  checks key (KMS), used only by the checks service, never the executor's key. **Through 0x, approved by the owner (6 December 2026)**
+  (docs/BUDGET_ORDERS.md, "Through 0x"): only for a coin none of those venues has a pool of with the budget's quote asset, the
+  contract calls only 0x's AllowanceHolder (fixed at deployment), lent exactly the trade's amount for that call, to reach the
+  Settler 0x's own registry (fixed at deployment) names at that moment, with calldata the checker signed (its hash is in the
+  signature); the coins go only to the user's hold and a sale's proceeds only to the contract, which measures what arrived, takes
+  the fee and pays the user; the checks service refuses a 0x buy while any listed venue has a pool (a sale isn't refused for
+  one opened since). There a buy's pool depth (the coin's liquidity across its pairs) and price impact are the checks service's
+  (its signed least out), a sale's price only its gap from DexScreener's, not the contract's, and the page must say so. Anyone can open a pool at any price on a DEX, so the page must say
   that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
   user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are
   the trade service's rules, not the contract's.

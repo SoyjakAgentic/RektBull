@@ -4,13 +4,16 @@
  * factories record (poolOf), receipts, and what was sent. Like the contract, a buy or a sale is refused without the
  * budget's (or position's) checker's EIP-712 signature for exactly that trade (budget, coin, route, side, amount, least
  * out, and the budget's totalUsed or the position's amount), before its deadline, used once. A buy simulated returns what it would deliver at the coin's price; a sale simulated with an impossible
- * minimum reverts with BelowMinimum or BelowFloor. The contract itself is tested in contracts/test/dexBudgets*.test.js;
+ * minimum reverts with BelowMinimum or BelowFloor. Through 0x (venue 255) the check names the calldata, and what's
+ * delivered is what reaches the hold (a buy) or the contract (a sale): calldata paying anyone else delivers nothing; the
+ * Settler is what 0x's registry names (`s.settler`). The contract itself is tested in contracts/test/dexBudgets*.test.js;
  * this is only the service's view of it.
  */
 const { ethers } = require('ethers');
 const tx = require('../../src/trade/dexBudgetTx');
 const params = require('../../src/trade/dexBudgetParams');
 const { evmCheckDigest } = require('../../src/checks/evmCheck');
+const zx = require('../../src/trade/dexBudgetZeroEx');
 
 const E18 = 10n ** 18n;
 const CONTRACT = '0x' + '5'.repeat(40);
@@ -31,9 +34,13 @@ function standIn(chain = 'base') {
   const emptyPos = [0n, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n, 0n];
   s.holdOf = owner => ethers.getAddress('0x' + ethers.keccak256(ethers.toUtf8Bytes(`dexhold:${owner.toLowerCase()}`)).slice(-40)).toLowerCase();
   s.usedChecks = new Set();
-  const signedBy = (id, token, r, sell, amount, minOut, seq, deadline, sig, checker) => {
+  s.settler = '0x' + '5e'.repeat(20);
+  const REGISTRY = new ethers.Interface(['function ownerOf(uint256) view returns (address)']);
+  // Through 0x: the calldata's recipient gets it; anyone but `to` means nothing reached the hold or the contract.
+  const zeroExPays = (r, swapData, to) => Number(r[0]) !== params.ZEROEX.venue || zx.readSettlerCall(swapData).recipient === to.toLowerCase();
+  const signedBy = (id, token, r, sell, amount, minOut, seq, deadline, sig, checker, swapData) => {
     if (BigInt(deadline) < BigInt(Math.floor(Date.now() / 1000))) return false;
-    const digest = evmCheckDigest({ chainId: params.PARAMS[chain].chainId, contract: CONTRACT, budgetId: BigInt(id), token, route: { venue: Number(r[0]), fee: Number(r[1]), tickSpacing: Number(r[2]), native: r[3] }, sell, amount, minOut, seq, deadline: BigInt(deadline) });
+    const digest = evmCheckDigest({ chainId: params.PARAMS[chain].chainId, contract: CONTRACT, budgetId: BigInt(id), token, route: { venue: Number(r[0]), fee: Number(r[1]), tickSpacing: Number(r[2]), native: r[3] }, sell, amount, minOut, seq, deadline: BigInt(deadline), swapData });
     try { return ethers.recoverAddress(digest, sig).toLowerCase() === checker.toLowerCase() && !s.usedChecks.has(digest) && digest; } catch { return false; }
   };
 
@@ -53,28 +60,30 @@ function standIn(chain = 'base') {
         case 'budgets': return out(...(s.budgets.get(k(c.args[0])) || emptyBudget));
         case 'recentOf': return out(Array(32).fill([0n, 0n]));
         case 'positions': return out(...(s.positions.get(k(c.args[0], c.args[1])) || emptyPos));
-        case 'poolOf': return out(s.pools.get(routeKey(c.args[0], c.args[1], c.args[2])) || ethers.ZeroAddress);
+        case 'poolOf': if (s.poolOfFails) throw new Error('RPC timeout'); return out(s.pools.get(routeKey(c.args[0], c.args[1], c.args[2])) || ethers.ZeroAddress);
         case 'openBudget': return out(s.nextId);
         case 'buy': {
-          const [id, token, r, amountIn, minOut, deadline, sig] = c.args;
+          const [id, token, r, amountIn, minOut, deadline, sig, swapData] = c.args;
           const b = s.budgets.get(k(id));
           if (!b || b[0] === ethers.ZeroAddress) throw revert('BadBudget');
           if (from?.toLowerCase() !== b[5].toLowerCase()) throw revert('NotExecutor');
           if (amountIn > b[9]) throw revert('OverTrade');
-          if (!signedBy(id, token, r, false, amountIn, minOut, b[12], deadline, sig, b[7])) throw revert('NotChecked');
-          if (!s.pools.get(routeKey(token, b[8], r))) throw revert('VenueNotAllowed');
-          const delivered = (amountIn - amountIn / 100n) * (s.buyRate.get(token.toLowerCase()) ?? 0n);
+          if (!signedBy(id, token, r, false, amountIn, minOut, b[12], deadline, sig, b[7], swapData)) throw revert('NotChecked');
+          const viaZeroEx = Number(r[0]) === params.ZEROEX.venue;
+          if (!viaZeroEx && !s.pools.get(routeKey(token, b[8], r))) throw revert('VenueNotAllowed');
+          s.zeroExCalls = (s.zeroExCalls || 0) + (viaZeroEx ? 1 : 0);
+          const delivered = zeroExPays(r, swapData, s.holdOf(b[0])) ? (amountIn - amountIn / 100n) * (s.buyRate.get(token.toLowerCase()) ?? 0n) : 0n;
           if (delivered < minOut) throw revert('BelowMinimum', [delivered, minOut]);
           return out(delivered);
         }
         case 'sell': {
-          const [owner, token, r, amount, minOut, deadline, sig] = c.args;
+          const [owner, token, r, amount, minOut, deadline, sig, swapData] = c.args;
           const pos = s.positions.get(k(owner, token));
           if (!pos || pos[0] === 0n) throw revert('OverPosition');
           if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
-          if (!signedBy(pos[0], token, r, true, amount, minOut, pos[8], deadline, sig, pos[2])) throw revert('NotChecked');
+          if (!signedBy(pos[0], token, r, true, amount, minOut, pos[8], deadline, sig, pos[2], swapData)) throw revert('NotChecked');
           if (amount > pos[8]) throw revert('OverPosition');
-          const gross = amount / (s.sellRate.get(token.toLowerCase()) ?? 1n);
+          const gross = zeroExPays(r, swapData, CONTRACT) ? amount / (s.sellRate.get(token.toLowerCase()) ?? 1n) : 0n;
           const delivered = gross - gross / 100n;
           const floor = tx.floorOf({ cost: pos[7], amount: pos[8], maxLossBps: pos[4] }, amount);
           if (delivered < floor) throw revert('BelowFloor', [delivered, floor]);
@@ -84,6 +93,7 @@ function standIn(chain = 'base') {
         default: throw new Error(`unexpected contract call ${c.name}`);
       }
     }
+    if (to === params.ZEROEX.registry) return REGISTRY.encodeFunctionResult('ownerOf', [s.settler]);
     if (s.tokens.has(to)) {
       const c = tx.ERC20.parseTransaction({ data });
       const out = v => tx.ERC20.encodeFunctionResult(c.name, [v]);
