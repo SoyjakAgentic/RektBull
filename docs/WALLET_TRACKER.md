@@ -198,7 +198,10 @@ treated as too old (a trade in them could start a copy at today's prices) and th
 read starts again from the newest block too. Blocks skipped either way aren't
 read: a sale in them that the stream didn't push doesn't fire the copies' exits
 (each copy's own take-profit, stop-loss and time limit still apply). A chain
-that can't be read keeps its place, so the next read picks up what was missed.
+that can't be read keeps its place, so the next read picks up what was missed,
+subject to the same check: if by then it's more than 50 blocks and two minutes
+behind, it starts again from the newest block, and the missed blocks' trades,
+sales included, aren't read.
 
 **Automatic copies only of fresh buys:** whatever the read, a buy starts an
 automatic copy (a copy budget's: Meme Budgets on BNB Chain and Base, DEX Budgets
@@ -227,8 +230,15 @@ position: it opens, or stays, with the sale requested, and one recorded while
 the buy itself is being recorded (when the sale's own signal finds no position
 yet) is requested just after that commits. And every pass of the copy
 services looks again for such a sale on each open copy (its position keeps the
-copied buy's transaction, migration 074), so one whose moment was missed (a
-restart just after the commit, say) is still requested. (While a release goes out or is rolled back, a
+copied buy's transaction and block, migration 074; the block because the tracker's
+own record of the buy goes after 35 days and a copy can stay open longer), so one
+whose moment was missed (a restart just after the commit, say) is still requested.
+It's checked on the position as it is when it's written, so a newer copy recorded
+on it meanwhile is judged by its own buy. A copy opened before migration 074 (no
+block kept) isn't swept: its sale is requested only as the tracker records it.
+When another followed wallet's buy is copied into a position whose sale is already
+requested (two wallets, one budget, one coin), the request stays; it's dropped
+only when the same wallet buys again. (While a release goes out or is rolled back, a
 copy service from before `not_after` (migration 073) may take signals and ignore
 `not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
 from when the signal was written, checked when it's taken; a signal is written

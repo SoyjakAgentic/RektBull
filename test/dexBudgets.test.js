@@ -358,6 +358,45 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal(swept.next_attempt_at, null, 'to be tried now');
   assert.equal(await budgets.missedSales(), 0, 'once');
   await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  assert.equal(Number((await db.query('SELECT copied_block FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].copied_block), 920, 'the copied buy\'s block, kept');
+  // A newer copy recorded on the position between the sweep's read and its write is judged by its own buy: the sale in
+  // block 921 came before it, so it isn't sold for that.
+  await tradeRow('0x' + 'cf'.repeat(32), 'buy', 950);
+  const qSweep = db.query;
+  let raced = 0, sweptRaced;
+  db.query = async (sql, params) => {
+    if (!raced && /^\s*UPDATE dex_budget_positions p?\s*SET sell_requested/.test(typeof sql === 'string' ? sql : '')) {
+      raced++;
+      await qSweep.call(db, `UPDATE dex_budget_positions SET copied_tx = $2, copied_block = 950 WHERE id = $1`, [pos.id, '0x' + 'cf'.repeat(32)]);
+    }
+    return qSweep.call(db, sql, params);
+  };
+  try { sweptRaced = await budgets.missedSales(); } finally { db.query = qSweep; }
+  assert.ok(raced, 'the newer copy came in before the sweep wrote');
+  assert.equal(sweptRaced, 0, 'not sold for a sale before its buy');
+  assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null);
+  await db.query(`UPDATE dex_budget_positions SET copied_tx = $2, copied_block = 920 WHERE id = $1`, [pos.id, '0x' + 'c7'.repeat(32)]);
+  // The copied buy's own record goes after 35 days (retention), and the copy can be open longer: its later sale is still
+  // found, by the block kept with the position.
+  await db.query(`DELETE FROM wallet_trades WHERE chain = 'base' AND tx_hash = $1`, ['0x' + 'c7'.repeat(32)]);
+  assert.equal(await budgets.missedSales(), 1, 'found without the buy\'s own record');
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  // Another followed wallet's buy, copied into the same position, doesn't drop a sale already requested for the first.
+  const OTHER = '0x' + 'cd'.repeat(20);
+  await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, OTHER]);
+  const posBeforeOther = (await db.query('SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = 'the wallet it copied (0xcccc…cccc) sold' WHERE id = $1`, [pos.id]);
+  chain.receipts.set('0x' + 'd1'.repeat(32), { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+  const otherSig = await budgets.onFollowedBuy('base', { wallet: OTHER, token: COIN, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
+  await db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, 960, 'buy', $3)`, [OTHER, '0x' + 'd1'.repeat(32), COIN]);
+  const otherR = await budgets.fireCopy(otherSig);
+  assert.equal(otherR.sent, 1, JSON.stringify(otherR));
+  const afterOther = (await db.query('SELECT copy_wallet, sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.equal(afterOther.copy_wallet, OTHER);
+  assert.equal(afterOther.sell_requested, 'the wallet it copied (0xcccc…cccc) sold', 'the first wallet\'s sale still requested');
+  await db.query(`DELETE FROM followed_wallets WHERE address = $1`, [OTHER]);
+  await db.query(`DELETE FROM dex_budget_positions WHERE id = $1`, [pos.id]);
+  await db.query(`INSERT INTO dex_budget_positions SELECT * FROM json_populate_record(NULL::dex_budget_positions, $1)`, [JSON.stringify(posBeforeOther)]);
   // A sale recorded while the buy and its position are committed: the sale's own signal finds no open position yet (this
   // one is reopened by that commit), and the position's write didn't see the sale; it's requested just after the commit.
   const held = (await db.query('SELECT cost, amount, opened_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
