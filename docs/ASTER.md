@@ -21,7 +21,7 @@ Account & Trading, Aster Code integration flow and endpoints) and Aster's own de
    signs `ApproveAgent` for it: `canPerpTrade` true, `canSpotTrade` false, `canWithdraw` false, no IP list (the
    browser's address changes), 30 days (the relay refuses more than 180). "End the trading key" signs `DelAgent`.
 3. **The fee.** The wallet signs `ApproveBuilder` once for RektBull's builder address at its rate
-   (`ASTER_BUILDER_FEE_RATE`, 0.01% by default; Aster's cap is 0.1%). Every order through RektBull then names that
+   (`ASTER_BUILDER_FEE_RATE`, 0.025% by default; Aster's cap is 0.1%). Every order through RektBull then names that
    builder and rate; Aster takes the fee when it fills, and only then. "Remove the fee approval" signs `DelBuilder`.
 4. **Orders** (market, limit; stops and take-profits only to close), leverage, margin type, cancels and reading the
    account are signed in the browser by the trading key and passed on by RektBull's relay.
@@ -70,7 +70,9 @@ cancelling, revoking and reading never stop.
 
 1. **The builder.** Pick RektBull's builder address (the Ledger account used for fees is fine). Connect it on Aster
    once so it's registered, and keep at least **100 ASTER** in its Aster futures account (Aster's requirement for a
-   futures builder). Set `ASTER_BUILDER_ADDRESS` and, if not 0.01%, `ASTER_BUILDER_FEE_RATE`.
+   futures builder). Set `ASTER_BUILDER_ADDRESS` and, if not 0.025%, `ASTER_BUILDER_FEE_RATE`.
+   Aster's docs don't state a precision for rates (their own example is `0.00001`); check the first live order at
+   `0.00025` is accepted.
 2. Set `ASTER_ENABLED=true`. `ASTER_NETWORK=testnet` points at Aster's test network.
 3. **Test it live with a small account** before telling anyone: Aster's docs don't publish the typed-data layouts
    for the account changes; RektBull follows Aster's own demo, and the tests check that format, but only Aster's
@@ -104,7 +106,7 @@ their limits.
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
-- **The fees.** Orders the user queues carry their own rate (0.01%). Trades RektBull decides (copy trading) carry
+- **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
   raise an earlier approval). The relay accepts those rates only from the trade service.

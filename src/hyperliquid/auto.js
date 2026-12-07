@@ -271,7 +271,7 @@ const decided = intent => intent.source === 'agent';
 
 /**
  * The builder field for an automatic order (null for none):
- *   - an order the user queued: their own rate (0.01%), on a close only where it's approved;
+ *   - an order the user queued: their own rate (0.025%), on a close only where it's approved;
  *   - one RektBull decided: 0.05% to open; to close, 0.10% at a profit (by Hyperliquid's own unrealized profit and loss
  *     when the close is sent), nothing at a loss, and never more than the account has approved.
  */

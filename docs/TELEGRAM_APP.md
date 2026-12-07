@@ -20,7 +20,7 @@ also set it as the bot's menu button (below).
 Orders go through automatic trading (`hyperliquid/auto.js`):
 - **Limits and checks:** the same as any automatic order. The page says they
   are enforced by RektBull, not onchain, and what the most a user can lose is.
-- **Fee:** the user decided the trade, so it carries their own 0.01%.
+- **Fee:** the user decided the trade, so it carries their own 0.025%.
 - **Result:** it comes back to the Telegram chat.
 
 ## Who it is (telegram/webapp.js)

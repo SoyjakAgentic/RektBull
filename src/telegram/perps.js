@@ -15,7 +15,7 @@
  * order goes through automatic trading (hyperliquid/auto.js): the same agent,
  * the same limits enforced by RektBull's trade service (not onchain), the
  * same checks before it's signed. The user decided it, so it carries their
- * own 0.01% (source 'user'). Telegram doesn't say where a user is, so the
+ * own 0.025% (source 'user'). Telegram doesn't say where a user is, so the
  * place recorded on their last visit to the site is checked against the
  * region lists (compliance/regions.js), as for any automatic order.
  *

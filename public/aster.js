@@ -106,7 +106,10 @@
     const b = st.config.builder; const btn = $('fee-approve'); btn.disabled = true;
     try {
       say('setup-msg', `Your wallet will show the fee approval: at most ${b.fee_pct}% of each fill, for RektBull's builder ${short(b.address)}.`);
-      await walletCall('approveBuilder', 'ApproveBuilder', A.approveBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate, builderName: b.name }));
+      // Raising an earlier, lower approval (a rate set before the fee changed) is UpdateBuilder; a first one is ApproveBuilder.
+      const had = !!st.builders?.some(x => String(x.builderAddress).toLowerCase() === b.address);
+      if (had) await walletCall('updateBuilder', 'UpdateBuilder', A.updateBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate }));
+      else await walletCall('approveBuilder', 'ApproveBuilder', A.approveBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate, builderName: b.name }));
       say('setup-msg', 'Fee approved.', 'ok');
       await loadAccount();
     } catch (err) { say('setup-msg', err.message, 'bad'); } finally { btn.disabled = false; }
