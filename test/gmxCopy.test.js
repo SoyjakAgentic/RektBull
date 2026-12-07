@@ -145,10 +145,23 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   assert.equal(raised.length, 2);
   assert.match(raised[1].title, /opened a short on BTC: \$10,000 at 10×/);
   assert.equal(raised[1].detail.link, `/gmx?signal=${openSig.id}#copy-card`);
+  assert.ok((await signals()).every(x => x.alerted_at), 'each marked alerted');
   // Read again with nothing changed: no new signal, no alert twice.
   await due();
   await copy.tick();
   assert.equal((await signals()).length, 2);
+  assert.equal((await alerts()).length, 2);
+  // A signal recorded but not alerted (the worker stopped between the two) is alerted on the next pass, once.
+  const { rows: [late] } = await db.query(
+    `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, collateral_token, is_long, size_usd, opened_at) VALUES ($1, 'close', $2, 'ETH', $3, false, 500, 1764000001) RETURNING id`,
+    [L, ETH_MARKET, C.ADDRESSES.usdc]);
+  await due();
+  await copy.tick();
+  await due();
+  await copy.tick();
+  assert.deepEqual((await alerts()).map(a => a.dedupe_key).filter(k => k === `gmxcopy:${late.id}`).length, 1, 'alerted once, on the next pass');
+  await db.query('DELETE FROM monitor_alerts WHERE dedupe_key = $1', [`gmxcopy:${late.id}`]);
+  await db.query('DELETE FROM gmx_copy_signals WHERE id = $1', [late.id]);
 
   // One tap on the open: the same market and side, the follow's collateral, the trader's leverage capped at 5×, the stop.
   chainState.allowance = 0n;
@@ -161,10 +174,32 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   assert.equal(stop.numbers.triggerPrice, 66000n * 10n ** 22n, 'a short\'s 10% stop, above the price');
   assert.deepEqual([prep.summary.leverage, prep.copy.trader_leverage, prep.copy.moved_pct], [5, 10, 0]);
 
-  // A higher cap takes the trader's leverage, brought down to what GMX allows on BTC (25×, less RektBull's room: 22.5×).
+  // The trader's leverage is read now, not the one recorded: they've since added collateral (5×).
+  const btcShort = (collateral, collateralToken) => position({ account: L, market: BTC_MARKET, isLong: false, sizeUsd: 10000n * e30, tokens: 16666667n, collateral, collateralToken, at: now });
+  chainState.accounts[L] = [btcShort(2000n * 10n ** 6n)];
   await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 2 });
-  await db.query('UPDATE gmx_copy_signals SET leverage = 30 WHERE id = $1', [openSig.id]);
+  assert.deepEqual([(await copy.prepare(acct, openSig.id)).copy.trader_leverage, (await copy.prepare(acct, openSig.id)).summary.leverage], [5, 5]);
+  // A higher cap takes the trader's leverage, brought down to what GMX allows on BTC (25×, less RektBull's room: 22.5×).
+  chainState.accounts[L] = [btcShort(300n * 10n ** 6n)];
   assert.equal((await copy.prepare(acct, openSig.id)).summary.leverage, 22.5);
+  chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
+
+  // Read again before preparing: a trader who has closed (not yet read by the worker) isn't copied, nor one unread.
+  chainState.accounts[L] = [];
+  await refused(copy.prepare(acct, openSig.id), 'trader_closed');
+  chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
+  chainState.failAccounts.add(L);
+  await refused(copy.prepare(acct, openSig.id), 'trader_unread');
+  chainState.failAccounts.clear();
+  // A leverage that can't be worked out is refused, never taken as the follow's cap.
+  const ODD = '0x' + '77'.repeat(20);
+  const { rows: [odd] } = await db.query(
+    `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, collateral_token, is_long, size_usd, entry_price, leverage, opened_at) VALUES ($1, 'open', $2, 'BTC', $3, false, 10000, 60000, NULL, 1764000002) RETURNING *`,
+    [L, BTC_MARKET, ODD]);
+  chainState.accounts[L] = [btcShort(1000n * 10n ** 6n), btcShort(1000n * 10n ** 18n, ODD)];
+  await refused(copy.prepare(acct, odd.id), 'no_leverage');
+  await db.query('DELETE FROM gmx_copy_signals WHERE id = $1', [odd.id]);
+  chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
   // Not chased: a short entered at $61,000 is 1.64% ahead at $60,000, so a copy now would enter that much worse. The
   // other way (the price above the trader's entry) is a better entry for the copier, and is copied.

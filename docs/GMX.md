@@ -127,14 +127,17 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
   between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
 - **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
-  from before the user followed isn't sent.
+  from before the user followed isn't sent. A signal recorded but not yet alerted (the worker stopped between the two)
+  is alerted on the next read, for an hour; each alert is sent once.
 - **One-tap copies** (`POST /v1/gmx/copy/signals/:id/order`). The same orders as the page's own (above): they pay only
   the user's wallet, ask an approval of exactly their USDC to GMX's Router, and carry the same UI fee (0.025%); the
-  user's wallet sends them. A copied open is the same market and side, with the follow's collateral, at the trader's
-  leverage up to the follow's cap (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price
-  move, set below liquidation at the cap). It's refused once the price has moved past the follow's limit (1% by
-  default) in the trader's favour since their entry (the copier's entry would be that much worse), once the trader has
-  closed it, after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
+  user's wallet sends them. Before a copied open is prepared, the trader's positions are read again from GMX's Reader:
+  it's the same market and side, with the follow's collateral, at the trader's leverage now (their size over their
+  collateral at GMX's prices; refused when that can't be worked out, never taken as the cap) up to the follow's cap
+  (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price move, set below liquidation at the
+  cap). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
+  their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
+  can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
   that market and side, within a day.
 - **Never automatic.** RektBull holds no key for GMX: nothing is copied without the user's wallet sending it.
 - **Region and switch.** Copying an open is refused in a blocked region and while `gmx` or `gmx_copy` is paused (new

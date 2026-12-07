@@ -91,7 +91,11 @@ function install({ U, RECEIVER }) {
     if (to === C.ADDRESSES.reader) {
       const d = C.READER.parseTransaction({ data });
       assert.equal(d.args[0].toLowerCase(), C.ADDRESSES.dataStore);
-      if (d.name === 'getAccountPositions') return C.READER.encodeFunctionResult('getAccountPositions', [chainState.positions]);
+      if (d.name === 'getAccountPositions') {
+        const who = d.args[1].toLowerCase();
+        if (chainState.failAccounts.has(who)) throw new Error('the node refused the call');
+        return C.READER.encodeFunctionResult('getAccountPositions', [who === U ? chainState.positions : (chainState.accounts[who] || [])]);
+      }
       return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders]);
     }
     throw new Error(`unexpected call to ${to}`);

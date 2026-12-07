@@ -203,7 +203,11 @@ async function saveSnapshot(c, leader, positions) {
   await c.query('UPDATE gmx_copy_leaders SET read_at = now(), error = NULL WHERE leader = $1', [leader]);
 }
 
-/** An alert to each follower of the trader, for each new signal. Closes are never held back by a pause. */
+/**
+ * An alert to each follower of the trader, for each signal; then the signal is marked alerted. A signal recorded but not
+ * yet alerted (the worker stopped, or this failed) is tried again on each pass for an hour; each alert's dedupe key
+ * keeps it from reaching anyone twice. Closes are never held back by a pause.
+ */
 async function alert(signals) {
   const leaders = [...new Set(signals.map(s => s.leader))];
   const { rows: follows } = await db.query(`SELECT * FROM gmx_copy_follows WHERE leader = ANY($1) AND status = 'active' AND alerts`, [leaders]);
@@ -223,8 +227,9 @@ async function alert(signals) {
           leader: s.leader, signal_id: Number(s.id), kind: s.kind, link: `/gmx?signal=${s.id}#copy-card`,
           reasons: [{ text: s.symbol ? 'Review and copy it on the GMX page: your wallet signs.' : 'RektBull\'s GMX page doesn\'t trade this market: copy it on GMX itself if you want to.', source: C.SOURCE }],
         },
-      }]).catch(err => logger.warn('GMX copy alert failed', { error: err.message }));
+      }]);
     }
+    await db.query('UPDATE gmx_copy_signals SET alerted_at = now() WHERE id = $1', [s.id]);
   }
 }
 
@@ -260,10 +265,11 @@ async function compare(read) {
     // keeps it from being recorded twice.
     await db.tx(c => saveSnapshot(c, leader, now));
   }
-  if (fresh.length) {
-    await alert(fresh);
-    logger.info('GMX traders read', { signals: fresh.length });
-  }
+  if (fresh.length) logger.info('GMX traders read', { signals: fresh.length });
+  // Every signal of these traders not yet alerted, this pass's and any an earlier pass recorded but didn't alert.
+  const { rows: pending } = await db.query(
+    `SELECT * FROM gmx_copy_signals WHERE leader = ANY($1) AND alerted_at IS NULL AND seen_at > now() - interval '1 hour' ORDER BY id`, [leaders]);
+  if (pending.length) await alert(pending).catch(err => logger.warn('GMX copy alerts failed; tried again next pass', { error: err.message }));
   return fresh;
 }
 
@@ -335,6 +341,19 @@ async function prepare(account, id, input = {}) {
     `SELECT 1 FROM gmx_copy_signals WHERE leader = $1 AND market = $2 AND collateral_token = $3 AND is_long = $4 AND kind = 'close' AND seen_at >= $5 AND id <> $6 LIMIT 1`,
     [s.leader, s.market, s.collateral_token, s.is_long, s.seen_at, s.id]);
   if (closed) no('The trader has closed this position since: there\'s nothing to copy.', 409, 'trader_closed');
+  // Read the trader now, onchain: a close the worker hasn't read yet (or couldn't) must not be copied as an open.
+  let held;
+  try {
+    held = (await chain.positions(s.leader)).find(p => p.market === s.market && p.collateral_token === s.collateral_token && p.is_long === s.is_long && p.size_usd > 0n);
+  } catch (err) {
+    no(`The trader's positions couldn't be read from GMX's contracts just now (${String(err.message).slice(0, 100)}), so whether they still hold this can't be checked: nothing was prepared.`, 503, 'trader_unread');
+  }
+  if (!held) no('The trader no longer holds this position: there\'s nothing to copy.', 409, 'trader_closed');
+  // Their leverage now, at GMX's prices; the one recorded with the open if prices can't be read. Never guessed.
+  let traderLev = null;
+  try { traderLev = describe(held, { traded: new Map(), names: new Map(), prices: await tokenPrices() }).leverage; } catch { traderLev = null; }
+  if (!(traderLev > 0)) traderLev = Number(s.leverage) > 0 ? Number(s.leverage) : null;
+  if (!traderLev) no('The trader\'s leverage couldn\'t be worked out (GMX\'s price for their collateral couldn\'t be read), so the copy\'s couldn\'t be set: nothing was prepared.', 503, 'no_leverage');
   if (!(Number(s.entry_price) > 0)) no('The trader\'s entry price couldn\'t be read, so how far the price has moved can\'t be checked: nothing was prepared.', 409, 'no_entry');
   const m = await markets.market(s.market, { fresh: true });
   if (!m || !(m.price > 0)) no(`GMX's API gave no price for ${s.symbol} just now, so nothing was prepared.`, 503, 'no_price');
@@ -344,7 +363,7 @@ async function prepare(account, id, input = {}) {
   if (drift * 100 > limit) {
     no(`The price has moved ${Math.round(drift * 10000) / 100}% against you since the trader's entry (${Number(entry.toPrecision(6))}, now ${Number(m.price.toPrecision(6))}), more than your ${limit}%: it isn't chased.`, 409, 'moved');
   }
-  const lev = Math.max(1.1, Math.min(Number(s.leverage) > 0 ? Number(s.leverage) : Number(f.max_leverage), Number(f.max_leverage)));
+  const lev = Math.max(1.1, Math.min(traderLev, Number(f.max_leverage)));
   const sl = f.stop_loss_pct === null ? null : Number(f.stop_loss_pct);
   const body = {
     market: s.market, side, collateral: String(input.collateral ?? f.collateral_usdc), leverage: Math.round(lev * 10) / 10,
@@ -354,7 +373,7 @@ async function prepare(account, id, input = {}) {
   return {
     ...out,
     copy: {
-      leader: s.leader, kind: 'open', signal_id: Number(s.id), trader_entry: entry, trader_leverage: num(s.leverage), moved_pct: Math.round(drift * 10000) / 100 || 0,
+      leader: s.leader, kind: 'open', signal_id: Number(s.id), trader_entry: entry, trader_leverage: Math.round(traderLev * 100) / 100, moved_pct: Math.round(drift * 10000) / 100 || 0,
       max_drift_pct: limit, stop_loss_pct: sl,
     },
   };

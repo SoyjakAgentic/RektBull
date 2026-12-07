@@ -56,6 +56,8 @@ CREATE TABLE gmx_copy_signals (
   leverage         NUMERIC(10, 2),           -- size over collateral at GMX's prices then; null when they couldn't be read
   opened_at        BIGINT NOT NULL,          -- GMX's increasedAtTime of the position read (one open, one close per position)
   seen_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  alerted_at       TIMESTAMPTZ,              -- set once its alerts are queued; until then each pass tries again (for an hour)
   UNIQUE (leader, market, collateral_token, is_long, kind, opened_at)
 );
 CREATE INDEX gmx_copy_signals_leader ON gmx_copy_signals (leader, seen_at DESC);
+CREATE INDEX gmx_copy_signals_unalerted ON gmx_copy_signals (leader) WHERE alerted_at IS NULL;

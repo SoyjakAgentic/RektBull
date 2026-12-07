@@ -87,9 +87,8 @@ async function deleteMine(account, { confirm } = {}) {
     // Polymarket traders followed: stopped and their names removed; the copies made (trades) stay, like other trades.
     await run('polymarket_copy_follows', `UPDATE polymarket_copy_follows SET status = 'stopped', label = NULL, automatic = false, alerts = false,
       stop_reason = 'Your data was deleted.', stopped_at = COALESCE(stopped_at, now()) WHERE account_id = $1 AND (status = 'active' OR label IS NOT NULL)`);
-    // GMX traders followed: stopped and their names removed (one-tap copies were the user's own GMX orders).
-    await run('gmx_copy_follows', `UPDATE gmx_copy_follows SET status = 'stopped', label = NULL, alerts = false,
-      stop_reason = 'Your data was deleted.', stopped_at = COALESCE(stopped_at, now()) WHERE account_id = $1 AND (status = 'active' OR label IS NOT NULL)`);
+    // GMX traders followed: deleted (nothing refers to them; one-tap copies were the user's own GMX orders).
+    await run('gmx_copy_follows', 'DELETE FROM gmx_copy_follows WHERE account_id = $1');
     await run('ai_agents', 'DELETE FROM agent_settings WHERE account_id = $1');
     const { rows: links } = await c.query('DELETE FROM extension_tokens WHERE account_id = $1 RETURNING jti', [account.id]);
     removed.extension_links = links.length;
