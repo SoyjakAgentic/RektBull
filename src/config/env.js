@@ -223,10 +223,10 @@ const env = {
   // RektBull's share of Aster's 2,400 weight a minute per IP; requests are refused past it.
   asterWeightPerMinute: int(process.env.ASTER_WEIGHT_PER_MINUTE, 1800),
   // Aster Code: RektBull's PUBLIC builder address (registered on Aster, holding at least 100 ASTER in its futures
-  // account) and its rate per fill, as Aster takes it ("0.0001" = 0.01%; Aster's cap is 0.001 = 0.1%). Unset address:
+  // account) and its rate per fill, as Aster takes it ("0.00025" = 0.025%, the owner, 6 December 2026; Aster's cap is 0.001 = 0.1%). Unset address:
   // orders carry no builder and no RektBull fee.
   asterBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_BUILDER_ADDRESS || '') ? process.env.ASTER_BUILDER_ADDRESS.toLowerCase() : '',
-  asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.0001',
+  asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.00025',
 
   // Automatic and copy trading on Aster (src/aster/auto.js; the owner's exception of 30 November 2026, CLAUDE.md).
   // RektBull's own Aster key: its PUBLIC address, and its key in Cloud KMS (a throwaway DEV key on Aster's test network
@@ -265,16 +265,16 @@ const env = {
   // RektBull's share of Hyperliquid's 1,200 weight a minute per IP; reads are refused past it.
   hlWeightPerMinute: int(process.env.HL_WEIGHT_PER_MINUTE, 1000),
   // The builder code: RektBull's PUBLIC address that Hyperliquid pays the fee to on each fill, and the fee in
-  // tenths of a basis point (10 = 0.01%). Unset address: orders carry no builder field and no RektBull fee.
+  // tenths of a basis point (25 = 0.025%, the owner, 6 December 2026). Unset address: orders carry no builder field and no RektBull fee.
   hlBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_BUILDER_ADDRESS || '') ? process.env.HL_BUILDER_ADDRESS.toLowerCase() : '',
-  hlBuilderFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_BUILDER_FEE_TENTHS_BPS, 10))), // Hyperliquid's cap on perps is 0.1% (100)
+  hlBuilderFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_BUILDER_FEE_TENTHS_BPS, 25))), // Hyperliquid's cap on perps is 0.1% (100)
   // The fee on an order from a RektBull proposal (hyperliquid/protect.js), 0.05% by default: the owner, 23 November 2026.
   // Only an order matching a live proposal may carry it (hyperliquid/relay.js); the user's own orders carry the fee above.
   hlProposalFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_PROPOSAL_FEE_TENTHS_BPS, 50))),
   // The fees on the orders RektBull itself decides (hyperliquid/auto.js: the AI's and copy trading's, source 'agent'),
   // the owner's call of 26 November 2026: HL_AUTO_FEE_TENTHS_BPS to open (0.05%), HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS to
   // close at a profit (0.10%, Hyperliquid's cap on perps), nothing to close at a loss. Orders the user queues carry
-  // their own 0.01%. The relay accepts these only from the trade service.
+  // their own 0.025%. The relay accepts these only from the trade service.
   hlAutoFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_FEE_TENTHS_BPS, 50))),
   hlAutoProfitCloseFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS, 100))),
   // Automatic trading only opens positions in markets at least this deep (both must hold).

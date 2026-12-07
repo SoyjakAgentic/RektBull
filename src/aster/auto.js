@@ -256,7 +256,7 @@ async function queue(account, input, { source = 'user', reason = null, followId 
 const decided = intent => intent.source === 'agent';
 /**
  * { builder, feeRate } for an automatic order, or null for none:
- *   - an order the user queued: their own rate (0.01%), on a close only where it's approved;
+ *   - an order the user queued: their own rate (0.025%), on a close only where it's approved;
  *   - one RektBull decided: 0.05% to open; to close, 0.10% at a profit, nothing at a loss, never above what's approved.
  */
 function feeFor(intent, { close, profit = false, approved = Infinity }) {
