@@ -51,6 +51,8 @@ const KNOWN = {
     test: () => require('../providers/aster').exchangeInfo() },
   gmx: { what: 'GMX perps: markets, oracle prices, open interest and liquidity (GMX\'s API, with its two fallback hosts)', keys: [], fallback: 'GMX\'s own fallback hosts, then none: the GMX page says what couldn\'t be read',
     test: () => require('../providers/gmx').markets() },
+  'gmx-squid': { what: 'GMX traders: each trader\'s results over a period and the positions open now (GMX\'s own indexer, for RektBull\'s board of GMX traders)', keys: [], fallback: 'None: the board says it couldn\'t be read, and the last one stays for its 15 minutes',
+    test: () => require('../providers/gmx').squid('{ __typename }') },
   'aster-trade': { what: 'Aster perps: sending signed orders, and reading an account with its trading key', keys: [], fallback: 'None: nothing is sent, and the page says so' },
   'hyperliquid-exchange': { what: 'Perps: sending signed orders to Hyperliquid', keys: [], fallback: 'None: nothing is sent, and the page says so' },
   merkl: { what: 'Reward campaigns and claims', keys: [], fallback: 'None',

@@ -82,6 +82,19 @@ allows only 10 users per IP, so followed traders are read over REST.
 | How often a trader is read | Every 15 seconds (`HL_COPY_POLL_MS`) | Copies are placed about 15 to 30 seconds after the trader's trade | Lower it: the weight grows with it |
 | Traders per account | 3 (`MAX_FOLLOWS` in `copy.js`, a code change) | | |
 
+## GMX traders (`gmx/rankings.js`, `gmx/copy.js`)
+
+The board reads GMX's own indexer (free, no key): 4 queries of every account's period stats and 1 to 3 pages of the
+positions open now, at most once every 15 minutes (`lib/cache`), counted as `gmx-squid`. Followed traders' positions are
+read from GMX's Reader onchain, through `providers/rpc` on Arbitrum.
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| Traders read in all | 100 (`GMX_COPY_MAX_LEADERS`): one Multicall3 `eth_call` per 25, so 4 calls every 15 seconds, about 23,000 a day | A new trader can't be followed once 100 are read; traders others already follow still can | Raise it: each 25 more is one more call a read |
+| How often a trader is read | Every 15 seconds (`GMX_COPY_POLL_MS`) | An open or close is shown and alerted 15 to 30 seconds after it | Lower it: the calls grow with it |
+| Traders per account | 10 (`MAX_FOLLOWS` in `gmx/copy.js`, a code change) | | |
+| Open positions read for the board | 20 pages of 1,000 (`RULES.max_pages` in `gmx/rankings.js`) | Over that, the board says it couldn't be read (about 2,000 were open on 7 December 2026) | A code change |
+
 ## Other costs held down
 
 - **Wallet rankings' open positions** are kept in the streaming process's

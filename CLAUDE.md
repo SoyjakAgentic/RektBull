@@ -24,7 +24,8 @@
   every order the user's own wallet sends to GMX's contracts names RektBull's receiver (`GMX_UI_FEE_RECEIVER`), whose
   rate (0.025%, set onchain by the receiver; GMX's cap is 0.1%) GMX fixes into the order when it's created and takes from
   its size only when it executes; no order is prepared while that rate is above `GMX_UI_FEE_TENTHS_BPS`. Each order pays
-  only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. A Polymarket builder code works the same way
+  only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. One-tap copies of
+  a followed GMX trader (docs/GMX.md, "Following traders") are the same orders, sent by the user's wallet, never automatic. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the
   user's wallet signs, and Polymarket charges the builder fee (0.1% by
   default, the rates set on RektBull's builder profile) on fills only and pays
