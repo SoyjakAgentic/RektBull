@@ -20,6 +20,7 @@ function install({ U, RECEIVER }) {
   gmxApi.setTransport(async url => {
     const path = new URL(url).pathname;
     if (path === '/markets/info') {
+      if (api.infoFails) return { status: 503, data: null };
       return { status: 200, data: { markets: [
         { name: 'ETH/USD [WETH-USDC]', marketToken: ethers.getAddress(ETH_MARKET), indexToken: ethers.getAddress(C.ADDRESSES.weth), longToken: ethers.getAddress(C.ADDRESSES.weth), shortToken: ethers.getAddress(C.ADDRESSES.usdc), isListed: true, openInterestLong: (3000000n * e30).toString(), openInterestShort: (2000000n * e30).toString(), availableLiquidityLong: (500000n * e30).toString(), availableLiquidityShort: (1000n * e30).toString() },
         { name: 'BTC/USD [WBTC-USDC]', marketToken: ethers.getAddress(BTC_MARKET), indexToken: ethers.getAddress(WBTC), longToken: ethers.getAddress(WBTC), shortToken: ethers.getAddress(C.ADDRESSES.usdc), isListed: true, openInterestLong: '0', openInterestShort: '0', availableLiquidityLong: (100000n * e30).toString(), availableLiquidityShort: (100000n * e30).toString() },

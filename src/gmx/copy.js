@@ -185,9 +185,10 @@ function describe(p, ctx) {
   };
 }
 
+/** Markets RektBull trades must be read (a failure throws: an unread market isn't an untraded one); names and prices may not be. */
 async function context() {
   const [traded, prices, all] = await Promise.all([
-    markets.read().catch(() => []), tokenPrices().catch(() => new Map()), gmx.markets().catch(() => []),
+    markets.read(), tokenPrices().catch(() => new Map()), gmx.markets().catch(() => []),
   ]);
   return { traded: new Map(traded.map(m => [m.market, m])), prices, names: new Map(all.map(m => [lower(m.marketToken), m.name])) };
 }
@@ -215,7 +216,7 @@ async function alert(signals) {
   for (const s of signals) {
     for (const f of follows.filter(x => x.leader === s.leader)) {
       // An open from before this user followed isn't theirs to copy (GMX's time is the block's, in whole seconds).
-      if (s.kind === 'open' && Number(s.opened_at) < Math.floor(new Date(f.created_at).getTime() / 1000)) continue;
+      if (s.kind === 'open' && Number(s.opened_at) < followedAt(f)) continue;
       const who = f.label || short(s.leader);
       const what = `${s.is_long ? 'long' : 'short'} on ${s.symbol || s.name || short(s.market)}`;
       const title = s.kind === 'open'
@@ -251,8 +252,14 @@ async function compare(read) {
         ...prev.filter(p => !nowKeys.has(posKey(p))).map(p => ({ kind: 'close', p: { ...p, size_usd: BigInt(p.size_usd), size_tokens: BigInt(p.size_tokens), collateral_amount: BigInt(p.collateral) } })),
         ...now.filter(p => !prevKeys.has(posKey(p))).map(p => ({ kind: 'open', p })),
       ];
+      if (changes.length && !ctx) {
+        try { ctx = await context(); } catch (err) {
+          // Without GMX's markets, a change can't be described: the snapshot is left as it was, so the next read sees it again.
+          await db.query('UPDATE gmx_copy_leaders SET error = $2 WHERE leader = $1', [leader, `GMX's markets couldn't be read just now (${String(err.message).slice(0, 100)}); tried again next read`]);
+          continue;
+        }
+      }
       for (const { kind, p } of changes) {
-        ctx = ctx || await context();
         const d = describe(p, ctx);
         const { rows } = await db.query(
           `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, name, collateral_token, is_long, size_usd, entry_price, leverage, opened_at)
@@ -304,6 +311,9 @@ async function tick() {
 
 /* ── one-tap copies: the user's own wallet signs ── */
 
+/** When a follow started, in seconds: a trader's opens from before it aren't alerted or copied. */
+const followedAt = f => Math.floor(new Date(f.created_at).getTime() / 1000);
+
 /** The signal, checked as this account's to copy. */
 async function signalFor(account, id) {
   const { rows: [s] } = /^\d{1,18}$/.test(String(id)) ? await db.query('SELECT * FROM gmx_copy_signals WHERE id = $1', [id]) : { rows: [] };
@@ -337,6 +347,7 @@ async function prepare(account, id, input = {}) {
     return { ...out, copy: { leader: s.leader, kind: 'close', signal_id: Number(s.id) } };
   }
   if (age > OPEN_MAX_AGE_S) no(`That open is over ${OPEN_MAX_AGE_S / 60} minutes old: it isn't offered as a copy any more.`, 409, 'too_old');
+  if (Number(s.opened_at) < followedAt(f)) no('The trader opened this before you followed them, so it isn\'t offered as a copy.', 409, 'before_follow');
   const { rows: [closed] } = await db.query(
     `SELECT 1 FROM gmx_copy_signals WHERE leader = $1 AND market = $2 AND collateral_token = $3 AND is_long = $4 AND kind = 'close' AND seen_at >= $5 AND id <> $6 LIMIT 1`,
     [s.leader, s.market, s.collateral_token, s.is_long, s.seen_at, s.id]);
@@ -394,12 +405,13 @@ async function overview(account) {
   const { rows: leaders } = await db.query('SELECT leader, read_at, checked_at, error FROM gmx_copy_leaders WHERE leader = ANY($1)', [follows.map(f => f.leader)]);
   const byLeader = new Map(leaders.map(l => [l.leader, l]));
   const now = Date.now() / 1000;
+  const since = new Map(follows.filter(f => f.status === 'active').map(f => [f.leader, followedAt(f)]));
   return {
     ...status(),
     follows: follows.map(f => ({ ...presentFollow(f), read_at: byLeader.get(f.leader)?.read_at || null, read_error: byLeader.get(f.leader)?.error || null })),
     signals: signals.map(s => {
       const age = now - new Date(s.seen_at).getTime() / 1000;
-      return { ...presentSignal(s), copyable: !!s.symbol && (s.kind === 'open' ? age <= OPEN_MAX_AGE_S && !s.closed_since : age <= CLOSE_MAX_AGE_S) };
+      return { ...presentSignal(s), copyable: !!s.symbol && (s.kind === 'open' ? age <= OPEN_MAX_AGE_S && !s.closed_since && Number(s.opened_at) >= (since.get(s.leader) || 0) : age <= CLOSE_MAX_AGE_S) };
     }),
   };
 }

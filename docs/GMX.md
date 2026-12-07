@@ -127,7 +127,8 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
   between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
 - **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
-  from before the user followed isn't sent. A signal recorded but not yet alerted (the worker stopped between the two)
+  from before the user followed isn't sent, listed as copyable or copied. A change read while GMX's markets can't be
+  read isn't recorded (it would look like an untraded market): it's recorded on the next read. A signal recorded but not yet alerted (the worker stopped between the two)
   is alerted on the next read, for an hour; each alert is sent once.
 - **One-tap copies** (`POST /v1/gmx/copy/signals/:id/order`). The same orders as the page's own (above): they pay only
   the user's wallet, ask an approval of exactly their USDC to GMX's Router, and carry the same UI fee (0.025%); the

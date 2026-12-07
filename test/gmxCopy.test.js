@@ -16,7 +16,7 @@ for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete requ
 
 const U = ethers.Wallet.createRandom().address.toLowerCase();
 const L = ethers.Wallet.createRandom().address.toLowerCase(); // the trader followed
-const { C, gmxApi, chainState, position, ETH_MARKET, BTC_MARKET, e30 } = require('./helpers/gmxChain').install({ U, RECEIVER });
+const { C, gmxApi, api, chainState, position, ETH_MARKET, BTC_MARKET, e30 } = require('./helpers/gmxChain').install({ U, RECEIVER });
 const rankings = require('../src/gmx/rankings');
 const E30 = 10n ** 30n;
 const d30 = n => (BigInt(Math.round(n * 100)) * E30 / 100n).toString();
@@ -151,6 +151,24 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   await copy.tick();
   assert.equal((await signals()).length, 2);
   assert.equal((await alerts()).length, 2);
+  // GMX's markets unread: a change isn't recorded as an untraded market, but left for the next read, then recorded.
+  const btcHeld = chainState.accounts[L];
+  chainState.accounts[L] = [...btcHeld, position({ account: L, at: now + 1n })];
+  gmxApi._reset(); api.infoFails = true;
+  await due();
+  await copy.tick();
+  assert.equal((await signals()).length, 2, 'nothing recorded while GMX\'s markets can\'t be read');
+  assert.match((await db.query('SELECT error FROM gmx_copy_leaders')).rows[0].error, /markets couldn't be read/);
+  gmxApi._reset(); api.infoFails = false;
+  await due();
+  await copy.tick();
+  const ethOpen = (await signals()).at(-1);
+  assert.deepEqual([ethOpen.kind, ethOpen.symbol, ethOpen.is_long], ['open', 'ETH', true]);
+  chainState.accounts[L] = btcHeld;
+  await due();
+  await copy.tick();
+  await db.query('DELETE FROM gmx_copy_signals WHERE id > $1', [openSig.id]);
+  await db.query(`DELETE FROM monitor_alerts WHERE kind = 'gmx_copy' AND id > $1`, [raised[1].id]);
   // A signal recorded but not alerted (the worker stopped between the two) is alerted on the next pass, once.
   const { rows: [late] } = await db.query(
     `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, collateral_token, is_long, size_usd, opened_at) VALUES ($1, 'close', $2, 'ETH', $3, false, 500, 1764000001) RETURNING id`,
@@ -194,10 +212,14 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   // A leverage that can't be worked out is refused, never taken as the follow's cap.
   const ODD = '0x' + '77'.repeat(20);
   const { rows: [odd] } = await db.query(
-    `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, collateral_token, is_long, size_usd, entry_price, leverage, opened_at) VALUES ($1, 'open', $2, 'BTC', $3, false, 10000, 60000, NULL, 1764000002) RETURNING *`,
-    [L, BTC_MARKET, ODD]);
+    `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, collateral_token, is_long, size_usd, entry_price, leverage, opened_at) VALUES ($1, 'open', $2, 'BTC', $3, false, 10000, 60000, NULL, $4) RETURNING *`,
+    [L, BTC_MARKET, ODD, Number(now)]);
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n), btcShort(1000n * 10n ** 18n, ODD)];
   await refused(copy.prepare(acct, odd.id), 'no_leverage');
+  // An open from before the user followed isn't alerted, listed as copyable, or copied.
+  await db.query('UPDATE gmx_copy_signals SET leverage = 10, opened_at = 1764000000 WHERE id = $1', [odd.id]);
+  await refused(copy.prepare(acct, odd.id), 'before_follow');
+  assert.equal((await copy.overview(acct)).signals.find(x => x.id === Number(odd.id) || x.id === odd.id).copyable, false);
   await db.query('DELETE FROM gmx_copy_signals WHERE id = $1', [odd.id]);
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
