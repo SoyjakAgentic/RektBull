@@ -138,7 +138,8 @@
 
   /* ── start ── */
 
-  (async () => {
+  // The account waits for the config to settle (however long it takes), not a fixed time.
+  const configReady = (async () => {
     try {
       st.config = await api('GET', '/v1/gmx/config');
       $('gmx-link').href = st.config.app_url;
@@ -150,7 +151,7 @@
     } catch (err) { say('markets-msg', err.message, 'bad'); }
   })();
   RB.onSignedIn(async () => {
-    for (let i = 0; i < 50 && !st.config; i++) await RB.sleep(100);
+    await configReady;
     if (!st.config?.enabled || !RB.signedIn()) return;
     const me = await api('GET', '/v1/me').catch(() => null);
     st.wallet = me?.account?.wallet ? me.account.wallet.toLowerCase() : null;

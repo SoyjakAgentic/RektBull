@@ -249,6 +249,21 @@ test('referral code: carried only for a trader with none, and only while GMX rec
   Object.assign(env, { gmxReferralCode: 'not_cached' });
   assert.equal(await orders.referralLive(), false, 'a failed read');
   r.fail = false;
+
+  // A slow referral read doesn't hold an exit (or the config) up: past the wait, the order goes without the code.
+  const waitWas = orders.REFERRAL_WAIT.ms;
+  t.after(() => { orders.REFERRAL_WAIT.ms = waitWas; r.delayMs = 0; });
+  Object.assign(env, { gmxReferralCode: 'slow_code' });
+  r.owners[code32('slow_code')] = OWNER;
+  orders.REFERRAL_WAIT.ms = 100; r.delayMs = 1000;
+  let started = Date.now();
+  const slowExit = await orders.close(U, { market: ETH_MARKET, side: 'long' });
+  assert.ok(Date.now() - started < 900, `the close waited ${Date.now() - started} ms`);
+  assert.deepEqual([codes(slowExit), slowExit.summary.referral], [[ethers.ZeroHash], null]);
+  started = Date.now();
+  assert.equal(await orders.referralLive(), false, 'a slow read');
+  assert.ok(Date.now() - started < 900);
+  r.delayMs = 0;
   chainState.positions = [];
 });
 

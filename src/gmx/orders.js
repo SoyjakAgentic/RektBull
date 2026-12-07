@@ -108,13 +108,23 @@ const enc = (fn, args) => C.EXCHANGE_ROUTER.encodeFunctionData(fn, args);
  * as GMX_REFERRAL_OWNER's (unregistered, or someone else's: a trader must never be given a code whose rewards go
  * elsewhere); or the trader has a code of their own, which GMX keeps (so RektBull sends none and says so).
  */
+// The referral reads are optional: past this wait, an order goes without the code (an uncached read can take RPC
+// fallbacks, and a close or a stop-loss must not wait on it). A late answer still fills the cache.
+const REFERRAL_WAIT = { ms: 1500 };
+function bounded(promise) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${REFERRAL_WAIT.ms} ms`)), REFERRAL_WAIT.ms); });
+  promise.catch(() => {}); // a read that fails after the wait is already answered
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 async function referral(wallet) {
   const name = env.gmxReferralCode;
   if (!name || !env.gmxReferralOwner) return { code: ZERO32, summary: null };
   const code32 = ethers.encodeBytes32String(name);
   let info, own;
   try {
-    [info, own] = await Promise.all([chain.referralCode(code32), chain.traderReferralCode(wallet)]);
+    [info, own] = await bounded(Promise.all([chain.referralCode(code32), chain.traderReferralCode(wallet)]));
   } catch (err) {
     // The referral code is optional: a failed read never blocks an order (above all a close or a stop-loss).
     logger.warn('GMX referral lookup failed: sending no referral code', { code: name, error: err.message });
@@ -317,8 +327,8 @@ async function cancel(wallet, body = {}) {
 /** Whether GMX records RektBull's referral code (GMX_REFERRAL_CODE) as GMX_REFERRAL_OWNER's, so the page may mention it; false on any failed read. */
 async function referralLive() {
   if (!env.gmxReferralCode || !env.gmxReferralOwner) return false;
-  try { return (await chain.referralCode(ethers.encodeBytes32String(env.gmxReferralCode))).owner === env.gmxReferralOwner; }
+  try { return (await bounded(chain.referralCode(ethers.encodeBytes32String(env.gmxReferralCode)))).owner === env.gmxReferralOwner; }
   catch (err) { logger.warn('GMX referral lookup failed', { code: env.gmxReferralCode, error: err.message }); return false; }
 }
 
-module.exports = { open, close, protect, cancel, referral, referralLive, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };

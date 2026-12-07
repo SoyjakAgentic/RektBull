@@ -87,6 +87,7 @@ function install({ U, RECEIVER }) {
       const d = C.REFERRAL_STORAGE.parseTransaction({ data });
       const r = chainState.referral;
       if (r.fail) throw new Error('execution reverted (test: ReferralStorage read fails)');
+      if (r.delayMs) await new Promise(res => setTimeout(res, r.delayMs));
       const a = String(d.args[0]).toLowerCase();
       if (d.name === 'codeOwners') return C.REFERRAL_STORAGE.encodeFunctionResult('codeOwners', [r.owners[a] || ethers.ZeroAddress]);
       if (d.name === 'traderReferralCodes') return C.REFERRAL_STORAGE.encodeFunctionResult('traderReferralCodes', [r.traderCodes[a] || ethers.ZeroHash]);
