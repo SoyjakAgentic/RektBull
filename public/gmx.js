@@ -147,9 +147,10 @@
       $('fee-note').textContent = st.config.fee.note + (st.config.referral?.note ? ' ' + st.config.referral.note : '');
       if (!st.config.enabled) { $('off').hidden = false; $('off').textContent = 'GMX perps aren\'t switched on on this server yet.'; return; }
       if (st.config.region.blocked) { $('region-msg').hidden = false; $('region-msg').textContent = st.config.region.message; }
-      await loadMarkets();
     } catch (err) { say('markets-msg', err.message, 'bad'); }
   })();
+  // The market list loads on its own: the account (and its close controls) never waits for it.
+  configReady.then(() => (st.config?.enabled ? loadMarkets() : null)).catch(err => say('markets-msg', err.message, 'bad'));
   RB.onSignedIn(async () => {
     await configReady;
     if (!st.config?.enabled || !RB.signedIn()) return;
