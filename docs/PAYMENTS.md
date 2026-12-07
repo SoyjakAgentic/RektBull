@@ -367,6 +367,19 @@ RektBull's builder address (`ASTER_BUILDER_ADDRESS`, a public address registered
   rates only from the trade service.
 - Aster requires the builder to hold at least 100 ASTER in its futures account. Points on Aster fills aren't credited yet.
 
+## GMX perps fees (UI fee)
+
+Orders prepared on `/gmx` ([GMX.md](GMX.md)), which the user's own wallet sends to GMX's contracts on Arbitrum, name
+RektBull's **UI fee receiver** (`GMX_UI_FEE_RECEIVER`, a public address). GMX fixes the receiver's rate into each order
+when it's created and takes the fee from the order's size **only when it executes**; a cancelled order pays nothing.
+
+- **The rate is set onchain by the receiver** (`ExchangeRouter.setUiFeeFactor`), capped by GMX at 0.1%; it's meant to
+  be 0.025%. The server reads it before preparing any order and prepares nothing while it's above
+  `GMX_UI_FEE_TENTHS_BPS` (25 = 0.025%).
+- **No approval for the fee**: the only approval is the order's own USDC, exactly, to GMX's Router, for trading.
+- The receiver claims what's built up with `ExchangeRouter.claimUiFees`. Points and referral credit on GMX fees aren't
+  counted yet.
+
 ## Polymarket fees (builder code)
 
 Orders prepared on `/predictions` ([POLYMARKET.md](POLYMARKET.md)) carry

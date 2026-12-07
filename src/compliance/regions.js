@@ -51,6 +51,11 @@ const settings = require('../admin/settings');
  * Aster: its Terms & Conditions (docs.asterdex.com/resources/terms-and-conditions, read 30 November 2026) name the
  * United States, Canada, the United Kingdom, China, North Korea, Russia, Ukraine, Cuba, Iran, Venezuela and Syria,
  * and places under comprehensive sanctions.
+ * GMX: its Terms of Use (gmx.io/terms-and-conditions, §1.1.4 to 1.1.6, read 6 December 2026 in GMX's own interface
+ * source, github.com/gmx-io/gmx-interface, landing/src/pages/TermsAndConditions) restrict places the United States,
+ * the United Kingdom or the European Union embargoes or comprehensively sanctions, and people on their sanctions
+ * lists, without naming the places: here the OFAC list above, plus Russia and Belarus, which the EU and the UK
+ * sanction broadly.
  * Polymarket: docs.polymarket.com/api-reference/geoblock, blocked and
  * close-only alike (close-only matches what a block here does: no new
  * positions, closing allowed), including the countries its own site limits.
@@ -64,6 +69,10 @@ const DEFAULTS = {
   aster: {
     countries: ['US', 'CA', 'GB', 'CN', 'KP', 'RU', 'UA', 'CU', 'IR', 'VE', 'SY'],
     source: 'Aster Terms & Conditions, docs.asterdex.com/resources/terms-and-conditions (read 30 November 2026)',
+  },
+  gmx: {
+    countries: [...SANCTIONED, 'RU', 'BY'],
+    source: 'GMX Terms of Use §1.1.4-1.1.6 (gmx.io/terms-and-conditions, read 6 December 2026): places under US, UK or EU embargo or comprehensive sanctions, read as the OFAC list plus Russia and Belarus',
   },
   polymarket: {
     countries: [...SANCTIONED,
@@ -81,6 +90,7 @@ const VENUES = {
   hyperliquid_auto: { name: 'Hyperliquid automatic and copy trading', what: 'Automatic Hyperliquid trading (RektBull trading for you)', venue: 'hyperliquid', still: AUTO_OUT },
   aster: { name: 'Aster perps', what: 'Aster perps trading', venue: 'aster', still: OUT },
   aster_auto: { name: 'Aster automatic and copy trading', what: 'Automatic Aster trading (RektBull trading for you)', venue: 'aster', still: AUTO_OUT },
+  gmx: { name: 'GMX perps', what: 'GMX perps trading', venue: 'gmx', still: OUT },
   polymarket: { name: 'Polymarket', what: 'Polymarket trading', venue: 'polymarket', still: OUT },
   polymarket_auto: { name: 'Polymarket automatic entries', what: 'Automatic Polymarket entries (RektBull trading for you)', venue: 'polymarket', still: AUTO_OUT },
   telegram: { name: 'Telegram (connecting it, and trading from it)', what: 'RektBull on Telegram', still: 'Everything on the website stays open.' },

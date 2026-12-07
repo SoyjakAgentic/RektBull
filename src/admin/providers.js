@@ -49,6 +49,8 @@ const KNOWN = {
     test: () => require('../providers/hyperliquid').info({ type: 'allMids' }) },
   aster: { what: 'Aster perps: markets, mark prices and funding (Aster\'s futures API)', keys: [], fallback: 'None: the Aster page says what couldn\'t be read',
     test: () => require('../providers/aster').exchangeInfo() },
+  gmx: { what: 'GMX perps: markets, oracle prices, open interest and liquidity (GMX\'s API, with its two fallback hosts)', keys: [], fallback: 'GMX\'s own fallback hosts, then none: the GMX page says what couldn\'t be read',
+    test: () => require('../providers/gmx').markets() },
   'aster-trade': { what: 'Aster perps: sending signed orders, and reading an account with its trading key', keys: [], fallback: 'None: nothing is sent, and the page says so' },
   'hyperliquid-exchange': { what: 'Perps: sending signed orders to Hyperliquid', keys: [], fallback: 'None: nothing is sent, and the page says so' },
   merkl: { what: 'Reward campaigns and claims', keys: [], fallback: 'None',

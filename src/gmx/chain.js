@@ -1,0 +1,76 @@
+/**
+ * What RektBull reads from GMX's contracts on Arbitrum (docs/GMX.md), through providers/rpc (tracked per endpoint):
+ * DataStore settings (gas limits for the execution fee, leverage limits, the UI fee rate), a wallet's positions and
+ * open orders through GMX's Reader, its USDC and ETH balances and its USDC allowance for GMX's Router.
+ * Read only: nothing here signs or sends.
+ */
+const { ethers } = require('ethers');
+const rpc = require('../providers/rpc');
+const C = require('./constants');
+
+const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+const MC = new ethers.Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)']);
+
+const call = async (to, iface, fn, args = []) => iface.decodeFunctionResult(fn, await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']));
+
+/** DataStore.getUint for each key, in one call; a key that can't be read throws (nothing is guessed). */
+async function uints(keys) {
+  const data = MC.encodeFunctionData('aggregate3', [keys.map(k => ({ target: C.ADDRESSES.dataStore, allowFailure: false, callData: C.DATA_STORE.encodeFunctionData('getUint', [k]) }))]);
+  const [results] = MC.decodeFunctionResult('aggregate3', await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to: MULTICALL3, data }, 'latest']));
+  return results.map(r => C.DATA_STORE.decodeFunctionResult('getUint', r.returnData)[0]);
+}
+
+/** The settings an order needs, read now: execution-fee gas limits, the smallest position and collateral, the UI fee. */
+async function settings({ market = null, uiFeeReceiver = null } = {}) {
+  const K = C.KEYS;
+  const names = ['ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1', 'ESTIMATED_GAS_FEE_PER_ORACLE_PRICE', 'ESTIMATED_GAS_FEE_MULTIPLIER_FACTOR', 'INCREASE_ORDER_GAS_LIMIT', 'DECREASE_ORDER_GAS_LIMIT', 'SINGLE_SWAP_GAS_LIMIT', 'MIN_COLLATERAL_USD', 'MIN_POSITION_SIZE_USD', 'MAX_UI_FEE_FACTOR'];
+  const keys = names.map(n => K[n]);
+  if (market) keys.push(C.minCollateralFactorKey(market));
+  if (uiFeeReceiver) keys.push(C.uiFeeFactorKey(uiFeeReceiver));
+  const [values, gasPrice] = await Promise.all([uints(keys), rpc.evmRpc(C.CHAIN, 'eth_gasPrice', [])]);
+  const out = Object.fromEntries(names.map((n, i) => [n, values[i]]));
+  let i = names.length;
+  if (market) out.MIN_COLLATERAL_FACTOR = values[i++];
+  if (uiFeeReceiver) {
+    const set = values[i++];
+    // GMX caps the rate at MAX_UI_FEE_FACTOR when it fixes it into an order (FeeUtils.getUiFeeFactor).
+    out.UI_FEE_FACTOR = set < out.MAX_UI_FEE_FACTOR ? set : out.MAX_UI_FEE_FACTOR;
+  }
+  out.gasPrice = BigInt(gasPrice);
+  return out;
+}
+
+/** The wallet's USDC and ETH on Arbitrum and its USDC allowance for GMX's Router. */
+async function wallet(owner) {
+  const [[usdc], [allowance], eth] = await Promise.all([
+    call(C.ADDRESSES.usdc, C.ERC20, 'balanceOf', [owner]),
+    call(C.ADDRESSES.usdc, C.ERC20, 'allowance', [owner, C.ADDRESSES.router]),
+    rpc.evmRpc(C.CHAIN, 'eth_getBalance', [owner, 'latest']),
+  ]);
+  return { usdc, allowance, eth: BigInt(eth) };
+}
+
+/** The wallet's GMX positions, through GMX's Reader. */
+async function positions(owner) {
+  const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountPositions', [C.ADDRESSES.dataStore, owner, 0, 100]);
+  return list.map(p => ({
+    account: p.addresses.account.toLowerCase(), market: p.addresses.market.toLowerCase(), collateral_token: p.addresses.collateralToken.toLowerCase(),
+    is_long: p.flags.isLong, size_usd: p.numbers.sizeInUsd, size_tokens: p.numbers.sizeInTokens, collateral_amount: p.numbers.collateralAmount,
+    increased_at: Number(p.numbers.increasedAtTime),
+  }));
+}
+
+/** The wallet's open GMX orders, through GMX's Reader. */
+async function orders(owner) {
+  const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountOrders', [C.ADDRESSES.dataStore, owner, 0, 100]);
+  return list.map(({ orderKey, order: o }) => ({
+    key: orderKey, market: o.addresses.market.toLowerCase(), collateral_token: o.addresses.initialCollateralToken.toLowerCase(),
+    receiver: o.addresses.receiver.toLowerCase(), ui_fee_receiver: o.addresses.uiFeeReceiver.toLowerCase(),
+    type: C.ORDER_TYPE_NAME[Number(o.numbers.orderType)] || String(o.numbers.orderType), order_type: Number(o.numbers.orderType),
+    is_long: o.flags.isLong, size_usd: o.numbers.sizeDeltaUsd, collateral_delta: o.numbers.initialCollateralDeltaAmount,
+    trigger_price: o.numbers.triggerPrice, acceptable_price: o.numbers.acceptablePrice, ui_fee_factor: o.numbers.uiFeeFactor,
+    frozen: o.flags.isFrozen, updated_at: Number(o.numbers.updatedAtTime),
+  }));
+}
+
+module.exports = { uints, settings, wallet, positions, orders, MULTICALL3 };

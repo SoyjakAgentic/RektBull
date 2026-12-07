@@ -833,6 +833,7 @@ router.use(require('./cow')); // CoW Swap: swaps signed as orders, settled by Co
 router.use(require('./polymarket'));
 router.use(require('./hyperliquid'));
 router.use(require('./aster'));
+router.use(require('./gmx')); // GMX v2 perps on Arbitrum: orders the user's wallet sends to GMX's contracts
 router.use(require('./telegramApp')); // the Telegram Mini App (telegram/webapp.js)
 
 // ── Admin ───────────────────────────────────────────────────────────────────
