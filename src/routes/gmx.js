@@ -29,9 +29,11 @@ const refusal = fn => async (req, res) => {
 };
 const off = res => res.status(503).json({ error: 'gmx_off', message: 'GMX perps aren\'t switched on on this server yet.' });
 
-router.get('/v1/gmx/config', (req, res) => {
+router.get('/v1/gmx/config', refusal(async (req, res) => {
   const r = regions.blockedFor(req, 'gmx');
   const { receiver, maxFactor } = orders.feeSettings();
+  // Mention the referral code only once GMX records it as RektBull's (GMX_REFERRAL_OWNER): otherwise orders don't carry it.
+  const referralLive = env.gmxEnabled && await orders.referralLive();
   res.json({
     enabled: env.gmxEnabled,
     chain: C.CHAIN, chain_id: C.CHAIN_ID, chain_hex: C.CHAIN_HEX,
@@ -42,12 +44,12 @@ router.get('/v1/gmx/config', (req, res) => {
     fee: receiver
       ? { receiver, max_pct: Number(maxFactor) / 1e28, note: 'RektBull\'s fee is GMX\'s UI fee: a share of the position size each order opens or closes, fixed into the order when it\'s created and taken by GMX only when the order executes. It isn\'t a token approval and nothing is taken if the order is cancelled.' }
       : { receiver: null, max_pct: 0, note: 'No fee receiver is set (GMX_UI_FEE_RECEIVER), so orders carry no RektBull fee.' },
-    referral: env.gmxReferralCode && env.gmxReferralOwner
+    referral: referralLive
       ? { code: env.gmxReferralCode, note: `Orders carry RektBull's GMX referral code (${env.gmxReferralCode}) when your wallet has no code of its own: GMX gives you its referral discount on its own position fee, and RektBull a share of that fee. GMX keeps any code you already have.` }
       : { code: null, note: null },
     region: { blocked: r.blocked, country: r.country, message: r.reason },
   });
-});
+}));
 
 router.get('/v1/gmx/markets', refusal(async (_req, res) => {
   if (!env.gmxEnabled) return off(res);

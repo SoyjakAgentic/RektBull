@@ -112,7 +112,14 @@ async function referral(wallet) {
   const name = env.gmxReferralCode;
   if (!name || !env.gmxReferralOwner) return { code: ZERO32, summary: null };
   const code32 = ethers.encodeBytes32String(name);
-  const [info, own] = await Promise.all([chain.referralCode(code32), chain.traderReferralCode(wallet)]);
+  let info, own;
+  try {
+    [info, own] = await Promise.all([chain.referralCode(code32), chain.traderReferralCode(wallet)]);
+  } catch (err) {
+    // The referral code is optional: a failed read never blocks an order (above all a close or a stop-loss).
+    logger.warn('GMX referral lookup failed: sending no referral code', { code: name, error: err.message });
+    return { code: ZERO32, summary: null };
+  }
   if (info.owner !== env.gmxReferralOwner) {
     logger.warn('GMX referral code not sent: GMX does not record it as GMX_REFERRAL_OWNER\'s', { code: name, owner: info.owner });
     return { code: ZERO32, summary: null };
@@ -307,4 +314,11 @@ async function cancel(wallet, body = {}) {
   };
 }
 
-module.exports = { open, close, protect, cancel, referral, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+/** Whether GMX records RektBull's referral code (GMX_REFERRAL_CODE) as GMX_REFERRAL_OWNER's, so the page may mention it; false on any failed read. */
+async function referralLive() {
+  if (!env.gmxReferralCode || !env.gmxReferralOwner) return false;
+  try { return (await chain.referralCode(ethers.encodeBytes32String(env.gmxReferralCode))).owner === env.gmxReferralOwner; }
+  catch (err) { logger.warn('GMX referral lookup failed', { code: env.gmxReferralCode, error: err.message }); return false; }
+}
+
+module.exports = { open, close, protect, cancel, referral, referralLive, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };

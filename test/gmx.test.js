@@ -230,6 +230,26 @@ test('referral code: carried only for a trader with none, and only while GMX rec
   assert.deepEqual(codes(await orders.open(U, body)), [ethers.ZeroHash, ethers.ZeroHash]);
   Object.assign(env, { gmxReferralCode: 'unregistered' });
   assert.deepEqual(codes(await orders.open(U, body)), [ethers.ZeroHash, ethers.ZeroHash]);
+
+  // The page mentions the code only while GMX records it as RektBull's.
+  assert.equal(await orders.referralLive(), false, 'unregistered');
+  Object.assign(env, { gmxReferralCode: 'squatted' });
+  assert.equal(await orders.referralLive(), false, 'someone else\'s');
+  Object.assign(env, { gmxReferralCode: 'rektbull' });
+  assert.equal(await orders.referralLive(), true);
+
+  // A failed referral read never blocks an order, above all an exit: it's prepared with no code.
+  r.fail = true;
+  t.after(() => { r.fail = false; });
+  chainState.positions = [position()];
+  const exit = await orders.close(U, { market: ETH_MARKET, side: 'long' });
+  assert.deepEqual([codes(exit), exit.summary.referral], [[ethers.ZeroHash], null]);
+  const stop = await orders.protect(U, { market: ETH_MARKET, side: 'long', kind: 'stop_loss', price: '1800' });
+  assert.deepEqual([codes(stop), stop.summary.referral], [[ethers.ZeroHash], null]);
+  Object.assign(env, { gmxReferralCode: 'not_cached' });
+  assert.equal(await orders.referralLive(), false, 'a failed read');
+  r.fail = false;
+  chainState.positions = [];
 });
 
 test('no receiver set: orders carry none, and say so', async () => {
