@@ -1,0 +1,163 @@
+/**
+ * Aster automatic trading reads what an order filled (audit B, findings 1, 2 and 4), against Postgres
+ * (TEST_DATABASE_URL) and a stand-in Aster. Aster answers a new order with ACK (the order as accepted, before matching)
+ * unless RESULT is asked for, so:
+ *   - every automatic order asks for RESULT and carries its intent's id as its client id;
+ *   - what filled counts against the 24-hour limit, and every filled open gets its stop-loss;
+ *   - an answer that isn't final is read back by the client id; a lost one is 'unknown', counted in full, reconciled;
+ *   - a copy's close is sent when the trader closes, sized to what the copy filled, never the user's own part.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+const agentKey = ethers.Wallet.createRandom();
+const BUILDER = '0x' + 'b1'.repeat(20);
+const IPS = '203.0.113.7';
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  ASTER_ENABLED: 'true', ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_ADDRESS: agentKey.address, ASTER_AGENT_IP_WHITELIST: IPS,
+  ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001', HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
+});
+const A = require('../public/aster-core.js');
+const aster = require('../src/providers/aster');
+const hl = require('../src/providers/hyperliquid');
+const auto = require('../src/aster/auto');
+const copy = require('../src/hyperliquid/copy');
+
+const DAY = 86400000;
+const form = s => Object.fromEntries(String(s || '').split('&').filter(Boolean).map(p => [p.slice(0, p.indexOf('=')), decodeURIComponent(p.slice(p.indexOf('=') + 1))]));
+const hlPos = (coin, szi, entryPx) => ({ type: 'oneWay', position: { coin, szi: String(szi), entryPx: String(entryPx), positionValue: String(Math.abs(szi * entryPx)), unrealizedPnl: '0', liquidationPx: null, marginUsed: '1', leverage: { type: 'isolated', value: 3 }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } });
+
+/** A fresh database, an account with a grant, and a stand-in Aster whose answers the test picks with `s.answer`. */
+async function setup(t, limits) {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  require('../src/admin/settings').reset();
+  for (const v of ['aster', 'aster_auto']) await require('../src/compliance/regions').set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
+  auto.setSignerForTests(agentKey);
+  t.after(() => auto.setSignerForTests(null));
+  const user = ethers.Wallet.createRandom();
+  const wallet = user.address.toLowerCase();
+  // answer: 'result' (Aster's final IOC status, as asked), 'ack' (Aster's default, before matching), 'lost' (it fills,
+  // but no answer comes back)
+  const s = { db, wallet, sent: [], positions: {}, orders: {}, answer: 'result', leader: ethers.Wallet.createRandom().address.toLowerCase() };
+  aster._reset();
+  aster.setTransport(async ({ method, path, query, body }) => {
+    const ok = data => ({ status: 200, data });
+    if (path === '/fapi/v3/exchangeInfo') {
+      const sym = (symbol, base) => ({ symbol, baseAsset: base, quoteAsset: 'USDT', contractType: 'PERPETUAL', status: 'TRADING', filters: [{ filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' }, { filterType: 'MARKET_LOT_SIZE', stepSize: '0.001' }, { filterType: 'PRICE_FILTER', tickSize: '0.1' }, { filterType: 'MIN_NOTIONAL', notional: '5' }] });
+      return ok({ symbols: [sym('BTCUSDT', 'BTC'), sym('ETHUSDT', 'ETH')] });
+    }
+    if (path === '/fapi/v3/ticker/24hr') return ok([{ symbol: 'BTCUSDT', quoteVolume: '900000000' }, { symbol: 'ETHUSDT', quoteVolume: '500000000' }]);
+    if (path === '/fapi/v3/premiumIndex') return ok([{ symbol: 'BTCUSDT', markPrice: '65000', indexPrice: '65000' }, { symbol: 'ETHUSDT', markPrice: '3000', indexPrice: '3000' }]);
+    const p = form(query || body);
+    s.sent.push({ method, path, p });
+    if (path === '/fapi/v3/builder') return ok([{ builderAddress: BUILDER, maxFeeRate: '0.001' }]);
+    if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
+    if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
+    if (path === '/fapi/v3/order' && method === 'GET') {
+      const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
+      return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
+    }
+    if (path === '/fapi/v3/order' && method === 'POST') {
+      const orderId = s.sent.length;
+      if (p.type !== 'LIMIT') { // a stop-loss or take-profit: it waits
+        const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0' };
+        s.orders[o.clientOrderId] = o;
+        return ok(o);
+      }
+      const qty = Number(p.quantity) * (p.side === 'BUY' ? 1 : -1);
+      const amt = Math.round((Number(s.positions[p.symbol]?.positionAmt || 0) + qty) * 1000) / 1000;
+      if (amt === 0) delete s.positions[p.symbol];
+      else s.positions[p.symbol] = { symbol: p.symbol, positionAmt: String(amt), marginType: 'isolated', leverage: '3', unRealizedProfit: '1', entryPrice: p.price };
+      const filled = { orderId, clientOrderId: p.newClientOrderId, symbol: p.symbol, side: p.side, type: p.type, status: 'FILLED', executedQty: p.quantity, cumQuote: String(Number(p.quantity) * Number(p.price)), avgPrice: p.price, origQty: p.quantity, price: p.price };
+      s.orders[p.newClientOrderId] = filled;
+      if (s.answer === 'lost') return { status: 504, data: 'Gateway Timeout' };
+      if (s.answer === 'result' && p.newOrderRespType === 'RESULT') return ok(filled);
+      return ok({ ...filled, status: 'NEW', executedQty: '0', cumQuote: '0', avgPrice: '0.00000' });
+    }
+    return ok({ code: 200, msg: 'success' });
+  });
+  hl._reset();
+  s.held = { [s.leader]: [] };
+  hl.setTransport(async (_p, b) => (b.type === 'clearinghouseState' ? { marginSummary: { accountValue: '1000' }, assetPositions: s.held[b.user] || [] } : null));
+  const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
+  s.acct = acct;
+  const r = A.userRequest('ApproveAgent', A.approveAgentParams({ agentAddress: agentKey.address, expired: Date.now() + 20 * DAY, name: A.AUTO_AGENT_NAME, ipWhitelist: IPS }), { user: wallet });
+  s.grant = await auto.grant(acct, { limits, signed: A.userBody(r.params, await user.signTypedData(r.typed.domain, r.typed.types, r.typed.message)) });
+  return s;
+}
+const limitOrders = s => s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.type === 'LIMIT');
+const stops = s => s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.type === 'STOP_MARKET');
+
+test.after(() => DB && require('../src/config/db').getPool().end());
+
+test('Aster: what filled counts against the day, and every filled open gets its stop-loss', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 300, max_leverage: 5, markets: null });
+  let accepted = 0;
+  for (let i = 0; i < 5; i++) {
+    await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 }).then(() => accepted++, err => assert.equal(err.code, 'over_day_limit'));
+    await auto.tick();
+  }
+  const opened = limitOrders(s).reduce((x, o) => x + Number(o.p.quantity) * Number(o.p.price), 0);
+  assert.ok(opened <= 300 * 1.01, `opened $${Math.round(opened)} against a $300 day`);
+  assert.equal(accepted, limitOrders(s).length);
+  assert.ok(limitOrders(s).every(o => o.p.newOrderRespType === 'RESULT' && o.p.newClientOrderId), 'every order asks for its final status');
+  assert.equal(stops(s).length, accepted, 'each filled open carries its stop-loss');
+  const { rows } = await s.db.query(`SELECT status, filled_usd FROM aster_auto_intents ORDER BY created_at`);
+  assert.ok(rows.every(r => r.status === 'done' && Number(r.filled_usd) > 90), JSON.stringify(rows));
+
+  // Aster answers ACK anyway (the order before matching): RektBull reads the order back by its client id.
+  await s.db.query(`UPDATE aster_auto_intents SET created_at = now() - interval '2 days'`);
+  s.answer = 'ack';
+  const i = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 150, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 100, `counted what filled: ${r.filled_usd}`);
+  assert.ok(s.sent.some(x => x.method === 'GET' && x.path === '/fapi/v3/order' && x.p.origClientOrderId === i.id), 'read back by its client id');
+  assert.ok(stops(s).some(x => x.p.symbol === 'BTCUSDT'), 'its stop-loss placed');
+});
+
+test('Aster: an order whose answer is lost is unknown, counted in full, then reconciled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 300, max_leverage: 5, markets: null });
+  s.answer = 'lost';
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 200, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown'); assert.match(r.error, /may have filled/);
+  await assert.rejects(auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 200, leverage: 3 }), err => err.code === 'over_day_limit');
+
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]));
+  assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 190); assert.match(r.error, /stop-loss and take-profit weren't placed/);
+
+  // Aster has no such order long after: it was never placed, and stops counting.
+  const { rows: [j] } = await s.db.query(`INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, source, status, finished_at)
+    VALUES (gen_random_uuid(), $1, $2, 'BTCUSDT', 'long', 100, 3, 'user', 'unknown', now() - interval '20 minutes') RETURNING id`, [s.acct.id, s.grant.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [j.id]));
+  assert.equal(r.status, 'failed'); assert.equal(Number(r.filled_usd), 0); assert.match(r.error, /never placed/);
+});
+
+test('Aster: a copy\'s close is sent when the trader closes, sized to what the copy filled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = Number(s.positions.ETHUSDT?.positionAmt);
+  assert.ok(copied > 0, 'the copy opened');
+  s.positions.ETHUSDT.positionAmt = String(copied + 1); // the user bought 1 ETH more themselves
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(closes.length, 1, 'the copy is closed');
+  assert.equal(Number(closes[0].p.quantity), copied, 'only what copying bought');
+  assert.equal(Number(s.positions.ETHUSDT.positionAmt), 1, 'the user\'s own ETH stays');
+  const { rows: [trade] } = await s.db.query(`SELECT status FROM hl_copy_trades ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(trade.status, 'closed');
+});

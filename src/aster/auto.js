@@ -27,6 +27,7 @@ const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const stops = require('../admin/stops');
+const services = require('../admin/services');
 const aster = require('../providers/aster');
 const markets = require('./markets');
 const relay = require('./relay');
@@ -38,6 +39,13 @@ const DAY = 86400000;
 const MIN_ORDER_USD = 5;
 const STALE_MS = 2 * 60 * 1000;
 const LOCK_ID = 727032; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
+const ACCOUNT_LOCK_ID = 727046; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
+const RECONCILE_AFTER_MS = 2 * 60 * 1000;
+const NEVER_PLACED_MS = 15 * 60 * 1000; // Aster still has no such order this long after: it was never placed
+// An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
+const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
+// An IOC order's final states, in which executedQty and avgPrice are what filled (newOrderRespType=RESULT).
+const SETTLED = new Set(['FILLED', 'PARTIALLY_FILLED', 'EXPIRED', 'CANCELED', 'REJECTED']);
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }
@@ -195,11 +203,13 @@ async function revoke(account, body = {}) {
 
 /* ── queueing an order ── */
 
-async function usedToday(accountId) {
-  const { rows } = await db.query(
+/** What automatic opens used of the last 24 hours: what filled, or the full amount while that isn't known yet. */
+async function usedToday(accountId, { client = db, except = null, statuses = COUNTED } = {}) {
+  const { rows } = await client.query(
     `SELECT COALESCE(SUM(COALESCE(filled_usd, size_usd)), 0) AS used FROM aster_auto_intents
-     WHERE account_id = $1 AND side <> 'close' AND status IN ('queued', 'sending', 'done') AND created_at > now() - interval '24 hours'`,
-    [accountId],
+     WHERE account_id = $1 AND side <> 'close' AND status IN ${statuses} AND created_at > now() - interval '24 hours'
+       AND ($2::uuid IS NULL OR id <> $2)`,
+    [accountId, except],
   );
   return Number(rows[0].used);
 }
@@ -211,7 +221,7 @@ async function market(symbol, { fresh = false } = {}) { return (await markets.li
  * Queues an automatic order: { symbol, side: long|short|close, size_usd, leverage, stop_loss_pct?, take_profit_pct? }.
  * Checked now against the grant; checked again against the market just before it's signed.
  */
-async function queue(account, input, { source = 'user', reason = null, followId = null } = {}) {
+async function queue(account, input, { source = 'user', reason = null, followId = null, closeOf = null } = {}) {
   const off = whyOff();
   if (off) no(off, 503, 'not_enabled');
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. You can still trade on the Aster page yourself.', 503, 'stopped');
@@ -229,8 +239,6 @@ async function queue(account, input, { source = 'user', reason = null, followId 
     size = Number(input.size_usd);
     if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}.`, 400, 'bad_request');
     if (size > Number(g.max_trade_usd)) no(`$${size} is over your per-trade amount of $${Number(g.max_trade_usd)}.`, 422, 'over_trade_limit');
-    const used = await usedToday(account.id);
-    if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
     lev = Number(input.leverage ?? 1);
     const cap = Math.min(g.max_leverage, env.asterAutoMaxLeverage);
     if (!(Number.isInteger(lev) && lev >= 1 && lev <= cap)) no(`leverage must be a whole number from 1 to ${cap}.`, 422, 'over_leverage');
@@ -243,12 +251,21 @@ async function queue(account, input, { source = 'user', reason = null, followId 
       if (!(tp >= 0.5 && tp <= 500)) no('take_profit_pct must be 0.5 to 500.', 400, 'bad_request');
     }
   }
-  const { rows } = await db.query(
-    `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, stop_loss_pct, take_profit_pct, source, reason, follow_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-    [crypto.randomUUID(), account.id, g.id, symbol, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId],
-  );
-  return presentIntent(rows[0]);
+  // The 24-hour check and the insert under one lock per account, so two queues side by side can't both pass (audit B, 3).
+  const row = await db.tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ACCOUNT_LOCK_ID, Number(account.id)]);
+    if (side !== 'close') {
+      const used = await usedToday(account.id, { client: c });
+      if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
+    }
+    const { rows } = await c.query(
+      `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, stop_loss_pct, take_profit_pct, source, reason, follow_id, close_of)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+      [crypto.randomUUID(), account.id, g.id, symbol, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId, side === 'close' ? closeOf : null],
+    );
+    return rows[0];
+  });
+  return presentIntent(row);
 }
 
 /* ── the fee on each order ── */
@@ -281,11 +298,77 @@ const band = () => env.asterAutoPriceBandBps / 10000;
 const limitPx = (mark, buy, tick) => A.toStep(mark * (1 + (buy ? 1 : -1) * band()), tick);
 const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 
+/** The order was sent, but what it did isn't known: it counts at its full amount until reconcile() reads it from Aster. */
+async function unknown(intent, message, results = []) {
+  await db.query(`UPDATE aster_auto_intents SET status = 'unknown', result = $3, error = $2, finished_at = now() WHERE id = $1`,
+    [intent.id, `${message} It may have filled: RektBull is checking with Aster, and counts it at its full amount until then. Check your positions on the Aster page.`, JSON.stringify(results)]);
+  logger.warn('automatic Aster order outcome unknown', { intent: intent.id, reason: message });
+}
+
+/**
+ * The main order's final state. Aster answers an order with RESULT (asked for); an answer that still isn't final is read
+ * back once by the order's client id (the intent's id). null when it still isn't known.
+ */
+async function settled(o, intent, wallet, purpose) {
+  if (SETTLED.has(o?.status)) return o;
+  const again = await call('queryOrder', { symbol: intent.symbol, origClientOrderId: intent.id }, wallet, purpose).catch(() => null);
+  return SETTLED.has(again?.status) ? again : null;
+}
+
+/**
+ * What a copy's close may close: at most what the copy itself filled, on its side, and nothing once its own stop-loss
+ * or take-profit has filled (audit B, finding 2). { qty } or { none: reason }.
+ */
+async function copiedQty(intent, pos, wallet, purpose, m) {
+  const { rows: [open] } = await db.query('SELECT * FROM aster_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
+  if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
+  const amt = Number(pos.positionAmt);
+  const side = amt > 0 ? 'long' : 'short';
+  if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };
+  if (open.status === 'unknown') return { qty: Math.min(Math.abs(amt), Number(open.size_usd) * (1 + band()) / m.mark) };
+  if (open.status !== 'done') return { none: 'the copy never opened' };
+  const results = Array.isArray(open.result) ? open.result : [];
+  const qty = Number(results.find(x => !x.exit)?.executedQty || 0);
+  if (!(qty > 0)) return { none: 'the copy never filled' };
+  for (const x of results.filter(r => r.exit && r.orderId)) { // its stop-loss and take-profit
+    const st = await call('queryOrder', { symbol: intent.symbol, orderId: String(x.orderId) }, wallet, purpose);
+    if (st?.status === 'FILLED') return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+  }
+  return { qty: Math.min(Math.abs(amt), qty) };
+}
+
+/** Orders whose outcome is unknown: read from Aster by their client id (the intent's id). */
+async function reconcile() {
+  const { rows } = await db.query(
+    `SELECT i.*, g.wallet FROM aster_auto_intents i JOIN aster_auto_grants g ON g.id = i.grant_id
+     WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY i.finished_at LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
+  for (const r of rows) {
+    try {
+      let o;
+      try { o = await call('queryOrder', { symbol: r.symbol, origClientOrderId: r.id }, r.wallet, `reconcile:${r.id}`); } catch (err) {
+        if (err.asterCode === -2013 && Date.now() - new Date(r.finished_at).getTime() > NEVER_PLACED_MS) { // "Order does not exist"
+          await db.query(`UPDATE aster_auto_intents SET status = 'failed', filled_usd = 0, error = 'Aster has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
+        }
+        continue;
+      }
+      if (!SETTLED.has(o?.status)) continue;
+      const usd = Math.round(filledOf(o) * 100) / 100;
+      const note = Number(o.executedQty) > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
+        ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Aster page.' : '';
+      await db.query(`UPDATE aster_auto_intents SET status = 'done', filled_usd = $2, result = $3, error = $4 WHERE id = $1 AND status = 'unknown'`,
+        [r.id, usd, JSON.stringify([{ ...o, reconciled: true }]), `Its answer was lost; Aster shows it ${o.status}.${note}`]);
+    } catch (err) {
+      logger.warn('automatic Aster order not reconciled yet', { intent: r.id, error: err.message });
+    }
+  }
+}
+
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
 async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE aster_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
   if (!intent) return;
   const results = [];
+  let inFlight = false; // the main order is on its way: a lost answer then leaves its outcome unknown, not failed
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM aster_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
@@ -303,14 +386,30 @@ async function execute(row) {
       if (!pos) return fail(intent, `There is no ${intent.symbol} position to close.`);
       const amt = Number(pos.positionAmt);
       const buy = amt < 0;
+      let qty = String(Math.abs(amt));
+      if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
+        const c = await copiedQty(intent, pos, g.wallet, purpose, m);
+        if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
+        qty = A.toStep(c.qty, m.step);
+        if (!(Number(qty) > 0)) return fail(intent, `What copying opened in ${intent.symbol} is smaller than Aster's smallest order. Nothing was sent.`);
+      }
       // A position can always be closed, whatever is approved (relay.js): the fee only where it's due and approved.
       const fee = feeFor(intent, { close: true, profit: Number(pos.unRealizedProfit) > 0, approved: await approvedRate(g.wallet, purpose) });
       feeCharged = fee;
-      const o = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: String(Math.abs(amt)), price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', reduceOnly: 'true', ...(fee || {}) }, g.wallet, purpose, symbols);
+      inFlight = true;
+      const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', reduceOnly: 'true', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
+      const o = await settled(sent, intent, g.wallet, purpose);
+      inFlight = false;
+      if (!o) return unknown(intent, `Aster accepted the close but didn't say what filled (${sent?.status || 'no status'}).`, [sent]);
       results.push(o);
     } else {
       const refusal = deepRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.symbol} is no longer deep enough for automatic trading (${refusal}).`);
+      // A pause made after this was queued holds for it too (closes are never paused).
+      if (await services.isPaused('aster') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
+      // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
+      const used = await usedToday(intent.account_id, { except: intent.id, statuses: `('sending', 'done', 'unknown')` });
+      if (used + Number(intent.size_usd) > Number(g.max_day_usd)) return fail(intent, `Not opened: it would make $${used + Number(intent.size_usd)} in 24 hours, over your $${Number(g.max_day_usd)} a day. Nothing was sent.`);
       // Where the user was last seen: RektBull's servers send this, so the venue can't check it. Closing always works.
       const where = require('../compliance/regions').placeBlocked(g.country, ['aster', 'aster_auto']);
       if (where) return fail(intent, `Not opened: ${where}. Nothing was sent; closing positions still works.`);
@@ -335,7 +434,12 @@ async function execute(row) {
       }
       const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
-      const o = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', ...(fee || {}) }, g.wallet, purpose, symbols);
+      // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
+      inFlight = true;
+      const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
+      const o = await settled(sent, intent, g.wallet, purpose);
+      inFlight = false;
+      if (!o) return unknown(intent, `Aster accepted the order but didn't say what filled (${sent?.status || 'no status'}), so no stop-loss or take-profit was placed.`, [sent]);
       results.push(o);
       const got = Number(o?.executedQty || 0); const avg = Number(o?.avgPrice || 0);
       if (got > 0 && avg > 0 && (intent.stop_loss_pct || intent.take_profit_pct)) {
@@ -358,6 +462,10 @@ async function execute(row) {
       [intent.id, JSON.stringify(results), Math.round(filled * 100) / 100]);
     logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
   } catch (err) {
+    // Aster's own refusal (an error code, HTTP 4xx) or the relay's means nothing was placed; anything else may have been.
+    if (inFlight && !(err instanceof AutoRefused) && !(err instanceof relay.RelayRefused) && !(err.isAster && err.status === 400)) {
+      return unknown(intent, `No clear answer from Aster (${err.message}).`, results);
+    }
     await fail(intent, err instanceof AutoRefused || err.isAster || err instanceof relay.RelayRefused ? err.message : `Not sent: ${err.message}`);
   }
 }
@@ -371,7 +479,9 @@ async function tick() {
     if (!lock.ok) return;
     try {
       await db.query(`UPDATE aster_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
-      await db.query(`UPDATE aster_auto_intents SET status = 'failed', error = 'The trade service stopped while sending this; check your positions on the Aster page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      // Sent when a service stopped: unknown, never sent again, and counted at its full amount until Aster says.
+      await db.query(`UPDATE aster_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Aster. Check your positions on the Aster page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      await reconcile();
       if (await stops.isStopped('auto_trading')) {
         await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
         return;
@@ -410,5 +520,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
-  positionOf, approvedRate, market, deepRefusal, setSignerForTests,
+  positionOf, approvedRate, market, deepRefusal, reconcile, setSignerForTests,
 };

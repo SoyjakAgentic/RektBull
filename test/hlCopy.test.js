@@ -66,6 +66,8 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
       sent.push(body);
+      // A close (reduce-only, not a trigger) closes the follower's position here, as Hyperliquid would.
+      if (body.action.type === 'order' && body.action.orders.some(o => o.r && !o.t.trigger)) held[wallet] = [];
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { ...fill, oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
@@ -74,7 +76,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
     if (body.type === 'portfolio') return [['perpMonth', { accountValueHistory: [[1, '20000'], [2, '25000']], pnlHistory: [[1, '0.0'], [2, '4200.5']], vlm: '900000' }], ['perpAllTime', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '-310']], vlm: '5000000' }]];
-    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [], maxBuilderFee: builderApproved }[body.type];
+    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }], maxBuilderFee: builderApproved }[body.type];
   });
   auto.setSignerForTests(agentKey);
   t.after(() => auto.setSignerForTests(null));

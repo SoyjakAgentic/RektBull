@@ -46,7 +46,7 @@ builds them:
 It passes a request that is already signed on to Aster; it never signs and never receives a key. It carries:
 
 - from the trading key: `order`, `cancel`, `leverage`, `marginType`, and the reads `balance`, `positions`,
-  `openOrders`, `agents`, `builders`;
+  `openOrders`, `queryOrder` (one order, named by its id or client id), `agents`, `builders`;
 - from the user's wallet: `approveAgent` (perps only, never spot or withdrawals, no IP list, at most 180 days),
   `approveBuilder` (only RektBull's builder at exactly its rate), `delAgent` and `delBuilder` (always).
 
@@ -57,6 +57,7 @@ permissions, any other endpoint, unknown parameters, a parameter twice, and char
 Order rules: a listed perpetual; `MARKET`, `LIMIT`, `STOP_MARKET` or `TAKE_PROFIT_MARKET`; stops and take-profits must
 be reduce-only or close the position (they can close one, never open one); RektBull's builder at exactly its rate, or
 none on an order that can only close (so a position can always be closed, even without the fee approval).
+`newOrderRespType` may be `ACK` or `RESULT` only.
 
 ## Region blocks and the switch
 
@@ -106,6 +107,19 @@ their limits.
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
+- **What filled is read from Aster's final answer.** Aster answers a new order with `ACK` (the order as accepted,
+  before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
+  intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by
+  that id (`queryOrder`). What filled counts against the 24-hour limit, and the stop-loss and take-profit are placed
+  for it.
+- **The 24-hour limit holds under concurrency.** Queueing checks the limit and writes the order under a lock per
+  account (advisory lock 727046), and an open is checked again just before it's signed. Pausing Aster (or, for copies,
+  Perps copy trading) stops queued opens too; closes are never paused.
+- **A lost answer is "unknown", not "failed".** If Aster gives no clear answer after the order was sent (a timeout, or
+  a 5xx), the order is `unknown` and counts at its full amount. Two minutes later it's read back by its client id: it
+  becomes `done` with what filled (the user is told to set its stop-loss on the Aster page, since that wasn't placed),
+  or `failed` once Aster still has no such order 15 minutes on. An answer with Aster's own error code sent nothing, so
+  it stays `failed`.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
@@ -117,7 +131,10 @@ their limits.
   (`src/hyperliquid/copy.js`), and its copies are placed in the user's Aster account: the trader's coin as its USDT
   perpetual (BTC to BTCUSDT) when Aster lists it and it's deep enough; HIP-3 markets aren't copied. The same rules as
   on Hyperliquid: new positions and their closes only, never added to a position copying didn't open, not chased past
-  `HL_COPY_MAX_DRIFT_BPS` (measured on Aster's price), and every copy carries the user's own stop-loss.
+  `HL_COPY_MAX_DRIFT_BPS` (measured on Aster's price), and every copy carries the user's own stop-loss. A copy's
+  close names the open it closes (`close_of`) and closes at most what that open filled, never the user's own added
+  size, and nothing once the copy's own stop-loss or take-profit has filled. Stopping a follow cancels the opens it
+  queued and hasn't sent.
 
 ### Setting it up
 
@@ -129,6 +146,14 @@ their limits.
 3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on both.
 4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a
    $10 size, stop. Check Aster refuses the key from any other address.
+
+## Tests
+
+- `test/asterAuto.test.js`: grants, limits, the price band, the fees, region blocks and stopping.
+- `test/asterAutoResult.test.js` (audit B's findings, against Postgres): every order asks for `RESULT` with its client
+  id; what filled counts against the day, and every filled open gets its stop-loss; an `ACK` answer is read back by the
+  client id; a lost answer is `unknown`, counted in full, reconciled, or failed once Aster has no such order; and a
+  copy's close is sent when the trader closes, sized to what the copy filled.
 
 ## Not yet
 

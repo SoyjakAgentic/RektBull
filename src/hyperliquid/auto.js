@@ -35,6 +35,7 @@ const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const stops = require('../admin/stops');
+const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
 const markets = require('./markets');
 const relay = require('./relay');
@@ -48,6 +49,10 @@ const DAY = 86400000;
 const MIN_ORDER_USD = 10; // Hyperliquid's smallest order
 const STALE_MS = 2 * 60 * 1000; // a queued order older than this is refused, not sent at a price nobody saw
 const LOCK_ID = 727033; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
+const ACCOUNT_LOCK_ID = 727045; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
+const RECONCILE_AFTER_MS = 2 * 60 * 1000; // an unknown order is looked up once its expiresAfter (30 s) has long passed
+// An order whose answer was lost counts at its full amount until Hyperliquid says what filled (audit B, finding 4).
+const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
@@ -74,6 +79,23 @@ async function agentSigner() {
   const address = (await signer.getAddress()).toLowerCase();
   if (address !== env.hlAgentAddress) no(`The agent key is ${address}, but HL_AGENT_ADDRESS says ${env.hlAgentAddress || 'nothing'}: users approve the latter.`, 503, 'agent_key_mismatch');
   return signer;
+}
+
+/** The main order's client id, made from the intent's id: an order whose answer was lost is looked up by it. */
+const cloidOf = intent => `0x${String(intent.id).replace(/-/g, '')}`;
+
+/**
+ * Is RektBull's agent still approved by this wallet on Hyperliquid (its extraAgents)? An agent order names no account:
+ * Hyperliquid trades it on whichever account approved the agent, so nothing is signed for an account whose list doesn't
+ * hold it. { ok } or { ok: false, why, unknown } (unknown: the list couldn't be read, so the grant isn't ended).
+ */
+async function agentApproved(wallet) {
+  const ap = await markets.approvals(wallet, { ms: 0 });
+  if (ap.agents_error) return { ok: false, unknown: true, why: ap.agents_error, ap };
+  const a = (ap.agents || []).find(x => x.address === env.hlAgentAddress);
+  if (!a) return { ok: false, why: 'RektBull\'s agent is no longer approved on your Hyperliquid account', ap };
+  if (a.valid_until && Number(a.valid_until) < Date.now() + 30000) return { ok: false, why: 'RektBull\'s agent approval on your Hyperliquid account has expired', ap };
+  return { ok: true, ap };
 }
 
 let lastNonce = 0;
@@ -209,11 +231,13 @@ async function revoke(account, body = {}) {
 
 /* ── queueing an order ── */
 
-async function usedToday(accountId) {
-  const { rows } = await db.query(
+/** What automatic opens used of the last 24 hours: what filled, or the full amount while that isn't known yet. */
+async function usedToday(accountId, { client = db, except = null, statuses = COUNTED } = {}) {
+  const { rows } = await client.query(
     `SELECT COALESCE(SUM(COALESCE(filled_usd, size_usd)), 0) AS used FROM hl_auto_intents
-     WHERE account_id = $1 AND side <> 'close' AND status IN ('queued', 'sending', 'done') AND created_at > now() - interval '24 hours'`,
-    [accountId],
+     WHERE account_id = $1 AND side <> 'close' AND status IN ${statuses} AND created_at > now() - interval '24 hours'
+       AND ($2::uuid IS NULL OR id <> $2)`,
+    [accountId, except],
   );
   return Number(rows[0].used);
 }
@@ -223,7 +247,7 @@ async function usedToday(accountId) {
  * stop_loss_pct?, take_profit_pct? }. Checked now against the grant; checked
  * again against the market just before it's signed.
  */
-async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null } = {}) {
+async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null, closeOf = null } = {}) {
   const off = whyOff();
   if (off) no(off, 503, 'not_enabled');
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. You can still trade on the Perps page yourself.', 503, 'stopped');
@@ -242,8 +266,6 @@ async function queue(account, input, { source = 'user', reason = null, followId 
     size = Number(input.size_usd);
     if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}, Hyperliquid's smallest order.`, 400, 'bad_request');
     if (size > Number(g.max_trade_usd)) no(`$${size} is over your per-trade amount of $${Number(g.max_trade_usd)}.`, 422, 'over_trade_limit');
-    const used = await usedToday(account.id);
-    if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
     lev = Number(input.leverage ?? 1);
     const cap = Math.min(g.max_leverage, m.max_leverage || 1);
     if (!(Number.isInteger(lev) && lev >= 1 && lev <= cap)) no(`leverage must be a whole number from 1 to ${cap} (your grant's cap and ${coin}'s).`, 422, 'over_leverage');
@@ -256,12 +278,22 @@ async function queue(account, input, { source = 'user', reason = null, followId 
       if (!(tp >= 0.5 && tp <= 500)) no('take_profit_pct must be 0.5 to 500.', 400, 'bad_request');
     }
   }
-  const { rows } = await db.query(
-    `INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, stop_loss_pct, take_profit_pct, source, reason, follow_id, notify_chat)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
-    [crypto.randomUUID(), account.id, g.id, coin, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId, notifyChat],
-  );
-  return presentIntent(rows[0]);
+  // The 24-hour check and the insert under one lock per account: the web API, Telegram and copy trading queue from
+  // separate processes, and two checks made side by side would both pass (audit B, finding 3).
+  const row = await db.tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ACCOUNT_LOCK_ID, Number(account.id)]);
+    if (side !== 'close') {
+      const used = await usedToday(account.id, { client: c });
+      if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
+    }
+    const { rows } = await c.query(
+      `INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, stop_loss_pct, take_profit_pct, source, reason, follow_id, notify_chat, close_of)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
+      [crypto.randomUUID(), account.id, g.id, coin, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId, notifyChat, side === 'close' ? closeOf : null],
+    );
+    return rows[0];
+  });
+  return presentIntent(row);
 }
 
 /* ── the fee on each order ── */
@@ -294,6 +326,73 @@ async function fail(intent, message) {
   await finished(intent.id);
 }
 
+/**
+ * The order was sent, but its answer was lost: it may have filled. It counts at its full amount until reconcile() reads
+ * it from Hyperliquid by its client id (audit B, finding 4).
+ */
+async function unknown(intent, message) {
+  await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = $2, finished_at = now() WHERE id = $1`,
+    [intent.id, `${message} It may have filled: RektBull is checking with Hyperliquid, and counts it at its full amount until then. Check your positions on the Perps page.`]);
+  logger.warn('automatic perps order outcome unknown', { intent: intent.id, reason: message });
+  await finished(intent.id);
+}
+
+/** Ends a grant whose agent Hyperliquid no longer lists for the account, and cancels what it had queued. */
+async function endGrant(g, why) {
+  await db.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1 AND status = 'active'`, [g.id]);
+  await db.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE grant_id = $1 AND status = 'queued'`, [g.id, `Cancelled: ${why}. Nothing was sent.`]);
+  logger.warn('automatic perps grant ended: agent not approved on Hyperliquid', { grant: g.id, why });
+}
+
+/**
+ * What a copy's close may close: at most what the copy itself filled, on its side, and nothing once its own stop-loss
+ * or take-profit has filled (audit B, finding 2). { size } in coins, or { none: reason } when there's nothing to close.
+ */
+async function copiedSize(intent, pos, wallet, mark) {
+  const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
+  if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
+  if (pos.side !== open.side) return { none: `your ${intent.coin} position is a ${pos.side}, and the copy was a ${open.side}: copying didn't open it` };
+  const results = Array.isArray(open.result) ? open.result : [];
+  if (open.status === 'unknown') return { size: Math.min(pos.size, Number(open.size_usd) * (1 + band()) / mark) }; // at most what it could have bought
+  if (open.status !== 'done') return { none: 'the copy never opened' };
+  const size = results.filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
+  if (!(size > 0)) return { none: 'the copy never filled' };
+  for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
+    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
+    if (['filled', 'triggered'].includes(st?.order?.status)) return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+  }
+  return { size: Math.min(pos.size, size) };
+}
+
+/**
+ * Orders whose answer was lost: looked up on Hyperliquid by the client id they were sent with. Each carried an
+ * expiresAfter 30 seconds after it was signed, so one Hyperliquid has never seen by now never will be placed.
+ */
+async function reconcile() {
+  const { rows } = await db.query(
+    `SELECT i.*, g.wallet FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
+     WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY i.finished_at LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
+  for (const r of rows) {
+    try {
+      const st = await hl.info({ type: 'orderStatus', user: r.wallet, oid: cloidOf(r) });
+      if (st?.status === 'unknownOid') {
+        await db.query(`UPDATE hl_auto_intents SET status = 'failed', filled_usd = 0, error = 'Hyperliquid has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
+        continue;
+      }
+      const o = st?.order?.order;
+      if (!o || ['open', 'triggered'].includes(st.order.status)) continue; // not settled yet
+      const filledSz = Math.max(0, Number(o.origSz) - Number(o.sz));
+      const usd = Math.round(filledSz * Number(o.limitPx) * 100) / 100; // its limit price: at most what it paid
+      const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
+        ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
+      await db.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown'`,
+        [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: Number(o.limitPx) }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+    } catch (err) {
+      logger.warn('automatic perps order not reconciled yet', { intent: r.id, error: err.message });
+    }
+  }
+}
+
 /** An order asked for from Telegram: its result goes back to that chat (telegram/perps.js). */
 async function finished(id) {
   const { rows: [row] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1 AND notify_chat IS NOT NULL', [id]);
@@ -314,10 +413,19 @@ const triggerAt = (ref, pct, up, szDecimals) => H.formatPrice(ref * (1 + (up ? 1
 async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE hl_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
   if (!intent) return; // cancelled or taken meanwhile
+  let inFlight = false; // the main order is on its way: a lost answer then leaves its outcome unknown, not failed
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM hl_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
     if (Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
+    // RektBull's one agent is approved by many accounts, and an agent order names none: Hyperliquid trades it on the
+    // account that approved the agent. So nothing is signed unless this account's own list holds it right now.
+    const agent = await agentApproved(g.wallet);
+    if (!agent.ok) {
+      if (agent.unknown) return fail(intent, `Your approved agents couldn't be read from Hyperliquid (${agent.why}), so nothing was sent.`);
+      await endGrant(g, agent.why);
+      return fail(intent, `${agent.why}, so automatic trading has ended for this account. Approve it again on the Perps page to restart. Nothing was sent.`);
+    }
     const m = await markets.market(intent.coin, { ms: 0 });
     const mark = m.mark_px;
     if (!(mark > 0) || !(m.oracle_px > 0)) return fail(intent, `Hyperliquid shows no mark or oracle price for ${intent.coin} right now. Nothing was sent.`);
@@ -330,16 +438,32 @@ async function execute(row) {
 
     if (intent.side === 'close') {
       if (!pos) return fail(intent, `There is no ${intent.coin} position to close.`);
+      let size = pos.size;
+      if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
+        const c = await copiedSize(intent, pos, g.wallet, mark);
+        if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
+        size = c.size;
+      }
+      const sz = H.formatSize(size, m.sz_decimals);
+      if (!(Number(sz) > 0)) return fail(intent, `What copying opened in ${intent.coin} is smaller than Hyperliquid's smallest order. Nothing was sent.`);
       const isBuy = pos.side === 'short';
-      const order = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz: H.formatSize(pos.size, m.sz_decimals), reduceOnly: true, tif: 'Ioc', cloid: H.cloid() });
+      const order = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: true, tif: 'Ioc', cloid: cloidOf(intent) });
       // The fee on a close (feeFor): a position can always be closed, whatever is approved (relay.js).
-      const bf = relay.builder() ? (await markets.approvals(g.wallet, { ms: 0 })).builder_fee : null;
+      const bf = relay.builder() ? agent.ap.builder_fee : null;
       const b = feeFor(intent, { close: true, pos, approved: bf?.approved_tenths_bps ?? 0 });
       closeFee = b;
-      results.push(...await send(await signed(H.orderAction([order], { builder: b }), intent, g.wallet)));
+      const action = await signed(H.orderAction([order], { builder: b }), intent, g.wallet);
+      inFlight = true;
+      results.push(...await send(action));
+      inFlight = false;
     } else {
       const refusal = markets.autoRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.coin} is no longer deep enough for automatic trading (${refusal}).`);
+      // A pause made after this was queued holds for it too (closes are never paused).
+      if (await services.isPaused('perps') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
+      // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
+      const used = await usedToday(intent.account_id, { except: intent.id, statuses: `('sending', 'done', 'unknown')` });
+      if (used + Number(intent.size_usd) > Number(g.max_day_usd)) return fail(intent, `Not opened: it would make $${used + Number(intent.size_usd)} in 24 hours, over your $${Number(g.max_day_usd)} a day. Nothing was sent.`);
       // Where the user was last seen: RektBull's servers send this, so the venue can't check it. Closing always works.
       const where = require('../compliance/regions').placeBlocked(g.country, ['hyperliquid', 'hyperliquid_auto']);
       if (where) return fail(intent, `Not opened: ${where}. Nothing was sent; closing positions still works.`);
@@ -351,7 +475,7 @@ async function execute(row) {
       // full schedule (0.05% to open, up to 0.10% to close at a profit), so its close can carry what's due.
       const b = feeFor(intent, { close: false });
       if (b) {
-        const ap = await markets.approvals(g.wallet, { ms: 0 });
+        const { ap } = agent;
         const ok = decided(intent) ? ap.builder_fee?.auto_approved : ap.builder_fee?.approved;
         if (!ok) {
           return fail(intent, decided(intent)
@@ -365,8 +489,11 @@ async function execute(row) {
       }
       const sz = H.formatSize(Number(intent.size_usd) / mark, m.sz_decimals);
       if (!(Number(sz) > 0)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.coin} order. Nothing was sent.`);
-      const entry = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: false, tif: 'Ioc', cloid: H.cloid() });
-      const filled = await send(await signed(H.orderAction([entry], { builder: b }), intent, g.wallet));
+      const entry = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: false, tif: 'Ioc', cloid: cloidOf(intent) });
+      const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g.wallet);
+      inFlight = true;
+      const filled = await send(entryAction);
+      inFlight = false;
       results.push(...filled);
       const f = filled.find(x => x.filled);
       if (f && (intent.stop_loss_pct || intent.take_profit_pct)) {
@@ -408,6 +535,9 @@ async function execute(row) {
       await require('../rewards/points').safeCredit({ accountId: intent.account_id, source: 'perps_auto', ref: intent.id, feeUsd: filledUsd * charged.f / 100000 });
     }
   } catch (err) {
+    // Hyperliquid's own refusal (AutoRefused from send) means nothing was placed; a lost answer means it may have been.
+    // (A rate limit, RektBull's own or Hyperliquid's 429, is the one error known to have sent nothing.)
+    if (inFlight && !(err instanceof AutoRefused) && !(err.isHyperliquid && err.status === 503)) return unknown(intent, `No answer from Hyperliquid (${err.message}).`);
     await fail(intent, err instanceof AutoRefused || err.isHyperliquid ? err.message : `Not sent: ${err.message}`);
   }
 }
@@ -421,8 +551,10 @@ async function tick() {
     if (!lock.ok) return;
     try {
       await db.query(`UPDATE hl_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
-      // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again.
-      await db.query(`UPDATE hl_auto_intents SET status = 'failed', error = 'The trade service stopped while sending this; check your positions on the Perps page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
+      // at its full amount until Hyperliquid says what filled.
+      await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Hyperliquid. Check your positions on the Perps page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      await reconcile();
       if (await stops.isStopped('auto_trading')) {
         await db.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
         return;
@@ -456,5 +588,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, revoke, queue, execute, tick, overview, cancel,
-  setSignerForTests, _resetNonce: () => { lastNonce = 0; },
+  reconcile, cloidOf, setSignerForTests, _resetNonce: () => { lastNonce = 0; },
 };

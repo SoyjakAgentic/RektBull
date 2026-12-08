@@ -107,7 +107,8 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
   markets.positionsFor = async w => ({ positions: positions.has(w.toLowerCase()) ? [{ asset_id: ASSET, size: positions.get(w.toLowerCase()) }] : [], totals: {} });
   const book = { asset_id: ASSET, position_system: 'ctf', neg_risk: false, tick_size: '0.01', min_order_size: '5', bids: [{ price: 0.5, size: 400 }, { price: 0.45, size: 400 }], asks: [{ price: 0.52, size: 500 }, { price: 0.6, size: 500 }], best_bid: 0.5, best_ask: 0.52 };
   let endDate = new Date(Date.now() + 10 * 86400000).toISOString();
-  desk.context = async () => ({ book, market: { platform_fee: null, end_date: endDate, accepting_orders: true } });
+  let liquidity = 20000;
+  desk.context = async () => ({ book, market: { platform_fee: null, end_date: endDate, accepting_orders: true, liquidity_usd: liquidity } });
   const sent = [];
   let answer = () => ({ status: 'matched', making: 40e6, taking: 76e6 });
   pm.http.get = async url => (url.endsWith('/auth/derive-api-key') ? { status: 200, data: { apiKey: 'rk-key', secret: Buffer.from('s3cret').toString('base64'), passphrase: 'pp' } } : { status: 404, data: {} });
@@ -229,6 +230,50 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o6] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
     assert.equal(o6.status, 'refused'); assert.match(o6.error, /closes in 1 hours/);
     endDate = new Date(Date.now() + 10 * 86400000).toISOString();
+  });
+
+  await t.test('a thin book isn\'t copied; a \'delayed\' answer is unknown, counted in full, then read from Polymarket', async () => {
+    const latest = async () => (await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`)).rows[0];
+    const n = sent.length;
+    // A market a trader could price by trading with themselves: little liquidity, or a wide spread (audit B, finding 5).
+    liquidity = 800;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    let o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /liquidity \(\$800\) is under \$5,000/);
+    liquidity = 20000;
+    const tight = { asks: book.asks, best_ask: book.best_ask };
+    Object.assign(book, { asks: [{ price: 0.6, size: 500 }], best_ask: 0.6 });
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /more than 5¢ apart/);
+    Object.assign(book, tight);
+    assert.equal(sent.length, n, 'nothing sent');
+    // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
+    answer = () => ({ status: 'delayed', making: 0, taking: 0 });
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'unknown'); assert.ok(o.unknown_at); assert.ok(o.order_hash);
+    assert.equal(await auto.usedToday(sess.id), Number(o.amount_usd), 'counted at its full amount');
+    // Read back by its hash: Polymarket shows it matched 50 shares at 52¢.
+    const get = pm.http.get;
+    pm.http.get = async (url, opts) => (url.endsWith(`/data/order/${o.order_hash}`) ? { status: 200, data: { id: o.order_hash, status: 'MATCHED', size_matched: '50', price: '0.52', side: 'BUY' } } : get(url, opts));
+    await db.query(`UPDATE polymarket_copy_orders SET unknown_at = now() - interval '2 minutes' WHERE id = $1`, [o.id]);
+    await auto.reconcile();
+    pm.http.get = get;
+    const { rows: [r] } = await db.query('SELECT * FROM polymarket_copy_orders WHERE id = $1', [o.id]);
+    assert.equal(r.status, 'filled'); assert.equal(Number(r.filled_shares), 50); assert.equal(Number(r.filled_usd), 26);
+    assert.equal(await auto.usedToday(sess.id), 26, 'counted at what filled');
+    // One Polymarket never heard of, an hour on, was never placed.
+    await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 hours', filled_usd = NULL WHERE id = $1`, [o.id]);
+    await auto.reconcile();
+    const { rows: [gone] } = await db.query('SELECT * FROM polymarket_copy_orders WHERE id = $1', [o.id]);
+    assert.equal(gone.status, 'failed'); assert.match(gone.error, /never placed/);
+    // Cleared, so the shares below are only the earlier copies'.
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`);
+    answer = () => ({ status: 'matched', making: 30e6, taking: 48e6 });
   });
 
   await t.test('a buy from a blocked country is skipped, but a sale still follows the trader, in proportion, of only what copying bought', async () => {

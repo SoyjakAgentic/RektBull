@@ -62,7 +62,7 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
   const positions = [{ type: 'oneWay', position: { coin: 'BTC', szi: '0.001', entryPx: '65000', positionValue: '65', unrealizedPnl: '1', liquidationPx: null, marginUsed: '33', leverage: { type: 'isolated', value: 2 }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } }];
   hl._reset();
   hl.setTransport(async (p, body) => (p === '/exchange' ? { status: 'ok', response: { type: 'default' } } : {
-    metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [], maxBuilderFee: 10,
+    metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
     clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '33', totalNtlPos: '65' }, withdrawable: '900', assetPositions: positions, time: Date.now() },
   }[body.type]));
 

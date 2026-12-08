@@ -304,8 +304,8 @@ async function signalSide(id) {
 
 /* ── automatic copies: RektBull's Session Key ── */
 
-async function record(f, sess, sig, fields) {
-  const { rows: [r] } = await db.query(
+async function record(f, sess, sig, fields, client = db) {
+  const { rows: [r] } = await client.query(
     `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, amount_usd, shares, price_limit, status, error)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (follow_id, signal_id) DO NOTHING RETURNING *`,
     [crypto.randomUUID(), f.account_id, f.id, sess?.id || null, sig.id, sig.side, sig.slug, sig.token_id, sig.outcome,
@@ -316,15 +316,25 @@ const skip = (f, sess, sig, why) => record(f, sess, sig, { status: 'skipped', er
 
 async function finish(id, status, x = {}) {
   const { rows: [u] } = await db.query(
-    `UPDATE polymarket_copy_orders SET status = $2, clob_order_id = $3, filled_usd = $4, filled_shares = $5, error = $6 WHERE id = $1 RETURNING *`,
+    `UPDATE polymarket_copy_orders SET status = $2, clob_order_id = $3, filled_usd = $4, filled_shares = $5, error = $6,
+       unknown_at = CASE WHEN $2 = 'unknown' THEN now() END WHERE id = $1 RETURNING *`,
     [id, status, x.order_id || null, x.filled_usd ?? null, x.filled_shares ?? null, x.error ? String(x.error).slice(0, 300) : null]);
   return u;
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
 async function send(row, built) {
-  const answer = await auto.sendAsSession(built, hash => db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]));
+  let sent = false; // from the moment its hash is kept, the order may be on its way
+  let answer;
+  try {
+    answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
+  } catch (err) {
+    if (sent) return finish(row.id, 'unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    throw err;
+  }
   if (!answer.success) return finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
+  // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
+  if (!auto.finalAnswer(answer)) return finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
   const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
   const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
   const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
@@ -334,24 +344,44 @@ async function send(row, built) {
 
 const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
 
+/**
+ * A book a trader can set the price of (audit B, finding 5): copies are priced from the trader's own fill, so in a thin
+ * market they could rest orders far from fair value and trade with themselves to set it. Copies trade only where the
+ * best bid and ask are close and the market has depth; a reason, or null.
+ */
+function thinBook(book, market) {
+  const bid = Number(book.best_bid); const ask = Number(book.best_ask);
+  if (!(bid > 0) || !(ask > 0)) return 'its order book has no bid or no ask';
+  if (ask - bid > env.polymarketCopyMaxSpreadCents / 100 + 1e-9) return `the best bid (${cents(bid)}) and ask (${cents(ask)}) are more than ${env.polymarketCopyMaxSpreadCents}¢ apart`;
+  if (!(Number(market.liquidity_usd) >= env.polymarketCopyMinLiquidityUsd)) return `its liquidity ($${Math.round(Number(market.liquidity_usd) || 0).toLocaleString('en-US')}) is under $${env.polymarketCopyMinLiquidityUsd.toLocaleString('en-US')}`;
+  return null;
+}
+
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
 async function copyBuy(f, sess, sig) {
   if (Number(sig.usd) < Number(f.min_leader_usd)) return null; // smaller than the user's minimum: not a signal for them
   if (await services.isPaused('predictions') || await services.isPaused('predictions_copy')) return skip(f, sess, sig, 'Automatic copies are paused by RektBull for now: nothing was bought.');
   const why = await auto.blockedReason(sess);
   if (why) return skip(f, sess, sig, `Not copied: ${why}.`);
-  const room = Number(sess.max_day_usd) - await auto.usedToday(sess.id);
-  const amount = floor2(Math.min(Number(f.order_usd), Number(sess.max_order_usd), room));
-  if (amount < MIN_COPY_USD) return skip(f, sess, sig, `Not copied: your 24-hour limit of $${Number(sess.max_day_usd)} is used up.`);
   const limit = Math.min(0.999, Number(sig.price) + Number(f.max_over_cents) / 100);
-  const row = await record(f, sess, sig, { amount_usd: amount, price_limit: limit });
+  // The 24-hour check and the record under the session's lock, with the AI's entries for the same key (audit B, 3).
+  const got = await auto.withSessionLock(sess.id, async c => {
+    const room = Number(sess.max_day_usd) - await auto.usedToday(sess.id, c);
+    const amount = floor2(Math.min(Number(f.order_usd), Number(sess.max_order_usd), room));
+    if (amount < MIN_COPY_USD) return { full: true };
+    return { amount, row: await record(f, sess, sig, { amount_usd: amount, price_limit: limit }, c) };
+  });
+  if (got.full) return skip(f, sess, sig, `Not copied: your 24-hour limit of $${Number(sess.max_day_usd)} is used up.`);
+  const { amount, row } = got;
   if (!row) return null; // already copied
   try {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
     if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
+    const thin = thinBook(book, market);
+    if (thin) return finish(row.id, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
     const b = builders.ai(); // copies are trades RektBull places: the AI builder code
-    const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: 50 }, {
+    const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
       book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) > limit) {
@@ -398,8 +428,10 @@ async function copySell(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
+    const thin = thinBook(book, market);
+    if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
-    const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: 50 }, {
+    const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
       book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) < floor) {
