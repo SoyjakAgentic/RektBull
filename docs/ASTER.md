@@ -124,7 +124,8 @@ their limits.
   copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown` is read from Aster first; while
   Aster can't say what it filled, nothing is sent and the user is told to close it on the Aster page. Once the copy is
   closed, its own stop-loss and take-profit are cancelled (after the close, so one that doesn't go through leaves the
-  copy protected): left resting at the copy's size, they could close part of the user's own position.
+  copy protected): left resting at the copy's size, they could close part of the user's own position. A close whose
+  answer was lost does the same once it's read back as filled.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to

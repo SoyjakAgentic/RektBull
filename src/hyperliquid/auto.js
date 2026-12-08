@@ -418,7 +418,33 @@ async function settle(r, { neverPlacedAfterMs }) {
     ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
   const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
     [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+  // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
+  // execute() does when the answer comes back.
+  if (u && r.close_of && filledSz > 0 && Number(o.sz) === 0) return afterCopyClosed(u, r.wallet);
   return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
+}
+
+/** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
+async function afterCopyClosed(row, wallet) {
+  const { rows: [open] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [row.close_of]);
+  const exits = [];
+  for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
+    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 });
+    if (st?.order?.status === 'open') exits.push(Number(x.oid));
+  }
+  if (!exits.length) return row;
+  const results = [];
+  let warning;
+  try {
+    const m = await markets.market(row.coin, { ms: 0 });
+    warning = await cancelExits(exits, m.asset, row, wallet, results);
+  } catch (err) {
+    results.push({ exit: true, not_cancelled: exits, error: err.message });
+    warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${row.coin} position.`;
+  }
+  const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error) WHERE id = $1 RETURNING *`,
+    [row.id, JSON.stringify(results), warning]);
+  return u;
 }
 
 /** Orders whose answer was lost, read back from Hyperliquid once their expiresAfter has long passed. */

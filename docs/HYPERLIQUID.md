@@ -261,8 +261,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   close it on the Perps page. Once the copy is closed, its own stop-loss and
   take-profit are cancelled (after the close, so a close that doesn't go
   through leaves the copy protected): left resting at the copy's size, they
-  could close part of a position the user holds themselves. If one can't be
-  cancelled, the close says so.
+  could close part of a position the user holds themselves. A close whose
+  answer was lost does the same once it's read back as filled. If one can't
+  be cancelled, the close says so.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user

@@ -382,7 +382,27 @@ async function settle(r) {
     ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Aster page.' : '';
   const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET status = 'done', filled_usd = $2, result = $3, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
     [r.id, usd, JSON.stringify([{ ...o, reconciled: true }]), `Its answer was lost; Aster shows it ${o.status}.${note}`]);
+  // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
+  // execute() does when the answer comes back.
+  if (u && r.close_of && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty)) return afterCopyClosed(u, r.wallet);
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
+}
+
+/** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
+async function afterCopyClosed(row, wallet) {
+  const { rows: [open] } = await db.query('SELECT result FROM aster_auto_intents WHERE id = $1', [row.close_of]);
+  const purpose = `reconcile:${row.id}`;
+  const exits = [];
+  for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.orderId)) {
+    const st = await call('queryOrder', { symbol: row.symbol, orderId: String(x.orderId) }, wallet, purpose);
+    if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
+  }
+  if (!exits.length) return row;
+  const results = [...(Array.isArray(row.result) ? row.result : [])];
+  const warning = await cancelExits(exits, row, wallet, purpose, results);
+  const { rows: [u] } = await db.query('UPDATE aster_auto_intents SET result = $2, error = COALESCE($3, error) WHERE id = $1 RETURNING *',
+    [row.id, JSON.stringify(results), warning]);
+  return u;
 }
 
 /** Orders whose outcome is unknown, read back from Aster a little after. */

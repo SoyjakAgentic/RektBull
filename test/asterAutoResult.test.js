@@ -177,6 +177,30 @@ test('Aster: a copy\'s close is sent when the trader closes, sized to what the c
   assert.equal(done.status, 'done'); assert.equal(done.error, null);
 });
 
+test('Aster: a copy\'s close whose answer was lost cancels the copy\'s stop-loss once read back', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  s.positions.ETHUSDT.positionAmt = String(Number(s.positions.ETHUSDT.positionAmt) + 1); // 1 ETH of the user's own
+  s.answer = 'lost';
+  s.held[s.leader] = [];
+  await copy.watch(s.leader); await auto.tick();
+  s.answer = 'result';
+  const { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(c.status, 'unknown');
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+  assert.equal(stop.status, 'NEW', 'still resting');
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  const n = s.sent.length;
+  await auto.reconcile();
+  const cancels = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
+  assert.equal(cancels.length, 1); assert.equal(cancels[0].p.orderId, String(stop.orderId));
+  assert.equal(stop.status, 'CANCELED');
+  const { rows: [read] } = await s.db.query('SELECT status, result FROM aster_auto_intents WHERE id = $1', [c.id]);
+  assert.equal(read.status, 'done'); assert.ok(read.result.some(x => x.cancelled?.includes(String(stop.orderId))));
+});
+
 test('Aster: a copy whose answer was lost is closed only by what Aster says it filled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
   await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });

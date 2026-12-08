@@ -208,6 +208,32 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
   assert.equal(last.status, 'done'); assert.equal(last.error, null);
 
+  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then.
+  const resting = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth2 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth2 + 5, 1832)];
+  s.held[leader] = [];
+  const keep = s.onOrder;
+  s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = keep;
+  let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(lc.status, 'unknown');
+  s.orderStatus = b => (b.oid === auto.cloidOf(lc) ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } } : resting());
+  s.fills = [{ oid: 99, sz: String(eth2), px: '1832' }];
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+  n = s.sent.length;
+  await auto.reconcile();
+  const readBack = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.equal(readBack.length, 1, 'cancelled once the close is read back as filled');
+  assert.deepEqual(readBack[0].action.cancels.map(c => c.o), [2]);
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.status, 'done'); assert.ok(lc.result.some(x => x.cancelled?.includes(2)));
+
   // 2b. A copy whose answer was lost: its close is sized from what Hyperliquid says it filled, not what it asked for.
   s.orderStatus = () => ({ status: 'unknownOid' });
   s.held[s.wallet] = [];
