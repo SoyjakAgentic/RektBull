@@ -134,8 +134,9 @@ their limits.
   close the rest. Once the copy is fully closed, its own stop-loss and take-profit are cancelled (after the close, so
   one that doesn't go through, or goes through only in part, leaves the copy protected): left resting at the copy's
   size, they could close part of the user's own position. A close whose answer was lost does the same once it's read
-  back as filled (an exit whose state Aster can't give then is taken as still resting and cancelled); one that can't be
-  cancelled is written on the close for the user.
+  back as filled (an exit whose state Aster can't give then is taken as still resting and cancelled; nothing is signed
+  once the user has stopped automatic trading or while RektBull has paused it); one that can't be cancelled, or isn't
+  for those reasons, is written on the close for the user, to cancel on the Aster page.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
@@ -171,7 +172,8 @@ their limits.
   client id; a lost answer is `unknown`, counted in full, reconciled, or failed once Aster has no such order; and a
   copy's close is sent when the trader closes, sized to what the copy filled (a lost copy read back from Aster first,
   the close waiting in the queue while it can't be), a close that fills only part of the copy queues the rest and keeps
-  the copy's stop-loss, and the stop-loss is cancelled once the copy is fully closed.
+  the copy's stop-loss, and the stop-loss is cancelled once the copy is fully closed (but not by a read-back once the
+  user stopped automatic trading or while RektBull has paused it).
 
 ## Not yet
 

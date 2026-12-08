@@ -433,6 +433,17 @@ async function settle(r) {
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
+/**
+ * Why RektBull may not sign for a grant now, outside a queued order (a read-back's cancels): the grant has ended (the
+ * user stopped automatic trading, or it lapsed) or automatic trading is paused by RektBull. Null when it may.
+ */
+async function mayNotSign(grantId) {
+  const { rows: [g] } = await db.query(`SELECT 1 FROM aster_auto_grants WHERE id = $1 AND status = 'active' AND valid_until > now()`, [grantId]);
+  if (!g) return 'automatic trading has ended for this account';
+  if (await stops.isStopped('auto_trading')) return 'automatic trading is paused by RektBull';
+  return null;
+}
+
 /** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
 async function afterCopyClosed(row, wallet) {
   const { rows: [open] } = await db.query('SELECT result FROM aster_auto_intents WHERE id = $1', [row.close_of]);
@@ -447,6 +458,9 @@ async function afterCopyClosed(row, wallet) {
   const results = [...(Array.isArray(row.result) ? row.result : [])];
   let warning;
   try {
+    // Nothing is signed once the user has stopped automatic trading or RektBull has paused it: the user is told instead.
+    const why = await mayNotSign(row.grant_id);
+    if (why) throw new Error(why);
     warning = await cancelExits(exits, row, wallet, purpose, results);
   } catch (err) {
     results.push({ exit: true, not_cancelled: exits, error: err.message });

@@ -346,3 +346,34 @@ test('Aster: a copy its own stop-loss already used up is not closed again, and w
   assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
   assert.ok(c.result.some(x => x.exit && x.cancelled), 'the cancel is recorded');
 });
+
+test('Aster: a read-back signs no cancel once the user has stopped automatic trading, or while RektBull has paused it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const adminStops = require('../src/admin/stops');
+  for (const how of ['revoked', 'paused']) {
+    const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+    await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+    s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+    await copy.watch(s.leader); await auto.tick();
+    s.positions.ETHUSDT.positionAmt = String(Number(s.positions.ETHUSDT.positionAmt) + 1); // 1 ETH of the user's own
+    s.answer = 'lost';
+    s.held[s.leader] = [];
+    await copy.watch(s.leader); await auto.tick();
+    s.answer = 'result';
+    let { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(c.status, 'unknown');
+    if (how === 'revoked') await auto.revoke(s.acct);
+    else await adminStops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+    t.after(() => adminStops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+    await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+    const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+    const n = s.sent.length;
+    await auto.reconcile();
+    assert.equal(s.sent.slice(n).filter(x => x.method !== 'GET').length, 0, `${how}: nothing is signed but reads`);
+    assert.equal(stop.status, 'NEW');
+    ({ rows: [c] } = await s.db.query('SELECT status, result, error FROM aster_auto_intents WHERE id = $1', [c.id]));
+    assert.equal(c.status, 'done', 'what it did is still recorded');
+    assert.ok(c.result.some(x => x.not_cancelled?.includes(String(stop.orderId))));
+    assert.match(c.error, /couldn't be cancelled: cancel it on the Aster page/);
+    if (how === 'paused') await adminStops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+  }
+});
