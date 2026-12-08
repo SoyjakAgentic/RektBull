@@ -283,13 +283,14 @@ const env = {
   hlHip3Dexes: (process.env.HL_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
   hlAutoMinOpenInterestUsd: int(process.env.HL_AUTO_MIN_OPEN_INTEREST_USD, 5000000),
   hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 5000000),
-  // Automatic trading (src/hyperliquid/auto.js): off until switched on. RektBull's agent wallet key lives in
-  // Cloud KMS (KMS_HL_AGENT_KEY_VERSION); HL_AGENT_ADDRESS is its PUBLIC address, which users approve.
-  // DEV_HL_AGENT_KEY is a throwaway key for Hyperliquid's testnet only, refused in production and on mainnet.
+  // Automatic trading (src/hyperliquid/auto.js): off until switched on. Each grant has its own agent key, made by the
+  // trade service in Cloud KMS on this key ring (projects/…/locations/…/keyRings/hl-agents; src/hyperliquid/agentKeys.js).
+  // A signed-in account with money on Hyperliquid may ask for at most HL_AGENT_KEYS_PER_ACCOUNT_DAY keys a day, and at
+  // most HL_AGENT_KEYS_MAX may be open (asked for, ready or granted) at once.
   hlAutoEnabled: process.env.HL_AUTO_ENABLED === 'true',
-  hlAgentAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_AGENT_ADDRESS || '') ? process.env.HL_AGENT_ADDRESS.toLowerCase() : '',
-  kmsHlAgentKeyVersion: process.env.KMS_HL_AGENT_KEY_VERSION || '',
-  devHlAgentKey: process.env.DEV_HL_AGENT_KEY || '',
+  kmsHlAgentKeyRing: process.env.KMS_HL_AGENT_KEY_RING || '',
+  hlAgentKeysPerAccountDay: Math.min(10, Math.max(1, int(process.env.HL_AGENT_KEYS_PER_ACCOUNT_DAY, 3))),
+  hlAgentKeysMax: Math.max(1, int(process.env.HL_AGENT_KEYS_MAX, 500)),
   // The most leverage an automatic position may use (and the user may allow), and how far from Hyperliquid's
   // mark price an automatic order may fill, in basis points (also the most mark and oracle may differ).
   hlAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.HL_AUTO_MAX_LEVERAGE, 10))),

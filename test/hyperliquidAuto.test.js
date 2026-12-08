@@ -2,7 +2,7 @@
  * Automatic perps trading (hyperliquid/auto.js), against Postgres
  * (TEST_DATABASE_URL) and a stand-in Hyperliquid that records what it's sent.
  * Market data is the real answer recorded in test/fixtures/hyperliquid.
- * RektBull's agent key is a throwaway made at run time.
+ * The account's agent key is made in a stand-in for Google Cloud KMS (test/helpers/fakeKms.js).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -11,10 +11,10 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, RING } = require('./helpers/fakeKms');
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address,
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000', // a stand-in Hyperliquid: no real weight limit
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -22,17 +22,19 @@ const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const env = require('../src/config/env');
 const auto = require('../src/hyperliquid/auto');
+const agentKeys = require('../src/hyperliquid/agentKeys');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 const user = ethers.Wallet.createRandom();
 const wallet = user.address.toLowerCase();
 const DAY = 86400000;
+let agent = '0x' + '11'.repeat(20); // the account's agent key, once made
 
 async function approval(action, signer = user) {
   const t = H.userTypedData(action);
   return { action, nonce: action.nonce, signature: H.wireSignature(await signer.signTypedData(t.domain, t.types, t.message)) };
 }
-const grantApproval = (days = 30, agentAddress = agentKey.address, name = auto.AGENT_NAME) => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress, name, validUntilMs: Date.now() + days * DAY, nonce: Date.now() }));
+const grantApproval = (days = 30, agentAddress = agent, name = auto.AGENT_NAME) => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress, name, validUntilMs: Date.now() + days * DAY, nonce: Date.now() }));
 const LIMITS = { max_trade_usd: 500, max_day_usd: 800, max_leverage: 5, markets: null };
 
 test('the settings a user may choose, and the approval RektBull accepts', () => {
@@ -41,10 +43,10 @@ test('the settings a user may choose, and the approval RektBull accepts', () => 
   assert.throws(() => auto.checkLimits({ ...LIMITS, max_day_usd: 100 }), /at least max_trade_usd/);
   assert.throws(() => auto.checkLimits({ ...LIMITS, max_leverage: env.hlAutoMaxLeverage + 1 }), /max_leverage/);
   assert.throws(() => auto.checkLimits({ ...LIMITS, markets: ['BTC', 'not a coin!'] }), /markets/);
-  const a = days => H.approveAgentAction({ mainnet: false, signatureChainId: 1, agentAddress: agentKey.address, name: auto.AGENT_NAME, validUntilMs: Date.now() + days * DAY, nonce: 1 });
+  const a = days => H.approveAgentAction({ mainnet: false, signatureChainId: 1, agentAddress: agent, name: auto.AGENT_NAME, validUntilMs: Date.now() + days * DAY, nonce: 1 });
   assert.ok(auto.grantValidUntil(a(30)) > Date.now());
   assert.throws(() => auto.grantValidUntil(a(31)), /an hour to 30 days/);
-  assert.throws(() => auto.grantValidUntil({ ...a(30), agentAddress: '0x' + '22'.repeat(20) }), /isn't RektBull's/);
+  assert.throws(() => auto.grantValidUntil({ ...a(30), agentAddress: 'nobody' }), /names no agent address/);
   assert.throws(() => auto.grantValidUntil({ ...a(30), agentName: 'rektbull-auto' }), /with an expiry/);
   const s = auto.status();
   assert.equal(s.enabled, true);
@@ -91,19 +93,36 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
     return {
       metaAndAssetCtxs: meta,
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
-      frontendOpenOrders: [], extraAgents: agentListed ? [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }] : [], maxBuilderFee: builderApproved,
+      frontendOpenOrders: [], extraAgents: agentListed ? [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }] : [], maxBuilderFee: builderApproved,
+      userRole: agentListed && body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
   });
-  auto.setSignerForTests(agentKey);
-  t.after(() => auto.setSignerForTests(null));
+  const kms = fakeKms();
+  agentKeys.setClientForTests(kms);
+  t.after(() => agentKeys.setClientForTests(null));
 
   // Before a grant, nothing can be queued.
   const none = await call('POST', '/v1/hyperliquid/auto/intents', { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
   assert.equal(none.status, 409); assert.equal(none.body.error, 'no_grant');
 
+  // The account's own agent key: asked for by the page, made in KMS by the trade service, offered again until approved.
+  const asked = await call('POST', '/v1/hyperliquid/auto/agent-key', {});
+  assert.equal(asked.status, 201, JSON.stringify(asked.body)); assert.equal(asked.body.status, 'requested'); assert.equal(asked.body.agent_address, null);
+  await agentKeys.provision();
+  const ready = (await call('GET', '/v1/hyperliquid/auto/agent-key')).body.key;
+  assert.equal(ready.status, 'ready'); assert.match(ready.agent_address, /^0x[0-9a-f]{40}$/);
+  agent = ready.agent_address;
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/agent-key', {})).body.agent_address, agent, 'the open key is offered again');
+  assert.equal(kms.calls.filter(c => c[0] === 'createCryptoKey').length, 1);
+
   // RektBull's agent can't be approved through the plain relay: only with limits.
   const plain = await call('POST', '/v1/hyperliquid/exchange', await grantApproval());
   assert.equal(plain.status, 422); assert.equal(plain.body.error, 'use_auto_grant');
+  const renamed = await call('POST', '/v1/hyperliquid/exchange', await grantApproval(30, agent, 'my-bot'));
+  assert.equal(renamed.status, 422, 'not under another name either'); assert.equal(renamed.body.error, 'use_auto_grant');
+  // An approval naming an address that isn't this account's open key: refused before anything is relayed.
+  const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS });
+  assert.equal(other.status, 422); assert.equal(other.body.error, 'wrong_agent');
   // Signed by someone else's wallet: refused, nothing recorded.
   const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval()).action, ethers.Wallet.createRandom()), limits: LIMITS });
   assert.equal(forged.status, 403);
@@ -111,7 +130,7 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
 
   const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS });
   assert.equal(g.status, 201, JSON.stringify(g.body));
-  assert.equal(g.body.max_trade_usd, 500); assert.equal(g.body.agent_address, agentKey.address.toLowerCase());
+  assert.equal(g.body.max_trade_usd, 500); assert.equal(g.body.agent_address, agent);
   assert.equal(sent.at(-1).action.type, 'approveAgent');
 
   // The limits, checked when queued.
@@ -137,7 +156,7 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   assert.equal(exits.action.orders[0].t.trigger.tpsl, 'sl');
   assert.ok(Number(exits.action.orders[0].t.trigger.triggerPx) < 65400);
   for (const s of sent.slice(before)) {
-    assert.equal(H.recoverL1(s.action, s.signature, { nonce: s.nonce, mainnet: false, expiresAfter: s.expiresAfter }), agentKey.address.toLowerCase(), 'signed by RektBull\'s agent');
+    assert.equal(H.recoverL1(s.action, s.signature, { nonce: s.nonce, mainnet: false, expiresAfter: s.expiresAfter }), agent, 'signed by the account\'s own agent key');
   }
   const { rows: sigs } = await db.query('SELECT purpose FROM key_signatures ORDER BY id');
   assert.deepEqual(sigs.map(s => s.purpose.split(':')[2]), ['updateLeverage', 'order', 'order'], 'each signature logged first');
@@ -270,6 +289,11 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   assert.equal(ov.grant.status, 'revoked');
   assert.equal(ov.intents[0].status, 'cancelled');
   assert.equal((await q({ coin: 'BTC', side: 'long', size_usd: 20, leverage: 1 })).body.error, 'no_grant');
+  // A replacement can't name one of RektBull's own keys; the ended grant's key is disabled on the next pass, never reused.
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/revoke', { approval: await grantApproval(1, agent) })).status, 400);
+  await auto.tick();
+  assert.equal(kms.stateOf(agent), 'DISABLED');
+  await assert.rejects(require('../src/hyperliquid/agentKeys').claim(db, acct, agent, require('crypto').randomUUID()), err => err.code === 'wrong_agent');
 
   // Nothing RektBull's agent signed was ever a transfer or withdrawal.
   assert.ok(sent.every(s => ['approveAgent', 'order', 'updateLeverage'].includes(s.action.type)));

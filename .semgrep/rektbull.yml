@@ -18,7 +18,8 @@ rules:
   - id: rektbull-kms-only-in-signers
     message: >-
       Google Cloud KMS is reached only through src/trade/kmsSigner.js and src/trade/solanaExecutor.js (CLAUDE.md:
-      RektBull's own keys live in KMS, used only by the services named for each key).
+      RektBull's own keys live in KMS, used only by the services named for each key). Keys the trade service makes
+      itself (the Hyperliquid agent keys) are made and disabled through kmsSigner.js's keyRing too.
     severity: ERROR
     languages: [javascript]
     paths:

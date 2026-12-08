@@ -80,7 +80,7 @@ class KmsSigner extends ethers.AbstractSigner {
     super(provider);
     if (!keyVersion) throw new Error('KmsSigner needs a key version name');
     this.keyVersion = keyVersion;
-    this.client = client || new (require('@google-cloud/kms').KeyManagementServiceClient)();
+    this.client = client || kmsClient();
     this._address = null;
   }
 
@@ -131,4 +131,40 @@ class KmsSigner extends ethers.AbstractSigner {
   }
 }
 
-module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, N };
+let sharedClient = null;
+/** The KMS client (one per process); tests pass their own to each call instead. */
+function kmsClient() {
+  if (!sharedClient) sharedClient = new (require('@google-cloud/kms').KeyManagementServiceClient)();
+  return sharedClient;
+}
+
+/**
+ * Making and ending keys the trade service makes itself: the Hyperliquid agent keys, one per grant
+ * (hyperliquid/agentKeys.js). Each is an HSM secp256k1 signing key generated in KMS (never imported), with KMS's wait
+ * before destruction fixed when it's made. Destroying is not here: only the owner destroys keys.
+ */
+const keyRing = {
+  /** Makes the key; KMS generates its first version. */
+  create: (client, { parent, id, labels, destroyAfterSeconds }) => client.createCryptoKey({
+    parent,
+    cryptoKeyId: id,
+    cryptoKey: {
+      purpose: 'ASYMMETRIC_SIGN',
+      versionTemplate: { algorithm: 'EC_SIGN_SECP256K1_SHA256', protectionLevel: 'HSM' },
+      labels,
+      destroyScheduledDuration: { seconds: destroyAfterSeconds },
+    },
+  }),
+  /** A key version as KMS describes it: state, protection level, algorithm, and the import job if it was imported. */
+  version: async (client, name) => (await client.getCryptoKeyVersion({ name }))[0],
+  /** The version's address, from its public key. */
+  address: async (client, name) => {
+    const [pub] = await client.getPublicKey({ name });
+    if (pub.algorithm && pub.algorithm !== 'EC_SIGN_SECP256K1_SHA256') throw new Error(`KMS key is ${pub.algorithm}, not EC_SIGN_SECP256K1_SHA256`);
+    return addressFromPem(pub.pem);
+  },
+  /** Disables the version: it signs nothing until re-enabled. */
+  disable: (client, name) => client.updateCryptoKeyVersion({ cryptoKeyVersion: { name, state: 'DISABLED' }, updateMask: { paths: ['state'] } }),
+};
+
+module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, N, kmsClient, keyRing };

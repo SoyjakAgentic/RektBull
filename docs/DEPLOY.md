@@ -168,9 +168,47 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (digest and purpose), so any KMS signature without a matching row is an alarm.
 - Emergency stop: remove `rektbull-trade`'s binding on `session-key`. Automatic
   trading stops at once; no user funds are at risk either way.
-- The same for each venue key: `hl-agent` (Hyperliquid), `polymarket-session` (Polymarket) and **`aster-agent`**
+- The same for each venue key: `polymarket-session` (Polymarket) and **`aster-agent`**
   (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
-  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`.
+  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`. Hyperliquid's agent
+  keys are one per grant, on their own key ring: next section.
+
+## Hyperliquid agent keys (one per grant)
+
+Hyperliquid trades an agent's orders on the one account that approved it, so the trade service makes a key for each
+grant on its own ring (docs/HYPERLIQUID.md, "The agent keys"). It gets a custom role on **that ring only**: create keys,
+read them, sign, and disable. Never destroy, never import.
+
+```bash
+gcloud kms keyrings create hl-agents --location=us-central1
+gcloud iam roles create rektbullHlAgentKeys --project=$PROJECT_ID --title="RektBull HL agent keys" \
+  --permissions=cloudkms.cryptoKeys.create,cloudkms.cryptoKeys.get,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey,cloudkms.cryptoKeyVersions.useToSign,cloudkms.cryptoKeyVersions.update
+gcloud kms keyrings add-iam-policy-binding hl-agents --location=us-central1 \
+  --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
+  --role=projects/$PROJECT_ID/roles/rektbullHlAgentKeys
+# The worker reads KMS's audit logs for the daily check, and has no KMS role.
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member=serviceAccount:rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com --role=roles/logging.privateLogViewer
+# Org policies on the project: HSM keys only, destroy only what's disabled, and at least 30 days before it happens.
+gcloud resource-manager org-policies allow cloudkms.allowedProtectionLevels HSM --project=$PROJECT_ID
+gcloud resource-manager org-policies enable-enforce cloudkms.disableBeforeDestroy --project=$PROJECT_ID
+gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDuration in:30d --project=$PROJECT_ID
+```
+
+- **No one gets `cloudkms.importJobs.create`** (nor `roles/cloudkms.admin` or `roles/cloudkms.importer`) on this
+  project: that is what keeps keys from being imported, since Google has no org policy that blocks import itself. The
+  trade service also refuses a version KMS shows as imported, and the daily check alerts on any import on the ring.
+- **Destroying is the owner's alone** (`cloudkms.cryptoKeyVersions.destroy`, on the owner's own account, never a
+  service account): `node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents --yes`
+  weekly, with the owner's own credentials, schedules destruction of the disabled keys. Google says only that
+  destroyed versions aren't billed, so count each as about $2.50 a month until it's destroyed, 30 days after that.
+- Turn on **Data Access audit logs** for Cloud KMS (above). The worker checks each UTC day against `key_signatures`
+  and alerts the owners (`kms_audit_runs`).
+- Set `KMS_HL_AGENT_KEY_RING=projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents` on the trade service,
+  the API and the worker. `cloudkms.cryptoKeyVersions.update` also lets the trade service re-enable a disabled key: it
+  never does, and the daily check would see what such a key signed.
+- Emergency stop: remove `rektbull-trade`'s binding on the `hl-agents` ring. Every agent key stops signing at once;
+  an agent key can only ever trade the account that approved it, never withdraw or transfer.
 
 ## The checks service and its keys
 

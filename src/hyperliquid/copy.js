@@ -171,7 +171,7 @@ async function follow(account, body, { before } = {}) {
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
-  if (leader === env.hlAgentAddress || leader === relay.builder()?.b || leader === env.asterAgentAddress) no('That address is RektBull\'s own.', 400, 'bad_request');
+  if (leader === relay.builder()?.b || leader === env.asterAgentAddress || await require('./agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
   if (asterAuto && require('../aster/relay').builder()) {
     // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).

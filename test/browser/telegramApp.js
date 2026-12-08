@@ -15,10 +15,10 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BOT = '123456:TEST-bot-token';
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, grantRow, RING } = require('../helpers/fakeKms');
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', TELEGRAM_BOT_TOKEN: BOT,
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 const USER = { id: 777000222, first_name: 'Ada', username: 'ada' };
 function initData(fields) {
@@ -46,8 +46,8 @@ function initData(fields) {
   const wallet = ethers.Wallet.createRandom().address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [wallet]);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@ada', now())`, [acct.id, String(USER.id)]);
-  await db.query(`INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets)
-    VALUES (gen_random_uuid(), $1, $2, $3, now() + interval '20 days', 200, 500, 5, NULL)`, [acct.id, wallet, agentKey.address.toLowerCase()]);
+  require('../../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
+  await grantRow(db, { id: acct.id, wallet });
   await require('../../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
   await db.query(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key) VALUES ($1, $2, 'wallet_trade', 'medium', 'Smart money bought MEME on Base: copy it for $25?', $3, 'x1')`,
     [acct.id, wallet, JSON.stringify({ link: '/trade?chain=base&token=0x' + 'ab'.repeat(20) + '&side=buy&amount=25#trade-card', copy: { usd: 25, stop_pct: 30, sell_with: true } })]);

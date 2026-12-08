@@ -49,6 +49,7 @@ async function main() {
     job('dex_rankings', 60 * 1000, () => require('./services/dexRankings').tick()); // wallets ranked in the busiest DEX pools (GeckoTerminal; on unless switched off)
     job('polymarket_rankings', 30 * 60 * 1000, () => require('./polymarket/rankings').tick()); // RektBull's boards of Polymarket traders, every 6 hours
     job('polymarket_auto', 15 * 60 * 1000, () => require('./polymarket/auto').tick()); // ends automated-trading keys past their stop date
+    job('kms_audit', 60 * 60 * 1000, () => require('./hyperliquid/agentKeyAudit').tick()); // yesterday's Hyperliquid agent key signatures against KMS's audit log, once a day
     // DAO votes opening or closing for watched wallets (Safety Pro), hourly.
     job('governance_alerts', 60 * 60 * 1000, () => require('./services/governance').alertTick());
     // Research: last week's digest, made once on Monday from 06:00 UTC (checked hourly); the newsletter after it.
