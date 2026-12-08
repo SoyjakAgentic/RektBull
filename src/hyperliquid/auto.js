@@ -402,11 +402,16 @@ async function copiedSize(intent, pos, wallet) {
   const results = Array.isArray(open.result) ? open.result : [];
   const exits = [];
   let closedByExit = false;
+  let triggered = false;
   for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
     const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
-    if (['filled', 'triggered'].includes(st?.order?.status)) closedByExit = true;
+    if (st?.order?.status === 'filled') closedByExit = true;
+    if (st?.order?.status === 'triggered') triggered = true;
     if (st?.order?.status === 'open') exits.push(Number(x.oid));
   }
+  // One that has triggered is an order now, not yet filled (it may fill only in part, or not at all): until it settles,
+  // nothing is sent and the other still rests, so the copy is never left without its stop-loss.
+  if (triggered && !closedByExit) return { wait: 'the copy\'s stop-loss or take-profit has triggered and hasn\'t settled yet' };
   // Closed already by one of its exits: nothing is sent, and the other, if it still rests, is cancelled, so it can't
   // close the user's own position later.
   if (closedByExit) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
@@ -468,6 +473,17 @@ async function settle(r, { neverPlacedAfterMs }) {
   return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
+/**
+ * Why RektBull may not sign for a grant now, outside a queued order (a read-back's cancels): the grant has ended (the
+ * user stopped automatic trading, or it lapsed) or automatic trading is paused by RektBull. Null when it may.
+ */
+async function mayNotSign(grantId) {
+  const { rows: [g] } = await db.query(`SELECT 1 FROM hl_auto_grants WHERE id = $1 AND status = 'active' AND valid_until > now()`, [grantId]);
+  if (!g) return 'automatic trading has ended for this account';
+  if (await stops.isStopped('auto_trading')) return 'automatic trading is paused by RektBull';
+  return null;
+}
+
 /** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
 async function afterCopyClosed(row, wallet) {
   const { rows: [open] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [row.close_of]);
@@ -481,6 +497,9 @@ async function afterCopyClosed(row, wallet) {
   const results = [];
   let warning;
   try {
+    // Nothing is signed once the user has stopped automatic trading or RektBull has paused it: the user is told instead.
+    const why = await mayNotSign(row.grant_id);
+    if (why) throw new Error(why);
     const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [row.grant_id]);
     const signer = await keys.signerFor(g); // the grant's own key: refused once the grant has ended
     // Nothing is signed unless Hyperliquid shows the grant's key approved by this account, as before any order.

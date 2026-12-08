@@ -447,3 +447,79 @@ test('a copy its stop-loss already closed isn\'t closed again, and its take-prof
   assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
   assert.ok(c.result.some(x => x.cancelled?.includes(exits[1])));
 });
+
+test('a copy whose stop-loss has triggered but not filled isn\'t closed yet, and its take-profit isn\'t cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  // The stop-loss has triggered (an order now, not yet filled); the take-profit rests. The trader closes.
+  let slStatus = 'triggered';
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: slStatus, order: { origSz: String(copied), sz: slStatus === 'filled' ? '0' : String(copied), limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: String(copied), sz: String(copied), limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', copied, 1832)];
+  s.held[leader] = [];
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).length, 0, 'nothing sent: no close, and the take-profit isn\'t cancelled while the stop-loss settles');
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued'); assert.ok(c.tried_at); assert.match(c.error, /triggered and hasn't settled/);
+  // Once it has filled, the copy is closed: nothing is sent but the take-profit's cancel.
+  slStatus = 'filled';
+  s.held[s.wallet] = [];
+  s.held[s.wallet] = [pos('ETH', 1, 1832)]; // the user's own ETH, bought since
+  n = s.sent.length;
+  await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0);
+  assert.deepEqual(after.filter(b => b.action.type === 'cancel').map(b => b.action.cancels.map(x => x.o)), [[exits[1]]]);
+  ({ rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`));
+  assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
+});
+
+test('a read-back signs no cancel once the user has stopped automatic trading, or while RektBull has paused it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const stops = require('../src/admin/stops');
+  for (const how of ['revoked', 'paused']) {
+    const s = await setup(t);
+    const leader = ethers.Wallet.createRandom().address.toLowerCase();
+    s.held[leader] = [];
+    s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+    await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+    s.held[leader] = [pos('ETH', 2, 1832)];
+    await copy.watch(leader); await auto.tick();
+    const eth = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+    s.orderStatus = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+    s.held[s.wallet] = [pos('ETH', eth + 5, 1832)];
+    s.held[leader] = [];
+    // The close's answer is lost; then the user stops automatic trading (or RektBull pauses it); then it's read back.
+    const keep = s.onOrder;
+    s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+    await copy.watch(leader); await auto.tick();
+    s.onOrder = keep;
+    let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+    assert.equal(lc.status, 'unknown');
+    if (how === 'revoked') await auto.revoke(s.acct);
+    else await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+    t.after(() => stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+    s.orderStatus = b => (b.oid === auto.cloidOf(lc)
+      ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth), sz: '0', limitPx: '1800' } } }
+      : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+    s.fills = [{ oid: 99, sz: String(eth), px: '1832' }];
+    await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+    const n = s.sent.length;
+    await auto.reconcile();
+    assert.equal(s.sent.slice(n).length, 0, `${how}: nothing is signed`);
+    ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+    assert.equal(lc.status, 'done', 'what it did is still recorded');
+    assert.ok(lc.result.some(x => x.not_cancelled?.includes(2)));
+    assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the user is told to cancel it');
+    if (how === 'paused') await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+  }
+});

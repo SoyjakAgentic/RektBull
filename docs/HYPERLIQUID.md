@@ -260,7 +260,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 - **Sizing a close.** A copy's close names the open it closes (`close_of`).
   The trade service closes at most what that open filled, on its side, less
   what earlier closes of it took. It first asks Hyperliquid whether the copy's
-  stop-loss or take-profit filled; if one did, nothing is sent. If the open's
+  stop-loss or take-profit filled; if one did, nothing is sent. One that has
+  only triggered (an order now, not yet filled: it may fill in part, or not at
+  all) isn't taken as a close: nothing is sent, the other still rests, and the
+  close waits in the queue until it settles. If the open's
   own outcome is still `unknown` (or an earlier close's is), it's read from
   Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
   all), nothing is sent and the close waits in the queue, tried again each
@@ -276,7 +279,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   answer was lost does the same once it's read back as filled (an exit whose
   state Hyperliquid can't give then is taken as still resting and cancelled;
   as before any order, nothing is signed unless the account still lists
-  RektBull's agent). If one can't be cancelled, the close says so.
+  RektBull's agent, and nothing at all once the user has stopped automatic
+  trading or while RektBull has paused it). If one can't be cancelled, or
+  isn't for those reasons, the close says so and tells the user to cancel it
+  on the Perps page.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
@@ -590,7 +596,9 @@ the blocks refuse everyone.
   in the queue while it can't be, failed after 30 minutes), a close that fills
   only part of the copy queueing the rest and keeping its stop-loss, its
   stop-loss cancelled once it's fully closed, and nothing once its stop-loss
-  closed it; and
+  closed it (nothing, and nothing cancelled, while it has only triggered); a
+  read-back that signs no cancel once the user stopped automatic trading or
+  while RektBull has paused it; and
   stopping a follow cancels its queued opens.
 - `test/hlAgentKeys.test.js` (one agent key per grant, against Postgres and a
   stand-in KMS that signs with real secp256k1 keys in DER, as KMS does): who
