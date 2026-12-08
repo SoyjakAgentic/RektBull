@@ -397,11 +397,15 @@ async function copiedSize(intent, pos, wallet) {
   if (!(size > copied * 1e-9)) return { none: 'the copy is already closed' };
   const results = Array.isArray(open.result) ? open.result : [];
   const exits = [];
+  let closedByExit = false;
   for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
     const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
-    if (['filled', 'triggered'].includes(st?.order?.status)) return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+    if (['filled', 'triggered'].includes(st?.order?.status)) closedByExit = true;
     if (st?.order?.status === 'open') exits.push(Number(x.oid));
   }
+  // Closed already by one of its exits: nothing is sent, and the other, if it still rests, is cancelled, so it can't
+  // close the user's own position later.
+  if (closedByExit) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
   return { size: Math.min(pos.size, size), exits };
 }
 
@@ -562,7 +566,12 @@ async function execute(row) {
           c = { wait: `what the copy filled couldn't be read from Hyperliquid (${err.message})` };
         }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
-        if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
+        if (c.none) {
+          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g.wallet, results) : null;
+          await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
+          if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2 WHERE id = $1', [intent.id, JSON.stringify(results)]);
+          return;
+        }
         size = c.size;
         exits = c.exits;
       }

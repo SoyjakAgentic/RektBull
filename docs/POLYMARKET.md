@@ -284,7 +284,8 @@ never waits.
   what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
   user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
-  in full until it's read back, so the next sale is never sized against shares it may already have sold. If a copied
+  in full until it's read back (one left `sending` when the service stopped mid-send is read back too, ten minutes
+  on: as never sent if it was never signed), so the next sale is never sized against shares it may already have sold. If a copied
   buy is still being read back when the trader sells (and copying holds nothing confirmed), nothing is sold and the
   page says so, for the user to sell by hand; the sale isn't tried again once the buy is read back.
 - **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a

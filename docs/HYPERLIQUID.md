@@ -183,7 +183,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 | The trader | The follower's copy |
 |---|---|
 | Opens a position in a market they didn't hold, or flips to the other side | Opened at the follower's trade size, up to their leverage cap (never more than the trader's), with their own stop-loss (required) and take-profit (optional) |
-| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it |
+| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled) |
 | Adds to it, or reduces it partly | Nothing |
 | Held it before the follow began | Nothing, ever |
 

@@ -333,6 +333,22 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(o.status, 'skipped'); assert.match(o.error, /still being checked with Polymarket: nothing was sold/);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+    // Sales left 'sending' when the service stopped mid-send hold their shares only until they're known: one never signed
+    // was never sent (its shares are free again); one signed is read back from Polymarket like any other.
+    await ins('BUY', 'filled', 40, null);
+    const stuck = async hash => (await db.query(
+      `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, order_hash, created_at)
+       VALUES ($1, $2, $3, $4, 'SELL', $5, 'sending', 20, $6, now() - interval '20 minutes') RETURNING id`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET, hash])).rows[0].id;
+    const unsigned = await stuck(null);
+    const signed = await stuck('0x' + 'ab'.repeat(32));
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 0, 'both held while they aren\'t known');
+    await auto.reconcile();
+    const st = async id => (await db.query('SELECT status, error FROM polymarket_copy_orders WHERE id = $1', [id])).rows[0];
+    assert.equal((await st(unsigned)).status, 'failed'); assert.match((await st(unsigned)).error, /Never sent/);
+    assert.equal((await st(signed)).status, 'unknown', 'read back by its hash, and held until then');
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 20);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND (created_at >= $2 OR id IN ($3, $4))`, [follow.id, since, unsigned, signed]);
   });
 
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {

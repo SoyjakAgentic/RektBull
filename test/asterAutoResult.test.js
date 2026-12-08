@@ -326,3 +326,23 @@ test('Aster: a copy whose stop-loss partly filled is closed only by what is left
   // The rest of the stop-loss is cancelled: left resting, it could close the user's own 1 ETH.
   assert.equal(stop.status, 'CANCELED');
 });
+
+test('Aster: a copy its own stop-loss already used up is not closed again, and what rests of the stop-loss is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = Number(s.positions.ETHUSDT?.positionAmt);
+  // The stop-loss filled all of the copy but still shows part of its order resting; the user holds 1 ETH of their own.
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+  Object.assign(stop, { status: 'PARTIALLY_FILLED', executedQty: String(copied) });
+  s.positions.ETHUSDT.positionAmt = '1';
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  assert.equal(s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST').length, 0, 'the user\'s own ETH isn\'t touched');
+  assert.equal(stop.status, 'CANCELED', 'what rests of it can\'t close the user\'s own ETH later');
+  const { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
+  assert.ok(c.result.some(x => x.exit && x.cancelled), 'the cancel is recorded');
+});
