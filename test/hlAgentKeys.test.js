@@ -367,6 +367,20 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.equal((await alerts()).length, 1);
   assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at));
 
+  // The alert is stored but queueing it for delivery fails: the next pass queues it, then marks the day told.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const dispatch = require('../src/alerts/dispatch');
+  const enqueue = dispatch.enqueue;
+  const queued = [];
+  dispatch.enqueue = async () => { throw new Error('connection terminated'); };
+  try { await audit.tick({ now }); } finally { dispatch.enqueue = async ids => { queued.push(...ids); return enqueue(ids); }; }
+  assert.equal((await alerts()).length, 1, 'stored');
+  assert.ok((await runs()).some(r => r.unmatched.length && !r.notified_at), 'not yet told');
+  try { await audit.tick({ now }); } finally { dispatch.enqueue = enqueue; }
+  const { rows: [stored] } = await s.db.query(`SELECT id FROM monitor_alerts WHERE kind = 'kms_audit'`);
+  assert.deepEqual(queued.map(Number), [Number(stored.id)], 'the stored alert, queued');
+  assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at));
+
   // The log can't be read for a while: the owners are told, nothing after the first unchecked day is recorded, and every
   // day is checked once it can be read again.
   await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
