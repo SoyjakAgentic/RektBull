@@ -139,7 +139,7 @@ user can lose is what they keep in that Hyperliquid account.
 
 Hyperliquid trades an agent's orders on the one account that approved it, so
 each grant has its own agent address: a key RektBull makes for it in Google
-Cloud KMS (`src/hyperliquid/agentKeys.js`, migration 078). Hyperliquid also
+Cloud KMS (`src/hyperliquid/agentKeys.js`, migration 079). Hyperliquid also
 "strongly suggests" never reusing an agent address, because signed actions can
 be replayed once an old agent's nonces are pruned. Every automatic action also
 carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
