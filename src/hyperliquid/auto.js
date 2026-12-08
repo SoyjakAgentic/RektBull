@@ -574,7 +574,7 @@ async function execute(row) {
         }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) {
-          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g.wallet, results) : null;
+          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g, signer, results) : null;
           await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
           if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2 WHERE id = $1', [intent.id, JSON.stringify(results)]);
           return;
