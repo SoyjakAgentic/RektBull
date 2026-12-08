@@ -54,6 +54,8 @@ const ACCOUNT_LOCK_ID = 727045; // with the account's id: one queue at a time pe
 const ROLE_TTL_S = 600; // how long Hyperliquid's word that an agent trades for this account is reused
 const RECONCILE_AFTER_MS = 2 * 60 * 1000; // an unknown order is looked up once its expiresAfter (30 s) has long passed
 const NEVER_PLACED_MS = 45 * 1000; // past its expiresAfter (30 s after signing): Hyperliquid will never place it now
+const COPY_CLOSE_WAIT_MS = 30 * 60 * 1000; // a copy's close keeps trying this long (the price is read again each time)
+const COPY_CLOSE_TRIES = 5; // closes sent for one copy, before the rest is left to the user
 // An order whose answer was lost counts at its full amount until Hyperliquid says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 
@@ -342,6 +344,25 @@ async function unknown(intent, message) {
   await finished(intent.id);
 }
 
+/** A copy's close that can't be sized yet: back in the queue, to be tried again on the next pass. */
+async function later(intent, why) {
+  await db.query(`UPDATE hl_auto_intents SET status = 'queued', error = $2 WHERE id = $1 AND status = 'sending'`, [intent.id, why]);
+}
+
+/**
+ * A copy's close that took only part of the copy: another is queued for the rest (sized again from what's left), up to
+ * COPY_CLOSE_TRIES in all. Returns what the user is told.
+ */
+async function closeRest(intent, what) {
+  const { rows: [{ n }] } = await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE close_of = $1 AND side = 'close'`, [intent.close_of]);
+  if (n >= COPY_CLOSE_TRIES) return `${what}, after ${n} tries. Close the rest on the Perps page; the copy's stop-loss stays on it until then.`;
+  await db.query(
+    `INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, reason, follow_id, close_of)
+     SELECT $2, account_id, grant_id, coin, 'close', size_usd, leverage, source, reason, follow_id, close_of FROM hl_auto_intents WHERE id = $1`,
+    [intent.id, crypto.randomUUID()]);
+  return `${what}: the rest is being closed next.`;
+}
+
 /** Ends a grant whose agent Hyperliquid no longer lists for the account, and cancels what it had queued. */
 async function endGrant(g, why) {
   await db.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1 AND status = 'active'`, [g.id]);
@@ -361,12 +382,18 @@ async function copiedSize(intent, pos, wallet) {
   if (pos.side !== open.side) return { none: `your ${intent.coin} position is a ${pos.side}, and the copy was a ${open.side}: copying didn't open it` };
   if (open.status === 'unknown') {
     open = await settle({ ...open, wallet }, { neverPlacedAfterMs: NEVER_PLACED_MS });
-    if (open.status === 'unknown') return { none: `what the copy filled couldn't be read from Hyperliquid yet (${open.why || 'it isn\'t settled'}). Close it on the Perps page if you want it closed now` };
+    if (open.status === 'unknown') return { wait: `what the copy filled can't be read from Hyperliquid yet (${open.why || 'it isn\'t settled'})` };
   }
   if (open.status !== 'done') return { none: 'the copy never opened' };
+  const filledOf = rs => (Array.isArray(rs) ? rs : []).filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
+  const copied = filledOf(open.result);
+  if (!(copied > 0)) return { none: 'the copy never filled' };
+  // What earlier closes of this copy already took (one that only partly filled is followed by another).
+  const { rows: before } = await db.query(`SELECT status, result FROM hl_auto_intents WHERE close_of = $1 AND side = 'close' AND id <> $2 AND status IN ('sending', 'unknown', 'done')`, [open.id, intent.id]);
+  if (before.some(b => b.status !== 'done')) return { wait: 'an earlier close of this copy is still being read back' };
+  const size = copied - before.reduce((a, b) => a + filledOf(b.result), 0);
+  if (!(size > copied * 1e-9)) return { none: 'the copy is already closed' };
   const results = Array.isArray(open.result) ? open.result : [];
-  const size = results.filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
-  if (!(size > 0)) return { none: 'the copy never filled' };
   const exits = [];
   for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
     const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
@@ -421,6 +448,10 @@ async function settle(r, { neverPlacedAfterMs }) {
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
   if (u && r.close_of && filledSz > 0 && Number(o.sz) === 0) return afterCopyClosed(u, r.wallet);
+  if (u && r.close_of && Number(o.sz) > 0) { // only part of the copy closed: the rest is sent again, its exits kept
+    const w = await closeRest(u, `Hyperliquid closed ${filledSz} of the copy's ${o.origSz} ${r.coin}`);
+    return (await db.query('UPDATE hl_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [u.id, `${u.error} ${w}`])).rows[0];
+  }
   return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -429,8 +460,9 @@ async function afterCopyClosed(row, wallet) {
   const { rows: [open] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [row.close_of]);
   const exits = [];
   for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
-    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 });
-    if (st?.order?.status === 'open') exits.push(Number(x.oid));
+    // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
+    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 }).catch(() => null);
+    if (!st?.order || st.order.status === 'open') exits.push(Number(x.oid));
   }
   if (!exits.length) return row;
   const results = [];
@@ -487,7 +519,8 @@ async function execute(row) {
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM hl_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
-    if (Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
+    if (intent.close_of && Date.now() - new Date(intent.created_at).getTime() > COPY_CLOSE_WAIT_MS) return fail(intent, `Not sent: the copy couldn't be closed within ${COPY_CLOSE_WAIT_MS / 60000} minutes (${intent.error || 'see above'}). Close it on the Perps page.`);
+    if (!intent.close_of && Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
     // An agent order names no account: Hyperliquid trades it on the account that approved the agent. So nothing is
     // signed unless Hyperliquid shows this grant's own key approved by this account, and trading for it, right now.
     const signer = await keys.signerFor(g);
@@ -514,6 +547,7 @@ async function execute(row) {
       let exits = [];
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
         const c = await copiedSize(intent, pos, g.wallet);
+        if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         size = c.size;
         exits = c.exits;
@@ -531,7 +565,12 @@ async function execute(row) {
       results.push(...await send(action));
       inFlight = false;
       const closed = results.filter(x => x.filled && !x.exit).reduce((a, x) => a + Number(x.size), 0);
-      if (exits.length && closed >= Number(sz) * (1 - 1e-9)) warning = await cancelExits(exits, m.asset, intent, g, signer, results);
+      if (intent.close_of && closed < Number(sz) * (1 - 1e-9)) {
+        // Only part of the copy closed: its stop-loss and take-profit stay (they protect the rest), and the rest is sent again.
+        warning = await closeRest(intent, `Hyperliquid closed ${closed} of the copy's ${sz} ${intent.coin}`);
+      } else if (exits.length) {
+        warning = await cancelExits(exits, m.asset, intent, g, signer, results);
+      }
     } else {
       const refusal = markets.autoRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.coin} is no longer deep enough for automatic trading (${refusal}).`);

@@ -16,6 +16,7 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
 Object.assign(process.env, {
+  HL_WEIGHT_PER_MINUTE: '100000', // many reads in a few seconds: Hyperliquid's own limit isn't what's tested here
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_COPY_ENABLED: 'true',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
@@ -208,7 +209,8 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
   assert.equal(last.status, 'done'); assert.equal(last.error, null);
 
-  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then.
+  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then, even when
+  // Hyperliquid can't say whether it still rests (an unreadable one is taken as resting).
   const resting = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
   s.orderStatus = resting;
   s.held[s.wallet] = [];
@@ -223,7 +225,11 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   s.onOrder = keep;
   let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(lc.status, 'unknown');
-  s.orderStatus = b => (b.oid === auto.cloidOf(lc) ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } } : resting());
+  s.orderStatus = b => {
+    if (b.oid === auto.cloidOf(lc)) return { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } };
+    if (b.oid === 2) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return resting();
+  };
   s.fills = [{ oid: 99, sz: String(eth2), px: '1832' }];
   await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
   n = s.sent.length;
@@ -246,22 +252,59 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   assert.equal(lost.status, 'unknown');
   s.held[s.wallet] = [pos('ETH', 5.01, 1832)]; // it filled only 0.01 ETH; the user holds 5 ETH of their own
   s.held[leader] = [];
-  // Hyperliquid doesn't show it yet, moments after it was signed: nothing is closed.
+  // Hyperliquid doesn't show it yet, moments after it was signed: nothing is closed, and the close waits in the queue.
   n = s.sent.length;
   await copy.watch(leader); await auto.tick();
   assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'not sized from what it asked for');
   ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
-  assert.equal(last.status, 'failed'); assert.match(last.error, /couldn't be read from Hyperliquid yet/);
-  // Read back: it filled 0.01 ETH. The trader opens and closes again: the copy's close is 0.01 ETH.
+  assert.equal(last.status, 'queued'); assert.match(last.error, /Waiting: what the copy filled can't be read from Hyperliquid yet/);
+  // Read back on the next pass: it filled 0.01 ETH, so the same close goes out for 0.01 ETH.
   s.orderStatus = b => (b.oid === auto.cloidOf(lost) ? { status: 'order', order: { status: 'filled', order: { oid: 88, origSz: '0.05', sz: '0.04', limitPx: '1850' } } } : { status: 'unknownOid' });
   s.fills = [{ oid: 88, sz: '0.01', px: '1832' }];
-  await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, close_of)
-    VALUES (gen_random_uuid(), $1, $2, 'ETH', 'close', 0, 1, $3, 'queued', $4)`, [s.acct.id, s.grant.id, last.source, lost.id]);
   n = s.sent.length;
   await auto.tick();
   const lostClose = s.sent.slice(n).filter(b => b.action.type === 'order');
   assert.equal(lostClose.length, 1);
   assert.equal(Number(lostClose[0].action.orders[0].s), 0.01, 'only what the copy filled');
+  ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [last.id]));
+  assert.equal(last.status, 'done'); assert.equal(last.error, null);
+  // One that can't be read for half an hour is left to the user.
+  const { rows: [old] } = await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, close_of, created_at, error)
+    VALUES (gen_random_uuid(), $1, $2, 'ETH', 'close', 0, 1, 'agent', 'queued', $3, now() - interval '31 minutes', 'Waiting: x.') RETURNING id`, [s.acct.id, s.grant.id, lost.id]);
+  await auto.tick();
+  ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [old.id]));
+  assert.equal(last.status, 'failed'); assert.match(last.error, /couldn't be closed within 30 minutes/);
+
+  // 2d. A close that takes only part of the copy: its stop-loss stays, and the rest is closed next.
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth3 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth3 + 5, 1832)];
+  s.held[leader] = [];
+  let half = true;
+  s.onOrder = o => {
+    if (o.r && !o.t.trigger && half) { half = false; return { filled: { totalSz: String(Math.round(Number(o.s) / 2 * 1e4) / 1e4), avgPx: o.p, oid: 1 } }; }
+    return keep(o);
+  };
+  n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let part = s.sent.slice(n);
+  const first = part.filter(b => b.action.type === 'order' && b.action.orders[0].r && !b.action.orders[0].t.trigger);
+  assert.equal(first.length, 1); assert.equal(Number(first[0].action.orders[0].s), eth3);
+  assert.equal(part.filter(b => b.action.type === 'cancel').length, 0, 'its stop-loss stays while part of the copy is open');
+  const { rows: closesNow } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' AND coin = 'ETH' ORDER BY created_at DESC LIMIT 2`);
+  assert.equal(closesNow[1].status, 'done'); assert.match(closesNow[1].error, /the rest is being closed next/);
+  assert.equal(closesNow[0].status, 'queued'); assert.equal(closesNow[0].close_of, closesNow[1].close_of);
+  n = s.sent.length;
+  await auto.tick();
+  part = s.sent.slice(n);
+  const rest = part.filter(b => b.action.type === 'order' && b.action.orders[0].r);
+  assert.equal(rest.length, 1);
+  assert.ok(Math.abs(Number(rest[0].action.orders[0].s) - (eth3 - Math.round(eth3 / 2 * 1e4) / 1e4)) < 1e-9, 'only what is left of the copy');
+  assert.equal(part.filter(b => b.action.type === 'cancel').length, 1, 'its stop-loss cancelled once all of it is closed');
+  s.onOrder = keep;
 
   // 3. Stopping the follow cancels an open it queued and hasn't sent.
   s.held[leader] = [pos('SOL', 10, 71.9)];

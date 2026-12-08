@@ -59,6 +59,7 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'GET') {
+      if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     }
@@ -75,11 +76,13 @@ async function setup(t, limits) {
         s.orders[o.clientOrderId] = o;
         return ok(o);
       }
-      const qty = Number(p.quantity) * (p.side === 'BUY' ? 1 : -1);
+      let fillQty = p.quantity;
+      if (s.partial && p.reduceOnly === 'true') { s.partial = false; fillQty = String(Math.round(Number(p.quantity) / 2 * 1000) / 1000); }
+      const qty = Number(fillQty) * (p.side === 'BUY' ? 1 : -1);
       const amt = Math.round((Number(s.positions[p.symbol]?.positionAmt || 0) + qty) * 1000) / 1000;
       if (amt === 0) delete s.positions[p.symbol];
       else s.positions[p.symbol] = { symbol: p.symbol, positionAmt: String(amt), marginType: 'isolated', leverage: '3', unRealizedProfit: '1', entryPrice: p.price };
-      const filled = { orderId, clientOrderId: p.newClientOrderId, symbol: p.symbol, side: p.side, type: p.type, status: 'FILLED', executedQty: p.quantity, cumQuote: String(Number(p.quantity) * Number(p.price)), avgPrice: p.price, origQty: p.quantity, price: p.price };
+      const filled = { orderId, clientOrderId: p.newClientOrderId, symbol: p.symbol, side: p.side, type: p.type, status: 'FILLED', executedQty: fillQty, cumQuote: String(Number(fillQty) * Number(p.price)), avgPrice: p.price, origQty: p.quantity, price: p.price };
       s.orders[p.newClientOrderId] = filled;
       if (s.answer === 'lost') return { status: 504, data: 'Gateway Timeout' };
       if (s.answer === 'result' && p.newOrderRespType === 'RESULT') return ok(filled);
@@ -192,6 +195,7 @@ test('Aster: a copy\'s close whose answer was lost cancels the copy\'s stop-loss
   const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
   assert.equal(stop.status, 'NEW', 'still resting');
   await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  s.failQuery = String(stop.orderId); // Aster can't say whether the stop-loss still rests: it's taken as resting
   const n = s.sent.length;
   await auto.reconcile();
   const cancels = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
@@ -233,5 +237,31 @@ test('Aster: a copy whose answer was lost is closed only by what Aster says it f
   await auto.tick();
   assert.equal(s.sent.slice(m).filter(x => x.method === 'POST' && x.path === '/fapi/v3/order').length, 0);
   const { rows: [cr] } = await s.db.query('SELECT status, error FROM aster_auto_intents WHERE id = $1', [c.id]);
-  assert.equal(cr.status, 'failed'); assert.match(cr.error, /couldn't be read from Aster yet/);
+  assert.equal(cr.status, 'queued', 'it waits in the queue, tried again each pass'); assert.match(cr.error, /Waiting: what the copy filled can't be read from Aster yet/);
+});
+
+test('Aster: a close that takes only part of the copy keeps its stop-loss and closes the rest next', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = Number(s.positions.ETHUSDT.positionAmt);
+  s.positions.ETHUSDT.positionAmt = String(copied + 1); // 1 ETH of the user's own
+  s.partial = true; // the next close fills half
+  s.held[s.leader] = [];
+  let n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const deletes = () => s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
+  assert.equal(deletes().length, 0, 'its stop-loss stays while part of the copy is open');
+  const { rows: cs } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close' ORDER BY created_at`);
+  assert.equal(cs.length, 2);
+  assert.equal(cs[0].status, 'done'); assert.match(cs[0].error, /the rest is being closed next/);
+  assert.equal(cs[1].status, 'queued'); assert.equal(cs[1].close_of, cs[0].close_of);
+  n = s.sent.length;
+  await auto.tick();
+  const rest = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(rest.length, 1);
+  assert.ok(Math.abs(Number(rest[0].p.quantity) - (copied - Number(cs[0].result[0].executedQty))) < 1e-9, 'only what is left of the copy');
+  assert.equal(deletes().length, 1, 'its stop-loss cancelled once all of it is closed');
+  assert.equal(Number(s.positions.ETHUSDT.positionAmt), 1, 'the user\'s own ETH stays');
 });

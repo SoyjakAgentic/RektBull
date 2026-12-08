@@ -72,16 +72,20 @@
         : el('button', { class: 'btn', onclick: () => follow({ wallet: w.address, rank: w.venue_rank }, w.board) }, 'Follow')));
   }
 
-  async function loadAll() {
+  // Each load is numbered: an answer that comes back after a later click is dropped, never drawn over the newer one.
+  let loadSeq = 0;
+
+  async function loadAll(seq) {
     $('top-title').textContent = 'Top wallets on every venue';
     $('top-count-h').textContent = 'Coins or markets (won)'; $('top-best-h').textContent = 'Best coin or market';
     $('top-sorts').hidden = true;
     let r;
     try { r = await api('GET', `/v1/wallet-tracker/top?window=${windowName}&chain=all`); } catch (err) {
+      if (seq !== loadSeq) return;
       $('top-list').replaceChildren(el('tr', {}, el('td', { colspan: 10, class: 'muted' }, err.message)));
       return;
     }
-    if (chain !== 'all') return; // switched away meanwhile
+    if (seq !== loadSeq) return; // clicked again meanwhile
     $('top-rules').replaceChildren(...r.rules.map(t => el('li', {}, t)));
     const out = r.venues.filter(v => v.left_out);
     $('top-note').hidden = false;
@@ -92,10 +96,11 @@
   }
 
   async function load() {
+    const seq = ++loadSeq;
     for (const b of document.querySelectorAll('#top-card [data-window]')) b.setAttribute('aria-pressed', String(b.dataset.window === windowName));
     for (const b of document.querySelectorAll('#top-card [data-chain]')) b.setAttribute('aria-pressed', String(b.dataset.chain === chain));
     for (const b of document.querySelectorAll('#top-card [data-sort]')) b.setAttribute('aria-pressed', String(b.dataset.sort === sort));
-    if (chain === 'all') return loadAll();
+    if (chain === 'all') return loadAll(seq);
     $('top-sorts').hidden = false;
     $('top-count-h').textContent = 'Coins (won)'; $('top-best-h').textContent = 'Best coin';
     $('top-title').textContent = `Top wallets on ${VENUES[chain]}`;
@@ -103,10 +108,11 @@
     $('top-note').textContent = 'Hot right now: the last 24 hours are the noisiest window. A wallet marked "Consistent" has held up over 7, 30 and 90 days.';
     let r;
     try { r = await api('GET', `/v1/wallet-tracker/top?window=${windowName}&chain=${chain}&sort=${sort}`); } catch (err) {
+      if (seq !== loadSeq) return;
       $('top-list').replaceChildren(el('tr', {}, el('td', { colspan: 10, class: 'muted' }, err.message)));
       return;
     }
-    if (chain === 'all') return; // switched to All venues meanwhile
+    if (seq !== loadSeq) return; // clicked again meanwhile
     unit = r.unit || 'SOL';
     $('top-rules').replaceChildren(...r.rules.map(t => el('li', {}, t)));
     $('top-src').textContent = `Source: ${r.source}.${r.counted_since ? ` Counted since ${String(r.counted_since).slice(0, 10)}.` : ''}`;
