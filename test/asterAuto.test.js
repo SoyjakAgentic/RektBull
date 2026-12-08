@@ -63,6 +63,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     if (path === '/fapi/v3/builder') return ok(builders);
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
+    if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), symbol: p.symbol, status: 'CANCELED' });
     if (path === '/fapi/v3/order') {
       const qty = Number(p.quantity);
       if (p.type === 'LIMIT') {
@@ -74,7 +75,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     }
     return ok({ code: 200, msg: 'success' });
   });
-  const lastOrders = n => sent.filter(s => s.path === '/fapi/v3/order').slice(-n).map(s => s.p);
+  const lastOrders = n => sent.filter(s => s.path === '/fapi/v3/order' && s.method === 'POST').slice(-n).map(s => s.p);
 
   // The stand-in Hyperliquid, for the trader being copied.
   const hl = require('../src/providers/hyperliquid');
@@ -200,6 +201,10 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await tick();
   const [close1] = lastOrders(1);
   assert.deepEqual([close1.side, close1.reduceOnly, close1.feeRate], ['SELL', 'true', '0.001']);
+  // Then the copy's own stop-loss and take-profit are cancelled.
+  const cancelled = sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE').slice(-2).map(x => x.p.orderId);
+  assert.equal(cancelled.length, 2);
+  assert.equal((await intents()).find(i => i.side === 'close').error, null);
   // At a loss: nothing.
   pnl = '-5';
   held[leader] = [hlPos('ETH', 2, 3000), hlPos('BTC', 0.1, 65000)];

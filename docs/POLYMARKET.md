@@ -200,7 +200,10 @@ copying only). Copies are described under "Copy trading" below.
   `unknown` and counts at its full amount. A minute later the trade service reads
   it from Polymarket by its hash (GET `/data/order/{hash}`, signed with the key's
   own credentials): it becomes `filled` with what matched, or `unfilled`, or
-  `failed` if Polymarket still has no record of it an hour on. The automation
+  `failed` if Polymarket still has no record of it an hour on. Only a 404, or
+  Polymarket's empty answer, means no record; an answer that can't be read, or a
+  state it doesn't list as over, leaves the order `unknown` and counted. A
+  buy's filled amount is counted at its limit price, never less than it paid. The automation
   fee isn't charged on an entry that filled after a delay.
 
 **Region blocks.** These orders are sent from RektBull's servers, so

@@ -213,6 +213,21 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(Number(lost.amount_usd), 30, 'the $80 day less the $50 still unknown');
     assert.equal(await auto.usedToday(sess.id), 80);
     pm.http.post = post;
+    // An answer that can't be read keeps it unknown and counted, even an hour on: only "no such order" means never placed.
+    const get0 = pm.http.get;
+    for (const data of [{}, { error: 'busy' }, '<html>', { status: '' }, []]) {
+      pm.http.get = async (url, o) => (url.includes('/data/order/') ? { status: 200, data } : get0(url, o));
+      await db.query(`UPDATE polymarket_auto_orders SET unknown_at = now() - interval '2 hours' WHERE id = $1`, [d.id]);
+      await auto.reconcile();
+      assert.equal((await db.query('SELECT status FROM polymarket_auto_orders WHERE id = $1', [d.id])).rows[0].status, 'unknown', JSON.stringify(data));
+    }
+    pm.http.get = get0;
+    assert.equal(await auto.usedToday(sess.id), 80, 'still counted in full');
+    // A state Polymarket might add later, or an ended order that doesn't say what it filled, isn't taken as over.
+    assert.equal(auto.outcomeOf({ status: 'SOMETHING_NEW', size_matched: '0', price: '0.5' }), null);
+    assert.equal(auto.outcomeOf({ status: 'MATCHED', price: '0.5' }), null);
+    assert.equal(auto.outcomeOf({ status: 'MATCHED', size_matched: '10' }), null);
+    assert.deepEqual(auto.outcomeOf({ status: 'CANCELED', size_matched: '0' }), { shares: 0, usd: 0, status: 'CANCELED' });
     // Read back by hash: the first matched 40 shares at 52¢; Polymarket never heard of the second, an hour on.
     const get = pm.http.get;
     pm.http.get = async (url, o) => (url.endsWith(`/data/order/${d.order_hash}`) ? { status: 200, data: { status: 'MATCHED', size_matched: '40', price: '0.52' } } : get(url, o));
