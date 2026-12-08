@@ -28,6 +28,7 @@ const DESTROY_WAIT_SECONDS = 30 * 86400; // KMS waits this long before a schedul
 const MAX_TRIES = 5;
 const MIN_FUNDS_USD = 10; // Hyperliquid's smallest order: an account with less can't trade, so it gets no key
 const ACCOUNT_KEYS_LOCK_ID = 727048; // with the account's id: one request at a time per account (test/advisoryLocks.test.js)
+const KEYS_CAP_LOCK_ID = 727049; // one request at a time across accounts while the most open keys is checked
 const KEY_ID = /^hl-agent-[0-9a-f]{32}$/;
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
 
@@ -71,6 +72,9 @@ async function prepare(account, { fundsUsd }) {
     if (open) return present(open);
     const { rows: [mine] } = await c.query(`SELECT count(*)::int AS n FROM hl_agent_keys WHERE account_id = $1 AND created_at > now() - interval '24 hours'`, [account.id]);
     if (mine.n >= env.hlAgentKeysPerAccountDay) no(`RektBull made ${mine.n} agent keys for this account in the last 24 hours, its most a day. Try again tomorrow.`, 429, 'too_many_keys');
+    // Held to the end of this transaction (after the account's own lock, always in that order): two accounts can't both
+    // take the last place under the most open keys.
+    await c.query('SELECT pg_advisory_xact_lock($1)', [KEYS_CAP_LOCK_ID]);
     const { rows: [all] } = await c.query(`SELECT count(*)::int AS n FROM hl_agent_keys WHERE status IN ('requested', 'ready', 'granted')`);
     if (all.n >= env.hlAgentKeysMax) {
       logger.error('hyperliquid agent keys: the most open keys reached; no new ones until some end', { open: all.n, max: env.hlAgentKeysMax });
@@ -94,6 +98,17 @@ async function current(account) {
 async function isOurs(address) {
   const { rows } = await db.query('SELECT 1 FROM hl_agent_keys WHERE address = $1', [String(address || '').toLowerCase()]);
   return rows.length > 0;
+}
+
+/**
+ * This account's open key with this address, with at least `marginMs` of its 24 hours left: checked before the user's
+ * approval goes to Hyperliquid, so an approval never names a key that can no longer be claimed.
+ */
+async function claimable(account, address, { marginMs = 60000 } = {}) {
+  const { rows: [k] } = await db.query(
+    `SELECT id FROM hl_agent_keys WHERE account_id = $1 AND address = $2 AND status = 'ready' AND created_at > now() - make_interval(secs => $3)`,
+    [account.id, String(address || '').toLowerCase(), (UNAPPROVED_MS - marginMs) / 1000]);
+  return Boolean(k);
 }
 
 /**
@@ -204,6 +219,13 @@ async function signerFor(grant) {
     no('This grant\'s agent key isn\'t live.', 409, 'agent_key_not_live');
   }
   if (!ring() || !k.key_version.startsWith(`${ring()}/cryptoKeys/${k.key_id}/`)) no('This grant\'s agent key isn\'t on RektBull\'s key ring.', 503, 'agent_key_mismatch');
+  // A version the owner disabled in KMS (to stop one account at once), or scheduled for destruction: the grant ends with
+  // it (the caller ends it on this code), so re-enabling the key never restarts trading under the same grant.
+  const v = await keyRing.version(kms(), k.key_version);
+  if (['DISABLED', 'DESTROY_SCHEDULED', 'DESTROYED'].includes(v?.state)) {
+    no(`This grant's agent key is ${String(v.state).toLowerCase().replace('_', ' ')} in KMS.`, 409, 'agent_key_disabled');
+  }
+  if (v?.state !== 'ENABLED') no(`This grant's agent key can't sign right now (KMS shows it ${v?.state || 'in no state'}).`, 503, 'agent_key_unavailable');
   const signer = new KmsSigner({ keyVersion: k.key_version, client: kms() });
   const address = (await signer.getAddress()).toLowerCase();
   if (address !== grant.agent_address) no(`KMS's key is ${address}, but the grant approved ${grant.agent_address}.`, 503, 'agent_key_mismatch');
@@ -211,6 +233,6 @@ async function signerFor(grant) {
 }
 
 module.exports = {
-  KeyRefused, prepare, current, isOurs, claim, provision, retire, signerFor, setClientForTests, ring,
+  KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, setClientForTests, ring,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

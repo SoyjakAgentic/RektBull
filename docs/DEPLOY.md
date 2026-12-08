@@ -209,6 +209,10 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   never does, and the daily check would see what such a key signed.
 - Emergency stop: remove `rektbull-trade`'s binding on the `hl-agents` ring. Every agent key stops signing at once;
   an agent key can only ever trade the account that approved it, never withdraw or transfer.
+- **Don't roll the trade service back past per-grant keys** (migration 079). An older build signs with the shared
+  agent, and grants approved for per-grant keys aren't its: their orders would be refused or end the grant. If a
+  rollback can't wait, set the emergency stop above first (and `HL_AUTO_ENABLED=false`), so nothing is signed while
+  the two builds overlap. No funds are at risk either way: an agent key can only trade.
 
 ## The checks service and its keys
 

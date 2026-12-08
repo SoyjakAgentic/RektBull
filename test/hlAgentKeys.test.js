@@ -233,56 +233,183 @@ test('unapproved keys are disabled after 24 hours; grants on the old shared agen
   assert.equal(oi.status, 'cancelled'); assert.match(oi.error, /its own agent key/);
 });
 
+test('the most open keys holds for accounts asking at once; a grant ends with its key', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  let s = await setup(t);
+  // Two keys open of the most (3): three accounts ask at once, and only one gets the last place.
+  for (let i = 0; i < 2; i++) await agentKeys.prepare(await account(s.db), { fundsUsd: 50 });
+  const asked = await Promise.allSettled([0, 1, 2].map(async () => agentKeys.prepare(await account(s.db), { fundsUsd: 50 })));
+  assert.equal(asked.filter(r => r.status === 'fulfilled').length, 1);
+  assert.ok(asked.filter(r => r.status === 'rejected').every(r => r.reason.code === 'keys_full'));
+
+  // A key the owner disables in KMS (to stop one account at once): its next order sends nothing, and the grant ends, so
+  // re-enabling the key never restarts trading.
+  s = await setup(t);
+  const { a, agent } = await granted(s);
+  const { rows: [k] } = await s.db.query('SELECT key_version FROM hl_agent_keys WHERE address = $1', [agent]);
+  s.kms.keys.get(k.key_version).state = 'DISABLED';
+  await auto.queue(a, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  const n = s.sent.length;
+  await auto.tick();
+  assert.equal(s.sent.length, n, 'nothing signed or sent');
+  const { rows: [i] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1`, [a.id]);
+  assert.equal(i.status, 'failed'); assert.match(i.error, /disabled in KMS/);
+  const { rows: [g] } = await s.db.query(`SELECT status FROM hl_auto_grants WHERE account_id = $1`, [a.id]);
+  assert.equal(g.status, 'revoked');
+
+  // Automatic trading switched off: a grant that ended still has its key disabled.
+  const b = await granted(s);
+  await auto.revoke(b.a);
+  const env = require('../src/config/env');
+  const was = env.hlAutoEnabled;
+  env.hlAutoEnabled = false;
+  try { await auto.tick(); } finally { env.hlAutoEnabled = was; }
+  assert.equal(s.kms.stateOf(b.agent), 'DISABLED');
+
+  // A key with under a minute of its 24 hours left: refused before the approval goes to Hyperliquid.
+  const c = await account(s.db);
+  const late = await agentKeyFor(c);
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '23 hours 59 minutes 30 seconds' WHERE account_id = $1`, [c.id]);
+  const m = s.sent.length;
+  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS }), err => err.code === 'wrong_agent');
+  assert.equal(s.sent.length, m, 'the approval wasn\'t sent');
+});
+
 test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
-  const { a, agent } = await granted(s);
+  const { agent } = await granted(s);
   const { rows: [k] } = await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [agent]);
   const now = new Date();
-  const d = audit.dayBefore(now);
-  const at = new Date(d.from.getTime() + 3600000);
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:x:order', $2), ($1, '0x02', 'hl:x:order', $2)`, [agent, at]);
-  let entries = [];
+  const d1 = audit.dayBefore(now); // yesterday
+  const day = n => new Date(d1.from.getTime() - n * DAY); // n days before yesterday
+  // The key was asked for three days before yesterday: every day from then on is checked, oldest first.
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = $2 WHERE id = $1`, [k.id, new Date(day(3).getTime() + 3600000)]);
+  const sig = (n, at) => ({ day: at.toISOString().slice(0, 10), entry: { protoPayload: { resourceName: n } } });
+  let kmsLog = []; // { day, entry }
   let imports = [];
+  let fail = null;
   const asked = [];
   audit.setTransportForTests(async req => {
     asked.push(req);
+    if (fail) throw new Error(fail);
     if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
-    return { entries: /data_access/.test(req.data.filter) ? entries : imports };
+    const from = /timestamp>="([^"]+)"/.exec(req.data.filter)[1].slice(0, 10);
+    return { entries: /data_access/.test(req.data.filter) ? kmsLog.filter(e => e.day === from).map(e => e.entry) : imports.filter(e => e.day === from).map(e => e.entry) };
   });
   t.after(() => audit.setTransportForTests(null));
+  const runs = async () => (await s.db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, kms_count, logged_count, unmatched, error, notified_at FROM kms_audit_runs ORDER BY day`)).rows;
+  const alerts = async () => (await s.db.query(`SELECT title, detail FROM monitor_alerts WHERE kind = 'kms_audit' ORDER BY created_at`)).rows;
 
-  // Two signatures in KMS's log, two asked for: all matched, and the day isn't checked again.
-  entries = [1, 2].map(() => ({ protoPayload: { resourceName: k.key_version } }));
+  // Two signatures asked for and made two days before yesterday: every day matches, each checked once.
+  const at = new Date(day(2).getTime() + 3600000);
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:x:order', $2), ($1, '0x02', 'hl:x:order', $2)`, [agent, at]);
+  kmsLog = [sig(k.key_version, at), sig(k.key_version, at)];
   let out = await audit.tick({ now });
-  assert.deepEqual([out.kms_count, out.logged_count, out.unmatched.length], [2, 2, 0]);
-  assert.match(asked[1].data.filter, /methodName="AsymmetricSign"/);
-  assert.match(asked[1].data.filter, new RegExp(`resourceName:"${RING}/"`));
-  assert.match(asked.at(-1).data.filter, /activity.*methodName="CreateImportJob" OR protoPayload.methodName="ImportCryptoKeyVersion"/);
-  assert.equal(await audit.tick({ now }), null, 'once a day');
+  assert.deepEqual(out.map(r => [r.day, r.kms_count, r.logged_count, r.unmatched.length]),
+    [3, 2, 1, 0].map(n => [day(n).toISOString().slice(0, 10), n === 2 ? 2 : 0, n === 2 ? 2 : 0, 0]));
+  assert.ok(asked.some(r => /methodName="AsymmetricSign"/.test(r.data?.filter || '') && r.data.filter.includes(`resourceName:"${RING}/"`)));
+  assert.ok(asked.some(r => /activity.*methodName="CreateImportJob" OR protoPayload.methodName="ImportCryptoKeyVersion"/.test(r.data?.filter || '')));
+  assert.deepEqual(await audit.tick({ now }), [], 'each day once');
 
-  // KMS signed three times, RektBull asked twice; and a key on the ring RektBull doesn't know: the owners are alerted.
+  // Automatic trading switched off on the worker: the check still runs.
   await s.db.query('DELETE FROM kms_audit_runs');
-  entries = [1, 2, 3].map(() => ({ protoPayload: { resourceName: k.key_version } })).concat([{ protoPayload: { resourceName: `${RING}/cryptoKeys/stray/cryptoKeyVersions/1` } }]);
-  imports = [{ protoPayload: { resourceName: `${RING}/importJobs/j1` } }];
-  out = await audit.tick({ now });
-  assert.equal(out.unmatched.length, 3);
-  assert.deepEqual(out.unmatched.map(u => [u.kms, u.logged]), [[3, 2], [1, 0], [1, 0]]);
-  assert.match(out.unmatched[2].why, /key import/);
-  const { rows: alerts } = await s.db.query(`SELECT kind, title, detail FROM monitor_alerts WHERE kind = 'kms_audit'`);
-  assert.equal(alerts.length, 1);
-  assert.match(alerts[0].title, /didn't ask for/);
-  assert.equal(alerts[0].detail.reasons[0].source, audit.SOURCE);
+  const env = require('../src/config/env');
+  const was = env.hlAutoEnabled;
+  env.hlAutoEnabled = false;
+  try { out = await audit.tick({ now }); } finally { env.hlAutoEnabled = was; }
+  assert.equal(out.length, 4);
 
-  // The log can't be read: the owners are told, and it's tried again on the next pass.
+  // A signature asked for at 23:59 and made then counts once: one KMS made at 00:01 the next day that RektBull didn't
+  // ask for is found, though RektBull's request sits within 5 minutes of that day too.
   await s.db.query('DELETE FROM kms_audit_runs');
-  audit.setTransportForTests(async req => { if (req.url.includes('metadata')) throw new Error('no metadata server'); return {}; });
+  const late = new Date(day(1).getTime() - 60000); // 23:59, the end of the day two before yesterday
+  const early = new Date(day(1).getTime() + 60000); // 00:01, the day before yesterday
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x03', 'hl:x:order', $2)`, [agent, late]);
+  kmsLog.push(sig(k.key_version, late), sig(k.key_version, early));
   out = await audit.tick({ now });
-  assert.match(out.error, /no metadata server/);
-  const { rows: failed } = await s.db.query(`SELECT title FROM monitor_alerts WHERE kind = 'kms_audit' AND title LIKE '%couldn''t be checked%'`);
-  assert.equal(failed.length, 1);
-  audit.setTransportForTests(async req => (req.url.includes('metadata') ? { access_token: 't' } : { entries: [] }));
+  const flagged = out.filter(r => r.unmatched.length);
+  assert.deepEqual(flagged.map(r => r.day), [day(1).toISOString().slice(0, 10)], 'the day of the extra signature, and only it');
+  assert.deepEqual(flagged[0].unmatched.map(u => [u.kms, u.excess]), [[1, 1]]);
+  let a = await alerts();
+  assert.equal(a.length, 1);
+  assert.match(a[0].title, /didn't ask for/);
+  assert.equal(a[0].detail.reasons[0].source, audit.SOURCE);
+  assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at), 'the alert went out');
+
+  // A key on the ring RektBull doesn't know, and a key import: both found.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  kmsLog = kmsLog.slice(0, 3).concat([sig(`${RING}/cryptoKeys/stray/cryptoKeyVersions/1`, at)]);
+  imports = [sig(`${RING}/importJobs/j1`, at)];
   out = await audit.tick({ now });
-  assert.equal(out.error, undefined);
-  assert.ok(a);
+  assert.deepEqual(out.find(r => r.unmatched.length).unmatched.map(u => u.why.slice(0, 12)), ['a key on the', 'a key import']);
+
+  // Two days with signatures RektBull didn't ask for, found in one pass: the owners are told of each day.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const kept = [kmsLog, imports];
+  imports = [];
+  kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(3).getTime() + 3600000)), sig(k.key_version, new Date(day(0).getTime() + 3600000))]);
+  out = await audit.tick({ now });
+  assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [3, 0].map(n => day(n).toISOString().slice(0, 10)));
+  a = await alerts();
+  assert.equal(a.length, 2, 'one alert per day, not one a day');
+  assert.deepEqual(a.map(x => x.detail.reasons[0].text.slice(3, 13)), [3, 0].map(n => day(n).toISOString().slice(0, 10)));
+  [kmsLog, imports] = kept;
+
+  // Alerting fails: the day is recorded, and the owners are told on a later pass.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const owners = require('../src/alerts/owners');
+  const alertOwners = owners.alertOwners;
+  owners.alertOwners = async () => { throw new Error('connection terminated'); };
+  try { await audit.tick({ now }); } finally { owners.alertOwners = alertOwners; }
+  assert.equal((await alerts()).length, 0);
+  assert.ok((await runs()).some(r => r.unmatched.length && !r.notified_at));
+  await audit.tick({ now });
+  assert.equal((await alerts()).length, 1);
+  assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at));
+
+  // The alert is stored but queueing it for delivery fails: the next pass queues it, then marks the day told.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const dispatch = require('../src/alerts/dispatch');
+  const enqueue = dispatch.enqueue;
+  const queued = [];
+  dispatch.enqueue = async () => { throw new Error('connection terminated'); };
+  try { await audit.tick({ now }); } finally { dispatch.enqueue = async ids => { queued.push(...ids); return enqueue(ids); }; }
+  assert.equal((await alerts()).length, 1, 'stored');
+  assert.ok((await runs()).some(r => r.unmatched.length && !r.notified_at), 'not yet told');
+  try { await audit.tick({ now }); } finally { dispatch.enqueue = enqueue; }
+  const { rows: [stored] } = await s.db.query(`SELECT id FROM monitor_alerts WHERE kind = 'kms_audit'`);
+  assert.deepEqual(queued.map(Number), [Number(stored.id)], 'the stored alert, queued');
+  assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at));
+
+  // The log can't be read for a while: the owners are told, nothing after the first unchecked day is recorded, and every
+  // day is checked once it can be read again.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  imports = [];
+  kmsLog = kmsLog.slice(0, 3);
+  fail = 'no metadata server';
+  out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.error), ['no metadata server'], 'stops at the first day');
+  assert.equal((await runs()).length, 1);
+  assert.match((await alerts())[0].title, /couldn't be checked/);
+  fail = null;
+  out = await audit.tick({ now: new Date(now.getTime() + 2 * DAY) }); // two days later: the backlog first
+  assert.deepEqual(out.map(r => r.day), [4, 3, 2, 1, 0, -1, -2].map(n => day(n).toISOString().slice(0, 10)).slice(1));
+  assert.ok((await runs()).every(r => !r.error));
+
+  // A request logged but never signed (its run stopped first) is no credit for a signature KMS makes days later.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x04', 'hl:x:order', $2)`, [agent, new Date(day(3).getTime() + 7200000)]);
+  kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(0).getTime() + 3 * 3600000))]);
+  out = await audit.tick({ now });
+  assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [day(0).toISOString().slice(0, 10)], 'the later signature is found');
+  kmsLog = kmsLog.slice(0, 3);
+
+  // A day an older worker recorded without per-key counts is checked again, so its signatures count in later days.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM key_signatures WHERE digest = $1', ['0x04']);
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 3, 3)`, [day(2)]); // its three signatures, two that afternoon and one at 23:59
+  out = await audit.tick({ now });
+  assert.ok(out.map(r => r.day).includes(day(2).toISOString().slice(0, 10)), 'checked again');
+  assert.deepEqual((await s.db.query('SELECT kms_by_key FROM kms_audit_runs WHERE day = $1', [day(2)])).rows[0].kms_by_key, { [k.key_version]: 3 });
+  assert.ok(out.every(r => !r.unmatched.length));
 });
