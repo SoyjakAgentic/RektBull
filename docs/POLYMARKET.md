@@ -196,7 +196,8 @@ copying only). Copies are described under "Copy trading" below.
   lock 727047), so two buys can't both pass it.
 - **An answer that isn't final is "unknown".** Polymarket's `matched` and
   `unmatched` are final; `delayed` (a market's matching delay) and `live` aren't,
-  and no answer at all after the order was sent isn't either. Such an order is
+  and no answer at all after the order was sent isn't either (nor is an answer whose result couldn't be recorded).
+  Such an order is
   `unknown` and counts at its full amount. A minute later the trade service reads
   it from Polymarket by its hash (GET `/data/order/{hash}`, signed with the key's
   own credentials): it becomes `filled` with what matched, or `unfilled`, or
