@@ -144,9 +144,37 @@ orders. `node scripts/gmx-simulate.js [receiver]` repeats that check (it needs t
 `npm test`; run it before going live and after GMX announces an upgrade). The unit tests (`test/gmx.test.js`) and the
 browser test (`test/browser/gmxPage.js`) check the same orders against stand-ins.
 
+## Following traders (`src/gmx/rankings.js`, `src/gmx/copy.js`, built 7 December 2026)
+
+The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALLET_TRACKER.md, "GMX traders"), and
+"Traders you follow" follows any of them, or any address:
+
+- **Reading.** The worker reads each followed trader's positions from GMX's Reader every `GMX_COPY_POLL_MS` (15 s),
+  25 traders to one Multicall3 call. A position (market, collateral, side) that wasn't there at the last read is an
+  open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
+  between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
+- **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
+  from before the user followed isn't sent, listed as copyable or copied. A change read while GMX's markets can't be
+  read isn't recorded (it would look like an untraded market): it's recorded on the next read. A signal recorded but not yet alerted (the worker stopped between the two)
+  is alerted on the next read, for an hour; each alert is sent once.
+- **One-tap copies** (`POST /v1/gmx/copy/signals/:id/order`). The same orders as the page's own (above): they pay only
+  the user's wallet, ask an approval of exactly their USDC to GMX's Router, and carry the same UI fee (0.025%); the
+  user's wallet sends them. Before a copied open is prepared, the trader's positions are read again from GMX's Reader:
+  it's the same market and side, with the follow's collateral, at the trader's leverage now (their size over their
+  collateral at GMX's prices; refused when that can't be worked out, never taken as the cap) up to the follow's cap
+  (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price move, set below liquidation at the
+  cap). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
+  their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
+  can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
+  that market and side, within a day.
+- **Never automatic.** RektBull holds no key for GMX: nothing is copied without the user's wallet sending it.
+- **Region and switch.** Copying an open is refused in a blocked region and while `gmx` or `gmx_copy` is paused (new
+  follows too); alerts, copying a close and stopping a follow never are.
+
+Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
+
 ## Not yet
 
-- **Copying GMX traders** from the Wallet Tracker, one tap at a time, the user's wallet sending each (the next step).
 - Automatic copy trading on GMX (needs the owner's exception; GMX's subaccounts can be limited to an action count and
   an expiry, but not to markets or sizes).
 - Limit opens; collateral other than USDC; GMX on Avalanche.

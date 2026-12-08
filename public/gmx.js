@@ -37,11 +37,11 @@
 
   /* ── sending what RektBull prepared, from the signed-in wallet ── */
 
-  async function send(body, msgId) {
+  async function send(body, msgId, path = '/v1/gmx/orders') {
     if (!RB.state.provider) throw new Error('Connect your wallet first (the button at the top right), so it can send.');
     if (String(RB.state.address).toLowerCase() !== st.wallet) throw new Error(`Switch your wallet to ${short(st.wallet)}, the one you signed in with.`);
     say(msgId, 'Preparing…');
-    const prep = await api('POST', '/v1/gmx/orders', body);
+    const prep = await api('POST', path, body);
     await RB.switchChain(prep.chain_id);
     // Again: another account may have been connected while the order was prepared, and it must not send this one.
     if (String(RB.state.address).toLowerCase() !== st.wallet) throw new Error(`Switch your wallet to ${short(st.wallet)}, the one you signed in with.`);
@@ -136,6 +136,107 @@
   }
   $('o-go').addEventListener('click', open);
 
+  /* ── GMX traders: RektBull's board, following, one-tap copies (gmx/rankings.js, gmx/copy.js) ── */
+
+  const params = new URLSearchParams(location.search);
+  let tWindow = '7d';
+  const WINDOW_NAMES = { '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days' };
+  const pct = v => (v === null || v === undefined ? '–' : `${v > 0 ? '+' : ''}${v}%`);
+
+  function followTrader(t) {
+    $('c-leader').value = t.address;
+    $('c-label').value = `GMX top #${t.rank} (${tWindow})`;
+    if (!RB.signedIn() || $('copy-card').hidden) {
+      say('connect-msg', 'Sign in with your wallet to follow this trader: their address is filled in below once you have.');
+      $('connect-card').scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
+    $('copy-card').scrollIntoView({ behavior: 'smooth' });
+    $('c-form').requestSubmit();
+  }
+
+  async function loadTraders() {
+    for (const b of document.querySelectorAll('[data-gwindow]')) b.setAttribute('aria-pressed', String(b.dataset.gwindow === tWindow));
+    let r;
+    try { r = await api('GET', `/v1/gmx/traders?window=${tWindow}`); } catch (err) {
+      $('t-list').replaceChildren(el('tr', {}, el('td', { colspan: 7, class: 'muted' }, err.message)));
+      return;
+    }
+    if (r.window !== tWindow) return; // switched meanwhile
+    $('t-rules').replaceChildren(...r.rules.map(t => el('li', {}, t)));
+    $('t-src').textContent = `Source: ${r.source}. Worked out ${new Date(r.computed_at).toLocaleString()}.`;
+    $('t-list').replaceChildren(...(r.traders.length ? r.traders.map(t => el('tr', {},
+      el('td', {}, String(t.rank)),
+      el('td', { class: 'nowrap' }, el('a', { href: t.link, target: '_blank', rel: 'noopener' }, short(t.address)),
+        t.badges.includes('consistent') ? el('span', { class: 'tag ok', title: 'On the 7-, 30- and 90-day boards at once.' }, 'Consistent') : ''),
+      el('td', { class: 'num' }, usdFmt(t.profit_usd), t.open_profit_usd ? el('div', { class: 'small muted' }, `${signed(t.open_profit_usd)} of it open now`) : null),
+      el('td', { class: 'num' }, pct(t.return_pct)),
+      el('td', { class: 'num' }, `${t.closed} (${t.win_rate_pct ?? '?'}%)`),
+      el('td', { class: 'num' }, usdFmt(t.max_capital_usd)),
+      el('td', {}, el('button', { type: 'button', class: 'btn', onclick: () => followTrader(t) }, 'Follow'))))
+      : [el('tr', {}, el('td', { colspan: 7, class: 'muted' }, `No GMX trader meets the rules for the last ${WINDOW_NAMES[r.window]}.`))]));
+  }
+  for (const b of document.querySelectorAll('[data-gwindow]')) b.addEventListener('click', () => { tWindow = b.dataset.gwindow; loadTraders(); });
+
+  const when = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  async function loadCopy() {
+    let r;
+    try { r = await api('GET', '/v1/gmx/copy'); } catch (err) { return say('c-msg', err.message, 'bad'); }
+    $('c-how').textContent = `${r.how} ${r.one_tap} Not copied: ${r.doesnt_copy}`;
+    $('c-never').textContent = `${r.never_automatic} ${r.not_advice}`;
+    const names = new Map(r.follows.map(f => [f.leader, f.label || short(f.leader)]));
+    const active = r.follows.filter(f => f.status === 'active');
+    $('c-follows').replaceChildren(...(active.length ? active.map(f => el('tr', {},
+      el('td', {}, f.label ? `${f.label} ` : '', el('span', { class: 'muted small' }, short(f.leader))),
+      el('td', { class: 'num' }, `${f.collateral_usdc} USDC`), el('td', { class: 'num' }, `${f.max_leverage}×`),
+      el('td', { class: 'num' }, f.stop_loss_pct === null ? 'none' : `${f.stop_loss_pct}%`), el('td', { class: 'num' }, `${f.max_drift_pct}%`),
+      el('td', { class: 'small' }, f.read_error ? el('span', { class: 'bad' }, f.read_error) : f.read_at ? `read ${new Date(f.read_at).toLocaleTimeString()}` : 'first read pending'),
+      el('td', {}, el('button', { type: 'button', class: 'link', onclick: () => stopFollow(f) }, 'Stop'))))
+      : [el('tr', {}, el('td', { colspan: 7, class: 'muted' }, 'You don\'t follow any GMX trader yet: pick one from the board above, or paste an address.'))]));
+    $('c-signals').replaceChildren(...(r.signals.length ? r.signals.map(s => {
+      const what = `${s.kind === 'open' ? 'Opened' : 'Closed'} a ${s.side} on ${s.symbol || s.name || short(s.market)}${s.leverage ? ` at ${s.leverage}×` : ''}`;
+      const btn = !s.copyable
+        ? el('span', { class: 'small muted' }, !s.traded_here ? 'on GMX only' : s.closed_since ? 'closed since' : 'too old')
+        : el('button', { type: 'button', class: 'btn', onclick: () => copySignal(s) }, s.kind === 'open' ? 'Copy' : 'Close mine');
+      return el('tr', { id: `signal-${s.id}`, class: String(s.id) === params.get('signal') ? 'hl' : '' },
+        el('td', { class: 'small nowrap' }, when(s.seen_at)), el('td', {}, names.get(s.leader) || short(s.leader)),
+        el('td', {}, what), el('td', { class: 'num' }, usdFmt(s.size_usd)), el('td', { class: 'num' }, price(s.entry_price)), el('td', {}, btn));
+    }) : [el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'Nothing yet: opens and closes show here as RektBull reads them.'))]));
+  }
+
+  async function copySignal(s) {
+    const f = (await api('GET', '/v1/gmx/copy')).follows.find(x => x.leader === s.leader && x.status === 'active');
+    const sure = s.kind === 'open'
+      ? `Copy: open a ${s.side} on ${s.symbol} with ${f?.collateral_usdc ?? '?'} USDC, at the trader's leverage up to ${f?.max_leverage ?? '?'}×${f?.stop_loss_pct ? `, with a ${f.stop_loss_pct}% stop-loss` : ''}? Your wallet shows the exact order before anything is sent.`
+      : `Close your ${s.side} on ${s.symbol}, as the trader did? Your wallet shows the exact order before anything is sent.`;
+    if (!confirm(sure)) return;
+    try {
+      const prep = await send({}, 'c-msg', `/v1/gmx/copy/signals/${s.id}/order`);
+      say('c-msg', s.kind === 'open'
+        ? `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)} (the price had moved ${prep.copy.moved_pct}% since the trader's entry). GMX's keepers fill it within seconds. ${prep.summary.fee.note}`
+        : `Sent: closing your ${prep.summary.side} on ${prep.summary.symbol}. GMX's keepers close it within seconds; the USDC comes back to your wallet.`, 'ok');
+      reloadSoon();
+    } catch (err) { say('c-msg', err.message, 'bad'); }
+  }
+
+  async function stopFollow(f) {
+    try { const r = await api('POST', `/v1/gmx/copy/follows/${f.id}/stop`); say('c-msg', r.note || 'Stopped.', 'ok'); loadCopy(); } catch (err) { say('c-msg', err.message, 'bad'); }
+  }
+
+  $('c-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const sl = $('c-sl').value.trim();
+    try {
+      const r = await api('POST', '/v1/gmx/copy/follows', {
+        leader: $('c-leader').value.trim(), label: $('c-label').value.trim() || null, collateral_usdc: Number($('c-collateral').value),
+        max_leverage: Number($('c-lev').value), stop_loss_pct: sl ? Number(sl) : null, max_drift_pct: Number($('c-drift').value),
+      });
+      say('c-form-msg', `Following ${r.follow.label || short(r.follow.leader)}. ${r.note}`, 'ok');
+      $('c-leader').value = ''; $('c-label').value = '';
+      loadCopy();
+    } catch (err) { say('c-form-msg', err.message, 'bad'); }
+  });
+
   /* ── start ── */
 
   // The account waits for the config to settle (however long it takes), not a fixed time.
@@ -147,10 +248,12 @@
       $('fee-note').textContent = st.config.fee.note + (st.config.referral?.note ? ' ' + st.config.referral.note : '');
       if (!st.config.enabled) { $('off').hidden = false; $('off').textContent = 'GMX perps aren\'t switched on on this server yet.'; return; }
       if (st.config.region.blocked) { $('region-msg').hidden = false; $('region-msg').textContent = st.config.region.message; }
+      loadTraders();
     } catch (err) { say('markets-msg', err.message, 'bad'); }
   })();
   // The market list loads on its own: the account (and its close controls) never waits for it.
   configReady.then(() => (st.config?.enabled ? loadMarkets() : null)).catch(err => say('markets-msg', err.message, 'bad'));
+  if (/^0x[0-9a-fA-F]{40}$/.test(params.get('trader') || '')) $('c-leader').value = params.get('trader');
   RB.onSignedIn(async () => {
     await configReady;
     if (!st.config?.enabled || !RB.signedIn()) return;
@@ -159,8 +262,10 @@
     if (!st.wallet) return say('connect-msg', 'GMX trades from an EVM wallet. Link one to your account (the Account menu at the top right) to trade here.', 'bad');
     $('account-card').hidden = false;
     $('order-card').hidden = false;
-    await loadAccount();
+    $('copy-card').hidden = false;
+    await Promise.all([loadAccount(), loadCopy()]);
+    if (params.get('signal') || params.get('trader')) $('copy-card').scrollIntoView({ behavior: 'smooth' });
     clearInterval(st.timer);
-    st.timer = setInterval(() => { if (!document.hidden) loadAccount(); }, 30000);
+    st.timer = setInterval(() => { if (!document.hidden) { loadAccount(); loadCopy(); } }, 30000);
   });
 })();

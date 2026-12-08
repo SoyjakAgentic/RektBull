@@ -20,6 +20,7 @@ function install({ U, RECEIVER }) {
   gmxApi.setTransport(async url => {
     const path = new URL(url).pathname;
     if (path === '/markets/info') {
+      if (api.infoFails) return { status: 503, data: null };
       return { status: 200, data: { markets: [
         { name: 'ETH/USD [WETH-USDC]', marketToken: ethers.getAddress(ETH_MARKET), indexToken: ethers.getAddress(C.ADDRESSES.weth), longToken: ethers.getAddress(C.ADDRESSES.weth), shortToken: ethers.getAddress(C.ADDRESSES.usdc), isListed: true, openInterestLong: (3000000n * e30).toString(), openInterestShort: (2000000n * e30).toString(), availableLiquidityLong: (500000n * e30).toString(), availableLiquidityShort: (1000n * e30).toString() },
         { name: 'BTC/USD [WBTC-USDC]', marketToken: ethers.getAddress(BTC_MARKET), indexToken: ethers.getAddress(WBTC), longToken: ethers.getAddress(WBTC), shortToken: ethers.getAddress(C.ADDRESSES.usdc), isListed: true, openInterestLong: '0', openInterestShort: '0', availableLiquidityLong: (100000n * e30).toString(), availableLiquidityShort: (100000n * e30).toString() },
@@ -29,11 +30,13 @@ function install({ U, RECEIVER }) {
         { name: 'BTC/USD [BTC-BTC]', marketToken: '0x' + '13'.repeat(20), indexToken: WBTC, longToken: WBTC, shortToken: WBTC, isListed: true },
       ] } };
     }
+    if (path === '/markets') return { status: 200, data: { markets: [{ name: 'ETH/USD [WETH-USDC]', marketToken: ethers.getAddress(ETH_MARKET) }, { name: 'BTC/USD [WBTC-USDC]', marketToken: ethers.getAddress(BTC_MARKET) }, { name: 'BTC/USD [BTC-BTC]', marketToken: '0x' + '13'.repeat(20) }] } };
     if (path === '/tokens') return { status: 200, data: { tokens: [{ symbol: 'ETH', address: ethers.getAddress(C.ADDRESSES.weth), decimals: 18 }, { symbol: 'BTC', address: ethers.getAddress(WBTC), decimals: 8 }, { symbol: 'USDC', address: ethers.getAddress(C.ADDRESSES.usdc), decimals: 6 }] } };
     if (path === '/prices/tickers') {
       return { status: 200, data: [
         { tokenAddress: ethers.getAddress(C.ADDRESSES.weth), tokenSymbol: 'ETH', minPrice: (1999n * 10n ** 12n).toString(), maxPrice: (2001n * 10n ** 12n).toString(), updatedAt: api.pricedAt() },
         { tokenAddress: ethers.getAddress(WBTC), tokenSymbol: 'BTC', minPrice: (60000n * 10n ** 22n).toString(), maxPrice: (60000n * 10n ** 22n).toString(), updatedAt: api.pricedAt() },
+        { tokenAddress: ethers.getAddress(C.ADDRESSES.usdc), tokenSymbol: 'USDC', minPrice: (10n ** 24n).toString(), maxPrice: (10n ** 24n).toString(), updatedAt: api.pricedAt() },
       ] };
     }
     return { status: 404, data: null };
@@ -52,6 +55,7 @@ function install({ U, RECEIVER }) {
       [C.uiFeeFactorKey(RECEIVER)]: 10n ** 26n, // 0.01%, as RektBull's receiver sets it
     },
     usdc: 1000n * 10n ** 6n, allowance: 0n, eth: 10n ** 17n, positions: [], orders: [],
+    accounts: {}, failAccounts: new Set(), multicallFails: false, // other accounts' positions, read together (followed traders)
     // GMX's ReferralStorage: code owners, traders' codes, and the tiers as they are live (tier 0: 10% back, half to the trader).
     referral: { owners: {}, traderCodes: {}, referrerTiers: {}, discountShares: {}, tiers: { 0: [1000n, 5000n], 1: [2000n, 5000n], 2: [2500n, 4000n] } },
   };
@@ -65,6 +69,16 @@ function install({ U, RECEIVER }) {
     const { to, data } = params[0];
     if (to === '0xca11bde05977b3631167028862be2a173976ca11') {
       const [list] = MC.decodeFunctionData('aggregate3', data);
+      if (list.length && list[0].target.toLowerCase() === C.ADDRESSES.reader) {
+        // Several accounts' positions at once (gmx/chain.positionsMany): chainState.accounts[account], or a failed read.
+        if (chainState.multicallFails) throw new Error('the node refused the call');
+        return MC.encodeFunctionResult('aggregate3', [list.map(c => {
+          const d = C.READER.parseTransaction({ data: c.callData });
+          const who = d.args[1].toLowerCase();
+          if (chainState.failAccounts.has(who)) return { success: false, returnData: '0x' };
+          return { success: true, returnData: C.READER.encodeFunctionResult('getAccountPositions', [chainState.accounts[who] || []]) };
+        })]);
+      }
       return MC.encodeFunctionResult('aggregate3', [list.map(c => {
         assert.equal(c.target.toLowerCase(), C.ADDRESSES.dataStore);
         const [key] = C.DATA_STORE.decodeFunctionData('getUint', c.callData);
@@ -80,7 +94,11 @@ function install({ U, RECEIVER }) {
     if (to === C.ADDRESSES.reader) {
       const d = C.READER.parseTransaction({ data });
       assert.equal(d.args[0].toLowerCase(), C.ADDRESSES.dataStore);
-      if (d.name === 'getAccountPositions') return C.READER.encodeFunctionResult('getAccountPositions', [chainState.positions]);
+      if (d.name === 'getAccountPositions') {
+        const who = d.args[1].toLowerCase();
+        if (chainState.failAccounts.has(who)) throw new Error('the node refused the call');
+        return C.READER.encodeFunctionResult('getAccountPositions', [who === U ? chainState.positions : (chainState.accounts[who] || [])]);
+      }
       return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders]);
     }
     if (to === C.ADDRESSES.referralStorage) {
@@ -98,9 +116,9 @@ function install({ U, RECEIVER }) {
     throw new Error(`unexpected call to ${to}`);
   };
 
-  const position = ({ market = ETH_MARKET, isLong = true, sizeUsd = 1000n * e30, tokens = 5n * 10n ** 17n, collateral = 200n * 10n ** 6n, collateralToken = C.ADDRESSES.usdc } = {}) => ({
-    addresses: { account: U, market, collateralToken },
-    numbers: { sizeInUsd: sizeUsd, sizeInTokens: tokens, collateralAmount: collateral, pendingImpactAmount: 0n, realizedUncappedPnlUsd: 0n, realizedPnlUsd: 0n, cappedPnlPoolTokenAmount: 0n, borrowingFactor: 0n, fundingFeeAmountPerSize: 0n, longTokenClaimableFundingAmountPerSize: 0n, shortTokenClaimableFundingAmountPerSize: 0n, increasedAtTime: 1764000000n, decreasedAtTime: 0n, cappedPnlReferencePoolPnlUsd: 0n, cappedPnlAllowancePerPrice: 0n },
+  const position = ({ account = U, market = ETH_MARKET, isLong = true, sizeUsd = 1000n * e30, tokens = 5n * 10n ** 17n, collateral = 200n * 10n ** 6n, collateralToken = C.ADDRESSES.usdc, at = 1764000000n } = {}) => ({
+    addresses: { account, market, collateralToken },
+    numbers: { sizeInUsd: sizeUsd, sizeInTokens: tokens, collateralAmount: collateral, pendingImpactAmount: 0n, realizedUncappedPnlUsd: 0n, realizedPnlUsd: 0n, cappedPnlPoolTokenAmount: 0n, borrowingFactor: 0n, fundingFeeAmountPerSize: 0n, longTokenClaimableFundingAmountPerSize: 0n, shortTokenClaimableFundingAmountPerSize: 0n, increasedAtTime: at, decreasedAtTime: 0n, cappedPnlReferencePoolPnlUsd: 0n, cappedPnlAllowancePerPrice: 0n },
     flags: { isLong },
   });
   const order = (key, { type = C.ORDER_TYPE.StopLossDecrease, trigger = 1800n * 10n ** 12n } = {}) => ({
