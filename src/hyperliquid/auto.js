@@ -340,19 +340,22 @@ async function unknown(intent, message) {
   await finished(intent.id);
 }
 
-/** A copy's close that can't be sized yet: back in the queue, to be tried again on the next pass. */
+/**
+ * A copy's close that can't be sized yet: back in the queue, to be tried again on a later pass. tried_at puts it behind
+ * orders not yet tried, so closes that wait never hold up the rest of the queue.
+ */
 async function later(intent, why) {
-  await db.query(`UPDATE hl_auto_intents SET status = 'queued', error = $2 WHERE id = $1 AND status = 'sending'`, [intent.id, why]);
+  await db.query(`UPDATE hl_auto_intents SET status = 'queued', error = $2, tried_at = now() WHERE id = $1 AND status = 'sending'`, [intent.id, why]);
 }
 
 /**
  * A copy's close that took only part of the copy: another is queued for the rest (sized again from what's left), up to
  * COPY_CLOSE_TRIES in all. Returns what the user is told.
  */
-async function closeRest(intent, what) {
-  const { rows: [{ n }] } = await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE close_of = $1 AND side = 'close'`, [intent.close_of]);
+async function closeRest(intent, what, q = db) { // q: the transaction that records the close, so both or neither land
+  const { rows: [{ n }] } = await q.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE close_of = $1 AND side = 'close'`, [intent.close_of]);
   if (n >= COPY_CLOSE_TRIES) return `${what}, after ${n} tries. Close the rest on the Perps page; the copy's stop-loss stays on it until then.`;
-  await db.query(
+  await q.query(
     `INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, reason, follow_id, close_of)
      SELECT $2, account_id, grant_id, coin, 'close', size_usd, leverage, source, reason, follow_id, close_of FROM hl_auto_intents WHERE id = $1`,
     [intent.id, crypto.randomUUID()]);
@@ -439,15 +442,17 @@ async function settle(r, { neverPlacedAfterMs }) {
   }
   const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
     ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
-  const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
-    [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+  // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
+  const u = await db.tx(async c => {
+    const { rows: [d] } = await c.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
+      [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+    if (!d || !r.close_of || !(Number(o.sz) > 0)) return d;
+    const w = await closeRest(d, `Hyperliquid closed ${filledSz} of the copy's ${o.origSz} ${r.coin}`, c);
+    return (await c.query('UPDATE hl_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [d.id, `${d.error} ${w}`])).rows[0];
+  });
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
   if (u && r.close_of && filledSz > 0 && Number(o.sz) === 0) return afterCopyClosed(u, r.wallet);
-  if (u && r.close_of && Number(o.sz) > 0) { // only part of the copy closed: the rest is sent again, its exits kept
-    const w = await closeRest(u, `Hyperliquid closed ${filledSz} of the copy's ${o.origSz} ${r.coin}`);
-    return (await db.query('UPDATE hl_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [u.id, `${u.error} ${w}`])).rows[0];
-  }
   return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -514,6 +519,8 @@ async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE hl_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
   if (!intent) return; // cancelled or taken meanwhile
   let inFlight = false; // the main order is on its way: a lost answer then leaves its outcome unknown, not failed
+  let sent = false; // Hyperliquid answered the main order: from here on, a failure to record it isn't a failed order
+  let recorded = false;
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM hl_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
@@ -537,13 +544,19 @@ async function execute(row) {
     const results = [];
     let closeFee = null; // the fee a close carried, for its Points
     let warning = null; // something the user must see on an order that otherwise went through
+    let rest = null; // a copy's close that took only part of it: what the user is told as the rest is queued
 
     if (intent.side === 'close') {
       if (!pos) return fail(intent, `There is no ${intent.coin} position to close.`);
       let size = pos.size;
       let exits = [];
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
-        const c = await copiedSize(intent, pos, g.wallet);
+        let c;
+        try {
+          c = await copiedSize(intent, pos, g.wallet);
+        } catch (err) { // Hyperliquid couldn't be read: the close waits and is tried again, it isn't dropped
+          c = { wait: `what the copy filled couldn't be read from Hyperliquid (${err.message})` };
+        }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         size = c.size;
@@ -561,10 +574,12 @@ async function execute(row) {
       inFlight = true;
       results.push(...await send(action));
       inFlight = false;
+      sent = true;
       const closed = results.filter(x => x.filled && !x.exit).reduce((a, x) => a + Number(x.size), 0);
       if (intent.close_of && closed < Number(sz) * (1 - 1e-9)) {
-        // Only part of the copy closed: its stop-loss and take-profit stay (they protect the rest), and the rest is sent again.
-        warning = await closeRest(intent, `Hyperliquid closed ${closed} of the copy's ${sz} ${intent.coin}`);
+        // Only part of the copy closed: its stop-loss and take-profit stay (they protect the rest), and the rest is sent
+        // again, queued in the same transaction that records this close (below).
+        rest = `Hyperliquid closed ${closed} of the copy's ${sz} ${intent.coin}`;
       } else if (exits.length) {
         warning = await cancelExits(exits, m.asset, intent, g.wallet, results);
       }
@@ -606,6 +621,7 @@ async function execute(row) {
       inFlight = true;
       const filled = await send(entryAction);
       inFlight = false;
+      sent = true;
       results.push(...filled);
       const f = filled.find(x => x.filled);
       if (f && (intent.stop_loss_pct || intent.take_profit_pct)) {
@@ -636,10 +652,14 @@ async function execute(row) {
     }
     const filledUsd = results.filter(x => x.filled && !x.exit).reduce((s, x) => s + x.size * x.avg_px, 0);
     const refusedAll = results.length && results.filter(x => !x.exit).every(x => x.error);
-    await db.query(
-      `UPDATE hl_auto_intents SET status = $2, result = $3, filled_usd = $4, error = $5, finished_at = now() WHERE id = $1`,
-      [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : warning],
-    );
+    await db.tx(async c => {
+      if (rest && !refusedAll) warning = await closeRest(intent, rest, c);
+      await c.query(
+        `UPDATE hl_auto_intents SET status = $2, result = $3, filled_usd = $4, error = $5, finished_at = now() WHERE id = $1`,
+        [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : warning],
+      );
+    });
+    recorded = true;
     logger.info('automatic perps order sent', { intent: intent.id, filled_usd: filledUsd });
     await finished(intent.id);
     const charged = intent.side === 'close' ? closeFee : feeFor(intent, { close: false });
@@ -650,6 +670,10 @@ async function execute(row) {
     // Hyperliquid's own refusal (AutoRefused from send) means nothing was placed; a lost answer means it may have been.
     // (A rate limit, RektBull's own or Hyperliquid's 429, is the one error known to have sent nothing.)
     if (inFlight && !(err instanceof AutoRefused) && !(err.isHyperliquid && err.status === 503)) return unknown(intent, `No answer from Hyperliquid (${err.message}).`);
+    // Recorded already: what failed came after (it's logged, and the order stands as recorded).
+    if (recorded) return logger.error('automatic perps order recorded, then failed', { intent: intent.id, error: err.message });
+    // Sent and answered, but not recorded: read back from Hyperliquid like a lost answer, never taken as not sent.
+    if (sent) return unknown(intent, `It was sent, but its result couldn't be recorded (${err.message}).`);
     await fail(intent, err instanceof AutoRefused || err.isHyperliquid ? err.message : `Not sent: ${err.message}`);
   }
 }
@@ -693,7 +717,8 @@ async function tick() {
         await db.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
         return;
       }
-      const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY created_at LIMIT 10`);
+      // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
+      const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
       for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
