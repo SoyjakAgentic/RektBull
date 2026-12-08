@@ -437,7 +437,9 @@ async function afterCopyClosed(row, wallet) {
   let warning;
   try {
     const m = await markets.market(row.coin, { ms: 0 });
-    warning = await cancelExits(exits, m.asset, row, wallet, results);
+    const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [row.grant_id]);
+    const signer = await keys.signerFor(g); // the grant's own key: refused once the grant has ended
+    warning = await cancelExits(exits, m.asset, row, g, signer, results);
   } catch (err) {
     results.push({ exit: true, not_cancelled: exits, error: err.message });
     warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${row.coin} position.`;
