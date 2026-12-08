@@ -257,6 +257,11 @@ const env = {
   // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
   gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
   gmxCopyMaxLeaders: Math.min(500, Math.max(1, int(process.env.GMX_COPY_MAX_LEADERS, 100))),
+  // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
+  // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
+  // own, and only while GMX records it as that address's; either unset, orders carry none.
+  gmxReferralCode: /^[A-Za-z0-9_]{1,20}$/.test(process.env.GMX_REFERRAL_CODE || '') ? process.env.GMX_REFERRAL_CODE : '',
+  gmxReferralOwner: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_REFERRAL_OWNER || '') ? process.env.GMX_REFERRAL_OWNER.toLowerCase() : '',
 
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',
