@@ -343,15 +343,17 @@ async function copiedQty(intent, pos, wallet, purpose) {
   const results = Array.isArray(open.result) ? open.result : [];
   const exits = [];
   let byExits = 0; // what the copy's own stop-loss or take-profit already closed of it (one may have partly filled)
+  let filledExit = false;
   for (const x of results.filter(r => r.exit && r.orderId)) { // its stop-loss and take-profit
     const st = await call('queryOrder', { symbol: intent.symbol, orderId: String(x.orderId) }, wallet, purpose);
-    if (st?.status === 'FILLED') return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+    if (st?.status === 'FILLED') filledExit = true;
     byExits += Number(st?.executedQty) || 0;
     if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
   }
-  const left = qty - byExits;
-  if (!(left > copied * 1e-9)) return { none: 'the copy was already closed by its own stop-loss or take-profit' };
-  return { qty: Math.min(Math.abs(amt), left), exits };
+  // Closed already by its own exits: nothing is sent, and what still rests of them (the other one, or the rest of one
+  // that partly filled) is cancelled, so it can't close the user's own position later.
+  if (filledExit || !(qty - byExits > copied * 1e-9)) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
+  return { qty: Math.min(Math.abs(amt), qty - byExits), exits };
 }
 
 /**
@@ -508,7 +510,12 @@ async function execute(row) {
           c = { wait: `what the copy filled couldn't be read from Aster (${err.message})` };
         }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
-        if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
+        if (c.none) {
+          const w = c.exits?.length ? await cancelExits(c.exits, intent, g.wallet, purpose, results) : null;
+          await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
+          if (results.length) await db.query('UPDATE aster_auto_intents SET result = $2 WHERE id = $1', [intent.id, JSON.stringify(results)]);
+          return;
+        }
         exits = c.exits;
         qty = A.toStep(c.qty, m.step);
         if (!(Number(qty) > 0)) return fail(intent, `What copying opened in ${intent.symbol} is smaller than Aster's smallest order. Nothing was sent.`);

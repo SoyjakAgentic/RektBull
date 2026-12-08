@@ -153,6 +153,10 @@ function outcomeOf(o) {
  * They count at their full amount meanwhile (usedToday). One Polymarket has no record of an hour on was never placed.
  */
 async function reconcile() {
+  // A copy left 'sending' (the service stopped mid-send) holds its sale's shares until it's known: one never signed was
+  // never sent; one signed may have been, and is read back like any other.
+  await db.query(`UPDATE polymarket_copy_orders SET status = 'failed', error = 'Never sent: RektBull stopped before sending it.' WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
+  await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 minutes', error = 'RektBull stopped while sending it: it may have filled. RektBull is checking.' WHERE status = 'sending' AND order_hash IS NOT NULL AND created_at < now() - interval '10 minutes'`);
   for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
     // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
     const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);

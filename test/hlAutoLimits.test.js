@@ -418,3 +418,32 @@ test('a copy whose result couldn\'t be recorded keeps its stop-loss: its close c
   assert.equal(o2.status, 'done');
   assert.doesNotMatch(o2.error, /weren't placed/, 'its stop-loss was placed, and the user isn\'t told otherwise');
 });
+
+test('a copy its stop-loss already closed isn\'t closed again, and its take-profit, still resting, is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  assert.equal(exits.length, 2, 'a stop-loss and a take-profit');
+  // The stop-loss filled; the take-profit still rests. The user then buys 1 ETH of their own; the trader closes.
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: 'filled', order: { origSz: '1', sz: '0', limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', 1, 1832)];
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0, 'the user\'s own ETH isn\'t touched');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [exits[1]], 'the take-profit can\'t close the user\'s own ETH later');
+  const { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
+  assert.ok(c.result.some(x => x.cancelled?.includes(exits[1])));
+});
