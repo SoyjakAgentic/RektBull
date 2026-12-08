@@ -107,8 +107,8 @@ async function postOrder(body) {
 
 /**
  * One of the key's own orders, by its id (the order's hash), with L2 headers: { status, size_matched, price, side, ... },
- * or null when Polymarket answers that it has no such order. Any other answer it can't read throws, so the order stays
- * unknown (and counted at its full amount) rather than being taken as never placed.
+ * or null when Polymarket answers 404 (its documented "order not found"). Any other answer it can't read, an empty one
+ * included, throws, so the order stays unknown (and counted at its full amount) rather than taken as never placed.
  */
 async function getOrder(id) {
   if (!/^0x[0-9a-fA-F]{64}$/.test(String(id))) throw new Error('not an order id');
@@ -125,8 +125,7 @@ async function getOrder(id) {
   if (out.status !== 200) throw new Error(`Polymarket's CLOB answered ${out.status}`);
   const o = out.data;
   if (o && typeof o === 'object' && !Array.isArray(o) && typeof o.status === 'string' && o.status) return o;
-  // The CLOB answers an order it has no record of with 200 and an empty body ("null" or nothing): only that means none.
-  if (o === null || o === '' || o === undefined || (typeof o === 'string' && o.trim() === 'null')) return null;
+  // Polymarket documents "order not found" as a 404 only: any other answer, an empty one included, isn't taken as none.
   throw new Error('Polymarket\'s CLOB gave an answer about the order that couldn\'t be read');
 }
 

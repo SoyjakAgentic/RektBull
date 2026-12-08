@@ -81,8 +81,20 @@ const trade = (user, m, isBuy, sol, at) => ({
     // 24 hours: both, with the note; 90 days: only steady (20 coins needed).
     await page.click('#top-card [data-window="24h"]');
     await page.locator('#top-note', { hasText: 'Hot right now' }).waitFor();
+    // 24 hours' answer comes back after 90 days' (a slow request): it is dropped, not drawn over the newer board.
+    let slow;
+    await page.route(/\/v1\/wallet-tracker\/top\?window=24h/, async r => { await new Promise(res => { slow = res; }); await r.continue(); });
+    await page.click('#top-card [data-window="7d"]');
+    await page.click('#top-card [data-window="24h"]');
+    while (!slow) await new Promise(res => setTimeout(res, 20));
     await page.click('#top-card [data-window="90d"]');
     await page.waitForFunction(() => document.querySelectorAll('#top-list tr').length === 1 && /Steady…1111/.test(document.querySelector('#top-list').textContent));
+    const late = page.waitForResponse(/\/v1\/wallet-tracker\/top\?window=24h/);
+    slow();
+    await late;
+    await new Promise(res => setTimeout(res, 200));
+    assert.equal(await page.locator('#top-list tr').count(), 1, 'the late 24-hour answer isn\'t drawn over 90 days');
+    await page.unroute(/\/v1\/wallet-tracker\/top\?window=24h/);
     // Follow fills in the follow form.
     await page.locator('#top-list button', { hasText: 'Follow' }).click();
     assert.equal(await page.inputValue('#f-address'), STEADY);

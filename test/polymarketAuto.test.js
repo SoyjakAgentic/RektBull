@@ -215,7 +215,7 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     pm.http.post = post;
     // An answer that can't be read keeps it unknown and counted, even an hour on: only "no such order" means never placed.
     const get0 = pm.http.get;
-    for (const data of [{}, { error: 'busy' }, '<html>', { status: '' }, []]) {
+    for (const data of [{}, { error: 'busy' }, '<html>', { status: '' }, [], null, '', 'null']) {
       pm.http.get = async (url, o) => (url.includes('/data/order/') ? { status: 200, data } : get0(url, o));
       await db.query(`UPDATE polymarket_auto_orders SET unknown_at = now() - interval '2 hours' WHERE id = $1`, [d.id]);
       await auto.reconcile();

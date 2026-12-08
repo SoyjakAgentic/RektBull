@@ -199,14 +199,19 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   trades RektBull decides"). Following asks for the 0.10% approval first. The
   trader being copied is paid nothing and is told nothing.
 - **Sizing a close.** A copy's close names the open it closes (`close_of`).
-  The trade service closes at most what that open filled, on its side. It
-  first asks Hyperliquid whether the copy's stop-loss or take-profit filled;
-  if one did, nothing is sent. If the open's own outcome is still `unknown`,
-  it's read from Hyperliquid first and the close is sized from what it
-  filled; if Hyperliquid can't say yet, nothing is sent and the user is told to
-  close it on the Perps page. Once the copy is closed, its own stop-loss and
-  take-profit are cancelled (after the close, so a close that doesn't go
-  through leaves the copy protected): left resting at the copy's size, they
+  The trade service closes at most what that open filled, on its side, less
+  what earlier closes of it took. It first asks Hyperliquid whether the copy's
+  stop-loss or take-profit filled; if one did, nothing is sent. If the open's
+  own outcome is still `unknown` (or an earlier close's is), it's read from
+  Hyperliquid first; while Hyperliquid can't say yet, nothing is sent and the
+  close waits in the queue, tried again each pass, for up to 30 minutes
+  (`COPY_CLOSE_WAIT_MS`); then it fails and the user is told to close the copy
+  on the Perps page. An immediate-or-cancel close can fill only part of the
+  copy: the rest is queued as a new close at once, up to 5 closes in all
+  (`COPY_CLOSE_TRIES`), after which the user is told to close the rest. Once
+  the copy is fully closed, its own stop-loss and take-profit are cancelled
+  (after the close, so a close that doesn't go through, or goes through only
+  in part, leaves the copy protected): left resting at the copy's size, they
   could close part of a position the user holds themselves. A close whose
   answer was lost does the same once it's read back as filled. If one can't
   be cancelled, the close says so.
@@ -519,9 +524,11 @@ the blocks refuse everyone.
   at what its fills paid (not its limit price; it stays `unknown` until its
   fills are there), or failed once Hyperliquid shows it was never placed; nothing signed, and the
   grant ended, for an account whose agent list lacks RektBull's; a copy's close
-  sized to what the copy filled (a lost copy read back first, nothing sent
-  while it can't be), its stop-loss cancelled once it's closed, and nothing
-  once its stop-loss closed it; and
+  sized to what the copy filled (a lost copy read back first, the close waiting
+  in the queue while it can't be, failed after 30 minutes), a close that fills
+  only part of the copy queueing the rest and keeping its stop-loss, its
+  stop-loss cancelled once it's fully closed, and nothing once its stop-loss
+  closed it; and
   stopping a follow cancels its queued opens.
 - `test/hlCopy.test.js`: following (the grant, the fee approval, the
   settings), a trader's results, copying opens and closes with their fees, a

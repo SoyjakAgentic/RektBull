@@ -42,6 +42,8 @@ const LOCK_ID = 727032; // one trader at a time (each lock's number is its own: 
 const ACCOUNT_LOCK_ID = 727046; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
 const RECONCILE_AFTER_MS = 2 * 60 * 1000;
 const NEVER_PLACED_MS = 15 * 60 * 1000; // Aster still has no such order this long after: it was never placed
+const COPY_CLOSE_WAIT_MS = 30 * 60 * 1000; // a copy's close keeps trying this long (the price is read again each time)
+const COPY_CLOSE_TRIES = 5; // closes sent for one copy, before the rest is left to the user
 // An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 // An IOC order's final states, in which executedQty and avgPrice are what filled (newOrderRespType=RESULT).
@@ -327,12 +329,18 @@ async function copiedQty(intent, pos, wallet, purpose) {
   if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };
   if (open.status === 'unknown') { // read it from Aster first: the close is sized from what it filled, never what it asked for
     open = await settle({ ...open, wallet });
-    if (open.status === 'unknown') return { none: `what the copy filled couldn't be read from Aster yet (${open.why || 'it isn\'t settled'}). Close it on the Aster page if you want it closed now` };
+    if (open.status === 'unknown') return { wait: `what the copy filled can't be read from Aster yet (${open.why || 'it isn\'t settled'})` };
   }
   if (open.status !== 'done') return { none: 'the copy never opened' };
+  const filledOf = rs => Number((Array.isArray(rs) ? rs : []).find(x => !x.exit)?.executedQty || 0);
+  const copied = filledOf(open.result);
+  if (!(copied > 0)) return { none: 'the copy never filled' };
+  // What earlier closes of this copy already took (one that only partly filled is followed by another).
+  const { rows: before } = await db.query(`SELECT status, result FROM aster_auto_intents WHERE close_of = $1 AND side = 'close' AND id <> $2 AND status IN ('sending', 'unknown', 'done')`, [open.id, intent.id]);
+  if (before.some(b => b.status !== 'done')) return { wait: 'an earlier close of this copy is still being read back' };
+  const qty = copied - before.reduce((a, b) => a + filledOf(b.result), 0);
+  if (!(qty > copied * 1e-9)) return { none: 'the copy is already closed' };
   const results = Array.isArray(open.result) ? open.result : [];
-  const qty = Number(results.find(x => !x.exit)?.executedQty || 0);
-  if (!(qty > 0)) return { none: 'the copy never filled' };
   const exits = [];
   for (const x of results.filter(r => r.exit && r.orderId)) { // its stop-loss and take-profit
     const st = await call('queryOrder', { symbol: intent.symbol, orderId: String(x.orderId) }, wallet, purpose);
@@ -340,6 +348,25 @@ async function copiedQty(intent, pos, wallet, purpose) {
     if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
   }
   return { qty: Math.min(Math.abs(amt), qty), exits };
+}
+
+/** A copy's close that can't be sized yet: back in the queue, to be tried again on the next pass. */
+async function later(intent, why) {
+  await db.query(`UPDATE aster_auto_intents SET status = 'queued', error = $2 WHERE id = $1 AND status = 'sending'`, [intent.id, why]);
+}
+
+/**
+ * A copy's close that took only part of the copy: another is queued for the rest (sized again from what's left), up to
+ * COPY_CLOSE_TRIES in all. Returns what the user is told.
+ */
+async function closeRest(intent, what) {
+  const { rows: [{ n }] } = await db.query(`SELECT count(*)::int AS n FROM aster_auto_intents WHERE close_of = $1 AND side = 'close'`, [intent.close_of]);
+  if (n >= COPY_CLOSE_TRIES) return `${what}, after ${n} tries. Close the rest on the Aster page; the copy's stop-loss stays on it until then.`;
+  await db.query(
+    `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, source, reason, follow_id, close_of)
+     SELECT $2, account_id, grant_id, symbol, 'close', size_usd, leverage, source, reason, follow_id, close_of FROM aster_auto_intents WHERE id = $1`,
+    [intent.id, crypto.randomUUID()]);
+  return `${what}: the rest is being closed next.`;
 }
 
 /**
@@ -385,6 +412,10 @@ async function settle(r) {
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
   if (u && r.close_of && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty)) return afterCopyClosed(u, r.wallet);
+  if (u && r.close_of && Number(o.executedQty) < Number(o.origQty)) { // only part of the copy closed: the rest is sent again
+    const w = await closeRest(u, `Aster closed ${Number(o.executedQty)} of the copy's ${Number(o.origQty)} ${r.symbol}`);
+    return (await db.query('UPDATE aster_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [u.id, `${u.error} ${w}`])).rows[0];
+  }
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -428,7 +459,8 @@ async function execute(row) {
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM aster_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
-    if (Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
+    if (intent.close_of && Date.now() - new Date(intent.created_at).getTime() > COPY_CLOSE_WAIT_MS) return fail(intent, `Not sent: the copy couldn't be closed within ${COPY_CLOSE_WAIT_MS / 60000} minutes (${intent.error || 'see above'}). Close it on the Aster page.`);
+    if (!intent.close_of && Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
     const m = await market(intent.symbol, { fresh: true }); // the prices as they are now, not a shared copy
     if (!m) return fail(intent, `${intent.symbol} isn't an Aster perp trading now. Nothing was sent.`);
     if (!(m.mark > 0) || !(m.index > 0)) return fail(intent, `Aster shows no mark or index price for ${intent.symbol} right now. Nothing was sent.`);
@@ -447,6 +479,7 @@ async function execute(row) {
       let exits = [];
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
         const c = await copiedQty(intent, pos, g.wallet, purpose);
+        if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         exits = c.exits;
         qty = A.toStep(c.qty, m.step);
@@ -461,7 +494,12 @@ async function execute(row) {
       inFlight = false;
       if (!o) return unknown(intent, `Aster accepted the close but didn't say what filled (${sent?.status || 'no status'}).`, [sent]);
       results.push(o);
-      if (exits.length && Number(o.executedQty) >= Number(qty)) warning = await cancelExits(exits, intent, g.wallet, purpose, results);
+      if (intent.close_of && Number(o.executedQty) < Number(qty)) {
+        // Only part of the copy closed: its stop-loss and take-profit stay (they protect the rest), and the rest is sent again.
+        warning = await closeRest(intent, `Aster closed ${Number(o.executedQty)} of the copy's ${qty} ${intent.symbol}`);
+      } else if (exits.length) {
+        warning = await cancelExits(exits, intent, g.wallet, purpose, results);
+      }
     } else {
       const refusal = deepRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.symbol} is no longer deep enough for automatic trading (${refusal}).`);

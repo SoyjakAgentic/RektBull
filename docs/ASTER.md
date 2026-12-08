@@ -120,12 +120,16 @@ their limits.
   becomes `done` with what filled (the user is told to set its stop-loss on the Aster page, since that wasn't placed),
   or `failed` once Aster still has no such order 15 minutes on. An answer with Aster's own error code sent nothing, so
   it stays `failed`.
-- **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, and nothing once the
-  copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown` is read from Aster first; while
-  Aster can't say what it filled, nothing is sent and the user is told to close it on the Aster page. Once the copy is
-  closed, its own stop-loss and take-profit are cancelled (after the close, so one that doesn't go through leaves the
-  copy protected): left resting at the copy's size, they could close part of the user's own position. A close whose
-  answer was lost does the same once it's read back as filled.
+- **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, less what earlier closes
+  of it took, and nothing once the copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown`
+  (or an earlier close of it) is read from Aster first; while Aster can't say what it filled, nothing is sent and the
+  close waits in the queue, tried again each pass, for up to 30 minutes (`COPY_CLOSE_WAIT_MS`); then it fails and the
+  user is told to close the copy on the Aster page. An immediate-or-cancel close can fill only part of the copy: the
+  rest is queued as a new close at once, up to 5 closes in all (`COPY_CLOSE_TRIES`), after which the user is told to
+  close the rest. Once the copy is fully closed, its own stop-loss and take-profit are cancelled (after the close, so
+  one that doesn't go through, or goes through only in part, leaves the copy protected): left resting at the copy's
+  size, they could close part of the user's own position. A close whose answer was lost does the same once it's read
+  back as filled.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
@@ -160,7 +164,8 @@ their limits.
   id; what filled counts against the day, and every filled open gets its stop-loss; an `ACK` answer is read back by the
   client id; a lost answer is `unknown`, counted in full, reconciled, or failed once Aster has no such order; and a
   copy's close is sent when the trader closes, sized to what the copy filled (a lost copy read back from Aster first,
-  nothing sent while it can't be), and the copy's stop-loss is cancelled once it's closed.
+  the close waiting in the queue while it can't be), a close that fills only part of the copy queues the rest and keeps
+  the copy's stop-loss, and the stop-loss is cancelled once the copy is fully closed.
 
 ## Not yet
 
