@@ -5,6 +5,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -52,6 +53,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
+  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const call = async (method, p, body) => {
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct)}` }, body: body ? JSON.stringify(body) : undefined });
     return { status: r.status, body: await r.json().catch(() => null) };

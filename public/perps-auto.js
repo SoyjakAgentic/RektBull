@@ -24,6 +24,12 @@
     $('auto-hl').textContent = st.enforced_by_hyperliquid;
     $('auto-rb').textContent = st.enforced_by_rektbull;
     $('auto-lose').textContent = st.most_you_can_lose;
+    // The agent-key fee (hyperliquid/keyFee.js): what it costs, when, and why, before anything is approved.
+    $('auto-fee-li').hidden = !st.key_fee;
+    if (st.key_fee) {
+      $('auto-fee').textContent = `${usd(st.key_fee.usd)} of ${st.key_fee.paid_with}. ${st.key_fee.when} ${st.key_fee.refund}`;
+      $('auto-fee-why').textContent = st.key_fee.why;
+    }
     $('auto-off').hidden = !st.why_off;
     $('auto-off').textContent = st.why_off || '';
     $('a-lev').max = st.max_leverage;
@@ -69,6 +75,7 @@
       const markets = $('a-markets').value.split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
       const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
       const days = Math.min(Math.max(Math.floor(Number($('a-days').value)) || 30, 1), st.max_days);
+      if (st.key_fee && !window.confirm(`Turning automatic trading on costs ${usd(st.key_fee.usd)} of your Safety Pro AI credits, charged once Hyperliquid accepts your approval. ${st.key_fee.refund}\n\nWhy: ${st.key_fee.why}`)) return;
       // This account's own agent key, made for it in Google Cloud KMS (it takes a few seconds the first time).
       say('auto-msg', 'Getting your own agent key from RektBull…');
       let key = await api('POST', '/v1/hyperliquid/auto/agent-key', {});

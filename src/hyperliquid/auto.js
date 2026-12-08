@@ -42,6 +42,7 @@ const markets = require('./markets');
 const relay = require('./relay');
 const H = require('../../public/hl-core.js');
 const keys = require('./agentKeys');
+const keyFee = require('./keyFee');
 const { logSignature } = require('../trade/signers');
 
 const AGENT_NAME = 'rektbull-auto';
@@ -126,6 +127,7 @@ function status() {
   return {
     enabled: !off, why_off: off,
     agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.',
+    key_fee: keyFee.terms(), // what each approval costs, from Safety Pro AI credits, and why (keyFee.js)
     // The fees: on orders the user queues, their own rate; on trades RektBull decides (the AI's, copy trading's), 0.05% to
     // open and 0.10% to close at a profit, nothing at a loss. The approval needed for those is the profit-close rate.
     fee: relay.autoBuilder() ? {
@@ -168,7 +170,7 @@ function grantValidUntil(action, now = Date.now()) {
 const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, valid_until: g.valid_until,
   max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
-  created_at: g.created_at, ended_at: g.ended_at,
+  created_at: g.created_at, ended_at: g.ended_at, key_fee_usd: g.key_fee_usd === null || g.key_fee_usd === undefined ? null : Number(g.key_fee_usd),
 });
 const presentIntent = r => ({
   id: r.id, coin: r.coin, side: r.side, size_usd: r.size_usd === null ? null : Number(r.size_usd), leverage: r.leverage,
@@ -198,6 +200,8 @@ async function grant(account, body, { before, place = null } = {}) {
   const agent = String(body.approval.action.agentAddress).toLowerCase();
   // The key must be this account's own open one before anything goes to Hyperliquid; it's claimed with the grant below.
   if (!await keys.claimable(account, agent)) no('This approval names an agent key that isn\'t this account\'s open RektBull key. Reload the page for a fresh one.', 422, 'wrong_agent');
+  // The approval's own agent key is paid for from AI credits (keyFee.js): checked before anything goes to Hyperliquid.
+  await keyFee.check(account.id);
   await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
   const id = crypto.randomUUID();
   const g = await db.tx(async c => {
@@ -209,7 +213,10 @@ async function grant(account, body, { before, place = null } = {}) {
       [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
     );
     const k = await keys.claim(c, account, agent, id);
-    const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2 WHERE id = $1 RETURNING *`, [id, k.id]);
+    // Charged with the grant, once Hyperliquid has the approval: no grant, no charge.
+    const fee = await keyFee.charge(c, account.id, id);
+    const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2, key_fee_usd = $3, key_fee_paid = $4 WHERE id = $1 RETURNING *`,
+      [id, k.id, fee ? fee.usd : null, fee ? JSON.stringify({ allowance_usd: fee.allowance_usd, topup_usd: fee.topup_usd }) : null]);
     return rows[0];
   });
   return presentGrant(g);

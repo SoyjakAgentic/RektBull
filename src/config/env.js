@@ -295,6 +295,9 @@ const env = {
   kmsHlAgentKeyRing: process.env.KMS_HL_AGENT_KEY_RING || '',
   hlAgentKeysPerAccountDay: Math.min(10, Math.max(1, int(process.env.HL_AGENT_KEYS_PER_ACCOUNT_DAY, 3))),
   hlAgentKeysMax: Math.max(1, int(process.env.HL_AGENT_KEYS_MAX, 500)),
+  // What each automatic-trading approval costs, in US dollars of Safety Pro AI credits, charged when it's made
+  // (src/hyperliquid/keyFee.js): it pays for that approval's own agent key. 0 charges nothing.
+  hlAgentKeyFeeUsd: Math.max(0, Number(process.env.HL_AGENT_KEY_FEE_USD ?? 30) || 0),
   // The most leverage an automatic position may use (and the user may allow), and how far from Hyperliquid's
   // mark price an automatic order may fill, in basis points (also the most mark and oracle may differ).
   hlAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.HL_AUTO_MAX_LEVERAGE, 10))),

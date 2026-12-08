@@ -47,8 +47,8 @@ function period(pass, now = Date.now()) {
 
 const allowanceCents = () => SAFETY_PRO.ai_allowance.cents_per_30_days;
 
-async function usedUsd(accountId, key) {
-  const { rows } = await db.query('SELECT used_usd FROM ai_allowance_usage WHERE account_id = $1 AND period = $2', [accountId, key]);
+async function usedUsd(accountId, key, c = db) {
+  const { rows } = await c.query('SELECT used_usd FROM ai_allowance_usage WHERE account_id = $1 AND period = $2', [accountId, key]);
   return rows.length ? Number(rows[0].used_usd) : 0;
 }
 
@@ -58,9 +58,9 @@ async function hasRoom(accountId, pass) {
 }
 
 /** Counts a successful run's AI cost against the pass's current period. */
-async function charge(accountId, pass, usd) {
+async function charge(accountId, pass, usd, c = db) {
   if (!(usd > 0)) return;
-  await db.query(
+  await c.query(
     `INSERT INTO ai_allowance_usage (account_id, period, used_usd, runs) VALUES ($1, $2, $3, 1)
      ON CONFLICT (account_id, period) DO UPDATE SET used_usd = ai_allowance_usage.used_usd + $3, runs = ai_allowance_usage.runs + 1, updated_at = now()`,
     [accountId, period(pass).key, usd],
@@ -89,4 +89,9 @@ async function status(accountId) {
   };
 }
 
-module.exports = { meter, add, period, hasRoom, charge, status, PERIOD_DAYS };
+/** What's left of the pass's allowance this period, in dollars (0 once used up). */
+async function left(accountId, pass, c = db) {
+  return Math.max(0, allowanceCents() / 100 - await usedUsd(accountId, period(pass).key, c));
+}
+
+module.exports = { meter, add, period, hasRoom, charge, left, status, PERIOD_DAYS };

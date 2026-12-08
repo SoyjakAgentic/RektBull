@@ -9,6 +9,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -51,6 +52,7 @@ async function setup(t, kmsOpts) {
 async function account(db) {
   const user = ethers.Wallet.createRandom();
   const { rows: [a] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [user.address.toLowerCase()]);
+  await giveAiCredits(db, a.id); // the agent-key fee (hyperliquid/keyFee.js)
   return { ...a, user };
 }
 
@@ -189,6 +191,7 @@ function hlTransport(s) {
   return async (p, body) => {
     if (p === '/exchange') {
       s.sent.push(body);
+      if (s.refuseApprove && body.action.type === 'approveAgent') return { status: 'err', response: 'Hyperliquid refused the approval' };
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
@@ -412,4 +415,77 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.ok(out.map(r => r.day).includes(day(2).toISOString().slice(0, 10)), 'checked again');
   assert.deepEqual((await s.db.query('SELECT kms_by_key FROM kms_audit_runs WHERE day = $1', [day(2)])).rows[0].kms_by_key, { [k.key_version]: 3 });
   assert.ok(out.every(r => !r.unmatched.length));
+});
+
+test('each approval pays $30 of Safety Pro AI credits for its own agent key, once, when Hyperliquid accepts it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const keyFee = require('../src/hyperliquid/keyFee');
+  const env = require('../src/config/env');
+  assert.equal(env.hlAgentKeyFeeUsd, 30);
+  // The page is told what it costs, when, and why, before anything is approved.
+  const terms = auto.status().key_fee;
+  assert.equal(terms.usd, 30);
+  assert.match(terms.paid_with, /Safety Pro AI credits/);
+  assert.match(terms.why, /for your account alone/);
+  assert.match(terms.why, /Only Hyperliquid/);
+
+  const fresh = async () => {
+    const user = ethers.Wallet.createRandom();
+    const { rows: [a] } = await s.db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [user.address.toLowerCase()]);
+    return { ...a, user };
+  };
+  const topups = async id => (await s.db.query('SELECT usd, ref FROM ai_topups WHERE account_id = $1 AND kind = \'use\'', [id])).rows;
+  const tryGrant = async a => {
+    const agent = await agentKeyFor(a);
+    s.listed.set(a.wallet, [agent]);
+    s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
+    return auto.grant(a, { approval: await approval(a, agent), limits: LIMITS });
+  };
+
+  // No Safety Pro pass: refused before anything goes to Hyperliquid, and nothing is charged.
+  let a = await fresh();
+  await assert.rejects(keyFee.check(a.id), err => err.status === 402 && err.code === 'no_ai_credits' && /Safety Pro pass/.test(err.message) && /Why|pays for the key/.test(err.message));
+  let n = s.sent.length;
+  await assert.rejects(tryGrant(a), err => err.code === 'no_ai_credits');
+  assert.equal(s.sent.length, n, 'nothing sent to Hyperliquid');
+
+  // A pass, but $12 of AI credits ($2 of allowance and a $10 top-up): refused, with what's there.
+  await giveAiCredits(s.db, a.id, 10);
+  n = s.sent.length;
+  await assert.rejects(tryGrant(a), err => err.code === 'no_ai_credits' && /costs \$30/.test(err.message) && /you have \$12/.test(err.message));
+  assert.equal(s.sent.length, n);
+  assert.deepEqual(await topups(a.id), []);
+
+  // Hyperliquid refuses the approval: no grant, and nothing charged.
+  await giveAiCredits(s.db, a.id, 50);
+  s.refuseApprove = true;
+  await assert.rejects(tryGrant(a));
+  s.refuseApprove = false;
+  assert.deepEqual(await topups(a.id), []);
+  assert.equal((await s.db.query('SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1', [a.id])).rows[0].n, 0);
+
+  // Enough: charged once, with the grant, the allowance first, then the top-up.
+  const g = await tryGrant(a);
+  assert.equal(g.key_fee_usd, 30);
+  const { rows: [row] } = await s.db.query('SELECT key_fee_usd, key_fee_paid FROM hl_auto_grants WHERE id = $1', [g.id]);
+  assert.equal(Number(row.key_fee_usd), 30);
+  assert.deepEqual(row.key_fee_paid, { allowance_usd: 2, topup_usd: 28 });
+  assert.deepEqual((await topups(a.id)).map(r => [Number(r.usd), r.ref]), [[-28, `hl_agent_key:${g.id}`]]);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 32); // $60 of top-ups less $28; the allowance is used up
+
+  // A new approval (renewing or changing the limits) has its own key, and is charged again.
+  const g2 = await tryGrant(a);
+  assert.equal(g2.key_fee_usd, 30);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 2);
+
+  // With the fee set to 0, nothing is charged, no pass is needed, and the page shows no fee.
+  const was = env.hlAgentKeyFeeUsd;
+  env.hlAgentKeyFeeUsd = 0;
+  try {
+    assert.equal(auto.status().key_fee, null);
+    const b = await fresh();
+    const g3 = await tryGrant(b);
+    assert.equal(g3.key_fee_usd, null);
+    assert.deepEqual(await topups(b.id), []);
+  } finally { env.hlAgentKeyFeeUsd = was; }
 });

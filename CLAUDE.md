@@ -16,7 +16,10 @@
   `HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS` (0.10%) to close at a profit, nothing at a loss, accepted only from the
   trade service itself. That is a capped fee-on-fill permission, not a token approval and not
   a recurring pull: nothing is taken unless an order the user or their agent
-  placed fills. Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
+  placed fills. Hyperliquid automatic trading, and only it, also costs `HL_AGENT_KEY_FEE_USD` ($30) of Safety Pro AI
+  credits for each approval (up to 30 days), charged once, when Hyperliquid accepts the approval, and not refunded if
+  it ends early: it pays for that approval's own agent key (docs/HYPERLIQUID.md, "The agent key fee"), and the page
+  says what it costs and why before the user approves. Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
   once for RektBull's builder at `ASTER_BUILDER_FEE_RATE` (0.025% by default), taken by Aster from fills only; the
   manual trading key lives in the user's browser (never withdrawals). A trade RektBull decides on Aster (copy trading)
   carries `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit,

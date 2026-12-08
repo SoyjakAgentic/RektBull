@@ -9,6 +9,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -43,6 +44,7 @@ async function setup(t) {
   const user = ethers.Wallet.createRandom();
   const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
+  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const s = {
     db, acct, wallet, sent: [], held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
     onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
