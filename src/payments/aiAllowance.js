@@ -58,12 +58,12 @@ async function hasRoom(accountId, pass) {
 }
 
 /** Counts a successful run's AI cost against the pass's current period. */
-async function charge(accountId, pass, usd, c = db) {
+async function charge(accountId, pass, usd, c = db, key = period(pass).key) {
   if (!(usd > 0)) return;
   await c.query(
     `INSERT INTO ai_allowance_usage (account_id, period, used_usd, runs) VALUES ($1, $2, $3, 1)
      ON CONFLICT (account_id, period) DO UPDATE SET used_usd = ai_allowance_usage.used_usd + $3, runs = ai_allowance_usage.runs + 1, updated_at = now()`,
-    [accountId, period(pass).key, usd],
+    [accountId, key, usd],
   );
 }
 
@@ -98,8 +98,8 @@ async function status(accountId) {
 }
 
 /** What's left of the pass's allowance this period, in dollars (0 once used up). */
-async function left(accountId, pass, c = db) {
-  return Math.max(0, allowanceCents() / 100 - await usedUsd(accountId, period(pass).key, c));
+async function left(accountId, pass, c = db, key = period(pass).key) {
+  return Math.max(0, allowanceCents() / 100 - await usedUsd(accountId, key, c));
 }
 
 module.exports = { meter, add, period, hasRoom, charge, refund, left, status, PERIOD_DAYS };

@@ -506,6 +506,16 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
   assert.equal((await keyFee.credits(a.id)).total_usd, before);
   assert.equal((await s.db.query('SELECT status FROM hl_key_fee_holds WHERE id = $1', [lost.id])).rows[0].status, 'returned');
 
+  // Giving fees back never holds up the trade service's pass: if it fails, the rest of the pass (here, making the keys
+  // accounts asked for) still runs.
+  const agentKeys = require('../src/hyperliquid/agentKeys');
+  const [realRelease, realProvision] = [keyFee.releaseStale, agentKeys.provision];
+  let provisioned = false;
+  keyFee.releaseStale = async () => { throw new Error('hl_key_fee_holds is not there'); };
+  agentKeys.provision = async (...args) => { provisioned = true; return realProvision(...args); };
+  try { await auto.tick(); } finally { keyFee.releaseStale = realRelease; agentKeys.provision = realProvision; }
+  assert.ok(provisioned, 'the pass went on');
+
   // With the fee set to 0, nothing is charged, no pass is needed, and the page shows no fee.
   const was = env.hlAgentKeyFeeUsd;
   env.hlAgentKeyFeeUsd = 0;

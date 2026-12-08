@@ -791,7 +791,9 @@ async function tick() {
       const { rows: old } = await db.query(`SELECT * FROM hl_auto_grants WHERE status = 'active' AND agent_key_id IS NULL`);
       for (const g of old) await endGrant(g, 'RektBull now gives each account its own agent key, and this approval was for the old shared one');
       await keys.retire(); // disable the keys of grants that ended, and of keys left unapproved
-      await keyFee.releaseStale(); // give back fees held for approvals a stopped service never recorded
+      // Give back fees held for approvals a stopped service never recorded. Never in the way of the pass: a failure here
+      // can't hold up queued orders, closes or the emergency stop; it's tried again next pass.
+      await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
       await keys.provision(); // make the keys accounts asked for
       // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
       // at its full amount until Hyperliquid says what filled.

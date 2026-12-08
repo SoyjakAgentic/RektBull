@@ -43,13 +43,17 @@ class KeyFeeRefused extends Error {
   constructor(message, status = 402, code = 'no_ai_credits') { super(message); this.status = status; this.code = code; }
 }
 
-/** The AI credits an account can pay with now: { pass, allowance_usd, topup_usd, total_usd }. */
+/**
+ * The AI credits an account can pay with now: { pass, period, allowance_usd, topup_usd, total_usd }. `period` is the
+ * allowance period read, so a hold takes from (and gives back to) that same one even across its 30-day rollover.
+ */
 async function credits(accountId, c = db) {
   const pass = await passes.covering(accountId, 'token_report', c);
-  if (!pass?.ai_allowance) return { pass: false, allowance_usd: 0, topup_usd: 0, total_usd: 0 };
-  const allowance = await aiAllowance.left(accountId, pass, c);
+  if (!pass?.ai_allowance) return { pass: false, period: null, allowance_usd: 0, topup_usd: 0, total_usd: 0 };
+  const period = aiAllowance.period(pass).key;
+  const allowance = await aiAllowance.left(accountId, pass, c, period);
   const topup = Math.max(0, await aiTopups.balance(accountId, c));
-  return { pass, allowance_usd: allowance, topup_usd: topup, total_usd: allowance + topup };
+  return { pass, period, allowance_usd: allowance, topup_usd: topup, total_usd: allowance + topup };
 }
 
 const short = n => `$${(Math.round(n * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
@@ -92,8 +96,8 @@ async function hold(accountId, grantId, shownUsd) {
     if (err) throw err;
     const fromAllowance = Math.min(fee, have.allowance_usd);
     const fromTopup = Math.round((fee - fromAllowance) * 1e6) / 1e6;
-    const allowancePeriod = fromAllowance > 0 ? aiAllowance.period(have.pass).key : null;
-    if (fromAllowance > 0) await aiAllowance.charge(accountId, have.pass, fromAllowance, c);
+    const allowancePeriod = fromAllowance > 0 ? have.period : null;
+    if (fromAllowance > 0) await aiAllowance.charge(accountId, have.pass, fromAllowance, c, have.period);
     if (fromTopup > 0) await aiTopups.use(accountId, fromTopup, `hl_agent_key:${grantId}`, 'Hyperliquid automatic trading: the approval\'s own agent key', c);
     await c.query(
       `INSERT INTO hl_key_fee_holds (id, account_id, usd, allowance_usd, allowance_period, topup_usd) VALUES ($1, $2, $3, $4, $5, $6)`,
