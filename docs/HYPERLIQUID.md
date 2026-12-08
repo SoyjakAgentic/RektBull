@@ -112,7 +112,9 @@ limits for agents.
   `expiresAfter`). A rate limit or a refusal sent nothing, so those stay
   `failed`. The user is told to check their positions meanwhile. An order
   Hyperliquid answered but RektBull couldn't record (its database write
-  failed) is `unknown` too, and read back the same way. A copy's close and the
+  failed) is `unknown` too, and read back the same way; the stop-loss and
+  take-profit it placed are kept on it, so the copy's close still cancels them
+  (what it filled comes only from Hyperliquid, never counted twice). A copy's close and the
   close of its rest (above) are recorded in one transaction: both or neither.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
