@@ -89,6 +89,36 @@ limits for agents.
   `relay.check`, so automatic orders follow the same rules as the page. An
   order that waited over 2 minutes is refused rather than sent at a price
   nobody saw.
+- **RektBull's agent must still be on the account's own list.** An agent's
+  order names no account: Hyperliquid trades it on whichever account approved
+  the agent. So before signing anything for an account, the trade service reads
+  that account's approved agents from Hyperliquid (`extraAgents`, never cached).
+  If RektBull's agent isn't there, or its approval has expired, nothing is
+  signed: the grant ends, its queued orders are cancelled, and the user is told
+  to approve again. If the list can't be read, nothing is sent, and the grant
+  stays.
+- **The 24-hour limit holds under concurrency.** Queueing checks the limit and
+  writes the order under a lock per account (advisory lock 727045), so copy
+  trading, Telegram and the API can't each pass the check at once. Just before
+  an open is signed, the limit is checked again against what was sent, filled
+  or may have filled since.
+- **An order whose answer is lost is "unknown", not "failed".** Every order
+  carries its intent's id as its client order id (`cloid`). If Hyperliquid's
+  answer never comes back after the order was sent, the order is recorded as
+  `unknown` and counts against the 24-hour limit at its full amount. Two
+  minutes later the trade service asks Hyperliquid for it by that id
+  (`orderStatus`): it becomes `done` with what filled, or `failed` if
+  Hyperliquid never saw it (every action expires 30 seconds after it's signed,
+  `expiresAfter`). A rate limit or a refusal sent nothing, so those stay
+  `failed`. The user is told to check their positions meanwhile. An order
+  Hyperliquid answered but RektBull couldn't record (its database write
+  failed) is `unknown` too, and read back the same way; the stop-loss and
+  take-profit it placed are kept on it, so the copy's close still cancels them
+  (what it filled comes only from Hyperliquid, never counted twice). A copy's close and the
+  close of its rest (above) are recorded in one transaction: both or neither.
+- **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
+  panel stops queued opens that haven't been sent yet, as well as new ones.
+  Closes are never paused.
 - **Stopping.** "Stop automatic trading" ends the grant at once, cancels
   queued orders, and has the wallet sign a replacement agent under the same
   name, so Hyperliquid drops RektBull's agent too. The admin panel's
@@ -153,7 +183,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 | The trader | The follower's copy |
 |---|---|
 | Opens a position in a market they didn't hold, or flips to the other side | Opened at the follower's trade size, up to their leverage cap (never more than the trader's), with their own stop-loss (required) and take-profit (optional) |
-| Closes it (or flips) | Closed, if copying opened it |
+| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled) |
 | Adds to it, or reduces it partly | Nothing |
 | Held it before the follow began | Nothing, ever |
 
@@ -173,7 +203,34 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   to open, 0.10% to close at a profit, nothing at a loss (above, "The fees on
   trades RektBull decides"). Following asks for the 0.10% approval first. The
   trader being copied is paid nothing and is told nothing.
+- **Sizing a close.** A copy's close names the open it closes (`close_of`).
+  The trade service closes at most what that open filled, on its side, less
+  what earlier closes of it took. It first asks Hyperliquid whether the copy's
+  stop-loss or take-profit filled; if one did, nothing is sent. One that has
+  only triggered (an order now, not yet filled: it may fill in part, or not at
+  all) isn't taken as a close: nothing is sent, the other still rests, and the
+  close waits in the queue until it settles. If the open's
+  own outcome is still `unknown` (or an earlier close's is), it's read from
+  Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
+  all), nothing is sent and the close waits in the queue, tried again each
+  pass behind orders not yet tried (`tried_at`), for up to 30 minutes
+  (`COPY_CLOSE_WAIT_MS`); then it fails and the user is told to close the copy
+  on the Perps page. An immediate-or-cancel close can fill only part of the
+  copy: the rest is queued as a new close at once, up to 5 closes in all
+  (`COPY_CLOSE_TRIES`), after which the user is told to close the rest. Once
+  the copy is fully closed, its own stop-loss and take-profit are cancelled
+  (after the close, so a close that doesn't go through, or goes through only
+  in part, leaves the copy protected): left resting at the copy's size, they
+  could close part of a position the user holds themselves. A close whose
+  answer was lost does the same once it's read back as filled (an exit whose
+  state Hyperliquid can't give then is taken as still resting and cancelled;
+  as before any order, nothing is signed unless the account still lists
+  RektBull's agent, and nothing at all once the user has stopped automatic
+  trading or while RektBull has paused it). If one can't be cancelled, or
+  isn't for those reasons, the close says so and tells the user to cancel it
+  on the Perps page.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
+  Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
   asks: those closes are the user's decision, so they carry the user's own
   0.025%. When the automatic-trading approval ends, copying stops.
@@ -475,6 +532,20 @@ the blocks refuse everyone.
 - `test/hyperliquidAuto.test.js`: grants, limits, the price band, the fee
   check, isolated margin, closing, region blocks, the emergency stop and
   revoking.
+- `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
+  concurrent queues held to the 24-hour limit, and re-checked at send; a lost
+  answer recorded as `unknown`, counted in full and read back by its client id
+  at what its fills paid (not its limit price; it stays `unknown` until its
+  fills are there), or failed once Hyperliquid shows it was never placed; nothing signed, and the
+  grant ended, for an account whose agent list lacks RektBull's; a copy's close
+  sized to what the copy filled (a lost copy read back first, the close waiting
+  in the queue while it can't be, failed after 30 minutes), a close that fills
+  only part of the copy queueing the rest and keeping its stop-loss, its
+  stop-loss cancelled once it's fully closed, and nothing once its stop-loss
+  closed it (nothing, and nothing cancelled, while it has only triggered); a
+  read-back that signs no cancel once the user stopped automatic trading or
+  while RektBull has paused it; and
+  stopping a follow cancels its queued opens.
 - `test/hlCopy.test.js`: following (the grant, the fee approval, the
   settings), a trader's results, copying opens and closes with their fees, a
   failed read never taken as a close, the price limit, the follower's own

@@ -58,7 +58,7 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
     return {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'),
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
-      frontendOpenOrders: [], extraAgents: [], maxBuilderFee: 10,
+      frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
     }[body.type];
   });
   auto.setSignerForTests(agentKey);

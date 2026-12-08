@@ -351,6 +351,11 @@ const env = {
   polymarketCopyPollMs: Math.max(5000, int(process.env.POLYMARKET_COPY_POLL_MS, 15000)),
   polymarketCopyMaxLeaders: Math.max(1, int(process.env.POLYMARKET_COPY_MAX_LEADERS, 200)),
   polymarketCopyMaxAgeS: Math.max(30, int(process.env.POLYMARKET_COPY_MAX_AGE_S, 300)),
+  // Automatic copies trade only where the trader can't easily set the price (audit B, finding 5): the best bid and ask at
+  // most this many cents apart, the market's liquidity at least this, and the fill at most this far past the best price.
+  polymarketCopyMaxSpreadCents: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SPREAD_CENTS, 5))),
+  polymarketCopyMinLiquidityUsd: Math.max(0, int(process.env.POLYMARKET_COPY_MIN_LIQUIDITY_USD, 5000)),
+  polymarketCopyMaxSlippagePct: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SLIPPAGE_PCT, 5))),
 
   // Payments: x402 (pay per call in USDC on Base)
   x402PayTo: (process.env.X402_PAY_TO || '').toLowerCase(),

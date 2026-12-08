@@ -1,0 +1,518 @@
+/**
+ * Hyperliquid automatic trading's off-chain limits (audit B, findings 2, 3, 4 and 9, and the agent check), against
+ * Postgres (TEST_DATABASE_URL) and a stand-in Hyperliquid:
+ *   - concurrent queues can't together pass the 24-hour limit (a lock per account, and a re-check at send);
+ *   - an order whose answer is lost is 'unknown', counted at its full amount, then read back by its client id;
+ *   - nothing is signed for an account whose own list of agents doesn't hold RektBull's (the grant ends);
+ *   - a copy's close closes only what the copy filled, and nothing once its own stop-loss closed it;
+ *   - stopping a follow cancels the opens it queued.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+const agentKey = ethers.Wallet.createRandom();
+Object.assign(process.env, {
+  HL_WEIGHT_PER_MINUTE: '100000', // many reads in a few seconds: Hyperliquid's own limit isn't what's tested here
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_COPY_ENABLED: 'true',
+  HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
+});
+require('../src/providers/llama').protocols = async () => [];
+const H = require('../public/hl-core.js');
+const hl = require('../src/providers/hyperliquid');
+const auto = require('../src/hyperliquid/auto');
+const copy = require('../src/hyperliquid/copy');
+
+const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
+const DAY = 86400000;
+const LIMITS = { max_trade_usd: 500, max_day_usd: 800, max_leverage: 5, markets: null };
+const pos = (coin, szi, entryPx, pnl = '50') => ({ type: 'oneWay', position: { coin, szi: String(szi), entryPx: String(entryPx), positionValue: String(Math.abs(szi * entryPx)), unrealizedPnl: pnl, liquidationPx: null, marginUsed: '1', leverage: { type: 'isolated', value: 2 }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } });
+
+/** A fresh database, an account with a grant, and a stand-in Hyperliquid the test steers through `hl`. */
+async function setup(t) {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  require('../src/admin/settings').reset();
+  for (const v of ['hyperliquid', 'hyperliquid_auto']) await require('../src/compliance/regions').set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
+  const user = ethers.Wallet.createRandom();
+  const wallet = user.address.toLowerCase();
+  const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
+  const s = {
+    db, acct, wallet, sent: [], held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
+    onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
+  };
+  hl._reset();
+  auto._resetNonce();
+  hl.setTransport(async (p, body) => {
+    if (p === '/exchange') {
+      s.sent.push(body);
+      if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => s.onOrder(o)) } } };
+      if (body.action.type === 'cancel') return { status: 'ok', response: { type: 'cancel', data: { statuses: body.action.cancels.map(() => 'success') } } };
+      return { status: 'ok', response: { type: 'default' } };
+    }
+    if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
+    if (body.type === 'orderStatus') return s.orderStatus(body);
+    if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
+    if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
+    return {
+      metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
+      extraAgents: s.agentListed ? [{ name: auto.AGENT_NAME, address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }] : [],
+    }[body.type];
+  });
+  auto.setSignerForTests(agentKey);
+  t.after(() => auto.setSignerForTests(null));
+  const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agentKey.address, name: auto.AGENT_NAME, validUntilMs: Date.now() + 20 * DAY, nonce: Date.now() });
+  const td = H.userTypedData(action);
+  s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, limits: LIMITS });
+  return s;
+}
+const orders = s => s.sent.filter(b => b.action.type === 'order');
+
+test.after(() => DB && require('../src/config/db').getPool().end());
+
+test('concurrent queues can\'t together pass the 24-hour limit', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.slowReads = 30;
+  // Three $500 opens at once (copy trading, Telegram, the API), against $800 a day: only one gets in.
+  const out = await Promise.allSettled([1, 2, 3].map(() => auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 500, leverage: 2 })));
+  assert.deepEqual(out.map(r => r.status).sort(), ['fulfilled', 'rejected', 'rejected']);
+  assert.ok(out.filter(r => r.status === 'rejected').every(r => r.reason.code === 'over_day_limit'));
+  await auto.tick();
+  const { rows: [{ used }] } = await s.db.query(`SELECT SUM(filled_usd)::float AS used FROM hl_auto_intents WHERE status = 'done'`);
+  assert.ok(used <= LIMITS.max_day_usd, `opened $${used}`);
+
+  // Queued past the check another way (an intent written before this fix): the re-check at send refuses it.
+  const { rows: [g] } = await s.db.query('SELECT * FROM hl_auto_grants WHERE account_id = $1', [s.acct.id]);
+  await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'long', 500, 2, 'user')`, [s.acct.id, g.id]);
+  const n = orders(s).length;
+  await auto.tick();
+  assert.equal(orders(s).length, n, 'not sent');
+  const { rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(last.status, 'failed'); assert.match(last.error, /over your \$800 a day/);
+});
+
+test('an order whose answer is lost is unknown, counted in full, then read back by its client id', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // Hyperliquid fills it, but the answer never comes back.
+  s.onOrder = () => { throw Object.assign(new Error('timeout of 10000ms exceeded'), { code: 'ECONNABORTED' }); };
+  const i = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 500, leverage: 2 });
+  await auto.tick();
+  let { rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown'); assert.match(r.error, /may have filled/);
+  const entry = orders(s).at(-1).action.orders[0];
+  assert.equal(entry.c, auto.cloidOf(i), 'sent with the client id it is looked up by');
+  // Counted at its full $500: the next $500 is over the $800 day.
+  await assert.rejects(auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 500, leverage: 2 }), err => err.code === 'over_day_limit');
+
+  // Read back: Hyperliquid shows it filled. Until its fills are there too, it stays unknown and counted in full.
+  s.orderStatus = b => (b.oid === auto.cloidOf(i) ? { status: 'order', order: { status: 'filled', order: { oid: 77, origSz: entry.s, sz: '0', limitPx: entry.p } } } : { status: 'unknownOid' });
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [i.id]));
+  assert.equal(r.status, 'unknown', 'not settled from its limit price alone');
+  // Its fills: what it paid, not its limit (a sale can fill above its limit, so the limit would undercount it).
+  const half = Number(entry.s) / 2;
+  s.fills = [{ oid: 77, sz: String(half), px: '65000' }, { oid: 77, sz: String(Number(entry.s) - half), px: '65100' }, { oid: 5, sz: '9', px: '1' }];
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [i.id]));
+  assert.equal(r.status, 'done');
+  assert.equal(Number(r.filled_usd), Math.round((half * 65000 + (Number(entry.s) - half) * 65100) * 100) / 100, 'counted at what it filled at');
+  assert.equal(r.result.at(-1).avg_px, (half * 65000 + (Number(entry.s) - half) * 65100) / Number(entry.s));
+
+  // One Hyperliquid never saw (its expiresAfter long past) was never placed: it stops counting.
+  const j = await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, finished_at)
+    VALUES (gen_random_uuid(), $1, $2, 'ETH', 'long', 200, 2, 'user', 'unknown', now() - interval '5 minutes') RETURNING id`, [s.acct.id, s.grant.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [j.rows[0].id]));
+  assert.equal(r.status, 'failed'); assert.match(r.error, /never placed/);
+
+  // A rate limit sent nothing: that one is a plain failure.
+  s.onOrder = () => { throw Object.assign(new Error('429'), { response: { status: 429 } }); };
+  await s.db.query(`UPDATE hl_auto_intents SET created_at = now() - interval '2 days'`);
+  const k = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  await auto.tick();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [k.id]));
+  assert.equal(r.status, 'failed');
+});
+
+test('an order Hyperliquid answered but RektBull couldn\'t record is unknown, not failed; waiting closes don\'t hold up the queue', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // Hyperliquid fills it and answers, but the database write that records it fails.
+  const i = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  const tx = s.db.tx;
+  s.db.tx = async () => { throw new Error('connection terminated'); };
+  try { await auto.tick(); } finally { s.db.tx = tx; }
+  const { rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown', 'read back from Hyperliquid, never taken as not sent');
+  assert.match(r.error, /couldn't be recorded/);
+
+  // Ten queued closes that have waited (tried_at) come after an order never tried: it goes out in the same pass.
+  await s.db.query(`UPDATE hl_auto_intents SET created_at = now() - interval '2 days'`);
+  for (let k = 0; k < 10; k++) {
+    await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, created_at, tried_at)
+      VALUES (gen_random_uuid(), $1, $2, 'SOL', 'close', 0, 1, 'agent', 'queued', now() - interval '1 minute', now()) RETURNING id`, [s.acct.id, s.grant.id]);
+  }
+  const fresh = await auto.queue(s.acct, { coin: 'ETH', side: 'long', size_usd: 100, leverage: 2 });
+  await auto.tick();
+  const { rows: [f] } = await s.db.query('SELECT status FROM hl_auto_intents WHERE id = $1', [fresh.id]);
+  assert.equal(f.status, 'done', 'not held behind the waiting closes');
+});
+
+test('nothing is signed for an account whose own agents don\'t include RektBull\'s: the grant ends', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const a = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  const b = await auto.queue(s.acct, { coin: 'ETH', side: 'long', size_usd: 100, leverage: 2 });
+  s.agentListed = false; // another account approved RektBull's agent since, or the user replaced it on Hyperliquid
+  const n = s.sent.length; // the user's approveAgent, relayed when granting
+  await auto.tick();
+  assert.equal(s.sent.length, n, 'nothing signed or sent');
+  const { rows } = await s.db.query('SELECT id, status, error FROM hl_auto_intents ORDER BY created_at');
+  assert.equal(rows.find(r => r.id === a.id).status, 'failed');
+  assert.match(rows.find(r => r.id === a.id).error, /no longer approved on your Hyperliquid account/);
+  assert.equal(rows.find(r => r.id === b.id).status, 'cancelled');
+  const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [s.grant.id]);
+  assert.equal(g.status, 'revoked');
+  await assert.rejects(auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 }), err => err.code === 'no_grant');
+});
+
+test('a copy\'s close closes only what the copy filled; stopping a follow cancels its queued opens', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => {
+    if (o.t.trigger) return { resting: { oid: 2 } };
+    return { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } };
+  };
+  const f = await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+
+  // 1. The copy opens; its stop-loss later closes it; the user opens 0.5 BTC of their own; the trader closes: nothing sent.
+  s.held[leader] = [pos('BTC', 1, 65400)];
+  await copy.watch(leader); await auto.tick();
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  s.orderStatus = b => (b.oid === 2 ? { status: 'order', order: { status: 'filled', order: { origSz: String(copied), sz: '0', limitPx: '62000' } } } : { status: 'unknownOid' });
+  s.held[s.wallet] = [pos('BTC', 0.5, 65400)];
+  s.held[leader] = [];
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).length, 0, 'the user\'s own 0.5 BTC isn\'t touched');
+  let { rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(last.side, 'close'); assert.equal(last.status, 'failed'); assert.match(last.error, /already closed by its own stop-loss/);
+
+  // 2. A live copy the user added to: the trader's close closes only the copy's part, at RektBull's decided fee.
+  s.orderStatus = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } }); // its stop still waits
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const ethCopy = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', ethCopy + 5, 1832)]; // the user bought 5 ETH more themselves
+  s.held[leader] = [];
+  n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(b => b.action.type === 'order' && b.action.orders[0].r);
+  assert.equal(closes.length, 1);
+  assert.equal(Number(closes[0].action.orders[0].s), ethCopy, 'only what copying bought');
+  // Then the copy's own stop-loss is cancelled, after the close: left resting, it could close the user's own 5 ETH.
+  const after = s.sent.slice(n);
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+  assert.ok(after.indexOf(cancels[0]) > after.indexOf(closes[0]), 'cancelled only once the copy is closed');
+  ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(last.status, 'done'); assert.equal(last.error, null);
+
+  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then, even when
+  // Hyperliquid can't say whether it still rests (an unreadable one is taken as resting).
+  const resting = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth2 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth2 + 5, 1832)];
+  s.held[leader] = [];
+  const keep = s.onOrder;
+  s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = keep;
+  let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(lc.status, 'unknown');
+  s.orderStatus = b => {
+    if (b.oid === auto.cloidOf(lc)) return { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } };
+    if (b.oid === 2) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return resting();
+  };
+  s.fills = [{ oid: 99, sz: String(eth2), px: '1832' }];
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+  n = s.sent.length;
+  await auto.reconcile();
+  const readBack = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.equal(readBack.length, 1, 'cancelled once the close is read back as filled');
+  assert.deepEqual(readBack[0].action.cancels.map(c => c.o), [2]);
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.status, 'done'); assert.ok(lc.result.some(x => x.cancelled?.includes(2)));
+
+  // 2b. A copy whose answer was lost: its close is sized from what Hyperliquid says it filled, not what it asked for.
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  const onOrder = s.onOrder;
+  s.onOrder = o => { if (!o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return onOrder(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = onOrder;
+  const { rows: [lost] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH' ORDER BY created_at DESC LIMIT 1`);
+  assert.equal(lost.status, 'unknown');
+  s.held[s.wallet] = [pos('ETH', 5.01, 1832)]; // it filled only 0.01 ETH; the user holds 5 ETH of their own
+  s.held[leader] = [];
+  // Hyperliquid can't be read at all: nothing is closed, and the close waits in the queue rather than failing.
+  s.orderStatus = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0);
+  ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(last.status, 'queued'); assert.match(last.error, /Waiting: what the copy filled couldn't be read from Hyperliquid/);
+  assert.ok(last.tried_at, 'put behind orders not yet tried');
+  // Then Hyperliquid doesn't show it yet, moments after it was signed: still nothing is closed, and the close waits.
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  n = s.sent.length;
+  await auto.tick();
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'not sized from what it asked for');
+  ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(last.status, 'queued'); assert.match(last.error, /Waiting: what the copy filled can't be read from Hyperliquid yet/);
+  // Read back on the next pass: it filled 0.01 ETH, so the same close goes out for 0.01 ETH.
+  s.orderStatus = b => (b.oid === auto.cloidOf(lost) ? { status: 'order', order: { status: 'filled', order: { oid: 88, origSz: '0.05', sz: '0.04', limitPx: '1850' } } } : { status: 'unknownOid' });
+  s.fills = [{ oid: 88, sz: '0.01', px: '1832' }];
+  n = s.sent.length;
+  await auto.tick();
+  const lostClose = s.sent.slice(n).filter(b => b.action.type === 'order');
+  assert.equal(lostClose.length, 1);
+  assert.equal(Number(lostClose[0].action.orders[0].s), 0.01, 'only what the copy filled');
+  ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [last.id]));
+  assert.equal(last.status, 'done'); assert.equal(last.error, null);
+  // One that can't be read for half an hour is left to the user.
+  const { rows: [old] } = await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, close_of, created_at, error)
+    VALUES (gen_random_uuid(), $1, $2, 'ETH', 'close', 0, 1, 'agent', 'queued', $3, now() - interval '31 minutes', 'Waiting: x.') RETURNING id`, [s.acct.id, s.grant.id, lost.id]);
+  await auto.tick();
+  ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [old.id]));
+  assert.equal(last.status, 'failed'); assert.match(last.error, /couldn't be closed within 30 minutes/);
+
+  // 2d. A close that takes only part of the copy: its stop-loss stays, and the rest is closed next.
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth3 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth3 + 5, 1832)];
+  s.held[leader] = [];
+  let half = true;
+  s.onOrder = o => {
+    if (o.r && !o.t.trigger && half) { half = false; return { filled: { totalSz: String(Math.round(Number(o.s) / 2 * 1e4) / 1e4), avgPx: o.p, oid: 1 } }; }
+    return keep(o);
+  };
+  n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let part = s.sent.slice(n);
+  const first = part.filter(b => b.action.type === 'order' && b.action.orders[0].r && !b.action.orders[0].t.trigger);
+  assert.equal(first.length, 1); assert.equal(Number(first[0].action.orders[0].s), eth3);
+  assert.equal(part.filter(b => b.action.type === 'cancel').length, 0, 'its stop-loss stays while part of the copy is open');
+  const { rows: closesNow } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' AND coin = 'ETH' ORDER BY created_at DESC LIMIT 2`);
+  assert.equal(closesNow[1].status, 'done'); assert.match(closesNow[1].error, /the rest is being closed next/);
+  assert.equal(closesNow[0].status, 'queued'); assert.equal(closesNow[0].close_of, closesNow[1].close_of);
+  n = s.sent.length;
+  await auto.tick();
+  part = s.sent.slice(n);
+  const rest = part.filter(b => b.action.type === 'order' && b.action.orders[0].r);
+  assert.equal(rest.length, 1);
+  assert.ok(Math.abs(Number(rest[0].action.orders[0].s) - (eth3 - Math.round(eth3 / 2 * 1e4) / 1e4)) < 1e-9, 'only what is left of the copy');
+  assert.equal(part.filter(b => b.action.type === 'cancel').length, 1, 'its stop-loss cancelled once all of it is closed');
+  s.onOrder = keep;
+
+  // 2e. A lost close read back as filled once the account no longer lists the agent: no cancel is signed, and the
+  // user is told to cancel the copy's stop-loss themselves.
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth4 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth4 + 5, 1832)];
+  s.held[leader] = [];
+  s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = keep;
+  ({ rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(lc.status, 'unknown');
+  s.orderStatus = b => (b.oid === auto.cloidOf(lc) ? { status: 'order', order: { status: 'filled', order: { oid: 98, origSz: String(eth4), sz: '0', limitPx: '1800' } } } : resting());
+  s.fills = [{ oid: 98, sz: String(eth4), px: '1832' }];
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+  s.agentListed = false;
+  n = s.sent.length;
+  await auto.reconcile();
+  s.agentListed = true;
+  assert.equal(s.sent.slice(n).length, 0, 'nothing signed without the agent');
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.status, 'done'); assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/);
+
+  // 3. Stopping the follow cancels an open it queued and hasn't sent.
+  s.held[leader] = [pos('SOL', 10, 71.9)];
+  await copy.watch(leader);
+  const { rows: [queued] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued'`);
+  assert.equal(queued.coin, 'SOL');
+  await copy.stop(s.acct, f.follow.id);
+  ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [queued.id]));
+  assert.equal(last.status, 'cancelled'); assert.match(last.error, /stopped copying/);
+});
+
+test('a copy whose result couldn\'t be recorded keeps its stop-loss: its close counts the fill once, then cancels it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 77 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  // The copy opens and its stop-loss is placed, but the database write that records them fails.
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader);
+  const tx = s.db.tx;
+  s.db.tx = async () => { throw new Error('connection terminated'); };
+  try { await auto.tick(); } finally { s.db.tx = tx; }
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH'`);
+  assert.equal(open.status, 'unknown');
+  assert.deepEqual(open.result.map(x => x.oid), [2], 'its stop-loss is kept; its main answer isn\'t, so it\'s never counted twice');
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+
+  // The trader closes; the user holds 5 ETH of their own too. The copy is read back from Hyperliquid, closed, and its
+  // stop-loss cancelled: left resting, it could close the user's own ETH.
+  s.orderStatus = b => (b.oid === auto.cloidOf(open)
+    ? { status: 'order', order: { status: 'filled', order: { oid: 77, origSz: String(copied), sz: '0', limitPx: '1850' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: String(copied), sz: String(copied), limitPx: '1700' } } });
+  s.held[s.wallet] = [pos('ETH', copied + 5, 1832)];
+  s.held[leader] = [];
+  // First the copy's fills can't be read: nothing is closed, and the close waits in the queue.
+  s.fills = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).length, 0);
+  const { rows: [waiting] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(waiting.status, 'queued'); assert.ok(waiting.tried_at);
+  s.fills = [{ oid: 77, sz: String(copied), px: '1832' }];
+  n = s.sent.length;
+  await auto.tick();
+  const after = s.sent.slice(n);
+  const closes = after.filter(b => b.action.type === 'order' && b.action.orders[0].r);
+  assert.equal(closes.length, 1);
+  assert.equal(Number(closes[0].action.orders[0].s), copied, 'what the copy filled, counted once');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+  const { rows: [o2] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [open.id]);
+  assert.equal(o2.status, 'done');
+  assert.doesNotMatch(o2.error, /weren't placed/, 'its stop-loss was placed, and the user isn\'t told otherwise');
+});
+
+test('a copy its stop-loss already closed isn\'t closed again, and its take-profit, still resting, is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  assert.equal(exits.length, 2, 'a stop-loss and a take-profit');
+  // The stop-loss filled; the take-profit still rests. The user then buys 1 ETH of their own; the trader closes.
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: 'filled', order: { origSz: '1', sz: '0', limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', 1, 1832)];
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0, 'the user\'s own ETH isn\'t touched');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [exits[1]], 'the take-profit can\'t close the user\'s own ETH later');
+  const { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
+  assert.ok(c.result.some(x => x.cancelled?.includes(exits[1])));
+});
+
+test('a copy whose stop-loss has triggered but not filled isn\'t closed yet, and its take-profit isn\'t cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  // The stop-loss has triggered (an order now, not yet filled); the take-profit rests. The trader closes.
+  let slStatus = 'triggered';
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: slStatus, order: { origSz: String(copied), sz: slStatus === 'filled' ? '0' : String(copied), limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: String(copied), sz: String(copied), limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', copied, 1832)];
+  s.held[leader] = [];
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).length, 0, 'nothing sent: no close, and the take-profit isn\'t cancelled while the stop-loss settles');
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued'); assert.ok(c.tried_at); assert.match(c.error, /triggered and hasn't settled/);
+  // Once it has filled, the copy is closed: nothing is sent but the take-profit's cancel.
+  slStatus = 'filled';
+  s.held[s.wallet] = [];
+  s.held[s.wallet] = [pos('ETH', 1, 1832)]; // the user's own ETH, bought since
+  n = s.sent.length;
+  await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0);
+  assert.deepEqual(after.filter(b => b.action.type === 'cancel').map(b => b.action.cancels.map(x => x.o)), [[exits[1]]]);
+  ({ rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`));
+  assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
+});
+
+test('a read-back signs no cancel once the user has stopped automatic trading, or while RektBull has paused it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const stops = require('../src/admin/stops');
+  for (const how of ['revoked', 'paused']) {
+    const s = await setup(t);
+    const leader = ethers.Wallet.createRandom().address.toLowerCase();
+    s.held[leader] = [];
+    s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+    await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+    s.held[leader] = [pos('ETH', 2, 1832)];
+    await copy.watch(leader); await auto.tick();
+    const eth = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+    s.orderStatus = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+    s.held[s.wallet] = [pos('ETH', eth + 5, 1832)];
+    s.held[leader] = [];
+    // The close's answer is lost; then the user stops automatic trading (or RektBull pauses it); then it's read back.
+    const keep = s.onOrder;
+    s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+    await copy.watch(leader); await auto.tick();
+    s.onOrder = keep;
+    let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+    assert.equal(lc.status, 'unknown');
+    if (how === 'revoked') await auto.revoke(s.acct);
+    else await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+    t.after(() => stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+    s.orderStatus = b => (b.oid === auto.cloidOf(lc)
+      ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth), sz: '0', limitPx: '1800' } } }
+      : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
+    s.fills = [{ oid: 99, sz: String(eth), px: '1832' }];
+    await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+    const n = s.sent.length;
+    await auto.reconcile();
+    assert.equal(s.sent.slice(n).length, 0, `${how}: nothing is signed`);
+    ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+    assert.equal(lc.status, 'done', 'what it did is still recorded');
+    assert.ok(lc.result.some(x => x.not_cancelled?.includes(2)));
+    assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the user is told to cancel it');
+    if (how === 'paused') await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+  }
+});

@@ -44,7 +44,8 @@ const bad = m => { throw new RelayRefused(m); };
 
 /** What each action is: Aster's method and path, who signs it, and the parameters it may carry (in any order). */
 const ACTIONS = {
-  order: { method: 'POST', path: '/fapi/v3/order', kind: 'agent', keys: ['symbol', 'side', 'type', 'quantity', 'price', 'timeInForce', 'reduceOnly', 'stopPrice', 'closePosition', 'workingType', 'newClientOrderId', 'builder', 'feeRate'] },
+  order: { method: 'POST', path: '/fapi/v3/order', kind: 'agent', keys: ['symbol', 'side', 'type', 'quantity', 'price', 'timeInForce', 'reduceOnly', 'stopPrice', 'closePosition', 'workingType', 'newClientOrderId', 'newOrderRespType', 'builder', 'feeRate'] },
+  queryOrder: { method: 'GET', path: '/fapi/v3/order', kind: 'read', keys: ['symbol', 'orderId', 'origClientOrderId'] },
   cancel: { method: 'DELETE', path: '/fapi/v3/order', kind: 'agent', keys: ['symbol', 'orderId', 'origClientOrderId'] },
   leverage: { method: 'POST', path: '/fapi/v3/leverage', kind: 'agent', keys: ['symbol', 'leverage'] },
   marginType: { method: 'POST', path: '/fapi/v3/marginType', kind: 'agent', keys: ['symbol', 'marginType'] },
@@ -112,6 +113,7 @@ function checkOrder(p, markets, auto = false) {
     if (p.workingType !== undefined && !['MARK_PRICE', 'CONTRACT_PRICE'].includes(p.workingType)) bad('workingType is MARK_PRICE or CONTRACT_PRICE');
   } else if (p.stopPrice !== undefined || p.workingType !== undefined) bad('only a stop or take-profit has a stopPrice');
   if (p.newClientOrderId !== undefined && !/^[A-Za-z0-9._-]{1,36}$/.test(p.newClientOrderId)) bad('newClientOrderId is up to 36 plain characters');
+  if (p.newOrderRespType !== undefined && !['ACK', 'RESULT'].includes(p.newOrderRespType)) bad('newOrderRespType is ACK or RESULT');
   const b = builder();
   if (!b) {
     if (p.builder !== undefined || p.feeRate !== undefined) throw new RelayRefused('No builder is set on this server, so orders carry none.', 422, 'wrong_builder');
@@ -171,7 +173,7 @@ function check(action, signed, ctx) {
     if (!SIG.test(p.signature)) bad('That isn\'t a signature');
     for (const k of own) if (p[k] === '') bad(`${k} is empty`);
     if (action === 'order') ({ opens } = checkOrder(p, ctx.markets, !!ctx.auto));
-    if (action === 'cancel' && !(p.symbol && (/^\d+$/.test(p.orderId || '') || p.origClientOrderId))) bad('A cancel names the market and the order');
+    if ((action === 'cancel' || action === 'queryOrder') && !(p.symbol && (/^\d+$/.test(p.orderId || '') || p.origClientOrderId))) bad(`A ${action === 'cancel' ? 'cancel' : 'lookup'} names the market and the order`);
     if (action === 'leverage' && !(ctx.markets.has(p.symbol) && /^\d+$/.test(p.leverage) && Number(p.leverage) >= 1 && Number(p.leverage) <= 125)) bad('leverage is a listed market and a whole number from 1 to 125');
     if (action === 'marginType' && !(ctx.markets.has(p.symbol) && ['ISOLATED', 'CROSSED'].includes(p.marginType))) bad('marginType is ISOLATED or CROSSED, on a listed market');
   }

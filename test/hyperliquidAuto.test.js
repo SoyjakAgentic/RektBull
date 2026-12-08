@@ -76,6 +76,7 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   const sent = [];
   let positions = [];
   let builderApproved = 10; // the user's own rate, approved
+  let agentListed = true; // RektBull's agent, on the account's own list (extraAgents)
   let meta = fixture('metaAndAssetCtxs');
   let fill = { totalSz: '0.00764', avgPx: '65400' };
   hl._reset();
@@ -90,7 +91,7 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
     return {
       metaAndAssetCtxs: meta,
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
-      frontendOpenOrders: [], extraAgents: [], maxBuilderFee: builderApproved,
+      frontendOpenOrders: [], extraAgents: agentListed ? [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }] : [], maxBuilderFee: builderApproved,
     }[body.type];
   });
   auto.setSignerForTests(agentKey);
