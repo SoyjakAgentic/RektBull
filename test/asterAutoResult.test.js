@@ -65,7 +65,7 @@ async function setup(t, limits) {
     }
     if (path === '/fapi/v3/order' && method === 'DELETE') {
       const o = Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
-      if (!o || o.status !== 'NEW') return { status: 400, data: { code: -2011, msg: 'Unknown order sent.' } };
+      if (!o || !['NEW', 'PARTIALLY_FILLED'].includes(o.status)) return { status: 400, data: { code: -2011, msg: 'Unknown order sent.' } };
       o.status = 'CANCELED';
       return ok(o);
     }
@@ -302,4 +302,27 @@ test('Aster: a copy\'s close waits, not fails, while Aster can\'t be read', { sk
   assert.equal(closes().length, 1, 'sent once Aster can be read');
   ({ rows: [c] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [c.id]));
   assert.equal(c.status, 'done');
+});
+
+test('Aster: a copy whose stop-loss partly filled is closed only by what is left of it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = Number(s.positions.ETHUSDT?.positionAmt);
+  assert.ok(copied > 0, 'the copy opened');
+  // The copy's stop-loss triggered and filled only part; the user then bought 1 ETH more themselves.
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+  const part = Math.round(copied / 2 * 1000) / 1000;
+  Object.assign(stop, { status: 'PARTIALLY_FILLED', executedQty: String(part) });
+  s.positions.ETHUSDT.positionAmt = String(copied - part + 1);
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(closes.length, 1);
+  assert.ok(Math.abs(Number(closes[0].p.quantity) - (copied - part)) < 1e-9, 'only what the stop-loss left of the copy');
+  assert.ok(Math.abs(Number(s.positions.ETHUSDT.positionAmt) - 1) < 1e-9, 'the user\'s own ETH stays');
+  // The rest of the stop-loss is cancelled: left resting, it could close the user's own 1 ETH.
+  assert.equal(stop.status, 'CANCELED');
 });

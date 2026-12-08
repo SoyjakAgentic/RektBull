@@ -308,6 +308,33 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, m);
   });
 
+  await t.test('a sale whose outcome isn\'t known yet counts as sold; a copied buy still being checked is reported, not dropped', async () => {
+    const ins = (side, status, filled, shares) => db.query(
+      `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares, shares) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, side, ASSET, status, filled == null ? null : filled / 2, filled, shares]);
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since'); // only this test's rows are cleared
+    // Copying bought 40; a sale of 30 got no clear answer, so it may have sold them. The user holds 100 (60 their own).
+    await ins('BUY', 'filled', 40, null);
+    await ins('SELL', 'unknown', null, 30);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 10, 'the unknown sale is counted as sold in full');
+    positions.set(WALLET.toLowerCase(), 100);
+    positions.set(LEADER, 0);
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.at(-1).order.side, 'SELL');
+    assert.equal(Number(sent.at(-1).order.makerAmount), 10e6, 'only the 10 not already being sold, never the user\'s own');
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+    // A copied buy is still being read back when the trader sells: nothing is sold, and the user is told why.
+    await ins('BUY', 'unknown', null, null);
+    const n = sent.length;
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.length, n);
+    const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(o.status, 'skipped'); assert.match(o.error, /still being checked with Polymarket: nothing was sold/);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+  });
+
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
       [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);

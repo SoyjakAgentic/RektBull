@@ -123,7 +123,8 @@ their limits.
   read back the same way, keeping its stop-loss and take-profit. A copy's close and the close of its rest are recorded in
   one transaction: both or neither.
 - **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, less what earlier closes
-  of it took, and nothing once the copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown`
+  of it took and less what its own stop-loss or take-profit already filled of it (one can fill in part), and nothing
+  once either filled in full. A copy whose outcome is still `unknown`
   (or an earlier close of it) is read from Aster first; while Aster can't say what it filled (or can't be read at all),
   nothing is sent and the close waits in the queue, tried again each pass behind orders not yet tried (`tried_at`), for
   up to 30 minutes (`COPY_CLOSE_WAIT_MS`); then it fails and the
