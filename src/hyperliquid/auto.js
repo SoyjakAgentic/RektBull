@@ -337,9 +337,12 @@ async function fail(intent, message) {
  * The order was sent, but its answer was lost: it may have filled. It counts at its full amount until reconcile() reads
  * it from Hyperliquid by its client id (audit B, finding 4).
  */
-async function unknown(intent, message) {
-  await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = $2, finished_at = now() WHERE id = $1`,
-    [intent.id, `${message} It may have filled: RektBull is checking with Hyperliquid, and counts it at its full amount until then. Check your positions on the Perps page.`]);
+async function unknown(intent, message, results = []) {
+  // The copy's stop-loss and take-profit, when they were placed, are kept, so its close can still cancel them. The main
+  // order's own answer isn't: settle() records what it filled, from Hyperliquid, so it's never counted twice.
+  const exits = results.filter(x => x.exit);
+  await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = $2, result = $3, finished_at = now() WHERE id = $1`,
+    [intent.id, `${message} It may have filled: RektBull is checking with Hyperliquid, and counts it at its full amount until then. Check your positions on the Perps page.`, exits.length ? JSON.stringify(exits) : null]);
   logger.warn('automatic perps order outcome unknown', { intent: intent.id, reason: message });
   await finished(intent.id);
 }
@@ -444,7 +447,8 @@ async function settle(r, { neverPlacedAfterMs }) {
     usd = Math.round(f.usd * 100) / 100;
     avgPx = f.usd / f.size;
   }
-  const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
+  const placed = (Array.isArray(r.result) ? r.result : []).some(x => x.exit && x.oid);
+  const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct) && !placed
     ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
   // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
   const u = await db.tx(async c => {
@@ -527,6 +531,7 @@ async function execute(row) {
   let inFlight = false; // the main order is on its way: a lost answer then leaves its outcome unknown, not failed
   let sent = false; // Hyperliquid answered the main order: from here on, a failure to record it isn't a failed order
   let recorded = false;
+  const results = []; // outside the try: a failure to record keeps what was placed (the copy's exits) for the read-back
   try {
     const { rows: [g] } = await db.query(`SELECT * FROM hl_auto_grants WHERE id = $1`, [intent.grant_id]);
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
@@ -548,7 +553,6 @@ async function execute(row) {
     const acct = await markets.account(g.wallet, { ms: 0 });
     if (acct.positions_error) return fail(intent, `${acct.positions_error}. Nothing was sent.`);
     const pos = acct.positions.find(p => p.coin === intent.coin) || null;
-    const results = [];
     let closeFee = null; // the fee a close carried, for its Points
     let warning = null; // something the user must see on an order that otherwise went through
     let rest = null; // a copy's close that took only part of it: what the user is told as the rest is queued
@@ -680,7 +684,7 @@ async function execute(row) {
     // Recorded already: what failed came after (it's logged, and the order stands as recorded).
     if (recorded) return logger.error('automatic perps order recorded, then failed', { intent: intent.id, error: err.message });
     // Sent and answered, but not recorded: read back from Hyperliquid like a lost answer, never taken as not sent.
-    if (sent) return unknown(intent, `It was sent, but its result couldn't be recorded (${err.message}).`);
+    if (sent) return unknown(intent, `It was sent, but its result couldn't be recorded (${err.message}).`, results);
     await fail(intent, err instanceof AutoRefused || err.isHyperliquid ? err.message : `Not sent: ${err.message}`);
   }
 }

@@ -58,7 +58,7 @@ async function setup(t) {
     }
     if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
     if (body.type === 'orderStatus') return s.orderStatus(body);
-    if (body.type === 'userFills') return s.fills;
+    if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
     return {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
@@ -371,4 +371,50 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   await copy.stop(s.acct, f.follow.id);
   ({ rows: [last] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [queued.id]));
   assert.equal(last.status, 'cancelled'); assert.match(last.error, /stopped copying/);
+});
+
+test('a copy whose result couldn\'t be recorded keeps its stop-loss: its close counts the fill once, then cancels it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 77 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  // The copy opens and its stop-loss is placed, but the database write that records them fails.
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader);
+  const tx = s.db.tx;
+  s.db.tx = async () => { throw new Error('connection terminated'); };
+  try { await auto.tick(); } finally { s.db.tx = tx; }
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH'`);
+  assert.equal(open.status, 'unknown');
+  assert.deepEqual(open.result.map(x => x.oid), [2], 'its stop-loss is kept; its main answer isn\'t, so it\'s never counted twice');
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+
+  // The trader closes; the user holds 5 ETH of their own too. The copy is read back from Hyperliquid, closed, and its
+  // stop-loss cancelled: left resting, it could close the user's own ETH.
+  s.orderStatus = b => (b.oid === auto.cloidOf(open)
+    ? { status: 'order', order: { status: 'filled', order: { oid: 77, origSz: String(copied), sz: '0', limitPx: '1850' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: String(copied), sz: String(copied), limitPx: '1700' } } });
+  s.held[s.wallet] = [pos('ETH', copied + 5, 1832)];
+  s.held[leader] = [];
+  // First the copy's fills can't be read: nothing is closed, and the close waits in the queue.
+  s.fills = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).length, 0);
+  const { rows: [waiting] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(waiting.status, 'queued'); assert.ok(waiting.tried_at);
+  s.fills = [{ oid: 77, sz: String(copied), px: '1832' }];
+  n = s.sent.length;
+  await auto.tick();
+  const after = s.sent.slice(n);
+  const closes = after.filter(b => b.action.type === 'order' && b.action.orders[0].r);
+  assert.equal(closes.length, 1);
+  assert.equal(Number(closes[0].action.orders[0].s), copied, 'what the copy filled, counted once');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+  const { rows: [o2] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [open.id]);
+  assert.equal(o2.status, 'done');
+  assert.doesNotMatch(o2.error, /weren't placed/, 'its stop-loss was placed, and the user isn\'t told otherwise');
 });
