@@ -22,8 +22,8 @@ async function buy(accountId, productId, ref) {
 }
 
 /** The active pass that covers runProductId, or null. */
-async function covering(accountId, runProductId) {
-  const { rows } = await db.query(
+async function covering(accountId, runProductId, c = db) {
+  const { rows } = await c.query(
     `SELECT id, product, starts_at, ends_at FROM passes WHERE account_id = $1 AND starts_at <= now() AND ends_at > now() ORDER BY ends_at DESC`,
     [accountId],
   );

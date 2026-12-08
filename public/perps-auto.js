@@ -86,7 +86,7 @@
       if (key.status !== 'ready' || !key.agent_address) throw new Error(key.error || 'Your agent key isn\'t ready yet. Try again in a minute.');
       say('auto-msg', `Your wallet will show the approval: your RektBull agent ${key.agent_address.slice(0, 6)}…${key.agent_address.slice(-4)}, which can trade on Hyperliquid and can't withdraw.`);
       const approval = await hl().walletSign(chainId => H.approveAgentAction({ mainnet: hl().config.network === 'mainnet', signatureChainId: chainId, agentAddress: key.agent_address, name: st.agent_name, validUntilMs: Date.now() + days * 86400000 - 10 * 60000, nonce: Date.now() }));
-      await api('POST', '/v1/hyperliquid/auto/grant', { approval, limits });
+      await api('POST', '/v1/hyperliquid/auto/grant', { approval, limits, key_fee_usd: st.key_fee ? st.key_fee.usd : 0 }); // the price shown
       say('auto-msg', 'Automatic trading is on.', 'ok');
       await load();
     } catch (err) { say('auto-msg', err.message, 'bad'); } finally { btn.disabled = false; }

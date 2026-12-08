@@ -69,7 +69,7 @@ async function granted(s) {
   const agent = await agentKeyFor(a);
   s.listed.set(a.wallet, [agent]);
   s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
-  const g = await auto.grant(a, { approval: await approval(a, agent), limits: LIMITS });
+  const g = await auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 30 });
   return { a, agent, g };
 }
 
@@ -131,8 +131,8 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   // Another account can't approve it, and the same account can't approve it for a second grant.
   const b = await account(s.db);
   const n = s.sent.length;
-  await assert.rejects(auto.grant(b, { approval: await approval(b, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(b, { approval: await approval(b, agent), limits: LIMITS, key_fee_usd: 30 }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 30 }), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, n, 'nothing relayed to Hyperliquid for either');
   // Approving through the plain relay: refused for any of RektBull's keys.
   assert.equal(await agentKeys.isOurs(agent), true);
@@ -142,7 +142,7 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   s.listed.set(a.wallet, [agent2]);
   s.roles.set(agent2, { role: 'agent', data: { user: a.wallet } });
   await auto.queue(a, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
-  await auto.grant(a, { approval: await approval(a, agent2), limits: LIMITS });
+  await auto.grant(a, { approval: await approval(a, agent2), limits: LIMITS, key_fee_usd: 30 });
   const { rows: [q] } = await s.db.query(`SELECT status FROM hl_auto_intents WHERE account_id = $1`, [a.id]);
   assert.equal(q.status, 'cancelled', 'what the old grant queued isn\'t sent with the new key');
   await auto.tick();
@@ -192,6 +192,7 @@ function hlTransport(s) {
     if (p === '/exchange') {
       s.sent.push(body);
       if (s.refuseApprove && body.action.type === 'approveAgent') return { status: 'err', response: 'Hyperliquid refused the approval' };
+      if (s.onApprove && body.action.type === 'approveAgent') await s.onApprove();
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
@@ -212,7 +213,7 @@ test('unapproved keys are disabled after 24 hours; grants on the old shared agen
   assert.equal((await agentKeys.current(a)).status, 'unused');
   assert.equal(s.kms.stateOf(agent), 'DISABLED');
   // Too late to approve it now.
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 30 }), err => err.code === 'wrong_agent');
   // A request KMS never got to: closed without a KMS key to disable.
   const b = await account(s.db);
   await agentKeys.prepare(b, { fundsUsd: 50 });
@@ -273,7 +274,7 @@ test('the most open keys holds for accounts asking at once; a grant ends with it
   const late = await agentKeyFor(c);
   await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '23 hours 59 minutes 30 seconds' WHERE account_id = $1`, [c.id]);
   const m = s.sent.length;
-  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS, key_fee_usd: 30 }), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, m, 'the approval wasn\'t sent');
 });
 
@@ -435,12 +436,13 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
     return { ...a, user };
   };
   const topups = async id => (await s.db.query('SELECT usd, ref FROM ai_topups WHERE account_id = $1 AND kind = \'use\'', [id])).rows;
-  const tryGrant = async a => {
+  const tryGrant = async (a, shown = 30) => {
     const agent = await agentKeyFor(a);
     s.listed.set(a.wallet, [agent]);
     s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
-    return auto.grant(a, { approval: await approval(a, agent), limits: LIMITS });
+    return auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: shown });
   };
+  const holds = async id => (await s.db.query('SELECT status FROM hl_key_fee_holds WHERE account_id = $1 ORDER BY created_at', [id])).rows.map(r => r.status);
 
   // No Safety Pro pass: refused before anything goes to Hyperliquid, and nothing is charged.
   let a = await fresh();
@@ -456,13 +458,22 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
   assert.equal(s.sent.length, n);
   assert.deepEqual(await topups(a.id), []);
 
-  // Hyperliquid refuses the approval: no grant, and nothing charged.
+  // Hyperliquid refuses the approval: no grant, and what was held is given back, allowance and top-up.
   await giveAiCredits(s.db, a.id, 50);
   s.refuseApprove = true;
   await assert.rejects(tryGrant(a));
   s.refuseApprove = false;
   assert.deepEqual(await topups(a.id), []);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 62);
+  assert.deepEqual(await holds(a.id), ['returned']);
   assert.equal((await s.db.query('SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1', [a.id])).rows[0].n, 0);
+
+  // A page showing another price (loaded before a change, or before the fee): refused, nothing sent or taken.
+  n = s.sent.length;
+  await assert.rejects(tryGrant(a, 25), err => err.status === 409 && err.code === 'fee_changed' && /now costs \$30/.test(err.message));
+  await assert.rejects(tryGrant(a, null), err => err.code === 'fee_changed');
+  assert.equal(s.sent.length, n);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 62);
 
   // Enough: charged once, with the grant, the allowance first, then the top-up.
   const g = await tryGrant(a);
@@ -473,10 +484,27 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
   assert.deepEqual((await topups(a.id)).map(r => [Number(r.usd), r.ref]), [[-28, `hl_agent_key:${g.id}`]]);
   assert.equal((await keyFee.credits(a.id)).total_usd, 32); // $60 of top-ups less $28; the allowance is used up
 
-  // A new approval (renewing or changing the limits) has its own key, and is charged again.
+  // A new approval (renewing or changing the limits) has its own key, and is charged again. The fee is held before the
+  // approval goes out, so an AI run spending the same credits while it's on its way can't leave Hyperliquid's approval
+  // without its grant: here one spends what's left meanwhile.
+  s.onApprove = async () => { await require('../src/payments/aiTopups').use(a.id, 5, 'ai-run-meanwhile'); };
   const g2 = await tryGrant(a);
+  s.onApprove = null;
   assert.equal(g2.key_fee_usd, 30);
-  assert.equal((await keyFee.credits(a.id)).total_usd, 2);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 0);
+  assert.deepEqual(await holds(a.id), ['returned', 'paid', 'paid']);
+
+  // A hold whose grant was never recorded (the service stopped in between) is given back by the trade service's pass.
+  await giveAiCredits(s.db, a.id, 50);
+  const before = (await keyFee.credits(a.id)).total_usd;
+  const lost = await keyFee.hold(a.id, require('crypto').randomUUID(), 30);
+  assert.equal((await keyFee.credits(a.id)).total_usd, before - 30);
+  await keyFee.releaseStale(); // too recent: kept
+  assert.equal((await keyFee.credits(a.id)).total_usd, before - 30);
+  await s.db.query(`UPDATE hl_key_fee_holds SET created_at = now() - interval '2 hours' WHERE id = $1`, [lost.id]);
+  await keyFee.releaseStale();
+  assert.equal((await keyFee.credits(a.id)).total_usd, before);
+  assert.equal((await s.db.query('SELECT status FROM hl_key_fee_holds WHERE id = $1', [lost.id])).rows[0].status, 'returned');
 
   // With the fee set to 0, nothing is charged, no pass is needed, and the page shows no fee.
   const was = env.hlAgentKeyFeeUsd;
@@ -484,7 +512,7 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
   try {
     assert.equal(auto.status().key_fee, null);
     const b = await fresh();
-    const g3 = await tryGrant(b);
+    const g3 = await tryGrant(b, 0);
     assert.equal(g3.key_fee_usd, null);
     assert.deepEqual(await topups(b.id), []);
   } finally { env.hlAgentKeyFeeUsd = was; }

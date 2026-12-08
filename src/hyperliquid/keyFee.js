@@ -3,10 +3,12 @@
  * from Safety Pro AI credits (this period's allowance first, then a top-up), charged once, when the approval is made.
  * Only Hyperliquid has it: it pays for the approval's own agent key (docs/HYPERLIQUID.md, "The agent keys").
  *
- * - Checked before a key is made and before the approval goes to Hyperliquid: without enough AI credits, nothing is
- *   sent and nothing is charged.
- * - Charged in the same database transaction that records the grant, after Hyperliquid accepted the approval, so an
- *   approval that doesn't go through is never charged.
+ * - Checked before a key is made, and held before the approval goes to Hyperliquid (hold(): taken from the credits, in
+ *   its own transaction, so nothing else can spend them meanwhile): without enough AI credits, nothing is sent.
+ * - Kept with the grant, in the transaction that records it (settle()), once Hyperliquid accepted the approval. Given
+ *   back (release()) if the approval or the grant doesn't go through, and by the trade service's pass (releaseStale())
+ *   for one held by a service that stopped meanwhile: an approval that doesn't go through is never charged.
+ * - Charged at the price the page showed: an approval sent from a page showing another price (or none) is refused.
  * - Each approval lasts at most 30 days and has its own key, so a new approval (renewing, or changing the limits) is
  *   charged again. It isn't refunded when the approval ends early: the key was made and is kept for it.
  */
@@ -15,6 +17,7 @@ const env = require('../config/env');
 const passes = require('../payments/passes');
 const aiAllowance = require('../payments/aiAllowance');
 const aiTopups = require('../payments/aiTopups');
+const logger = require('../config/logger');
 
 const usd = () => env.hlAgentKeyFeeUsd;
 
@@ -37,12 +40,12 @@ function terms() {
 }
 
 class KeyFeeRefused extends Error {
-  constructor(message) { super(message); this.status = 402; this.code = 'no_ai_credits'; }
+  constructor(message, status = 402, code = 'no_ai_credits') { super(message); this.status = status; this.code = code; }
 }
 
 /** The AI credits an account can pay with now: { pass, allowance_usd, topup_usd, total_usd }. */
 async function credits(accountId, c = db) {
-  const pass = await passes.covering(accountId, 'token_report');
+  const pass = await passes.covering(accountId, 'token_report', c);
   if (!pass?.ai_allowance) return { pass: false, allowance_usd: 0, topup_usd: 0, total_usd: 0 };
   const allowance = await aiAllowance.left(accountId, pass, c);
   const topup = Math.max(0, await aiTopups.balance(accountId, c));
@@ -51,33 +54,83 @@ async function credits(accountId, c = db) {
 
 const short = n => `$${(Math.round(n * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
 
+/** Why `have` (credits()) can't pay `fee`, or null when it can. */
+function refusal(have, fee) {
+  if (!have.pass) return new KeyFeeRefused(`Automatic trading costs ${short(fee)} of Safety Pro AI credits for each approval (up to 30 days). You need an active Safety Pro pass: get one on the Safety page. ${WHY}`);
+  if (have.total_usd < fee) {
+    return new KeyFeeRefused(`Automatic trading costs ${short(fee)} of Safety Pro AI credits for each approval (up to 30 days), and you have ${short(have.total_usd)}. Top up your AI credits on the Safety page first. ${WHY}`);
+  }
+  return null;
+}
+
 /** Refuses unless the account's AI credits cover the fee. */
 async function check(accountId, c = db) {
   const fee = usd();
   if (!(fee > 0)) return;
-  const have = await credits(accountId, c);
-  if (!have.pass) throw new KeyFeeRefused(`Automatic trading costs ${short(fee)} of Safety Pro AI credits for each approval (up to 30 days). You need an active Safety Pro pass: get one on the Safety page. ${WHY}`);
-  if (have.total_usd < fee) {
-    throw new KeyFeeRefused(`Automatic trading costs ${short(fee)} of Safety Pro AI credits for each approval (up to 30 days), and you have ${short(have.total_usd)}. Top up your AI credits on the Safety page first. ${WHY}`);
+  const err = refusal(await credits(accountId, c), fee);
+  if (err) throw err;
+}
+
+const HOLD_MS = 60 * 60 * 1000; // a hold with no grant this long after it was made is given back (releaseStale)
+
+/**
+ * Takes the fee for the grant `grantId` from the account's AI credits before its approval goes to Hyperliquid, and
+ * records the hold: { id, usd, allowance_usd, topup_usd }, or null when there is no fee. `shownUsd` is the price the page
+ * showed the user: a different one (a page loaded before a change) is refused, and nothing is taken.
+ */
+async function hold(accountId, grantId, shownUsd) {
+  const fee = usd();
+  if (!(fee > 0)) return null;
+  if (Number(shownUsd) !== fee) {
+    throw new KeyFeeRefused(`Automatic trading now costs ${short(fee)} of Safety Pro AI credits for each approval (up to 30 days). Reload the page to see it before you approve.`, 409, 'fee_changed');
+  }
+  return db.tx(async c => {
+    // One at a time for this account, so two approvals can't both take the same balance.
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`hl_key_fee:${accountId}`]);
+    const have = await credits(accountId, c);
+    const err = refusal(have, fee);
+    if (err) throw err;
+    const fromAllowance = Math.min(fee, have.allowance_usd);
+    const fromTopup = Math.round((fee - fromAllowance) * 1e6) / 1e6;
+    const allowancePeriod = fromAllowance > 0 ? aiAllowance.period(have.pass).key : null;
+    if (fromAllowance > 0) await aiAllowance.charge(accountId, have.pass, fromAllowance, c);
+    if (fromTopup > 0) await aiTopups.use(accountId, fromTopup, `hl_agent_key:${grantId}`, 'Hyperliquid automatic trading: the approval\'s own agent key', c);
+    await c.query(
+      `INSERT INTO hl_key_fee_holds (id, account_id, usd, allowance_usd, allowance_period, topup_usd) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [grantId, accountId, fee, fromAllowance, allowancePeriod, fromTopup]);
+    return { id: grantId, usd: fee, allowance_usd: fromAllowance, topup_usd: fromTopup };
+  });
+}
+
+/** Keeps a hold with its grant, in the transaction that records the grant: { usd, allowance_usd, topup_usd }. */
+async function settle(c, held) {
+  if (!held) return null;
+  const { rows } = await c.query(`UPDATE hl_key_fee_holds SET status = 'paid', settled_at = now() WHERE id = $1 AND status = 'held' RETURNING id`, [held.id]);
+  // Given back meanwhile (a grant an hour late): the grant isn't recorded, and the user approves again.
+  if (!rows.length) throw new KeyFeeRefused('This approval took too long to record, and its fee was given back. Approve again.', 409, 'fee_returned');
+  return { usd: held.usd, allowance_usd: held.allowance_usd, topup_usd: held.topup_usd };
+}
+
+/** Gives back a hold whose approval or grant didn't go through. */
+async function release(grantId) {
+  await db.tx(async c => {
+    const { rows: [h] } = await c.query(`SELECT * FROM hl_key_fee_holds WHERE id = $1 AND status = 'held' FOR UPDATE`, [grantId]);
+    if (!h) return;
+    if (Number(h.allowance_usd) > 0) await aiAllowance.refund(h.account_id, h.allowance_period, Number(h.allowance_usd), c);
+    await c.query(`DELETE FROM ai_topups WHERE ref = $1 AND kind = 'use'`, [`hl_agent_key:${grantId}`]);
+    await c.query(`UPDATE hl_key_fee_holds SET status = 'returned', settled_at = now() WHERE id = $1`, [grantId]);
+  });
+}
+
+/** The trade service's pass: gives back holds left by a service that stopped between holding and recording a grant. */
+async function releaseStale() {
+  const { rows } = await db.query(
+    `SELECT h.id FROM hl_key_fee_holds h WHERE h.status = 'held' AND h.created_at < now() - make_interval(secs => $1)
+     AND NOT EXISTS (SELECT 1 FROM hl_auto_grants g WHERE g.id = h.id) LIMIT 50`, [HOLD_MS / 1000]);
+  for (const r of rows) {
+    await release(r.id);
+    logger.info('hyperliquid agent key fee given back: its approval was never recorded', { hold: r.id });
   }
 }
 
-/**
- * Charges the fee for a grant inside the transaction that records it: { usd, allowance_usd, topup_usd }, or null when
- * there is no fee. Refuses (and so rolls the grant back) when the credits no longer cover it.
- */
-async function charge(c, accountId, grantId) {
-  const fee = usd();
-  if (!(fee > 0)) return null;
-  // One charge at a time for this account's AI credits, so two approvals can't both spend the same balance.
-  await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`hl_key_fee:${accountId}`]);
-  const have = await credits(accountId, c);
-  if (!have.pass || have.total_usd < fee) await check(accountId, c);
-  const fromAllowance = Math.min(fee, have.allowance_usd);
-  const fromTopup = Math.round((fee - fromAllowance) * 1e6) / 1e6;
-  if (fromAllowance > 0) await aiAllowance.charge(accountId, have.pass, fromAllowance, c);
-  if (fromTopup > 0) await aiTopups.use(accountId, fromTopup, `hl_agent_key:${grantId}`, 'Hyperliquid automatic trading: the approval\'s own agent key', c);
-  return { usd: fee, allowance_usd: fromAllowance, topup_usd: fromTopup };
-}
-
-module.exports = { usd, terms, credits, check, charge, KeyFeeRefused, WHY };
+module.exports = { usd, terms, credits, check, hold, settle, release, releaseStale, KeyFeeRefused, WHY, HOLD_MS };

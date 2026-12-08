@@ -67,6 +67,14 @@ async function charge(accountId, pass, usd, c = db) {
   );
 }
 
+/** Gives back a charge() made in the period `key` that its run didn't keep (a fee held for something that didn't happen). */
+async function refund(accountId, key, usd, c = db) {
+  if (!(usd > 0)) return;
+  await c.query(
+    `UPDATE ai_allowance_usage SET used_usd = GREATEST(0, used_usd - $3), runs = GREATEST(0, runs - 1), updated_at = now()
+     WHERE account_id = $1 AND period = $2`, [accountId, key, usd]);
+}
+
 /** What's left now for the account's active Safety Pro pass, or null without one. */
 async function status(accountId) {
   const pass = await require('./passes').covering(accountId, 'token_report');
@@ -94,4 +102,4 @@ async function left(accountId, pass, c = db) {
   return Math.max(0, allowanceCents() / 100 - await usedUsd(accountId, period(pass).key, c));
 }
 
-module.exports = { meter, add, period, hasRoom, charge, left, status, PERIOD_DAYS };
+module.exports = { meter, add, period, hasRoom, charge, refund, left, status, PERIOD_DAYS };

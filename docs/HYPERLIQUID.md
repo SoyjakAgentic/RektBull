@@ -181,12 +181,15 @@ automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($30) of Safety Pro AI c
 allowance first, then a top-up. Only Hyperliquid has it, because only Hyperliquid has a key made per
 approval. It is:
 
-- checked before a key is made and before the approval goes to Hyperliquid: without an active Safety
-  Pro pass and enough AI credits, nothing is sent and nothing is charged (402, `no_ai_credits`);
-- charged once, in the transaction that records the grant, after Hyperliquid accepted the approval: an
-  approval Hyperliquid refuses is never charged. The grant records what it paid (`key_fee_usd`,
-  `key_fee_paid`; migration 081), and the top-up's share is an `ai_topups` use with ref
-  `hl_agent_key:<grant>`;
+- checked before a key is made, and held before the approval goes to Hyperliquid: taken from the credits in its own
+  transaction (`hl_key_fee_holds`), so an AI run can't spend the same credits while the approval is on its way. Without
+  an active Safety Pro pass and enough AI credits, nothing is sent and nothing is taken (402, `no_ai_credits`);
+- charged at the price the page showed: the page sends it with the approval, and a different one (a page loaded before
+  the price changed, or before the fee) is refused (409, `fee_changed`) before anything is sent or taken;
+- kept with the grant, in the transaction that records it, once Hyperliquid accepted the approval, and given back,
+  allowance and top-up, if Hyperliquid refuses it or the grant isn't recorded (and by the trade service's pass an hour
+  later, for a hold a service that stopped in between left behind). The grant records what it paid (`key_fee_usd`,
+  `key_fee_paid`; migration 081), and the top-up's share is an `ai_topups` use with ref `hl_agent_key:<grant>`;
 - charged again for each new approval (renewing, or changing the limits), since each has its own key;
 - not refunded if the approval ends early: the key was made and is kept for it.
 
@@ -629,9 +632,11 @@ the blocks refuse everyone.
   after 24 hours unapproved; grants on the old shared agent ended; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
   each approval charged $30 of Safety Pro AI credits (the allowance first, then
-  a top-up) once Hyperliquid accepts it, again for the next approval, and
-  nothing charged or sent without a pass and enough credits or when Hyperliquid
-  refuses it;
+  a top-up), held before it goes out so an AI run spending meanwhile can't undo
+  it, again for the next approval; nothing sent or taken without a pass and
+  enough credits or from a page showing another price; given back when
+  Hyperliquid refuses it, and by the trade service's pass for a hold never
+  recorded;
   a key with under a minute left not granted; and the daily audit-log check
   (each day once, a signature across midnight not flagged, run while automatic
   trading is off, failed days caught up, alerts sent again).
