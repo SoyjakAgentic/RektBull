@@ -189,6 +189,84 @@ test('close, take-profit, stop-loss and cancel: only for the wallet\'s own posit
   chainState.positions = [];
 });
 
+test('referral code: carried only for a trader with none, and only while GMX records it as RektBull\'s', async t => {
+  const env = require('../src/config/env');
+  const OWNER = '0x' + 'c0'.repeat(20);
+  const saved = { code: env.gmxReferralCode, owner: env.gmxReferralOwner };
+  t.after(() => Object.assign(env, { gmxReferralCode: saved.code, gmxReferralOwner: saved.owner }));
+  const r = chainState.referral;
+  chainState.usdc = 1000n * 10n ** 6n; chainState.allowance = 10n ** 12n; chainState.eth = 10n ** 17n;
+  const body = { market: ETH_MARKET, side: 'long', collateral: '20', leverage: 5, stop_loss: '1800' };
+  const codes = prep => prep.calls.flatMap(c => (c.to === C.ADDRESSES.exchangeRouter ? inner(c) : [])).filter(x => x.name === 'createOrder').map(x => x.args[0].referralCode);
+  const code32 = name => ethers.encodeBytes32String(name).toLowerCase();
+
+  // None set on the server: no code.
+  Object.assign(env, { gmxReferralCode: '', gmxReferralOwner: '' });
+  let prep = await orders.open(U, body);
+  assert.deepEqual(codes(prep), [ethers.ZeroHash, ethers.ZeroHash]);
+  assert.equal(prep.summary.referral, null);
+
+  // Registered to RektBull's owner, and the trader has none: every order carries it, with GMX's live tier stated.
+  Object.assign(env, { gmxReferralCode: 'rektbull', gmxReferralOwner: OWNER });
+  r.owners[code32('rektbull')] = OWNER;
+  prep = await orders.open(U, body);
+  assert.deepEqual(codes(prep), [code32('rektbull'), code32('rektbull')]);
+  assert.deepEqual([prep.summary.referral.applies, prep.summary.referral.discount_pct, prep.summary.referral.reward_pct], [true, 5, 5]);
+  chainState.positions = [position()];
+  const closing = await orders.close(U, { market: ETH_MARKET, side: 'long' });
+  assert.deepEqual(codes(closing), [code32('rektbull')]);
+  chainState.positions = [];
+
+  // The trader has a code of their own: GMX would keep it, and RektBull sends none.
+  r.traderCodes[U] = code32('theirs');
+  prep = await orders.open(U, body);
+  assert.deepEqual(codes(prep), [ethers.ZeroHash, ethers.ZeroHash]);
+  assert.equal(prep.summary.referral.applies, false);
+  delete r.traderCodes[U];
+
+  // A code GMX records as someone else's, or as no one's: never sent (its rewards wouldn't come to RektBull).
+  Object.assign(env, { gmxReferralCode: 'squatted' });
+  r.owners[code32('squatted')] = '0x' + 'dd'.repeat(20);
+  assert.deepEqual(codes(await orders.open(U, body)), [ethers.ZeroHash, ethers.ZeroHash]);
+  Object.assign(env, { gmxReferralCode: 'unregistered' });
+  assert.deepEqual(codes(await orders.open(U, body)), [ethers.ZeroHash, ethers.ZeroHash]);
+
+  // The page mentions the code only while GMX records it as RektBull's.
+  assert.equal(await orders.referralLive(), false, 'unregistered');
+  Object.assign(env, { gmxReferralCode: 'squatted' });
+  assert.equal(await orders.referralLive(), false, 'someone else\'s');
+  Object.assign(env, { gmxReferralCode: 'rektbull' });
+  assert.equal(await orders.referralLive(), true);
+
+  // A failed referral read never blocks an order, above all an exit: it's prepared with no code.
+  r.fail = true;
+  t.after(() => { r.fail = false; });
+  chainState.positions = [position()];
+  const exit = await orders.close(U, { market: ETH_MARKET, side: 'long' });
+  assert.deepEqual([codes(exit), exit.summary.referral], [[ethers.ZeroHash], null]);
+  const stop = await orders.protect(U, { market: ETH_MARKET, side: 'long', kind: 'stop_loss', price: '1800' });
+  assert.deepEqual([codes(stop), stop.summary.referral], [[ethers.ZeroHash], null]);
+  Object.assign(env, { gmxReferralCode: 'not_cached' });
+  assert.equal(await orders.referralLive(), false, 'a failed read');
+  r.fail = false;
+
+  // A slow referral read doesn't hold an exit (or the config) up: past the wait, the order goes without the code.
+  const waitWas = orders.REFERRAL_WAIT.ms;
+  t.after(() => { orders.REFERRAL_WAIT.ms = waitWas; r.delayMs = 0; });
+  Object.assign(env, { gmxReferralCode: 'slow_code' });
+  r.owners[code32('slow_code')] = OWNER;
+  orders.REFERRAL_WAIT.ms = 100; r.delayMs = 1000;
+  let started = Date.now();
+  const slowExit = await orders.close(U, { market: ETH_MARKET, side: 'long' });
+  assert.ok(Date.now() - started < 900, `the close waited ${Date.now() - started} ms`);
+  assert.deepEqual([codes(slowExit), slowExit.summary.referral], [[ethers.ZeroHash], null]);
+  started = Date.now();
+  assert.equal(await orders.referralLive(), false, 'a slow read');
+  assert.ok(Date.now() - started < 900);
+  r.delayMs = 0;
+  chainState.positions = [];
+});
+
 test('no receiver set: orders carry none, and say so', async () => {
   const env = require('../src/config/env');
   const was = env.gmxUiFeeReceiver;

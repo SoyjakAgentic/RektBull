@@ -253,6 +253,11 @@ const env = {
   gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
   gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 25,
   gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+  // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
+  // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
+  // own, and only while GMX records it as that address's; either unset, orders carry none.
+  gmxReferralCode: /^[A-Za-z0-9_]{1,20}$/.test(process.env.GMX_REFERRAL_CODE || '') ? process.env.GMX_REFERRAL_CODE : '',
+  gmxReferralOwner: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_REFERRAL_OWNER || '') ? process.env.GMX_REFERRAL_OWNER.toLowerCase() : '',
 
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',

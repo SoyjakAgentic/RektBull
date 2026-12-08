@@ -130,7 +130,7 @@
       if ($('o-tp').value.trim()) body.take_profit = $('o-tp').value.trim();
       if ($('o-sl').value.trim()) body.stop_loss = $('o-sl').value.trim();
       const prep = await send(body, 'order-msg');
-      say('order-msg', `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)}. GMX's keepers fill it within seconds (or cancel it, and the USDC comes back). ${prep.summary.fee.note}`, 'ok');
+      say('order-msg', `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)}. GMX's keepers fill it within seconds (or cancel it, and the USDC comes back). ${prep.summary.fee.note}${prep.summary.referral ? ' ' + prep.summary.referral.note : ''}`, 'ok');
       reloadSoon();
     } catch (err) { say('order-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }
@@ -138,19 +138,21 @@
 
   /* ── start ── */
 
-  (async () => {
+  // The account waits for the config to settle (however long it takes), not a fixed time.
+  const configReady = (async () => {
     try {
       st.config = await api('GET', '/v1/gmx/config');
       $('gmx-link').href = st.config.app_url;
       $('o-lev').max = String(st.config.max_leverage);
-      $('fee-note').textContent = st.config.fee.note;
+      $('fee-note').textContent = st.config.fee.note + (st.config.referral?.note ? ' ' + st.config.referral.note : '');
       if (!st.config.enabled) { $('off').hidden = false; $('off').textContent = 'GMX perps aren\'t switched on on this server yet.'; return; }
       if (st.config.region.blocked) { $('region-msg').hidden = false; $('region-msg').textContent = st.config.region.message; }
-      await loadMarkets();
     } catch (err) { say('markets-msg', err.message, 'bad'); }
   })();
+  // The market list loads on its own: the account (and its close controls) never waits for it.
+  configReady.then(() => (st.config?.enabled ? loadMarkets() : null)).catch(err => say('markets-msg', err.message, 'bad'));
   RB.onSignedIn(async () => {
-    for (let i = 0; i < 50 && !st.config; i++) await RB.sleep(100);
+    await configReady;
     if (!st.config?.enabled || !RB.signedIn()) return;
     const me = await api('GET', '/v1/me').catch(() => null);
     st.wallet = me?.account?.wallet ? me.account.wallet.toLowerCase() : null;
