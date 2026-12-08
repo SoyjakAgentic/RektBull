@@ -503,7 +503,7 @@ async function execute(row) {
       results.push(...await send(action));
       inFlight = false;
       const closed = results.filter(x => x.filled && !x.exit).reduce((a, x) => a + Number(x.size), 0);
-      if (exits.length && closed >= Number(sz) * (1 - 1e-9)) warning = await cancelExits(exits, m.asset, intent, g.wallet, results);
+      if (exits.length && closed >= Number(sz) * (1 - 1e-9)) warning = await cancelExits(exits, m.asset, intent, g, signer, results);
     } else {
       const refusal = markets.autoRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.coin} is no longer deep enough for automatic trading (${refusal}).`);
@@ -596,9 +596,9 @@ async function execute(row) {
  * close, not before, so a close that doesn't go through leaves the copy still protected. Returns a warning for the
  * user when one couldn't be cancelled (null when all were).
  */
-async function cancelExits(oids, asset, intent, wallet, results) {
+async function cancelExits(oids, asset, intent, g, signer, results) {
   try {
-    const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, wallet));
+    const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, g, signer));
     const statuses = answer?.status === 'ok' ? answer.response?.data?.statuses || [] : [];
     // "already canceled, or filled": Hyperliquid may have cancelled it itself when the position closed.
     const left = oids.filter((o, i) => statuses[i] !== 'success' && !/already canceled/i.test(statuses[i]?.error || ''));
