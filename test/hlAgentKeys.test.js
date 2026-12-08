@@ -381,4 +381,21 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   out = await audit.tick({ now: new Date(now.getTime() + 2 * DAY) }); // two days later: the backlog first
   assert.deepEqual(out.map(r => r.day), [4, 3, 2, 1, 0, -1, -2].map(n => day(n).toISOString().slice(0, 10)).slice(1));
   assert.ok((await runs()).every(r => !r.error));
+
+  // A request logged but never signed (its run stopped first) is no credit for a signature KMS makes days later.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x04', 'hl:x:order', $2)`, [agent, new Date(day(3).getTime() + 7200000)]);
+  kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(0).getTime() + 3 * 3600000))]);
+  out = await audit.tick({ now });
+  assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [day(0).toISOString().slice(0, 10)], 'the later signature is found');
+  kmsLog = kmsLog.slice(0, 3);
+
+  // A day an older worker recorded without per-key counts is checked again, so its signatures count in later days.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM key_signatures WHERE digest = $1', ['0x04']);
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 3, 3)`, [day(2)]); // its three signatures, two that afternoon and one at 23:59
+  out = await audit.tick({ now });
+  assert.ok(out.map(r => r.day).includes(day(2).toISOString().slice(0, 10)), 'checked again');
+  assert.deepEqual((await s.db.query('SELECT kms_by_key FROM kms_audit_runs WHERE day = $1', [day(2)])).rows[0].kms_by_key, { [k.key_version]: 3 });
+  assert.ok(out.every(r => !r.unmatched.length));
 });
