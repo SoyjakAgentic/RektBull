@@ -23,7 +23,7 @@ const SLACK_MS = 5 * 60 * 1000; // a signature logged just before midnight may b
 // A day this check has finished: no error, and its per-key counts recorded (a row an older worker wrote, without them,
 // even after migration 080, is checked again).
 const CHECKED = `error IS NULL AND (kms_count = 0 OR kms_by_key <> '{}'::jsonb)`;
-const MAX_PAGES = 50; // 50,000 signatures a day: past that, the check says it couldn't finish
+const MAX_PAGES = 50; // 50,000 log entries a day: past that, the day is reported as unmatched (check())
 const DAY_MS = 86400000;
 
 let transport = null;
@@ -69,7 +69,10 @@ async function kmsEntries(ring, from, to, { log, methods }) {
     pageToken = data?.nextPageToken;
     if (!pageToken) return counts;
   }
-  throw new Error(`more than ${MAX_PAGES * 1000} signatures in a day: the count didn't finish`);
+  // More than this check reads in a day: what it read is kept, and the day is reported as unmatched (check()), so one
+  // such day doesn't hold up the days after it.
+  counts.truncated = true;
+  return counts;
 }
 
 /** The UTC day before `now`, checked once it has ended (with SLACK_MS for the last signatures to be logged). */
@@ -129,6 +132,12 @@ async function check({ day, from, to }) {
     if (!byVersion.has(version)) unmatched.push({ key_version: version, kms: n, logged: 0, why: 'a key on the ring RektBull has no record of' });
   }
   for (const [resource, n] of imports) unmatched.push({ key_version: resource, kms: n, logged: 0, why: 'a key import on the ring, which no one is allowed' });
+  for (const [what, m] of [['signatures', kms], ['import entries', imports]]) {
+    if (m.truncated) {
+      unmatched.push({ key_version: ring, kms: [...m.values()].reduce((a, n) => a + n, 0), logged: 0,
+        why: `more than ${MAX_PAGES * 1000} ${what} on the ring that day, more than this check reads: the rest weren't counted` });
+    }
+  }
   const loggedCount = [...loggedBy.values()].reduce((a, r) => a + r.that_day, 0);
   return { day, kms_count: kmsCount, logged_count: loggedCount, kms_by_key: Object.fromEntries(kms), unmatched };
 }
@@ -136,15 +145,18 @@ async function check({ day, from, to }) {
 const BACKLOG_PER_PASS = 7; // days checked in one pass, oldest first
 
 /**
- * The days still to check, oldest first: from the day the first agent key was asked for to yesterday (once it has
- * ended), any without a check that ran. A day that couldn't be checked stays here until it is: the later days wait for
+ * The days still to check, oldest first: from the day the first agent key was asked for (or the first day checked, or
+ * yesterday, whichever is earliest) to yesterday (once it has ended), any without a check that ran. A day that couldn't be checked stays here until it is: the later days wait for
  * it, since each day's count starts from the days before.
  */
 async function dueDays(now) {
   const last = dayBefore(now);
   if (now.getTime() < last.to.getTime() + SLACK_MS) last.from = new Date(last.from.getTime() - DAY_MS); // yesterday isn't over yet
-  const { rows: [first] } = await db.query('SELECT min(created_at) AS at FROM hl_agent_keys');
-  if (!first?.at) return [];
+  // From the first agent key, or the first day already checked, whichever is earlier; with neither yet, from yesterday:
+  // a stray key or an import on the ring is found before any agent key is made.
+  const { rows: [first] } = await db.query(
+    `SELECT LEAST((SELECT min(created_at) FROM hl_agent_keys), (SELECT min(day)::timestamp AT TIME ZONE 'UTC' FROM kms_audit_runs), $1::timestamptz) AS at`,
+    [last.from]);
   const { rows } = await db.query(
     `SELECT to_char(d, 'YYYY-MM-DD') AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'UTC')::date, $2::date, interval '1 day') d
      WHERE NOT EXISTS (SELECT 1 FROM kms_audit_runs r WHERE r.day = d::date AND ${CHECKED}) ORDER BY d LIMIT $3`,

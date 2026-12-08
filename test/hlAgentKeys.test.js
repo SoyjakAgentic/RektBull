@@ -413,3 +413,39 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.deepEqual((await s.db.query('SELECT kms_by_key FROM kms_audit_runs WHERE day = $1', [day(2)])).rows[0].kms_by_key, { [k.key_version]: 3 });
   assert.ok(out.every(r => !r.unmatched.length));
 });
+
+test('the daily check runs before any agent key is made, and a day too big to count doesn\'t hold up the rest', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
+  const now = new Date();
+  const d1 = audit.dayBefore(now);
+  const day = n => new Date(d1.from.getTime() - n * DAY);
+  const iso = n => day(n).toISOString().slice(0, 10);
+  const stray = `${RING}/cryptoKeys/stray/cryptoKeyVersions/1`;
+  let pages = {}; // day → how many pages of one signature KMS's log answers with
+  audit.setTransportForTests(async req => {
+    if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
+    const from = /timestamp>="([^"]+)"/.exec(req.data.filter)[1].slice(0, 10);
+    if (!/data_access/.test(req.data.filter) || !pages[from]) return { entries: [] };
+    const page = Number(req.data.pageToken || 0);
+    return { entries: [{ protoPayload: { resourceName: stray } }], ...(page + 1 < pages[from] ? { nextPageToken: String(page + 1) } : {}) };
+  });
+  t.after(() => audit.setTransportForTests(null));
+
+  // No agent key yet: yesterday is checked, and a key on the ring RektBull doesn't know is found.
+  pages = { [iso(0)]: 1 };
+  let out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.day), [iso(0)]);
+  assert.match(out[0].unmatched[0].why, /no record of/);
+
+  // Checked from the first day already checked: the day before yesterday's log can't be counted to the end (more
+  // pages than the check reads). It's reported as unmatched, and the days after it are still checked.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
+  pages = { [iso(1)]: 60 };
+  out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.day), [iso(1), iso(0)]);
+  assert.ok(out.every(r => !r.error));
+  assert.ok(out[0].unmatched.some(u => /more than 50000 signatures on the ring that day/.test(u.why)));
+  assert.deepEqual((await s.db.query(`SELECT detail FROM monitor_alerts WHERE kind = 'kms_audit'`)).rows.map(r => r.detail.reasons[0].text.slice(3, 13)), [iso(1)]);
+});
