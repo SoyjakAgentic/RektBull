@@ -72,31 +72,37 @@ one exception to CLAUDE.md's rule that session-key limits are enforced
 onchain. The owner approved it, because Hyperliquid has no onchain spend
 limits for agents.
 
-- **The key.** RektBull's agent key ("rektbull-auto") lives in Google Cloud
-  KMS (`KMS_HL_AGENT_KEY_VERSION`, secp256k1). Only the trade service's
-  account can use it. Users approve its public address, `HL_AGENT_ADDRESS`.
-  Every signature is logged first (`key_signatures`), so KMS's audit log can be
-  matched to orders. `DEV_HL_AGENT_KEY`, a throwaway key, is accepted only on
-  the testnet and never in production.
-- **Granting** (`POST /v1/hyperliquid/auto/grant`). The user's wallet signs
-  `approveAgent` for RektBull's agent under the name "rektbull-auto" with an
-  expiry. RektBull checks the signature is the signed-in wallet's, sends it to
-  Hyperliquid, and records the limits (`hl_auto_grants`). The plain relay
-  refuses to approve RektBull's agent, so a grant always has its limits.
+- **The key: one per grant** (see "The agent keys" below). Each grant approves
+  an agent key RektBull made for that account alone, in Google Cloud KMS, on
+  the key ring `KMS_HL_AGENT_KEY_RING`. Only the trade service's account can
+  use it. Every signature is logged first (`key_signatures`) and matched daily
+  against KMS's audit log.
+- **Granting** (`POST /v1/hyperliquid/auto/agent-key`, then
+  `POST /v1/hyperliquid/auto/grant`). The page asks for the account's key and
+  waits the few seconds KMS takes to make it. The user's wallet then signs
+  `approveAgent` for that key's address under the name "rektbull-auto" with an
+  expiry. RektBull checks the address is this account's open key and the
+  signature is the signed-in wallet's, sends it to Hyperliquid, and records the
+  limits (`hl_auto_grants`) with the key. The plain relay refuses to approve any
+  of RektBull's keys, or any agent named "rektbull-auto", so a grant always has
+  its limits. A new grant cancels what the old one queued.
 - **Orders** (`POST /v1/hyperliquid/auto/intents`) are queued and sent by the
   trade service (`src/hyperliquid/auto.js`). Just before signing, every check
   runs again against the market as it is then. Each signed action also passes
   `relay.check`, so automatic orders follow the same rules as the page. An
   order that waited over 2 minutes is refused rather than sent at a price
   nobody saw.
-- **RektBull's agent must still be on the account's own list.** An agent's
-  order names no account: Hyperliquid trades it on whichever account approved
-  the agent. So before signing anything for an account, the trade service reads
-  that account's approved agents from Hyperliquid (`extraAgents`, never cached).
-  If RektBull's agent isn't there, or its approval has expired, nothing is
-  signed: the grant ends, its queued orders are cancelled, and the user is told
-  to approve again. If the list can't be read, nothing is sent, and the grant
-  stays.
+- **Hyperliquid must name this account as the one the key trades for.** An
+  agent's order names no account: Hyperliquid trades it on the account that
+  approved the agent. So before signing anything for an account, the trade
+  service reads that account's approved agents (`extraAgents`, never cached)
+  and the key's role (`userRole`, which names the one account an agent trades
+  for). The role weighs 60 (three ordinary reads), so an answer that matches is
+  reused for 10 minutes; any other answer is read again at once. If the grant's
+  key isn't on the list, its approval has expired, or its role names another
+  account or none, nothing is signed: the grant ends, its queued orders are
+  cancelled, its key is disabled, and the user is told to approve again. If
+  either can't be read, nothing is sent, and the grant stays.
 - **The 24-hour limit holds under concurrency.** Queueing checks the limit and
   writes the order under a lock per account (advisory lock 727045), so copy
   trading, Telegram and the API can't each pass the check at once. Just before
@@ -130,6 +136,54 @@ limits for agents.
 badly within Hyperliquid's rules: it could not withdraw or transfer. That's why
 the key stays in KMS behind the trade service's account, and why the most a
 user can lose is what they keep in that Hyperliquid account.
+
+## The agent keys
+
+Hyperliquid trades an agent's orders on the one account that approved it, so
+each grant has its own agent address: a key RektBull makes for it in Google
+Cloud KMS (`src/hyperliquid/agentKeys.js`, migration 079). Hyperliquid also
+"strongly suggests" never reusing an agent address, because signed actions can
+be replayed once an old agent's nonces are pruned. Every automatic action also
+carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
+
+| Rule | Where it holds |
+| --- | --- |
+| Keys are made only on the key ring `KMS_HL_AGENT_KEY_RING` (say `hl-agents`), as HSM keys (`EC_SIGN_SECP256K1_SHA256`, which KMS offers only in an HSM), generated in KMS | KMS; the trade service refuses a version KMS shows as imported, or as anything but an enabled HSM secp256k1 key |
+| Only the trade service's account has any role on the ring (create, sign, disable); the API and the worker have none | IAM (docs/DEPLOY.md) |
+| No key is ever imported | IAM: no one is given the right to import (`cloudkms.importJobs.create`); the check above refuses a version KMS shows as imported; the daily check alerts on any import on the ring. Google has no org policy that blocks import itself; the org policies that exist hold keys to HSM, destruction to disabled keys, and the destroy wait to at least 30 days |
+| Only a signed-in account with at least $10 on Hyperliquid gets a key | The API (`POST /v1/hyperliquid/auto/agent-key`) |
+| An unapproved key is offered again for 24 hours, not remade; at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account |
+| A key belongs to one account for good and to one grant: never offered to another account, never approved twice | The database (one address, one grant), checked when granting and before every send |
+| Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service (`extraAgents`, `userRole`) |
+| A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above), or after 24 hours unapproved | The trade service (`retire`), on its next pass; a disable that fails is retried |
+| Keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
+| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log; a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role |
+
+**What it costs.** An active HSM key version costs about $2.50 a month (about
+$1.00 past 2,000 in an account), billed by the hour, and $0.03 per 10,000
+signatures. Google's documentation says only that *destroyed* versions aren't
+billed, so count a key as billed until it's destroyed: up to about 31 days in
+use, then until the owner schedules its destruction, then KMS's 30-day wait.
+That's roughly $2.50 a month per account trading automatically, plus about
+$2.50 per grant for the wait. Run the clean-up weekly:
+
+```bash
+node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents        # what it would destroy
+node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents --yes  # schedule it
+```
+
+It runs with the owner's own credentials and schedules destruction of every
+agent key whose version is disabled, or still enabled more than 32 days after
+it was made (a grant lasts at most 30 days, after at most a day unapproved).
+
+**If a key may be misused.** An agent key can only trade the one account that
+approved it: never withdraw or transfer. To stop all automatic signing at once,
+remove the trade service's role on the `hl-agents` ring; to stop one account,
+disable its key version in KMS (its next order fails, and the grant ends).
+
+**Grants from before per-grant keys** (approved for the old shared agent,
+`HL_AGENT_ADDRESS`): ended on the trade service's first pass, their queued
+orders cancelled. Users approve their own key on the Perps page.
 
 ## From Telegram
 
@@ -505,7 +559,8 @@ the blocks refuse everyone.
 | `HL_AUTO_FEE_TENTHS_BPS` | The fee to open a trade RektBull decides (the AI's, copy trading's): 50 = 0.05% |
 | `HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS` | The fee to close a trade RektBull decided, at a profit: 100 = 0.10% (nothing at a loss) |
 | `HL_AUTO_ENABLED` | Automatic trading |
-| `HL_AGENT_ADDRESS`, `KMS_HL_AGENT_KEY_VERSION` | RektBull's agent: public address, and its KMS key (trade service only) |
+| `KMS_HL_AGENT_KEY_RING` | The key ring the agent keys are made on, one per grant (trade service; the worker reads its audit log) |
+| `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
 | `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | How deep a market must be for automatic opens ($5M each) |
 | `HL_WEIGHT_PER_MINUTE` | RektBull's share of Hyperliquid's 1,200 request weight a minute per IP |
@@ -515,10 +570,9 @@ the blocks refuse everyone.
 
 ## Before switching automatic trading on
 
-1. Create the KMS key (HSM, `EC_SIGN_SECP256K1_SHA256`) and grant
-   `roles/cloudkms.signer` to the trade service's account only. Set
-   `KMS_HL_AGENT_KEY_VERSION` on the trade service, and the key's address as
-   `HL_AGENT_ADDRESS` on every service.
+1. Create the `hl-agents` key ring, its roles, the import-blocking org policy
+   and the audit logs (docs/DEPLOY.md, "Hyperliquid agent keys"). Set
+   `KMS_HL_AGENT_KEY_RING` on the trade service, the API and the worker.
 2. Try it end to end on Hyperliquid's testnet first (`HL_NETWORK=testnet`).
 3. Fund the builder address with at least 100 USDC on Hyperliquid, so it can
    collect fees.
@@ -546,6 +600,15 @@ the blocks refuse everyone.
   read-back that signs no cancel once the user stopped automatic trading or
   while RektBull has paused it; and
   stopping a follow cancels its queued opens.
+- `test/hlAgentKeys.test.js` (one agent key per grant, against Postgres and a
+  stand-in KMS that signs with real secp256k1 keys in DER, as KMS does): who
+  may ask for a key, the per-account and overall caps, and one key offered at a
+  time; keys made as HSM keys, a pending one read later, an imported or
+  software one refused and disabled; a key bound to one account and one grant;
+  nothing signed unless Hyperliquid's `userRole` names the account (and the
+  grant kept when it can't be read); keys disabled when their grant ends or
+  after 24 hours unapproved; grants on the old shared agent ended; and the
+  daily audit-log check, its alerts and its retry.
 - `test/hlCopy.test.js`: following (the grant, the fee approval, the
   settings), a trader's results, copying opens and closes with their fees, a
   failed read never taken as a close, the price limit, the follower's own

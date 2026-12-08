@@ -68,9 +68,12 @@
   Never to any address RektBull controls. RektBull's own keys live in Google Cloud KMS, used only by the
   trade service.
   **The one exception, approved by the owner: Hyperliquid perps** (docs/HYPERLIQUID.md). Hyperliquid
-  has no onchain spend limits for agents, so the permission is the user's `approveAgent` of RektBull's
-  agent wallet ("rektbull-auto", KMS key, at most 30 days, revocable). Hyperliquid enforces that it can
-  trade and never withdraw or transfer. The user's per-trade, 24-hour, leverage and market limits are
+  has no onchain spend limits for agents, so the permission is the user's `approveAgent` of an agent wallet
+  RektBull made for that grant alone ("rektbull-auto", at most 30 days, revocable): one KMS key per grant
+  (docs/HYPERLIQUID.md, "The agent keys"), made by the trade service on its own key ring (`KMS_HL_AGENT_KEY_RING`),
+  never imported, bound to that one account, disabled when the grant ends, and destroyed only by the owner; nothing is
+  signed unless Hyperliquid shows that account approving it and names it as the account the key trades for. Hyperliquid
+  enforces that it can trade and never withdraw or transfer. The user's per-trade, 24-hour, leverage and market limits are
   enforced by the trade service (`src/hyperliquid/auto.js`), **not onchain**, and the page must say so,
   and that the most a user can lose is the margin in their Hyperliquid account. Every automatic order
   is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, deep markets

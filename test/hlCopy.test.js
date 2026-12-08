@@ -10,10 +10,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
+let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address,
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -33,7 +34,7 @@ async function approval(action, signer = user) {
   const t = H.userTypedData(action);
   return { action, nonce: action.nonce, signature: H.wireSignature(await signer.signTypedData(t.domain, t.types, t.message)) };
 }
-const grantApproval = () => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agentKey.address, name: auto.AGENT_NAME, validUntilMs: Date.now() + 30 * DAY, nonce: Date.now() }));
+const grantApproval = () => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agent, name: auto.AGENT_NAME, validUntilMs: Date.now() + 30 * DAY, nonce: Date.now() }));
 const LIMITS = { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null };
 /** A position as Hyperliquid's clearinghouseState gives it. */
 const pos = (coin, szi, entryPx, lev = 3, pnl = '0') => ({ type: 'oneWay', position: { coin, szi: String(szi), entryPx: String(entryPx), positionValue: String(Math.abs(szi * entryPx)), unrealizedPnl: pnl, liquidationPx: null, marginUsed: '1', leverage: { type: 'isolated', value: lev }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } });
@@ -76,10 +77,10 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
     if (body.type === 'portfolio') return [['perpMonth', { accountValueHistory: [[1, '20000'], [2, '25000']], pnlHistory: [[1, '0.0'], [2, '4200.5']], vlm: '900000' }], ['perpAllTime', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '-310']], vlm: '5000000' }]];
-    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }], maxBuilderFee: builderApproved }[body.type];
+    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
   });
-  auto.setSignerForTests(agentKey);
-  t.after(() => auto.setSignerForTests(null));
+  require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
+  t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
   const FOLLOW = { leader, trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 };
   const trades = async () => (await call('GET', '/v1/hyperliquid/copy')).body.trades;
 
@@ -98,6 +99,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
 
   // Copy trading runs on automatic trading: a grant first, then RektBull's fees on decided trades approved.
   assert.equal((await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW)).body.error, 'no_grant');
+  agent = await agentKeyFor(acct);
   assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS })).status, 201);
   const unpaid = await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW);
   assert.equal(unpaid.status, 409); assert.equal(unpaid.body.error, 'fee_not_approved');

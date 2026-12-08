@@ -12,10 +12,11 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 const BOT = '123456:TEST-bot-token';
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, grantRow, RING } = require('./helpers/fakeKms');
+let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  TELEGRAM_BOT_TOKEN: BOT, HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address,
+  TELEGRAM_BOT_TOKEN: BOT, HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -62,7 +63,8 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
   const positions = [{ type: 'oneWay', position: { coin: 'BTC', szi: '0.001', entryPx: '65000', positionValue: '65', unrealizedPnl: '1', liquidationPx: null, marginUsed: '33', leverage: { type: 'isolated', value: 2 }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } }];
   hl._reset();
   hl.setTransport(async (p, body) => (p === '/exchange' ? { status: 'ok', response: { type: 'default' } } : {
-    metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
+    metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
+    userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '33', totalNtlPos: '65' }, withdrawable: '900', assetPositions: positions, time: Date.now() },
   }[body.type]));
 
@@ -111,9 +113,9 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
   // Opening needs "Trade from Telegram", switched on from the site; then automatic trading's own checks.
   const LONG = { coin: 'BTC', side: 'long', size_usd: 50, leverage: 2, stop_loss_pct: 5 };
   assert.equal((await call('POST', '/v1/tg/perps/open', LONG, tok)).body.error, 'telegram_trading_off');
-  await db.query(
-    `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country)
-     VALUES (gen_random_uuid(), $1, $2, $3, now() + interval '20 days', 200, 500, 5, NULL, NULL)`, [acct.id, wallet, require('../src/config/env').hlAgentAddress]);
+  require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
+  t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
+  agent = (await grantRow(db, { id: acct.id, wallet })).address;
   await require('../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
   const opened = await call('POST', '/v1/tg/perps/open', LONG, tok);
   assert.equal(opened.status, 201, JSON.stringify(opened.body));

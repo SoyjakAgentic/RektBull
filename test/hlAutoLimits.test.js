@@ -14,11 +14,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
 Object.assign(process.env, {
   HL_WEIGHT_PER_MINUTE: '100000', // many reads in a few seconds: Hyperliquid's own limit isn't what's tested here
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_COPY_ENABLED: 'true',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_COPY_ENABLED: 'true',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -26,6 +26,7 @@ const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');
 const copy = require('../src/hyperliquid/copy');
+const agentKeys = require('../src/hyperliquid/agentKeys');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 const DAY = 86400000;
@@ -61,12 +62,15 @@ async function setup(t) {
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
     return {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
-      extraAgents: s.agentListed ? [{ name: auto.AGENT_NAME, address: agentKey.address.toLowerCase(), validUntil: Date.now() + DAY }] : [],
+      extraAgents: s.agentListed ? [{ name: auto.AGENT_NAME, address: s.agent, validUntil: Date.now() + DAY }] : [],
+      userRole: s.agentListed && body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
   });
-  auto.setSignerForTests(agentKey);
-  t.after(() => auto.setSignerForTests(null));
-  const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agentKey.address, name: auto.AGENT_NAME, validUntilMs: Date.now() + 20 * DAY, nonce: Date.now() });
+  s.kms = fakeKms();
+  agentKeys.setClientForTests(s.kms);
+  t.after(() => agentKeys.setClientForTests(null));
+  s.agent = await agentKeyFor(acct); // the account's own agent key, made in (a stand-in for) KMS
+  const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: s.agent, name: auto.AGENT_NAME, validUntilMs: Date.now() + 20 * DAY, nonce: Date.now() });
   const td = H.userTypedData(action);
   s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, limits: LIMITS });
   return s;
@@ -167,7 +171,7 @@ test('nothing is signed for an account whose own agents don\'t include RektBull\
   const s = await setup(t);
   const a = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
   const b = await auto.queue(s.acct, { coin: 'ETH', side: 'long', size_usd: 100, leverage: 2 });
-  s.agentListed = false; // another account approved RektBull's agent since, or the user replaced it on Hyperliquid
+  s.agentListed = false; // the user replaced it on Hyperliquid, or it was pruned
   const n = s.sent.length; // the user's approveAgent, relayed when granting
   await auto.tick();
   assert.equal(s.sent.length, n, 'nothing signed or sent');
@@ -178,6 +182,9 @@ test('nothing is signed for an account whose own agents don\'t include RektBull\
   const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [s.grant.id]);
   assert.equal(g.status, 'revoked');
   await assert.rejects(auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 }), err => err.code === 'no_grant');
+  // The next pass disables the ended grant's key in KMS: it can sign nothing again.
+  await auto.tick();
+  assert.equal(s.kms.stateOf(s.agent), 'DISABLED');
 });
 
 test('a copy\'s close closes only what the copy filled; stopping a follow cancels its queued opens', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

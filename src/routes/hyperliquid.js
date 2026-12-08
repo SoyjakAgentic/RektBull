@@ -16,6 +16,7 @@ const relay = require('../hyperliquid/relay');
 const H = require('../../public/hl-core.js');
 const regions = require('../compliance/regions');
 const auto = require('../hyperliquid/auto');
+const agentKeys = require('../hyperliquid/agentKeys');
 const protect = require('../hyperliquid/protect');
 const entries = require('../hyperliquid/entries');
 const copy = require('../hyperliquid/copy');
@@ -29,7 +30,7 @@ const APPS = { mainnet: 'https://app.hyperliquid.xyz', testnet: 'https://app.hyp
 
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked || err instanceof auto.AutoRefused || err instanceof entries.EntryRefused || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
+    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked || err instanceof auto.AutoRefused || err instanceof agentKeys.KeyRefused || err instanceof entries.EntryRefused || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
     if (err.isHyperliquid || err.isProviderLimit) return res.status(err.status || 503).json({ error: 'hyperliquid_unavailable', message: err.isProviderLimit ? `Hyperliquid couldn't be reached: ${err.message}.` : err.message });
     throw err;
   }
@@ -124,10 +125,10 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
     wallet: req.account.wallet,
     proposal,
     hip3: namesHip3 ? await markets.hip3Dexes() : new Map(),
-    before: checked => {
-      // RektBull's own agent is approved only through /auto/grant, so its limits are always recorded with it.
+    before: async checked => {
+      // RektBull's own agents are approved only through /auto/grant, so their limits are always recorded with them.
       const a = checked.payload.action;
-      if (a.type === 'approveAgent' && (a.agentAddress.toLowerCase() === env.hlAgentAddress || a.agentName.startsWith(auto.AGENT_NAME))) {
+      if (a.type === 'approveAgent' && (a.agentName.startsWith(auto.AGENT_NAME) || await agentKeys.isOurs(a.agentAddress))) {
         throw new relay.RelayRefused('RektBull\'s automatic-trading agent is approved from the Automatic trading section, with your limits.', 422, 'use_auto_grant');
       }
       if (regionMatters(checked)) {
@@ -189,6 +190,19 @@ router.get('/v1/hyperliquid/auto', requireEvmWallet, refusal(async (req, res) =>
 router.post('/v1/hyperliquid/auto/grant', requireEvmWallet, require('../admin/services').gate('perps'), refusal(async (req, res) => {
   res.status(201).json(await auto.grant(req.account, req.body, { before: () => regions.refuseAutoIfBlocked(req, 'hyperliquid'), place: regions.placeOf(req) }));
 }));
+
+// The agent key the next approval names: this account's own, made in KMS by the trade service (hyperliquid/agentKeys.js).
+// Only for an account with money on Hyperliquid; an unapproved key is offered again for 24 hours.
+router.post('/v1/hyperliquid/auto/agent-key', requireEvmWallet, require('../admin/services').gate('perps'), refusal(async (req, res) => {
+  const off = auto.whyOff();
+  if (off) throw new auto.AutoRefused(off, 503, 'not_enabled');
+  if (await require('../admin/stops').isStopped('auto_trading')) throw new auto.AutoRefused('Automatic trading is paused by RektBull for now.', 503, 'stopped');
+  regions.refuseAutoIfBlocked(req, 'hyperliquid');
+  const acct = await markets.account(req.account.wallet, { ms: 0 });
+  if (acct.positions_error) throw new auto.AutoRefused(`Your Hyperliquid account couldn't be read (${acct.positions_error}). Try again in a moment.`, 503, 'hyperliquid_unreadable');
+  res.status(201).json(await agentKeys.prepare(req.account, { fundsUsd: acct.account_value_usd }));
+}));
+router.get('/v1/hyperliquid/auto/agent-key', requireEvmWallet, refusal(async (req, res) => res.json({ key: await agentKeys.current(req.account) })));
 
 router.post('/v1/hyperliquid/auto/revoke', requireEvmWallet, refusal(async (req, res) => res.json(await auto.revoke(req.account, req.body || {}))));
 

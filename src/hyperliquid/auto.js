@@ -1,11 +1,12 @@
 /**
  * Automatic trading on Hyperliquid perps (docs/HYPERLIQUID.md).
  *
- * The permission: the user's own wallet approves RektBull's agent wallet
- * (approveAgent, name "rektbull-auto", for at most 30 days). Hyperliquid
- * enforces that an agent can place and cancel orders and change leverage for
- * the account, and can never withdraw or transfer anything. Its key is in
- * Google Cloud KMS (KMS_HL_AGENT_KEY_VERSION) and only the trade service uses it.
+ * The permission: the user's own wallet approves an agent wallet RektBull made
+ * for this one grant (approveAgent, name "rektbull-auto", for at most 30 days).
+ * Hyperliquid enforces that an agent can place and cancel orders and change
+ * leverage for the account, and can never withdraw or transfer anything. Its
+ * key is made in Google Cloud KMS by the trade service, the only service that
+ * uses it, and is disabled once the grant ends (agentKeys.js).
  *
  * The user's limits (per trade, per 24 hours, leverage, markets) are enforced
  * HERE, by RektBull's trade service, not onchain: Hyperliquid has no such
@@ -21,16 +22,16 @@
  *   - isolated margin, at most HL_AUTO_MAX_LEVERAGE (and the user's own cap);
  *   - the same relay rules as the page (relay.check): no transfer or
  *     withdrawal is ever signed, and the fee is RektBull's builder code only.
- * These hold for code that goes through this file. Someone who stole the KMS
- * key itself could still trade badly within Hyperliquid's rules, which is why
- * the key is in KMS, usable only by the trade service's account, and every
- * signature is logged first (key_signatures) to match KMS's audit log.
+ * These hold for code that goes through this file. Someone who could sign with
+ * a grant's KMS key itself could still trade that one account badly within
+ * Hyperliquid's rules, which is why the keys are in KMS, usable only by the
+ * trade service's account, and every signature is logged first
+ * (key_signatures) and matched daily against KMS's audit log (agentKeyAudit.js).
  *
- * One trade service sends at a time (a Postgres advisory lock), so the agent's
+ * One trade service sends at a time (a Postgres advisory lock), so an agent's
  * nonces never collide.
  */
 const crypto = require('crypto');
-const { ethers } = require('ethers');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
@@ -40,7 +41,7 @@ const hl = require('../providers/hyperliquid');
 const markets = require('./markets');
 const relay = require('./relay');
 const H = require('../../public/hl-core.js');
-const { KmsSigner } = require('../trade/kmsSigner');
+const keys = require('./agentKeys');
 const { logSignature } = require('../trade/signers');
 
 const AGENT_NAME = 'rektbull-auto';
@@ -50,6 +51,7 @@ const MIN_ORDER_USD = 10; // Hyperliquid's smallest order
 const STALE_MS = 2 * 60 * 1000; // a queued order older than this is refused, not sent at a price nobody saw
 const LOCK_ID = 727033; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727045; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
+const ROLE_TTL_S = 600; // how long Hyperliquid's word that an agent trades for this account is reused
 const RECONCILE_AFTER_MS = 2 * 60 * 1000; // an unknown order is looked up once its expiresAfter (30 s) has long passed
 const NEVER_PLACED_MS = 45 * 1000; // past its expiresAfter (30 s after signing): Hyperliquid will never place it now
 const COPY_CLOSE_WAIT_MS = 30 * 60 * 1000; // a copy's close keeps trying this long (the price is read again each time)
@@ -62,57 +64,52 @@ class AutoRefused extends Error {
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
 
-/* ── the agent key ── */
-
-let signerOverride = null;
-/** Tests: use this ethers signer instead of KMS. */
-const setSignerForTests = s => { signerOverride = s; };
-
-/** RektBull's agent key: KMS in production; a throwaway key on Hyperliquid's testnet only. */
-async function agentSigner() {
-  let signer = signerOverride;
-  if (!signer) {
-    if (env.kmsHlAgentKeyVersion) signer = new KmsSigner({ keyVersion: env.kmsHlAgentKeyVersion });
-    else if (env.devHlAgentKey) {
-      if (env.nodeEnv === 'production') no('DEV_HL_AGENT_KEY is refused in production: use KMS_HL_AGENT_KEY_VERSION.', 503, 'no_agent_key');
-      if (hl.isMainnet()) no('DEV_HL_AGENT_KEY may only sign on Hyperliquid\'s testnet.', 503, 'no_agent_key');
-      signer = new ethers.Wallet(env.devHlAgentKey);
-    } else no('No agent key is set up (KMS_HL_AGENT_KEY_VERSION).', 503, 'no_agent_key');
-  }
-  const address = (await signer.getAddress()).toLowerCase();
-  if (address !== env.hlAgentAddress) no(`The agent key is ${address}, but HL_AGENT_ADDRESS says ${env.hlAgentAddress || 'nothing'}: users approve the latter.`, 503, 'agent_key_mismatch');
-  return signer;
-}
+/* ── the grant's agent key (agentKeys.js) ── */
 
 /** The main order's client id, made from the intent's id: an order whose answer was lost is looked up by it. */
 const cloidOf = intent => `0x${String(intent.id).replace(/-/g, '')}`;
 
 /**
- * Is RektBull's agent still approved by this wallet on Hyperliquid (its extraAgents)? An agent order names no account:
- * Hyperliquid trades it on whichever account approved the agent, so nothing is signed for an account whose list doesn't
- * hold it. { ok } or { ok: false, why, unknown } (unknown: the list couldn't be read, so the grant isn't ended).
+ * Does this grant's agent still trade for this account, by Hyperliquid's own word? An agent order names no account:
+ * Hyperliquid trades it on the account that approved the agent. So nothing is signed unless the account's approved
+ * agents (extraAgents) hold the grant's key, unexpired, and Hyperliquid's role for that key (userRole) names this
+ * account as the one it trades for. { ok } or { ok: false, why, unknown } (unknown: Hyperliquid couldn't be read, so
+ * the grant isn't ended).
  */
-async function agentApproved(wallet) {
-  const ap = await markets.approvals(wallet, { ms: 0 });
+async function agentApproved(g) {
+  const ap = await markets.approvals(g.wallet, { ms: 0 });
   if (ap.agents_error) return { ok: false, unknown: true, why: ap.agents_error, ap };
-  const a = (ap.agents || []).find(x => x.address === env.hlAgentAddress);
+  const a = (ap.agents || []).find(x => x.address === g.agent_address);
   if (!a) return { ok: false, why: 'RektBull\'s agent is no longer approved on your Hyperliquid account', ap };
   if (a.valid_until && Number(a.valid_until) < Date.now() + 30000) return { ok: false, why: 'RektBull\'s agent approval on your Hyperliquid account has expired', ap };
+  // userRole weighs 60 (three ordinary reads): a matching answer is reused for 10 minutes; any other is read again fresh.
+  const forUs = r => r?.role === 'agent' && String(r?.data?.user || '').toLowerCase() === g.wallet;
+  let role;
+  try {
+    role = await hl.info({ type: 'userRole', user: g.agent_address }, { ttl: ROLE_TTL_S });
+    if (!forUs(role)) role = await hl.info({ type: 'userRole', user: g.agent_address });
+  } catch (err) {
+    return { ok: false, unknown: true, why: `the agent's role couldn't be read: ${err.message}`, ap };
+  }
+  if (!forUs(role)) {
+    const user = String(role?.data?.user || '').toLowerCase();
+    logger.error('hyperliquid agent trades for another account, or for none', { grant: g.id, role: role?.role, user });
+    return { ok: false, why: 'Hyperliquid doesn\'t show RektBull\'s agent as trading for your account', ap };
+  }
   return { ok: true, ap };
 }
 
 let lastNonce = 0;
 const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); return lastNonce; };
 
-/** Signs an L1 action with the agent key (logged first) and checks it against the relay's rules. */
-async function signed(action, intent, wallet) { // RektBull's own automatic order: the relay accepts the rates on trades RektBull decides
-  const signer = await agentSigner();
+/** Signs an L1 action with the grant's agent key (logged first) and checks it against the relay's rules. */
+async function signed(action, intent, g, signer) { // RektBull's own automatic order: the relay accepts the rates on trades RektBull decides
   const nonce = nextNonce();
   const expiresAfter = nonce + 30000;
   const opts = { nonce, mainnet: hl.isMainnet(), expiresAfter };
-  await logSignature(env.hlAgentAddress, H.l1Digest(action, opts), `hl:${intent.id}:${action.type}`);
+  await logSignature(g.agent_address, H.l1Digest(action, opts), `hl:${intent.id}:${action.type}`);
   const payload = { action, nonce, signature: await H.signL1(signer, action, opts), expiresAfter };
-  return relay.check(payload, { wallet, auto: true }).payload; // the same rules as the page: nothing that moves money, RektBull's fees only
+  return relay.check(payload, { wallet: g.wallet, auto: true }).payload; // the same rules as the page: nothing that moves money, RektBull's fees only
 }
 
 /* ── what's on, and the settings a user can choose ── */
@@ -120,7 +117,7 @@ async function signed(action, intent, wallet) { // RektBull's own automatic orde
 function whyOff() {
   if (!env.hlEnabled) return 'Perps trading is switched off on this server (HL_ENABLED).';
   if (!env.hlAutoEnabled) return 'Automatic perps trading isn\'t switched on yet (HL_AUTO_ENABLED).';
-  if (!env.hlAgentAddress) return 'RektBull\'s agent address isn\'t set (HL_AGENT_ADDRESS).';
+  if (!keys.ring()) return 'RektBull\'s agent key ring isn\'t set (KMS_HL_AGENT_KEY_RING).';
   return null;
 }
 
@@ -128,7 +125,7 @@ function status() {
   const off = whyOff();
   return {
     enabled: !off, why_off: off,
-    agent_address: env.hlAgentAddress || null, agent_name: AGENT_NAME, max_days: MAX_DAYS,
+    agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.',
     // The fees: on orders the user queues, their own rate; on trades RektBull decides (the AI's, copy trading's), 0.05% to
     // open and 0.10% to close at a profit, nothing at a loss. The approval needed for those is the profit-close rate.
     fee: relay.autoBuilder() ? {
@@ -160,7 +157,7 @@ function checkLimits(l) {
 /** The validity the signed approval names, in milliseconds, or a refusal. */
 function grantValidUntil(action, now = Date.now()) {
   if (action?.type !== 'approveAgent') no('The grant is an approveAgent signed by your wallet.', 400, 'bad_request');
-  if (String(action.agentAddress).toLowerCase() !== env.hlAgentAddress) no('This approval names an agent that isn\'t RektBull\'s.', 422, 'wrong_agent');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(action.agentAddress || ''))) no('The approval names no agent address.', 400, 'bad_request');
   const m = new RegExp(`^${AGENT_NAME} valid_until (\\d+)$`).exec(action.agentName || '');
   if (!m) no(`The approval must name the agent "${AGENT_NAME}" with an expiry.`, 422, 'bad_agent_name');
   const until = Number(m[1]);
@@ -198,15 +195,22 @@ async function grant(account, body, { before, place = null } = {}) {
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now.', 503, 'stopped');
   const limits = checkLimits(body?.limits);
   const until = grantValidUntil(body?.approval?.action);
+  const agent = String(body.approval.action.agentAddress).toLowerCase();
+  // The key must be this account's own open one before anything goes to Hyperliquid; it's claimed with the grant below.
+  const { rows: [open] } = await db.query(`SELECT id FROM hl_agent_keys WHERE account_id = $1 AND address = $2 AND status = 'ready'`, [account.id, agent]);
+  if (!open) no('This approval names an agent key that isn\'t this account\'s open RektBull key. Reload the page for a fresh one.', 422, 'wrong_agent');
   await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
   const id = crypto.randomUUID();
   const g = await db.tx(async c => {
     await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
-    const { rows } = await c.query(
+    await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
+    await c.query(
       `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at)
-       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now()) RETURNING *`,
-      [id, account.id, account.wallet, env.hlAgentAddress, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
+       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now())`,
+      [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
     );
+    const k = await keys.claim(c, account, agent, id);
+    const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2 WHERE id = $1 RETURNING *`, [id, k.id]);
     return rows[0];
   });
   return presentGrant(g);
@@ -223,7 +227,7 @@ async function revoke(account, body = {}) {
   let onHyperliquid = null;
   if (body.approval) {
     const a = body.approval.action;
-    if (a?.type !== 'approveAgent' || !new RegExp(`^${AGENT_NAME}( |$)`).test(a.agentName || '') || String(a.agentAddress).toLowerCase() === env.hlAgentAddress) {
+    if (a?.type !== 'approveAgent' || !new RegExp(`^${AGENT_NAME}( |$)`).test(a.agentName || '') || await keys.isOurs(a.agentAddress)) {
       no(`To end RektBull's agent on Hyperliquid, approve a different address under the name "${AGENT_NAME}".`, 400, 'bad_request');
     }
     await relay.send(body.approval, { wallet: account.wallet });
@@ -496,11 +500,13 @@ async function afterCopyClosed(row, wallet) {
     // Nothing is signed once the user has stopped automatic trading or RektBull has paused it: the user is told instead.
     const why = await mayNotSign(row.grant_id);
     if (why) throw new Error(why);
-    // Nothing is signed unless this account still lists RektBull's agent, as before any order.
-    const agent = await agentApproved(wallet);
+    const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [row.grant_id]);
+    const signer = await keys.signerFor(g); // the grant's own key: refused once the grant has ended
+    // Nothing is signed unless Hyperliquid shows the grant's key approved by this account, as before any order.
+    const agent = await agentApproved(g);
     if (!agent.ok) throw new Error(agent.why);
     const m = await markets.market(row.coin, { ms: 0 });
-    warning = await cancelExits(exits, m.asset, row, wallet, results);
+    warning = await cancelExits(exits, m.asset, row, g, signer, results);
   } catch (err) {
     results.push({ exit: true, not_cancelled: exits, error: err.message });
     warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${row.coin} position.`;
@@ -554,9 +560,10 @@ async function execute(row) {
     if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
     if (intent.close_of && Date.now() - new Date(intent.created_at).getTime() > COPY_CLOSE_WAIT_MS) return fail(intent, `Not sent: the copy couldn't be closed within ${COPY_CLOSE_WAIT_MS / 60000} minutes (${intent.error || 'see above'}). Close it on the Perps page.`);
     if (!intent.close_of && Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
-    // RektBull's one agent is approved by many accounts, and an agent order names none: Hyperliquid trades it on the
-    // account that approved the agent. So nothing is signed unless this account's own list holds it right now.
-    const agent = await agentApproved(g.wallet);
+    // An agent order names no account: Hyperliquid trades it on the account that approved the agent. So nothing is
+    // signed unless Hyperliquid shows this grant's own key approved by this account, and trading for it, right now.
+    const signer = await keys.signerFor(g);
+    const agent = await agentApproved(g);
     if (!agent.ok) {
       if (agent.unknown) return fail(intent, `Your approved agents couldn't be read from Hyperliquid (${agent.why}), so nothing was sent.`);
       await endGrant(g, agent.why);
@@ -586,7 +593,7 @@ async function execute(row) {
         }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) {
-          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g.wallet, results) : null;
+          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g, signer, results) : null;
           await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
           if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2 WHERE id = $1', [intent.id, JSON.stringify(results)]);
           return;
@@ -602,7 +609,7 @@ async function execute(row) {
       const bf = relay.builder() ? agent.ap.builder_fee : null;
       const b = feeFor(intent, { close: true, pos, approved: bf?.approved_tenths_bps ?? 0 });
       closeFee = b;
-      const action = await signed(H.orderAction([order], { builder: b }), intent, g.wallet);
+      const action = await signed(H.orderAction([order], { builder: b }), intent, g, signer);
       inFlight = true;
       results.push(...await send(action));
       inFlight = false;
@@ -613,7 +620,7 @@ async function execute(row) {
         // again, queued in the same transaction that records this close (below).
         rest = `Hyperliquid closed ${closed} of the copy's ${sz} ${intent.coin}`;
       } else if (exits.length) {
-        warning = await cancelExits(exits, m.asset, intent, g.wallet, results);
+        warning = await cancelExits(exits, m.asset, intent, g, signer, results);
       }
     } else {
       const refusal = markets.autoRefusal(m);
@@ -644,12 +651,12 @@ async function execute(row) {
       }
       if (!pos) {
         const lev = H.updateLeverageAction({ asset: m.asset, isCross: false, leverage: intent.leverage });
-        await send(await signed(lev, intent, g.wallet));
+        await send(await signed(lev, intent, g, signer));
       }
       const sz = H.formatSize(Number(intent.size_usd) / mark, m.sz_decimals);
       if (!(Number(sz) > 0)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.coin} order. Nothing was sent.`);
       const entry = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: false, tif: 'Ioc', cloid: cloidOf(intent) });
-      const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g.wallet);
+      const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g, signer);
       inFlight = true;
       const filled = await send(entryAction);
       inFlight = false;
@@ -672,10 +679,10 @@ async function execute(row) {
           if (decided(intent) && intent.take_profit_pct) {
             // On a trade RektBull decided, the take-profit closes at a profit and carries that fee; the stop-loss nothing.
             const [tp, sl] = [exits.filter(o => o.t.trigger.tpsl === 'tp'), exits.filter(o => o.t.trigger.tpsl === 'sl')];
-            if (sl.length) results.push(...(await send(await signed(H.orderAction(sl, { builder: null }), intent, g.wallet))).map(x => ({ ...x, exit: true })));
-            results.push(...(await send(await signed(H.orderAction(tp, { builder: relay.profitCloseBuilder() }), intent, g.wallet))).map(x => ({ ...x, exit: true })));
+            if (sl.length) results.push(...(await send(await signed(H.orderAction(sl, { builder: null }), intent, g, signer))).map(x => ({ ...x, exit: true })));
+            results.push(...(await send(await signed(H.orderAction(tp, { builder: relay.profitCloseBuilder() }), intent, g, signer))).map(x => ({ ...x, exit: true })));
           } else {
-            results.push(...(await send(await signed(H.orderAction(exits, { builder: null }), intent, g.wallet))).map(x => ({ ...x, exit: true })));
+            results.push(...(await send(await signed(H.orderAction(exits, { builder: null }), intent, g, signer))).map(x => ({ ...x, exit: true })));
           }
         } catch (err) {
           results.push({ exit: true, error: `The position opened, but the stop or take-profit couldn't be placed: ${err.message}. Set one on the Perps page.` });
@@ -716,9 +723,9 @@ async function execute(row) {
  * close, not before, so a close that doesn't go through leaves the copy still protected. Returns a warning for the
  * user when one couldn't be cancelled (null when all were).
  */
-async function cancelExits(oids, asset, intent, wallet, results) {
+async function cancelExits(oids, asset, intent, g, signer, results) {
   try {
-    const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, wallet));
+    const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, g, signer));
     const statuses = answer?.status === 'ok' ? answer.response?.data?.statuses || [] : [];
     // "already canceled, or filled": Hyperliquid may have cancelled it itself when the position closed.
     const left = oids.filter((o, i) => statuses[i] !== 'success' && !/already canceled/i.test(statuses[i]?.error || ''));
@@ -741,6 +748,12 @@ async function tick() {
     if (!lock.ok) return;
     try {
       await db.query(`UPDATE hl_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
+      // Grants approved for RektBull's old shared agent: its orders could land on another account (one address, many
+      // approvals), so they end, and the user approves their own key.
+      const { rows: old } = await db.query(`SELECT * FROM hl_auto_grants WHERE status = 'active' AND agent_key_id IS NULL`);
+      for (const g of old) await endGrant(g, 'RektBull now gives each account its own agent key, and this approval was for the old shared one');
+      await keys.retire(); // disable the keys of grants that ended, and of keys left unapproved
+      await keys.provision(); // make the keys accounts asked for
       // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
       // at its full amount until Hyperliquid says what filled.
       await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Hyperliquid. Check your positions on the Perps page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
@@ -779,5 +792,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, revoke, queue, execute, tick, overview, cancel,
-  reconcile, cloidOf, setSignerForTests, _resetNonce: () => { lastNonce = 0; },
+  reconcile, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
 };

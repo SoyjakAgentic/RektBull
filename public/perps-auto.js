@@ -69,8 +69,16 @@
       const markets = $('a-markets').value.split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
       const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
       const days = Math.min(Math.max(Math.floor(Number($('a-days').value)) || 30, 1), st.max_days);
-      say('auto-msg', 'Your wallet will show the approval: RektBull\'s agent, which can trade on Hyperliquid and can\'t withdraw.');
-      const approval = await hl().walletSign(chainId => H.approveAgentAction({ mainnet: hl().config.network === 'mainnet', signatureChainId: chainId, agentAddress: st.agent_address, name: st.agent_name, validUntilMs: Date.now() + days * 86400000 - 10 * 60000, nonce: Date.now() }));
+      // This account's own agent key, made for it in Google Cloud KMS (it takes a few seconds the first time).
+      say('auto-msg', 'Getting your own agent key from RektBull…');
+      let key = await api('POST', '/v1/hyperliquid/auto/agent-key', {});
+      for (let i = 0; key.status === 'requested' && i < 30; i++) {
+        await new Promise(r => setTimeout(r, 2000));
+        key = (await api('GET', '/v1/hyperliquid/auto/agent-key')).key || key;
+      }
+      if (key.status !== 'ready' || !key.agent_address) throw new Error(key.error || 'Your agent key isn\'t ready yet. Try again in a minute.');
+      say('auto-msg', `Your wallet will show the approval: your RektBull agent ${key.agent_address.slice(0, 6)}…${key.agent_address.slice(-4)}, which can trade on Hyperliquid and can't withdraw.`);
+      const approval = await hl().walletSign(chainId => H.approveAgentAction({ mainnet: hl().config.network === 'mainnet', signatureChainId: chainId, agentAddress: key.agent_address, name: st.agent_name, validUntilMs: Date.now() + days * 86400000 - 10 * 60000, nonce: Date.now() }));
       await api('POST', '/v1/hyperliquid/auto/grant', { approval, limits });
       say('auto-msg', 'Automatic trading is on.', 'ok');
       await load();

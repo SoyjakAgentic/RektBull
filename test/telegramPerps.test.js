@@ -11,10 +11,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, grantRow, RING } = require('./helpers/fakeKms');
+let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address,
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
   TELEGRAM_BOT_TOKEN: 'test-token', TELEGRAM_WEBHOOK_SECRET: 'hook-secret',
 });
@@ -58,11 +59,12 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
     return {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'),
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
-      frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agentKey.address.toLowerCase(), validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
+      frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
+      userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
   });
-  auto.setSignerForTests(agentKey);
-  t.after(() => auto.setSignerForTests(null));
+  require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
+  t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
 
   // A webhook update for a private message, as Telegram sends it.
   const message = text => channels.telegramUpdate({ 'x-telegram-bot-api-secret-token': 'hook-secret' }, { message: { message_id: 1, chat: { id: Number(CHAT), type: 'private' }, from: { id: 1 }, text } });
@@ -77,9 +79,8 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   await assert.rejects(tg.setEnabled(account, true), /Link Telegram first/);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@me', now())`, [acct.id, CHAT]);
   await assert.rejects(tg.setEnabled(account, true), /approve RektBull's agent/);
-  const { rows: [g] } = await db.query(
-    `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country)
-     VALUES (gen_random_uuid(), $1, $2, $3, now() + interval '20 days', 200, 500, 5, NULL, 'DE') RETURNING id`, [acct.id, wallet, env.hlAgentAddress]);
+  const g = await grantRow(db, account, { country: 'DE' });
+  agent = g.address;
   const st = await tg.setEnabled(account, true);
   assert.deepEqual([st.linked, st.enabled], [true, true]);
   assert.match(st.risk, /could never withdraw or transfer/);
