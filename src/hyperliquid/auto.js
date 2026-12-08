@@ -468,12 +468,12 @@ async function afterCopyClosed(row, wallet) {
   const results = [];
   let warning;
   try {
-    // Nothing is signed unless this account still lists RektBull's agent, as before any order.
-    const agent = await agentApproved(wallet);
-    if (!agent.ok) throw new Error(agent.why);
-    const m = await markets.market(row.coin, { ms: 0 });
     const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [row.grant_id]);
     const signer = await keys.signerFor(g); // the grant's own key: refused once the grant has ended
+    // Nothing is signed unless Hyperliquid shows the grant's key approved by this account, as before any order.
+    const agent = await agentApproved(g);
+    if (!agent.ok) throw new Error(agent.why);
+    const m = await markets.market(row.coin, { ms: 0 });
     warning = await cancelExits(exits, m.asset, row, g, signer, results);
   } catch (err) {
     results.push({ exit: true, not_cancelled: exits, error: err.message });
