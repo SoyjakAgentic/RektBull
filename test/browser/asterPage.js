@@ -126,6 +126,9 @@ Object.assign(process.env, {
     await page.fill('#o-usd', '200');
     await page.click('#o-go');
     await page.locator('#order-msg', { hasText: 'Approve RektBull\'s fee first' }).waitFor();
+    // The earlier, lower approval can still be removed here, not only raised.
+    await page.locator('#fee-status', { hasText: 'Your earlier approval (at most 0.005% of each fill)' }).waitFor();
+    assert.equal(await page.isVisible('#fee-revoke'), true, 'an approval below today\'s rate can still be removed');
     await page.click('#fee-approve');
     await page.locator('#fee-status', { hasText: 'Approved: at most 0.01% of each fill' }).waitFor();
     const raise = sent.filter(s => s.path === '/fapi/v3/updateBuilder').at(-1);
