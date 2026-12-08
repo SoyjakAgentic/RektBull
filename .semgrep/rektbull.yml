@@ -49,6 +49,11 @@ rules:
           ...
       - pattern-not-inside: |
           if (<... env.nodeEnv !== 'production' ...>) $BODY;
+      # Stricter still: only in the tests (a key with no test network, such as Polymarket's, is never taken elsewhere).
+      - pattern-not-inside: |
+          if (env.nodeEnv === 'test') $BODY;
+      - pattern-not-inside: |
+          if ($A && env.nodeEnv === 'test') $BODY;
 
   - id: rektbull-no-card-processor
     message: Crypto payments only (CLAUDE.md). No card processors.
