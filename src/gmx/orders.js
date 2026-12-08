@@ -186,15 +186,15 @@ function trigger({ ctx, wallet, isLong, kind, price, sizeUsd, slip, fee }) {
 
 /**
  * Open (or add to) a position: { market, side: 'long'|'short', collateral (USDC), leverage, slippage_bps?,
- * take_profit?, stop_loss? }. The wallet sends one ExchangeRouter.multicall: the execution fees to GMX's order vault,
+ * take_profit?, stop_loss? }. `fitLeverage` lowers a leverage above the most allowed to it instead of refusing. The wallet sends one ExchangeRouter.multicall: the execution fees to GMX's order vault,
  * the USDC collateral to it, the market order, and any take-profit or stop-loss.
  */
-async function open(wallet, body = {}) {
+async function open(wallet, body = {}, { fitLeverage = false } = {}) {
   const side = body.side;
   if (side !== 'long' && side !== 'short') refuse('bad_side', 'Pick long or short.');
   const isLong = side === 'long';
   const collateral = units(body.collateral, C.USDC_DECIMALS, 'The collateral');
-  const lev = Number(body.leverage);
+  let lev = Number(body.leverage);
   if (!Number.isFinite(lev) || lev < 1.1) refuse('bad_leverage', 'Leverage must be at least 1.1×.');
   const slip = slippage(body.slippage_bps);
   const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
@@ -206,6 +206,8 @@ async function open(wallet, body = {}) {
   const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
   const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
   const maxLev = Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage);
+  // A copy (gmx/copy.js) asks for the trader's leverage, capped by the user's: brought down to what's allowed here.
+  if (fitLeverage && lev > maxLev) lev = Math.floor(maxLev * 10) / 10;
   if (lev > maxLev) refuse('too_much_leverage', `The most leverage here is ${maxLev}× (${gmxMax ? `GMX allows ${gmxMax}× on ${m.symbol} before its fees; RektBull leaves room for them` : 'this server\'s limit'}${gmxRoom && env.gmxMaxLeverage < gmxRoom ? `, and RektBull's cap is ${env.gmxMaxLeverage}×` : ''}).`);
 
   const collateralUsd = collateral * 10n ** BigInt(30 - C.USDC_DECIMALS); // USDC counted at $1, as GMX's minimums are

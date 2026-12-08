@@ -54,11 +54,36 @@ async function wallet(owner) {
 /** The wallet's GMX positions, through GMX's Reader. */
 async function positions(owner) {
   const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountPositions', [C.ADDRESSES.dataStore, owner, 0, 100]);
-  return list.map(p => ({
-    account: p.addresses.account.toLowerCase(), market: p.addresses.market.toLowerCase(), collateral_token: p.addresses.collateralToken.toLowerCase(),
-    is_long: p.flags.isLong, size_usd: p.numbers.sizeInUsd, size_tokens: p.numbers.sizeInTokens, collateral_amount: p.numbers.collateralAmount,
-    increased_at: Number(p.numbers.increasedAtTime),
-  }));
+  return list.map(shape);
+}
+const shape = p => ({
+  account: p.addresses.account.toLowerCase(), market: p.addresses.market.toLowerCase(), collateral_token: p.addresses.collateralToken.toLowerCase(),
+  is_long: p.flags.isLong, size_usd: p.numbers.sizeInUsd, size_tokens: p.numbers.sizeInTokens, collateral_amount: p.numbers.collateralAmount,
+  increased_at: Number(p.numbers.increasedAtTime),
+});
+
+/**
+ * Several accounts' positions at once (one Multicall3 call of GMX's Reader per 25 accounts): Map(account -> positions),
+ * where an account whose read failed is missing. A missing account is unread, never "holds nothing".
+ */
+async function positionsMany(owners) {
+  const out = new Map();
+  for (let i = 0; i < owners.length; i += 25) {
+    const batch = owners.slice(i, i + 25);
+    const data = MC.encodeFunctionData('aggregate3', [batch.map(o => ({ target: C.ADDRESSES.reader, allowFailure: true, callData: C.READER.encodeFunctionData('getAccountPositions', [C.ADDRESSES.dataStore, o, 0, 100]) }))]);
+    let results;
+    try {
+      [results] = MC.decodeFunctionResult('aggregate3', await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to: MULTICALL3, data }, 'latest']));
+    } catch { continue; } // this batch unread: the next pass reads it again
+    batch.forEach((o, j) => {
+      if (!results[j].success) return;
+      try {
+        const [list] = C.READER.decodeFunctionResult('getAccountPositions', results[j].returnData);
+        out.set(o.toLowerCase(), list.map(shape));
+      } catch { /* unreadable answer: left unread */ }
+    });
+  }
+  return out;
 }
 
 /** The wallet's open GMX orders, through GMX's Reader. */
@@ -97,4 +122,4 @@ async function traderReferralCode(account) {
   return code;
 }
 
-module.exports = { uints, settings, wallet, positions, orders, referralCode, traderReferralCode, MULTICALL3 };
+module.exports = { uints, settings, wallet, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3 };

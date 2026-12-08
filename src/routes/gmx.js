@@ -6,7 +6,7 @@
  */
 const express = require('express');
 const env = require('../config/env');
-const { requireEvmWallet } = require('../middleware/auth');
+const { requireEvmWallet, requireAuth } = require('../middleware/auth');
 const markets = require('../gmx/markets');
 const orders = require('../gmx/orders');
 const chain = require('../gmx/chain');
@@ -18,9 +18,12 @@ const services = require('../admin/services');
 const router = express.Router();
 const APP = 'https://app.gmx.io/#/trade';
 
+const copy = require('../gmx/copy');
+const rankings = require('../gmx/rankings');
+
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked) return res.status(err.status).json({ error: err.code, message: err.message });
+    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message });
     if (err.code === 'service_paused') return res.status(503).json({ error: 'service_paused', message: err.message });
     if (err.isGmx || err.isProviderLimit) return res.status(503).json({ error: 'gmx_unavailable', message: err.isProviderLimit ? `GMX couldn't be reached: ${err.message}.` : err.message });
     if (err instanceof RpcError) return res.status(503).json({ error: 'arbitrum_unavailable', message: `Arbitrum couldn't be read just now (${String(err.message).slice(0, 120)}). Nothing was prepared.` });
@@ -116,6 +119,35 @@ router.post('/v1/gmx/orders', requireEvmWallet, refusal(async (req, res) => {
   if (action === 'take_profit' || action === 'stop_loss') return res.json(await orders.protect(wallet, { ...body, kind: action }));
   if (action === 'cancel') return res.json(await orders.cancel(wallet, body));
   res.status(400).json({ error: 'bad_action', message: 'Say what to prepare: open, close, take_profit, stop_loss or cancel.' });
+}));
+
+/* ── GMX traders: RektBull's board, following, and one-tap copies the wallet signs (gmx/rankings.js, gmx/copy.js) ── */
+
+/** The board of GMX traders over ?window=24h, 7d (the default), 30d or 90d: public, read again every 15 minutes. */
+router.get('/v1/gmx/traders', refusal(async (req, res) => {
+  if (!env.gmxEnabled) return off(res);
+  const w = String(req.query.window || '7d');
+  if (!rankings.WINDOWS[w]) return res.status(400).json({ error: 'bad_window', message: `window must be one of: ${Object.keys(rankings.WINDOWS).join(', ')}.` });
+  res.json(await rankings.board(w));
+}));
+
+router.get('/v1/gmx/copy', requireAuth, refusal(async (req, res) => res.json(await copy.overview(req.account))));
+router.post('/v1/gmx/copy/follows', requireEvmWallet, refusal(async (req, res) => res.status(201).json(await copy.follow(req.account, req.body || {}))));
+router.patch('/v1/gmx/copy/follows/:id', requireAuth, refusal(async (req, res) => res.json(await copy.update(req.account, req.params.id, req.body || {}))));
+// Stopping is never blocked.
+router.post('/v1/gmx/copy/follows/:id/stop', requireAuth, refusal(async (req, res) => res.json(await copy.stop(req.account, req.params.id))));
+/**
+ * Prepares a one-tap copy for the signed-in wallet to send: { chain_id, calls, summary, copy }. Copying an open is
+ * refused in a blocked region or while GMX or its copying is paused; copying a close never is.
+ */
+router.post('/v1/gmx/copy/signals/:id/order', requireEvmWallet, refusal(async (req, res) => {
+  if (!env.gmxEnabled) return off(res);
+  if (await copy.signalKind(req.params.id) === 'open') {
+    regions.refuseIfBlocked(req, 'gmx');
+    await services.refuseIfPaused('gmx');
+    await services.refuseIfPaused('gmx_copy');
+  }
+  res.json(await copy.prepare(req.account, req.params.id, req.body || {}));
 }));
 
 module.exports = router;
