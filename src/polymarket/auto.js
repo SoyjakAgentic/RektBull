@@ -155,7 +155,8 @@ function outcomeOf(o) {
  */
 async function reconcile() {
   for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
-    const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY unknown_at LIMIT 10`);
+    // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
+    const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
     for (const r of rows) {
       try {
         const o = r.order_hash ? await getOrder(r.order_hash) : null;
