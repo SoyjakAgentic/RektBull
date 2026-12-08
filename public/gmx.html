@@ -31,6 +31,23 @@
       <p id="markets-msg" class="msg small muted"></p>
     </section>
 
+    <section class="card" id="traders-card">
+      <h2>Top GMX traders</h2>
+      <p class="muted small">RektBull's board of GMX accounts, by profit after GMX's fees as GMX's own leaderboard counts it. Follow one to be told when they open or close a position, and copy it in one tap from your own wallet.</p>
+      <div class="row" role="group" aria-label="Window">
+        <button type="button" class="btn" data-gwindow="24h" aria-pressed="false">24 hours</button>
+        <button type="button" class="btn" data-gwindow="7d" aria-pressed="true">7 days</button>
+        <button type="button" class="btn" data-gwindow="30d" aria-pressed="false">30 days</button>
+        <button type="button" class="btn" data-gwindow="90d" aria-pressed="false">90 days</button>
+      </div>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>#</th><th>Trader</th><th class="num">Profit after fees</th><th class="num">Return</th><th class="num">Closed (won)</th><th class="num">Most in at once</th><th></th></tr></thead>
+        <tbody id="t-list"><tr><td colspan="7" class="muted">Reading GMX's traders…</td></tr></tbody>
+      </table></div>
+      <details class="small"><summary>How the board is made</summary><ul id="t-rules"></ul></details>
+      <p id="t-src" class="small muted"></p>
+    </section>
+
     <section class="card" id="connect-card">
       <h2>Your wallet</h2>
       <p class="muted">Sign in with the wallet you'll trade from. It needs USDC on Arbitrum for collateral and a little ETH on Arbitrum for GMX's execution fee (most of it comes back). Funding and borrowing rates are on <a id="gmx-link" href="https://app.gmx.io/#/trade" rel="noopener" target="_blank">GMX itself</a>.</p>
@@ -72,6 +89,33 @@
       <div class="row"><button id="o-go" class="primary">Prepare and send from my wallet</button></div>
       <p class="small muted">Your wallet shows each step: an approval for exactly this order's USDC to GMX's Router (only if it isn't approved already, never an unlimited one), then the order. GMX's keepers fill it at GMX's price within seconds, or cancel it and send the USDC back if the price moved past your slippage.</p>
       <p id="order-msg" class="msg"></p>
+    </section>
+
+    <section class="card" id="copy-card" hidden>
+      <h2>Traders you follow</h2>
+      <p id="c-how" class="small muted"></p>
+      <form id="c-form" class="grid" autocomplete="off">
+        <label>Trader (GMX account on Arbitrum)<input id="c-leader" placeholder="0x…" spellcheck="false" required></label>
+        <label>Name (optional)<input id="c-label" maxlength="40"></label>
+        <label>Collateral per copy (USDC)<input id="c-collateral" type="number" min="5" step="1" value="20"></label>
+        <label>Most leverage<input id="c-lev" type="number" min="1.1" step="0.1" value="5"></label>
+        <label>Stop-loss (% price move, empty for none)<input id="c-sl" type="number" min="0.5" step="0.5" value="10"></label>
+        <label>Don't copy past (% move against you)<input id="c-drift" type="number" min="0.1" max="10" step="0.1" value="1"></label>
+        <div class="row"><button id="c-go" class="primary" type="submit">Follow</button></div>
+      </form>
+      <p id="c-form-msg" class="msg small"></p>
+      <h3>Following</h3>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>Trader</th><th class="num">Collateral</th><th class="num">Most leverage</th><th class="num">Stop-loss</th><th class="num">Not past</th><th>Read</th><th></th></tr></thead>
+        <tbody id="c-follows"></tbody>
+      </table></div>
+      <h3>Their opens and closes (7 days)</h3>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>When</th><th>Trader</th><th>What</th><th class="num">Size</th><th class="num">Entry</th><th></th></tr></thead>
+        <tbody id="c-signals"></tbody>
+      </table></div>
+      <p id="c-never" class="small muted"></p>
+      <p id="c-msg" class="msg"></p>
     </section>
   </main>
   <!--#footer:Figures from GMX's API and GMX's contracts on Arbitrum. Perpetuals can lose all the collateral in a position. Not financial advice.-->
