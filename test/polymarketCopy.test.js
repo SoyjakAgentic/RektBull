@@ -349,6 +349,23 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal((await st(signed)).status, 'unknown', 'read back by its hash, and held until then');
     assert.equal(await copy.copiedShares(follow.id, ASSET), 20);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND (created_at >= $2 OR id IN ($3, $4))`, [follow.id, since, unsigned, signed]);
+    // A sale Polymarket answered, but whose result couldn't be recorded: unknown (its shares held), never failed.
+    await ins('BUY', 'filled', 40, null);
+    const q = db.query;
+    let broke = false;
+    db.query = (text, params) => {
+      if (!broke && /SET status = \$2, clob_order_id/.test(text) && params?.[1] === 'filled') { broke = true; return Promise.reject(new Error('connection terminated')); }
+      return q.call(db, text, params);
+    };
+    try {
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { db.query = q; }
+    assert.ok(broke, 'the recording failed once');
+    const { rows: [lost] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(lost.status, 'unknown'); assert.match(lost.error, /couldn't be recorded/); assert.ok(lost.order_hash);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 0, 'its shares stay held until it\'s read back');
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {

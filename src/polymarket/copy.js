@@ -328,18 +328,24 @@ async function send(row, built) {
   let answer;
   try {
     answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
+    if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
+    // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
+    if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
+    const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
+    const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
+    const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
+    if (!(usd > 0)) return await finish(row.id, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
+    return await finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
   } catch (err) {
-    if (sent) return finish(row.id, 'unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
+    // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash.
+    if (sent) {
+      return finish(row.id, 'unknown', { order_id: answer?.orderID, error: answer
+        ? `It was sent, but its result couldn't be recorded (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.`
+        : `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    }
     throw err;
   }
-  if (!answer.success) return finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
-  // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
-  if (!auto.finalAnswer(answer)) return finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
-  const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
-  const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
-  const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
-  if (!(usd > 0)) return finish(row.id, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
-  return finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
 }
 
 const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
