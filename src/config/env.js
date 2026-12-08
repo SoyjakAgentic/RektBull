@@ -253,6 +253,10 @@ const env = {
   gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
   gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 25,
   gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+  // Following GMX traders (gmx/copy.js): their positions read from GMX's Reader every GMX_COPY_POLL_MS, at most
+  // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
+  gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
+  gmxCopyMaxLeaders: Math.min(500, Math.max(1, int(process.env.GMX_COPY_MAX_LEADERS, 100))),
   // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
   // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
   // own, and only while GMX records it as that address's; either unset, orders carry none.

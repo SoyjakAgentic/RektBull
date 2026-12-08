@@ -1,5 +1,5 @@
 /* Launches page: wallets ranked on pump.fun (Solana), four.meme (BNB Chain) or the busiest DEX pools on Base, BNB Chain and
- * Solana (services/walletRankings.js, services/dexRankings.js), or all of them in dollars: over 24 hours, 7,
+ * Solana (services/walletRankings.js, services/dexRankings.js), or all of them in dollars (with Polymarket and GMX): over 24 hours, 7,
  * 30 or 90 days, by what a copier would have made or by the wallet's own profit. "Follow" hands the wallet to the Wallet
  * Tracker card below, which follows it for the signed-in account. */
 (function () {
@@ -52,7 +52,7 @@
 
   // All venues (services/allVenues.js): every board in dollars, by the wallet's own profit.
   const TAGS = { dex_base: 'Base DEX', dex_bsc: 'BNB Chain DEX', dex_solana: 'Solana DEX' };
-  const VENUE_CHAINS = { 'pump.fun': 'Solana', 'four.meme': 'BNB Chain', Polymarket: 'Polygon' };
+  const VENUE_CHAINS = { 'pump.fun': 'Solana', 'four.meme': 'BNB Chain', Polymarket: 'Polygon', GMX: 'Arbitrum (perps)' };
   const dollars = v => (v === null || v === undefined ? '?' : `${v < 0 ? '\u2212' : ''}$${Math.abs(v).toLocaleString('en-US')}`);
   function allRow(w) {
     const name = w.name || short(w.address);
@@ -63,12 +63,14 @@
       el('td', { class: 'num' }, w.copy_usd === null ? 'not worked out' : dollars(w.copy_usd), w.copy_return_pct !== null ? el('div', { class: 'small muted' }, signed(w.copy_return_pct)) : null),
       el('td', { class: 'num' }, dollars(w.profit_usd), w.return_pct !== null ? el('div', { class: 'small muted' }, signed(w.return_pct)) : null),
       el('td', { class: 'num' }, `${w.count} ${w.count_of} (${w.win_rate_pct}% won)`),
-      el('td', { class: 'num' }, w.no_losses ? 'no losses' : String(w.profit_factor ?? '?')),
+      el('td', { class: 'num' }, w.no_losses ? 'no losses' : w.profit_factor === null ? '\u2014' : String(w.profit_factor)),
       el('td', { class: 'num' }, w.avg_hold_s === null ? '\u2014' : hold(w.avg_hold_s)),
-      el('td', { class: 'num' }, dollars(w.best_usd), w.best_share_pct !== null ? el('div', { class: 'small muted' }, `${w.best_share_pct}% of the total`) : null),
+      el('td', { class: 'num' }, w.best_usd === null ? '\u2014' : dollars(w.best_usd), w.best_share_pct !== null ? el('div', { class: 'small muted' }, `${w.best_share_pct}% of the total`) : null),
       el('td', { class: 'small nowrap' }, w.last_active ? String(w.last_active).slice(0, 10) : ''),
       el('td', {}, w.action === 'look'
         ? el('a', { class: 'btn', href: `/predictions?copy=${w.address}#copy-card` }, 'Look')
+        : w.action === 'gmx'
+        ? el('a', { class: 'btn', href: `/gmx?trader=${w.address}#copy-card` }, 'Follow on GMX')
         : el('button', { class: 'btn', onclick: () => follow({ wallet: w.address, rank: w.venue_rank }, w.board) }, 'Follow')));
   }
 

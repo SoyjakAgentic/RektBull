@@ -76,6 +76,8 @@ async function main() {
     job('crosschain', 30 * 1000, () => require('./trade/crosschain').refreshOpen());
     // CoW Swap orders waiting for a solver: their status from CoW's order book, every 15 seconds (a fill counts the fee).
     job('cow', 15 * 1000, () => require('./trade/cow').refreshOpen());
+    // GMX traders followed: their positions from GMX's Reader (one onchain read per 25), opens and closes as alerts (gmx/copy.js).
+    job('gmx_copy', 5 * 1000, () => require('./gmx/copy').tick());
     job('background_runs', 5 * 1000, () => require('./payments/backgroundRuns').tick()); // paid runs that take minutes (the contract audit)
     logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
   }

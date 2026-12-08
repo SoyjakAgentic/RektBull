@@ -102,13 +102,17 @@
     const b = st.config.builder;
     return !!b.address && !!st.builders?.some(x => String(x.builderAddress).toLowerCase() === b.address && Number(x.maxFeeRate) >= Number(b.fee_rate));
   };
+  // Any approval of RektBull's builder, even one below today's rate (set before the fee changed): it can still be removed here.
+  const feeHeld = () => {
+    const b = st.config.builder;
+    return st.builders?.find(x => String(x.builderAddress).toLowerCase() === b.address) || null;
+  };
   async function approveFee() {
     const b = st.config.builder; const btn = $('fee-approve'); btn.disabled = true;
     try {
       say('setup-msg', `Your wallet will show the fee approval: at most ${b.fee_pct}% of each fill, for RektBull's builder ${short(b.address)}.`);
       // Raising an earlier, lower approval (a rate set before the fee changed) is UpdateBuilder; a first one is ApproveBuilder.
-      const had = !!st.builders?.some(x => String(x.builderAddress).toLowerCase() === b.address);
-      if (had) await walletCall('updateBuilder', 'UpdateBuilder', A.updateBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate }));
+      if (feeHeld()) await walletCall('updateBuilder', 'UpdateBuilder', A.updateBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate }));
       else await walletCall('approveBuilder', 'ApproveBuilder', A.approveBuilderParams({ builder: b.address, maxFeeRate: b.fee_rate, builderName: b.name }));
       say('setup-msg', 'Fee approved.', 'ok');
       await loadAccount();
@@ -137,8 +141,11 @@
     const b = st.config.builder;
     $('fee-note').textContent = b.note;
     $('fee-approve').hidden = !b.address || !on || feeApproved();
-    $('fee-revoke').hidden = !b.address || !feeApproved();
-    say('fee-status', !b.address ? '' : feeApproved() ? `Approved: at most ${b.fee_pct}% of each fill.` : on ? 'Not approved yet: orders through RektBull need it (closing a position doesn\'t).' : '');
+    const held = b.address && feeHeld();
+    $('fee-revoke').hidden = !held;
+    say('fee-status', !b.address ? '' : feeApproved() ? `Approved: at most ${b.fee_pct}% of each fill.`
+      : held ? `Your earlier approval (at most ${+(Number(held.maxFeeRate) * 100).toPrecision(6)}% of each fill) is below the ${b.fee_pct}% orders through RektBull carry now: raise it to place them, or remove it (closing a position needs neither).`
+      : on ? 'Not approved yet: orders through RektBull need it (closing a position doesn\'t).' : '');
     $('order-card').hidden = !on;
     $('account-card').hidden = !on;
     showPlan();

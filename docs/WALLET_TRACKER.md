@@ -574,7 +574,8 @@ venue's board in one list of 50, in US dollars, by the wallet's own profit:
 
 - pump.fun and four.meme at SOL's and BNB's price now;
 - the busiest DEX pools on Base, BNB Chain and Solana, already in dollars;
-- Polymarket's board (docs/POLYMARKET.md, "Top traders, ranked by RektBull") in pUSD, when Polymarket is on.
+- Polymarket's board (docs/POLYMARKET.md, "Top traders, ranked by RektBull") in pUSD, when Polymarket is on;
+- GMX's board ("GMX traders", below), after GMX's fees, when GMX is on.
 
 **How it ranks:**
 
@@ -587,7 +588,8 @@ venue's board in one list of 50, in US dollars, by the wallet's own profit:
 card names it with why.
 
 **Buttons:** Follow (meme venues) fills in the follow form. Look (Polymarket) opens the trader on the Predictions page's
-copy card (`/predictions?copy=0x…`).
+copy card (`/predictions?copy=0x…`). Follow on GMX opens the GMX page's copy card with the trader filled in
+(`/gmx?trader=0x…`).
 
 **Base's launchpads aren't on it yet.**
 
@@ -675,3 +677,30 @@ followed wallet's buy in an ordinary DEX pool
 (Uniswap, SushiSwap, PancakeSwap, Camelot, Aerodrome) is copied with a copy budget in RektBull's DEX Budgets contract,
 in the same pool where the contract has it. A copy is refused when it would pay more than the budget's limit over that
 wallet's price. See [SNIPER.md](SNIPER.md), "Copy buys on any venue".
+
+## GMX traders (built 7 December 2026)
+
+RektBull's board of GMX v2 accounts on Arbitrum (`GET /v1/gmx/traders?window=24h|7d|30d|90d`, `src/gmx/rankings.js`),
+on the GMX page and in All venues.
+
+**Where the figures come from.** GMX's own indexer, the one GMX's leaderboard reads: each account's stats over the
+window (`periodAccountStats`) and the positions open now, combined exactly as GMX's leaderboard combines them
+(gmx-interface, `leaderboardSelectors.ts`, read 7 December 2026): realised profit, plus open positions' profit now less
+their profit at the window's start, after GMX's fees, price impact and funding. The return is that over the most the
+account had in at once. A losing position still open counts.
+
+**Windows.** GMX's indexer counts from 00:00 UTC and allows under 90 days, so a window starts at 00:00 UTC yesterday,
+7 or 30 days ago, or 89 days ago for 90 days, and includes today so far.
+
+**Who is ranked.** A profit, at least $1,000 in at once, and at least 2, 5, 10 or 20 positions closed in the window;
+the top 50 by profit. "Consistent": on the 7-, 30- and 90-day boards at once. What a copier would have made isn't
+worked out. Read again every 15 minutes; a board that can't be read says so (nothing is estimated).
+
+**Following and copying.** On the GMX page (docs/GMX.md, "Following traders"): alerts when a followed trader opens or
+closes a position, read from GMX's contracts, and one-tap copies the user's own wallet sends. Never automatic (the
+owner's rule for one-tap copies: one tap the user signs, never an automatic trade from an alert).
+
+**Data.** Followed traders' opens and closes are public facts, stored without an account and deleted after 35 days
+(`src/privacy/retention.js`); a follow is the user's own data (export and delete, `src/privacy/myData.js`).
+
+Tests: `test/gmxCopy.test.js`, `test/browser/gmxCopy.js`.
