@@ -464,6 +464,9 @@ async function afterCopyClosed(row, wallet) {
   const results = [];
   let warning;
   try {
+    // Nothing is signed unless this account still lists RektBull's agent, as before any order.
+    const agent = await agentApproved(wallet);
+    if (!agent.ok) throw new Error(agent.why);
     const m = await markets.market(row.coin, { ms: 0 });
     warning = await cancelExits(exits, m.asset, row, wallet, results);
   } catch (err) {
@@ -479,7 +482,8 @@ async function afterCopyClosed(row, wallet) {
 async function reconcile() {
   const { rows } = await db.query(
     `SELECT i.*, g.wallet FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
-     WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY i.finished_at LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
+     WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY random() LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
+  // In random order: ten that can't be read yet never hold up the rest.
   for (const r of rows) {
     try {
       await settle(r, { neverPlacedAfterMs: RECONCILE_AFTER_MS });
