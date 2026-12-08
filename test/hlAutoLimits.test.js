@@ -306,6 +306,31 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   assert.equal(part.filter(b => b.action.type === 'cancel').length, 1, 'its stop-loss cancelled once all of it is closed');
   s.onOrder = keep;
 
+  // 2e. A lost close read back as filled once the account no longer lists the agent: no cancel is signed, and the
+  // user is told to cancel the copy's stop-loss themselves.
+  s.orderStatus = resting;
+  s.held[s.wallet] = [];
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth4 = Number(orders(s).filter(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).at(-1).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth4 + 5, 1832)];
+  s.held[leader] = [];
+  s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = keep;
+  ({ rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(lc.status, 'unknown');
+  s.orderStatus = b => (b.oid === auto.cloidOf(lc) ? { status: 'order', order: { status: 'filled', order: { oid: 98, origSz: String(eth4), sz: '0', limitPx: '1800' } } } : resting());
+  s.fills = [{ oid: 98, sz: String(eth4), px: '1832' }];
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+  s.agentListed = false;
+  n = s.sent.length;
+  await auto.reconcile();
+  s.agentListed = true;
+  assert.equal(s.sent.slice(n).length, 0, 'nothing signed without the agent');
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.status, 'done'); assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/);
+
   // 3. Stopping the follow cancels an open it queued and hasn't sent.
   s.held[leader] = [pos('SOL', 10, 71.9)];
   await copy.watch(leader);
