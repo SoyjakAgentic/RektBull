@@ -456,8 +456,9 @@ async function afterCopyClosed(row, wallet) {
   const { rows: [open] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [row.close_of]);
   const exits = [];
   for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
-    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 });
-    if (st?.order?.status === 'open') exits.push(Number(x.oid));
+    // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
+    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 }).catch(() => null);
+    if (!st?.order || st.order.status === 'open') exits.push(Number(x.oid));
   }
   if (!exits.length) return row;
   const results = [];

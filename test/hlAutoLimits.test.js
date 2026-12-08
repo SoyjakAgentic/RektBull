@@ -202,7 +202,8 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
   assert.equal(last.status, 'done'); assert.equal(last.error, null);
 
-  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then.
+  // 2c. A copy's close whose answer was lost, read back as filled: the copy's stop-loss is cancelled then, even when
+  // Hyperliquid can't say whether it still rests (an unreadable one is taken as resting).
   const resting = () => ({ status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '62000' } } });
   s.orderStatus = resting;
   s.held[s.wallet] = [];
@@ -217,7 +218,11 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   s.onOrder = keep;
   let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(lc.status, 'unknown');
-  s.orderStatus = b => (b.oid === auto.cloidOf(lc) ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } } : resting());
+  s.orderStatus = b => {
+    if (b.oid === auto.cloidOf(lc)) return { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } };
+    if (b.oid === 2) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return resting();
+  };
   s.fills = [{ oid: 99, sz: String(eth2), px: '1832' }];
   await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
   n = s.sent.length;

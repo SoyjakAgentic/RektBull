@@ -425,12 +425,19 @@ async function afterCopyClosed(row, wallet) {
   const purpose = `reconcile:${row.id}`;
   const exits = [];
   for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.orderId)) {
-    const st = await call('queryOrder', { symbol: row.symbol, orderId: String(x.orderId) }, wallet, purpose);
-    if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
+    // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
+    const st = await call('queryOrder', { symbol: row.symbol, orderId: String(x.orderId) }, wallet, purpose).catch(() => null);
+    if (!st?.status || ['NEW', 'PARTIALLY_FILLED'].includes(st.status)) exits.push(String(x.orderId));
   }
   if (!exits.length) return row;
   const results = [...(Array.isArray(row.result) ? row.result : [])];
-  const warning = await cancelExits(exits, row, wallet, purpose, results);
+  let warning;
+  try {
+    warning = await cancelExits(exits, row, wallet, purpose, results);
+  } catch (err) {
+    results.push({ exit: true, not_cancelled: exits, error: err.message });
+    warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${row.symbol} position.`;
+  }
   const { rows: [u] } = await db.query('UPDATE aster_auto_intents SET result = $2, error = COALESCE($3, error) WHERE id = $1 RETURNING *',
     [row.id, JSON.stringify(results), warning]);
   return u;

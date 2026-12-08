@@ -59,6 +59,7 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'GET') {
+      if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     }
@@ -194,6 +195,7 @@ test('Aster: a copy\'s close whose answer was lost cancels the copy\'s stop-loss
   const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
   assert.equal(stop.status, 'NEW', 'still resting');
   await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  s.failQuery = String(stop.orderId); // Aster can't say whether the stop-loss still rests: it's taken as resting
   const n = s.sent.length;
   await auto.reconcile();
   const cancels = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');

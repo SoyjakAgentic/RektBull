@@ -213,8 +213,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   (after the close, so a close that doesn't go through, or goes through only
   in part, leaves the copy protected): left resting at the copy's size, they
   could close part of a position the user holds themselves. A close whose
-  answer was lost does the same once it's read back as filled. If one can't
-  be cancelled, the close says so.
+  answer was lost does the same once it's read back as filled (an exit whose
+  state Hyperliquid can't give then is taken as still resting and cancelled).
+  If one can't be cancelled, the close says so.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
