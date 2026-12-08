@@ -265,3 +265,41 @@ test('Aster: a close that takes only part of the copy keeps its stop-loss and cl
   assert.equal(deletes().length, 1, 'its stop-loss cancelled once all of it is closed');
   assert.equal(Number(s.positions.ETHUSDT.positionAmt), 1, 'the user\'s own ETH stays');
 });
+
+test('Aster: an order Aster answered but RektBull couldn\'t record is unknown, read back with its stop-loss kept', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  const tx = s.db.tx;
+  s.db.tx = async () => { throw new Error('connection terminated'); };
+  try { await auto.tick(); } finally { s.db.tx = tx; }
+  let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown', 'never taken as not sent'); assert.match(r.error, /couldn't be recorded/);
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET');
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]));
+  assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 90);
+  assert.ok(r.result.some(x => x.exit && String(x.orderId) === String(stop.orderId)), 'its stop-loss still known, to cancel when the copy closes');
+});
+
+test('Aster: a copy\'s close waits, not fails, while Aster can\'t be read', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+  s.failQuery = String(stop.orderId); // the copy's stop-loss can't be read
+  s.held[s.leader] = [];
+  let n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const closes = () => s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(closes().length, 0);
+  let { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued'); assert.match(c.error, /Waiting: what the copy filled couldn't be read from Aster/); assert.ok(c.tried_at);
+  s.failQuery = null;
+  n = s.sent.length;
+  await auto.tick();
+  assert.equal(closes().length, 1, 'sent once Aster can be read');
+  ({ rows: [c] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'done');
+});

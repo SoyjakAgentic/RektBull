@@ -119,11 +119,14 @@ their limits.
   a 5xx), the order is `unknown` and counts at its full amount. Two minutes later it's read back by its client id: it
   becomes `done` with what filled (the user is told to set its stop-loss on the Aster page, since that wasn't placed),
   or `failed` once Aster still has no such order 15 minutes on. An answer with Aster's own error code sent nothing, so
-  it stays `failed`.
+  it stays `failed`. An order Aster answered but RektBull couldn't record (its database write failed) is `unknown` too,
+  read back the same way, keeping its stop-loss and take-profit. A copy's close and the close of its rest are recorded in
+  one transaction: both or neither.
 - **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, less what earlier closes
   of it took, and nothing once the copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown`
-  (or an earlier close of it) is read from Aster first; while Aster can't say what it filled, nothing is sent and the
-  close waits in the queue, tried again each pass, for up to 30 minutes (`COPY_CLOSE_WAIT_MS`); then it fails and the
+  (or an earlier close of it) is read from Aster first; while Aster can't say what it filled (or can't be read at all),
+  nothing is sent and the close waits in the queue, tried again each pass behind orders not yet tried (`tried_at`), for
+  up to 30 minutes (`COPY_CLOSE_WAIT_MS`); then it fails and the
   user is told to close the copy on the Aster page. An immediate-or-cancel close can fill only part of the copy: the
   rest is queued as a new close at once, up to 5 closes in all (`COPY_CLOSE_TRIES`), after which the user is told to
   close the rest. Once the copy is fully closed, its own stop-loss and take-profit are cancelled (after the close, so

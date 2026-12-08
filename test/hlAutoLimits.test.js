@@ -144,6 +144,29 @@ test('an order whose answer is lost is unknown, counted in full, then read back 
   assert.equal(r.status, 'failed');
 });
 
+test('an order Hyperliquid answered but RektBull couldn\'t record is unknown, not failed; waiting closes don\'t hold up the queue', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // Hyperliquid fills it and answers, but the database write that records it fails.
+  const i = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  const tx = s.db.tx;
+  s.db.tx = async () => { throw new Error('connection terminated'); };
+  try { await auto.tick(); } finally { s.db.tx = tx; }
+  const { rows: [r] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown', 'read back from Hyperliquid, never taken as not sent');
+  assert.match(r.error, /couldn't be recorded/);
+
+  // Ten queued closes that have waited (tried_at) come after an order never tried: it goes out in the same pass.
+  await s.db.query(`UPDATE hl_auto_intents SET created_at = now() - interval '2 days'`);
+  for (let k = 0; k < 10; k++) {
+    await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, created_at, tried_at)
+      VALUES (gen_random_uuid(), $1, $2, 'SOL', 'close', 0, 1, 'agent', 'queued', now() - interval '1 minute', now()) RETURNING id`, [s.acct.id, s.grant.id]);
+  }
+  const fresh = await auto.queue(s.acct, { coin: 'ETH', side: 'long', size_usd: 100, leverage: 2 });
+  await auto.tick();
+  const { rows: [f] } = await s.db.query('SELECT status FROM hl_auto_intents WHERE id = $1', [fresh.id]);
+  assert.equal(f.status, 'done', 'not held behind the waiting closes');
+});
+
 test('nothing is signed for an account whose own agents don\'t include RektBull\'s: the grant ends', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const a = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
@@ -252,9 +275,18 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   assert.equal(lost.status, 'unknown');
   s.held[s.wallet] = [pos('ETH', 5.01, 1832)]; // it filled only 0.01 ETH; the user holds 5 ETH of their own
   s.held[leader] = [];
-  // Hyperliquid doesn't show it yet, moments after it was signed: nothing is closed, and the close waits in the queue.
+  // Hyperliquid can't be read at all: nothing is closed, and the close waits in the queue rather than failing.
+  s.orderStatus = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
   n = s.sent.length;
   await copy.watch(leader); await auto.tick();
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0);
+  ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
+  assert.equal(last.status, 'queued'); assert.match(last.error, /Waiting: what the copy filled couldn't be read from Hyperliquid/);
+  assert.ok(last.tried_at, 'put behind orders not yet tried');
+  // Then Hyperliquid doesn't show it yet, moments after it was signed: still nothing is closed, and the close waits.
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  n = s.sent.length;
+  await auto.tick();
   assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'not sized from what it asked for');
   ({ rows: [last] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`));
   assert.equal(last.status, 'queued'); assert.match(last.error, /Waiting: what the copy filled can't be read from Hyperliquid yet/);

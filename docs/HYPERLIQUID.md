@@ -116,7 +116,10 @@ limits for agents.
   (`orderStatus`): it becomes `done` with what filled, or `failed` if
   Hyperliquid never saw it (every action expires 30 seconds after it's signed,
   `expiresAfter`). A rate limit or a refusal sent nothing, so those stay
-  `failed`. The user is told to check their positions meanwhile.
+  `failed`. The user is told to check their positions meanwhile. An order
+  Hyperliquid answered but RektBull couldn't record (its database write
+  failed) is `unknown` too, and read back the same way. A copy's close and the
+  close of its rest (above) are recorded in one transaction: both or neither.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
   Closes are never paused.
@@ -257,8 +260,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   what earlier closes of it took. It first asks Hyperliquid whether the copy's
   stop-loss or take-profit filled; if one did, nothing is sent. If the open's
   own outcome is still `unknown` (or an earlier close's is), it's read from
-  Hyperliquid first; while Hyperliquid can't say yet, nothing is sent and the
-  close waits in the queue, tried again each pass, for up to 30 minutes
+  Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
+  all), nothing is sent and the close waits in the queue, tried again each
+  pass behind orders not yet tried (`tried_at`), for up to 30 minutes
   (`COPY_CLOSE_WAIT_MS`); then it fails and the user is told to close the copy
   on the Perps page. An immediate-or-cancel close can fill only part of the
   copy: the rest is queued as a new close at once, up to 5 closes in all
