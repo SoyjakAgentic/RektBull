@@ -107,7 +107,8 @@ async function postOrder(body) {
 
 /**
  * One of the key's own orders, by its id (the order's hash), with L2 headers: { status, size_matched, price, side, ... },
- * or null when Polymarket has no such order.
+ * or null when Polymarket answers that it has no such order. Any other answer it can't read throws, so the order stays
+ * unknown (and counted at its full amount) rather than being taken as never placed.
  */
 async function getOrder(id) {
   if (!/^0x[0-9a-fA-F]{64}$/.test(String(id))) throw new Error('not an order id');
@@ -120,20 +121,32 @@ async function getOrder(id) {
     timeout: 10000, validateStatus: () => true,
   }));
   if (out.status === 401) resetCredentials();
-  if (out.status === 404 || (out.status === 200 && (!out.data || typeof out.data !== 'object' || !out.data.status))) return null;
+  if (out.status === 404) return null;
   if (out.status !== 200) throw new Error(`Polymarket's CLOB answered ${out.status}`);
-  return out.data;
+  const o = out.data;
+  if (o && typeof o === 'object' && !Array.isArray(o) && typeof o.status === 'string' && o.status) return o;
+  // The CLOB answers an order it has no record of with 200 and an empty body ("null" or nothing): only that means none.
+  if (o === null || o === '' || o === undefined || (typeof o === 'string' && o.trim() === 'null')) return null;
+  throw new Error('Polymarket\'s CLOB gave an answer about the order that couldn\'t be read');
 }
 
 /** Polymarket's answer to a posted order: 'matched' and 'unmatched' are final; anything else ('delayed', 'live') isn't. */
 const finalAnswer = a => ['matched', 'unmatched'].includes(a?.status);
 
-/** The order ended, by Polymarket's own record: what it filled, in pUSD and shares. null while it isn't over. */
+/** Polymarket's states for an order that is over. Any other state (LIVE, DELAYED, one it adds later) isn't taken as over. */
+const ENDED = new Set(['MATCHED', 'CANCELED', 'CANCELLED', 'CANCELED_MARKET_RESOLVED', 'UNMATCHED', 'INVALID']);
+/**
+ * The order ended, by Polymarket's own record: what it filled, in pUSD and shares. null while it isn't over, or when the
+ * record lacks what it filled. A buy's pUSD is counted at its limit price: never less than it paid.
+ */
 function outcomeOf(o) {
   const st = String(o.status || '').toUpperCase();
-  if (['LIVE', 'DELAYED', 'UNMATCHED_DELAYED'].includes(st)) return null;
-  const shares = Number(o.size_matched || 0);
-  return { shares, usd: Math.round(shares * Number(o.price || 0) * 1e6) / 1e6, status: st };
+  if (!ENDED.has(st)) return null;
+  const shares = Number(o.size_matched);
+  const price = Number(o.price);
+  if (o.size_matched === undefined || o.size_matched === null || o.size_matched === '' || !(shares >= 0)) return null;
+  if (shares > 0 && !(price > 0)) return null;
+  return { shares, usd: Math.round(shares * (shares > 0 ? price : 0) * 1e6) / 1e6, status: st };
 }
 
 /**
@@ -430,5 +443,5 @@ function publicConfig() { return { enabled: !whyOff(), session_signer: env.polym
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, finalAnswer, reconcile, getOrder, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

@@ -202,7 +202,13 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   The trade service closes at most what that open filled, on its side. It
   first asks Hyperliquid whether the copy's stop-loss or take-profit filled;
   if one did, nothing is sent. If the open's own outcome is still `unknown`,
-  the close is capped at what the open could have bought.
+  it's read from Hyperliquid first and the close is sized from what it
+  filled; if Hyperliquid can't say yet, nothing is sent and the user is told to
+  close it on the Perps page. Once the copy is closed, its own stop-loss and
+  take-profit are cancelled (after the close, so a close that doesn't go
+  through leaves the copy protected): left resting at the copy's size, they
+  could close part of a position the user holds themselves. If one can't be
+  cancelled, the close says so.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
@@ -508,10 +514,13 @@ the blocks refuse everyone.
   revoking.
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
-  answer recorded as `unknown`, counted in full and read back by its client id,
-  or failed once Hyperliquid shows it was never placed; nothing signed, and the
+  answer recorded as `unknown`, counted in full and read back by its client id
+  at what its fills paid (not its limit price; it stays `unknown` until its
+  fills are there), or failed once Hyperliquid shows it was never placed; nothing signed, and the
   grant ended, for an account whose agent list lacks RektBull's; a copy's close
-  sized to what the copy filled, and nothing once its stop-loss closed it; and
+  sized to what the copy filled (a lost copy read back first, nothing sent
+  while it can't be), its stop-loss cancelled once it's closed, and nothing
+  once its stop-loss closed it; and
   stopping a follow cancels its queued opens.
 - `test/hlCopy.test.js`: following (the grant, the fee approval, the
   settings), a trader's results, copying opens and closes with their fees, a

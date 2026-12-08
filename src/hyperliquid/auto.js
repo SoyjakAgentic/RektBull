@@ -51,6 +51,7 @@ const STALE_MS = 2 * 60 * 1000; // a queued order older than this is refused, no
 const LOCK_ID = 727033; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727045; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
 const RECONCILE_AFTER_MS = 2 * 60 * 1000; // an unknown order is looked up once its expiresAfter (30 s) has long passed
+const NEVER_PLACED_MS = 45 * 1000; // past its expiresAfter (30 s after signing): Hyperliquid will never place it now
 // An order whose answer was lost counts at its full amount until Hyperliquid says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 
@@ -346,47 +347,84 @@ async function endGrant(g, why) {
 
 /**
  * What a copy's close may close: at most what the copy itself filled, on its side, and nothing once its own stop-loss
- * or take-profit has filled (audit B, finding 2). { size } in coins, or { none: reason } when there's nothing to close.
+ * or take-profit has filled (audit B, finding 2). { size, exits } in coins, with the copy's stop-loss and take-profit
+ * still resting (cancelled once the copy is closed), or { none: reason } when there's nothing to close. A copy whose
+ * answer was lost is read from Hyperliquid first: its close is sized from what it filled, never from what it asked for.
  */
-async function copiedSize(intent, pos, wallet, mark) {
-  const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
+async function copiedSize(intent, pos, wallet) {
+  let { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
   if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
   if (pos.side !== open.side) return { none: `your ${intent.coin} position is a ${pos.side}, and the copy was a ${open.side}: copying didn't open it` };
-  const results = Array.isArray(open.result) ? open.result : [];
-  if (open.status === 'unknown') return { size: Math.min(pos.size, Number(open.size_usd) * (1 + band()) / mark) }; // at most what it could have bought
+  if (open.status === 'unknown') {
+    open = await settle({ ...open, wallet }, { neverPlacedAfterMs: NEVER_PLACED_MS });
+    if (open.status === 'unknown') return { none: `what the copy filled couldn't be read from Hyperliquid yet (${open.why || 'it isn\'t settled'}). Close it on the Perps page if you want it closed now` };
+  }
   if (open.status !== 'done') return { none: 'the copy never opened' };
+  const results = Array.isArray(open.result) ? open.result : [];
   const size = results.filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
   if (!(size > 0)) return { none: 'the copy never filled' };
+  const exits = [];
   for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
     const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
     if (['filled', 'triggered'].includes(st?.order?.status)) return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+    if (st?.order?.status === 'open') exits.push(Number(x.oid));
   }
-  return { size: Math.min(pos.size, size) };
+  return { size: Math.min(pos.size, size), exits };
 }
 
 /**
- * Orders whose answer was lost: looked up on Hyperliquid by the client id they were sent with. Each carried an
- * expiresAfter 30 seconds after it was signed, so one Hyperliquid has never seen by now never will be placed.
+ * What an order whose answer was lost filled, from the user's own fills on Hyperliquid (the fills carry the order's
+ * id): { size, usd }, or null when its fills aren't all there yet.
  */
+async function fillsOf(wallet, oid, filledSz) {
+  const fills = (await hl.info({ type: 'userFills', user: wallet }, { ttl: 0 }) || []).filter(f => Number(f.oid) === Number(oid));
+  const size = fills.reduce((s, f) => s + Number(f.sz), 0);
+  const usd = fills.reduce((s, f) => s + Number(f.sz) * Number(f.px), 0);
+  if (!(size > 0) || Math.abs(size - filledSz) > filledSz * 1e-6 || !(usd > 0)) return null;
+  return { size, usd };
+}
+
+/**
+ * Reads one order whose answer was lost from Hyperliquid, by the client id it was sent with, and records what it did:
+ * the row as it is now, with `why` when it's still unknown. Hyperliquid's own fills give what it paid or got (a sale can
+ * fill above its limit). One Hyperliquid has never seen neverPlacedAfterMs after it was signed never will be: each
+ * carried an expiresAfter 30 seconds on.
+ */
+async function settle(r, { neverPlacedAfterMs }) {
+  const still = why => ({ ...r, why });
+  const st = await hl.info({ type: 'orderStatus', user: r.wallet, oid: cloidOf(r) }, { ttl: 0 });
+  if (st?.status === 'unknownOid') {
+    if (Date.now() - new Date(r.finished_at).getTime() < neverPlacedAfterMs) return still('Hyperliquid doesn\'t show it yet');
+    const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET status = 'failed', filled_usd = 0, error = 'Hyperliquid has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown' RETURNING *`, [r.id]);
+    return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
+  }
+  const o = st?.order?.order;
+  if (!o || ['open', 'triggered'].includes(st.order.status)) return still('it isn\'t settled yet');
+  const filledSz = Math.max(0, Number(o.origSz) - Number(o.sz));
+  if (!Number.isFinite(filledSz)) return still('Hyperliquid\'s answer about it couldn\'t be read');
+  let usd = 0;
+  let avgPx = null;
+  if (filledSz > 0) {
+    const f = await fillsOf(r.wallet, o.oid, filledSz);
+    if (!f) return still('its fills aren\'t all on Hyperliquid yet');
+    usd = Math.round(f.usd * 100) / 100;
+    avgPx = f.usd / f.size;
+  }
+  const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
+    ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
+  const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
+    [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+  return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
+}
+
+/** Orders whose answer was lost, read back from Hyperliquid once their expiresAfter has long passed. */
 async function reconcile() {
   const { rows } = await db.query(
     `SELECT i.*, g.wallet FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
      WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY i.finished_at LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
   for (const r of rows) {
     try {
-      const st = await hl.info({ type: 'orderStatus', user: r.wallet, oid: cloidOf(r) });
-      if (st?.status === 'unknownOid') {
-        await db.query(`UPDATE hl_auto_intents SET status = 'failed', filled_usd = 0, error = 'Hyperliquid has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
-        continue;
-      }
-      const o = st?.order?.order;
-      if (!o || ['open', 'triggered'].includes(st.order.status)) continue; // not settled yet
-      const filledSz = Math.max(0, Number(o.origSz) - Number(o.sz));
-      const usd = Math.round(filledSz * Number(o.limitPx) * 100) / 100; // its limit price: at most what it paid
-      const note = filledSz > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
-        ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Perps page.' : '';
-      await db.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4 WHERE id = $1 AND status = 'unknown'`,
-        [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: Number(o.limitPx) }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`]);
+      await settle(r, { neverPlacedAfterMs: RECONCILE_AFTER_MS });
     } catch (err) {
       logger.warn('automatic perps order not reconciled yet', { intent: r.id, error: err.message });
     }
@@ -435,14 +473,17 @@ async function execute(row) {
     const pos = acct.positions.find(p => p.coin === intent.coin) || null;
     const results = [];
     let closeFee = null; // the fee a close carried, for its Points
+    let warning = null; // something the user must see on an order that otherwise went through
 
     if (intent.side === 'close') {
       if (!pos) return fail(intent, `There is no ${intent.coin} position to close.`);
       let size = pos.size;
+      let exits = [];
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
-        const c = await copiedSize(intent, pos, g.wallet, mark);
+        const c = await copiedSize(intent, pos, g.wallet);
         if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         size = c.size;
+        exits = c.exits;
       }
       const sz = H.formatSize(size, m.sz_decimals);
       if (!(Number(sz) > 0)) return fail(intent, `What copying opened in ${intent.coin} is smaller than Hyperliquid's smallest order. Nothing was sent.`);
@@ -456,6 +497,8 @@ async function execute(row) {
       inFlight = true;
       results.push(...await send(action));
       inFlight = false;
+      const closed = results.filter(x => x.filled && !x.exit).reduce((a, x) => a + Number(x.size), 0);
+      if (exits.length && closed >= Number(sz) * (1 - 1e-9)) warning = await cancelExits(exits, m.asset, intent, g.wallet, results);
     } else {
       const refusal = markets.autoRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.coin} is no longer deep enough for automatic trading (${refusal}).`);
@@ -526,7 +569,7 @@ async function execute(row) {
     const refusedAll = results.length && results.filter(x => !x.exit).every(x => x.error);
     await db.query(
       `UPDATE hl_auto_intents SET status = $2, result = $3, filled_usd = $4, error = $5, finished_at = now() WHERE id = $1`,
-      [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : null],
+      [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : warning],
     );
     logger.info('automatic perps order sent', { intent: intent.id, filled_usd: filledUsd });
     await finished(intent.id);
@@ -540,6 +583,28 @@ async function execute(row) {
     if (inFlight && !(err instanceof AutoRefused) && !(err.isHyperliquid && err.status === 503)) return unknown(intent, `No answer from Hyperliquid (${err.message}).`);
     await fail(intent, err instanceof AutoRefused || err.isHyperliquid ? err.message : `Not sent: ${err.message}`);
   }
+}
+
+/**
+ * Once a copy is closed, its own stop-loss and take-profit are cancelled: they were placed at the copy's size, and left
+ * resting they could later close a position the user holds themselves in the same coin. They're cancelled after the
+ * close, not before, so a close that doesn't go through leaves the copy still protected. Returns a warning for the
+ * user when one couldn't be cancelled (null when all were).
+ */
+async function cancelExits(oids, asset, intent, wallet, results) {
+  try {
+    const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, wallet));
+    const statuses = answer?.status === 'ok' ? answer.response?.data?.statuses || [] : [];
+    // "already canceled, or filled": Hyperliquid may have cancelled it itself when the position closed.
+    const left = oids.filter((o, i) => statuses[i] !== 'success' && !/already canceled/i.test(statuses[i]?.error || ''));
+    results.push({ exit: true, cancelled: oids.filter(o => !left.includes(o)), ...(left.length ? { not_cancelled: left } : {}) });
+    if (!left.length) return null;
+    logger.error('copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, left, answer });
+  } catch (err) {
+    results.push({ exit: true, not_cancelled: oids, error: err.message });
+    logger.error('copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, error: err.message });
+  }
+  return `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${intent.coin} position.`;
 }
 
 /** One pass of the trade service: end lapsed grants, honour the emergency stop, send what's queued. */

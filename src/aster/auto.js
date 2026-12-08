@@ -319,44 +319,80 @@ async function settled(o, intent, wallet, purpose) {
  * What a copy's close may close: at most what the copy itself filled, on its side, and nothing once its own stop-loss
  * or take-profit has filled (audit B, finding 2). { qty } or { none: reason }.
  */
-async function copiedQty(intent, pos, wallet, purpose, m) {
-  const { rows: [open] } = await db.query('SELECT * FROM aster_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
+async function copiedQty(intent, pos, wallet, purpose) {
+  let { rows: [open] } = await db.query('SELECT * FROM aster_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
   if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
   const amt = Number(pos.positionAmt);
   const side = amt > 0 ? 'long' : 'short';
   if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };
-  if (open.status === 'unknown') return { qty: Math.min(Math.abs(amt), Number(open.size_usd) * (1 + band()) / m.mark) };
+  if (open.status === 'unknown') { // read it from Aster first: the close is sized from what it filled, never what it asked for
+    open = await settle({ ...open, wallet });
+    if (open.status === 'unknown') return { none: `what the copy filled couldn't be read from Aster yet (${open.why || 'it isn\'t settled'}). Close it on the Aster page if you want it closed now` };
+  }
   if (open.status !== 'done') return { none: 'the copy never opened' };
   const results = Array.isArray(open.result) ? open.result : [];
   const qty = Number(results.find(x => !x.exit)?.executedQty || 0);
   if (!(qty > 0)) return { none: 'the copy never filled' };
+  const exits = [];
   for (const x of results.filter(r => r.exit && r.orderId)) { // its stop-loss and take-profit
     const st = await call('queryOrder', { symbol: intent.symbol, orderId: String(x.orderId) }, wallet, purpose);
     if (st?.status === 'FILLED') return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+    if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
   }
-  return { qty: Math.min(Math.abs(amt), qty) };
+  return { qty: Math.min(Math.abs(amt), qty), exits };
 }
 
-/** Orders whose outcome is unknown: read from Aster by their client id (the intent's id). */
+/**
+ * Once a copy is closed, its own stop-loss and take-profit are cancelled: placed at the copy's size, left resting they
+ * could later close a position the user holds themselves in the same symbol. After the close, not before, so a close
+ * that doesn't go through leaves the copy still protected. A warning for the user when one couldn't be cancelled.
+ */
+async function cancelExits(orderIds, intent, wallet, purpose, results) {
+  const left = [];
+  for (const orderId of orderIds) {
+    try {
+      const r = await call('cancel', { symbol: intent.symbol, orderId }, wallet, purpose);
+      if (r?.status !== 'CANCELED') left.push(orderId);
+    } catch (err) {
+      if (err.asterCode !== -2011) left.push(orderId); // "Unknown order sent": it's gone already
+    }
+  }
+  results.push({ exit: true, cancelled: orderIds.filter(o => !left.includes(o)), ...(left.length ? { not_cancelled: left } : {}) });
+  if (!left.length) return null;
+  logger.error('Aster copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, left });
+  return `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${intent.symbol} position.`;
+}
+
+/**
+ * Reads one order whose outcome is unknown from Aster, by its client id (the intent's id), and records what it did: the
+ * row as it is now, with `why` while it's still unknown. One Aster has no record of NEVER_PLACED_MS on was never placed.
+ */
+async function settle(r) {
+  let o;
+  try { o = await call('queryOrder', { symbol: r.symbol, origClientOrderId: r.id }, r.wallet, `reconcile:${r.id}`); } catch (err) {
+    if (err.asterCode === -2013 && Date.now() - new Date(r.finished_at).getTime() > NEVER_PLACED_MS) { // "Order does not exist"
+      const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET status = 'failed', filled_usd = 0, error = 'Aster has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown' RETURNING *`, [r.id]);
+      return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
+    }
+    return { ...r, why: err.asterCode === -2013 ? 'Aster doesn\'t show it yet' : err.message };
+  }
+  if (!SETTLED.has(o?.status)) return { ...r, why: 'it isn\'t settled yet' };
+  const usd = Math.round(filledOf(o) * 100) / 100;
+  const note = Number(o.executedQty) > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
+    ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Aster page.' : '';
+  const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET status = 'done', filled_usd = $2, result = $3, error = $4 WHERE id = $1 AND status = 'unknown' RETURNING *`,
+    [r.id, usd, JSON.stringify([{ ...o, reconciled: true }]), `Its answer was lost; Aster shows it ${o.status}.${note}`]);
+  return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
+}
+
+/** Orders whose outcome is unknown, read back from Aster a little after. */
 async function reconcile() {
   const { rows } = await db.query(
     `SELECT i.*, g.wallet FROM aster_auto_intents i JOIN aster_auto_grants g ON g.id = i.grant_id
      WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1) ORDER BY i.finished_at LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
   for (const r of rows) {
     try {
-      let o;
-      try { o = await call('queryOrder', { symbol: r.symbol, origClientOrderId: r.id }, r.wallet, `reconcile:${r.id}`); } catch (err) {
-        if (err.asterCode === -2013 && Date.now() - new Date(r.finished_at).getTime() > NEVER_PLACED_MS) { // "Order does not exist"
-          await db.query(`UPDATE aster_auto_intents SET status = 'failed', filled_usd = 0, error = 'Aster has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
-        }
-        continue;
-      }
-      if (!SETTLED.has(o?.status)) continue;
-      const usd = Math.round(filledOf(o) * 100) / 100;
-      const note = Number(o.executedQty) > 0 && r.side !== 'close' && (r.stop_loss_pct || r.take_profit_pct)
-        ? ' It filled, but its stop-loss and take-profit weren\'t placed: set them on the Aster page.' : '';
-      await db.query(`UPDATE aster_auto_intents SET status = 'done', filled_usd = $2, result = $3, error = $4 WHERE id = $1 AND status = 'unknown'`,
-        [r.id, usd, JSON.stringify([{ ...o, reconciled: true }]), `Its answer was lost; Aster shows it ${o.status}.${note}`]);
+      await settle(r);
     } catch (err) {
       logger.warn('automatic Aster order not reconciled yet', { intent: r.id, error: err.message });
     }
@@ -381,15 +417,18 @@ async function execute(row) {
     const purpose = intent.id;
     const pos = await positionOf(g.wallet, intent.symbol, purpose);
     let feeCharged = null;
+    let warning = null; // something the user must see on an order that otherwise went through
 
     if (intent.side === 'close') {
       if (!pos) return fail(intent, `There is no ${intent.symbol} position to close.`);
       const amt = Number(pos.positionAmt);
       const buy = amt < 0;
       let qty = String(Math.abs(amt));
+      let exits = [];
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
-        const c = await copiedQty(intent, pos, g.wallet, purpose, m);
+        const c = await copiedQty(intent, pos, g.wallet, purpose);
         if (c.none) return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
+        exits = c.exits;
         qty = A.toStep(c.qty, m.step);
         if (!(Number(qty) > 0)) return fail(intent, `What copying opened in ${intent.symbol} is smaller than Aster's smallest order. Nothing was sent.`);
       }
@@ -402,6 +441,7 @@ async function execute(row) {
       inFlight = false;
       if (!o) return unknown(intent, `Aster accepted the close but didn't say what filled (${sent?.status || 'no status'}).`, [sent]);
       results.push(o);
+      if (exits.length && Number(o.executedQty) >= Number(qty)) warning = await cancelExits(exits, intent, g.wallet, purpose, results);
     } else {
       const refusal = deepRefusal(m);
       if (refusal) return fail(intent, `Not opened: ${intent.symbol} is no longer deep enough for automatic trading (${refusal}).`);
@@ -458,8 +498,8 @@ async function execute(row) {
       }
     }
     const filled = filledOf(results.find(x => !x.exit));
-    await db.query(`UPDATE aster_auto_intents SET status = 'done', result = $2, filled_usd = $3, finished_at = now() WHERE id = $1`,
-      [intent.id, JSON.stringify(results), Math.round(filled * 100) / 100]);
+    await db.query(`UPDATE aster_auto_intents SET status = 'done', result = $2, filled_usd = $3, error = $4, finished_at = now() WHERE id = $1`,
+      [intent.id, JSON.stringify(results), Math.round(filled * 100) / 100, warning]);
     logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
   } catch (err) {
     // Aster's own refusal (an error code, HTTP 4xx) or the relay's means nothing was placed; anything else may have been.

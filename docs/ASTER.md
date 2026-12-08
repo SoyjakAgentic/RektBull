@@ -120,6 +120,11 @@ their limits.
   becomes `done` with what filled (the user is told to set its stop-loss on the Aster page, since that wasn't placed),
   or `failed` once Aster still has no such order 15 minutes on. An answer with Aster's own error code sent nothing, so
   it stays `failed`.
+- **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, and nothing once the
+  copy's own stop-loss or take-profit filled. A copy whose outcome is still `unknown` is read from Aster first; while
+  Aster can't say what it filled, nothing is sent and the user is told to close it on the Aster page. Once the copy is
+  closed, its own stop-loss and take-profit are cancelled (after the close, so one that doesn't go through leaves the
+  copy protected): left resting at the copy's size, they could close part of the user's own position.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
@@ -153,7 +158,8 @@ their limits.
 - `test/asterAutoResult.test.js` (audit B's findings, against Postgres): every order asks for `RESULT` with its client
   id; what filled counts against the day, and every filled open gets its stop-loss; an `ACK` answer is read back by the
   client id; a lost answer is `unknown`, counted in full, reconciled, or failed once Aster has no such order; and a
-  copy's close is sent when the trader closes, sized to what the copy filled.
+  copy's close is sent when the trader closes, sized to what the copy filled (a lost copy read back from Aster first,
+  nothing sent while it can't be), and the copy's stop-loss is cancelled once it's closed.
 
 ## Not yet
 
