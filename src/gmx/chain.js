@@ -7,6 +7,7 @@
 const { ethers } = require('ethers');
 const rpc = require('../providers/rpc');
 const C = require('./constants');
+const { cached } = require('../lib/cache');
 
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 const MC = new ethers.Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)']);
@@ -73,4 +74,27 @@ async function orders(owner) {
   }));
 }
 
-module.exports = { uints, settings, wallet, positions, orders, MULTICALL3 };
+/**
+ * A referral code on GMX's ReferralStorage: who GMX records as its owner, and the owner's tier (GMX's share of its own
+ * position fee given back, and how much of that goes to the trader as a discount), both in basis points. Cached ten
+ * minutes: they change only when the owner or GMX's governance changes them.
+ */
+async function referralCode(code32) {
+  return cached(`gmx:referral:${code32}`, 600, async () => {
+    const RS = C.ADDRESSES.referralStorage;
+    const [owner] = await call(RS, C.REFERRAL_STORAGE, 'codeOwners', [code32]);
+    if (/^0x0{40}$/i.test(owner)) return { owner: null, total_rebate_bps: 0, discount_share_bps: 0 };
+    const [[tier], [custom]] = await Promise.all([call(RS, C.REFERRAL_STORAGE, 'referrerTiers', [owner]), call(RS, C.REFERRAL_STORAGE, 'referrerDiscountShares', [owner])]);
+    const [totalRebate, discountShare] = await call(RS, C.REFERRAL_STORAGE, 'tiers', [tier]);
+    // ReferralUtils.getReferralInfo: the owner's own discount share, when set, replaces the tier's.
+    return { owner: owner.toLowerCase(), tier: Number(tier), total_rebate_bps: Number(totalRebate), discount_share_bps: Number(custom || discountShare) };
+  });
+}
+
+/** The referral code GMX records for a trader (zero when they have none). Read fresh: an order can set it. */
+async function traderReferralCode(account) {
+  const [code] = await call(C.ADDRESSES.referralStorage, C.REFERRAL_STORAGE, 'traderReferralCodes', [account]);
+  return code;
+}
+
+module.exports = { uints, settings, wallet, positions, orders, referralCode, traderReferralCode, MULTICALL3 };

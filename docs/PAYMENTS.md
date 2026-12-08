@@ -379,6 +379,10 @@ when it's created and takes the fee from the order's size **only when it execute
 - **No approval for the fee**: the only approval is the order's own USDC, exactly, to GMX's Router, for trading.
 - The receiver claims what's built up with `ExchangeRouter.claimUiFees`. Points and referral credit on GMX fees aren't
   counted yet.
+- **GMX's referral program** (`GMX_REFERRAL_CODE`, [GMX.md](GMX.md#gmxs-referral-program-rektbulls-code)): for a trader
+  with no code of their own, orders carry RektBull's code, so GMX gives back part of **its own** position fee: on GMX's
+  first tier, 5% off for the trader and 5% to RektBull. It's paid from GMX's fee, never charged to the trader; GMX keeps
+  any code a trader already has.
 
 ## Polymarket fees (builder code)
 
