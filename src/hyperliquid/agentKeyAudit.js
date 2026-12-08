@@ -149,7 +149,8 @@ async function notifyPending() {
   const { rows } = await db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, unmatched FROM kms_audit_runs
     WHERE error IS NULL AND notified_at IS NULL AND jsonb_array_length(unmatched) > 0 ORDER BY day`);
   for (const r of rows) {
-    const ok = await alert('kms_audit_unmatched', 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
+    // One alert per day checked: owners' alerts are kept to one a day per kind, and a pass can find several days.
+    const ok = await alert(`kms_audit_unmatched:${r.day}`, 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
       `On ${r.day}: ${r.unmatched.map(u => `${u.address || u.key_version}: ${u.kms} in KMS's log, ${u.logged} asked for${u.excess ? ` (${u.excess} more in all than asked for)` : ''} (${u.why})`).join('; ')}. ` +
       'Someone else may be signing with these keys. Remove the trade service\'s role on the hl-agents key ring to stop all signing (docs/HYPERLIQUID.md, "The agent keys"), then look into it.');
     if (!ok) return;

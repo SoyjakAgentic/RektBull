@@ -343,6 +343,18 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   out = await audit.tick({ now });
   assert.deepEqual(out.find(r => r.unmatched.length).unmatched.map(u => u.why.slice(0, 12)), ['a key on the', 'a key import']);
 
+  // Two days with signatures RektBull didn't ask for, found in one pass: the owners are told of each day.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const kept = [kmsLog, imports];
+  imports = [];
+  kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(3).getTime() + 3600000)), sig(k.key_version, new Date(day(0).getTime() + 3600000))]);
+  out = await audit.tick({ now });
+  assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [3, 0].map(n => day(n).toISOString().slice(0, 10)));
+  a = await alerts();
+  assert.equal(a.length, 2, 'one alert per day, not one a day');
+  assert.deepEqual(a.map(x => x.detail.reasons[0].text.slice(3, 13)), [3, 0].map(n => day(n).toISOString().slice(0, 10)));
+  [kmsLog, imports] = kept;
+
   // Alerting fails: the day is recorded, and the owners are told on a later pass.
   await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
   const owners = require('../src/alerts/owners');
