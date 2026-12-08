@@ -152,12 +152,12 @@ carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
 | Only the trade service's account has any role on the ring (create, sign, disable); the API and the worker have none | IAM (docs/DEPLOY.md) |
 | No key is ever imported | IAM: no one is given the right to import (`cloudkms.importJobs.create`); the check above refuses a version KMS shows as imported; the daily check alerts on any import on the ring. Google has no org policy that blocks import itself; the org policies that exist hold keys to HSM, destruction to disabled keys, and the destroy wait to at least 30 days |
 | Only a signed-in account with at least $10 on Hyperliquid gets a key | The API (`POST /v1/hyperliquid/auto/agent-key`) |
-| An unapproved key is offered again for 24 hours, not remade; at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account |
+| An unapproved key is offered again for 24 hours, not remade (not with under a minute left: granting with it would be refused); at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account and one for the overall cap |
 | A key belongs to one account for good and to one grant: never offered to another account, never approved twice | The database (one address, one grant), checked when granting and before every send |
 | Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service (`extraAgents`, `userRole`) |
-| A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above), or after 24 hours unapproved | The trade service (`retire`), on its next pass; a disable that fails is retried |
+| A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above, before an order or when an order is read back), or after 24 hours unapproved; a key disabled in KMS ends its grant | The trade service (`retire`), on its next pass, even while automatic trading is off; a disable that fails is retried |
 | Keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
-| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log; a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role |
+| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted per key from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged); a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first), and an alert that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
 
 **What it costs.** An active HSM key version costs about $2.50 a month (about
 $1.00 past 2,000 in an account), billed by the hour, and $0.03 per 10,000
@@ -179,7 +179,8 @@ it was made (a grant lasts at most 30 days, after at most a day unapproved).
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
 remove the trade service's role on the `hl-agents` ring; to stop one account,
-disable its key version in KMS (its next order fails, and the grant ends).
+disable its key version in KMS (its next order fails, nothing is sent, and the
+grant ends; the order is failed with that reason).
 
 **Grants from before per-grant keys** (approved for the old shared agent,
 `HL_AGENT_ADDRESS`): ended on the trade service's first pass, their queued
@@ -598,7 +599,7 @@ the blocks refuse everyone.
   stop-loss cancelled once it's fully closed, and nothing once its stop-loss
   closed it (nothing, and nothing cancelled, while it has only triggered); a
   read-back that signs no cancel once the user stopped automatic trading or
-  while RektBull has paused it; and
+  while RektBull has paused it, nor once the agent is gone (the grant ends); and
   stopping a follow cancels its queued opens.
 - `test/hlAgentKeys.test.js` (one agent key per grant, against Postgres and a
   stand-in KMS that signs with real secp256k1 keys in DER, as KMS does): who
@@ -607,8 +608,11 @@ the blocks refuse everyone.
   software one refused and disabled; a key bound to one account and one grant;
   nothing signed unless Hyperliquid's `userRole` names the account (and the
   grant kept when it can't be read); keys disabled when their grant ends or
-  after 24 hours unapproved; grants on the old shared agent ended; and the
-  daily audit-log check, its alerts and its retry.
+  after 24 hours unapproved; grants on the old shared agent ended; the overall
+  cap held for accounts asking at once; a key disabled in KMS ending its grant;
+  a key with under a minute left not granted; and the daily audit-log check
+  (each day once, a signature across midnight not flagged, run while automatic
+  trading is off, failed days caught up, alerts sent again).
 - `test/hlCopy.test.js`: following (the grant, the fee approval, the
   settings), a trader's results, copying opens and closes with their fees, a
   failed read never taken as a close, the price limit, the follower's own

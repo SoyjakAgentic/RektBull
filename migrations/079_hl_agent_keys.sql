@@ -36,6 +36,8 @@ CREATE TABLE kms_audit_runs (
   checked_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
   kms_count    INTEGER NOT NULL,
   logged_count INTEGER NOT NULL,
+  kms_by_key   JSONB NOT NULL DEFAULT '{}', -- KMS's signatures that day, per key version (summed over the days before)
   unmatched    JSONB NOT NULL DEFAULT '[]', -- keys with more signatures in KMS's audit log than RektBull logged
-  error        TEXT
+  error        TEXT,
+  notified_at  TIMESTAMPTZ               -- when the owners were alerted of what was unmatched (retried until then)
 );

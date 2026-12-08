@@ -362,6 +362,11 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   assert.equal(s.sent.slice(n).length, 0, 'nothing signed without the agent');
   ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
   assert.equal(lc.status, 'done'); assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/);
+  // The agent is gone, so the grant ends, as it would before an order.
+  ({ rows: [last] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [s.grant.id]));
+  assert.equal(last.status, 'revoked');
+  // (The rest of this test needs a live grant again; nothing below signs.)
+  await s.db.query(`UPDATE hl_auto_grants SET status = 'active', ended_at = NULL WHERE id = $1`, [s.grant.id]);
 
   // 3. Stopping the follow cancels an open it queued and hasn't sent.
   s.held[leader] = [pos('SOL', 10, 71.9)];
@@ -484,9 +489,9 @@ test('a copy whose stop-loss has triggered but not filled isn\'t closed yet, and
   assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
 });
 
-test('a read-back signs no cancel once the user has stopped automatic trading, or while RektBull has paused it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('a read-back signs no cancel once the user has stopped automatic trading, while RektBull has paused it, or once the agent is gone (the grant ends)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const stops = require('../src/admin/stops');
-  for (const how of ['revoked', 'paused']) {
+  for (const how of ['revoked', 'paused', 'replaced']) {
     const s = await setup(t);
     const leader = ethers.Wallet.createRandom().address.toLowerCase();
     s.held[leader] = [];
@@ -506,7 +511,8 @@ test('a read-back signs no cancel once the user has stopped automatic trading, o
     let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
     assert.equal(lc.status, 'unknown');
     if (how === 'revoked') await auto.revoke(s.acct);
-    else await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+    else if (how === 'paused') await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+    else s.agentListed = false; // the user replaced RektBull's agent on Hyperliquid: the grant ends, as before an order
     t.after(() => stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
     s.orderStatus = b => (b.oid === auto.cloidOf(lc)
       ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth), sz: '0', limitPx: '1800' } } }
@@ -521,5 +527,7 @@ test('a read-back signs no cancel once the user has stopped automatic trading, o
     assert.ok(lc.result.some(x => x.not_cancelled?.includes(2)));
     assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the user is told to cancel it');
     if (how === 'paused') await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+    const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE account_id = $1', [s.acct.id]);
+    assert.equal(g.status, how === 'paused' ? 'active' : 'revoked', `${how}: the grant`);
   }
 });

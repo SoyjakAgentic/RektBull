@@ -197,8 +197,7 @@ async function grant(account, body, { before, place = null } = {}) {
   const until = grantValidUntil(body?.approval?.action);
   const agent = String(body.approval.action.agentAddress).toLowerCase();
   // The key must be this account's own open one before anything goes to Hyperliquid; it's claimed with the grant below.
-  const { rows: [open] } = await db.query(`SELECT id FROM hl_agent_keys WHERE account_id = $1 AND address = $2 AND status = 'ready'`, [account.id, agent]);
-  if (!open) no('This approval names an agent key that isn\'t this account\'s open RektBull key. Reload the page for a fresh one.', 422, 'wrong_agent');
+  if (!await keys.claimable(account, agent)) no('This approval names an agent key that isn\'t this account\'s open RektBull key. Reload the page for a fresh one.', 422, 'wrong_agent');
   await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
   const id = crypto.randomUUID();
   const g = await db.tx(async c => {
@@ -370,10 +369,20 @@ async function closeRest(intent, what, q = db) { // q: the transaction that reco
 }
 
 /** Ends a grant whose agent Hyperliquid no longer lists for the account, and cancels what it had queued. */
+/** The grant's signer (agentKeys.signerFor); a key disabled in KMS ends the grant. */
+async function grantSigner(g) {
+  try {
+    return await keys.signerFor(g);
+  } catch (err) {
+    if (err.code === 'agent_key_disabled') await endGrant(g, err.message.replace(/\.$/, ''));
+    throw err;
+  }
+}
+
 async function endGrant(g, why) {
   await db.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1 AND status = 'active'`, [g.id]);
   await db.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE grant_id = $1 AND status = 'queued'`, [g.id, `Cancelled: ${why}. Nothing was sent.`]);
-  logger.warn('automatic perps grant ended: agent not approved on Hyperliquid', { grant: g.id, why });
+  logger.warn('automatic perps grant ended', { grant: g.id, why });
 }
 
 /**
@@ -501,10 +510,13 @@ async function afterCopyClosed(row, wallet) {
     const why = await mayNotSign(row.grant_id);
     if (why) throw new Error(why);
     const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [row.grant_id]);
-    const signer = await keys.signerFor(g); // the grant's own key: refused once the grant has ended
+    const signer = await grantSigner(g); // the grant's own key: refused once the grant has ended
     // Nothing is signed unless Hyperliquid shows the grant's key approved by this account, as before any order.
     const agent = await agentApproved(g);
-    if (!agent.ok) throw new Error(agent.why);
+    if (!agent.ok) {
+      if (!agent.unknown) await endGrant(g, agent.why); // as before an order: a definite answer ends the grant
+      throw new Error(agent.why);
+    }
     const m = await markets.market(row.coin, { ms: 0 });
     warning = await cancelExits(exits, m.asset, row, g, signer, results);
   } catch (err) {
@@ -562,7 +574,13 @@ async function execute(row) {
     if (!intent.close_of && Date.now() - new Date(intent.created_at).getTime() > STALE_MS) return fail(intent, 'Not sent: it waited too long, and the price has moved since. Nothing was sent.');
     // An agent order names no account: Hyperliquid trades it on the account that approved the agent. So nothing is
     // signed unless Hyperliquid shows this grant's own key approved by this account, and trading for it, right now.
-    const signer = await keys.signerFor(g);
+    let signer;
+    try {
+      signer = await grantSigner(g);
+    } catch (err) {
+      if (err.code === 'agent_key_disabled') return fail(intent, `${err.message} Automatic trading has ended for this account. Nothing was sent.`);
+      throw err;
+    }
     const agent = await agentApproved(g);
     if (!agent.ok) {
       if (agent.unknown) return fail(intent, `Your approved agents couldn't be read from Hyperliquid (${agent.why}), so nothing was sent.`);
@@ -741,7 +759,11 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
 
 /** One pass of the trade service: end lapsed grants, honour the emergency stop, send what's queued. */
 async function tick() {
-  if (!env.hlAutoEnabled) return;
+  if (!env.hlAutoEnabled) {
+    // Switched off: nothing is sent, but the keys of grants that ended are still disabled.
+    await keys.retire().catch(err => logger.error('hyperliquid agent keys not retired yet', { error: err.message }));
+    return;
+  }
   const client = await db.getPool().connect();
   try {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);

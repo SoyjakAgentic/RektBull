@@ -3,17 +3,17 @@
  * "The agent keys").
  *
  * The trade service writes every signature it asks KMS for to key_signatures before asking (auto.js). KMS's Data Access
- * audit log records every signature KMS actually made. Once a day, for the UTC day before, this counts KMS's
- * AsymmetricSign entries on each agent key and compares them with what RektBull logged for that key's address: a key
- * KMS signed with more often than RektBull asked is an alarm, and so is a signature on the ring by a key RektBull
+ * audit log records every signature KMS actually made. For each UTC day once it has ended (every day from the first key
+ * on, in order; one that can't be checked is tried again, and the days after wait for it), this counts KMS's
+ * AsymmetricSign entries on each agent key and compares them, summed from the first day, with what RektBull logged for
+ * that key's address: a key KMS signed with more often than RektBull asked is an alarm, and so is a signature on the ring by a key RektBull
  * doesn't know. So is any key import on the ring (Admin Activity log, always on): no one is given the right to import,
- * so one would mean a key whose private part someone else has had. The owners are alerted, and when a log can't be read.
+ * so one would mean a key whose private part someone else has had. The owners are alerted (until the alert goes through), and when a log can't be read.
  *
  * It runs in the worker, which has no KMS role: it only reads the audit log (roles/logging.privateLogViewer).
  */
 const axios = require('axios');
 const db = require('../config/db');
-const env = require('../config/env');
 const logger = require('../config/logger');
 const usage = require('../providers/usage');
 const keys = require('./agentKeys');
@@ -71,70 +71,123 @@ async function kmsEntries(ring, from, to, { log, methods }) {
 
 /** The UTC day before `now`, checked once it has ended (with SLACK_MS for the last signatures to be logged). */
 function dayBefore(now = new Date()) {
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - DAY_MS);
-  return { day: start.toISOString().slice(0, 10), from: start, to: new Date(start.getTime() + DAY_MS) };
+  return dayOf(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - DAY_MS));
 }
+const dayOf = start => ({ day: start.toISOString().slice(0, 10), from: start, to: new Date(start.getTime() + DAY_MS) });
 
+/** True when the owners were alerted (or there was no one to alert); false when it should be tried again. */
 const alert = (kind, title, text) => require('../alerts/owners').alertOwners({ monitorKind: 'kms_audit', source: SOURCE }, kind, title, text)
-  .catch(err => logger.error('kms audit: the owners couldn\'t be alerted', { error: err.message }));
+  .then(() => true, err => { logger.error('kms audit: the owners couldn\'t be alerted', { error: err.message }); return false; });
 
-/** Checks one UTC day: { day, kms_count, logged_count, unmatched }. */
+/**
+ * Checks one UTC day: { day, kms_count, logged_count, kms_by_key, unmatched }. Counted from the first day on: for each
+ * key, every signature KMS made up to the day's end against every one RektBull logged up to SLACK_MS after it. So a
+ * signature logged just before midnight and made just after it counts once, never once on each day, and one KMS made
+ * that RektBull didn't ask for stays over the count until it's found. A key is unmatched on the day its excess grows.
+ * Days before this one must all have been checked (tick() checks them in order).
+ */
 async function check({ day, from, to }) {
   const ring = keys.ring();
   if (!ring) throw new Error('KMS_HL_AGENT_KEY_RING isn\'t set');
   const kms = await kmsEntries(ring, from, to, { log: 'data_access', methods: ['AsymmetricSign'] });
   const imports = await kmsEntries(ring, from, to, { log: 'activity', methods: ['CreateImportJob', 'ImportCryptoKeyVersion'] });
-  const { rows: known } = await db.query('SELECT key_version, address FROM hl_agent_keys WHERE key_version = ANY($1::text[])', [[...kms.keys()]]);
+  const { rows: before } = await db.query(
+    `SELECT e.key AS version, sum(e.value::int)::int AS n FROM kms_audit_runs r, jsonb_each_text(r.kms_by_key) e
+     WHERE r.day < $1 AND r.error IS NULL GROUP BY e.key`, [day]);
+  const kmsBefore = new Map(before.map(r => [r.version, r.n]));
+  const versions = [...new Set([...kms.keys(), ...kmsBefore.keys()])];
+  const { rows: known } = await db.query('SELECT key_version, address FROM hl_agent_keys WHERE key_version = ANY($1::text[])', [versions]);
   const byVersion = new Map(known.map(k => [k.key_version, k.address]));
   const { rows: logged } = await db.query(
-    `SELECT signer, count(*)::int AS n FROM key_signatures WHERE signer = ANY($1::text[]) AND created_at >= $2 AND created_at < $3 GROUP BY signer`,
-    [[...byVersion.values()], new Date(from.getTime() - SLACK_MS), new Date(to.getTime() + SLACK_MS)]);
-  const loggedBy = new Map(logged.map(r => [r.signer, r.n]));
+    `SELECT signer,
+            count(*) FILTER (WHERE created_at < $2)::int AS upto_from,
+            count(*) FILTER (WHERE created_at < $3)::int AS upto_to,
+            count(*) FILTER (WHERE created_at >= $4 AND created_at < $5)::int AS that_day
+     FROM key_signatures WHERE signer = ANY($1::text[]) GROUP BY signer`,
+    [[...new Set(byVersion.values())], new Date(from.getTime() + SLACK_MS), new Date(to.getTime() + SLACK_MS), from, to]);
+  const loggedBy = new Map(logged.map(r => [r.signer, r]));
   const unmatched = [];
   let kmsCount = 0;
+  for (const [version, address] of byVersion) {
+    const l = loggedBy.get(address) || { upto_from: 0, upto_to: 0, that_day: 0 };
+    const was = (kmsBefore.get(version) || 0) - l.upto_from;
+    const now = (kmsBefore.get(version) || 0) + (kms.get(version) || 0) - l.upto_to;
+    if (now > Math.max(0, was)) {
+      unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: 'KMS signed more often than RektBull asked' });
+    }
+  }
   for (const [version, n] of kms) {
     kmsCount += n;
-    const address = byVersion.get(version);
-    if (!address) { unmatched.push({ key_version: version, kms: n, logged: 0, why: 'a key on the ring RektBull has no record of' }); continue; }
-    const mine = loggedBy.get(address) || 0;
-    if (n > mine) unmatched.push({ key_version: version, address, kms: n, logged: mine, why: 'KMS signed more often than RektBull asked' });
+    if (!byVersion.has(version)) unmatched.push({ key_version: version, kms: n, logged: 0, why: 'a key on the ring RektBull has no record of' });
   }
   for (const [resource, n] of imports) unmatched.push({ key_version: resource, kms: n, logged: 0, why: 'a key import on the ring, which no one is allowed' });
-  return { day, kms_count: kmsCount, logged_count: [...loggedBy.values()].reduce((a, b) => a + b, 0), unmatched };
+  const loggedCount = [...loggedBy.values()].reduce((a, r) => a + r.that_day, 0);
+  return { day, kms_count: kmsCount, logged_count: loggedCount, kms_by_key: Object.fromEntries(kms), unmatched };
 }
 
-/** The worker's pass: yesterday, once, after it has ended. A check that couldn't run is tried again next pass. */
-async function tick({ now = new Date() } = {}) {
-  if (!env.hlAutoEnabled || !keys.ring()) return null;
-  const d = dayBefore(now);
-  if (now.getTime() < d.to.getTime() + SLACK_MS) return null;
-  const { rows: [done] } = await db.query('SELECT * FROM kms_audit_runs WHERE day = $1 AND error IS NULL', [d.day]);
-  if (done) return null;
-  let out;
-  try {
-    out = await check(d);
-  } catch (err) {
-    await db.query(
-      `INSERT INTO kms_audit_runs (day, kms_count, logged_count, error) VALUES ($1, 0, 0, $2)
-       ON CONFLICT (day) DO UPDATE SET checked_at = now(), error = EXCLUDED.error`, [d.day, err.message]);
-    logger.error('kms audit: the agent keys couldn\'t be checked against KMS\'s audit log', { day: d.day, error: err.message });
-    await alert('kms_audit_failed', 'The Hyperliquid agent keys couldn\'t be checked against KMS\'s audit log',
-      `The check of ${d.day} didn't run: ${err.message}. It is tried again every hour. Check that Data Access audit logs are on for Cloud KMS and that the worker can read them.`);
-    return { day: d.day, error: err.message };
-  }
-  await db.query(
-    `INSERT INTO kms_audit_runs (day, kms_count, logged_count, unmatched) VALUES ($1, $2, $3, $4)
-     ON CONFLICT (day) DO UPDATE SET checked_at = now(), kms_count = EXCLUDED.kms_count, logged_count = EXCLUDED.logged_count, unmatched = EXCLUDED.unmatched, error = NULL`,
-    [d.day, out.kms_count, out.logged_count, JSON.stringify(out.unmatched)]);
-  if (out.unmatched.length) {
-    logger.error('kms audit: signatures RektBull didn\'t ask for', { day: d.day, unmatched: out.unmatched });
-    await alert('kms_audit_unmatched', 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
-      `On ${d.day}: ${out.unmatched.map(u => `${u.address || u.key_version}: ${u.kms} in KMS's log, ${u.logged} asked for (${u.why})`).join('; ')}. ` +
+const BACKLOG_PER_PASS = 7; // days checked in one pass, oldest first
+
+/**
+ * The days still to check, oldest first: from the day the first agent key was asked for to yesterday (once it has
+ * ended), any without a check that ran. A day that couldn't be checked stays here until it is: the later days wait for
+ * it, since each day's count starts from the days before.
+ */
+async function dueDays(now) {
+  const last = dayBefore(now);
+  if (now.getTime() < last.to.getTime() + SLACK_MS) last.from = new Date(last.from.getTime() - DAY_MS); // yesterday isn't over yet
+  const { rows: [first] } = await db.query('SELECT min(created_at) AS at FROM hl_agent_keys');
+  if (!first?.at) return [];
+  const { rows } = await db.query(
+    `SELECT to_char(d, 'YYYY-MM-DD') AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'UTC')::date, $2::date, interval '1 day') d
+     WHERE NOT EXISTS (SELECT 1 FROM kms_audit_runs r WHERE r.day = d::date AND r.error IS NULL) ORDER BY d LIMIT $3`,
+    [first.at, last.from.toISOString().slice(0, 10), BACKLOG_PER_PASS]);
+  return rows.map(r => dayOf(new Date(`${r.day}T00:00:00Z`)));
+}
+
+/** Owners not yet told of a day's unmatched signatures: told now (each pass until it goes through). */
+async function notifyPending() {
+  const { rows } = await db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, unmatched FROM kms_audit_runs
+    WHERE error IS NULL AND notified_at IS NULL AND jsonb_array_length(unmatched) > 0 ORDER BY day`);
+  for (const r of rows) {
+    const ok = await alert('kms_audit_unmatched', 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
+      `On ${r.day}: ${r.unmatched.map(u => `${u.address || u.key_version}: ${u.kms} in KMS's log, ${u.logged} asked for${u.excess ? ` (${u.excess} more in all than asked for)` : ''} (${u.why})`).join('; ')}. ` +
       'Someone else may be signing with these keys. Remove the trade service\'s role on the hl-agents key ring to stop all signing (docs/HYPERLIQUID.md, "The agent keys"), then look into it.');
-  } else {
-    logger.info('kms audit: every agent key signature matched', { day: d.day, kms: out.kms_count, logged: out.logged_count });
+    if (!ok) return;
+    await db.query('UPDATE kms_audit_runs SET notified_at = now() WHERE day = $1', [r.day]);
   }
+}
+
+/**
+ * The worker's pass, every hour, independent of whether automatic trading is on: the days not yet checked, oldest
+ * first (stopping at one that can't be checked: it's tried again next pass), then any alert not yet delivered.
+ */
+async function tick({ now = new Date() } = {}) {
+  if (!keys.ring()) return null;
+  const out = [];
+  for (const d of await dueDays(now)) {
+    try {
+      const r = await check(d);
+      await db.query(
+        `INSERT INTO kms_audit_runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (day) DO UPDATE SET checked_at = now(), kms_count = EXCLUDED.kms_count, logged_count = EXCLUDED.logged_count,
+           kms_by_key = EXCLUDED.kms_by_key, unmatched = EXCLUDED.unmatched, error = NULL, notified_at = NULL`,
+        [d.day, r.kms_count, r.logged_count, JSON.stringify(r.kms_by_key), JSON.stringify(r.unmatched)]);
+      if (r.unmatched.length) logger.error('kms audit: signatures RektBull didn\'t ask for', { day: d.day, unmatched: r.unmatched });
+      else logger.info('kms audit: every agent key signature matched', { day: d.day, kms: r.kms_count, logged: r.logged_count });
+      out.push(r);
+    } catch (err) {
+      await db.query(
+        `INSERT INTO kms_audit_runs (day, kms_count, logged_count, error) VALUES ($1, 0, 0, $2)
+         ON CONFLICT (day) DO UPDATE SET checked_at = now(), error = EXCLUDED.error`, [d.day, err.message]);
+      logger.error('kms audit: the agent keys couldn\'t be checked against KMS\'s audit log', { day: d.day, error: err.message });
+      await alert('kms_audit_failed', 'The Hyperliquid agent keys couldn\'t be checked against KMS\'s audit log',
+        `The check of ${d.day} didn't run: ${err.message}. It is tried again every hour, and the days after it wait for it. Check that Data Access audit logs are on for Cloud KMS and that the worker can read them.`);
+      out.push({ day: d.day, error: err.message });
+      break;
+    }
+  }
+  await notifyPending();
   return out;
 }
 
-module.exports = { tick, check, dayBefore, kmsEntries, setTransportForTests, SOURCE };
+module.exports = { tick, check, dayBefore, dueDays, kmsEntries, setTransportForTests, SOURCE };
