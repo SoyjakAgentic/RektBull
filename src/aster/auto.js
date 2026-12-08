@@ -342,12 +342,16 @@ async function copiedQty(intent, pos, wallet, purpose) {
   if (!(qty > copied * 1e-9)) return { none: 'the copy is already closed' };
   const results = Array.isArray(open.result) ? open.result : [];
   const exits = [];
+  let byExits = 0; // what the copy's own stop-loss or take-profit already closed of it (one may have partly filled)
   for (const x of results.filter(r => r.exit && r.orderId)) { // its stop-loss and take-profit
     const st = await call('queryOrder', { symbol: intent.symbol, orderId: String(x.orderId) }, wallet, purpose);
     if (st?.status === 'FILLED') return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+    byExits += Number(st?.executedQty) || 0;
     if (['NEW', 'PARTIALLY_FILLED'].includes(st?.status)) exits.push(String(x.orderId));
   }
-  return { qty: Math.min(Math.abs(amt), qty), exits };
+  const left = qty - byExits;
+  if (!(left > copied * 1e-9)) return { none: 'the copy was already closed by its own stop-loss or take-profit' };
+  return { qty: Math.min(Math.abs(amt), left), exits };
 }
 
 /**

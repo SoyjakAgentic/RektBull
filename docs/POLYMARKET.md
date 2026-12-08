@@ -283,7 +283,10 @@ never waits.
   in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
   what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
-  user holds, and the money stays in their Polymarket wallet.
+  user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
+  in full until it's read back, so the next sale is never sized against shares it may already have sold. If a copied
+  buy is still being read back when the trader sells (and copying holds nothing confirmed), nothing is sold and the
+  page says so, for the user to sell by hand; the sale isn't tried again once the buy is read back.
 - **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a
   buy, the region check (as for the AI's entries) and no pause. A sale is never stopped by a pause or the region.
 - **Not copied:** a trade read more than `POLYMARKET_COPY_MAX_AGE_S` (5 minutes) after it happened, or made before

@@ -393,19 +393,37 @@ async function copyBuy(f, sess, sig) {
   }
 }
 
-/** What copying bought (and hasn't sold) for this follow in this outcome, in shares. */
+/**
+ * What copying bought (and hasn't sold) for this follow in this outcome, in shares. A sale whose outcome isn't known yet
+ * (being sent, or no clear answer) counts as sold in full until it's read back, so the next sale is never sized against
+ * shares it may already have sold (and so never reaches the user's own).
+ */
 async function copiedShares(followId, assetId) {
   const { rows: [r] } = await db.query(
-    `SELECT COALESCE(SUM(CASE WHEN side = 'BUY' THEN filled_shares ELSE -filled_shares END), 0) AS n
-     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND status = 'filled'`, [followId, assetId]);
+    `SELECT COALESCE(SUM(CASE WHEN status = 'filled' AND side = 'BUY' THEN filled_shares
+                              WHEN status = 'filled' THEN -filled_shares
+                              WHEN side = 'SELL' AND status IN ('sending', 'unknown') THEN -COALESCE(shares, 0) END), 0) AS n
+     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2`, [followId, assetId]);
   return Math.max(0, Number(r.n));
+}
+
+/** Whether a copied buy in this outcome is still being read back from Polymarket (it may have filled). */
+async function buyPending(followId, assetId) {
+  const { rows: [r] } = await db.query(
+    `SELECT EXISTS (SELECT 1 FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status IN ('sending', 'unknown')) AS p`,
+    [followId, assetId]);
+  return r.p;
 }
 
 /** The trader sold: sell the same share of what copying bought for them, at no less than their price minus the limit. */
 async function copySell(f, sess, sig) {
   if (!f.follow_sells) return null;
   const copied = await copiedShares(f.id, sig.token_id);
-  if (!(copied >= 0.01)) return null; // copying holds none of it: nothing to follow
+  if (!(copied >= 0.01)) {
+    // A copied buy still being read back may hold shares: the sale isn't dropped silently, the user is told.
+    if (await buyPending(f.id, sig.token_id)) return skip(f, sess, sig, 'The trader sold, but what copying bought for them is still being checked with Polymarket: nothing was sold. Sell it on this page if you want out.');
+    return null; // copying holds none of it: nothing to follow
+  }
   const why = await auto.exitBlockedReason(sess); // a sale is never stopped by a pause or the region
   if (why) return skip(f, sess, sig, `The trader sold, but RektBull can't sell for you: ${why}. Sell it on this page.`);
   const floor = Math.max(0.001, Number(sig.price) - Number(f.max_over_cents) / 100);
@@ -459,7 +477,8 @@ async function onSignal(f, sig) {
   }
   if (!automatic) return null;
   // Only what copying would act on: a buy at least the user's minimum; a sale of something copying bought for this trader.
-  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd) : f.follow_sells && await copiedShares(f.id, sig.token_id) >= 0.01;
+  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
+    : f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id));
   if (!relevant) return null;
   if (Date.now() / 1000 - Number(sig.traded_at) > env.polymarketCopyMaxAgeS) {
     const late = `Read ${Math.round((Date.now() / 1000 - Number(sig.traded_at)) / 60)} minutes after the trade, too late to copy at the trader's price: nothing was sent.`;
