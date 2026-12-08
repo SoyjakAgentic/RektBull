@@ -21,6 +21,7 @@ const ADDRESSES = Object.freeze({
   roleStore: '0x3c3d99fd298f679dbc2cecd132b4ec4d0f5e6e72',
   orderVault: '0x31ef83a530fde1b38ee9a18093a333d8bbbc40d5',
   reader: '0xada708aff0f1d784d28cd8ff4d6d977ff9599e5d',
+  referralStorage: '0xe6fab3f0c7199b0d34d7fbe83394fc0e0d06e99d', // GMX's referral codes (the OrderHandler's referralStorage())
   weth: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', // GMX's wrapped native token (execution fees)
   usdc: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', // native USDC: the only collateral RektBull's page uses
 });
@@ -41,6 +42,14 @@ const ERC20 = new ethers.Interface([
   'function balanceOf(address owner) view returns (uint256)',
 ]);
 const DATA_STORE = new ethers.Interface(['function getUint(bytes32 key) view returns (uint256)']);
+const REFERRAL_STORAGE = new ethers.Interface([
+  'function codeOwners(bytes32 code) view returns (address)',
+  'function traderReferralCodes(address account) view returns (bytes32)',
+  'function referrerTiers(address account) view returns (uint256)',
+  'function referrerDiscountShares(address account) view returns (uint256)',
+  'function tiers(uint256 tier) view returns (uint256 totalRebate, uint256 discountShare)',
+  'function registerCode(bytes32 code)',
+]);
 const READER = new ethers.Interface([
   'function getAccountPositions(address dataStore, address account, uint256 start, uint256 end) view returns (((address account,address market,address collateralToken) addresses,(uint256 sizeInUsd,uint256 sizeInTokens,uint256 collateralAmount,int256 pendingImpactAmount,int256 realizedUncappedPnlUsd,int256 realizedPnlUsd,uint256 cappedPnlPoolTokenAmount,uint256 borrowingFactor,uint256 fundingFeeAmountPerSize,uint256 longTokenClaimableFundingAmountPerSize,uint256 shortTokenClaimableFundingAmountPerSize,uint256 increasedAtTime,uint256 decreasedAtTime,int256 cappedPnlReferencePoolPnlUsd,uint256 cappedPnlAllowancePerPrice) numbers,(bool isLong) flags)[])',
   'function getAccountOrders(address dataStore, address account, uint256 start, uint256 end) view returns ((bytes32 orderKey,((address account,address receiver,address cancellationReceiver,address callbackContract,address uiFeeReceiver,address market,address initialCollateralToken,address[] swapPath) addresses,(uint8 orderType,uint8 decreasePositionSwapType,uint256 sizeDeltaUsd,uint256 initialCollateralDeltaAmount,uint256 triggerPrice,uint256 acceptablePrice,uint256 executionFee,uint256 callbackGasLimit,uint256 minOutputAmount,uint256 uiFeeFactor,uint256 updatedAtTime,uint256 validFromTime,uint256 srcChainId) numbers,(bool isLong,bool shouldUnwrapNativeToken,bool isFrozen,bool autoCancel) flags,bytes32[] _dataList) order)[])',
@@ -79,6 +88,6 @@ function toNumber(v, decimals) {
 
 module.exports = {
   CHAIN, CHAIN_ID, CHAIN_HEX, ADDRESSES, USDC_DECIMALS, SOURCE,
-  EXCHANGE_ROUTER, ERC20, DATA_STORE, READER, ORDER_TYPE, ORDER_TYPE_NAME, SWAP_TYPE,
+  EXCHANGE_ROUTER, ERC20, DATA_STORE, READER, REFERRAL_STORAGE, ORDER_TYPE, ORDER_TYPE_NAME, SWAP_TYPE,
   KEYS, uiFeeFactorKey, minCollateralFactorKey, PRECISION, toNumber,
 };

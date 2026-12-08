@@ -54,7 +54,8 @@ and update `constants.js` if not; an order sent to a router that lost its roles 
 - **It pays only the user**: `receiver` and `cancellationReceiver` are the wallet itself; no callback contract, no
   swap path, empty `dataList`. Profit is swapped into USDC (`SwapPnlTokenToCollateralToken`; GMX keeps the profit token
   if that swap fails, it doesn't revert).
-- **No referral code** (zero): a code would replace the one the trader set on GMX.
+- **RektBull's referral code** only for a trader with none of their own, and only while GMX records it as RektBull's
+  (below); otherwise none.
 - **RektBull's UI fee receiver** (`GMX_UI_FEE_RECEIVER`), below.
 - **An execution fee** from GMX's own formula (`GasUtils.adjustGasLimitForEstimate`) with GMX's settings read from its
   DataStore when the order is prepared: `ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1` + `ESTIMATED_GAS_FEE_PER_ORACLE_PRICE` × 3 +
@@ -90,6 +91,27 @@ it **executes**; a cancelled order pays nothing. The receiver claims what's buil
   trading. Each order states the rate it carries.
 - Points and referral credit on GMX fees aren't counted yet (the fees build up in GMX and are claimed in bulk).
 
+## GMX's referral program: RektBull's code
+
+GMX gives part of its **own** position fee back on every trade made under a referral code: some of it to the trader as
+a discount, the rest to the code's owner. The split is GMX's tier for the owner, set by GMX, read live from GMX's
+`ReferralStorage` (`0xe6fab3F0c7199b0d34d7FbE83394fc0e0D06e99d`, the OrderHandler's `referralStorage()`). On
+6 December 2026 a new code's tier (GMX's "Tier 1") gives back 10% of GMX's fee, half each: **5% off GMX's fee for the
+trader, 5% of it to RektBull**. GMX's higher tiers (by its own review) give 10% off and 10% or 15% to the owner. GMX
+pays it from its own fee: it costs the trader nothing, and lowers what they pay GMX. GMX says an owner's share from any
+one trader on Arbitrum stops after 12 months or $20,000, whichever is first; the trader's discount doesn't.
+
+- Orders carry `GMX_REFERRAL_CODE` **only when the trader's wallet has no code of its own**. GMX itself never replaces
+  a trader's code from an order (`ReferralUtils.setTraderReferralCode` returns when they have one), and RektBull sends
+  none then. The first order that carries it sets it on the trader's account at GMX; the trader can change it on GMX at
+  any time.
+- **Only while GMX records the code as `GMX_REFERRAL_OWNER`'s** (`codeOwners`, read before each order, cached ten
+  minutes). An unregistered code, or one registered by someone else, is never sent: a trader must never be given a code
+  whose rewards go elsewhere, or a dead one.
+- The order's summary and the page say which: RektBull's code with its discount, or the trader's own code kept.
+- The owner claims what's built up with `ExchangeRouter.claimAffiliateRewards`, from the owner's address. Points and
+  referral credit on it aren't counted yet.
+
 ## Region blocks and the switch
 
 The venue `gmx` (`src/compliance/regions.js`) defaults to GMX's own terms (gmx.io/terms-and-conditions, §1.1.4 to
@@ -105,8 +127,13 @@ cancelling and reading never stop.
    From it, on Arbitrum, call `ExchangeRouter.setUiFeeFactor(250000000000000000000000000)` (2.5e26 = 0.025%). Set
    `GMX_UI_FEE_RECEIVER` to its address and, if not 0.025%, `GMX_UI_FEE_TENTHS_BPS`.
 2. Set `GMX_ENABLED=true`.
-3. **Test it live with a small position** before telling anyone: open $10 at 2× with a stop-loss, check the order
-   shows RektBull's receiver and rate on GMX, close it, and later claim the fees with `claimUiFees`.
+3. **The referral code (optional).** From an address the owner controls (a Ledger account is fine), on Arbitrum, call
+   `registerCode` on GMX's ReferralStorage with the code as `bytes32` (`ethers.encodeBytes32String('rektbull')`; GMX
+   allows letters, digits and `_`, at most 20). Check `codeOwners` returns that address, then set `GMX_REFERRAL_CODE` and
+   `GMX_REFERRAL_OWNER`. Codes are first come, first served: `rektbull` was unregistered on 6 December 2026.
+4. **Test it live with a small position** before telling anyone: open $10 at 2× with a stop-loss, check the order
+   shows RektBull's receiver and rate on GMX (and, from a wallet with no code, RektBull's referral code), close it, and
+   later claim the fees with `claimUiFees` and the referral share with `claimAffiliateRewards`.
 
 ## Checked live
 
@@ -123,4 +150,4 @@ browser test (`test/browser/gmxPage.js`) check the same orders against stand-ins
 - Automatic copy trading on GMX (needs the owner's exception; GMX's subaccounts can be limited to an action count and
   an expiry, but not to markets or sizes).
 - Limit opens; collateral other than USDC; GMX on Avalanche.
-- Points and referral credit on GMX UI fees.
+- Points and referral credit on GMX UI fees and referral rewards.
