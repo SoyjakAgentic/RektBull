@@ -283,7 +283,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
   const { agent } = await granted(s);
   const { rows: [k] } = await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [agent]);
-  const now = new Date();
+  const now = new Date(new Date().setUTCHours(12, 0, 0, 0)); // midday: in the minutes after midnight yesterday isn't over yet
   const d1 = audit.dayBefore(now); // yesterday
   const day = n => new Date(d1.from.getTime() - n * DAY); // n days before yesterday
   // The key was asked for three days before yesterday: every day from then on is checked, oldest first.
