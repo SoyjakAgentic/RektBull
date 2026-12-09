@@ -123,14 +123,14 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   const renamed = await call('POST', '/v1/hyperliquid/exchange', await grantApproval(30, agent, 'my-bot'));
   assert.equal(renamed.status, 422, 'not under another name either'); assert.equal(renamed.body.error, 'use_auto_grant');
   // An approval naming an address that isn't this account's open key: refused before anything is relayed.
-  const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS, key_fee_usd: 30 });
+  const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS, key_fee_usd: 3 });
   assert.equal(other.status, 422); assert.equal(other.body.error, 'wrong_agent');
   // Signed by someone else's wallet: refused, nothing recorded.
-  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval()).action, ethers.Wallet.createRandom()), limits: LIMITS, key_fee_usd: 30 });
+  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval()).action, ethers.Wallet.createRandom()), limits: LIMITS, key_fee_usd: 3 });
   assert.equal(forged.status, 403);
   assert.equal(sent.length, 0);
 
-  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 30 });
+  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 3 });
   assert.equal(g.status, 201, JSON.stringify(g.body));
   assert.equal(g.body.max_trade_usd, 500); assert.equal(g.body.agent_address, agent);
   assert.equal(sent.at(-1).action.type, 'approveAgent');

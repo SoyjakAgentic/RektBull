@@ -232,8 +232,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.locator('#auto-card').waitFor();
     assert.match(await page.textContent('#auto-rb'), /not onchain/);
     assert.match(await page.textContent('#auto-lose'), /margin in your Hyperliquid account/);
-    // What it costs, and why, before anything is approved: $30 of Safety Pro AI credits for the approval's own key.
-    assert.match(await page.textContent('#auto-fee'), /\$30 of Safety Pro AI credits.*when you turn automatic trading on.*Not refunded/);
+    // What it costs, and why, before anything is approved: $3 of Safety Pro AI credits for the approval's own key.
+    assert.match(await page.textContent('#auto-fee'), /\$3 of Safety Pro AI credits.*when you turn automatic trading on.*Not refunded/);
     assert.match(await page.textContent('#auto-fee-why'), /key that signs your automatic orders.*for your account alone.*Only Hyperliquid/);
     const { rows: [me] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);
     await require('../helpers/aiCredits').giveAiCredits(db, me.id, 50);
@@ -248,9 +248,9 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     const { rows: [key] } = await db.query(`SELECT * FROM hl_agent_keys WHERE status = 'granted'`);
     assert.equal(grant.action.agentAddress, key.address, 'the account\'s own key, made for it');
     assert.match(grant.action.agentName, /^rektbull-auto valid_until \d+$/);
-    assert.ok((await page.evaluate(() => window.__confirms)).some(m => /costs \$30 of your Safety Pro AI credits/.test(m) && /Why:/.test(m)), 'the user agreed to the fee first');
+    assert.ok((await page.evaluate(() => window.__confirms)).some(m => /costs \$3 of your Safety Pro AI credits/.test(m) && /Why:/.test(m)), 'the user agreed to the fee first');
     const { rows: [paid] } = await db.query(`SELECT key_fee_usd FROM hl_auto_grants WHERE status = 'active'`);
-    assert.equal(Number(paid.key_fee_usd), 30);
+    assert.equal(Number(paid.key_fee_usd), 3);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     console.log('✔ automatic trading approved with limits');
 

@@ -177,7 +177,7 @@ agent key whose version is disabled, or still enabled more than 32 days after
 it was made (a grant lasts at most 30 days, after at most a day unapproved).
 
 **The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
-automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($30) of Safety Pro AI credits: this period's
+automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's
 allowance first, then a top-up. Only Hyperliquid has it, because only Hyperliquid has a key made per
 approval. It is:
 
@@ -582,7 +582,7 @@ the blocks refuse everyone.
 | `HL_AUTO_ENABLED` | Automatic trading |
 | `KMS_HL_AGENT_KEY_RING` | The key ring the agent keys are made on, one per grant (trade service; the worker reads its audit log) |
 | `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
-| `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($30; 0 for none) |
+| `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($3; 0 for none) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
 | `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | How deep a market must be for automatic opens ($5M each) |
 | `HL_WEIGHT_PER_MINUTE` | RektBull's share of Hyperliquid's 1,200 request weight a minute per IP |
@@ -631,7 +631,7 @@ the blocks refuse everyone.
   grant kept when it can't be read); keys disabled when their grant ends or
   after 24 hours unapproved; grants on the old shared agent ended; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
-  each approval charged $30 of Safety Pro AI credits (the allowance first, then
+  each approval charged $3 of Safety Pro AI credits (the allowance first, then
   a top-up), held before it goes out so an AI run spending meanwhile can't undo
   it, again for the next approval; nothing sent or taken without a pass and
   enough credits or from a page showing another price; given back when

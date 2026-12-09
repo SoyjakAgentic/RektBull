@@ -102,7 +102,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // Copy trading runs on automatic trading: a grant first, then RektBull's fees on decided trades approved.
   assert.equal((await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW)).body.error, 'no_grant');
   agent = await agentKeyFor(acct);
-  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 30 })).status, 201);
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 3 })).status, 201);
   const unpaid = await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW);
   assert.equal(unpaid.status, 409); assert.equal(unpaid.body.error, 'fee_not_approved');
   assert.match(unpaid.body.message, /0\.05% to open, 0\.1% to close at a profit, nothing at a loss/);

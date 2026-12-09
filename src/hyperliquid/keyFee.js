@@ -1,5 +1,5 @@
 /**
- * The agent-key fee: what each Hyperliquid automatic-trading approval costs (HL_AGENT_KEY_FEE_USD, $30 by default),
+ * The agent-key fee: what each Hyperliquid automatic-trading approval costs (HL_AGENT_KEY_FEE_USD, $3 by default),
  * from Safety Pro AI credits (this period's allowance first, then a top-up), charged once, when the approval is made.
  * Only Hyperliquid has it: it pays for the approval's own agent key (docs/HYPERLIQUID.md, "The agent keys").
  *
