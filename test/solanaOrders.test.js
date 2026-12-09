@@ -21,6 +21,7 @@ const op = require('../src/trade/solanaOrderProgram');
 const otx = require('../src/trade/solanaOrderTx');
 const ex = require('../src/trade/solanaExecutor');
 const orders = require('../src/trade/solanaOrders');
+const { wire } = require('./helpers/kmsWire'); // KMS's real wire format and integrity fields
 const { encode: b58 } = require('../src/lib/base58');
 const cache = require('../src/lib/cache');
 
@@ -62,7 +63,7 @@ test('the executor key: KMS Ed25519 checked before use, a dev key only off mainn
   const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
   const pem = publicKey.export({ format: 'pem', type: 'spki' });
   const calls = [];
-  const client = (algorithm = 'EC_SIGN_ED25519', bad = false) => ({
+  const client = (algorithm = 'EC_SIGN_ED25519', bad = false) => wire({
     getPublicKey: async () => [{ pem, algorithm }],
     asymmetricSign: async ({ name, data }) => { calls.push(name); return [{ name, signature: bad ? Buffer.alloc(64, 1) : crypto.sign(null, data, privateKey) }]; },
   });
