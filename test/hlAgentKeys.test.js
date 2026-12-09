@@ -537,3 +537,74 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
     assert.deepEqual(await topups(b.id), []);
   } finally { env.hlAgentKeyFeeUsd = was; }
 });
+
+test('the daily check runs before any agent key is made, and a day too big to count doesn\'t hold up the rest', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
+  const now = new Date(new Date().setUTCHours(12, 0, 0, 0)); // midday: in the minutes after midnight yesterday isn't over yet
+  const d1 = audit.dayBefore(now);
+  const day = n => new Date(d1.from.getTime() - n * DAY);
+  const iso = n => day(n).toISOString().slice(0, 10);
+  const stray = `${RING}/cryptoKeys/stray/cryptoKeyVersions/1`;
+  let pages = {}; // day → how many pages of one signature KMS's log answers with
+  let logs = {}; // day → the keys KMS signed with that day, on a day that fits in a page
+  audit.setTransportForTests(async req => {
+    if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
+    const from = /timestamp>="([^"]+)"/.exec(req.data.filter)[1].slice(0, 10);
+    if (!/data_access/.test(req.data.filter)) return { entries: [] };
+    if (!pages[from]) return { entries: (logs[from] || []).map(n => ({ protoPayload: { resourceName: n } })) };
+    const page = Number(req.data.pageToken || 0);
+    return { entries: [{ protoPayload: { resourceName: stray } }], ...(page + 1 < pages[from] ? { nextPageToken: String(page + 1) } : {}) };
+  });
+  t.after(() => audit.setTransportForTests(null));
+
+  // No agent key yet: yesterday is checked, and a key on the ring RektBull doesn't know is found.
+  pages = { [iso(0)]: 1 };
+  let out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.day), [iso(0)]);
+  assert.match(out[0].unmatched[0].why, /no record of/);
+
+  // Checked from the first day already checked: the day before yesterday's log can't be counted to the end (more
+  // pages than the check reads). It's reported as unmatched, and the days after it are still checked.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
+  pages = { [iso(1)]: 60 };
+  out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.day), [iso(1), iso(0)]);
+  assert.ok(out.every(r => !r.error));
+  assert.ok(out[0].unmatched.some(u => /more than 50000 signatures on the ring that day/.test(u.why)));
+  assert.deepEqual((await s.db.query(`SELECT detail FROM monitor_alerts WHERE kind = 'kms_audit'`)).rows.map(r => r.detail.reasons[0].text.slice(3, 13)), [iso(1)]);
+
+  // That day's keys' counts are short, so the next day is counted afresh: the short count doesn't hide a signature
+  // RektBull didn't ask for. Here the key's two requests that day, one at 23:58, were signed in the part not read, and
+  // KMS signs once more the next day, unasked.
+  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
+  const { agent } = await granted(s);
+  const { rows: [k] } = await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [agent]);
+  await s.db.query('UPDATE hl_agent_keys SET created_at = $2 WHERE id = $1', [k.id, new Date(day(2).getTime() + 3600000)]);
+  await s.db.query('DELETE FROM key_signatures WHERE signer = $1', [agent]);
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:x:order', $2), ($1, '0x02', 'hl:x:order', $3)`,
+    [agent, new Date(day(1).getTime() + 12 * 3600000), new Date(day(0).getTime() - 120000)]);
+  pages = { [iso(1)]: 60 };
+  logs = { [iso(0)]: [k.key_version] };
+  out = await audit.tick({ now });
+  assert.deepEqual(out.map(r => r.day), [iso(1), iso(0)]);
+  const found = out[1].unmatched.find(u => u.key_version === k.key_version);
+  assert.ok(found, 'the unasked signature is found');
+  assert.equal(found.excess, 1);
+  assert.match(found.why, new RegExp(`counted afresh after ${iso(1)}`));
+  // And the day after that counts on from it as usual: nothing new, nothing reported.
+  logs = {};
+  out = await audit.tick({ now: new Date(now.getTime() + DAY) });
+  assert.deepEqual(out.map(r => [r.day, r.unmatched.length]), [[audit.dayBefore(new Date(now.getTime() + DAY)).day, 0]]);
+
+  // A day only too big to count shows nothing unasked: the owners are told to look, not to stop all signing.
+  await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, 1, 0, $2, $3)`,
+    [day(3), JSON.stringify({ [k.key_version]: 1 }), JSON.stringify([{ key_version: RING, truncated: 'signatures', kms: 50000, logged: 0, why: 'more than 50000 signatures on the ring that day' }])]);
+  await audit.tick({ now: new Date(now.getTime() + DAY) });
+  const [told] = (await s.db.query(`SELECT title, detail FROM monitor_alerts WHERE kind = 'kms_audit'`)).rows;
+  assert.match(JSON.stringify(told), /couldn't count all of a day/);
+  assert.doesNotMatch(JSON.stringify(told), /Remove the trade service/);
+});
