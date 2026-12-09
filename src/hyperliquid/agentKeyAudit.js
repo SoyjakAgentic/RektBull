@@ -23,7 +23,7 @@ const SLACK_MS = 5 * 60 * 1000; // a signature logged just before midnight may b
 // A day this check has finished: no error, and its per-key counts recorded (a row an older worker wrote, without them,
 // even after migration 080, is checked again).
 const CHECKED = `error IS NULL AND (kms_count = 0 OR kms_by_key <> '{}'::jsonb)`;
-const MAX_PAGES = 50; // 50,000 signatures a day: past that, the check says it couldn't finish
+const MAX_PAGES = 50; // 50,000 log entries a day: past that, the day is reported as unmatched (check())
 const DAY_MS = 86400000;
 
 let transport = null;
@@ -69,7 +69,10 @@ async function kmsEntries(ring, from, to, { log, methods }) {
     pageToken = data?.nextPageToken;
     if (!pageToken) return counts;
   }
-  throw new Error(`more than ${MAX_PAGES * 1000} signatures in a day: the count didn't finish`);
+  // More than this check reads in a day: what it read is kept, and the day is reported as unmatched (check()), so one
+  // such day doesn't hold up the days after it.
+  counts.truncated = true;
+  return counts;
 }
 
 /** The UTC day before `now`, checked once it has ended (with SLACK_MS for the last signatures to be logged). */
@@ -89,16 +92,23 @@ const alert = (kind, title, text) => require('../alerts/owners').alertOwners({ m
  * that RektBull didn't ask for stays over the count until it's found. A key is unmatched on the day its excess grows.
  * Only a request logged within SLACK_MS of the day's start carries into it unsigned: an older one never signed (its
  * run stopped before signing) is no credit for a signature KMS made later. Days before this one must all have been
- * checked (tick() checks them in order).
+ * checked (tick() checks them in order). A day too big to count fully leaves its keys' counts short, so the count starts
+ * afresh the day after the last such day, as on a first day: nothing from before it is carried in, neither signatures
+ * nor requests, so a request logged just before that midnight and signed just after it shows as unmatched (and says
+ * so) rather than the short count hiding one RektBull didn't ask for.
  */
 async function check({ day, from, to }) {
   const ring = keys.ring();
   if (!ring) throw new Error('KMS_HL_AGENT_KEY_RING isn\'t set');
   const kms = await kmsEntries(ring, from, to, { log: 'data_access', methods: ['AsymmetricSign'] });
   const imports = await kmsEntries(ring, from, to, { log: 'activity', methods: ['CreateImportJob', 'ImportCryptoKeyVersion'] });
+  const { rows: [cut] } = await db.query(
+    `SELECT to_char(max(day), 'YYYY-MM-DD') AS day FROM kms_audit_runs
+     WHERE day < $1 AND ${CHECKED} AND unmatched @> '[{"truncated":"signatures"}]'::jsonb`, [day]);
+  const since = cut.day ? new Date(Date.parse(`${cut.day}T00:00:00Z`) + DAY_MS) : new Date(0);
   const { rows: before } = await db.query(
     `SELECT e.key AS version, sum(e.value::int)::int AS n FROM kms_audit_runs r, jsonb_each_text(r.kms_by_key) e
-     WHERE r.day < $1 AND ${CHECKED} GROUP BY e.key`, [day]);
+     WHERE r.day < $1 AND ($2::date IS NULL OR r.day > $2::date) AND ${CHECKED} GROUP BY e.key`, [day, cut.day]);
   const kmsBefore = new Map(before.map(r => [r.version, r.n]));
   const versions = [...new Set([...kms.keys(), ...kmsBefore.keys()])];
   const { rows: known } = await db.query('SELECT key_version, address FROM hl_agent_keys WHERE key_version = ANY($1::text[])', [versions]);
@@ -109,9 +119,9 @@ async function check({ day, from, to }) {
             count(*) FILTER (WHERE created_at < $3)::int AS upto_to,
             count(*) FILTER (WHERE created_at >= $4 AND created_at < $5)::int AS that_day,
             count(*) FILTER (WHERE created_at >= $6 AND created_at < $2)::int AS at_start
-     FROM key_signatures WHERE signer = ANY($1::text[]) GROUP BY signer`,
+     FROM key_signatures WHERE signer = ANY($1::text[]) AND created_at >= $7 GROUP BY signer`,
     [[...new Set(byVersion.values())], new Date(from.getTime() + SLACK_MS), new Date(to.getTime() + SLACK_MS), from, to,
-      new Date(from.getTime() - SLACK_MS)]);
+      new Date(from.getTime() - SLACK_MS), since]);
   const loggedBy = new Map(logged.map(r => [r.signer, r]));
   const unmatched = [];
   let kmsCount = 0;
@@ -121,7 +131,9 @@ async function check({ day, from, to }) {
     const was = Math.max((kmsBefore.get(version) || 0) - l.upto_from, -l.at_start);
     const now = was + (kms.get(version) || 0) - (l.upto_to - l.upto_from);
     if (now > Math.max(0, was)) {
-      unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: 'KMS signed more often than RektBull asked' });
+      const afresh = since.getTime() === from.getTime()
+        ? ` (counted afresh after ${cut.day}, which was too big to count: a request logged in its last ${SLACK_MS / 60000} minutes and signed after midnight shows here too)` : '';
+      unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: `KMS signed more often than RektBull asked${afresh}` });
     }
   }
   for (const [version, n] of kms) {
@@ -129,6 +141,12 @@ async function check({ day, from, to }) {
     if (!byVersion.has(version)) unmatched.push({ key_version: version, kms: n, logged: 0, why: 'a key on the ring RektBull has no record of' });
   }
   for (const [resource, n] of imports) unmatched.push({ key_version: resource, kms: n, logged: 0, why: 'a key import on the ring, which no one is allowed' });
+  for (const [what, m, truncated] of [['signatures', kms, 'signatures'], ['import entries', imports, 'imports']]) {
+    if (m.truncated) {
+      unmatched.push({ key_version: ring, truncated, kms: [...m.values()].reduce((a, n) => a + n, 0), logged: 0,
+        why: `more than ${MAX_PAGES * 1000} ${what} on the ring that day, more than this check reads: the rest weren't counted` });
+    }
+  }
   const loggedCount = [...loggedBy.values()].reduce((a, r) => a + r.that_day, 0);
   return { day, kms_count: kmsCount, logged_count: loggedCount, kms_by_key: Object.fromEntries(kms), unmatched };
 }
@@ -136,15 +154,18 @@ async function check({ day, from, to }) {
 const BACKLOG_PER_PASS = 7; // days checked in one pass, oldest first
 
 /**
- * The days still to check, oldest first: from the day the first agent key was asked for to yesterday (once it has
- * ended), any without a check that ran. A day that couldn't be checked stays here until it is: the later days wait for
+ * The days still to check, oldest first: from the day the first agent key was asked for (or the first day checked, or
+ * yesterday, whichever is earliest) to yesterday (once it has ended), any without a check that ran. A day that couldn't be checked stays here until it is: the later days wait for
  * it, since each day's count starts from the days before.
  */
 async function dueDays(now) {
   const last = dayBefore(now);
   if (now.getTime() < last.to.getTime() + SLACK_MS) last.from = new Date(last.from.getTime() - DAY_MS); // yesterday isn't over yet
-  const { rows: [first] } = await db.query('SELECT min(created_at) AS at FROM hl_agent_keys');
-  if (!first?.at) return [];
+  // From the first agent key, or the first day already checked, whichever is earlier; with neither yet, from yesterday:
+  // a stray key or an import on the ring is found before any agent key is made.
+  const { rows: [first] } = await db.query(
+    `SELECT LEAST((SELECT min(created_at) FROM hl_agent_keys), (SELECT min(day)::timestamp AT TIME ZONE 'UTC' FROM kms_audit_runs), $1::timestamptz) AS at`,
+    [last.from]);
   const { rows } = await db.query(
     `SELECT to_char(d, 'YYYY-MM-DD') AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'UTC')::date, $2::date, interval '1 day') d
      WHERE NOT EXISTS (SELECT 1 FROM kms_audit_runs r WHERE r.day = d::date AND ${CHECKED}) ORDER BY d LIMIT $3`,
@@ -158,9 +179,14 @@ async function notifyPending() {
     WHERE ${CHECKED} AND notified_at IS NULL AND jsonb_array_length(unmatched) > 0 ORDER BY day`);
   for (const r of rows) {
     // One alert per day checked: owners' alerts are kept to one a day per kind, and a pass can find several days.
-    const ok = await alert(`kms_audit_unmatched:${r.day}`, 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
+    // A day only too big to count shows nothing RektBull didn't ask for: the owners are told to look, not to stop signing.
+    const onlyTruncated = r.unmatched.every(u => u.truncated);
+    const ok = await alert(`kms_audit_unmatched:${r.day}`,
+      onlyTruncated ? 'The KMS check couldn\'t count all of a day\'s Hyperliquid agent key log' : 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
       `On ${r.day}: ${r.unmatched.map(u => `${u.address || u.key_version}: ${u.kms} in KMS's log, ${u.logged} asked for${u.excess ? ` (${u.excess} more in all than asked for)` : ''} (${u.why})`).join('; ')}. ` +
-      'Someone else may be signing with these keys. Remove the trade service\'s role on the hl-agents key ring to stop all signing (docs/HYPERLIQUID.md, "The agent keys"), then look into it.');
+      (onlyTruncated
+        ? 'Nothing counted shows signing RektBull didn\'t ask for, but the rest of that day wasn\'t checked: look at the ring\'s audit log for that day (docs/HYPERLIQUID.md, "The agent keys"). The next day is counted afresh.'
+        : 'Someone else may be signing with these keys. Remove the trade service\'s role on the hl-agents key ring to stop all signing (docs/HYPERLIQUID.md, "The agent keys"), then look into it.'));
     if (!ok) return;
     await db.query('UPDATE kms_audit_runs SET notified_at = now() WHERE day = $1', [r.day]);
   }
