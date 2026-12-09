@@ -5,6 +5,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -52,6 +53,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
+  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const call = async (method, p, body) => {
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct)}` }, body: body ? JSON.stringify(body) : undefined });
     return { status: r.status, body: await r.json().catch(() => null) };
@@ -100,7 +102,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // Copy trading runs on automatic trading: a grant first, then RektBull's fees on decided trades approved.
   assert.equal((await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW)).body.error, 'no_grant');
   agent = await agentKeyFor(acct);
-  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS })).status, 201);
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 3 })).status, 201);
   const unpaid = await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW);
   assert.equal(unpaid.status, 409); assert.equal(unpaid.body.error, 'fee_not_approved');
   assert.match(unpaid.body.message, /0\.05% to open, 0\.1% to close at a profit, nothing at a loss/);

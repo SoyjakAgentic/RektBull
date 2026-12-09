@@ -165,7 +165,7 @@ signatures. Google's documentation says only that *destroyed* versions aren't
 billed, so count a key as billed until it's destroyed: up to about 31 days in
 use, then until the owner schedules its destruction, then KMS's 30-day wait.
 That's roughly $2.50 a month per account trading automatically, plus about
-$2.50 per grant for the wait. Run the clean-up weekly:
+$2.50 per grant for the wait. Users pay for it with the agent key fee (below). Run the clean-up weekly:
 
 ```bash
 node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents        # what it would destroy
@@ -175,6 +175,26 @@ node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRing
 It runs with the owner's own credentials and schedules destruction of every
 agent key whose version is disabled, or still enabled more than 32 days after
 it was made (a grant lasts at most 30 days, after at most a day unapproved).
+
+**The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
+automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's
+allowance first, then a top-up. Only Hyperliquid has it, because only Hyperliquid has a key made per
+approval. It is:
+
+- checked before a key is made, and held before the approval goes to Hyperliquid: taken from the credits in its own
+  transaction (`hl_key_fee_holds`), so an AI run can't spend the same credits while the approval is on its way. Without
+  an active Safety Pro pass and enough AI credits, nothing is sent and nothing is taken (402, `no_ai_credits`);
+- charged at the price the page showed: the page sends it with the approval, and a different one (a page loaded before
+  the price changed, or before the fee) is refused (409, `fee_changed`) before anything is sent or taken;
+- kept with the grant, in the transaction that records it, once Hyperliquid accepted the approval, and given back,
+  allowance and top-up, if Hyperliquid refuses it or the grant isn't recorded (and by the trade service's pass an hour
+  later, for a hold a service that stopped in between left behind). The grant records what it paid (`key_fee_usd`,
+  `key_fee_paid`; migration 081), and the top-up's share is an `ai_topups` use with ref `hl_agent_key:<grant>`;
+- charged again for each new approval (renewing, or changing the limits), since each has its own key;
+- not refunded if the approval ends early: the key was made and is kept for it.
+
+The Perps page shows the price, when it's charged, that it isn't refunded, and why, and the user
+confirms it before their wallet signs. 0 turns it off.
 
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
@@ -562,6 +582,7 @@ the blocks refuse everyone.
 | `HL_AUTO_ENABLED` | Automatic trading |
 | `KMS_HL_AGENT_KEY_RING` | The key ring the agent keys are made on, one per grant (trade service; the worker reads its audit log) |
 | `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
+| `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($3; 0 for none) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
 | `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | How deep a market must be for automatic opens ($5M each) |
 | `HL_WEIGHT_PER_MINUTE` | RektBull's share of Hyperliquid's 1,200 request weight a minute per IP |
@@ -610,6 +631,12 @@ the blocks refuse everyone.
   grant kept when it can't be read); keys disabled when their grant ends or
   after 24 hours unapproved; grants on the old shared agent ended; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
+  each approval charged $3 of Safety Pro AI credits (the allowance first, then
+  a top-up), held before it goes out so an AI run spending meanwhile can't undo
+  it, again for the next approval; nothing sent or taken without a pass and
+  enough credits or from a page showing another price; given back when
+  Hyperliquid refuses it, and by the trade service's pass for a hold never
+  recorded;
   a key with under a minute left not granted; and the daily audit-log check
   (each day once, a signature across midnight not flagged, run while automatic
   trading is off, failed days caught up, alerts sent again).

@@ -10,6 +10,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
@@ -50,6 +51,7 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
 
   const { rows: [admin] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ADMIN]);
   const { rows: [user] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [USER]);
+  await giveAiCredits(db, user.id); // the agent-key fee (hyperliquid/keyFee.js)
   const call = async (method, p, body, token = issueToken(user)) => {
     const r = await fetch((p.startsWith('/test/') ? testBase : base) + p, { method, signal: AbortSignal.timeout(15000), headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();

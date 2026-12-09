@@ -9,6 +9,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -51,6 +52,7 @@ async function setup(t, kmsOpts) {
 async function account(db) {
   const user = ethers.Wallet.createRandom();
   const { rows: [a] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [user.address.toLowerCase()]);
+  await giveAiCredits(db, a.id); // the agent-key fee (hyperliquid/keyFee.js)
   return { ...a, user };
 }
 
@@ -67,7 +69,7 @@ async function granted(s) {
   const agent = await agentKeyFor(a);
   s.listed.set(a.wallet, [agent]);
   s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
-  const g = await auto.grant(a, { approval: await approval(a, agent), limits: LIMITS });
+  const g = await auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 });
   return { a, agent, g };
 }
 
@@ -129,8 +131,8 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   // Another account can't approve it, and the same account can't approve it for a second grant.
   const b = await account(s.db);
   const n = s.sent.length;
-  await assert.rejects(auto.grant(b, { approval: await approval(b, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(b, { approval: await approval(b, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, n, 'nothing relayed to Hyperliquid for either');
   // Approving through the plain relay: refused for any of RektBull's keys.
   assert.equal(await agentKeys.isOurs(agent), true);
@@ -140,7 +142,7 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   s.listed.set(a.wallet, [agent2]);
   s.roles.set(agent2, { role: 'agent', data: { user: a.wallet } });
   await auto.queue(a, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
-  await auto.grant(a, { approval: await approval(a, agent2), limits: LIMITS });
+  await auto.grant(a, { approval: await approval(a, agent2), limits: LIMITS, key_fee_usd: 3 });
   const { rows: [q] } = await s.db.query(`SELECT status FROM hl_auto_intents WHERE account_id = $1`, [a.id]);
   assert.equal(q.status, 'cancelled', 'what the old grant queued isn\'t sent with the new key');
   await auto.tick();
@@ -189,6 +191,8 @@ function hlTransport(s) {
   return async (p, body) => {
     if (p === '/exchange') {
       s.sent.push(body);
+      if (s.refuseApprove && body.action.type === 'approveAgent') return { status: 'err', response: 'Hyperliquid refused the approval' };
+      if (s.onApprove && body.action.type === 'approveAgent') await s.onApprove();
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
@@ -209,7 +213,7 @@ test('unapproved keys are disabled after 24 hours; grants on the old shared agen
   assert.equal((await agentKeys.current(a)).status, 'unused');
   assert.equal(s.kms.stateOf(agent), 'DISABLED');
   // Too late to approve it now.
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
   // A request KMS never got to: closed without a KMS key to disable.
   const b = await account(s.db);
   await agentKeys.prepare(b, { fundsUsd: 50 });
@@ -270,7 +274,7 @@ test('the most open keys holds for accounts asking at once; a grant ends with it
   const late = await agentKeyFor(c);
   await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '23 hours 59 minutes 30 seconds' WHERE account_id = $1`, [c.id]);
   const m = s.sent.length;
-  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, m, 'the approval wasn\'t sent');
 });
 
@@ -279,7 +283,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
   const { agent } = await granted(s);
   const { rows: [k] } = await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [agent]);
-  const now = new Date();
+  const now = new Date(new Date().setUTCHours(12, 0, 0, 0)); // midday: in the minutes after midnight yesterday isn't over yet
   const d1 = audit.dayBefore(now); // yesterday
   const day = n => new Date(d1.from.getTime() - n * DAY); // n days before yesterday
   // The key was asked for three days before yesterday: every day from then on is checked, oldest first.
@@ -414,10 +418,130 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.ok(out.every(r => !r.unmatched.length));
 });
 
+test('each approval pays $3 of Safety Pro AI credits for its own agent key, once, when Hyperliquid accepts it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const keyFee = require('../src/hyperliquid/keyFee');
+  const env = require('../src/config/env');
+  assert.equal(env.hlAgentKeyFeeUsd, 3);
+  // The page is told what it costs, when, and why, before anything is approved.
+  const terms = auto.status().key_fee;
+  assert.equal(terms.usd, 3);
+  assert.match(terms.paid_with, /Safety Pro AI credits/);
+  assert.match(terms.why, /for your account alone/);
+  assert.match(terms.why, /Only Hyperliquid/);
+
+  const fresh = async () => {
+    const user = ethers.Wallet.createRandom();
+    const { rows: [a] } = await s.db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [user.address.toLowerCase()]);
+    return { ...a, user };
+  };
+  const topups = async id => (await s.db.query('SELECT usd, ref FROM ai_topups WHERE account_id = $1 AND kind = \'use\'', [id])).rows;
+  const tryGrant = async (a, shown = 3) => {
+    const agent = await agentKeyFor(a);
+    s.listed.set(a.wallet, [agent]);
+    s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
+    return auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: shown });
+  };
+  const holds = async id => (await s.db.query('SELECT status FROM hl_key_fee_holds WHERE account_id = $1 ORDER BY created_at', [id])).rows.map(r => r.status);
+
+  // No Safety Pro pass: refused before anything goes to Hyperliquid, and nothing is charged.
+  let a = await fresh();
+  await assert.rejects(keyFee.check(a.id), err => err.status === 402 && err.code === 'no_ai_credits' && /Safety Pro pass/.test(err.message) && /Why|pays for the key/.test(err.message));
+  let n = s.sent.length;
+  await assert.rejects(tryGrant(a), err => err.code === 'no_ai_credits');
+  assert.equal(s.sent.length, n, 'nothing sent to Hyperliquid');
+
+  // A pass, but only its $2 of AI credit allowance: refused, with what's there.
+  await giveAiCredits(s.db, a.id, 0);
+  n = s.sent.length;
+  await assert.rejects(tryGrant(a), err => err.code === 'no_ai_credits' && /costs \$3 /.test(err.message) && /you have \$2\./.test(err.message));
+  assert.equal(s.sent.length, n);
+  assert.deepEqual(await topups(a.id), []);
+
+  // Hyperliquid refuses the approval: no grant, and what was held is given back, allowance and top-up.
+  await giveAiCredits(s.db, a.id, 5);
+  s.refuseApprove = true;
+  await assert.rejects(tryGrant(a));
+  s.refuseApprove = false;
+  assert.deepEqual(await topups(a.id), []);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 7);
+  assert.deepEqual(await holds(a.id), ['returned']);
+  assert.equal((await s.db.query('SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1', [a.id])).rows[0].n, 0);
+
+  // A page showing another price (loaded before a change, or before the fee): refused, nothing sent or taken.
+  n = s.sent.length;
+  await assert.rejects(tryGrant(a, 2.5), err => err.status === 409 && err.code === 'fee_changed' && /now costs \$3\b/.test(err.message));
+  await assert.rejects(tryGrant(a, null), err => err.code === 'fee_changed');
+  assert.equal(s.sent.length, n);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 7);
+
+  // Enough: charged once, with the grant, the allowance first, then the top-up.
+  const g = await tryGrant(a);
+  assert.equal(g.key_fee_usd, 3);
+  const { rows: [row] } = await s.db.query('SELECT key_fee_usd, key_fee_paid FROM hl_auto_grants WHERE id = $1', [g.id]);
+  assert.equal(Number(row.key_fee_usd), 3);
+  assert.deepEqual(row.key_fee_paid, { allowance_usd: 2, topup_usd: 1 });
+  assert.deepEqual((await topups(a.id)).map(r => [Number(r.usd), r.ref]), [[-1, `hl_agent_key:${g.id}`]]);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 4); // $5 of top-ups less $1; the allowance is used up
+
+  // A new approval (renewing or changing the limits) has its own key, and is charged again. The fee is held before the
+  // approval goes out, so an AI run spending the same credits while it's on its way can't leave Hyperliquid's approval
+  // without its grant: here one spends what's left meanwhile.
+  s.onApprove = async () => { await require('../src/payments/aiTopups').use(a.id, 2, 'ai-run-meanwhile'); };
+  const g2 = await tryGrant(a);
+  s.onApprove = null;
+  assert.equal(g2.key_fee_usd, 3);
+  assert.equal((await keyFee.credits(a.id)).total_usd, 0);
+  assert.deepEqual(await holds(a.id), ['returned', 'paid', 'paid']);
+
+  // A hold whose grant was never recorded (the service stopped in between) is given back by the trade service's pass.
+  await giveAiCredits(s.db, a.id, 50);
+  const before = (await keyFee.credits(a.id)).total_usd;
+  const lost = await keyFee.hold(a.id, require('crypto').randomUUID(), 3);
+  assert.equal((await keyFee.credits(a.id)).total_usd, before - 3);
+  await keyFee.releaseStale(); // too recent: kept
+  assert.equal((await keyFee.credits(a.id)).total_usd, before - 3);
+  await s.db.query(`UPDATE hl_key_fee_holds SET created_at = now() - interval '2 hours' WHERE id = $1`, [lost.id]);
+  // While a grant is being recorded with it (its row locked), the sweep skips it rather than waiting.
+  const recording = await require('../src/config/db').getPool().connect();
+  try {
+    await recording.query('BEGIN');
+    await recording.query('SELECT 1 FROM hl_key_fee_holds WHERE id = $1 FOR UPDATE', [lost.id]);
+    const started = Date.now();
+    await keyFee.releaseStale();
+    assert.ok(Date.now() - started < 1500, 'the sweep didn\'t wait');
+    assert.equal(Number((await keyFee.credits(a.id)).total_usd), before - 3, 'skipped, still held');
+  } finally { await recording.query('ROLLBACK'); recording.release(); }
+  await keyFee.releaseStale();
+  assert.equal((await keyFee.credits(a.id)).total_usd, before);
+  assert.equal((await s.db.query('SELECT status FROM hl_key_fee_holds WHERE id = $1', [lost.id])).rows[0].status, 'returned');
+
+  // Giving fees back never holds up the trade service's pass: if it fails, the rest of the pass (here, making the keys
+  // accounts asked for) still runs.
+  const agentKeys = require('../src/hyperliquid/agentKeys');
+  const [realRelease, realProvision] = [keyFee.releaseStale, agentKeys.provision];
+  let provisioned = false;
+  keyFee.releaseStale = async () => { throw new Error('hl_key_fee_holds is not there'); };
+  agentKeys.provision = async (...args) => { provisioned = true; return realProvision(...args); };
+  try { await auto.tick(); } finally { keyFee.releaseStale = realRelease; agentKeys.provision = realProvision; }
+  assert.ok(provisioned, 'the pass went on');
+
+  // With the fee set to 0, nothing is charged, no pass is needed, and the page shows no fee.
+  const was = env.hlAgentKeyFeeUsd;
+  env.hlAgentKeyFeeUsd = 0;
+  try {
+    assert.equal(auto.status().key_fee, null);
+    const b = await fresh();
+    const g3 = await tryGrant(b, 0);
+    assert.equal(g3.key_fee_usd, null);
+    assert.deepEqual(await topups(b.id), []);
+  } finally { env.hlAgentKeyFeeUsd = was; }
+});
+
 test('the daily check runs before any agent key is made, and a day too big to count doesn\'t hold up the rest', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
-  const now = new Date();
+  const now = new Date(new Date().setUTCHours(12, 0, 0, 0)); // midday: in the minutes after midnight yesterday isn't over yet
   const d1 = audit.dayBefore(now);
   const day = n => new Date(d1.from.getTime() - n * DAY);
   const iso = n => day(n).toISOString().slice(0, 10);
