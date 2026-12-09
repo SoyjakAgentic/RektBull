@@ -502,6 +502,16 @@ test('each approval pays $30 of Safety Pro AI credits for its own agent key, onc
   await keyFee.releaseStale(); // too recent: kept
   assert.equal((await keyFee.credits(a.id)).total_usd, before - 30);
   await s.db.query(`UPDATE hl_key_fee_holds SET created_at = now() - interval '2 hours' WHERE id = $1`, [lost.id]);
+  // While a grant is being recorded with it (its row locked), the sweep skips it rather than waiting.
+  const recording = await require('../src/config/db').getPool().connect();
+  try {
+    await recording.query('BEGIN');
+    await recording.query('SELECT 1 FROM hl_key_fee_holds WHERE id = $1 FOR UPDATE', [lost.id]);
+    const started = Date.now();
+    await keyFee.releaseStale();
+    assert.ok(Date.now() - started < 1500, 'the sweep didn\'t wait');
+    assert.equal(Number((await keyFee.credits(a.id)).total_usd), before - 30, 'skipped, still held');
+  } finally { await recording.query('ROLLBACK'); recording.release(); }
   await keyFee.releaseStale();
   assert.equal((await keyFee.credits(a.id)).total_usd, before);
   assert.equal((await s.db.query('SELECT status FROM hl_key_fee_holds WHERE id = $1', [lost.id])).rows[0].status, 'returned');

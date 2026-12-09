@@ -791,9 +791,6 @@ async function tick() {
       const { rows: old } = await db.query(`SELECT * FROM hl_auto_grants WHERE status = 'active' AND agent_key_id IS NULL`);
       for (const g of old) await endGrant(g, 'RektBull now gives each account its own agent key, and this approval was for the old shared one');
       await keys.retire(); // disable the keys of grants that ended, and of keys left unapproved
-      // Give back fees held for approvals a stopped service never recorded. Never in the way of the pass: a failure here
-      // can't hold up queued orders, closes or the emergency stop; it's tried again next pass.
-      await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
       await keys.provision(); // make the keys accounts asked for
       // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
       // at its full amount until Hyperliquid says what filled.
@@ -807,6 +804,9 @@ async function tick() {
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
       for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
+      // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the
+      // emergency stop are done: it never waits on a hold being recorded (skipped), and a failure is tried next pass.
+      await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
     }
   } finally {

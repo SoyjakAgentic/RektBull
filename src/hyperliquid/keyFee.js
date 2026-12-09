@@ -115,14 +115,20 @@ async function settle(c, held) {
   return { usd: held.usd, allowance_usd: held.allowance_usd, topup_usd: held.topup_usd };
 }
 
-/** Gives back a hold whose approval or grant didn't go through. */
-async function release(grantId) {
-  await db.tx(async c => {
-    const { rows: [h] } = await c.query(`SELECT * FROM hl_key_fee_holds WHERE id = $1 AND status = 'held' FOR UPDATE`, [grantId]);
-    if (!h) return;
+/**
+ * Gives back a hold whose approval or grant didn't go through. With `sweep` (releaseStale), a hold a grant is being
+ * recorded with right now is skipped rather than waited for, and no other lock is waited on for more than 2 seconds.
+ */
+async function release(grantId, { sweep = false } = {}) {
+  return db.tx(async c => {
+    if (sweep) await c.query(`SET LOCAL lock_timeout = '2s'`);
+    const { rows: [h] } = await c.query(
+      `SELECT * FROM hl_key_fee_holds WHERE id = $1 AND status = 'held' FOR UPDATE${sweep ? ' SKIP LOCKED' : ''}`, [grantId]);
+    if (!h) return false;
     if (Number(h.allowance_usd) > 0) await aiAllowance.refund(h.account_id, h.allowance_period, Number(h.allowance_usd), c);
     await c.query(`DELETE FROM ai_topups WHERE ref = $1 AND kind = 'use'`, [`hl_agent_key:${grantId}`]);
     await c.query(`UPDATE hl_key_fee_holds SET status = 'returned', settled_at = now() WHERE id = $1`, [grantId]);
+    return true;
   });
 }
 
@@ -132,8 +138,7 @@ async function releaseStale() {
     `SELECT h.id FROM hl_key_fee_holds h WHERE h.status = 'held' AND h.created_at < now() - make_interval(secs => $1)
      AND NOT EXISTS (SELECT 1 FROM hl_auto_grants g WHERE g.id = h.id) LIMIT 50`, [HOLD_MS / 1000]);
   for (const r of rows) {
-    await release(r.id);
-    logger.info('hyperliquid agent key fee given back: its approval was never recorded', { hold: r.id });
+    if (await release(r.id, { sweep: true })) logger.info('hyperliquid agent key fee given back: its approval was never recorded', { hold: r.id });
   }
 }
 
