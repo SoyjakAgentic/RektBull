@@ -10,8 +10,13 @@
  * needs (r, s, v) with s in the lower half of the curve order, so: parse the
  * DER, flip s to n - s when it's high, and find v by recovering the address
  * for each candidate and keeping the one that matches this key.
+ *
+ * Every call is checked end to end with KMS's CRC32C fields: we send the digest's checksum and sign only if KMS says it
+ * checked it (KMS checks nothing when no checksum is sent, and an unset flag reads as false), and we check the checksums
+ * KMS sends with the signature and the public key.
  */
 const { ethers } = require('ethers');
+const { crc32c, matches } = require('../lib/crc32c');
 
 const N = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
 const HALF_N = N / 2n;
@@ -47,6 +52,27 @@ function parseDer(der) {
   if (s.next !== b.length) throw new Error('trailing bytes in the DER signature');
   if (r.value === 0n || s.value === 0n || r.value >= N || s.value >= N) throw new Error('DER signature out of range');
   return { r: r.value, s: s.value };
+}
+
+/** A public key response from KMS, checked against its pemCrc32c. */
+function checkedPem(pub) {
+  if (!pub || typeof pub.pem !== 'string' || !matches(pub.pemCrc32c, Buffer.from(pub.pem, 'utf8'))) {
+    throw new Error('KMS public key failed its integrity check (pemCrc32c)');
+  }
+  return pub.pem;
+}
+
+/**
+ * A signing response from KMS: the request's checksum was checked there (`sent` is what we sent: 'digest' or 'data'),
+ * and the signature's checks here.
+ */
+function checkedSignature(res, keyVersion, sent) {
+  const confirmed = sent === 'digest' ? res.verifiedDigestCrc32c : sent === 'data' ? res.verifiedDataCrc32c : undefined;
+  if (confirmed !== true) throw new Error(`KMS did not confirm it received the ${sent} intact (its CRC32C)`);
+  if (res.name !== keyVersion) throw new Error('KMS signed with a different key version');
+  const sig = Buffer.from(res.signature || []);
+  if (!sig.length || !matches(res.signatureCrc32c, sig)) throw new Error('KMS signature failed its integrity check (signatureCrc32c)');
+  return sig;
 }
 
 /** The address of a secp256k1 public key given as a PEM (SubjectPublicKeyInfo). */
@@ -94,7 +120,7 @@ class KmsSigner extends ethers.AbstractSigner {
     if (!this._address) {
       const [pub] = await this.client.getPublicKey({ name: this.keyVersion });
       if (pub.algorithm && pub.algorithm !== 'EC_SIGN_SECP256K1_SHA256') throw new Error(`KMS key is ${pub.algorithm}, not EC_SIGN_SECP256K1_SHA256`);
-      this._address = addressFromPem(pub.pem);
+      this._address = addressFromPem(checkedPem(pub));
     }
     return this._address;
   }
@@ -104,10 +130,13 @@ class KmsSigner extends ethers.AbstractSigner {
     const bytes = ethers.getBytes(digest);
     if (bytes.length !== 32) throw new Error('digest must be 32 bytes');
     // KMS takes the digest in its sha256 field; for Ethereum it's a keccak256 digest, which KMS signs as given.
-    const [res] = await this.client.asymmetricSign({ name: this.keyVersion, digest: { sha256: Buffer.from(bytes) } });
-    if (res.verifiedDigestCrc32c === false) throw new Error('KMS did not receive the digest intact');
-    if (res.name && res.name !== this.keyVersion) throw new Error('KMS signed with a different key version');
-    return toEthSignature(digest, res.signature, await this.getAddress());
+    const [res] = await this.client.asymmetricSign({
+      name: this.keyVersion,
+      digest: { sha256: Buffer.from(bytes) },
+      digestCrc32c: { value: crc32c(bytes) },
+    });
+    const sig = checkedSignature(res, this.keyVersion, 'digest');
+    return toEthSignature(digest, sig, await this.getAddress());
   }
 
   async signTransaction(tx) {
@@ -161,10 +190,10 @@ const keyRing = {
   address: async (client, name) => {
     const [pub] = await client.getPublicKey({ name });
     if (pub.algorithm && pub.algorithm !== 'EC_SIGN_SECP256K1_SHA256') throw new Error(`KMS key is ${pub.algorithm}, not EC_SIGN_SECP256K1_SHA256`);
-    return addressFromPem(pub.pem);
+    return addressFromPem(checkedPem(pub));
   },
   /** Disables the version: it signs nothing until re-enabled. */
   disable: (client, name) => client.updateCryptoKeyVersion({ cryptoKeyVersion: { name, state: 'DISABLED' }, updateMask: { paths: ['state'] } }),
 };
 
-module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, N, kmsClient, keyRing };
+module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, checkedPem, checkedSignature, N, kmsClient, keyRing };

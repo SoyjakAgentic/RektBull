@@ -2,8 +2,10 @@
  * A stand-in for Google Cloud KMS's KeyManagementServiceClient, for the Hyperliquid agent keys (agentKeys.js): keys made
  * on request, each a real secp256k1 key held here, signing with DER signatures as KMS does, so KmsSigner's own parsing
  * runs. It records every call and every signature, and can be told to make a key that looks imported or still pending.
+ * Its public keys and signatures go through KMS's real wire format and integrity fields (kmsWire.js).
  */
 const { ethers } = require('ethers');
+const { wire } = require('./kmsWire');
 
 const RING = 'projects/rektbull-test/locations/us-central1/keyRings/hl-agents';
 const SPKI = Buffer.from('3056301006072a8648ce3d020106052b8104000a034200', 'hex'); // SubjectPublicKeyInfo, secp256k1
@@ -63,7 +65,7 @@ function fakeKms({ pendingReads = 0, imported = false, protectionLevel = 'HSM' }
       return null;
     },
   };
-  return k;
+  return wire(k);
 }
 
 /**

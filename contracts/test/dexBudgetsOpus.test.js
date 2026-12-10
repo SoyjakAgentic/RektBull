@@ -246,7 +246,8 @@ describe('Opus 5.5 audit, OP-4: native coin forced into the contract (copy of Ba
     const now = BigInt((await ethers.provider.getBlock('latest')).timestamp);
     await (await budgets.connect(user).openBudget({
       executor: executor.address, checker: checker.address, quote: weth.target, perTradeMax: E18 / 10n, periodMax: E18 / 2n,
-      periodSecs: DAY, maxBuys: 10, totalMax: E18, maxMcap: 10n ** 30n, minLiquidity: E18 / 100n, maxImpactBps: 300,
+      // The impact limit isn't what this tests, and this is a live pool: wide enough that a 0.1 WETH buy passes as it thins.
+      periodSecs: DAY, maxBuys: 10, totalMax: E18, maxMcap: 10n ** 30n, minLiquidity: E18 / 100n, maxImpactBps: 2000,
       validUntil: now + 7n * BigInt(DAY), maxLossBps: 10_000,
     })).wait();
     const id = await budgets.budgetCount();
