@@ -529,6 +529,33 @@ test('a copy\'s close read back as filled whose exits the next passes can\'t can
   assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the warning stays');
 });
 
+test('a copy\'s close with nothing held still looks for the copy\'s stop-loss and cancels it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 77 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH'`);
+  assert.equal(open.status, 'done');
+  // The user closed the ETH themselves; the copy's stop-loss still rests. Then the trader closes.
+  s.held[s.wallet] = [];
+  s.held[leader] = [];
+  s.orderStatus = b => (b.oid === 2 ? { status: 'order', order: { status: 'open', order: { oid: 2, origSz: '0.05', sz: '0.05' } } } : { status: 'unknownOid' });
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0, 'nothing to close');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(c => c.o)), [2], 'its stop-loss is cancelled');
+  const { rows: [cl] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(cl.status, 'failed');
+  assert.match(cl.error, /There is no ETH position to close: the copy is already closed/);
+  assert.ok(cl.result.some(x => x.cancelled?.includes(2)));
+  assert.equal(cl.exits_missing_since, null);
+});
+
 test('a copy its stop-loss already closed isn\'t closed again, and its take-profit, still resting, is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const leader = ethers.Wallet.createRandom().address.toLowerCase();
@@ -849,10 +876,9 @@ test('missing exits are left to the user, and they\'re told, once automatic trad
   assert.equal(triggersSent(s, n).length, 0, 'nothing signed');
   u = await row(s, r.id);
   assert.equal(u.exits_missing_since, null);
-  assert.match(u.error, /its take-profit couldn't be placed: RektBull tried for 30 minutes\. Set it on the Perps page/);
   assert.match(u.error, /Hyperliquid shows its stop-loss placed though the answer was lost: check on the Perps page/);
-  assert.match(u.error, /Whether its take-profit was placed though the answer was lost couldn't be read from Hyperliquid/);
-  assert.doesNotMatch(u.error, /stop-loss and take-profit couldn't be placed/);
+  assert.match(u.error, /Whether its take-profit was placed \(its answer was lost\) couldn't be read from Hyperliquid, and RektBull has stopped trying: check the Perps page, and set it there if it isn't/);
+  assert.doesNotMatch(u.error, /couldn't be placed/, 'not told either failed: one is there, the other unknown');
   assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 950]], 'recorded: a copy\'s close would cancel it');
 });
 

@@ -201,4 +201,27 @@ test('copy trading: a dex read for the first time isn\'t copied; one that couldn
   await copy.watch(leader);
   avax = await rows('AVAX');
   assert.equal(avax.filter(r => r.account_id === racer.id && /paused/.test(r.reason)).length, 1, 'the reopen reaches them (paused here)');
+
+  // A follow while a dex the snapshot doesn't cover yet can't be read: allowed, with the whole dex as its starting point.
+  // The watcher's first read of xyz, taken before the trader opened META (before the follow), is published after the
+  // follow: META, missing from both that snapshot and the follow's own read, still isn't copied to them.
+  await db.query(`UPDATE hl_copy_leaders SET read_dexes = '{}' WHERE leader = $1`, [leader]);
+  await db.query(`DELETE FROM hl_copy_leader_positions WHERE leader = $1 AND coin LIKE 'xyz:%'`, [leader]);
+  const sample = held.xyz.map(p => p.position);
+  held.xyz = [...held.xyz, pos('xyz:META', 4, 600)];
+  meta = [];
+  serve();
+  const blindFollower = await followNow();
+  assert.deepEqual(await baseline(blindFollower.id).then(b => b.filter(x => x.startsWith('*'))), ['* xyz']);
+  for (const p of sample) {
+    await db.query(`INSERT INTO hl_copy_leader_positions (leader, coin, side, size, entry_px, leverage) VALUES ($1, $2, 'long', $3, $4, 1)`, [leader, p.coin, Math.abs(Number(p.szi)), p.entryPx]);
+  }
+  await db.query(`UPDATE hl_copy_leaders SET read_dexes = '{xyz}', read_at = now() WHERE leader = $1`, [leader]);
+  meta = XYZ_META;
+  serve();
+  await copy.watch(leader);
+  const metaRows = await rows('xyz:META');
+  assert.match(metaRows.find(r => r.account_id === blindFollower.id).reason, /held this when you started copying them/);
+  assert.match(metaRows.find(r => r.account_id === acct.id).reason, /paused/);
+  assert.deepEqual(await baseline(blindFollower.id), [], 'xyz read since the follow: its starting point is in the snapshot now');
 });

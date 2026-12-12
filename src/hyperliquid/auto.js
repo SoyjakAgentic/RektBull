@@ -673,6 +673,7 @@ async function afterCopyClosed(row, wallet) {
   }
   // A read-back's note that the cancel is under way (settle) gives way to how it went.
   if (pending) warning = swapPending(row, warning || '') ?? warning;
+  else if (warning && row.error) warning = `${row.error} ${warning}`; // kept with what the close says
   // One left resting is cancelled by the next passes (restoreExits), once signing is allowed again.
   const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
       exits_missing_since = CASE WHEN $4 THEN now() WHEN $5 THEN NULL ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
@@ -812,11 +813,11 @@ async function restoreExitsOf(r) {
         results.push({ exit: true, tpsl: k, oid: st.order.order.oid, read_back: true, status: st.order.status });
       }
     }
-    const rest = due.filter(k => !live.includes(k));
+    const rest = due.filter(k => !live.includes(k) && !unread.includes(k));
     const notes = [];
     if (rest.length) notes.push(say(rest));
     if (live.length) notes.push(`Hyperliquid shows its ${names(live)} placed though the answer was lost: check on the Perps page that ${live.length > 1 ? 'they still match' : 'it still matches'} the position.`);
-    if (unread.length) notes.push(`Whether its ${names(unread)} was placed though the answer was lost couldn't be read from Hyperliquid: check the Perps page.`);
+    if (unread.length) notes.push(`Whether its ${names(unread)} was placed (its answer was lost) couldn't be read from Hyperliquid, and RektBull has stopped trying: check the Perps page, and set ${unread.length > 1 ? 'them' : 'it'} there if ${unread.length > 1 ? 'they aren\'t' : 'it isn\'t'}.`);
     return finish(notes.join(' ') || null);
   };
   const entry = [...past].reverse().find(x => x.filled && !x.exit && Number(x.avg_px) > 0 && Number(x.size) > 0);
@@ -1028,6 +1029,20 @@ async function execute(row) {
     let exitsMissing = false; // an open that filled without all its exits: placed by the next passes (restoreExits)
 
     if (intent.side === 'close') {
+      if (!pos && intent.close_of) {
+        // Nothing held: the copy is closed already (by its own stop-loss or take-profit, or outside copying). Its exits,
+        // one placed with its answer lost included, are still looked for and cancelled, as after a close.
+        await fail(intent, `There is no ${intent.coin} position to close: the copy is already closed. Nothing was sent.`);
+        const { rows: [row] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [intent.id]);
+        try {
+          await afterCopyClosed(row, g.wallet);
+        } catch (err) { // looked for again by the next passes (retryCancels)
+          logger.error('copy\'s exits not looked for after its close', { intent: intent.id, error: err.message });
+          await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = error || ' ' || $3, exits_missing_since = now() WHERE id = $1`,
+            [intent.id, JSON.stringify([{ exit: true, not_cancelled: [], recheck: true, error: err.message }]), cancelLeftWarning(intent.coin)]);
+        }
+        return;
+      }
       if (!pos) return fail(intent, `There is no ${intent.coin} position to close.`);
       let size = pos.size;
       let exits = [];

@@ -133,6 +133,8 @@ async function positionsOf(user, ms = 0) {
   return positions;
 }
 const dexOf = coin => (String(coin).includes(':') ? String(coin).split(':')[0] : null);
+/** The dex a follow's baseline entry ("side coin", or "* dex" for a whole dex unread at the follow) is on; null: Hyperliquid's own. */
+const baselineDex = b => (b.startsWith('* ') ? b.slice(2) : dexOf(b.slice(b.indexOf(' ') + 1)));
 
 async function part(fn) {
   try { return { ok: true, value: await fn() } } catch (err) { return { ok: false, error: err.message }; }
@@ -252,7 +254,8 @@ async function follow(account, body, { before } = {}) {
     const { rows } = await c.query(
       `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue, baseline)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue, now.map(p => `${p.side} ${p.coin}`)],
+      // A dex this read couldn't cover ("* dex"): all of it is the follow's starting point, until a read after the follow.
+      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue, [...now.map(p => `${p.side} ${p.coin}`), ...(now.unread || []).map(d => `* ${d}`)]],
     );
     return { ...rows[0], first };
   });
@@ -408,7 +411,7 @@ async function watch(leader) {
         // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
         const held = new Set(f.baseline || []);
         for (const p of opened) {
-          if (held.has(`${p.side} ${p.coin}`)) {
+          if (held.has(`${p.side} ${p.coin}`) || (dexOf(p.coin) && held.has(`* ${dexOf(p.coin)}`))) {
             await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
             continue;
           }
@@ -428,7 +431,7 @@ async function watch(leader) {
     const { rows: due } = await c.query(`SELECT id, baseline FROM hl_copy_follows
       WHERE leader = $1 AND status = 'active' AND cardinality(baseline) > 0 AND created_at < $2 FOR UPDATE`, [leader, started]);
     for (const f of due) {
-      const left = f.baseline.filter(b => { const d = dexOf(b.slice(b.indexOf(' ') + 1)); return d && !readNow.has(d); });
+      const left = f.baseline.filter(b => { const d = baselineDex(b); return d && !readNow.has(d); });
       if (left.length < f.baseline.length) await c.query('UPDATE hl_copy_follows SET baseline = $2 WHERE id = $1', [f.id, left]);
     }
   });

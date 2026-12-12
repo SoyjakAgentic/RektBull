@@ -244,7 +244,8 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   minutes have passed. Before it stops for any of those, it looks for each by its
   client id once more (a read, nothing signed): one Hyperliquid holds is recorded
   and the user is told it's there and to check it still matches the position,
-  not to set it again; one it can't read, the user is told to check. A copy's are placed until its close has filled in full:
+  not to set it again; one it can't read, the user is told its state is unknown
+  and to check (and set it if it isn't there). A copy's are placed until its close has filled in full:
   while a close is queued, being sent or read back they wait (its close cancels
   what's resting), and after a close that failed they're still placed. A
   copy's close cancels its exits by the order ids recorded and, for one not
@@ -435,7 +436,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   the copy is fully closed, its own stop-loss and take-profit are cancelled
   (after the close, so a close that doesn't go through, or goes through only
   in part, leaves the copy protected): left resting at the copy's size, they
-  could close part of a position the user holds themselves. A close whose
+  could close part of a position the user holds themselves. A copy's close that
+  finds nothing held (the copy already closed, by an exit or outside copying)
+  sends nothing, and still looks for and cancels them the same way. A close whose
   answer was lost does the same once it's read back as filled (that cancel is
   recorded with the close, in the same write, so a trade service that stops
   between the two leaves it to the passes below, which look for the copy's
@@ -689,7 +692,9 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
     held when it started (`hl_copy_follows.baseline`), and none of those is copied to it as new. Each stays in the
     baseline until a read that started after the follow has covered its market and been saved (a read started before
     the follow but saved after it doesn't count, nor one that couldn't read that dex); from then on the snapshot holds
-    it, and a later reopen there is copied.
+    it, and a later reopen there is copied. A dex the follow's read couldn't cover (allowed while the snapshot doesn't
+    cover it either) is in the baseline whole (`* dex`): nothing held there is copied to that follow until a read started
+    after it covers that dex.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
