@@ -64,6 +64,11 @@ async function setup(t) {
     if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
     if (body.type === 'orderStatus') return s.orderStatus(body);
     if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
+    if (body.type === 'clearinghouseState' && s.onAccountRead) { // something happening while an order is being checked
+      const f = s.onAccountRead;
+      s.onAccountRead = null;
+      await f();
+    }
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
     const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
@@ -564,4 +569,19 @@ test('an order bigger than its share of the book is sized down, and says why; on
   const { rows: [j] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, [s.acct.id]);
   assert.equal(j.status, 'failed');
   assert.match(j.error, /book is too thin/);
+});
+
+test('an open checked against terms that changed meanwhile isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  // The user's newer terms are written to the grant while the open is being checked (setTerms writes them before
+  // sending them to the signing service).
+  s.onAccountRead = () => s.db.query(`UPDATE hl_auto_grants SET terms = jsonb_set(terms, '{issuedAt}', to_jsonb((terms->>'issuedAt')::bigint + 1000))`);
+  const n = s.sent.length;
+  await auto.tick();
+  assert.equal(s.onAccountRead, null, 'the terms changed mid-check');
+  const { rows: [r] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE side = 'long'`);
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /terms for automatic trading changed while this was being checked/);
+  assert.equal(s.sent.length, n, 'nothing sent');
 });

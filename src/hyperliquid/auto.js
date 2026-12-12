@@ -119,11 +119,19 @@ const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); retur
  * refuses. signer: the grant's key (agentKeys.signerFor), named by its KMS version; this service never signs with it.
  */
 async function signed(action, intent, g, signer) {
+  // The grant's terms as they are now, not as they were read before the checks: new terms are written to the grant
+  // before they're sent to the signing service, so an open or leverage change checked against older ones is never sent.
+  const { rows: [now] } = await db.query(`SELECT (terms->>'issuedAt')::bigint AS issued_at FROM hl_auto_grants WHERE id = $1`, [g.id]);
+  const issuedAt = now?.issued_at == null ? null : Number(now.issued_at);
+  const needsTerms = action.type === 'updateLeverage' || (action.type === 'order' && action.orders.some(o => !o.r));
+  if (needsTerms && issuedAt !== (termsOf(g)?.issuedAt ?? null)) {
+    throw new AutoRefused('Your terms for automatic trading changed while this was being checked, so it wasn\'t sent.', 409, 'terms_changed');
+  }
   const nonce = nextNonce();
   try {
     const { payload } = await signerClient.sign({
       account: g.wallet, agent: g.agent_address, key_version: signer.keyVersion, action, nonce, expires_after: nonce + 30000, purpose: intent.id,
-      terms_issued_at: termsOf(g)?.issuedAt ?? null,
+      terms_issued_at: issuedAt,
     });
     return payload;
   } catch (err) {

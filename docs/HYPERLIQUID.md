@@ -96,7 +96,10 @@ what its owner signed.
   (`terms_not_current`). Ended terms stop opens and leverage changes (`terms_ended`), never a close, a stop-loss, a
   take-profit or a cancel. What was checked against the terms is signed only if they're still in force at that moment:
   the signature is made in a transaction that holds the terms' row (`termsStill`), so newer terms that arrived during
-  the checks refuse it (`terms_not_current`), and newer terms arriving during the signature wait for it.
+  the checks refuse it (`terms_not_current`), and newer terms arriving during the signature wait for it. The trade
+  service likewise reads the grant's terms again just before asking for a signature: an open or leverage change checked
+  against terms the user has since replaced isn't sent (`terms_changed`); new terms are written to the grant before
+  they're sent to the signing service.
 - **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
   account, the agent and its KMS version. The signing service:
   - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
@@ -139,7 +142,7 @@ it signs. Two kinds of rule:
   (xStocks); xyz's euro against Kraken's EURUSD. However far off, a price that disagrees refuses the open: a listing
   that is another asset under the same ticker is left out only once reviewed (`rules.OTHER_ASSET`: Kraken's LIT is
   Litentry, not Lighter). An outside price that couldn't be read refuses the open too, whatever the user opted into:
-  it isn't taken as "no outside price";
+  it isn't taken as "no outside price" (nor is a venue that lists the coin but gives no valid bid and ask);
 - an order takes at most `HL_AUTO_BOOK_SHARE_PCT` (25%) of the book it would close into within the band (`l2Book`): a
   bigger one is sized down by the trade service (to 90% of that share, on its read), and the order says so; under $10
   it isn't sent.
@@ -151,7 +154,7 @@ signed into the terms; `rules.OPT_INS`):
 | --- | --- | --- |
 | Thin markets (`thinMarkets`) | Open interest under `HL_AUTO_MIN_OPEN_INTEREST_USD` ($5M; `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, $2M, in a market's first week), or average daily volume under `HL_AUTO_MIN_DAY_VOLUME_USD` ($2M) over the days it's been listed, up to 7 | Prices move further on less money; a stop may fill well past its price |
 | Markets priced only by their exchange (`exchangePriced`) | No outside price to check against: pre-launch tokens (hyperps), pre-IPO stocks, indexes, commodities, a coin no outside exchange lists | The price can jump, be set wrong, or be settled at a price the exchange chooses |
-| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`, kept 5 minutes, but an open market counts as closed from the `next_close` it named), or when the hours couldn't be read | The price can jump to wherever the stock opens, past a stop-loss |
+| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`, kept 5 minutes, but an open market counts as closed from the `next_close` it named), or when the hours couldn't be read (an open feed naming no close time included) | The price can jump to wherever the stock opens, past a stop-loss |
 
 Without the choice, an open there is refused before it's queued (`needs_opt_in`), and again by the signing service.
 Copy trading and Telegram follow the same terms: a trader's open in a market the user didn't choose isn't copied, and

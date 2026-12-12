@@ -36,7 +36,10 @@ async function coinbase(base) {
   const v = await cached(`xq:cb:${product}`, QUOTE_TTL_S, async () => {
     try {
       const d = (await track('coinbase', () => axios.get(`https://api.exchange.coinbase.com/products/${product}/ticker`, { headers: HEADERS, timeout: 5000 }))).data;
-      return quote(d?.bid, d?.ask, `Coinbase Exchange's ${product} ticker`) || { missing: true };
+      // Listed but without a usable bid and ask: unreadable, never "not listed" (that would skip the check).
+      const q = quote(d?.bid, d?.ask, `Coinbase Exchange's ${product} ticker`);
+      if (!q) throw new Error(`Coinbase Exchange's ${product} ticker has no valid bid and ask`);
+      return q;
     } catch (err) {
       if ([400, 404].includes(err.response?.status)) return { missing: true };
       throw err;
@@ -55,7 +58,10 @@ async function kraken(pair, { tokenized = false } = {}) {
     if (Array.isArray(d?.error) && d.error.some(e => /Unknown asset pair/i.test(e))) return { missing: true };
     if (Array.isArray(d?.error) && d.error.length) throw new Error(`Kraken: ${d.error.join(', ')}`);
     const t = Object.values(d?.result || {})[0];
-    return quote(t?.b?.[0], t?.a?.[0], `Kraken's ${pair} ticker`) || { missing: true };
+    if (!t) return { missing: true }; // no pair in the answer: not listed
+    const q = quote(t?.b?.[0], t?.a?.[0], `Kraken's ${pair} ticker`);
+    if (!q) throw new Error(`Kraken's ${pair} ticker has no valid bid and ask`);
+    return q;
   });
   return v.missing ? null : v;
 }
@@ -107,9 +113,12 @@ async function usMarketOpen(ticker, now = Date.now()) {
     }))).data);
     const f = (Array.isArray(feeds) ? feeds : []).find(x => x?.attributes?.symbol === symbol);
     if (!f || typeof f.market_hours?.is_open !== 'boolean') return { open: null, why: `Pyth lists no ${symbol} feed with market hours` };
+    const source = `Pyth's feed list (${symbol} market hours)`;
+    if (!f.market_hours.is_open) return { open: false, source };
+    // Open only until the close it names: without a valid close time, how long it stays open can't be told.
     const closeAt = Number(f.market_hours.next_close) * 1000;
-    const open = f.market_hours.is_open && !(Number.isFinite(closeAt) && closeAt > 0 && now >= closeAt);
-    return { open, source: `Pyth's feed list (${symbol} market hours)` };
+    if (f.market_hours.next_close == null || !Number.isFinite(closeAt) || closeAt <= 0) return { open: null, why: `Pyth's ${symbol} feed is open but names no close time` };
+    return { open: now < closeAt, source };
   } catch (err) {
     return { open: null, why: `Pyth's feed list couldn't be read (${err.message})` };
   }
