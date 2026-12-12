@@ -81,6 +81,21 @@ test('copy trading: a dex read for the first time isn\'t copied; one that couldn
   const partial = await copy._positionsOf(leader);
   assert.deepEqual(partial.dexes, [], 'xyz not counted as read');
   assert.deepEqual(partial.unread, ['xyz'], 'named as unread (a follow tells the user)');
+  // A new follower now: the snapshot covers xyz, so what the trader opened there meanwhile would be copied to them once
+  // it's read, though they held it before the follow. The follow waits for xyz.
+  const auto = require('../src/hyperliquid/auto');
+  const activeGrant = auto.activeGrant;
+  const whyOff = auto.whyOff;
+  auto.activeGrant = async () => ({ max_trade_usd: 500, max_leverage: 5 });
+  auto.whyOff = () => null; // (switched on, with no KMS here)
+  t.after(() => { auto.activeGrant = activeGrant; auto.whyOff = whyOff; });
+  const { rows: [other] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ethers.Wallet.createRandom().address.toLowerCase()]);
+  serve();
+  await assert.rejects(copy.follow(other, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 }),
+    e => { assert.match(e.message, /positions on xyz couldn't be read just now/); assert.equal(e.status, 503); return true; });
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM hl_copy_follows WHERE account_id = $1', [other.id])).rows[0].n, 0, 'nothing set up');
+  auto.activeGrant = activeGrant; auto.whyOff = whyOff;
+  serve();
   // Meanwhile the trader opens ETH on Hyperliquid's own perps: copied, though xyz couldn't be read.
   held[''] = [pos('BTC', 1, 65000), pos('ETH', 2, 1800)];
   await copy.watch(leader);

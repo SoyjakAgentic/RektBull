@@ -240,10 +240,14 @@ async function follow(account, body, { before } = {}) {
   }
   const f = await db.tx(async c => {
     const { rows: [fresh] } = await c.query(`INSERT INTO hl_copy_leaders (leader) VALUES ($1) ON CONFLICT (leader) DO NOTHING RETURNING leader`, [leader]);
-    const { rows: [known] } = await c.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
+    const { rows: [known] } = await c.query(`SELECT read_at, read_dexes FROM hl_copy_leaders WHERE leader = $1 FOR UPDATE`, [leader]);
     // A dex this read couldn't cover isn't in the snapshot's read_dexes: watch() takes its first read of it as a starting
     // point too, so what the trader holds there is never copied as new (only what they open there after that read).
     const first = Boolean(fresh) || !known.read_at;
+    // A snapshot that already covers a dex this read couldn't: what the trader opened there since would be copied to
+    // this new follower too, once it's read, though they held it before the follow. So the follow waits for that read.
+    const blind = first ? [] : (now.unread || []).filter(d => (known.read_dexes || []).includes(d));
+    if (blind.length) no(`The trader's positions on ${blind.join(', ')} couldn't be read just now, so copying can't start yet (what they opened there meanwhile would be copied as new). Try again in a minute. Nothing was set up.`, 503, 'hyperliquid_unavailable');
     if (first) await saveSnapshot(c, leader, now, now.dexes);
     const { rows } = await c.query(
       `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
