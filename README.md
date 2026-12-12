@@ -161,7 +161,7 @@ docs/                  scope, payments, free tier, deploy, migration from Soyjak
 - [docs/CHAINS.md](docs/CHAINS.md): the Trade desk's chains, added by measured DEX volume, and what differs on each
 - [docs/CROSSCHAIN.md](docs/CROSSCHAIN.md): cross-chain swaps through Relay and LI.FI, the 0.5% fee and how it's claimed
 - [docs/HYPERLIQUID.md](docs/HYPERLIQUID.md): perps on Hyperliquid, manual and automatic, and what's enforced where
-- [docs/TRADE_DESK_STATUS.md](docs/TRADE_DESK_STATUS.md): where the trade desk was paused, and how to pick it back up
+- [docs/TRADE_DESK_STATUS.md](docs/TRADE_DESK_STATUS.md): what's left before launch on the trade desk, what switches each automatic feature on, and what's built
 - [docs/AUDIT_BRIEF.md](docs/AUDIT_BRIEF.md): scope, guarantees and questions for the contract audit
 - [docs/REAL_WALLET_TESTING.md](docs/REAL_WALLET_TESTING.md): the checklist for testing MetaMask, Safe and Coinbase by hand
 - [docs/DEPLOY.md](docs/DEPLOY.md): Cloud Run, secrets, and the domain

@@ -8,7 +8,7 @@
   user signs next to it; see docs/PAYMENTS.md), and a Hyperliquid builder
   code on perps (docs/HYPERLIQUID.md): the user signs `approveBuilderFee`
   once, a most-per-fill rate for RektBull's builder address, and Hyperliquid
-  takes the fee (`HL_BUILDER_FEE_TENTHS_BPS`, 0.01% by default) from fills
+  takes the fee (`HL_BUILDER_FEE_TENTHS_BPS`, 0.025% by default) from fills
   only; a fix from a RektBull proposal (a reduce-only stop-loss or reduction,
   docs/HYPERLIQUID.md) carries `HL_PROPOSAL_FEE_TENTHS_BPS` (0.05%) instead,
   accepted by the relay only on a live proposal's orders, and a trade RektBull decides (the AI's, copy trading's;
@@ -16,11 +16,21 @@
   `HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS` (0.10%) to close at a profit, nothing at a loss, accepted only from the
   trade service itself. That is a capped fee-on-fill permission, not a token approval and not
   a recurring pull: nothing is taken unless an order the user or their agent
-  placed fills. Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
-  once for RektBull's builder at `ASTER_BUILDER_FEE_RATE` (0.01% by default), taken by Aster from fills only; the
+  placed fills. Hyperliquid automatic trading, and only it, also costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI
+  credits for each approval (up to 30 days), charged once, when Hyperliquid accepts the approval, and not refunded if
+  it ends early: it pays for that approval's own agent key (docs/HYPERLIQUID.md, "The agent key fee"), and the page
+  says what it costs and why before the user approves. Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
+  once for RektBull's builder at `ASTER_BUILDER_FEE_RATE` (0.025% by default), taken by Aster from fills only; the
   manual trading key lives in the user's browser (never withdrawals). A trade RektBull decides on Aster (copy trading)
   carries `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit,
-  nothing at a loss, accepted only from the trade service. A Polymarket builder code works the same way
+  nothing at a loss, accepted only from the trade service. GMX v2 perps on Arbitrum (docs/GMX.md) carry GMX's UI fee:
+  every order the user's own wallet sends to GMX's contracts names RektBull's receiver (`GMX_UI_FEE_RECEIVER`), whose
+  rate (0.025%, set onchain by the receiver; GMX's cap is 0.1%) GMX fixes into the order when it's created and takes from
+  its size only when it executes; no order is prepared while that rate is above `GMX_UI_FEE_TENTHS_BPS`. For a trader with
+  no GMX referral code of their own, orders also carry RektBull's (`GMX_REFERRAL_CODE`, only while GMX records it as
+  `GMX_REFERRAL_OWNER`'s): GMX gives the trader a discount on its own fee and RektBull a share of it. Each order pays
+  only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. One-tap copies of
+  a followed GMX trader (docs/GMX.md, "Following traders") are the same orders, sent by the user's wallet, never automatic. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the
   user's wallet signs, and Polymarket charges the builder fee (0.1% by
   default, the rates set on RektBull's builder profile) on fills only and pays
@@ -59,17 +69,28 @@
   (docs/MEME_ROUTER.md; on Solana, its twin the order program,
   docs/SOLANA_ORDERS.md).
   Never to any address RektBull controls. RektBull's own keys live in Google Cloud KMS, used only by the
-  trade service.
+  trade service (the Hyperliquid agent keys only by the signing service, below).
   **The one exception, approved by the owner: Hyperliquid perps** (docs/HYPERLIQUID.md). Hyperliquid
-  has no onchain spend limits for agents, so the permission is the user's `approveAgent` of RektBull's
-  agent wallet ("rektbull-auto", KMS key, at most 30 days, revocable). Hyperliquid enforces that it can
-  trade and never withdraw or transfer. The user's per-trade, 24-hour, leverage and market limits are
-  enforced by the trade service (`src/hyperliquid/auto.js`), **not onchain**, and the page must say so,
-  and that the most a user can lose is the margin in their Hyperliquid account. Every automatic order
-  is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, deep markets
-  only, and passes the relay's rules (`relay.check`): no transfer or withdrawal is ever signed. Copy trading
+  has no onchain spend limits for agents, so the permission is the user's `approveAgent` of an agent wallet
+  RektBull made for that grant alone ("rektbull-auto", at most 30 days, revocable): one KMS key per grant
+  (docs/HYPERLIQUID.md, "The agent keys"), made by the trade service on its own key ring (`KMS_HL_AGENT_KEY_RING`),
+  never imported, bound to that one account, disabled when the grant ends, and destroyed only by the owner; used
+  only by the **signing service** (`src/signer/`, approved by the owner 9 December 2026: its own Cloud Run service,
+  service account and database role; the trade service can make, read and disable keys, never sign), which signs only
+  what the user's own **terms** allow: EIP-712 the user's wallet signs for that grant's agent (per trade, 24 hours,
+  leverage, markets, and the market risks they chose), checked on the signing service's own reads; nothing is signed
+  unless Hyperliquid shows that account approving the key and names it as the account the key trades for. Hyperliquid
+  enforces that it can trade and never withdraw or transfer. The user's terms are enforced by the signing service
+  (`src/signer/policy.js`), **not onchain**, and the page must say so, and that the most a user can lose is the margin
+  in their Hyperliquid account. Every automatic order is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS` of the
+  mark, isolated margin, and passes the relay's rules (`relay.check`): no transfer or withdrawal is ever signed. The
+  market rules (`src/hyperliquid/rules.js`, docs/HYPERLIQUID.md): protections never waived (Hyperliquid's own perps or a
+  HIP-3 dex reviewed for it, `HL_AUTO_HIP3_DEXES`; mark within the band of the oracle; the oracle within
+  `HL_AUTO_OUTSIDE_PRICE_BPS` of the same thing's price elsewhere; at most `HL_AUTO_BOOK_SHARE_PCT` of the book it would
+  close into), and market risks only for users who opt in, in the terms they sign, after the page shows each one's risk
+  notice (thin markets, markets priced only by their exchange, stocks outside market hours). Copy trading
   (`src/hyperliquid/copy.js`) and Telegram commands (`src/telegram/perps.js`, opt-in, each open confirmed) run on
-  it, with the same approval and limits.
+  it, with the same approval and terms.
   **The same exception on Aster perps, approved by the owner (30 November 2026)** (docs/ASTER.md). The permission is
   the user's `ApproveAgent` of RektBull's Aster key ("rektbull-auto", KMS key, used only by the trade service):
   perps only, never spot, never withdrawals, **locked to the trade service's own outbound IP addresses**
@@ -142,14 +163,22 @@
   four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
   say so.
   **The same exception on DEX pools, approved by the owner (3 December 2026)**: the `RektBullDexBudgets` contract
-  (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain, enforces
+  (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain (and Robinhood
+  Chain, approved by the owner 6 December 2026, only on venues whose code matches one already listed), enforces
   the same limits onchain (per trade, rolling period amount and count, total, at most 30 days, the market-cap ceiling
   on what was paid, the coins only to the user's hold, exits only to the user and never below cost less `maxLossBps`),
-  in the wrapped native coin, USDC or USDT. It buys only in a pool a DEX factory fixed at deployment records for the
+  in the wrapped native coin, USDC or USDT (USDG on Robinhood Chain). It buys only in a pool a DEX factory fixed at deployment records for the
   coin (Uniswap v2/v3, SushiSwap v2, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; Uniswap v4
   pools with no hook), with at least the budget's pool depth and at most its price impact, and every buy and
   every sale needs the budget's checker's signature of that exact trade (budget, coin, pool, side, amount and least out), once, minutes before: RektBull's
-  checks key (KMS), used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the page must say
+  checks key (KMS), used only by the checks service, never the executor's key. **Through 0x, approved by the owner (6 December 2026)**
+  (docs/BUDGET_ORDERS.md, "Through 0x"): only for a coin none of those venues has a pool of with the budget's quote asset, the
+  contract calls only 0x's AllowanceHolder (fixed at deployment), lent exactly the trade's amount for that call, to reach the
+  Settler 0x's own registry (fixed at deployment) names at that moment, with calldata the checker signed (its hash is in the
+  signature); the coins go only to the user's hold and a sale's proceeds only to the contract, which measures what arrived, takes
+  the fee and pays the user; the checks service refuses a 0x buy while any listed venue has a pool (a sale isn't refused for
+  one opened since). There a buy's pool depth (the coin's liquidity across its pairs) and price impact are the checks service's
+  (its signed least out), a sale's price only its gap from DexScreener's, not the contract's, and the page must say so. Anyone can open a pool at any price on a DEX, so the page must say
   that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
   user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are
   the trade service's rules, not the contract's.

@@ -148,22 +148,7 @@ async function floats() {
 /* ── Sending ──────────────────────────────────────────────────────────── */
 
 /** An alert to the owners (ADMIN_WALLETS' accounts), at most once a day per kind: an email, Telegram or push, as set. */
-async function alertOwners(kind, title, text) {
-  const day = new Date().toISOString().slice(0, 10);
-  // The owners: accounts whose EVM or Solana wallet is in ADMIN_WALLETS (kept lower-case there; second re-review RR2-B6).
-  const { rows } = await db.query('SELECT id, COALESCE(wallet, solana_wallet) AS wallet FROM accounts WHERE lower(wallet) = ANY($1::text[]) OR lower(solana_wallet) = ANY($1::text[])', [env.adminWallets]);
-  const raised = [];
-  for (const a of rows) {
-    const { rows: ins } = await db.query(
-      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-       VALUES ($1, $2, 'referral_payouts', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
-      [a.id, a.wallet, title, JSON.stringify({ reasons: [{ text, source: 'RektBull referral payouts' }] }), `${kind}:${day}`],
-    );
-    if (ins.length) raised.push(ins[0].id);
-  }
-  if (raised.length) await require('../alerts/dispatch').enqueue(raised);
-  return raised.length;
-}
+const alertOwners = (kind, title, text) => require('../alerts/owners').alertOwners({ monitorKind: 'referral_payouts', source: 'RektBull referral payouts' }, kind, title, text);
 
 /** Leaves a queued withdrawal waiting, saying why; with retryMinutes, it isn't tried again before then (referral audit, F6). */
 const note = (id, detail, retryMinutes = 0) => db.query(

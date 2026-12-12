@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
+const { wire } = require('./helpers/kmsWire'); // KMS's real wire format and integrity fields
 
 // A fake Base node (balances and receipts), started before the modules read env.
 const chain = { balances: {}, receipts: {}, txs: {}, traces: {} };
@@ -66,15 +67,15 @@ test('trading', async t => {
     };
     const pem = '-----BEGIN PUBLIC KEY-----\n' + Buffer.concat([Buffer.from('3056301006072a8648ce3d020106052b8104000a034200', 'hex'), Buffer.from(key.publicKey.slice(2), 'hex')]).toString('base64') + '\n-----END PUBLIC KEY-----\n';
     let flipHighS = false;
-    const fakeKms = {
+    const fakeKms = wire({
       getPublicKey: async () => [{ pem, algorithm: 'EC_SIGN_SECP256K1_SHA256' }],
       asymmetricSign: async ({ name, digest }) => {
         const sig = key.sign(digest.sha256);
         let s = BigInt(sig.s);
         if (flipHighS) s = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141') - s; // what KMS may return
-        return [{ name, signature: der(BigInt(sig.r), s), verifiedDigestCrc32c: true }];
+        return [{ name, signature: der(BigInt(sig.r), s) }];
       },
-    };
+    });
     const signer = new KmsSigner({ keyVersion: 'projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1', client: fakeKms });
     const address = ethers.computeAddress(key.publicKey);
     assert.equal(await signer.getAddress(), address);
@@ -92,7 +93,7 @@ test('trading', async t => {
     assert.equal(ethers.verifyTypedData(domain, { M: [{ name: 'x', type: 'uint256' }] }, { x: 1 }, sig), address);
 
     assert.throws(() => parseDer(Buffer.from('3006020101020101ff', 'hex')), /mismatch|trailing/);
-    await assert.rejects(new KmsSigner({ keyVersion: 'k', client: { ...fakeKms, getPublicKey: async () => [{ pem, algorithm: 'EC_SIGN_P256_SHA256' }] } }).getAddress(), /not EC_SIGN_SECP256K1/);
+    await assert.rejects(new KmsSigner({ keyVersion: 'k', client: wire({ getPublicKey: async () => [{ pem, algorithm: 'EC_SIGN_P256_SHA256' }] }) }).getAddress(), /not EC_SIGN_SECP256K1/);
   });
 
   // ── Wallet calls ──────────────────────────────────────────────────────────

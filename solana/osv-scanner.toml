@@ -1,33 +1,10 @@
-# Known vulnerabilities in RektBull's dependencies that were reviewed and accepted (scripts/deps-audit.sh, the CI
-# "dependencies" job). Anything not listed here fails CI. Each entry says why it doesn't reach users, and expires so it
-# is looked at again: when one expires, check for a fix (an upgrade or an npm override of a release at least two weeks
-# old) before renewing it.
+# Known vulnerabilities in solana/'s dependencies (from Anchor 0.32 and the Solana 2 SDK; fixed
+# when those upgrade) that were reviewed and accepted (the CI "dependencies" job,
+# .github/workflows/security.yml). OSV-Scanner applies this file only to the lockfiles in solana/, not to any other
+# directory: the same package elsewhere in the repository is reported, and needs its own review there. Anything not
+# listed here fails CI. Each entry says why it doesn't reach users, and expires so it is looked at again: when one
+# expires, check for a fix (an upgrade or an npm override of a release at least two weeks old) before renewing it.
 
-# ── contracts/ (Hardhat 3: development and tests only, never deployed or run by the app) ──
-
-[[IgnoredVulns]]
-id = "GHSA-mrhx-c7xc-m3w5"
-ignoreUntil = 2027-03-01T00:00:00Z
-reason = "zod 3.25.76, inside Hardhat 3, which validates its own config with it. Memory exhaustion needs an attacker-sized input to zod; Hardhat only validates our own config files. The fix is zod 4.6.6, a major version Hardhat doesn't support."
-
-# ── snap/ (build and test tools; the published Snap's only runtime dependency is @metamask/snaps-sdk) ──
-
-[[IgnoredVulns]]
-id = "GHSA-848j-6mx2-7j84"
-ignoreUntil = 2027-03-01T00:00:00Z
-reason = "elliptic 6.6.1, inside @metamask/snaps-cli (through @ethersproject/signing-key), a build tool. It isn't in the Snap's bundle, and nothing signs with it. No fixed release exists."
-
-[[IgnoredVulns]]
-id = "GHSA-ghv9-86vm-4v8m"
-ignoreUntil = 2026-12-14T00:00:00Z
-reason = "cross-spawn 7.0.6 (command injection through batch files), only on Windows. In snap/ it comes only through Jest (jest-changed-files, execa), a test tool run on Linux CI, never in the Snap's bundle. The fix, 7.1.0 (28 November 2026), and Dependabot's 7.1.2 (#149, 29 November) are under two weeks old; on 13 December 7.1.2 is, so merge #149 then and remove this entry."
-
-[[IgnoredVulns]]
-id = "GHSA-m6qr-m48x-3xhh"
-ignoreUntil = 2026-12-14T00:00:00Z
-reason = "cross-spawn 7.0.6 (argument injection through backslashes before a quote), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/, on Linux CI, never in the Snap's bundle; fixed in 7.1.0 (28 November 2026), under two weeks old. Merge #149 (7.1.2) on 13 December and remove this entry. (also CVE-2026-137198)"
-
-# ── solana/ (from Anchor 0.32 and the Solana 2 SDK; fixed when those upgrade) ──
 # A program on Solana holds no private keys and does its curve and hash maths through the runtime's own syscalls, so
 # timing and signing-oracle issues in host-side crypto crates don't reach it. The tests (LiteSVM) run on CI machines with
 # throwaway keys.

@@ -24,6 +24,14 @@ function devSigner2() {
   // ok: rektbull-no-local-private-key
   if (env.devKey && env.nodeEnv !== 'production') return new ethers.Wallet(env.devKey);
 }
+function testOnlySigner() {
+  // ok: rektbull-no-local-private-key
+  if (env.devKey && env.nodeEnv === 'test') return new ethers.Wallet(env.devKey);
+}
+function notTestOnly() {
+  // ruleid: rektbull-no-local-private-key
+  if (env.devKey || env.nodeEnv === 'test') return new ethers.Wallet(env.devKey);
+}
 
 // ruleid: rektbull-no-card-processor
 const stripe = require('stripe');

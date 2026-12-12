@@ -18,7 +18,7 @@
  * Every proposal's order is reduce-only: it can close, never open or add.
  * Acting on one is the user's own signature, with the trading key in their
  * browser. Its order carries RektBull's proposal fee (HL_PROPOSAL_FEE_TENTHS_BPS,
- * 0.05% by default) instead of the 0.01% on the user's own orders, and the
+ * 0.05% by default) instead of the 0.025% on the user's own orders, and the
  * relay accepts that fee only for an order that matches a live proposal.
  *
  * Market alerts, for the deep markets (open interest and 24-hour volume of at

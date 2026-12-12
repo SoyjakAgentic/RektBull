@@ -42,8 +42,9 @@ const graceMs = () => env.privateSendGraceMs;
 
 /**
  * A signed EVM transaction to every privacy relay for its chain, at once:
- * { accepted: [names], refused: [{ relay, error }] }. A relay that answers
- * "already known" accepted it earlier.
+ * { accepted: [names], refused: [{ relay, error }], unsure }. A relay that answers
+ * "already known" accepted it earlier; unsure means some relay didn't answer plainly (a timeout, a lost connection,
+ * a 5xx), so it may hold the transaction.
  */
 async function sendEvm(chain, raw) {
   const list = relays(chain);
@@ -53,13 +54,18 @@ async function sendEvm(chain, raw) {
       if (data?.error && !/already known|known transaction/i.test(data.error.message || '')) throw new Error(data.error.message || 'refused');
       return { ok: true, relay: relayName(url) };
     } catch (err) {
-      return { ok: false, relay: relayName(url), error: (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200) };
+      // A plain refusal: a JSON-RPC error or an HTTP 4xx. A timeout, a lost connection or a 5xx may have reached the
+      // relay all the same: unsure.
+      const status = err.response?.status;
+      const definite = status ? status < 500 : !err.code && !err.request;
+      return { ok: false, relay: relayName(url), error: (status ? `HTTP ${status}` : err.message || String(err)).slice(0, 200), definite };
     }
   }));
   const accepted = results.filter(r => r.ok).map(r => r.relay);
   const refused = results.filter(r => !r.ok).map(({ relay, error }) => ({ relay, error }));
   if (refused.length) logger.warn('private send: a relay refused a fill', { chain, refused });
-  return { accepted, refused };
+  // unsure: some relay didn't plainly refuse it, so it may hold the transaction.
+  return { accepted, refused, unsure: results.some(r => !r.ok && !r.definite) };
 }
 
 /* ── Jito (Solana) ── */

@@ -1,0 +1,11 @@
+# Known vulnerabilities in contracts/' dependencies (Hardhat 3: development and tests only, never
+# deployed or run by the app) that were reviewed and accepted (the CI "dependencies" job,
+# .github/workflows/security.yml). OSV-Scanner applies this file only to the lockfiles in contracts/, not to any other
+# directory: the same package elsewhere in the repository is reported, and needs its own review there. Anything not
+# listed here fails CI. Each entry says why it doesn't reach users, and expires so it is looked at again: when one
+# expires, check for a fix (an upgrade or an npm override of a release at least two weeks old) before renewing it.
+
+[[IgnoredVulns]]
+id = "GHSA-mrhx-c7xc-m3w5"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "zod 3.25.76, inside Hardhat 3, which validates its own config with it. Memory exhaustion needs an attacker-sized input to zod; Hardhat only validates our own config files. The fix is zod 4.6.6, a major version Hardhat doesn't support."

@@ -531,9 +531,24 @@ model; the user's coins sit in a hold (`RektBullMemeHold`, unchanged) that this 
 | Arbitrum | Uniswap v2, SushiSwap v2, Camelot v2, Uniswap v3, PancakeSwap v3, Camelot v3, Uniswap v4 (no hook) | WETH, USDC, USDT |
 | Base | Uniswap v2, Uniswap v3, PancakeSwap v3, Aerodrome (classic volatile pools), Aerodrome Slipstream (both factories), Uniswap v4 (no hook) | WETH, USDC |
 | BNB Chain | PancakeSwap v2, Uniswap v2, PancakeSwap v3, Uniswap v3, Uniswap v4 (no hook) | WBNB, USDT, USDC |
+| Robinhood Chain (added 6 December 2026) | Uniswap v2, Uniswap v3, SushiSwap v3, Uniswap v4 (no hook) | WETH, USDG |
 
 Uniswap v4 pools paired with native ETH (or BNB) are supported: the contract unwraps for the swap and wraps what comes
 back, and nothing native is left in it.
+
+**Robinhood Chain** (the owner's choice, 6 December 2026: the same contract, per pool type, before any route through an
+aggregator). Only venues whose code is the same as a deployment above, compared onchain on 6 December 2026 with each
+contract's own address masked (Uniswap's factory and PoolManager keep their address in their code): Uniswap v2's factory
+is Base's, Uniswap v3's and SushiSwap v3's are Uniswap v3's factory as on Arbitrum, and the PoolManager is Base's and
+Arbitrum's. No new contract code: the same lookups and swaps. Its dollar is Paxos's USDG (6 decimals; no USDC there yet).
+Most of its v4 pools pair a coin with USDG, and many have an unusual fee and tick spacing (0.8% and 80, say): the
+service finds those from the copied wallet's own swap (SNIPER.md, "On Ethereum, Arbitrum, Base, BNB Chain and Robinhood
+Chain"). Not included there yet:
+- **Aero** (Slipstream-style pools) and **Ramses v3** (Uniswap v3-style): they swap as venues above do, but their
+  factories' code is their own, and Aero's factory has an owner and names the pool implementation it clones. Each needs
+  a review of its own (who can change what) before its factory is fixed in a deployment.
+- **Metric** and the smaller venues (Alandale, Nami, Topaz, Up v3, Giga v3, Swaphood v3): another design, or too little
+  in them to be worth a review now.
 
 **Not included:** Zora and Flaunch coins on Base. Both trade only through their own v4 hooks and are priced in other
 coins (Zora's content coins in their creator coin, creator coins in ZORA; Flaunch in flETH), so a buy is a route
@@ -573,7 +588,8 @@ so an age read from them isn't reliable; the checker's signature, the depth and 
 
 **Tests:** `contracts/test/dexBudgets.test.js`, on copies of all four chains (latest block): a buy and a sale in each
 venue's real pool (PEPE on Ethereum, ARB on Arbitrum, AERO on Base, CAKE on BNB Chain; VIRTUAL and PEPE in native v4
-pools, LINK in a WETH v4 pool); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
+pools, LINK in a WETH v4 pool; on Robinhood Chain, VIRTUAL in Uniswap v2 and v3, SUSHI in SushiSwap v3, and VIRTUAL/USDG in a
+v4 pool, with USDG as the quote); no buy or sale without the checker's signature for that budget, coin, pool and side, before its
 deadline (a buy's signature never works for a sale, nor the reverse), nor another amount or least out, nor twice; a thin pool, too big a price move, and the ceiling refused; the limits, quote assets and what can't be a
 coin; the hold's withdrawal; the callbacks and `receive()` answering only the pool in use; an attacker's own coin in
 a pool they opened through Uniswap v2's factory, refused without the checker. `contracts/test/dexBudgetsOpus.test.js`: the
@@ -583,7 +599,57 @@ buy, a signature made days ahead, native coin forced in).
 **The service** (`src/trade/dexBudgets.js`, routes `/v1/dex/budgets`, migration 068): automatic copies of followed
 wallets, in the pool the wallet bought in (found through `poolOf`), each trade signed by the checks service; exits by
 the same rules as the other budgets. It is off until `DEX_BUDGETS_ENABLED=true`, `DEX_BUDGETS` and
-`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base and BNB Chain".
+`DEX_BUDGETS_CHECKER` are set. See [SNIPER.md](SNIPER.md), "On Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain".
+
+### Through 0x (built 6 December 2026)
+
+The owner's decision of 6 December 2026: a copied wallet may follow any coin on these chains, and many coins have no
+pool on the venues above (a smaller DEX, or a pool in another quote asset). For those only, the contract trades through
+0x, as its venue `ZEROEX` (255), instead of adding a venue at a time:
+
+- **Only when no listed venue has a pool** of the coin with the budget's quote asset (`routeFor`, `src/trade/dexBudgets.js`),
+  and only when `ZEROEX_API_KEY` is set. A coin with a listed pool is always bought there. A pool lookup that can't be read
+  (an RPC error) is never taken for no pool: the copy is skipped. The checks service enforces the rule on its own: it asks
+  the contract's `poolOf` for every route before signing a 0x buy, and refuses one while any has a pool, or when any can't
+  be read. A position bought through 0x sells through 0x, and its sale isn't refused for a pool opened since (anyone can
+  open one, and that mustn't keep a position from selling); the floor and the price gap still hold.
+- **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
+  five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the
+  coins that reached the contract) and set back to 0 after. AllowanceHolder lends that amount, for that one call, to the
+  **Settler** 0x's own registry (`0x00000000000004533Fe15556B1E086BB1A72cEae`, fixed at deployment) names at that moment
+  (`ownerOf(2)`): never a Settler address written down, as 0x asks integrators. While 0x moves to a new Settler, its API
+  may quote the old one for a while: that quote isn't used, and the next pass tries again. A paused registry reverts,
+  so 0x trades stop and pool trades don't.
+- **The calldata is signed.** The `Check` the checker signs now names `data`, the keccak256 of the calldata (a pool
+  trade signs the hash of empty calldata), so a stolen executor key can't change where 0x routes or who it pays.
+- **Who is paid.** A buy's calldata pays the coins to the user's hold; a sale's pays the quote asset to the contract,
+  which takes the fee and pays the user. The contract measures what reached the hold (a buy) or itself (a sale):
+  calldata paying anyone else delivers nothing, and the least out refuses it. The trade service reads the calldata back
+  before using it (`src/trade/dexBudgetZeroEx.js`), and the checks service reads it again on its own before signing.
+- **What the contract no longer checks there:** the pool's depth and the price impact (it can't see where 0x routes).
+  **The checks service checks them instead**, and the page says so: a buy needs DexScreener's liquidity for the coin,
+  summed across all its pairs (not only the pool 0x routes through), the quote side (half of it), at least the budget's
+  depth, and its least out within the budget's `maxImpactBps` of DexScreener's price (as well as within
+  `CHECKS_MAX_PRICE_GAP_BPS`); a sale, only the usual gap (and the contract's floor). The trade service allows
+  half the budget's impact for slippage on these buys, leaving half for the trade's own impact. Everything else is
+  the contract's as before: the limits, the market-cap ceiling on what was paid, the coins only to the hold, exits only
+  to the user and never below cost less `maxLossBps`.
+- **The worst case is unchanged:** someone with both RektBull keys could spend a budget, within its limits, at a bad
+  price through 0x, as in pools they set up. **The most a user can lose is the budget.**
+- **Coins that tax transfers** aren't bought through 0x (0x reports the tax in its quote): the contract lends 0x only what
+  reached it, less than the quoted amount, so a sale could fail. A sale still tries; each is simulated before it's sent.
+- **Size.** The contract is compiled at 1 optimizer run (`contracts/hardhat.config.js`, an override for this file only)
+  to stay under the 24,576-byte limit on contract code; the other contracts are unchanged at 200.
+
+**Tests:** `contracts/test/dexBudgetsZeroEx.test.js`, on a copy of Base: a buy and a sale of AERO through the real
+AllowanceHolder, registry and Settler (a Uniswap v3 path), the fee, no approval or WETH left behind, the calldata and
+the signature good once and for nothing else; the limits, the ceiling and the least out through 0x; and with a
+stand-in Settler, calldata paying someone else, pulling more than lent, leaving funds unspent (refunded, fee only on
+what was used), a sale paying only the owner, a paused registry, a deployment without 0x, half a 0x configuration.
+`test/dexBudgetZeroEx.test.js` and `test/checks.test.js`: the quote read back and the checks service's own checks;
+`test/dexBudgets.test.js`: a copy bought and sold through 0x end to end.
+
+**Needs the audit** before any deployment, like the rest of the contract ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), item 11).
 
 ## Solana DEX pools and launchpads (built 3 December 2026)
 
@@ -673,7 +739,7 @@ calls it in the same process.
 
 1. **The audit** covers budgets with the rest of the program (AUDIT_BRIEF.md,
    section 8), `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` on BNB Chain and Base, and
-   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base and BNB Chain, and the Solana program's DEX venues
+   `RektBullDexBudgets.sol` on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain, and the Solana program's DEX venues
    (`dex_buy`, `dex_sell`).
 2. **The trade service:**
    - the graduation sniper: built (28 November 2026, [SNIPER.md](SNIPER.md)),

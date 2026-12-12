@@ -109,7 +109,7 @@ const PAGES = {
     faq: [
       ['Does it trade for me?', 'No. Each alert links a fix on the Perps page: a stop-loss placed a few typical hourly moves from the price and always before liquidation, or closing half the position. The trading key in your browser signs it, and every such order is reduce-only: it can close, never open or add.'],
       ['Does it predict prices?', 'No. It checks your positions against stated rules. It never says which way a market will go.'],
-      ['What does it cost?', 'Checking and alerts are free. A fix you sign from a proposal carries RektBull\'s proposal fee on what fills (0.05% by default, instead of 0.01% on your own orders), taken by Hyperliquid only if it fills. Nothing here is financial advice.'],
+      ['What does it cost?', 'Checking and alerts are free. A fix you sign from a proposal carries RektBull\'s proposal fee on what fills (0.05% by default, instead of the 0.025% default on your own orders), taken by Hyperliquid only if it fills. Nothing here is financial advice.'],
     ],
   },
   wallet_tracker: {
@@ -123,7 +123,7 @@ const PAGES = {
     ],
     faq: [
       ['Does it copy trades for me?', 'No. Each alert links the buy on the Trade desk, where every check runs again before your own wallet is asked to sign. RektBull never trades for you from an alert.'],
-      ['Which trades does it see?', 'Buys and sells of tokens on Base, Ethereum, Arbitrum and BNB Chain, read from the token transfers in each block; a trade paid in ETH from a smart-contract wallet isn\'t seen. On Solana, each followed wallet\'s transactions as the chain confirms them, from their own balances before and after: a token in for SOL, a stablecoin or another token out is a buy, and the reverse a sale; a transfer or an airdrop isn\'t a trade.'],
+      ['Which trades does it see?', 'Buys and sells of tokens on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, from the token transfers the chain pushes as they happen (or reads every few seconds where it isn\'t streamed); a trade paid in ETH from a smart-contract wallet isn\'t seen. On Solana, each followed wallet\'s transactions as the chain confirms them, from their own balances before and after: a token in for SOL, a stablecoin or another token out is a buy, and the reverse a sale; a transfer or an airdrop isn\'t a trade.'],
       ['What does it cost?', 'Following up to 5 wallets is free for any signed-in wallet; Safety Pro follows up to 25. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
     ],
   },

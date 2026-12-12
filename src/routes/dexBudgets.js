@@ -1,5 +1,5 @@
 /**
- * Copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (trade/dexBudgets.js, docs/BUDGET_ORDERS.md "DEX
+ * Copy budgets in DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (trade/dexBudgets.js, docs/BUDGET_ORDERS.md "DEX
  * pools"): the user's budget for copying the wallets they follow, its copy settings and exits. RektBull prepares each
  * call; the user's own wallet sends it. Opening a budget is new work, refused while the sniper is paused; cancelling,
  * withdrawing and changing the settings never are.

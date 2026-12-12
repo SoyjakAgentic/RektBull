@@ -11,6 +11,8 @@
  *   - a copy that would pay far over the wallet's price, a budget naming another checker (the checks service
  *     refuses it), a coin with no pool in the budget's quote: nothing sent;
  *   - the wallet selling: the copy sold in the same pool, with the checks service's signature of that sale;
+ *   - a coin no venue the contract has holds a pool of: bought and sold through 0x once a 0x API key is set, the
+ *     coins to the user's hold and the proceeds to the contract, with the checks service's signature of the calldata;
  *   - the copy settings changed without a signature; cancelling and withdrawing.
  */
 const test = require('node:test');
@@ -58,7 +60,44 @@ test('off until set up, and the routes a coin may trade on', () => {
   assert.equal(id, ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [ethers.ZeroAddress, COIN, 3000, 60, ethers.ZeroAddress])));
   const manager = params.PARAMS.base.venues.find(v => v.name === 'Uniswap v4').factory;
   const seen = tx.poolsIn('base', [{ address: AERO_POOL, topics: [] }, { address: manager, topics: ['0x01', id] }]);
-  assert.deepEqual(seen, { addresses: [AERO_POOL, manager.toLowerCase()], v4: [id] });
+  assert.deepEqual(seen, { addresses: [AERO_POOL, manager.toLowerCase()], v4: [id], v4Fees: {} });
+});
+
+test('Robinhood Chain: its venues and quote assets, and a v4 pool with an unusual fee found from the wallet\'s own swap', async () => {
+  const p = params.PARAMS.robinhood;
+  assert.deepEqual(p.venues.map(v => v.name), ['Uniswap v2', 'Uniswap v3', 'SushiSwap v3', 'Uniswap v4']);
+  assert.deepEqual(budgets.quotesOf('robinhood').map(q => [q.symbol, q.decimals]), [['WETH', 18], ['USDG', 6]]);
+  assert.equal(budgets.CHAINS.robinhood.chainId, 4663);
+  const usdg = p.stableQuotes[0].toLowerCase();
+  // ORBIO/USDG on Robinhood Chain's PoolManager: fee 0.8%, tick spacing 80, no hook (its id read onchain, 6 December 2026).
+  const ORBIO = '0xaa07a0e9209e16ac99708c3ec70159c6ef3128a3';
+  const ORBIO_ID = '0xea9f200e13055b82f175f44f592c4c13dd8c9d9320a66487d3c5cd90d68550ef';
+  assert.equal(tx.candidates('robinhood', usdg).some(r => r.fee === 8000), false, 'not among the usual pairs');
+  // Its Swap event names the pool and the fee charged.
+  const manager = p.venues[3].factory;
+  const word = n => ethers.toBeHex(BigInt.asUintN(256, BigInt(n)), 32).slice(2);
+  const swap = { address: manager, topics: [ethers.id('Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)'), ORBIO_ID, '0x' + '00'.repeat(12) + 'ab'.repeat(20)], data: '0x' + [-1000, 5000, 2n ** 96n, 10n ** 18n, -60, 8000].map(word).join('') };
+  const seen = tx.poolsIn('robinhood', [swap]);
+  assert.deepEqual(seen.v4Fees, { [ORBIO_ID]: 8000 });
+  assert.deepEqual(await tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, 8000), { venue: 4, fee: 8000, tickSpacing: 80, native: false, name: 'Uniswap v4' });
+  // With native ETH when the quote is WETH; nothing for a pool with a hook, or with no fee seen.
+  const nativeId = tx.v4PoolId(ORBIO, p.wrapped, { fee: 2690, tickSpacing: 54, native: true });
+  assert.equal((await tx.v4RouteOf('robinhood', ORBIO, p.wrapped, nativeId, 2690)).native, true);
+  const hooked = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'address', 'uint24', 'int24', 'address'], [usdg, ORBIO, 3000, 60, '0x' + '11'.repeat(20)]));
+  assert.equal(await tx.v4RouteOf('robinhood', ORBIO, usdg, hooked, 3000), null);
+  assert.equal(await tx.v4RouteOf('robinhood', ORBIO, usdg, ORBIO_ID, undefined), null);
+  // The copy buys in that pool once the contract's lookup finds it; until then it isn't a route.
+  const chain = standIn('robinhood');
+  budgets._setProvider(() => chain.provider());
+  try {
+    const robin = CONTRACT;
+    const none = await budgets.routeFor('robinhood', robin, ORBIO, usdg, seen);
+    assert.ok(none.none, 'not initialised: no route');
+    chain.pools.set([ORBIO, usdg, 4, 8000, 80, false].map(x => String(x).toLowerCase()).join(':'), manager);
+    const got = await budgets.routeFor('robinhood', robin, ORBIO, usdg, seen);
+    assert.equal(got.matched, true);
+    assert.deepEqual([got.route.venue, got.route.fee, got.route.tickSpacing, got.route.native, got.route.v4Id], [4, 8000, 80, false, ORBIO_ID]);
+  } finally { budgets._setProvider(null); }
 });
 
 test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s pool with the checks service\'s signature, refusals, the sale', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -77,6 +116,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   Object.assign(env, {
     dexBudgetsEnabled: true, dexBudgets: { base: CONTRACT }, memeBudgetsExecutor: executor, dexBudgetsChecker: checker.address.toLowerCase(), memePrivateSend: {},
     devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', serviceRole: 'all', checksServiceUrl: '', checksTtlSeconds: 120, sniperSlippageBps: 1500, memeOrdersExecutor: '', sessionKeyAddress: '',
+    zeroExApiKey: '', checksMaxPriceGapBps: 2000,
   });
   const keys = require('../src/checks/keys');
   const service = require('../src/checks/service');
@@ -84,11 +124,21 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
+  let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
+  let populateWaits = 0, signed = 0;
+  // A deadline a few seconds off, and a wait that ends just past it: the checks before a slow step have time, and the
+  // deadline has passed once that step ends, however fast or slow the machine.
+  const soon = () => Date.now() / 1000 + 2;
+  const untilPast = notAfter => new Promise(r => setTimeout(r, Math.max(0, notAfter * 1000 + 50 - Date.now())));
   budgets._setExecutor(async () => ({
     address: executor,
     signer: {
-      populateTransaction: async c => ({ to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 }),
-      signTransaction: t2 => exec.signTransaction(t2),
+      populateTransaction: async c => {
+        const ms = typeof slowPopulate === 'function' ? slowPopulate() : slowPopulate;
+        if (ms > 0) { populateWaits++; await new Promise(r => setTimeout(r, ms)); }
+        return { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 };
+      },
+      signTransaction: t2 => (signed++, exec.signTransaction(t2)),
     },
   }));
   chain.native.set(executor, E18);
@@ -141,6 +191,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match(prep.disclosure.dex, /Someone with both of RektBull's keys .* could spend your budget, within its limits, in pools they set up.*The most you can lose is still your budget\./);
   assert.match(prep.disclosure.checks_rule, /at most 10% over what that wallet paid.*RektBull's service, not the contract/);
   assert.match(prep.disclosure.contract, /a second key's signature \(RektBull's checks service\) on every buy and sale/);
+  assert.match(prep.disclosure.zero_ex, /through 0x instead.*the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener.*summed across all its pairs.*A sale is checked only against DexScreener's price \(within 20%\)\. Your limits, the ceiling and the floor are still the contract's/);
   // Opened: its receipt's BudgetOpened, which must be the budget prepared.
   const openHash = '0x' + '1'.repeat(64);
   const opened = [7n, owner, executor, checker.address, WETH, p.perTradeMax, p.periodMax, p.periodSecs, p.maxBuys, p.totalMax, p.maxMcap, p.minLiquidity, p.maxImpactBps, p.validUntil, p.maxLossBps];
@@ -151,10 +202,25 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.approve(WETH, owner, CONTRACT, E18);
   await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, FOLLOWED]);
 
+  // A buy's deadline (notAfter: its block's time plus the tracker's two minutes) passing while the handler waits for
+  // the buy's receipt: no signal. The database's clock is checked when the row is written, not before the wait.
+  {
+    const lateTx = '0x' + 'a9'.repeat(32);
+    chain.receipts.set(lateTx, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+    const p = chain.provider();
+    const slow = Object.create(p);
+    slow.getTransactionReceipt = async (...a) => { await new Promise(r => setTimeout(r, 1200)); return p.getTransactionReceipt(...a); };
+    budgets._setProvider(() => slow);
+    try {
+      assert.equal(await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: lateTx, usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 0.5 }), null, 'its deadline passed during the wait');
+    } finally { budgets._setProvider(() => chain.provider()); }
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_copy_signals WHERE tx_hash = $1', [lateTx])).rows[0].n, 0);
+  }
+
   // ── 2. The wallet buys in Aerodrome's pool: copied there (not the deeper v2 pool), signed by the checks service ──
   const leaderTx = '0x' + 'aa'.repeat(32);
   chain.receipts.set(leaderTx, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
-  const s1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: leaderTx, usd: 300, amount_whole: 100 });
+  const s1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: leaderTx, usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 60 });
   const { rows: [sg] } = await db.query('SELECT * FROM dex_copy_signals WHERE id = $1', [s1]);
   assert.deepEqual(sg.pools.addresses, [AERO_POOL, COIN]);
   assert.equal(Number(sg.usd_per_coin), 3);
@@ -187,10 +253,277 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match((await budgets.fireCopy(s2)).results[0].skipped, /would pay 20\d\.\d% over the copied wallet's price \(the budget allows 10%\)/);
   const s3 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'ac'.repeat(32), usd: 1, amount_whole: 1 });
   assert.match((await budgets.fireCopy(s3)).results[0].skipped, /No pool to buy in: no pool of it with WETH/);
+  // A signal fired past its buy's deadline (not_after), when it's taken or once the checks are done: nothing bought.
+  const pastDue = await db.query(`INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, not_after) VALUES ('base', $1, $2, $3, now() - interval '1 second') RETURNING id`, [FOLLOWED, COIN, '0x' + 'b1'.repeat(32)]);
+  assert.match((await budgets.fireCopy(pastDue.rows[0].id)).skipped, /The copied buy was over 2 minutes old/, 'past its deadline when taken');
+  const adminServices = require('../src/admin/services');
+  const realPaused = adminServices.isPaused;
+  let pausedWaits = 0, checkedAt = 0;
+  adminServices.isPaused = async (...a) => { pausedWaits++; await untilPast(checkedAt); return realPaused.apply(adminServices, a); };
+  try {
+    checkedAt = soon();
+    const slow = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b2'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: checkedAt });
+    assert.ok(slow, 'in time when written');
+    assert.match((await budgets.fireCopy(slow)).skipped, /The copied buy was over 2 minutes old/, 'its deadline passed while it was checked');
+    assert.ok(pausedWaits, 'the checks were slow');
+  } finally { adminServices.isPaused = realPaused; }
+  // And when it passes while a buy is prepared (a slow simulation): that buy isn't recorded or signed, nor any after it.
+  let simWaits = 0, simAt = 0;
+  budgets._setProvider(() => {
+    const p = chain.provider(), slow = Object.create(p);
+    slow.call = async (t, ...r) => { if (String(t.from || '').toLowerCase() === executor) { simWaits++; await untilPast(simAt); } return p.call(t, ...r); };
+    return slow;
+  });
+  try {
+    const signedBefore = signed, sentBeforeSim = chain.sent.length, tradesBeforeSim = (await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n;
+    simAt = soon();
+    const prep = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b3'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: simAt });
+    const r = await budgets.fireCopy(prep);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the buy was prepared: ${JSON.stringify(r)}`);
+    assert.ok(simWaits, 'the simulation was slow');
+    assert.equal(signed, signedBefore, 'nothing signed');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBeforeSim, 'nothing recorded');
+    assert.equal(chain.sent.length, sentBeforeSim, 'nothing sent');
+  } finally { budgets._setProvider(() => chain.provider()); }
+  // And when it passes while the transaction is prepared (a slow node), once signed: neither recorded nor sent.
+  const populatedAt = soon(), waitsBefore = populateWaits;
+  slowPopulate = () => populatedAt * 1000 + 50 - Date.now();
+  try {
+    const tradesBefore = (await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, sentBefore2 = chain.sent.length;
+    const signedLate = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'b4'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: populatedAt });
+    const r = await budgets.fireCopy(signedLate);
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while the transaction was prepared: ${JSON.stringify(r)}`);
+    assert.ok(populateWaits > waitsBefore, 'the node was slow');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.equal(chain.sent.length, sentBefore2, 'not sent');
+  } finally { slowPopulate = 0; }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
   assert.equal(chain.sent.length, sent, 'nothing sent');
+
+  // The deadline passes while the buy and its position are being recorded: the record is rolled back, nothing is sent,
+  // and the open position is left as it was.
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: checker.address, quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  const signal = async (h, opts) => {
+    chain.receipts.set(h, { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+    return budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: h, usd: 300, amount_whole: 100 }, opts);
+  };
+  const tx0 = db.tx, q0 = db.query;
+  let recordWaits = 0, recordAt = 0;
+  const slowRecord = async (sql, go) => { if (/INSERT INTO dex_budget_trades/.test(typeof sql === 'string' ? sql : sql?.text)) { recordWaits++; await untilPast(recordAt); } return go(); };
+  db.query = (sql, params) => slowRecord(sql, () => q0.call(db, sql, params));
+  db.tx = fn => tx0.call(db, async c => { c.query = (sql, ...rest) => slowRecord(sql, () => Object.getPrototypeOf(c).query.call(c, sql, ...rest)); try { return await fn(c); } finally { delete c.query; } });
+  try {
+    const posBefore = (await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+    const tradesBefore = (await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n;
+    recordAt = soon();
+    const r = await budgets.fireCopy(await signal('0x' + 'b5'.repeat(32), { notAfter: recordAt }));
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `its deadline passed while it was recorded: ${JSON.stringify(r)}`);
+    assert.ok(recordWaits, 'the record was slow');
+    assert.equal((await q0.call(db, 'SELECT count(*)::int AS n FROM dex_budget_trades')).rows[0].n, tradesBefore, 'not recorded');
+    assert.deepEqual((await q0.call(db, 'SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0], posBefore, 'the position as it was');
+  } finally { db.tx = tx0; db.query = q0; }
+  assert.equal(chain.sent.length, sent, 'nothing sent');
+  // Every private relay refuses the buy (or doesn't answer) until its deadline has passed: not sent publicly either,
+  // and marked failed.
+  const privateSend = require('../src/trade/privateSend');
+  const posBeforeRelay = (await db.query('SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  let relayAt = 0, relayAsked = 0;
+  env.memePrivateSend = { base: ['https://relay.example'] };
+  privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); return { error: { message: 'refused' } }; });
+  try {
+    const sentBeforeRelay = chain.sent.length;
+    relayAt = soon();
+    const r = await budgets.fireCopy(await signal('0x' + 'b6'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, 'the relay was asked');
+    assert.match(r.results?.[0]?.skipped || '', /The copied buy was over 2 minutes old/, `past its deadline once the relays refused it: ${JSON.stringify(r)}`);
+    assert.equal(chain.sent.length, sentBeforeRelay, 'not sent publicly');
+    const t = (await db.query(`SELECT state, error FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    assert.equal(t.state, 'failed');
+    assert.match(t.error, /every private relay refused it, and its deadline had passed/);
+    await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // A relay that times out may hold it: past its deadline all the same, it's sent as before and stays tracked (its
+    // nonce kept), not marked failed.
+    const last = async () => (await db.query(`SELECT id, state, error FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); });
+    const sentBeforeTimeout = chain.sent.length;
+    const r2 = await budgets.fireCopy(await signal('0x' + 'b7'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r2)}`);
+    assert.ok(!r2.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r2)}`);
+    assert.equal(chain.sent.length, sentBeforeTimeout + 1, 'sent publicly, as before');
+    assert.equal((await last()).state, 'sent', 'still tracked');
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // confirmTrades sends it publicly while the relays are still refusing it: it stays sent.
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = (SELECT max(id) FROM dex_budget_trades)`); await untilPast(relayAt); return { error: { message: 'refused' } }; });
+    const r3 = await budgets.fireCopy(await signal('0x' + 'b8'.repeat(32), { notAfter: relayAt }));
+    assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r3)}`);
+    assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
+    assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    // The public send errs after the relays: kept as sent when the node already has it or its nonce is used; any other
+    // error fails it, even after a relay timed out (so an exit isn't held for 30 minutes behind a nonce nothing holds).
+    const publicErr = async (relay, error, state, what, hh) => {
+      relayAt = soon(); relayAsked = 0;
+      privateSend._setTransport(relay);
+      // The error as ethers makes it from the node's reply ("already known" becomes "could not coalesce error").
+      const rpc = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: error } });
+      rpc.destroy();
+      let r; try { r = await budgets.fireCopy(await signal('0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.equal((await last()).state, state, what);
+      await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
+    };
+    const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
+    const timesOut = async () => { relayAsked++; throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); };
+    await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
+    await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
+    await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
+    await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
+    await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
+  } finally {
+    env.memePrivateSend = {};
+    privateSend._setTransport(async () => { throw new Error('no relay in this test'); });
+  }
+  // (The position as it was, for what follows.)
+  await db.query(`DELETE FROM dex_budget_trades WHERE error = 'test: out of the way'`);
+  await db.query(`DELETE FROM dex_budget_positions WHERE id = $1 OR (chain = $2 AND owner = $3 AND token = $4)`, [pos.id, posBeforeRelay.chain, posBeforeRelay.owner, posBeforeRelay.token]);
+  await db.query(`INSERT INTO dex_budget_positions SELECT * FROM json_populate_record(NULL::dex_budget_positions, $1)`, [JSON.stringify(posBeforeRelay)]);
+
+  // The wallet it copies sells while a copy of its earlier buy is prepared: the sale reaches the position, and the
+  // buy's own write of it doesn't clear it.
+  const tradeRow = (txh, side, block) => db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, $3, $4, $5)`, [FOLLOWED, txh, block, side, COIN]);
+  await tradeRow('0x' + 'c1'.repeat(32), 'buy', 900);
+  slowPopulate = 1200;
+  let soldMidway;
+  try {
+    const firing = budgets.fireCopy(await signal('0x' + 'c1'.repeat(32)));
+    await new Promise(r => setTimeout(r, 600)); // the buy's transaction is being prepared
+    await tradeRow('0x' + 'c2'.repeat(32), 'sell', 901);
+    soldMidway = await budgets.copySellSignal('base', FOLLOWED, COIN);
+    const r = await firing;
+    assert.equal(r.sent, 1, JSON.stringify(r));
+  } finally { slowPopulate = 0; }
+  assert.equal(soldMidway, 1, 'the sale reached the open position');
+  assert.match((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested || '', /sold/, 'and the buy\'s write of the position kept it');
+  // A buy the wallet has sold since (recorded after it) isn't copied at all.
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  const soldFirst = await signal('0x' + 'c1'.repeat(31) + 'c3');
+  await tradeRow('0x' + 'c1'.repeat(31) + 'c3', 'buy', 902);
+  await tradeRow('0x' + 'c4'.repeat(32), 'sell', 903);
+  const sentBeforeSold = chain.sent.length;
+  assert.match((await budgets.fireCopy(soldFirst)).skipped, /has sold the coin since/);
+  assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // By block, not by when each was recorded: a sale in the buy's own block, recorded before it, still counts (two trades
+  // in one block can't be ordered)...
+  const sameBlock = await signal('0x' + 'c5'.repeat(32));
+  await tradeRow('0x' + 'c6'.repeat(32), 'sell', 910);
+  await tradeRow('0x' + 'c5'.repeat(32), 'buy', 910);
+  assert.match((await budgets.fireCopy(sameBlock)).skipped || '', /has sold the coin since/, 'a sale in the same block counts');
+  assert.equal(chain.sent.length, sentBeforeSold, 'nothing sent');
+  // ...and one from an earlier block, recorded after the buy (its receipt read late), doesn't stop the copy.
+  const laterBuy = await signal('0x' + 'c7'.repeat(32));
+  await tradeRow('0x' + 'c7'.repeat(32), 'buy', 920);
+  await tradeRow('0x' + 'c8'.repeat(32), 'sell', 919);
+  const copied = await budgets.fireCopy(laterBuy);
+  assert.equal(copied.sent, 1, `an earlier sale recorded late: copied (${JSON.stringify(copied)})`);
+  assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null, 'and no sale requested');
+  // The position keeps the copied buy, so a later sale by its wallet is found on every pass, even if the moment it was
+  // recorded was missed (a restart between the buy's commit and its check, say): not the earlier sale, the later one.
+  assert.equal((await db.query('SELECT copied_tx FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].copied_tx, '0x' + 'c7'.repeat(32));
+  assert.equal(await budgets.missedSales(), 0, 'not the earlier sale');
+  await tradeRow('0x' + 'cb'.repeat(32), 'sell', 921);
+  assert.equal(await budgets.missedSales(), 1, 'a later one');
+  const swept = (await db.query('SELECT sell_requested, next_attempt_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.match(swept.sell_requested || '', /sold/, 'requested');
+  assert.equal(swept.next_attempt_at, null, 'to be tried now');
+  assert.equal(await budgets.missedSales(), 0, 'once');
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  assert.equal(Number((await db.query('SELECT copied_block FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].copied_block), 920, 'the copied buy\'s block, kept');
+  // A newer copy recorded on the position between the sweep's read and its write is judged by its own buy: the sale in
+  // block 921 came before it, so it isn't sold for that.
+  await tradeRow('0x' + 'cf'.repeat(32), 'buy', 950);
+  const qSweep = db.query;
+  let raced = 0, sweptRaced;
+  db.query = async (sql, params) => {
+    if (!raced && /^\s*UPDATE dex_budget_positions p?\s*SET sell_requested/.test(typeof sql === 'string' ? sql : '')) {
+      raced++;
+      await qSweep.call(db, `UPDATE dex_budget_positions SET copied_tx = $2, copied_block = 950 WHERE id = $1`, [pos.id, '0x' + 'cf'.repeat(32)]);
+    }
+    return qSweep.call(db, sql, params);
+  };
+  try { sweptRaced = await budgets.missedSales(); } finally { db.query = qSweep; }
+  assert.ok(raced, 'the newer copy came in before the sweep wrote');
+  assert.equal(sweptRaced, 0, 'not sold for a sale before its buy');
+  assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null);
+  await db.query(`UPDATE dex_budget_positions SET copied_tx = $2, copied_block = 920 WHERE id = $1`, [pos.id, '0x' + 'c7'.repeat(32)]);
+  // The copied buy's own record goes after 35 days (retention), and the copy can be open longer: its later sale is still
+  // found, by the block kept with the position.
+  await db.query(`DELETE FROM wallet_trades WHERE chain = 'base' AND tx_hash = $1`, ['0x' + 'c7'.repeat(32)]);
+  assert.equal(await budgets.missedSales(), 1, 'found without the buy\'s own record');
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  // Another followed wallet's buy, copied into the same position, doesn't drop a sale already requested for the first.
+  const OTHER = '0x' + 'cd'.repeat(20);
+  await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, OTHER]);
+  const posBeforeOther = (await db.query('SELECT * FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = 'the wallet it copied (0xcccc…cccc) sold' WHERE id = $1`, [pos.id]);
+  chain.receipts.set('0x' + 'd1'.repeat(32), { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
+  const otherSig = await budgets.onFollowedBuy('base', { wallet: OTHER, token: COIN, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
+  await db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, 960, 'buy', $3)`, [OTHER, '0x' + 'd1'.repeat(32), COIN]);
+  const otherR = await budgets.fireCopy(otherSig);
+  assert.equal(otherR.sent, 1, JSON.stringify(otherR));
+  const afterOther = (await db.query('SELECT copy_wallet, sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.equal(afterOther.copy_wallet, OTHER);
+  assert.equal(afterOther.sell_requested, 'the wallet it copied (0xcccc…cccc) sold', 'the first wallet\'s sale still requested');
+  await db.query(`DELETE FROM followed_wallets WHERE address = $1`, [OTHER]);
+  await db.query(`DELETE FROM dex_budget_positions WHERE id = $1`, [pos.id]);
+  await db.query(`INSERT INTO dex_budget_positions SELECT * FROM json_populate_record(NULL::dex_budget_positions, $1)`, [JSON.stringify(posBeforeOther)]);
+  // A sale recorded while the buy and its position are committed: the sale's own signal finds no open position yet (this
+  // one is reopened by that commit), and the position's write didn't see the sale; it's requested just after the commit.
+  const held = (await db.query('SELECT cost, amount, opened_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  await db.query(`UPDATE dex_budget_positions SET state = 'closed' WHERE id = $1`, [pos.id]);
+  const duringCommit = await signal('0x' + 'c9'.repeat(32));
+  await tradeRow('0x' + 'c9'.repeat(32), 'buy', 930);
+  const txBefore = db.tx;
+  let signalled = null;
+  db.tx = fn => txBefore.call(db, async c => {
+    const r = await fn(c);
+    if (signalled === null) { await tradeRow('0x' + 'ca'.repeat(32), 'sell', 931); signalled = await budgets.copySellSignal('base', FOLLOWED, COIN); }
+    return r;
+  });
+  let duringR;
+  try { duringR = await budgets.fireCopy(duringCommit); } finally { db.tx = txBefore; }
+  assert.equal(duringR.sent, 1, JSON.stringify(duringR));
+  assert.equal(signalled, 0, 'the sale\'s signal found no open position');
+  const after = (await db.query('SELECT state, sell_requested, next_attempt_at FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
+  assert.equal(after.state, 'open');
+  assert.match(after.sell_requested || '', /sold/, 'the sale is requested once the buy is recorded');
+  assert.equal(after.next_attempt_at, null, 'to be tried now');
+  // (The position as it was, for what follows.)
+  await db.query(`UPDATE dex_budget_positions SET sell_requested = NULL, cost = $2, amount = $3, opened_at = $4 WHERE id = $1`, [pos.id, held.cost, held.amount, held.opened_at]);
+  // The wallet sells after the signal's first check and before a budget's buy (while the sender's lock was awaited,
+  // or an earlier budget's buy was sent): checked again before each budget's buy, so nothing is bought.
+  const waited = await signal('0x' + 'cc'.repeat(32));
+  await tradeRow('0x' + 'cc'.repeat(32), 'buy', 940);
+  const qBefore = db.query, sentBeforeWait = chain.sent.length;
+  let checks = 0;
+  db.query = async (sql, params) => {
+    const r = await qBefore.call(db, sql, params);
+    if (/ AS sold$/.test(typeof sql === 'string' ? sql : '') && ++checks === 1) await qBefore.call(db, `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ($1, $2, $3, 941, 'sell', $4)`, ['base', FOLLOWED, '0x' + 'cd'.repeat(32), COIN]);
+    return r;
+  };
+  let waitedR;
+  try { waitedR = await budgets.fireCopy(waited); } finally { db.query = qBefore; }
+  assert.ok(checks >= 2, `checked again: ${JSON.stringify(waitedR)}`);
+  assert.match(waitedR.results?.[0]?.skipped || '', /has sold the coin since/, JSON.stringify(waitedR));
+  assert.equal(waitedR.sent, 0);
+  assert.equal(chain.sent.length, sentBeforeWait, 'nothing sent');
+  // (The buy sent above, never landed here, out of the way of what follows; the budget as it was.)
+  await db.query(`DELETE FROM dex_budget_trades WHERE state = 'sent' AND side = 'buy'`);
+  chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
 
   // ── 4. The wallet sells: the copy sells in the same pool, with the checks service's signature of that sale ──
   chain.setPosition(owner, COIN, { budgetId: 7n, executor, checker: checker.address, maxLossBps: 5000, quote: WETH, cost: amountIn, amount: delivered });
@@ -199,8 +532,16 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.sellRate.set(COIN, 900n); // 0.0055 WETH back before the fee: above the floor
   await db.query('UPDATE dex_budget_trades SET state = \'landed\'');
   assert.equal(await budgets.copySellSignal('base', FOLLOWED, COIN), 1);
+  // A full batch of older positions, due, on a contract that's no longer configured (an earlier deployment): they
+  // can't keep this one's sale waiting.
+  const bcols = 'account_id, chain, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until';
+  const { rows: [gone] } = await db.query(`INSERT INTO dex_budgets (contract, ${bcols}) SELECT $2, ${bcols} FROM dex_budgets WHERE id = $1 RETURNING id`, [pos.budget_id, '0x' + 'e7'.repeat(20)]);
+  await db.query(`INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, quote, cost, amount, opened_at)
+    SELECT $2, account_id, chain, owner, '0x' || lpad(to_hex(n), 40, '0'), route, quote, cost, amount, opened_at - n * interval '1 minute'
+      FROM dex_budget_positions, generate_series(1, 20) n WHERE id = $1`, [pos.id, gone.id]);
   assert.equal(await budgets.exits(budgets.config()), 1);
-  const sale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+  await db.query('DELETE FROM dex_budgets WHERE id = $1', [gone.id]);
+  const sale =tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
   assert.equal(sale.name, 'sell');
   const [sOwner, sToken, sRoute, sAmount, sMin, sDeadline, sSig] = sale.args;
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
@@ -208,6 +549,89 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
   assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
+
+  // ── 4b. A coin no venue the contract has holds a pool of: through 0x once a 0x API key is set (above, with none, no
+  // pool to buy in). One quote for exactly what the contract trades, checked by the trade service and again by the
+  // checks service, which signs the calldata's hash; the coins to the user's hold, a sale's proceeds to the contract ──
+  {
+    const zeroex = require('../src/trade/zeroex');
+    const zxm = require('../src/trade/dexBudgetZeroEx');
+    const hold = chain.holdOf(owner);
+    const asked = [];
+    let payTo = null; // a quote paying someone else
+    let quotedSettler = null; // a quote for another Settler than the registry's now
+    const realTransport = zeroex.setTransport(async (_path, q) => {
+      asked.push(q);
+      const settler = quotedSettler || chain.settler;
+      const data = zxm.SETTLER.encodeFunctionData('execute', [[payTo || q.recipient || q.taker, q.buyToken, 1n], ['0x'], ethers.ZeroHash]);
+      return { liquidityAvailable: true, buyAmount: '1000', minBuyAmount: '900', transaction: { to: params.ZEROEX.allowanceHolder, data: zxm.AH.encodeFunctionData('exec', [settler, q.sellToken, q.sellAmount, settler, data]), value: '0' } };
+    });
+    const realPairs = dexs.pairs;
+    dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: coinUsd, liquidity_usd: 1_000_000 }]));
+    try {
+      chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: checker.address, quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+      chain.buyRate.set(LONELY, 1000n);
+      Object.assign(env, { zeroExApiKey: 'stand-in' });
+      // 0x quoting another Settler than its registry names now (it's moving to a new one), or paying someone else: not bought.
+      const sentBefore0x = chain.sent.length;
+      quotedSettler = '0x' + '5f'.repeat(20);
+      const zs0 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zs0)).results[0].skipped, /0x couldn't route it: 0x quoted another Settler than its registry names now/);
+      quotedSettler = null;
+      payTo = FOLLOWED;
+      const zs1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd2'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zs1)).results[0].skipped, /0x couldn't route it: the 0x calldata pays/);
+      // The venues' pools unreadable (an RPC error): not taken for no pool, so not through 0x; skipped.
+      const UNREAD = '0x' + 'c2'.repeat(20);
+      chain.hold(UNREAD, ethers.ZeroAddress, 0n);
+      chain.poolOfFails = true;
+      const zsU = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: UNREAD, tx: '0x' + 'd4'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsU)).results[0].skipped, /No pool to buy in: its pools couldn't be read/);
+      chain.poolOfFails = false;
+      assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
+      payTo = null;
+      // Bought through 0x.
+      const zs = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd3'.repeat(32), usd: 300, amount_whole: 100 });
+      const zr = await budgets.fireCopy(zs);
+      assert.equal(zr.sent, 1, JSON.stringify(zr));
+      const zb = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+      const [, zToken, zRoute, zAmount, zMin, zDeadline, zSig, zData] = zb.args;
+      assert.deepEqual([zb.name, zToken.toLowerCase(), Number(zRoute.venue)], ['buy', LONELY, 255]);
+      assert.deepEqual(zxm.readSettlerCall(zData), { recipient: hold, buyToken: LONELY, minAmountOut: 1n, actions: 1 }, 'the coins to the owner\'s hold');
+      assert.deepEqual([asked.at(-1).taker, asked.at(-1).recipient, asked.at(-1).sellAmount, asked.at(-1).slippageBps], [CONTRACT, hold, String(zAmount - zAmount / 100n), 250], 'a quote for what the contract trades, less the fee');
+      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: false, amount: zAmount, minOut: zMin, seq: 0n, deadline: zDeadline, swapData: zData }), zSig).toLowerCase(), checker.address.toLowerCase(), 'the checks service signed this calldata');
+      const zDelivered = (zAmount - zAmount / 100n) * 1000n;
+      assert.equal(zMin, zDelivered * 9750n / 10000n, 'its slippage half the budget\'s 5% price impact');
+      const { rows: [zSig2] } = await db.query(`SELECT checks, pool FROM check_decisions WHERE coin = $1 AND min_out IS NOT NULL ORDER BY id DESC LIMIT 1`, [LONELY]);
+      assert.deepEqual(zSig2.checks.filter(x => ['route', 'depth', 'price'].includes(x.check)).map(x => x.check), ['route', 'depth', 'price']);
+      const { rows: [zsg] } = await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [zs]);
+      assert.match(zsg.checks.find(x => x.check === 'pool').detail, /^0x: no venue the contract has holds a pool of it, so through 0x/);
+      const { rows: [zpos] } = await db.query('SELECT id, route, pool FROM dex_budget_positions WHERE token = $1', [LONELY]);
+      assert.deepEqual([zpos.route.venue, zpos.pool], [255, null]);
+      // Sold through 0x: the proceeds to the contract, which pays the owner after the fee.
+      chain.setPosition(owner, LONELY, { budgetId: 7n, executor, checker: checker.address, maxLossBps: 5000, quote: WETH, cost: zAmount, amount: zDelivered });
+      await budgets.syncPosition(zpos.id);
+      chain.sellRate.set(LONELY, 900n);
+      await db.query('UPDATE dex_budget_trades SET state = \'landed\' WHERE token = $1', [LONELY]);
+      assert.equal(await budgets.copySellSignal('base', FOLLOWED, LONELY), 1);
+      assert.equal(await budgets.exits(budgets.config()), 1);
+      const zsale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
+      const [zo, zt, zsr, zsa, zsm, zsd, zss, zsData] = zsale.args;
+      assert.deepEqual([zsale.name, zo.toLowerCase(), zt.toLowerCase(), Number(zsr.venue), zsa], ['sell', owner, LONELY, 255, zDelivered]);
+      assert.deepEqual([zxm.readSettlerCall(zsData).recipient, zxm.readSettlerCall(zsData).buyToken], [CONTRACT, WETH], 'the proceeds to the contract');
+      assert.deepEqual([asked.at(-1).sellToken, asked.at(-1).buyToken, asked.at(-1).sellAmount, asked.at(-1).recipient], [LONELY, WETH, String(zDelivered), undefined]);
+      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: true, amount: zDelivered, minOut: zsm, seq: zDelivered, deadline: zsd, swapData: zsData }), zss).toLowerCase(), checker.address.toLowerCase());
+      const listed0x = await budgets.list(account);
+      assert.equal(listed0x.positions.find(x => x.token === LONELY).venue, '0x');
+      await db.query('DELETE FROM dex_budget_trades WHERE token = $1', [LONELY]);
+      await db.query('DELETE FROM dex_budget_positions WHERE token = $1', [LONELY]);
+      chain.setPosition(owner, LONELY, null);
+    } finally {
+      zeroex.setTransport(realTransport);
+      dexs.pairs = realPairs;
+      Object.assign(env, { zeroExApiKey: '' });
+    }
+  }
 
   // ── 5. The settings, without a signature; cancelling and withdrawing are the user's calls ──
   const set = await budgets.setSettings(account, prep.budget.id, { max_slip_pct: 25, take_profit_x: 3 });
@@ -219,4 +643,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual(tx.BUDGETS.decodeFunctionData('withdraw', w.calls.calls[0].data).map(String).map(x => x.toLowerCase()), [COIN]);
   const listed = await budgets.list(account);
   assert.equal(listed.positions[0].venue, 'Aerodrome');
+
+  // ── 6. A copy budget on Robinhood Chain is kept too (migration 075 widens 068's chain list); not another chain ──
+  const cols = 'account_id, contract, owner, executor, checker, quote, quote_symbol, quote_decimals, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, min_liquidity, max_impact_bps, max_loss_bps, valid_until';
+  const { rows: [robin] } = await db.query(`INSERT INTO dex_budgets (chain, ${cols}) SELECT 'robinhood', ${cols} FROM dex_budgets LIMIT 1 RETURNING id`);
+  assert.ok(robin, 'a Robinhood Chain budget saved');
+  await db.query('DELETE FROM dex_budgets WHERE id = $1', [robin.id]);
+  await assert.rejects(db.query(`INSERT INTO dex_budgets (chain, ${cols}) SELECT 'solana', ${cols} FROM dex_budgets LIMIT 1`), /dex_budgets_chain_check/);
 });

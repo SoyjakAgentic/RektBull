@@ -37,13 +37,13 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     assert.ok(await page.locator('#t-np-note', { hasText: 'charges a fee per payment' }).isVisible());
     await page.fill('#t-amount', '25');
     await page.getByRole('button', { name: 'Pay with any coin (NOWPayments)' }).click();
-    await page.waitForURL(/nowpayments\.io/);
+    await page.waitForURL(u => u.hostname === 'nowpayments.io');
     assert.deepEqual([asked[0].price_amount, asked[0].price_currency], [25, 'usd']);
     console.log('✔ a $25 top-up goes to NOWPayments\' page');
 
     await page.goto(url + '/safety');
     await page.getByRole('button', { name: /or pay \$9\.00 with any coin \(30 days\)/ }).click();
-    await page.waitForURL(/nowpayments\.io/);
+    await page.waitForURL(u => u.hostname === 'nowpayments.io');
     assert.equal(asked[1].price_amount, 9);
     assert.equal(asked[1].order_description, 'Safety Pro, 30 days');
     console.log('✔ a pass can be paid for directly, at its price');

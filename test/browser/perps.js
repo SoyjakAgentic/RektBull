@@ -17,11 +17,11 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, RING } = require('../helpers/fakeKms');
 const BUILDER = '0x' + 'b1'.repeat(20);
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', HL_ENABLED: 'true', HL_NETWORK: 'testnet',
-  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address, HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: 'xyz',
+  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000', HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: 'xyz',
 });
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 
@@ -30,6 +30,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
   require('../../src/providers/llama').protocols = async () => [];
+  await require('../../src/signer/ledger').resetForTests(); // the signing service's own records (role "all" here)
   // The browser's requests carry no country, so Hyperliquid's own region list would refuse them: clear it here.
   await require('../../src/compliance/regions').set('hyperliquid', [], { wallet: '0xtest', reason: 'tests run from no country' });
   await require('../../src/compliance/regions').set('hyperliquid_auto', [], { wallet: '0xtest', reason: 'tests run from no country' });
@@ -67,10 +68,15 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
       perpDexs: [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x' + '88'.repeat(20), oracleUpdater: null }],
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), clearinghouseState: fixture('clearinghouseState'), frontendOpenOrders: fixture('frontendOpenOrders'),
       extraAgents: agents, maxBuilderFee: feeApproved, candleSnapshot: [],
+      userRole: agents.some(a => a.address === body.user) ? { role: 'agent', data: { user: wallet.address.toLowerCase() } } : { role: 'missing' },
       portfolio: [['perpMonth', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '1234.5']], vlm: '50000' }]],
     }[body.type];
   });
 
+  // The trade service's part: making the agent keys the page asks for, in a stand-in for Google Cloud KMS.
+  const agentKeys = require('../../src/hyperliquid/agentKeys');
+  agentKeys.setClientForTests(fakeKms());
+  const making = setInterval(() => agentKeys.provision().catch(() => {}), 300);
   const server = require('../../src/app').createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;
   const wallet = ethers.Wallet.createRandom();
@@ -94,7 +100,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
       },
     };
     window.addEventListener('eip6963:requestProvider', () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: { info: { uuid: 'test', name: 'Test Wallet' }, provider } })));
-    window.confirm = () => true;
+    window.confirm = m => { (window.__confirms = window.__confirms || []).push(m); return true; };
   }, wallet.address);
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -146,7 +152,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.match(await page.textContent('#markets tr:has-text("xyz:TSLA")'), /HIP-3 · XYZ/);
     assert.match(await page.textContent('#m-hip3-note'), /run by their deployer, who sets their prices/);
     await page.locator('#markets tr', { hasText: 'xyz:TSLA' }).getByRole('button', { name: 'xyz:TSLA' }).click();
-    assert.match(await page.textContent('#o-market-facts'), /A HIP-3 market run by XYZ.*sets its prices.*2× Hyperliquid's usual.*automatic trading doesn't trade it/);
+    assert.match(await page.textContent('#o-market-facts'), /A HIP-3 market run by XYZ.*sets its prices.*2× Hyperliquid's usual.*Open to RektBull's automatic trading, under its market rules \(for a stock, its price elsewhere and its market hours\)/);
     await page.locator('#dex-margins').waitFor({ state: 'visible' });
     assert.match(await page.textContent('#dex-list'), /XYZ · \$0\.00 in its margin/);
     await page.fill('#mv-amount', '25');
@@ -227,16 +233,42 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.locator('#auto-card').waitFor();
     assert.match(await page.textContent('#auto-rb'), /not onchain/);
     assert.match(await page.textContent('#auto-lose'), /margin in your Hyperliquid account/);
+    // What it costs, and why, before anything is approved: $3 of Safety Pro AI credits for the approval's own key.
+    assert.match(await page.textContent('#auto-fee'), /\$3 of Safety Pro AI credits.*when you turn automatic trading on.*Not refunded/);
+    assert.match(await page.textContent('#auto-fee-why'), /key that signs your automatic orders.*for your account alone.*Only Hyperliquid/);
+    const { rows: [me] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);
+    await require('../helpers/aiCredits').giveAiCredits(db, me.id, 50);
     await page.fill('#a-trade', '200');
     await page.fill('#a-day', '400');
     await page.fill('#a-lev', '2');
     await page.fill('#a-markets', 'btc, eth');
+    // The market risks: off unless ticked, each with its notice; ticked here, and confirmed once more, naming it.
+    assert.match(await page.textContent('#a-optins'), /Thin markets\..*can be pushed by a few traders.*Markets priced only by their exchange\..*Stocks outside market hours\./);
+    assert.equal(await page.isChecked('#a-opt-thin'), false);
+    await page.check('#a-opt-thin');
     await page.click('#auto-grant');
     await page.locator('#auto-status', { hasText: 'On until' }).waitFor();
     assert.match(await page.textContent('#auto-status'), /\$200 a trade and \$400 opened in 24 hours.*up to 2x, BTC, ETH/);
     const grant = sent.filter(s => s.action.type === 'approveAgent').at(-1);
-    assert.equal(grant.action.agentAddress, agentKey.address.toLowerCase());
+    const { rows: [key] } = await db.query(`SELECT * FROM hl_agent_keys WHERE status = 'granted'`);
+    assert.equal(grant.action.agentAddress, key.address, 'the account\'s own key, made for it');
     assert.match(grant.action.agentName, /^rektbull-auto valid_until \d+$/);
+    assert.ok((await page.evaluate(() => window.__confirms)).some(m => /costs \$3 of your Safety Pro AI credits/.test(m) && /Why:/.test(m)), 'the user agreed to the fee first');
+    const { rows: [paid] } = await db.query(`SELECT key_fee_usd, terms, opt_ins, terms_delivered_at FROM hl_auto_grants WHERE status = 'active'`);
+    assert.equal(Number(paid.key_fee_usd), 3);
+    assert.ok((await page.evaluate(() => window.__confirms)).some(m => /You're choosing to let automatic trading open in:.*Thin markets/s.test(m)), 'the risk confirmed first');
+    // The terms the wallet signed, with the signing service: these limits and the one risk chosen.
+    assert.deepEqual([paid.terms.maxTradeUsd, paid.terms.maxDayUsd, paid.terms.maxLeverage, paid.terms.markets, paid.terms.thinMarkets, paid.terms.exchangePriced], [200, 400, 2, 'BTC,ETH', true, false]);
+    assert.ok(paid.terms_delivered_at);
+    const ledger = require('../../src/signer/ledger');
+    assert.equal((await ledger.terms(key.address)).terms.thinMarkets, true);
+    assert.match(await page.textContent('#auto-terms-note'), /Your terms are with RektBull's signing service/);
+    // Changing the risks later: untick, sign again; the signing service keeps the newer terms.
+    assert.equal(await page.isChecked('#t-opt-thin'), true);
+    await page.uncheck('#t-opt-thin');
+    await page.click('#auto-terms-sign');
+    await page.locator('#auto-msg', { hasText: 'Your new terms are signed' }).waitFor();
+    assert.equal((await ledger.terms(key.address)).terms.thinMarkets, false);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     console.log('✔ automatic trading approved with limits');
 
@@ -267,7 +299,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.locator('#auto-msg', { hasText: 'Stopped' }).waitFor();
     const repl = sent.filter(s => s.action.type === 'approveAgent').at(-1);
     assert.equal(repl.action.agentName.split(' ')[0], 'rektbull-auto');
-    assert.notEqual(repl.action.agentAddress, agentKey.address.toLowerCase());
+    assert.notEqual(repl.action.agentAddress, key.address);
     const { rows: [g] } = await db.query('SELECT status FROM hl_auto_grants');
     assert.equal(g.status, 'revoked');
     console.log('✔ automatic trading stopped, and the agent replaced on Hyperliquid');
@@ -279,6 +311,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
   } finally {
     await browser.close();
     server.close();
+    clearInterval(making);
     await db.getPool().end();
+    await require('../../src/signer/ledger').end();
   }
 })().catch(err => { console.error(err); process.exit(1); });

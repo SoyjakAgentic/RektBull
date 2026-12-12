@@ -50,6 +50,10 @@ the 0x sale test alone. It's worth adding once one of them does.
 - **Wallet-wide scans stay where they were.** The new chains are `tradeOnly`: the free checkup, portfolio,
   approvals and claims keep reading Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain (`WALLET_EVM`), so the
   free data plans aren't spent on eight more chains per scan.
+- **The Wallet Tracker** follows wallets on every chain here once its `RPC_URLS_<CHAIN>` is set (no keyless endpoint
+  answers its log queries on these chains), pushed as they happen once `RPC_WS_<CHAIN>` is set too
+  ([WALLET_TRACKER.md](WALLET_TRACKER.md#how-a-trade-is-seen)). Alerts and one-tap copies work there; automatic
+  copying stays where the budgets' contracts are.
 - **Orders and automatic trading** (the Meme Router, the Trade Router, budgets) stay on the chains their audited
   contracts are deployed for; these chains are approve-each trading only.
 

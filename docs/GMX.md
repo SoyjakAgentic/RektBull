@@ -1,0 +1,181 @@
+# GMX perps (Arbitrum)
+
+The GMX page (`/gmx`) shows GMX v2's perpetual markets on Arbitrum and lets a user trade them **from their own
+wallet**. There is no account to deposit into and no key to approve: RektBull prepares each order, the user's wallet
+sends it to GMX's own contracts, and GMX pays everything back to that wallet. RektBull earns through **GMX's UI fee**,
+which GMX takes only when an order executes.
+
+Manual trading only: the user decides every order. Automatic and copy trading on GMX would need the owner's exception
+to the session-key rule (CLAUDE.md) and aren't built.
+
+Sources, read 6 December 2026: GMX's interface (github.com/gmx-io/gmx-interface: `sdk/src/configs/contracts.ts` at commit
+8970c002, `sdk/src/configs/oracleKeeper.ts`, and the Terms of Use in `landing/src/pages/TermsAndConditions`) and GMX's
+contracts (github.com/gmx-io/gmx-synthetics, branch `2026-10-23-deployments`, commit 5891b295: `ExchangeRouter`,
+`OrderUtils`, `GasUtils`, `FeeUtils`, `DecreasePositionUtils`, `Keys`).
+
+## The contracts (`src/gmx/constants.js`)
+
+| | Address |
+|---|---|
+| ExchangeRouter (orders are sent here) | `0x6776c2b52179BC737193DE3bc75262681006AA27` |
+| Router (the USDC approval is for this) | `0x7452c558d45f8afC8c83dAe62C3f8A5BE19c71f6` |
+| OrderVault | `0x31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5` |
+| DataStore | `0xFD70de6b91282D8017aA4E741e9Ae325CAb992d8` |
+| Reader | `0xAda708aFf0f1D784D28cd8Ff4d6D977fF9599e5D` |
+| RoleStore | `0x3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72` |
+| USDC (native, the collateral) | `0xaf88d065e77c8cC2239327C5EDb3A432268e5831` |
+
+Checked onchain on 6 December 2026: the ExchangeRouter holds `CONTROLLER` and `ROUTER_PLUGIN` in GMX's RoleStore, and
+its `router()` and `dataStore()` are the Router and DataStore above. **The addresses in gmx-synthetics' `main` branch
+are older routers that no longer hold those roles**: GMX moves to new routers from time to time. Before going live, and
+whenever GMX announces an upgrade, check the ExchangeRouter still holds both roles (`getRoleMembers` on the RoleStore)
+and update `constants.js` if not; an order sent to a router that lost its roles reverts, and nothing is lost but gas.
+
+## How it works
+
+1. **Markets** come from GMX's API (`arbitrum-api.gmxinfra.io`, then GMX's two fallback hosts): every listed market
+   whose short token is native USDC, with GMX's oracle price, open interest and the room left to open, long and short
+   (`src/gmx/markets.js`). Funding and borrowing rates aren't shown here (the page links to GMX for them).
+2. **An open** (`POST /v1/gmx/orders`, `action: "open"`) is one `ExchangeRouter.multicall` the wallet sends:
+   `sendWnt` (the execution fee, in ETH, to GMX's OrderVault), `sendTokens` (the USDC collateral to the OrderVault), and
+   `createOrder` (a `MarketIncrease`); with a take-profit (`LimitDecrease`) or stop-loss (`StopLossDecrease`), another
+   `sendWnt` and `createOrder` for each, set to cancel when the position closes (`autoCancel`). Before it, when the
+   wallet's USDC allowance for GMX's Router is short, **one approval for exactly that order's USDC** (never unlimited).
+3. **A close** (all, or a part: the same part of the collateral comes back), a **take-profit or stop-loss** on an open
+   position, and a **cancel** (`ExchangeRouter.cancelOrder`, which GMX lets only the order's own account call).
+4. GMX's keepers execute each order at GMX's oracle price within seconds, or cancel it if the price is past its
+   acceptable price, sending the collateral back.
+5. **The account** (`GET /v1/gmx/account`): positions and open orders through GMX's Reader (`getAccountPositions`,
+   `getAccountOrders`), and the wallet's USDC, ETH and USDC allowance. Profit or loss is at GMX's price now, before
+   GMX's fees, borrowing and funding; GMX's own page shows the liquidation price.
+
+## What every order carries (`src/gmx/orders.js`)
+
+- **It pays only the user**: `receiver` and `cancellationReceiver` are the wallet itself; no callback contract, no
+  swap path, empty `dataList`. Profit is swapped into USDC (`SwapPnlTokenToCollateralToken`; GMX keeps the profit token
+  if that swap fails, it doesn't revert).
+- **RektBull's referral code** only for a trader with none of their own, and only while GMX records it as RektBull's
+  (below); otherwise none.
+- **RektBull's UI fee receiver** (`GMX_UI_FEE_RECEIVER`), below.
+- **An execution fee** from GMX's own formula (`GasUtils.adjustGasLimitForEstimate`) with GMX's settings read from its
+  DataStore when the order is prepared: `ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1` + `ESTIMATED_GAS_FEE_PER_ORACLE_PRICE` × 3 +
+  the order's gas limit (`INCREASE_ORDER_GAS_LIMIT`, or `DECREASE_ORDER_GAS_LIMIT` + one `SINGLE_SWAP_GAS_LIMIT`) ×
+  `ESTIMATED_GAS_FEE_MULTIPLIER_FACTOR`, times Arbitrum's gas price now, **doubled** so a rise in gas price before the
+  wallet sends doesn't make GMX refuse it. GMX refunds what the keeper doesn't use to the wallet.
+- **An acceptable price**: GMX's max price plus the slippage for what buys (opening a long, closing a short), its min
+  price less the slippage for what sells; for a take-profit or stop-loss, its trigger price less (or plus) the slippage.
+  Slippage is 0.5% unless the user picks another, at most 3%.
+
+RektBull refuses to prepare an open with leverage above 90% of GMX's own limit for the market (1 /
+`MIN_COLLATERAL_FACTOR`) or `GMX_MAX_LEVERAGE` (50×), with collateral under twice GMX's `MIN_COLLATERAL_USD` (GMX checks
+both after its fees come out of the collateral, so an order right at either would be cancelled and the user would pay
+the keeper for nothing), below `MIN_POSITION_SIZE_USD`, larger than GMX's room
+to open on that side, without the USDC or the ETH for the execution fee, on a GMX price more than five minutes old, or
+with a take-profit or stop-loss on the wrong side of the price. GMX's limit can also tighten with open interest; an
+order over it is cancelled by GMX and the collateral comes back.
+
+## RektBull's fee: GMX's UI fee
+
+GMX lets an interface name a **UI fee receiver** in each order. The receiver sets its own rate onchain
+(`ExchangeRouter.setUiFeeFactor`, sent from the receiver's address), capped by GMX at `MAX_UI_FEE_FACTOR` (0.1%, read
+live). GMX fixes the receiver's rate into the order **when it's created** and takes the fee from the order's size when
+it **executes**; a cancelled order pays nothing. The receiver claims what's built up with `ExchangeRouter.claimUiFees`.
+
+- The rate is meant to be **0.025%** (`GMX_UI_FEE_TENTHS_BPS=25`), the same as Hyperliquid's and Aster's manual fee, and
+  in line with what trading terminals charge on Hyperliquid (Axiom 0.024%, measured by WatchCrypto from Hyperliquid's
+  fills, 23 to 29 November 2026).
+- Before preparing any order, the server reads the receiver's rate from GMX's DataStore (`UI_FEE_FACTOR` for the
+  receiver, capped at `MAX_UI_FEE_FACTOR`, as GMX caps it) and **prepares nothing while it's above
+  `GMX_UI_FEE_TENTHS_BPS`**, so a rate set too high onchain can't reach a user.
+- It isn't a token approval and nothing recurring: the only approval is the order's own USDC, to GMX's Router, for
+  trading. Each order states the rate it carries.
+- Points and referral credit on GMX fees aren't counted yet (the fees build up in GMX and are claimed in bulk).
+
+## GMX's referral program: RektBull's code
+
+GMX gives part of its **own** position fee back on every trade made under a referral code: some of it to the trader as
+a discount, the rest to the code's owner. The split is GMX's tier for the owner, set by GMX, read live from GMX's
+`ReferralStorage` (`0xe6fab3F0c7199b0d34d7FbE83394fc0e0D06e99d`, the OrderHandler's `referralStorage()`). On
+6 December 2026 a new code's tier (GMX's "Tier 1") gives back 10% of GMX's fee, half each: **5% off GMX's fee for the
+trader, 5% of it to RektBull**. GMX's higher tiers (by its own review) give 10% off and 10% or 15% to the owner. GMX
+pays it from its own fee: it costs the trader nothing, and lowers what they pay GMX. GMX says an owner's share from any
+one trader on Arbitrum stops after 12 months or $20,000, whichever is first; the trader's discount doesn't.
+
+- Orders carry `GMX_REFERRAL_CODE` **only when the trader's wallet has no code of its own**. GMX itself never replaces
+  a trader's code from an order (`ReferralUtils.setTraderReferralCode` returns when they have one), and RektBull sends
+  none then. The first order that carries it sets it on the trader's account at GMX; the trader can change it on GMX at
+  any time.
+- **Only while GMX records the code as `GMX_REFERRAL_OWNER`'s** (`codeOwners`, read before each order, cached ten
+  minutes). An unregistered code, or one registered by someone else, is never sent: a trader must never be given a code
+  whose rewards go elsewhere, or a dead one.
+- The order's summary and the page say which: RektBull's code with its discount, or the trader's own code kept.
+- The owner claims what's built up with `ExchangeRouter.claimAffiliateRewards`, from the owner's address. Points and
+  referral credit on it aren't counted yet.
+
+## Region blocks and the switch
+
+The venue `gmx` (`src/compliance/regions.js`) defaults to GMX's own terms (gmx.io/terms-and-conditions, §1.1.4 to
+1.1.6): places under US, UK or EU embargo or comprehensive sanctions, read as the OFAC list (Cuba, Iran, North Korea,
+Syria, Crimea, Donetsk, Luhansk) plus Russia and Belarus. GMX's terms don't name the places, so the owner may widen the
+list in the admin panel. The admin panel's Services tab has **GMX perps (Arbitrum)**. Either stops preparing opens
+(with any take-profit or stop-loss sent with them); closing, take-profits and stop-losses on open positions,
+cancelling and reading never stop.
+
+## Setting it up
+
+1. **The receiver.** Pick RektBull's UI fee receiver: a Ledger account is fine (it only sets its rate and claims).
+   From it, on Arbitrum, call `ExchangeRouter.setUiFeeFactor(250000000000000000000000000)` (2.5e26 = 0.025%). Set
+   `GMX_UI_FEE_RECEIVER` to its address and, if not 0.025%, `GMX_UI_FEE_TENTHS_BPS`.
+2. Set `GMX_ENABLED=true`.
+3. **The referral code (optional).** From an address the owner controls (a Ledger account is fine), on Arbitrum, call
+   `registerCode` on GMX's ReferralStorage with the code as `bytes32` (`ethers.encodeBytes32String('rektbull')`; GMX
+   allows letters, digits and `_`, at most 20). Check `codeOwners` returns that address, then set `GMX_REFERRAL_CODE` and
+   `GMX_REFERRAL_OWNER`. Codes are first come, first served: `rektbull` was unregistered on 6 December 2026.
+4. **Test it live with a small position** before telling anyone: open $10 at 2× with a stop-loss, check the order
+   shows RektBull's receiver and rate on GMX (and, from a wallet with no code, RektBull's referral code), close it, and
+   later claim the fees with `claimUiFees` and the referral share with `claimAffiliateRewards`.
+
+## Checked live
+
+On 6 December 2026 the code here built an open (5× long on ETH, 20 USDC, with a take-profit and a stop-loss) for a
+stand-in wallet, and `eth_call` ran that exact multicall against GMX's live contracts on Arbitrum, with the wallet's
+USDC and allowance given by state overrides, at twice the gas price the fee was worked out at: GMX created all three
+orders. `node scripts/gmx-simulate.js [receiver]` repeats that check (it needs the network, so it isn't part of
+`npm test`; run it before going live and after GMX announces an upgrade). The unit tests (`test/gmx.test.js`) and the
+browser test (`test/browser/gmxPage.js`) check the same orders against stand-ins.
+
+## Following traders (`src/gmx/rankings.js`, `src/gmx/copy.js`, built 7 December 2026)
+
+The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALLET_TRACKER.md, "GMX traders"), and
+"Traders you follow" follows any of them, or any address:
+
+- **Reading.** The worker reads each followed trader's positions from GMX's Reader every `GMX_COPY_POLL_MS` (15 s),
+  25 traders to one Multicall3 call. A position (market, collateral, side) that wasn't there at the last read is an
+  open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
+  between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
+- **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
+  from before the user followed isn't sent, listed as copyable or copied. A change read while GMX's markets can't be
+  read isn't recorded (it would look like an untraded market): it's recorded on the next read. A signal recorded but not yet alerted (the worker stopped between the two)
+  is alerted on the next read, for an hour; each alert is sent once.
+- **One-tap copies** (`POST /v1/gmx/copy/signals/:id/order`). The same orders as the page's own (above): they pay only
+  the user's wallet, ask an approval of exactly their USDC to GMX's Router, and carry the same UI fee (0.025%); the
+  user's wallet sends them. Before a copied open is prepared, the trader's positions are read again from GMX's Reader:
+  it's the same market and side, with the follow's collateral, at the trader's leverage now (their size over their
+  collateral at GMX's prices; refused when that can't be worked out, never taken as the cap) up to the follow's cap
+  (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price move, set below liquidation at the
+  cap). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
+  their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
+  can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
+  that market and side, within a day.
+- **Never automatic.** RektBull holds no key for GMX: nothing is copied without the user's wallet sending it.
+- **Region and switch.** Copying an open is refused in a blocked region and while `gmx` or `gmx_copy` is paused (new
+  follows too); alerts, copying a close and stopping a follow never are.
+
+Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
+
+## Not yet
+
+- Automatic copy trading on GMX (needs the owner's exception; GMX's subaccounts can be limited to an action count and
+  an expiry, but not to markets or sizes).
+- Limit opens; collateral other than USDC; GMX on Avalanche.
+- Points and referral credit on GMX UI fees and referral rewards.

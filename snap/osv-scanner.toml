@@ -1,0 +1,31 @@
+# Known vulnerabilities in snap/'s dependencies (build and test tools; the published Snap's only
+# runtime dependency is @metamask/snaps-sdk) that were reviewed and accepted (the CI "dependencies" job,
+# .github/workflows/security.yml). OSV-Scanner applies this file only to the lockfiles in snap/, not to any other
+# directory: the same package elsewhere in the repository is reported, and needs its own review there. Anything not
+# listed here fails CI. Each entry says why it doesn't reach users, and expires so it is looked at again: when one
+# expires, check for a fix (an upgrade or an npm override of a release at least two weeks old) before renewing it.
+
+[[IgnoredVulns]]
+id = "GHSA-848j-6mx2-7j84"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "elliptic 6.6.1, inside @metamask/snaps-cli (through @ethersproject/signing-key), a build tool. It isn't in the Snap's bundle, and nothing signs with it. No fixed release exists."
+
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (command injection through batch files), only on Windows. In snap/ it comes only through Jest (jest-changed-files, execa), a test tool run on Linux CI, never in the Snap's bundle. The fix, 7.1.0 (28 November 2026), and Dependabot's 7.1.2 (#149, 29 November) are under two weeks old; on 13 December 7.1.2 is, so merge #149 then and remove this entry."
+
+[[IgnoredVulns]]
+id = "GHSA-m6qr-m48x-3xhh"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (argument injection through backslashes before a quote), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/, on Linux CI, never in the Snap's bundle; fixed in 7.1.0 (28 November 2026), under two weeks old. Merge #149 (7.1.2) on 13 December and remove this entry. (also CVE-2026-137198)"
+
+[[IgnoredVulns]]
+id = "GHSA-w3gc-668g-rf8f"
+ignoreUntil = 2026-12-14T00:00:00Z
+reason = "cross-spawn 7.0.6 (command injection when a batch file's command isn't a plain name or path), only on Windows. Same package, path and fix as GHSA-ghv9-86vm-4v8m above: only through Jest in snap/ (execa), on Linux CI, never in the Snap's bundle; fixed in 7.1.1, which #149's 7.1.2 includes, under two weeks old. Merge #149 on 13 December and remove this entry. (also CVE-2026-137197)"
+
+[[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "glob 7.2.3 drops an absolute ignore pattern when the root or cwd path contains braces. In snap/ only through Jest 29 (jest-config, jest-runtime, @jest/reporters, test-exclude), a test tool, never in the Snap's bundle; it runs in a checkout whose path has no braces, and nothing here relies on glob's ignore for safety. Fixed only in glob 14.0.6 (4 December 2026): Jest 29 needs glob 7 and Jest 30 uses glob 10, both affected, and an override to 14 would break Jest (glob 9 changed its API). Look again when a Jest release uses a fixed glob. (also CVE-2026-144291)"

@@ -67,6 +67,26 @@
     $('meme-stream').replaceChildren(wrap);
   }
 
+  /** The Wallet Tracker's trades pushed over WebSocket: the switch, the budget, how often a chain is read itself. */
+  function walletStream(m) {
+    const s = m.settings;
+    const num = (k, label) => el('label', { class: 'inline' }, `${label} `, el('input', { type: 'number', step: '1', 'data-k': k, value: s[k], size: '8' }));
+    const wrap = el('div', {},
+      el('p', { class: 'small' }, m.configured ? `${m.health.state}: ${m.health.note}` : 'Not set up: RPC_WS_<CHAIN> (the provider\'s WebSocket URL for each chain, in the environment\'s secret settings; the order triggers\' MEME_STREAM_WS_* are never used for it).'),
+      el('label', { class: 'inline' }, el('input', { type: 'checkbox', 'data-k': 'on', checked: !!s.on }), ' On'), ' ',
+      num('daily_budget', 'Pushed logs a day'), ' ', num('backstop_s', 'A streamed chain read itself every (s)'), ' ', num('poll_s', 'Any other chain read every (s)'), el('br'));
+    // Only what was changed here is sent, so a form loaded earlier never writes back a value someone changed since.
+    const read = () => Object.fromEntries([...wrap.querySelectorAll('[data-k]')]
+      .map(i => [i.dataset.k, i.type === 'checkbox' ? i.checked : Number(i.value)])
+      .filter(([k, v]) => v !== (k === 'on' ? !!s.on : Number(s[k]))));
+    wrap.append(el('button', { class: 'btn', type: 'button', onclick: () => {
+      const body = read();
+      if (!Object.keys(body).length) return say('wallet-stream-msg', 'Nothing changed.', 'bad');
+      change('wallet-stream-msg', 'Wallet Tracker over WebSocket: new settings', 'PUT', '/v1/admin/wallet-stream', body);
+    } }, 'Save'));
+    $('wallet-stream').replaceChildren(wrap);
+  }
+
   function forecasts(f) {
     const s = f.settings;
     const box = (k, label) => el('label', { class: 'inline' }, el('input', { type: 'checkbox', 'data-k': k, checked: !!s[k] }), ` ${label}`);
@@ -441,12 +461,16 @@
   }
 
   const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} };
+  // The tab is one of these names, found in the list: a name from the address bar never picks the function itself
+  // ("#constructor" used to, and threw).
+  const TABS = Object.keys(LOADERS);
   let tab = (location.hash || '#dash').slice(1);
   function showTab(name) {
-    tab = LOADERS[name] ? name : 'dash';
+    const pick = TABS.find(t => t === name) || 'dash';
+    tab = pick;
     for (const p of document.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
     for (const a of document.querySelectorAll('[data-tab]')) a.setAttribute('aria-current', a.dataset.tab === tab ? 'page' : 'false');
-    LOADERS[tab]().catch(err => toast(err.message));
+    LOADERS[pick]().catch(err => toast(err.message));
   }
   for (const a of document.querySelectorAll('[data-tab]')) a.addEventListener('click', e => { e.preventDefault(); history.replaceState(null, '', `#${a.dataset.tab}`); showTab(a.dataset.tab); });
   $('health-reload').addEventListener('click', () => loadHealth().catch(err => toast(err.message)));
@@ -469,6 +493,7 @@
       rewards(await api('GET', '/v1/admin/rewards'));
       forecasts(await api('GET', '/v1/admin/forecasts'));
       memeStream(await api('GET', '/v1/admin/meme-stream'));
+      walletStream(await api('GET', '/v1/admin/wallet-stream'));
       showTab(tab);
     } catch (err) {
       $('panel').hidden = true;

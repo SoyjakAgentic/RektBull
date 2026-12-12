@@ -78,7 +78,7 @@ function parse(body = {}) {
 async function checkSite(origin, add, notChecked) {
   if (!origin) return;
   const host = new URL(origin).hostname;
-  if (/^xn--|\.xn--/.test(host)) add('medium', 'The site\'s address uses look-alike letters', `${host} is written with non-Latin characters (punycode), a common way to imitate a known site.`, 'the site address');
+  if (/(?:^|\.)xn--/.test(host)) add('medium', 'The site\'s address uses look-alike letters', `${host} is written with non-Latin characters (punycode), a common way to imitate a known site.`, 'the site address');
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) add('medium', 'The site is a bare IP address', `${host} has no domain name, which real apps rarely use.`, 'the site address');
   try {
     const r = await goplus.phishingSite(origin);

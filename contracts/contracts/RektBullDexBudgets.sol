@@ -60,10 +60,25 @@ interface IPoolManagerD {
     function extsload(bytes32 slot) external view returns (bytes32);
 }
 
+/// @dev 0x's AllowanceHolder (the part used here): lends `operator` an allowance of `amount` of `token` from the caller,
+///      for this call only, and calls `target` with `data` (the caller appended).
+interface IAllowanceHolderD {
+    function exec(address operator, address token, uint256 amount, address payable target, bytes calldata data)
+        external
+        payable
+        returns (bytes memory);
+}
+
+/// @dev 0x's Settler registry (its Deployer): the current Settler for a feature, one an owner can pause but never point
+///      at anything but a Settler 0x deployed through it.
+interface ISettlerRegistryD {
+    function ownerOf(uint256 feature) external view returns (address);
+}
+
 /**
  * @title RektBull DEX Budgets
  * @notice Automatic coin buys on ordinary DEX pools (copy trading, docs/BUDGET_ORDERS.md "DEX pools"), on Ethereum,
- *         Arbitrum, Base and BNB Chain, within a budget the user sets, every limit enforced here, onchain. The twin of
+ *         Arbitrum, Base, BNB Chain and Robinhood Chain, within a budget the user sets, every limit enforced here, onchain. The twin of
  *         RektBullMemeBudgets (launchpads only) for pools anyone can open. The user opens a budget with their own
  *         transaction and approves this contract for its quote asset (the chain's wrapped native coin, or a stablecoin
  *         fixed at deployment). The budget's executor (RektBull's trade key) then chooses which coins to buy and when;
@@ -72,6 +87,11 @@ interface IPoolManagerD {
  *             until `validUntil` (at most 30 days after it was opened);
  *           - only in a pool a DEX factory fixed at deployment records for the coin and the quote asset (a v4 pool: one
  *             with no hook, on the PoolManager fixed at deployment). This contract finds the pool and builds every call;
+ *             or, for a coin none of those has (venue ZEROEX), through 0x: only by 0x's AllowanceHolder (fixed at
+ *             deployment), lent exactly what the trade spends for that call only, to the Settler 0x's registry (fixed at
+ *             deployment) names at that moment, with calldata the checker signed. Then the pool's depth and the price
+ *             impact are the checker's to vouch for (its signed least out), not this contract's: what it measures is
+ *             what was spent and what reached the hold;
  *           - only a coin the budget's `checker` signed for, for this budget, venue and pool, minutes before (an EIP-712
  *             signature that expires): RektBull's checks key, a key apart from the executor's, in a service of its own.
  *             A stolen executor key alone can't buy a coin the checks didn't pass;
@@ -113,6 +133,10 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     uint256 public constant MAX_CHECK_TTL = 15 minutes;
     uint256 public constant MAX_VENUES = 16;
     uint256 public constant MAX_QUOTES = 4;
+    /// @notice The venue id of a trade through 0x (AllowanceHolder and Settler), on chains deployed with them.
+    uint8 public constant ZEROEX = 255;
+    /// @dev The registry's feature for the Settler an AllowanceHolder call reaches (0x's "taker submitted" Settler).
+    uint256 private constant SETTLER_FEATURE = 2;
 
     /// @notice How a venue finds a coin's pool with the quote asset, from its factory.
     uint8 public constant LOOKUP_GET_PAIR = 1; // getPair(a, b): Uniswap/SushiSwap/PancakeSwap v2, Camelot v2
@@ -137,7 +161,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
 
     bytes32 public constant CHECK_TYPEHASH =
         keccak256(
-            "Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,bool sell,uint256 amount,uint256 minOut,uint256 seq,uint64 deadline)"
+            "Check(uint256 budgetId,address token,uint8 venue,uint24 fee,int24 tickSpacing,bool native,bool sell,uint256 amount,uint256 minOut,uint256 seq,uint64 deadline,bytes32 data)"
         );
 
     address public immutable FEE_WALLET;
@@ -145,6 +169,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     /// @notice The chain's wrapped native coin (WETH, WBNB): a quote asset, and the native side of a v4 pool.
     address public immutable WRAPPED;
     address public immutable HOLD_IMPLEMENTATION;
+    /// @notice 0x's AllowanceHolder and Settler registry on this chain (both zero: no trades through 0x here).
+    address public immutable ZEROEX_ALLOWANCE_HOLDER;
+    address public immutable ZEROEX_REGISTRY;
 
     struct Venue {
         uint8 lookup;
@@ -159,6 +186,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         address wrapped;
         address[] stableQuotes; // USDC, USDT: quote assets besides WRAPPED
         Venue[] venues;
+        address zeroExAllowanceHolder;
+        address zeroExRegistry;
     }
 
     /// @notice The venues fixed at deployment (a venue id is its index plus one).
@@ -222,7 +251,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     }
 
     /// @notice Which pool, on which venue: the venue id, a v3 pool's fee or a Slipstream/v4 pool's tick spacing, and,
-    ///         for a v4 pool priced in the wrapped native coin, whether its currency is native (address zero).
+    ///         for a v4 pool priced in the wrapped native coin, whether its currency is native (address zero). Venue
+    ///         ZEROEX: through 0x, the rest unused.
     struct Route {
         uint8 venue;
         uint24 fee;
@@ -311,6 +341,14 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
             _notACoin[v.factory] = true;
         }
         venueCount = c.venues.length;
+        if ((c.zeroExAllowanceHolder == address(0)) != (c.zeroExRegistry == address(0))) revert BadConfig();
+        if (c.zeroExAllowanceHolder != address(0)) {
+            if (c.zeroExAllowanceHolder.code.length == 0 || c.zeroExRegistry.code.length == 0) revert BadConfig();
+            _notACoin[c.zeroExAllowanceHolder] = true;
+            _notACoin[c.zeroExRegistry] = true;
+        }
+        ZEROEX_ALLOWANCE_HOLDER = c.zeroExAllowanceHolder;
+        ZEROEX_REGISTRY = c.zeroExRegistry;
         HOLD_IMPLEMENTATION = address(new RektBullMemeHold());
         _notACoin[HOLD_IMPLEMENTATION] = true;
         _notACoin[address(this)] = true;
@@ -340,21 +378,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     ///         tests): its side, its exact amount (a buy's amountIn, a sale's coins), the least it must deliver (the
     ///         checker prices it), and `seq` (the budget's totalUsed for a buy, the position's amount for a sale), so a
     ///         signature is good for that one trade only, and not once the budget or position has traded since
-    ///         (Opus 5.5 audit, OP-1 and OP-3).
-    function checkDigest(uint256 id, address token, Route calldata r, bool sell, uint256 amount, uint256 minOut, uint256 seq, uint64 deadline)
-        public
-        view
-        returns (bytes32)
-    {
-        return _hashTypedDataV4(
-            keccak256(
-                abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, sell, amount, minOut, seq, deadline)
-            )
-        );
-    }
-
-    /// @dev The checker's signature of exactly this trade, good until `deadline` (at most MAX_CHECK_TTL), used once.
-    function _checked(
+    ///         (Opus 5.5 audit, OP-1 and OP-3). `data` is the keccak256 of the trade's swap calldata: through 0x, the
+    ///         exact Settler calldata it runs; in a pool, of nothing (this contract builds the call).
+    function checkDigest(
         uint256 id,
         address token,
         Route calldata r,
@@ -363,11 +389,18 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 minOut,
         uint256 seq,
         uint64 deadline,
-        bytes calldata sig,
-        address checker
-    ) internal {
+        bytes32 data
+    ) public view returns (bytes32) {
+        return _hashTypedDataV4(
+            keccak256(
+                abi.encode(CHECK_TYPEHASH, id, token, r.venue, r.fee, r.tickSpacing, r.native, sell, amount, minOut, seq, deadline, data)
+            )
+        );
+    }
+
+    /// @dev The checker's signature of exactly this trade, good until `deadline` (at most MAX_CHECK_TTL), used once.
+    function _checked(bytes32 digest, uint64 deadline, bytes calldata sig, address checker) internal {
         if (deadline < block.timestamp || deadline > block.timestamp + MAX_CHECK_TTL) revert NotChecked();
-        bytes32 digest = checkDigest(id, token, r, sell, amount, minOut, seq, deadline);
         (address signer, ECDSA.RecoverError e,) = ECDSA.tryRecover(digest, sig);
         if (e != ECDSA.RecoverError.NoError || signer != checker) revert NotChecked();
         if (checkUsed[digest]) revert CheckUsed();
@@ -450,6 +483,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     /// @notice The budget's executor buys `token` in the pool `r` names, with `amountIn` of the owner's quote asset (the
     ///         fee included), at least `minOut` of it to the owner's hold, with the checker's signature for this budget,
     ///         coin and pool (good until `deadline`), within every limit of the budget. Returns the coins delivered.
+    ///         Through 0x (venue ZEROEX), `swapData` is the Settler calldata the checker signed; otherwise it is empty.
     function buy(
         uint256 id,
         address token,
@@ -457,7 +491,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 amountIn,
         uint256 minOut,
         uint64 deadline,
-        bytes calldata checkerSig
+        bytes calldata checkerSig,
+        bytes calldata swapData
     ) external nonReentrant returns (uint256 delivered) {
         Budget storage b = budgets[id];
         if (b.owner == address(0)) revert BadBudget();
@@ -465,19 +500,30 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (block.timestamp > b.validUntil) revert Expired();
         if (amountIn == 0 || amountIn > b.perTradeMax) revert OverTrade();
         if (minOut == 0) revert NoMinimum();
-        _checked(id, token, r, false, amountIn, minOut, b.totalUsed, deadline, checkerSig, b.checker);
+        _checked(checkDigest(id, token, r, false, amountIn, minOut, b.totalUsed, deadline, keccak256(swapData)), deadline, checkerSig, b.checker);
         uint256 total = uint256(b.totalUsed) + amountIn;
         if (total > b.totalMax) revert OverTotal();
         uint256 slot = _windowSlot(id, b, amountIn);
         address owner = b.owner;
         address quote = b.quote;
         _checkToken(token);
-        Venue memory v = _venue(r.venue);
-        address pool = _poolOf(v, token, quote, r);
-        if (pool == address(0)) revert VenueNotAllowed();
-        // The pool's price and depth before the buy (the quote asset's side, at the current price).
-        (uint256 depth, uint256 spotNum, uint256 spotDen, bool squared) = _state(v, pool, token, quote, r);
-        if (depth < b.minLiquidity) revert ThinPool(depth, b.minLiquidity);
+        bool viaZeroEx = r.venue == ZEROEX;
+        Venue memory v;
+        address pool;
+        uint256 spotNum;
+        uint256 spotDen;
+        bool squared;
+        if (viaZeroEx) {
+            pool = _settler();
+        } else {
+            v = _venue(r.venue);
+            pool = _poolOf(v, token, quote, r);
+            if (pool == address(0)) revert VenueNotAllowed();
+            // The pool's price and depth before the buy (the quote asset's side, at the current price).
+            uint256 depth;
+            (depth, spotNum, spotDen, squared) = _state(v, pool, token, quote, r);
+            if (depth < b.minLiquidity) revert ThinPool(depth, b.minLiquidity);
+        }
 
         Position storage p = positions[owner][token];
         address hold = holdOf(owner);
@@ -498,7 +544,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 feeReserved = amountIn * FEE_BPS / 10_000;
         uint256 toTrade = amountIn - feeReserved;
 
-        _swap(v, pool, r, token, quote, true, toTrade, hold);
+        // Through 0x, the Settler calldata names the hold as the recipient: what reached it is measured below.
+        if (viaZeroEx) _swap0x(pool, quote, toTrade, swapData);
+        else _swap(v, pool, r, token, quote, true, toTrade, hold);
 
         uint256 left = IERC20(quote).balanceOf(address(this)) - quoteBefore;
         uint256 unused = left > feeReserved ? left - feeReserved : 0;
@@ -511,10 +559,13 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
 
         delivered = IERC20(token).balanceOf(hold) - heldBefore;
         if (delivered == 0) revert BelowMinimum(0, minOut);
-        // The price impact: what the pool took, against the coins' worth at the pool's price before the buy.
-        uint256 atPoolPrice = Math.mulDiv(delivered, spotNum, spotDen);
-        if (squared) atPoolPrice = Math.mulDiv(atPoolPrice, spotNum, spotDen);
-        if (used * 10_000 > atPoolPrice * (10_000 + b.maxImpactBps)) revert OverImpact(used, atPoolPrice);
+        // The price impact: what the pool took, against the coins' worth at the pool's price before the buy. (Through 0x
+        // there is no one pool to read: the checker's signed least out vouches for the price.)
+        if (!viaZeroEx) {
+            uint256 atPoolPrice = Math.mulDiv(delivered, spotNum, spotDen);
+            if (squared) atPoolPrice = Math.mulDiv(atPoolPrice, spotNum, spotDen);
+            if (used * 10_000 > atPoolPrice * (10_000 + b.maxImpactBps)) revert OverImpact(used, atPoolPrice);
+        }
         uint256 supply = IERC20(token).totalSupply();
         // paid / delivered * supply, rounded up, with no overflow (Opus 5.5 audit, OP-6).
         if (Math.mulDiv(paid, supply, delivered, Math.Rounding.Ceil) > b.maxMcap) revert AboveMcap();
@@ -541,7 +592,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     /// @notice The position's executor sells `amount` of the owner's `token` from their hold, in the pool `r` names, with
     ///         the position's checker's signature for this sale (good until `deadline`), for the quote asset to the owner
     ///         only (at least `minOut`, after the fee), and never for less than those coins' cost less the budget's
-    ///         maxLossBps. Returns what reached the owner. (The owner's own withdrawal needs neither key.)
+    ///         maxLossBps. Returns what reached the owner. (The owner's own withdrawal needs neither key.) Through 0x
+    ///         (venue ZEROEX), `swapData` is the Settler calldata the checker signed; otherwise it is empty.
     function sell(
         address owner,
         address token,
@@ -549,7 +601,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 amount,
         uint256 minOut,
         uint64 deadline,
-        bytes calldata checkerSig
+        bytes calldata checkerSig,
+        bytes calldata swapData
     ) external nonReentrant returns (uint256 delivered) {
         Position storage p = positions[owner][token];
         if (p.budgetId == 0) revert OverPosition();
@@ -557,11 +610,20 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (block.timestamp > p.sellUntil) revert SellEnded();
         if (minOut == 0) revert NoMinimum();
         // The position as last recorded (what the checker read), before the hold is looked at.
-        _checked(p.budgetId, token, r, true, amount, minOut, p.amount, deadline, checkerSig, p.checker);
+        _checked(
+            checkDigest(p.budgetId, token, r, true, amount, minOut, p.amount, deadline, keccak256(swapData)), deadline, checkerSig, p.checker
+        );
         address quote = p.quote;
-        Venue memory v = _venue(r.venue);
-        address pool = _poolOf(v, token, quote, r);
-        if (pool == address(0)) revert VenueNotAllowed();
+        bool viaZeroEx = r.venue == ZEROEX;
+        Venue memory v;
+        address pool;
+        if (viaZeroEx) {
+            pool = _settler();
+        } else {
+            v = _venue(r.venue);
+            pool = _poolOf(v, token, quote, r);
+            if (pool == address(0)) revert VenueNotAllowed();
+        }
         address hold = holdOf(owner);
         uint256 held = IERC20(token).balanceOf(hold);
         _sync(p, held);
@@ -572,7 +634,8 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 received = IERC20(token).balanceOf(address(this)) - tokenBefore;
         uint256 quoteBefore = IERC20(quote).balanceOf(address(this));
 
-        _swap(v, pool, r, token, quote, false, received, address(this));
+        if (viaZeroEx) _swap0x(pool, token, received, swapData);
+        else _swap(v, pool, r, token, quote, false, received, address(this));
 
         uint256 leftover = IERC20(token).balanceOf(address(this)) - tokenBefore;
         if (leftover > 0) IERC20(token).safeTransfer(hold, leftover);
@@ -774,6 +837,22 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
             uint256 native = address(this).balance - nativeBefore;
             if (native > 0) IWrappedNativeD(WRAPPED).deposit{value: native}();
         }
+    }
+
+    /// @dev The Settler 0x's registry names now for AllowanceHolder trades. Where this contract was deployed without 0x
+    ///      the registry is address zero and the call reverts; while 0x has that Settler paused, the registry reverts.
+    function _settler() internal view returns (address) {
+        return ISettlerRegistryD(ZEROEX_REGISTRY).ownerOf(SETTLER_FEATURE);
+    }
+
+    /// @dev Swaps exactly `amountIn` of `tokenIn` (held here) through 0x: AllowanceHolder is approved for that amount and
+    ///      lends it to `settler` for this call only, then the approval is taken back. What 0x pays goes where the
+    ///      calldata says (a buy: the hold; a sale: here); the caller measures what reached the hold or this contract, so
+    ///      calldata paying anyone else delivers nothing and is refused.
+    function _swap0x(address settler, address tokenIn, uint256 amountIn, bytes calldata data) internal {
+        IERC20(tokenIn).forceApprove(ZEROEX_ALLOWANCE_HOLDER, amountIn);
+        IAllowanceHolderD(ZEROEX_ALLOWANCE_HOLDER).exec(settler, tokenIn, amountIn, payable(settler), data);
+        IERC20(tokenIn).forceApprove(ZEROEX_ALLOWANCE_HOLDER, 0);
     }
 
     /// @dev The v3 callbacks (Uniswap v3 and Aerodrome Slipstream, PancakeSwap v3, Algebra): only from the pool this

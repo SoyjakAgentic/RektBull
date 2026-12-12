@@ -37,6 +37,8 @@ const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const pm = require('../providers/polymarket');
+const services = require('../admin/services');
+const stops = require('../admin/stops');
 const orders = require('./orders');
 const wallets = require('./wallets');
 const desk = require('./desk');
@@ -44,6 +46,7 @@ const { CHAIN_ID } = require('./contracts');
 
 const DAY = 86400000;
 const MAX_STOP_DAYS = 179; // inside Polymarket's fixed 180 days
+const SESSION_LOCK_ID = 727047; // with the session: one buy at a time per session (each lock's number is its own: test/advisoryLocks.test.js)
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
@@ -59,7 +62,9 @@ async function sessionSigner() {
   let s = signerOverride;
   if (!s) {
     if (env.kmsPolymarketSessionKeyVersion) s = new (require('../trade/kmsSigner').KmsSigner)({ keyVersion: env.kmsPolymarketSessionKeyVersion });
-    else if (env.devPolymarketSessionKey && env.nodeEnv !== 'production') s = new ethers.Wallet(env.devPolymarketSessionKey);
+    // Polymarket has no test network, so a plaintext key is taken only by the tests, never by a deployed server.
+    else if (env.devPolymarketSessionKey && env.nodeEnv === 'test') s = new ethers.Wallet(env.devPolymarketSessionKey);
+    else if (env.devPolymarketSessionKey) no('DEV_POLYMARKET_SESSION_KEY is taken only by the tests: Polymarket has no test network. Use KMS_POLYMARKET_SESSION_KEY_VERSION.', 503, 'not_set_up');
     else no('RektBull\'s Polymarket Session Key isn\'t set up (KMS_POLYMARKET_SESSION_KEY_VERSION).', 503, 'not_set_up');
   }
   const address = (await s.getAddress()).toLowerCase();
@@ -98,6 +103,87 @@ async function postOrder(body) {
   });
   if (out.status === 401) resetCredentials();
   return out.data || {};
+}
+
+/**
+ * One of the key's own orders, by its id (the order's hash), with L2 headers: { status, size_matched, price, side, ... },
+ * or null when Polymarket answers 404 (its documented "order not found"). Any other answer it can't read, an empty one
+ * included, throws, so the order stays unknown (and counted at its full amount) rather than taken as never placed.
+ */
+async function getOrder(id) {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(String(id))) throw new Error('not an order id');
+  const c = await clobCredentials();
+  const p = `/data/order/${id}`;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const sig = crypto.createHmac('sha256', Buffer.from(c.secret, 'base64')).update(timestamp + 'GET' + p).digest('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  const out = await require('../providers/usage').track('polymarket-clob-order', () => pm.http.get(`${pm.CLOB}${p}`, {
+    headers: { POLY_ADDRESS: c.address, POLY_SIGNATURE: sig, POLY_TIMESTAMP: timestamp, POLY_API_KEY: c.key, POLY_PASSPHRASE: c.passphrase },
+    timeout: 10000, validateStatus: () => true,
+  }));
+  if (out.status === 401) resetCredentials();
+  if (out.status === 404) return null;
+  if (out.status !== 200) throw new Error(`Polymarket's CLOB answered ${out.status}`);
+  const o = out.data;
+  if (o && typeof o === 'object' && !Array.isArray(o) && typeof o.status === 'string' && o.status) return o;
+  // Polymarket documents "order not found" as a 404 only: any other answer, an empty one included, isn't taken as none.
+  throw new Error('Polymarket\'s CLOB gave an answer about the order that couldn\'t be read');
+}
+
+/** Polymarket's answer to a posted order: 'matched' and 'unmatched' are final; anything else ('delayed', 'live') isn't. */
+const finalAnswer = a => ['matched', 'unmatched'].includes(a?.status);
+
+/** Polymarket's states for an order that is over. Any other state (LIVE, DELAYED, one it adds later) isn't taken as over. */
+const ENDED = new Set(['MATCHED', 'CANCELED', 'CANCELLED', 'CANCELED_MARKET_RESOLVED', 'UNMATCHED', 'INVALID']);
+/**
+ * The order ended, by Polymarket's own record: what it filled, in pUSD and shares. null while it isn't over, or when the
+ * record lacks what it filled. A buy's pUSD is counted at its limit price: never less than it paid.
+ */
+function outcomeOf(o) {
+  const st = String(o.status || '').toUpperCase();
+  if (!ENDED.has(st)) return null;
+  const shares = Number(o.size_matched);
+  const price = Number(o.price);
+  if (o.size_matched === undefined || o.size_matched === null || o.size_matched === '' || !(shares >= 0)) return null;
+  if (shares > 0 && !(price > 0)) return null;
+  return { shares, usd: Math.round(shares * (shares > 0 ? price : 0) * 1e6) / 1e6, status: st };
+}
+
+/**
+ * Orders whose outcome wasn't known when they were sent (no answer, or 'delayed'): read from Polymarket by their hash.
+ * They count at their full amount meanwhile (usedToday). One Polymarket has no record of an hour on was never placed.
+ */
+async function reconcile() {
+  // A copy left 'sending' (the service stopped mid-send) holds its sale's shares until it's known: one never signed was
+  // never sent; one signed may have been, and is read back like any other.
+  await db.query(`UPDATE polymarket_copy_orders SET status = 'failed', error = 'Never sent: RektBull stopped before sending it.' WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
+  await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 minutes', error = 'RektBull stopped while sending it: it may have filled. RektBull is checking.' WHERE status = 'sending' AND order_hash IS NOT NULL AND created_at < now() - interval '10 minutes'`);
+  for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
+    // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
+    const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
+    for (const r of rows) {
+      try {
+        const o = r.order_hash ? await getOrder(r.order_hash) : null;
+        if (!o) {
+          if (Date.now() - new Date(r.unknown_at).getTime() > 3600000) {
+            await db.query(`UPDATE ${table} SET status = 'failed', filled_usd = 0, error = 'Polymarket has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
+          }
+          continue;
+        }
+        const out = outcomeOf(o);
+        if (!out) continue;
+        const filled = out.shares > 0;
+        if (table === 'polymarket_copy_orders') {
+          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, filled_shares = $4, clob_order_id = COALESCE(clob_order_id, $5), error = NULL WHERE id = $1 AND status = 'unknown'`,
+            [r.id, filled ? 'filled' : 'unfilled', out.usd, out.shares, r.order_hash]);
+        } else {
+          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, clob_order_id = COALESCE(clob_order_id, $4), error = $5 WHERE id = $1 AND status = 'unknown'`,
+            [r.id, filled ? 'filled' : 'unfilled', out.usd, r.order_hash, filled ? 'It filled after a delay; the automation fee wasn\'t charged on it.' : null]);
+        }
+      } catch (err) {
+        logger.warn('automated Polymarket order not reconciled yet', { order: r.id, error: err.message });
+      }
+    }
+  }
 }
 
 /* ── what's on, and what the user is told ── */
@@ -196,13 +282,20 @@ async function stop(account) {
 const feeFor = (filledUsd, s = fsettings()) => Math.round(Math.max(s.auto_fee_min_usd, filledUsd * s.auto_fee_pct / 100) * 100) / 100;
 
 /** What the key bought in the last 24 hours: the AI's entries and copied buys alike (sales don't count). */
-async function usedToday(sessionId) {
+async function usedToday(sessionId, client = db) {
   // An order still 'sending' (or left so by a restart) counts at its full amount: the limit errs on the side of stopping.
-  const { rows: [r] } = await db.query(`SELECT
-      (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status = 'sending' THEN amount_usd END, 0)), 0) FROM polymarket_auto_orders WHERE session_id = $1 AND created_at > now() - interval '24 hours')
-    + (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status = 'sending' THEN amount_usd END, 0)), 0) FROM polymarket_copy_orders WHERE session_id = $1 AND side = 'BUY' AND created_at > now() - interval '24 hours') AS u`, [sessionId]);
+  // So does one whose outcome is unknown (no answer, or Polymarket's 'delayed'), until reconcile() reads it.
+  const { rows: [r] } = await client.query(`SELECT
+      (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status IN ('sending', 'unknown') THEN amount_usd END, 0)), 0) FROM polymarket_auto_orders WHERE session_id = $1 AND created_at > now() - interval '24 hours')
+    + (SELECT COALESCE(SUM(COALESCE(filled_usd, CASE WHEN status IN ('sending', 'unknown') THEN amount_usd END, 0)), 0) FROM polymarket_copy_orders WHERE session_id = $1 AND side = 'BUY' AND created_at > now() - interval '24 hours') AS u`, [sessionId]);
   return Number(r.u);
 }
+
+/** Runs fn(client) holding the session's lock, so two buys for one session can't both pass the 24-hour check. */
+const withSessionLock = (sessionId, fn) => db.tx(async c => {
+  await c.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [SESSION_LOCK_ID, String(sessionId)]);
+  return fn(c);
+});
 
 /** Can this session sell to follow a trader's exit? A reason, or null. No region check: selling is never blocked. */
 async function exitBlockedReason(sess) {
@@ -247,21 +340,30 @@ async function place(sess, forecast, plan) {
   const s = fsettings();
   const why = await blockedReason(sess);
   if (why) return null;
+  // Both pauses hold for the AI's entries too (audit B, finding 7): the Predictions desk's, and the automatic-trading stop.
+  if (await services.isPaused('predictions') || await stops.isStopped('auto_trading')) return null;
   const proposals = require('../forecasts/proposals');
   if (!(await proposals.canPay(sess.account_id))) return null; // no AI credits left for the fee
-  const room = Number(sess.max_day_usd) - await usedToday(sess.id);
-  const amount = Math.floor(Math.min(Number(sess.max_order_usd), room) * 100) / 100;
-  if (amount < s.auto_min_order_usd) return null;
   const id = crypto.randomUUID();
-  const { rows: [row] } = await db.query(`INSERT INTO polymarket_auto_orders (id, account_id, session_id, forecast_id, market, asset_id, outcome, amount_usd, price_limit)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account_id, forecast_id) DO NOTHING RETURNING *`,
-  [id, sess.account_id, sess.id, forecast.id, forecast.market, plan.assetId, plan.side, amount, plan.priceLimit]);
-  if (!row) return null; // this forecast already traded for this user
+  // The 24-hour check and the insert under the session's lock: copies buy for the same session (audit B, finding 3).
+  const row = await withSessionLock(sess.id, async c => {
+    const room = Number(sess.max_day_usd) - await usedToday(sess.id, c);
+    const amount = Math.floor(Math.min(Number(sess.max_order_usd), room) * 100) / 100;
+    if (amount < s.auto_min_order_usd) return null;
+    const { rows: [r] } = await c.query(`INSERT INTO polymarket_auto_orders (id, account_id, session_id, forecast_id, market, asset_id, outcome, amount_usd, price_limit)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account_id, forecast_id) DO NOTHING RETURNING *`,
+    [id, sess.account_id, sess.id, forecast.id, forecast.market, plan.assetId, plan.side, amount, plan.priceLimit]);
+    return r || null;
+  });
+  if (!row) return null; // the day's limit is used up, or this forecast already traded for this user
+  const amount = Number(row.amount_usd);
   const finish = async (status, extra = {}) => {
-    const { rows: [u] } = await db.query(`UPDATE polymarket_auto_orders SET status = $2, clob_order_id = $3, filled_usd = $4, fee_usd = $5, fee_paid_from = $6, error = $7 WHERE id = $1 RETURNING *`,
+    const { rows: [u] } = await db.query(`UPDATE polymarket_auto_orders SET status = $2, clob_order_id = $3, filled_usd = $4, fee_usd = $5, fee_paid_from = $6, error = $7,
+      unknown_at = CASE WHEN $2 = 'unknown' THEN now() END WHERE id = $1 RETURNING *`,
       [id, status, extra.order_id || null, extra.filled_usd ?? null, extra.fee_usd ?? null, extra.paid_from || null, extra.error ? String(extra.error).slice(0, 300) : null]);
     return u;
   };
+  let sent = false; // the order is on its way: from here a lost answer leaves its outcome unknown, not failed
   try {
     const { book, market } = await desk.context(plan.assetId, forecast.market);
     const aiB = require('./builders').ai(); // automatic entries carry the AI builder code
@@ -271,16 +373,22 @@ async function place(sess, forecast, plan) {
     });
     if (Number(built.summary.price) > plan.priceLimit) return finish('refused', { error: `The price is now ${built.summary.price}, past the forecast's limit of ${plan.priceLimit}: the edge is gone. Nothing was sent.` });
     // RektBull's key signs the Deposit Wallet's order; its hash is kept before it's sent.
-    const answer = await sendAsSession(built, hash => db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]));
+    const answer = await sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); });
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
+    // 'delayed' (a market's matching delay) or 'live': it may still fill, so it counts in full until reconcile() reads it.
+    if (!finalAnswer(answer)) return finish('unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking, and counts it at its full amount until then.` });
     // makingAmount: the pUSD paid for a BUY (six decimals), when Polymarket matched any of it.
     const filledUsd = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
     if (!(filledUsd > 0)) return finish('unfilled', { order_id: answer.orderID, filled_usd: 0 });
     const fee = feeFor(filledUsd, s);
-    const paidFrom = await proposals.chargeCredits(sess.account_id, fee, `auto:${id}`, `Automated Polymarket buy: ${forecast.market}`);
+    // It filled: a failure to charge the fee from here on never turns the order into a failure.
+    const paidFrom = await proposals.chargeCredits(sess.account_id, fee, `auto:${id}`, `Automated Polymarket buy: ${forecast.market}`)
+      .catch(err => { logger.error('automation fee not charged on a filled Polymarket entry', { order: id, error: err.message }); return null; });
     logger.info('automated Polymarket entry filled', { account: sess.account_id, filled_usd: filledUsd, fee });
-    return finish('filled', { order_id: answer.orderID, filled_usd: filledUsd, fee_usd: fee, paid_from: paidFrom });
+    return finish('filled', paidFrom ? { order_id: answer.orderID, filled_usd: filledUsd, fee_usd: fee, paid_from: paidFrom }
+      : { order_id: answer.orderID, filled_usd: filledUsd, error: 'The automation fee couldn\'t be charged; nothing was taken for it.' });
   } catch (err) {
+    if (sent) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
     return finish('failed', { error: err.message });
   }
 }
@@ -310,6 +418,7 @@ async function queueForecast(forecast, plan) {
 /** The trade service's side: places each queued plan once (claimed first, so two passes never place it twice). */
 async function placePending() {
   if (whyOff()) return 0;
+  await reconcile().catch(err => logger.warn('Polymarket reconcile failed', { error: err.message }));
   const { rows } = await db.query(`UPDATE ai_forecasts SET auto_done_at = now()
     WHERE id IN (SELECT id FROM ai_forecasts WHERE auto_plan IS NOT NULL AND auto_done_at IS NULL ORDER BY created_at LIMIT 5)
     RETURNING *, created_at > now() - interval '1 hour' AS fresh`);
@@ -338,5 +447,5 @@ function publicConfig() { return { enabled: !whyOff(), session_signer: env.polym
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

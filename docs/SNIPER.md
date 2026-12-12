@@ -166,19 +166,28 @@ budget, within its limits, in pools they set up. The most you can lose is still 
 pump.fun and PumpSwap). Jupiter's keyless plan allows about one quote a second; many copy budgets on one signal may
 need a Jupiter key (`JUPITER_API_KEY`, free), on both services.
 
-### On Ethereum, Arbitrum, Base and BNB Chain (built 3 December 2026)
+### On Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (built 3 December 2026; Robinhood Chain 6 December)
 
 A **copy budget in DEX pools** (`src/trade/dexBudgets.js`, the Launches page's "Automatic copies on any DEX" card) copies
 a followed EVM wallet's buys in ordinary DEX pools, through RektBull's DEX Budgets contract (docs/BUDGET_ORDERS.md, "DEX
-pools"). It is in the wrapped native coin, USDC or USDT, and there is one per chain and quote asset.
+pools"). It is in the wrapped native coin, USDC or USDT (USDG on Robinhood Chain), and there is one per chain and quote
+asset.
 
 1. **The signal.** The Wallet Tracker sees the buy (`onFollowedBuy`). Its receipt gives the pools the wallet's
    transaction swapped in: each log's emitter, and the pool ids Uniswap v4's PoolManager named. The tracker's reading
    of its price gives what the wallet paid for one coin.
 2. **The pool** (`routeFor`). These are the routes the contract can trade for the coin and the budget's quote asset:
    every venue, fee tier and tick spacing, asked of the contract's own `poolOf`, which reads the venues' factories.
-   It picks the pool the wallet itself swapped in. If the wallet bought elsewhere (another quote asset, another venue),
+   It picks the pool the wallet itself swapped in. A Uniswap v4 pool with no hook but an unusual fee and tick spacing
+   (common on Robinhood Chain) is found from the wallet's own swap: its Swap event names the pool id and the fee, and
+   the tick spacing is the one whose pool key hashes to that id exactly (`v4RouteOf`); the contract's `poolOf` must
+   then find it. If the wallet bought elsewhere (another quote asset, another venue),
    it picks the pool holding the most of the quote asset; that excludes v4 pools, which share one PoolManager.
+   **If no venue the contract has holds a pool of the coin** with the budget's quote asset, it goes **through 0x**
+   (docs/BUDGET_ORDERS.md, "Through 0x"; only with `ZEROEX_API_KEY` set): one 0x quote for exactly what the contract
+   trades, the contract as taker and the coins to the user's hold, read back before it's used. There the checks service
+   checks the pool depth and price impact (from DexScreener), not the contract, and the slippage is half the budget's
+   price impact. A coin 0x reports a transfer tax on isn't bought this way.
 3. **The checks.** First the coin's checks (the token check, the bundle and insider check). Then the checks service
    checks again on its own and signs this budget, coin, route and side (`checks.evm`).
 4. **The price.** The contract simulates the buy with that signature. It returns the coins it would deliver after its

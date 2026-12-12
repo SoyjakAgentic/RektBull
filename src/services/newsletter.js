@@ -125,7 +125,7 @@ ${mdToHtml(body)}
 ${ads.bottom.map(adHtml).join('\n')}
 <p style="margin:20px 0"><a href="${esc(page)}" style="background:#2346d6;color:#fff;padding:10px 16px;border-radius:999px;text-decoration:none">Read it with every fact and its source</a></p>
 <hr style="border:0;border-top:1px solid #dde1e7">
-<p style="color:#5d6673;font-size:12px">${esc(footer).replace('\n', '<br>')}<br><a href="${esc(unsub)}">Unsubscribe</a> (one click; your address is deleted)</p>
+<p style="color:#5d6673;font-size:12px">${esc(footer).replace(/\n/g, '<br>')}<br><a href="${esc(unsub)}">Unsubscribe</a> (one click; your address is deleted)</p>
 </div>`,
     unsubscribeUrl: unsub,
   };

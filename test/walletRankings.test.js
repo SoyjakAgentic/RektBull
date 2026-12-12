@@ -215,7 +215,9 @@ test('the day sums are written each minute and the ranking applies the rules', {
   await require('../src/config/migrate').migrate();
   require('../src/providers/prices').usdPrice = async () => 150;
   t.after(async () => { await db.getPool().end(); });
-  const now = Math.floor(Date.now() / 1000);
+  let now = Math.floor(Date.now() / 1000);
+  // The trades below run to now + 300 s; keep them inside one UTC day, or near midnight they split across two day rows.
+  if (now % 86400 > 86400 - 600) now -= 600;
   const wallets = {
     good: 'Good1111111111111111111111111111111111111111', few: 'Few11111111111111111111111111111111111111111', bot: 'Bot11111111111111111111111111111111111111111',
     sniper: 'Snipe111111111111111111111111111111111111111', loser: 'Lose1111111111111111111111111111111111111111', fast: 'Fast1111111111111111111111111111111111111111',

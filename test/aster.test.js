@@ -111,6 +111,8 @@ test('the relay: what it refuses, whatever is signed', async () => {
   await refuses('order', `${good}&recvWindow=5000`, /ends with asterChain, user, signer, nonce, signature/);
   await refuses('order', good.replace('symbol=BTCUSDT', 'symbol=BTCUSDT&symbol=ETHUSDT'), /appears twice/);
   await refuses('order', good.replace('quantity=1', 'quantity=1%20'), /characters RektBull doesn't relay/);
+  // A name every object has: once ignored by the shape check, so it reached Aster unchecked.
+  await refuses('order', good.replace('symbol=BTCUSDT', 'symbol=BTCUSDT&__proto__=1'), /__proto__: RektBull doesn't relay that/);
 });
 
 test('sending on: a user request in the body, a trading key\'s in the query string, signature last', async () => {

@@ -5,6 +5,8 @@
  *   trade  - the trade service: confirms trades, runs exits, and sends
  *            automatic trades; the only role allowed to sign with RektBull's KMS key
  *   checks - the checks service: checks and signs DEX budget trades with its own key (src/checks/)
+ *   signer - the signing service: the only role allowed to sign with a Hyperliquid agent key, and only what passes the
+ *            user's signed terms and the market rules (src/signer/)
  *   all    - all of them (local development)
  */
 const env = require('./config/env');
@@ -17,10 +19,12 @@ const tradePositions = require('./trade/positions');
 const jobs = require('./admin/jobs');
 
 async function main() {
-  if (env.databaseUrl) await migrate();
-  else logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
-
   const role = env.serviceRole;
+  // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema:
+  // it never changes the main schema.
+  if (env.databaseUrl && role !== 'signer') await migrate();
+  else if (!env.databaseUrl) logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
+
   if (role === 'web' || role === 'all') {
     createApp().listen(env.port, () => logger.info(`RektBull API listening on ${env.port}`));
   }
@@ -49,6 +53,7 @@ async function main() {
     job('dex_rankings', 60 * 1000, () => require('./services/dexRankings').tick()); // wallets ranked in the busiest DEX pools (GeckoTerminal; on unless switched off)
     job('polymarket_rankings', 30 * 60 * 1000, () => require('./polymarket/rankings').tick()); // RektBull's boards of Polymarket traders, every 6 hours
     job('polymarket_auto', 15 * 60 * 1000, () => require('./polymarket/auto').tick()); // ends automated-trading keys past their stop date
+    job('kms_audit', 60 * 60 * 1000, () => require('./hyperliquid/agentKeyAudit').tick()); // yesterday's Hyperliquid agent key signatures against KMS's audit log, once a day
     // DAO votes opening or closing for watched wallets (Safety Pro), hourly.
     job('governance_alerts', 60 * 60 * 1000, () => require('./services/governance').alertTick());
     // Research: last week's digest, made once on Monday from 06:00 UTC (checked hourly); the newsletter after it.
@@ -65,7 +70,9 @@ async function main() {
     job('agents_fast', 60 * 1000, () => require('./services/myAgents').tick({ fast: true })); // Perps Guard: every 5 minutes per account, 20 accounts a minute
     // Channel Poster: new drafts for project channels, sent to their admins to approve, every 30 minutes.
     job('channel_poster', 30 * 60 * 1000, () => require('./services/channelPoster').tick());
-    // The wallet tracker: followed wallets' trades, read from each chain every 5 seconds.
+    // The wallet tracker: followed wallets' trades. Pushed over WebSocket where RPC_WS_<CHAIN> is set (services/walletStream.js),
+    // with the chain read every minute as a backstop; read from each other chain every 5 seconds.
+    require('./services/walletStream').start();
     job('wallet_tracker', 5 * 1000, () => require('./services/walletTracker').tick());
     // Alerts out to Telegram, email and browser push, every 5 seconds (a followed wallet's trade is only a signal while it's fresh).
     job('alerts', 5 * 1000, () => require('./alerts/dispatch').tick());
@@ -73,6 +80,8 @@ async function main() {
     job('crosschain', 30 * 1000, () => require('./trade/crosschain').refreshOpen());
     // CoW Swap orders waiting for a solver: their status from CoW's order book, every 15 seconds (a fill counts the fee).
     job('cow', 15 * 1000, () => require('./trade/cow').refreshOpen());
+    // GMX traders followed: their positions from GMX's Reader (one onchain read per 25), opens and closes as alerts (gmx/copy.js).
+    job('gmx_copy', 5 * 1000, () => require('./gmx/copy').tick());
     job('background_runs', 5 * 1000, () => require('./payments/backgroundRuns').tick()); // paid runs that take minutes (the contract audit)
     logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
   }
@@ -88,7 +97,7 @@ async function main() {
       await require('./trade/autonomous').tick(); // send and confirm automatic trades
       await require('./yield/auto').tick(); // automatic yield rebalancing (does nothing unless YIELD_AUTO_ENABLED)
       await require('./hyperliquid/copy').tick(); // copy trading: read followed traders, queue their copies (does nothing unless HL_COPY_ENABLED)
-      await require('./hyperliquid/auto').tick(); // automatic perps orders (does nothing unless HL_AUTO_ENABLED)
+      await require('./hyperliquid/auto').tick(); // automatic perps orders (sends nothing unless HL_AUTO_ENABLED; retires ended grants' keys either way)
       await require('./aster/auto').tick(); // automatic Aster orders, copies included (does nothing unless ASTER_AUTO_ENABLED)
       await require('./polymarket/auto').placePending(); // the AI's automatic Polymarket entries the worker planned (only this service holds the key)
       await require('./polymarket/copy').tick(); // Polymarket traders followed: their trades, alerts and automatic copies (off until POLYMARKET_COPY_ENABLED)
@@ -107,6 +116,16 @@ async function main() {
   if (role === 'checks') {
     // The checks service: the second key on DEX budget trades (src/checks/). Its own small app, its own service account.
     require('./routes/checks').app().listen(env.port, () => logger.info(`checks service listening on ${env.port}`));
+  }
+  if (role === 'signer' || role === 'all') {
+    // Its own records, under its own database role (SIGNER_DATABASE_URL): applied before it answers anyone.
+    await require('./signer/ledger').migrate().catch(err => {
+      if (role === 'signer') throw err;
+      logger.warn('signing service records not set up: automatic Hyperliquid trading signs nothing until they are', { error: err.message });
+    });
+  }
+  if (role === 'signer') {
+    require('./routes/signer').app().listen(env.port, () => logger.info(`signing service listening on ${env.port}`));
   }
   if (role === 'worker' || role === 'trade') {
     // Cloud Run needs something listening on PORT even for a background service.

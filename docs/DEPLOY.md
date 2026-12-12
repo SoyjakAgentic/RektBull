@@ -28,7 +28,10 @@ Migrations run on start.
    `PUBLIC_URL`, `SIWE_*`, …) as environment variables on the services, set
    once with `gcloud run services update --update-env-vars`. Deploys keep them:
    `cloudbuild.yaml` only updates `SERVICE_ROLE`. `RPC_URLS_*` hold API keys
-   in their URLs, so restrict those keys in the provider's dashboard.
+   in their URLs, so restrict those keys in the provider's dashboard. The
+   WebSocket URLs (`RPC_WS_<CHAIN>` for the Wallet Tracker, on the worker;
+   `MEME_STREAM_WS_*` for the order triggers, on the trade service) carry the
+   same keys: put them in the environment's secret settings.
 6. A Cloud Build trigger on pushes to `main`.
 
 ## Privacy page
@@ -165,9 +168,114 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (digest and purpose), so any KMS signature without a matching row is an alarm.
 - Emergency stop: remove `rektbull-trade`'s binding on `session-key`. Automatic
   trading stops at once; no user funds are at risk either way.
-- The same for each venue key: `hl-agent` (Hyperliquid), `polymarket-session` (Polymarket) and **`aster-agent`**
+- The same for each venue key: `polymarket-session` (Polymarket) and **`aster-agent`**
   (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
-  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`.
+  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`. Hyperliquid's agent
+  keys are one per grant, on their own key ring: next section.
+
+## Hyperliquid agent keys (one per grant)
+
+Hyperliquid trades an agent's orders on the one account that approved it, so the trade service makes a key for each
+grant on its own ring (docs/HYPERLIQUID.md, "The agent keys"). It gets a custom role on **that ring only**: create keys,
+read them, and disable them. It can't sign with them: only the signing service can (below). Never destroy, never
+import, and no one but the owner can change who may (`setIamPolicy`, which `roles/cloudkms.admin` would include).
+
+```bash
+gcloud kms keyrings create hl-agents --location=us-central1
+gcloud iam roles create rektbullHlAgentKeys --project=$PROJECT_ID --title="RektBull HL agent keys (make, read, disable)" \
+  --permissions=cloudkms.cryptoKeys.create,cloudkms.cryptoKeys.get,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey,cloudkms.cryptoKeyVersions.update
+gcloud kms keyrings add-iam-policy-binding hl-agents --location=us-central1 \
+  --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
+  --role=projects/$PROJECT_ID/roles/rektbullHlAgentKeys
+# Upgrading a role made before the signing service: take signing away from the trade service.
+gcloud iam roles update rektbullHlAgentKeys --project=$PROJECT_ID \
+  --permissions=cloudkms.cryptoKeys.create,cloudkms.cryptoKeys.get,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey,cloudkms.cryptoKeyVersions.update
+# The worker reads KMS's audit logs for the daily check, and has no KMS role.
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member=serviceAccount:rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com --role=roles/logging.privateLogViewer
+# Org policies on the project: HSM keys only, destroy only what's disabled, and at least 30 days before it happens.
+gcloud resource-manager org-policies allow cloudkms.allowedProtectionLevels HSM --project=$PROJECT_ID
+gcloud resource-manager org-policies enable-enforce cloudkms.disableBeforeDestroy --project=$PROJECT_ID
+gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDuration in:30d --project=$PROJECT_ID
+```
+
+- **No one gets `cloudkms.importJobs.create`** (nor `roles/cloudkms.admin` or `roles/cloudkms.importer`) on this
+  project: that is what keeps keys from being imported, since Google has no org policy that blocks import itself. The
+  trade service also refuses a version KMS shows as imported, and the daily check alerts on any import on the ring.
+- **Destroying is the owner's alone** (`cloudkms.cryptoKeyVersions.destroy`, on the owner's own account, never a
+  service account): `node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents --yes`
+  weekly, with the owner's own credentials, schedules destruction of the disabled keys. Google says only that
+  destroyed versions aren't billed, so count each as about $2.50 a month until it's destroyed, 30 days after that.
+- Turn on **Data Access audit logs** for Cloud KMS (above). The worker checks each UTC day against `key_signatures`
+  and alerts the owners (`kms_audit_runs`).
+- Set `KMS_HL_AGENT_KEY_RING=projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents` on the signing service,
+  the trade service, the API and the worker. `cloudkms.cryptoKeyVersions.update` also lets the trade service re-enable a disabled key: it
+  never does, and the daily check would see what such a key signed.
+- Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring. Every agent key stops signing at once;
+  an agent key can only ever trade the account that approved it, never withdraw or transfer.
+- **Don't roll the trade service back past per-grant keys** (migration 079). An older build signs with the shared
+  agent, and grants approved for per-grant keys aren't its: their orders would be refused or end the grant. If a
+  rollback can't wait, set the emergency stop above first (and `HL_AUTO_ENABLED=false`), so nothing is signed while
+  the two builds overlap. No funds are at risk either way: an agent key can only trade.
+
+## The signing service (Hyperliquid automatic trading)
+
+The only service that can sign with a Hyperliquid agent key, and only what the user's signed terms and the market rules
+allow (docs/HYPERLIQUID.md, "The signing service"). It runs as `rektbull-signer`, its own Cloud Run service with its own
+service account and its own database role, deployed with the trade service (`_DEPLOY_TRADE=true`).
+
+```bash
+gcloud iam service-accounts create rektbull-signer
+# Sign with, and read, the agent keys on the ring: nothing else (no create, no disable, no setIamPolicy).
+gcloud iam roles create rektbullHlAgentSigner --project=$PROJECT_ID --title="RektBull HL agent keys (sign)" \
+  --permissions=cloudkms.cryptoKeyVersions.useToSign,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey
+gcloud kms keyrings add-iam-policy-binding hl-agents --location=us-central1 \
+  --member=serviceAccount:rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com \
+  --role=projects/$PROJECT_ID/roles/rektbullHlAgentSigner
+# The trade service calls it to sign; the API, only to hand over terms a user just signed (the service checks which).
+for sa in rektbull-trade rektbull-api; do
+  gcloud run services add-iam-policy-binding rektbull-signer --region=us-central1 \
+    --member=serviceAccount:$sa@$PROJECT_ID.iam.gserviceaccount.com --role=roles/run.invoker
+done
+```
+
+**Its database role.** Its records (the terms each user signed, the opens it signed for the 24-hour limit, every
+signature) live in the schema `signer`, owned by its own role, so the trade service's database role can neither read
+nor change them. Make the role as the database's owner account, then store its URL as a secret:
+
+```sql
+CREATE ROLE rektbull_signer LOGIN PASSWORD '…';            -- a long random password, kept only in Secret Manager
+CREATE SCHEMA signer AUTHORIZATION rektbull_signer;         -- its migrations (migrations-signer/) run as it
+GRANT USAGE ON SCHEMA public TO rektbull_signer;
+GRANT INSERT ON key_signatures TO rektbull_signer;          -- the signature log the daily KMS check reads
+GRANT USAGE ON SEQUENCE key_signatures_id_seq TO rektbull_signer;
+GRANT SELECT, INSERT, UPDATE ON provider_usage TO rektbull_signer; -- its count of Hyperliquid, Coinbase and Kraken calls
+```
+
+```bash
+printf 'postgres://rektbull_signer:…@/rektbull?host=/cloudsql/…' | gcloud secrets create rektbull-signer-database-url --data-file=-
+gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
+  --member=serviceAccount:rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+```
+
+- The app's own database user (`DATABASE_URL`, used by the API, the worker and the trade service) must not be able to
+  take the signer's role: it must not own the `signer` schema, be a superuser, or hold `CREATEROLE` (before
+  PostgreSQL 16, `CREATEROLE` can grant itself any role). Check: `\du` lists `rektbull_signer` as a member of nothing,
+  and the app's user without `Create role`.
+- The signing service gets `DATABASE_URL` and `SIGNER_DATABASE_URL`, both from `rektbull-signer-database-url`. It never
+  runs the main schema's migrations.
+- On `rektbull-signer`: `KMS_HL_AGENT_KEY_RING`, `HL_ENABLED`, `HL_NETWORK`, `HL_HIP3_DEXES`, `HL_AUTO_HIP3_DEXES`, and the
+  market rules' settings (`HL_AUTO_*`, the same values as the trade service's: the signing service's are the ones that
+  count), `SIGNER_CALLERS=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com` (the only account it signs for) and
+  `SIGNER_TERMS_CALLERS=rektbull-api@$PROJECT_ID.iam.gserviceaccount.com` (it may only hand over terms). While
+  `SIGNER_CALLERS` is empty it answers no one.
+- On `rektbull-trade` and `rektbull-api`: `SIGNER_SERVICE_URL` (the signing service's URL). Until it's set, nothing
+  automatic is signed, and new terms wait (the page asks the user to sign them again).
+- If automatic trading was already on before the signing service: its 24-hour ledger starts empty, so it doesn't
+  count opens made before it. Keep automatic opens stopped (the admin panel's stop for `auto_trading`) for 24 hours
+  after the switch, so every account's first day under it is a clear one. Closes keep working meanwhile.
+- Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring (above), or the trade service's
+  `run.invoker` binding on `rektbull-signer`.
 
 ## The checks service and its keys
 

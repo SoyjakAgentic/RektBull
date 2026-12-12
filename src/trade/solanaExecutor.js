@@ -22,6 +22,8 @@ const crypto = require('crypto');
 const env = require('../config/env');
 const db = require('../config/db');
 const { encode: b58encode, decode: b58decode } = require('../lib/base58');
+const { crc32c } = require('../lib/crc32c');
+const { checkedPem, checkedSignature } = require('./kmsSigner'); // the same KMS integrity checks as the EVM keys
 
 const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -45,17 +47,16 @@ function fromSeed(seed) {
 async function fromKms(keyVersion, client = new (require('@google-cloud/kms').KeyManagementServiceClient)()) {
   const [pub] = await client.getPublicKey({ name: keyVersion });
   if (pub.algorithm && pub.algorithm !== 'EC_SIGN_ED25519') throw new ExecutorRefused(`the KMS key is ${pub.algorithm}, not EC_SIGN_ED25519`);
-  const der = Buffer.from(String(pub.pem).replace(/-----[^-]+-----/g, '').replace(/\s+/g, ''), 'base64');
+  const der = Buffer.from(checkedPem(pub).replace(/-----[^-]+-----/g, '').replace(/\s+/g, ''), 'base64');
   if (der.length !== 44 || !der.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) throw new ExecutorRefused('the KMS key is not an Ed25519 public key');
   const raw = der.subarray(12);
   const key = publicKeyOf(raw);
   return {
     address: b58encode(raw),
     async sign(message) {
-      const [res] = await client.asymmetricSign({ name: keyVersion, data: Buffer.from(message) });
-      if (res.verifiedDataCrc32c === false) throw new Error('KMS did not receive the message intact');
-      if (res.name && res.name !== keyVersion) throw new Error('KMS signed with a different key version');
-      const sig = Buffer.from(res.signature);
+      const data = Buffer.from(message);
+      const [res] = await client.asymmetricSign({ name: keyVersion, data, dataCrc32c: { value: crc32c(data) } });
+      const sig = checkedSignature(res, keyVersion, 'data');
       // Checked here, before anything is sent: a wrong signature would only waste a send.
       if (sig.length !== 64 || !crypto.verify(null, Buffer.from(message), key, sig)) throw new Error('KMS returned a signature that doesn\'t verify for this key');
       return sig;

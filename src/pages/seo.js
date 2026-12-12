@@ -31,6 +31,7 @@ const PAGES = {
   '/points': ['RektBull Points: Rebates on Trading Fees | RektBull', 'Earn RektBull Points back on the trading fees you pay RektBull, and spend them on subscriptions. See your balance and history.'],
   '/predictions': ['Polymarket Predictions From Your Own Wallet | RektBull', 'Browse Polymarket prediction markets and trade them from your own wallet: order books, resolution sources and your positions. Your wallet signs every order.'],
   '/perps': ['Hyperliquid Perps From Your Own Account | RektBull', 'Trade Hyperliquid perpetuals from your own account: live markets, positions and liquidation prices. Trading keys can trade but never withdraw.'],
+  '/gmx': ['GMX Perps From Your Own Wallet | RektBull', 'Trade GMX v2 perpetuals on Arbitrum from your own wallet: live markets, open interest and room to open. Your wallet sends each order to GMX\'s contracts.'],
   '/aster': ['Aster Perps From Your Own Account | RektBull', 'Trade Aster perpetuals from your own Aster account: live markets, mark prices and funding. A trading key you approve can trade but never withdraw.'],
   '/developers': ['Crypto Safety API and MCP Server for Agents | RektBull', 'Give your app or AI agent RektBull\'s checks: a remote MCP server, a REST API with every fact sourced, and pay-per-call with x402 in USDC.'],
   '/about': ['About RektBull: How the Checks Work and Our Sources', 'Who runs RektBull, how each check works, every data source it uses, how the weekly digest is written and reviewed, and what RektBull never does.'],
@@ -42,10 +43,10 @@ const PAGES = {
 const NAMES = {
   '/': 'Home', '/safety': 'Safety', '/extension': 'Extension', '/discover': 'Discover', '/agents': 'AI agents', '/markets': 'Markets',
   '/opportunities': 'Opportunities', '/portfolio': 'Portfolio', '/research': 'Research', '/find': 'Find money', '/governance': 'Governance',
-  '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy', '/terms': 'Terms of use',
+  '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/gmx': 'GMX', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/developers': 'Developers', '/about': 'About', '/privacy': 'Privacy', '/terms': 'Terms of use',
 };
 /** Pages that sit under another in the menu, for breadcrumbs. */
-const PARENT = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/predictions': '/trade' };
+const PARENT = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
 
 // Pages that are served but not listed or indexed.
 const UNLISTED = {
@@ -127,6 +128,11 @@ const FAQ = {
     ['Can RektBull move my money?', 'No. Your wallet signs each trade, or gives a limited permission written onchain: a most-per-trade and most-per-day, for up to 30 days, that only lets trades go back into your own wallet. RektBull can never withdraw, and you can revoke the permission at any time.'],
     ['What is checked before a trade?', 'The token you\'re buying (sellability, taxes, owner powers, holders) and the trade against your limits, such as the most slippage you accept.'],
     ['What does a trade cost?', 'A fee that can never exceed 1% of the trade, a cap enforced by the Trade Router contract itself, plus the network\'s own fee.'],
+  ],
+  '/gmx': [
+    ['Can RektBull move my money on GMX?', 'No. RektBull prepares each order and your own wallet sends it to GMX\'s contracts on Arbitrum. Every order pays out only to your wallet, and the only approval asked is for exactly the USDC of the order you\'re placing, to GMX\'s Router.'],
+    ['What does RektBull charge on GMX?', 'GMX\'s UI fee: a share of the position size each order opens or closes (0.025% by default), fixed into the order when it\'s created and taken by GMX only when the order executes. Nothing is taken if it\'s cancelled. GMX\'s own fees and the network\'s are separate.'],
+    ['What is the execution fee?', 'A little ETH that pays GMX\'s keepers to fill the order. RektBull works it out from GMX\'s own settings with room for gas prices to move; GMX sends back what the keeper doesn\'t use.'],
   ],
   '/aster': [
     ['Can RektBull withdraw from my Aster account?', 'No. Orders are signed by a trading key (Aster calls it an agent or API wallet) that lives in your browser and that your own wallet approves for perps trading only, with withdrawals off. RektBull\'s relay carries no withdrawal or transfer. Deposits and withdrawals are made on Aster itself.'],
@@ -286,7 +292,7 @@ function llms(base, digests = []) {
     '- Data sources include GoPlus, Etherscan and Blockscout, DefiLlama, Merkl, Snapshot, GeckoTerminal, CoinGecko, Coinbase\'s x402 Bazaar and the chains themselves.',
     '',
     '## Checks and tools',
-    ...['/', '/safety', '/extension', '/portfolio', '/find', '/governance', '/trade', '/perps', '/aster', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
+    ...['/', '/safety', '/extension', '/portfolio', '/find', '/governance', '/trade', '/perps', '/aster', '/gmx', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
     '',
     '## Data and research',
     ...['/research', '/discover', '/markets', '/opportunities', '/agents'].map(line),

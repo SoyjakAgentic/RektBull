@@ -197,7 +197,72 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(sent.length, 3, 'only the unfilled one above was sent');
   });
 
+  await t.test('a \'delayed\' or lost answer is unknown and counted in full until read back; pauses and the dev key stop entries', async () => {
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+    const n = sent.length;
+    // 'delayed': it may still fill (audit B, finding 6).
+    const post = pm.http.post;
+    pm.http.post = async (url, body, opts) => { await post(url, body, opts); return { status: 200, data: { success: true, orderID: '0xd', status: 'delayed', makingAmount: '0' } }; };
+    const d = await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
+    assert.equal(d.status, 'unknown'); assert.ok(d.unknown_at); assert.equal(d.fee_usd, null);
+    assert.equal(await auto.usedToday(sess.id), 50, 'counted at its full amount');
+    // No answer at all, after it was sent.
+    pm.http.post = async (url, body, opts) => { await post(url, body, opts); throw new Error('socket hang up'); };
+    const lost = await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
+    assert.equal(lost.status, 'unknown'); assert.match(lost.error, /may have filled/);
+    assert.equal(Number(lost.amount_usd), 30, 'the $80 day less the $50 still unknown');
+    assert.equal(await auto.usedToday(sess.id), 80);
+    pm.http.post = post;
+    // An answer that can't be read keeps it unknown and counted, even an hour on: only "no such order" means never placed.
+    const get0 = pm.http.get;
+    for (const data of [{}, { error: 'busy' }, '<html>', { status: '' }, [], null, '', 'null']) {
+      pm.http.get = async (url, o) => (url.includes('/data/order/') ? { status: 200, data } : get0(url, o));
+      await db.query(`UPDATE polymarket_auto_orders SET unknown_at = now() - interval '2 hours' WHERE id = $1`, [d.id]);
+      await auto.reconcile();
+      assert.equal((await db.query('SELECT status FROM polymarket_auto_orders WHERE id = $1', [d.id])).rows[0].status, 'unknown', JSON.stringify(data));
+    }
+    pm.http.get = get0;
+    assert.equal(await auto.usedToday(sess.id), 80, 'still counted in full');
+    // A state Polymarket might add later, or an ended order that doesn't say what it filled, isn't taken as over.
+    assert.equal(auto.outcomeOf({ status: 'SOMETHING_NEW', size_matched: '0', price: '0.5' }), null);
+    assert.equal(auto.outcomeOf({ status: 'MATCHED', price: '0.5' }), null);
+    assert.equal(auto.outcomeOf({ status: 'MATCHED', size_matched: '10' }), null);
+    assert.deepEqual(auto.outcomeOf({ status: 'CANCELED', size_matched: '0' }), { shares: 0, usd: 0, status: 'CANCELED' });
+    // Read back by hash: the first matched 40 shares at 52¢; Polymarket never heard of the second, an hour on.
+    const get = pm.http.get;
+    pm.http.get = async (url, o) => (url.endsWith(`/data/order/${d.order_hash}`) ? { status: 200, data: { status: 'MATCHED', size_matched: '40', price: '0.52' } } : get(url, o));
+    await db.query(`UPDATE polymarket_auto_orders SET unknown_at = now() - interval '2 minutes' WHERE id = $1`, [d.id]);
+    await db.query(`UPDATE polymarket_auto_orders SET unknown_at = now() - interval '2 hours' WHERE id = $1`, [lost.id]);
+    await auto.reconcile();
+    pm.http.get = get;
+    const { rows } = await db.query('SELECT id, status, filled_usd, error FROM polymarket_auto_orders WHERE id IN ($1, $2)', [d.id, lost.id]);
+    const r1 = rows.find(r => r.id === d.id); const r2 = rows.find(r => r.id === lost.id);
+    assert.equal(r1.status, 'filled'); assert.equal(Number(r1.filled_usd), 20.8);
+    assert.equal(r2.status, 'failed'); assert.match(r2.error, /never placed/);
+    assert.equal(await auto.usedToday(sess.id), 20.8);
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+
+    // RektBull's pauses hold for the AI's entries too (audit B, finding 7).
+    const services = require('../src/admin/services');
+    await services.set('predictions', 'paused', { wallet: '0xadmin', reason: 'test' });
+    assert.equal(await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), null);
+    await services.set('predictions', 'on', { wallet: '0xadmin', reason: 'test' });
+
+    // A plaintext key is taken by the tests only: a deployed server refuses it, and nothing is sent.
+    const env = require('../src/config/env');
+    const was = { nodeEnv: env.nodeEnv, devPolymarketSessionKey: env.devPolymarketSessionKey };
+    Object.assign(env, { nodeEnv: 'development', devPolymarketSessionKey: sessionKey.privateKey });
+    auto.setSignerForTests(null);
+    const k = await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
+    Object.assign(env, was);
+    auto.setSignerForTests(sessionKey);
+    assert.equal(k.status, 'failed'); assert.match(k.error, /taken only by the tests/);
+    assert.equal(sent.length, n + 2, 'only the delayed and the lost ones were sent');
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+  });
+
   await t.test('stopping ends it at once and prepares the revocation for the user\'s key', async () => {
+    const sentBefore = sent.length;
     const out = await auto.stop(acct);
     assert.equal(out.stopped, true);
     assert.equal(prepared.at(-1).kind, 'session_revoke');
@@ -206,7 +271,7 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     const { rows: [fresh] } = await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [sess.id]);
     assert.equal(await auto.fromForecast(forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), 0);
     assert.equal(await auto.place(fresh, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), null);
-    assert.equal(sent.length, 3);
+    assert.equal(sent.length, sentBefore);
   });
 
   await t.test('the worker ends keys past the user\'s stop date', async () => {

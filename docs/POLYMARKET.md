@@ -166,7 +166,9 @@ on the server, and "Place automated Polymarket entries" in the admin panel.
 - **RektBull's key:** `KMS_POLYMARKET_SESSION_KEY_VERSION` (Cloud KMS),
   public address `POLYMARKET_SESSION_ADDRESS`. It derives its own CLOB API
   credentials (L1 ClobAuth), held in memory only. No user key or user
-  credential reaches the server.
+  credential reaches the server. Polymarket has no test network, so a
+  plaintext `DEV_POLYMARKET_SESSION_KEY` is taken only when `NODE_ENV=test`;
+  any other server refuses it and sends nothing.
 
 **What it places**, from the AI's researched forecasts (docs/AI_PROPOSALS.md), unless the user turned the AI's
 entries off (`ai_entries`, set when turning it on and changed any time on the page; a user can use the key for
@@ -186,8 +188,24 @@ copying only). Copies are described under "Copy trading" below.
   limit (the AI's entries and copied buys together); never under `auto_min_order_usd` ($25). One entry per forecast
   per user.
 - **Before each order:** the key is active, before the user's stop date and an
-  hour inside Polymarket's term, the user has AI credits for the fee, and the
-  user's last-seen country isn't on Polymarket's region list.
+  hour inside Polymarket's term, the user has AI credits for the fee, the
+  user's last-seen country isn't on Polymarket's region list, and neither the
+  Predictions pause nor the automatic-trading emergency stop is on.
+- **The 24-hour limit holds under concurrency.** The AI's entries and copied buys
+  for one key check the limit and write the order under the same lock (advisory
+  lock 727047), so two buys can't both pass it.
+- **An answer that isn't final is "unknown".** Polymarket's `matched` and
+  `unmatched` are final; `delayed` (a market's matching delay) and `live` aren't,
+  and no answer at all after the order was sent isn't either (nor is an answer whose result couldn't be recorded).
+  Such an order is
+  `unknown` and counts at its full amount. A minute later the trade service reads
+  it from Polymarket by its hash (GET `/data/order/{hash}`, signed with the key's
+  own credentials): it becomes `filled` with what matched, or `unfilled`, or
+  `failed` if Polymarket still has no record of it an hour on. Only a 404 (Polymarket's
+  documented "order not found") means no record; an answer that can't be read, or a
+  state it doesn't list as over, leaves the order `unknown` and counted. A
+  buy's filled amount is counted at its limit price, never less than it paid. The automation
+  fee isn't charged on an entry that filled after a delay.
 
 **Region blocks.** These orders are sent from RektBull's servers, so
 Polymarket's own IP check sees RektBull, not the user. RektBull therefore
@@ -255,11 +273,22 @@ never waits.
   per-order limit and what's left of its 24-hour limit (shared with the AI's entries), at least $5, at no more than
   the trader's price plus the user's limit. Not chased: if the book has moved past it, nothing is sent. Not in a
   market closing within the user's minimum hours.
+- **Not in a thin market.** A copy is priced from the trader's own fill, so in a thin market a trader could rest
+  orders far from fair value and trade with themselves to set it. A copy (buy or sale) is sent only where the best
+  bid and ask are at most `POLYMARKET_COPY_MAX_SPREAD_CENTS` (5¢) apart and the market's liquidity is at least
+  `POLYMARKET_COPY_MIN_LIQUIDITY_USD` ($5,000), and fills at most `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` (5%) past the
+  best price. Otherwise it's refused with the reason, and nothing is sent.
+- **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
+  it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
   in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
   what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
-  user holds, and the money stays in their Polymarket wallet.
+  user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
+  in full until it's read back (one left `sending` when the service stopped mid-send is read back too, ten minutes
+  on: as never sent if it was never signed), so the next sale is never sized against shares it may already have sold. If a copied
+  buy is still being read back when the trader sells (and copying holds nothing confirmed), nothing is sold and the
+  page says so, for the user to sell by hand; the sale isn't tried again once the buy is read back.
 - **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a
   buy, the region check (as for the AI's entries) and no pause. A sale is never stopped by a pause or the region.
 - **Not copied:** a trade read more than `POLYMARKET_COPY_MAX_AGE_S` (5 minutes) after it happened, or made before
@@ -331,6 +360,7 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 | `POLYMARKET_SESSION_ADDRESS`, `KMS_POLYMARKET_SESSION_KEY_VERSION` | RektBull's Session Key: its public address, and its KMS key (trade service only) |
 | `POLYMARKET_COPY_ENABLED` | Following traders, their alerts and one-tap copies; automatic copies also need automatic trading |
 | `POLYMARKET_COPY_POLL_MS`, `POLYMARKET_COPY_MAX_LEADERS`, `POLYMARKET_COPY_MAX_AGE_S` | How often each trader is read (15,000), how many at most (200), and how late a trade may be read and still be copied automatically (300 seconds) |
+| `POLYMARKET_COPY_MAX_SPREAD_CENTS`, `POLYMARKET_COPY_MIN_LIQUIDITY_USD`, `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` | Automatic copies only where the best bid and ask are at most this far apart (5¢) and the market has at least this liquidity ($5,000), filling at most this far past the best price (5%) |
 
 ## Tests
 
@@ -339,7 +369,11 @@ latest refresh. Public facts about public traders, not about RektBull's users.
   can't be read left out, the boards replaced, the route).
 - `test/polymarketCopy.test.js`: following, reading a trader's trades into signals, one-tap copies with their
   price bounds, automatic copies (buys within the limits and the price limit, sales of only what copying bought, in
-  proportion), the fee code, and the AI's entries planned by the worker and placed by the trade service.
+  proportion), the fee code, and the AI's entries planned by the worker and placed by the trade service; a thin book
+  or wide spread refused; a `delayed` answer counted in full, read back by its hash, or failed when never placed.
+- `test/polymarketAuto.test.js`: the disclosures, turning it on and off, the AI's entries within the limits, the fee
+  on fills only, region blocks, stopping; a `delayed` or lost answer counted in full and reconciled; the Predictions
+  pause; and the plaintext key refused outside the tests.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.

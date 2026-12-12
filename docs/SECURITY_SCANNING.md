@@ -12,7 +12,7 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 |---|---|---|---|
 | `semgrep` | Semgrep 1.185.0 (open-source, runs without an account; no code leaves the CI machine) | Semgrep's public rule sets for JavaScript, Node, Express, Python, Rust, Solidity, Dockerfiles, GitHub Actions and secrets (warnings and errors); RektBull's own rules (below) | `.semgrep/triage.json` |
 | `secrets` | gitleaks 8.30.1 | Keys, tokens and passwords anywhere in the git history | `.gitleaks.toml` (public addresses, made-up test values) |
-| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml`; each entry expires and is looked at again |
+| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml` in the lockfile's own directory (`contracts/`, `snap/`, `solana/`), which covers only that directory's lockfiles; each entry expires and is looked at again |
 | `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
 
@@ -43,7 +43,7 @@ findings it would have made are simply missing.
 ```sh
 pip install semgrep==1.185.0 && node scripts/semgrep.mjs
 go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks git --redact --config .gitleaks.toml .
-go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r --config osv-scanner.toml .
+go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r .
 ```
 
 ## When a scanner fails
@@ -52,7 +52,8 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
 2. A vulnerable dependency: update it, or add an npm `overrides` entry for the fixed release, if that release is at
    least two weeks old. Run the tests; for `snap/`, also check that `snap.manifest.json` still matches its bundle.
 3. Only if it can't reach users, or it's a false alarm, add it to that scanner's exceptions file with the reason.
-   Never to get CI green without reading it.
+   Never to get CI green without reading it. A dependency's goes in the `osv-scanner.toml` next to the lockfile it was
+   found in: the same package in another directory is a separate review.
 4. CodeQL alerts are reviewed in the Security tab; dismiss one there only with a reason.
 
 ## The first run (3 December 2026)
@@ -81,14 +82,82 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
     not others, so a triage entry for it couldn't stay accurate.
   - RektBull's own rules found nothing else: no SQL text, file path or redirect built from a request, and Claude and KMS
     only where they belong.
+- **CodeQL** (26 alerts, reviewed 4 December 2026 against the same CodeQL 2.27.4 and `security-extended` run locally):
+  - **Fixed:**
+    - The Aster relay read a signed request into a plain object, so a parameter named `__proto__` was invisible to
+      its shape check and reached Aster unchecked. Parameters now go into an object with no prototype, and such a name
+      is refused like any other unknown parameter (`test/aster.test.js`).
+    - The extension page installed whatever Snap `?snap=` named, then handed it a link token: a link could make it
+      install someone else's Snap. Only `local:` Snaps served on this computer are taken now (for development).
+    - The test workflow's token was write-capable; it's read-only now (8 alerts, one per job).
+    - Smaller: the admin panel's tab picked from its own list of names and the token page's chains checked as own
+      names (`#constructor` threw), the token links' parts URL-encoded, every line break in the newsletter footer, the look-alike-address
+      test's regex written plainly, and four test-only matches made exact.
+  - **False alarms, dismissed in the Security tab with these reasons:**
+    - `js/insufficient-password-hash` (src/polymarket/auto.js): HMAC request signing that Polymarket's API specifies;
+      the secret is an API key, not a password.
+    - `js/client-side-request-forgery` (public/common.js): same-site `/v1/...` paths, whose parts are checked against
+      fixed lists or a strict pattern first.
+    - `js/file-access-to-http` (src/providers/polymarket.js): the "file data" is test fixtures that the tests feed to a
+      stub of the HTTP client.
+    - `js/incomplete-multi-character-sanitization` (src/pages/seo.js): plain text of RektBull's own FAQ, written into
+      JSON-LD where `<` is escaped.
+    - `js/bad-tag-filter` and `js/incomplete-multi-character-sanitization` (test/agentPages.test.js): a test's helper
+      reading RektBull's own pages.
+    - `js/remote-property-injection` (src/aster/relay.js): after the fix above, the parameters go into an object with
+      no prototype, and every name is checked against the action's own list before anything is relayed.
+  - **Accepted by the owner (4 December 2026), dismissed in the Security tab as "Won't fix":**
+    `js/clear-text-storage-of-sensitive-data` (public/predictions.js). The Polymarket trading page keeps the user's
+    own Polymarket API credentials in the browser tab's `sessionStorage`, so the wallet signs for them once per tab
+    instead of on every page load. The reasons:
+    - They're derived in the browser from the user's own wallet signature and sent only to Polymarket's order book;
+      RektBull's server never receives them.
+    - They can cancel the user's orders and read their account, but can't place an order (each one needs the wallet's
+      own signature) or move money.
+    - They stay in that tab and go when it closes (a browser restoring a session may bring them back), and a refused
+      request (401) clears them.
+    - A script running on the page could take them from memory just the same while the tab is open, so keeping them
+      in memory only would cost a signature per page load without closing that route; the page's script policy is
+      what guards against it.
+
+## Since the first run
+
+- **5 December 2026:** two advisories published on 4 December, both in `snap/`'s test tools (Jest), accepted with
+  reasons in `snap/osv-scanner.toml`:
+  - a third `cross-spawn` advisory (Windows only), fixed in 7.1.1, which Dependabot's 7.1.2 includes: until 13
+    December, like the other two;
+  - `glob` 7.2.3 dropping an absolute ignore pattern under a path with braces: fixed only in glob 14.0.6, which no Jest
+    release uses (Jest 29 needs glob 7, Jest 30 glob 10), so it's looked at again by 1 March 2027.
+- **5 December 2026:** the exceptions were split by directory (from CodeRabbit's review of #162). One
+  `osv-scanner.toml` passed with `--config` applied every exception to every lockfile, so a package reviewed in
+  `snap/`'s test tools would also have been ignored in the app's own lockfile. Now `contracts/`, `snap/` and `solana/`
+  each have their own file, OSV-Scanner applies each only to the lockfiles in its directory (it doesn't look in parent
+  directories), and the root and `analyzer/` have none.
 
 ## Not run here, for the owner to decide
 
 These need a GitHub App installed by an owner of the repository's organisation:
 - **Socket** (free for this): flags malicious or hijacked packages (install scripts, typosquats, new maintainers) in
   each pull request that changes dependencies. Recommended; nothing above checks for that.
-- **An AI pull-request reviewer** (one of CodeRabbit, Greptile or Qodo), as a trial: it reads each pull request for
-  logic mistakes. It sends the diff to that company; the repository is public.
+- **An AI pull-request reviewer: CodeRabbit** (chosen 4 December 2026; free for public repositories), as a trial. It
+  reads each pull request for logic mistakes, with CLAUDE.md as its rules and `.coderabbit.yaml` for what to check in
+  each part of the code. It sends the diff to CodeRabbit; the repository is public. Install its GitHub App
+  (github.com/apps/coderabbitai) on the organisation, for this repository only. It reviews each pull request into
+  `main` on its own when it's opened, and again after every push (it did on the first one, #155, with the repository
+  at 0 stars). By default it would stop after five reviewed commits; `.coderabbit.yaml` turns that pause off
+  (`auto_pause_after_reviewed_commits: 0`), as the late fixes on a long pull request are the ones most worth a second
+  look. A draft is reviewed once it's marked ready for review; a pull request into any other branch is reviewed
+  only when someone comments `@coderabbitai review` (CodeRabbit's defaults, which `.coderabbit.yaml` keeps: drafts
+  aren't ready, and pull requests here go into `main`). The same comment asks for another review at any time. When
+  its review allowance runs out, a push isn't reviewed: CodeRabbit then posts a rate-limit comment and a passing check
+  titled "Review rate limited" (passing by design); `@coderabbitai rate limit` says when to ask again. Its
+  semgrep, gitleaks and OSV copies are off (they run here with reviewed exceptions), Dependabot's pull requests are
+  skipped, and only the organisation's members can direct it in comments. Since 6 December 2026 it reports only bugs
+  and security problems (the owner's choice: doc wording, test polish, unlikely edge cases and design notes held pull
+  requests back): the `quiet` profile, instructions saying what counts, and its generated tests, title and description
+  checks, effort estimates and related-issue and label suggestions turned off. Its findings are checked against the
+  code like any reviewer's, and acted on only where the risk is real (money spent or lost, a wrong trade or exit,
+  security, data loss, or a bug that would happen in use); a security finding stays open until the owner decides.
 - **Snyk and Endor Labs:** not needed for now. They repeat OSV and Dependabot; Endor's reachability analysis would help
   only if dependency alerts become noisy.
 

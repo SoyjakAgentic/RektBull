@@ -85,11 +85,12 @@ async function copyClose(f, p) {
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
-    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = 'The trader closed; your copy hadn\\'t opened, so there was nothing to close.', closed_at = now() WHERE id = $1`, [t.id]);
+    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1`, [t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.']);
   }
   try {
+    // closeOf: the close is sized to what this copy filled, not the whole position (aster/auto.js, copiedSize).
     const intent = await auto.queue({ id: f.account_id, wallet: f.wallet }, { symbol: t.symbol, side: 'close' },
-      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they closed their ${p.side} in ${p.coin}`, followId: f.id });
+      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.aster_open_intent });
     await db.query(`UPDATE hl_copy_trades SET status = 'closed', aster_close_intent = $2, reason = 'Closed when the trader closed.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
@@ -104,7 +105,7 @@ async function closeAll(account, f) {
   const closes = [];
   for (const t of open) {
     try {
-      const intent = await auto.queue(account, { symbol: t.symbol, side: 'close' }, { source: 'user', reason: `You stopped copying ${short(f.leader)} and closed its copies`, followId: f.id });
+      const intent = await auto.queue(account, { symbol: t.symbol, side: 'close' }, { source: 'user', reason: `You stopped copying ${short(f.leader)} and closed its copies`, followId: f.id, closeOf: t.aster_open_intent });
       await db.query(`UPDATE hl_copy_trades SET status = 'closed', aster_close_intent = $2, reason = 'Closed when you stopped copying.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
       closes.push({ coin: t.coin, symbol: t.symbol, intent });
     } catch (err) {

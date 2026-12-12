@@ -11,10 +11,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const agentKey = ethers.Wallet.createRandom();
+const { fakeKms, grantRow, RING } = require('./helpers/fakeKms');
+let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_ADDRESS: agentKey.address,
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
   TELEGRAM_BOT_TOKEN: 'test-token', TELEGRAM_WEBHOOK_SECRET: 'hook-secret',
 });
@@ -25,7 +26,9 @@ const auto = require('../src/hyperliquid/auto');
 const bot = require('../src/providers/telegramBot');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
-const wallet = ethers.Wallet.createRandom().address.toLowerCase();
+const user = ethers.Wallet.createRandom();
+const wallet = user.address.toLowerCase();
+const hlSigner = require('./helpers/hlSigner');
 const CHAT = '5550001';
 
 test('perps from Telegram: switched on from the page, an open confirmed with a tap, its result sent back, closing always', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -35,6 +38,8 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   t.after(() => db.getPool().end());
   require('../src/admin/settings').reset();
   const tg = require('../src/telegram/perps');
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   const channels = require('../src/alerts/channels');
 
   // The stand-ins: what the bot sends, and Hyperliquid.
@@ -55,14 +60,16 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: '0.0015', avgPx: '65400', oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
-    return {
+    const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'),
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
-      frontendOpenOrders: [], extraAgents: [], maxBuilderFee: 10,
+      frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
+      userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   });
-  auto.setSignerForTests(agentKey);
-  t.after(() => auto.setSignerForTests(null));
+  require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
+  t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
 
   // A webhook update for a private message, as Telegram sends it.
   const message = text => channels.telegramUpdate({ 'x-telegram-bot-api-secret-token': 'hook-secret' }, { message: { message_id: 1, chat: { id: Number(CHAT), type: 'private' }, from: { id: 1 }, text } });
@@ -77,9 +84,8 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   await assert.rejects(tg.setEnabled(account, true), /Link Telegram first/);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@me', now())`, [acct.id, CHAT]);
   await assert.rejects(tg.setEnabled(account, true), /approve RektBull's agent/);
-  const { rows: [g] } = await db.query(
-    `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country)
-     VALUES (gen_random_uuid(), $1, $2, $3, now() + interval '20 days', 200, 500, 5, NULL, 'DE') RETURNING id`, [acct.id, wallet, env.hlAgentAddress]);
+  const g = await grantRow(db, account, { country: 'DE', user });
+  agent = g.address;
   const st = await tg.setEnabled(account, true);
   assert.deepEqual([st.linked, st.enabled], [true, true]);
   assert.match(st.risk, /could never withdraw or transfer/);
@@ -128,7 +134,7 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   await message('/long BTC');
   assert.match(last(), /^Usage: \/long BTC 100 3x sl 5 tp 10/);
   await message('/long ATOM 20');
-  assert.match(last(), /doesn't open positions in ATOM: open interest under/, 'thin markets: no automatic opens');
+  assert.match(last(), /doesn't open positions in ATOM: a thin market \(open interest under .*opt in to thin markets in your terms, on the Perps page/, 'thin markets: only for users who opt in');
   await message('/long BTC 100 3x maybe');
   assert.match(last(), /didn't understand "maybe"/);
   // Over the limits: refused on Confirm by automatic trading's own checks.

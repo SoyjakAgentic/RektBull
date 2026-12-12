@@ -14,7 +14,7 @@ function json(name, fallback) {
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: int(process.env.PORT, 8080),
-  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | all
+  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | signer | all
   databaseUrl: process.env.DATABASE_URL || '',
 
   // Sign in with your wallet
@@ -143,6 +143,15 @@ const env = {
   checksServiceUrl: (process.env.CHECKS_SERVICE_URL || '').trim().replace(/\/+$/, ''),
   // The trade service's service account: the only caller the checks service answers (Cloud Run checks the token).
   checksCaller: (process.env.CHECKS_CALLER || '').trim().toLowerCase(),
+  // The signing service (SERVICE_ROLE=signer, src/signer/): the only service that may sign with a Hyperliquid agent key.
+  // The trade service and the API reach it at SIGNER_SERVICE_URL. It signs only for the accounts in SIGNER_CALLERS (the
+  // trade service's), and takes a user's newly signed terms from those or SIGNER_TERMS_CALLERS (the API's, which can
+  // never ask for a signature). Its own records live under its own database role (SIGNER_DATABASE_URL); in one-process
+  // development they share DATABASE_URL.
+  signerServiceUrl: (process.env.SIGNER_SERVICE_URL || '').trim().replace(/\/+$/, ''),
+  signerCallers: (process.env.SIGNER_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+  signerTermsCallers: (process.env.SIGNER_TERMS_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+  signerDatabaseUrl: process.env.SIGNER_DATABASE_URL || '',
   // The least out a trade may ask for, below the checks service's own quote (Jupiter's best price), at most.
   checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
   // How long a check's signature is good for (the program and the contract allow at most 15 minutes).
@@ -223,10 +232,10 @@ const env = {
   // RektBull's share of Aster's 2,400 weight a minute per IP; requests are refused past it.
   asterWeightPerMinute: int(process.env.ASTER_WEIGHT_PER_MINUTE, 1800),
   // Aster Code: RektBull's PUBLIC builder address (registered on Aster, holding at least 100 ASTER in its futures
-  // account) and its rate per fill, as Aster takes it ("0.0001" = 0.01%; Aster's cap is 0.001 = 0.1%). Unset address:
+  // account) and its rate per fill, as Aster takes it ("0.00025" = 0.025%, the owner, 6 December 2026; Aster's cap is 0.001 = 0.1%). Unset address:
   // orders carry no builder and no RektBull fee.
   asterBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_BUILDER_ADDRESS || '') ? process.env.ASTER_BUILDER_ADDRESS.toLowerCase() : '',
-  asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.0001',
+  asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.00025',
 
   // Automatic and copy trading on Aster (src/aster/auto.js; the owner's exception of 30 November 2026, CLAUDE.md).
   // RektBull's own Aster key: its PUBLIC address, and its key in Cloud KMS (a throwaway DEV key on Aster's test network
@@ -245,37 +254,71 @@ const env = {
   asterAutoPriceBandBps: Math.min(500, Math.max(5, int(process.env.ASTER_AUTO_PRICE_BAND_BPS, 50))),
   asterAutoMinDayVolumeUsd: int(process.env.ASTER_AUTO_MIN_DAY_VOLUME_USD, 5000000),
 
+  // GMX v2 perps on Arbitrum (docs/GMX.md). Off until switched on. Manual trading only: the user's wallet sends every
+  // order to GMX's own contracts. RektBull's fee is GMX's UI fee: GMX_UI_FEE_RECEIVER is RektBull's PUBLIC receiver
+  // address, whose rate is set onchain by that address (ExchangeRouter.setUiFeeFactor; GMX's cap is 0.1%). The server
+  // prepares no order while that rate is above GMX_UI_FEE_TENTHS_BPS (tenths of a basis point: 25 = 0.025%).
+  gmxEnabled: process.env.GMX_ENABLED === 'true',
+  gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
+  gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 25,
+  gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+  // Following GMX traders (gmx/copy.js): their positions read from GMX's Reader every GMX_COPY_POLL_MS, at most
+  // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
+  gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
+  gmxCopyMaxLeaders: Math.min(500, Math.max(1, int(process.env.GMX_COPY_MAX_LEADERS, 100))),
+  // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
+  // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
+  // own, and only while GMX records it as that address's; either unset, orders carry none.
+  gmxReferralCode: /^[A-Za-z0-9_]{1,20}$/.test(process.env.GMX_REFERRAL_CODE || '') ? process.env.GMX_REFERRAL_CODE : '',
+  gmxReferralOwner: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_REFERRAL_OWNER || '') ? process.env.GMX_REFERRAL_OWNER.toLowerCase() : '',
+
   // Hyperliquid perps (docs/HYPERLIQUID.md). Off until switched on.
   hlEnabled: process.env.HL_ENABLED === 'true',
   hlNetwork: process.env.HL_NETWORK === 'testnet' ? 'testnet' : 'mainnet',
   // RektBull's share of Hyperliquid's 1,200 weight a minute per IP; reads are refused past it.
   hlWeightPerMinute: int(process.env.HL_WEIGHT_PER_MINUTE, 1000),
   // The builder code: RektBull's PUBLIC address that Hyperliquid pays the fee to on each fill, and the fee in
-  // tenths of a basis point (10 = 0.01%). Unset address: orders carry no builder field and no RektBull fee.
+  // tenths of a basis point (25 = 0.025%, the owner, 6 December 2026). Unset address: orders carry no builder field and no RektBull fee.
   hlBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_BUILDER_ADDRESS || '') ? process.env.HL_BUILDER_ADDRESS.toLowerCase() : '',
-  hlBuilderFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_BUILDER_FEE_TENTHS_BPS, 10))), // Hyperliquid's cap on perps is 0.1% (100)
+  hlBuilderFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_BUILDER_FEE_TENTHS_BPS, 25))), // Hyperliquid's cap on perps is 0.1% (100)
   // The fee on an order from a RektBull proposal (hyperliquid/protect.js), 0.05% by default: the owner, 23 November 2026.
   // Only an order matching a live proposal may carry it (hyperliquid/relay.js); the user's own orders carry the fee above.
   hlProposalFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_PROPOSAL_FEE_TENTHS_BPS, 50))),
   // The fees on the orders RektBull itself decides (hyperliquid/auto.js: the AI's and copy trading's, source 'agent'),
   // the owner's call of 26 November 2026: HL_AUTO_FEE_TENTHS_BPS to open (0.05%), HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS to
   // close at a profit (0.10%, Hyperliquid's cap on perps), nothing to close at a loss. Orders the user queues carry
-  // their own 0.01%. The relay accepts these only from the trade service.
+  // their own 0.025%. The relay accepts these only from the trade service.
   hlAutoFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_FEE_TENTHS_BPS, 50))),
   hlAutoProfitCloseFeeTenthsBps: Math.min(100, Math.max(0, int(process.env.HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS, 100))),
   // Automatic trading only opens positions in markets at least this deep (both must hold).
   // HIP-3 (builder-deployed) perp dexes the Perps page lists, by name (docs/HYPERLIQUID.md "HIP-3 markets"). Each is run by
   // its deployer, who sets its prices: add one only after reviewing it. Only dexes margined in USDC are traded.
   hlHip3Dexes: (process.env.HL_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
+  // The market rules for automatic opens (src/hyperliquid/rules.js, docs/HYPERLIQUID.md "Which markets automatic trading
+  // opens in"). Below these a market is "thin": opened only for users who opted in. Open interest (HL_AUTO_NEW_MIN_… in a
+  // market's first week), and average daily volume over the days it's been listed, up to 7.
   hlAutoMinOpenInterestUsd: int(process.env.HL_AUTO_MIN_OPEN_INTEREST_USD, 5000000),
-  hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 5000000),
-  // Automatic trading (src/hyperliquid/auto.js): off until switched on. RektBull's agent wallet key lives in
-  // Cloud KMS (KMS_HL_AGENT_KEY_VERSION); HL_AGENT_ADDRESS is its PUBLIC address, which users approve.
-  // DEV_HL_AGENT_KEY is a throwaway key for Hyperliquid's testnet only, refused in production and on mainnet.
+  hlAutoNewMinOpenInterestUsd: int(process.env.HL_AUTO_NEW_MIN_OPEN_INTEREST_USD, 2000000),
+  hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 2000000),
+  // Never waived: Hyperliquid's oracle within this of the same thing's price on Coinbase or Kraken (where it trades
+  // there), and an order at most this share of the book it would close into, within the price band.
+  hlAutoOutsidePriceBps: Math.min(500, Math.max(5, int(process.env.HL_AUTO_OUTSIDE_PRICE_BPS, 50))),
+  hlAutoBookSharePct: Math.min(100, Math.max(1, int(process.env.HL_AUTO_BOOK_SHARE_PCT, 25))),
+  // HIP-3 dexes automatic trading may open on (each also in HL_HIP3_DEXES), reviewed one by one: their deployers set
+  // their prices, so a stock is opened only while its market is open (or for users who opted in) and its price agrees
+  // with Kraken's tokenized stock.
+  hlAutoHip3Dexes: (process.env.HL_AUTO_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_AUTO_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
+  // Automatic trading (src/hyperliquid/auto.js): off until switched on. Each grant has its own agent key, made by the
+  // trade service in Cloud KMS on this key ring (projects/…/locations/…/keyRings/hl-agents; src/hyperliquid/agentKeys.js).
+  // A signed-in account with money on Hyperliquid may ask for at most HL_AGENT_KEYS_PER_ACCOUNT_DAY keys a day, and at
+  // most HL_AGENT_KEYS_MAX may be open (asked for, ready or granted) at once.
   hlAutoEnabled: process.env.HL_AUTO_ENABLED === 'true',
-  hlAgentAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_AGENT_ADDRESS || '') ? process.env.HL_AGENT_ADDRESS.toLowerCase() : '',
-  kmsHlAgentKeyVersion: process.env.KMS_HL_AGENT_KEY_VERSION || '',
-  devHlAgentKey: process.env.DEV_HL_AGENT_KEY || '',
+  kmsHlAgentKeyRing: process.env.KMS_HL_AGENT_KEY_RING || '',
+  hlAgentKeysPerAccountDay: Math.min(10, Math.max(1, int(process.env.HL_AGENT_KEYS_PER_ACCOUNT_DAY, 3))),
+  hlAgentKeysMax: Math.max(1, int(process.env.HL_AGENT_KEYS_MAX, 500)),
+  // What each automatic-trading approval costs, in US dollars of Safety Pro AI credits, charged when it's made
+  // (src/hyperliquid/keyFee.js): it pays for that approval's own agent key. 0 charges nothing.
+  hlAgentKeyFeeUsd: Math.round(Math.max(0, Number(process.env.HL_AGENT_KEY_FEE_USD ?? 3) || 0) * 100) / 100, // whole cents: shown, held and recorded alike
   // The most leverage an automatic position may use (and the user may allow), and how far from Hyperliquid's
   // mark price an automatic order may fill, in basis points (also the most mark and oracle may differ).
   hlAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.HL_AUTO_MAX_LEVERAGE, 10))),
@@ -333,6 +376,11 @@ const env = {
   polymarketCopyPollMs: Math.max(5000, int(process.env.POLYMARKET_COPY_POLL_MS, 15000)),
   polymarketCopyMaxLeaders: Math.max(1, int(process.env.POLYMARKET_COPY_MAX_LEADERS, 200)),
   polymarketCopyMaxAgeS: Math.max(30, int(process.env.POLYMARKET_COPY_MAX_AGE_S, 300)),
+  // Automatic copies trade only where the trader can't easily set the price (audit B, finding 5): the best bid and ask at
+  // most this many cents apart, the market's liquidity at least this, and the fill at most this far past the best price.
+  polymarketCopyMaxSpreadCents: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SPREAD_CENTS, 5))),
+  polymarketCopyMinLiquidityUsd: Math.max(0, int(process.env.POLYMARKET_COPY_MIN_LIQUIDITY_USD, 5000)),
+  polymarketCopyMaxSlippagePct: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SLIPPAGE_PCT, 5))),
 
   // Payments: x402 (pay per call in USDC on Base)
   x402PayTo: (process.env.X402_PAY_TO || '').toLowerCase(),

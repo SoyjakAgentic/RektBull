@@ -1,5 +1,5 @@
 /**
- * Copy budgets in DEX pools on Ethereum, Arbitrum, Base and BNB Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
+ * Copy budgets in DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain (docs/BUDGET_ORDERS.md "DEX pools", docs/SNIPER.md
  * "Copy buys on any venue"): a followed wallet's buys copied within limits RektBull's DEX Budgets contract enforces,
  * and their exits. The DEX twin of trade/memeBudgets.js, which keeps the launchpads.
  *
@@ -13,6 +13,8 @@
  *      it would deliver, after the pool's depth, price-impact and ceiling checks), then signed for its real least out, refused when that's over the budget's ceiling, or more than the budget's `max_slip_pct`
  *      over what the copied wallet paid;
  *   4. sent, with the least out that simulation less SNIPER_SLIPPAGE_BPS.
+ * A coin no venue the contract has holds a pool of goes through 0x (src/trade/dexBudgetZeroEx.js): one quote for the exact
+ * trade, the contract as taker, read back by this service and again by the checks service, which signs its calldata.
  * Exits: the copied wallet selling, take-profit, a stop-loss above the floor, a time limit; valued from DexScreener's
  * price, then each sale simulated by the contract with the checker's signature, never below the contract's floor,
  * never blocked by a pause.
@@ -32,6 +34,7 @@ const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
 const tx = require('./dexBudgetTx');
+const zx = require('./dexBudgetZeroEx');
 const params = require('./dexBudgetParams');
 const { TRADE_CHAINS } = require('./chains');
 const { TradeBlocked } = require('./zeroex');
@@ -39,6 +42,54 @@ const { TradeBlocked } = require('./zeroex');
 const COPY_CHANNEL = 'rektbull_dex_copy';
 const EXIT_CHANNEL = 'rektbull_dex_exit';
 const COPY_MAX_AGE_S = 300;
+// A signal from the wallet tracker carries its buy's deadline (not_after: the buy's block time plus two minutes); past
+// it, by the database's clock, it isn't taken; checked again once the checks are done, and before each buy is recorded
+// and signed (the buys after it then stop).
+const PAST_DEADLINE = 'The copied buy was over 2 minutes old: a late copy isn\'t a copy.';
+// A send refused because the node already has the transaction, or its nonce is already used.
+const ALREADY_OUT = /already known|known transaction|nonce too low|nonce has already been used/i;
+// ethers wraps a reply it doesn't recognize ("already known" among them) as "could not coalesce error", keeping the
+// node's own words in err.error, so those are read too.
+const alreadyOut = err => [err?.shortMessage, err?.message, err?.error?.message, err?.info?.error?.message]
+  .some(m => typeof m === 'string' && ALREADY_OUT.test(m));
+const pastDeadline = async notAfter => notAfter != null && (await db.query('SELECT clock_timestamp() > $1::timestamptz AS late', [notAfter])).rows[0].late;
+const SOLD_SINCE = 'The wallet it copied has sold the coin since.';
+// Whether the followed wallet sold the coin in the copied buy's block or a later one (wallet_trades is written before any
+// signal or sale reaches the budgets). By block, not by when each was recorded: a sale whose receipt was read late is
+// recorded after later buys. A sale in the buy's own block counts: two trades in one block can't be ordered from what's
+// recorded, and a buy its wallet may have sold already isn't worth copying. SQL, for a position's own writes too;
+// $1 chain, $2 wallet, $3 token, $4 the copied buy's transaction.
+const SOLD_AFTER_SQL = (c, w, tk, block) => `EXISTS (SELECT 1 FROM wallet_trades s WHERE s.chain = ${c} AND s.wallet = ${w} AND s.token = ${tk} AND s.side = 'sell' AND s.block >= ${block})`;
+const BUY_BLOCK_SQL = (c, w, tk, tx) => `(SELECT max(block) FROM wallet_trades WHERE chain = ${c} AND tx_hash = ${tx} AND wallet = ${w} AND token = ${tk} AND side = 'buy')`;
+const SOLD_SINCE_SQL = (c, w, tk, tx) => SOLD_AFTER_SQL(c, w, tk, BUY_BLOCK_SQL(c, w, tk, tx));
+const soldSince = async (chain, wallet, token, tx) => (await db.query(`SELECT ${SOLD_SINCE_SQL('$1::text', '$2::text', '$3::text', '$4::text')} AS sold`, [chain, wallet, token, tx])).rows[0].sold;
+// An open copy (alias p) whose wallet has sold since the copied buy, by the block kept with the position (wallet_trades
+// rows go after 35 days; a copy can stay open longer), with no sale requested: checked on the row as it is when it's
+// written, so a newer copy recorded on the position meanwhile is judged by its own buy.
+const POSITION_SOLD_SQL = `p.state = 'open' AND p.sell_requested IS NULL AND p.copy_wallet IS NOT NULL AND p.copied_block IS NOT NULL
+  AND ${SOLD_AFTER_SQL('p.chain', 'p.copy_wallet', 'p.token', 'p.copied_block')}`;
+const SOLD_TEXT_SQL = `'the wallet it copied (' || left(p.copy_wallet, 6) || '…' || right(p.copy_wallet, 4) || ') sold'`;
+const notifyExits = rows => Promise.all([...new Set(rows.map(r => r.token))].map(t => db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, t]).catch(() => {})));
+// After a copy's buy and position are recorded: a sale the tracker recorded while that commit was under way (its
+// copySellSignal found no position yet, and the position's own write didn't see the sale) is requested now, if the
+// position still holds this copy.
+async function soldWhileRecorded(positionId, copiedTx) {
+  if (!positionId || !copiedTx) return;
+  const { rows } = await db.query(
+    `UPDATE dex_budget_positions p SET sell_requested = ${SOLD_TEXT_SQL}, next_attempt_at = NULL
+      WHERE p.id = $1 AND p.copied_tx = $2 AND ${POSITION_SOLD_SQL} RETURNING p.token`, [positionId, copiedTx]);
+  await notifyExits(rows);
+}
+// Every pass: the same, for every open copy. The tracker's signal and soldWhileRecorded request a sale as it's recorded;
+// this finds one they missed (a restart between the buy's commit and its check, the check's query failing). One
+// statement, so it's never written on the strength of a row read earlier.
+async function missedSales() {
+  const { rows } = await db.query(
+    `UPDATE dex_budget_positions p SET sell_requested = ${SOLD_TEXT_SQL}, next_attempt_at = NULL
+      WHERE p.id IN (SELECT p.id FROM dex_budget_positions p WHERE ${POSITION_SOLD_SQL} LIMIT 200) AND ${POSITION_SOLD_SQL} RETURNING p.token`);
+  await notifyExits(rows);
+  return rows.length;
+}
 const LOCK_ID = 727004; // the meme budgets' sender lock: one executor key, one nonce sequence
 const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
@@ -60,13 +111,14 @@ const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 6 : 
 const two = n => { if (!n) return 0; const p = 10 ** (1 - Math.floor(Math.log10(Math.abs(n)))); return Math.round(n * p) / p; };
 
 /** The chains, with what the page and the explorer links need. */
-const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc'].map(c => [c, {
+const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc', 'robinhood'].map(c => [c, {
   chainId: params.PARAMS[c].chainId, label: TRADE_CHAINS[c].label, explorerTx: TRADE_CHAINS[c].explorerTx, native: c === 'bsc' ? 'BNB' : 'ETH',
 }]));
 
-// The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18).
+// The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18; Robinhood Chain's
+// dollar is Paxos's USDG).
 const STABLES = {
-  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]],
+  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]], robinhood: [['USDG', 6]],
 };
 /** The quote assets per chain: the wrapped native coin, then the stablecoins, in the contract's order. */
 function quotesOf(chain) {
@@ -137,7 +189,7 @@ async function contractCheck(chain, contract) {
 async function ready(chain) {
   const cfg = config();
   if (cfg.off) throw refuse(cfg.off, 503);
-  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base, bsc or robinhood.', 400);
   if (!cfg.contracts[chain]) throw refuse(`Copy budgets in DEX pools on ${CHAINS[chain].label} aren't open yet.`, 503);
   const check = await contractCheck(chain, cfg.contracts[chain]);
   if (!check.ok) throw refuse(check.why, 503);
@@ -148,12 +200,14 @@ async function ready(chain) {
 
 /**
  * The routes the contract can trade `token` on in `quote`, kept a minute: those its venues' factories have a pool for
- * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }].
+ * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }]. Throws (and keeps
+ * nothing) when any lookup can't be read: a lookup that failed isn't a pool that isn't there, and with no pool a copy
+ * goes through 0x.
  */
 async function routesOf(chain, contract, token, quote) {
   return cached(`dex:budgets:routes:${chain}:${token}:${quote}`, 60, async () => {
     const all = tx.candidates(chain, quote);
-    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase()).catch(() => ZERO)));
+    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase())));
     return all.map((r, i) => ({ ...r, pool: pools[i], ...(params.PARAMS[chain].venues[r.venue - 1].lookup === params.LOOKUP.v4 ? { v4Id: tx.v4PoolId(token, quote, r) } : {}) }))
       .filter(r => r.pool !== ZERO);
   });
@@ -162,15 +216,31 @@ async function routesOf(chain, contract, token, quote) {
 /**
  * Where a copy buys: the route the copied wallet itself swapped in (its transaction's pools), else the one holding the
  * most of the quote asset (v4 pools share one PoolManager, so only the wallet's own counts there). { route, matched } or
- * { none: why }. The contract checks the pool's depth and the price impact on every buy.
+ * { none: why }. The contract checks the pool's depth and the price impact on every buy. With no route at all, through
+ * 0x (docs/BUDGET_ORDERS.md "Through 0x") when a 0x API key is set: there the checks service checks the depth and the
+ * price impact, in the least out it signs.
  */
+const V4_SEARCHES = 4; // at most this many of the swap's v4 pools searched for an unusual tick spacing
 async function routeFor(chain, contract, token, quote, seen = null) {
   const routes = await routesOf(chain, contract, token, quote);
-  if (!routes.length) return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has` };
   if (seen) {
     const addrs = new Set(seen.addresses || []); const ids = new Set(seen.v4 || []);
     const hit = routes.find(r => (r.v4Id ? ids.has(r.v4Id) : addrs.has(r.pool)));
     if (hit) return { route: hit, matched: true };
+    // A hookless v4 pool with a fee and tick spacing other than the usual ones: found from the id and fee the wallet's
+    // own swap named, then read through the contract's lookup like every other route (it must be initialised).
+    for (const id of [...ids].slice(0, V4_SEARCHES)) {
+      const r = await tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
+      if (!r) continue;
+      const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)])).toLowerCase(); // unreadable: thrown, never 0x
+      if (pool !== ZERO) return { route: { ...r, pool, v4Id: id }, matched: true };
+    }
+  }
+  if (!routes.length) {
+    // No venue the contract has holds a pool of it with this quote asset: through 0x (its own route, read at each trade),
+    // where 0x can be asked (an API key set).
+    if (env.zeroExApiKey) return { route: { ...zx.ROUTE, pool: null }, matched: false, zeroEx: true };
+    return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has (and no 0x API key to route it through 0x)` };
   }
   const pools = routes.filter(r => !r.v4Id);
   if (!pools.length) return { none: 'its only pools are Uniswap v4 pools the copied wallet didn\'t use' };
@@ -262,7 +332,11 @@ async function nextNonce(chain, address, p) {
   return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
 }
 
-/** Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). */
+/**
+ * Signs and sends one call to the contract, recorded before it's broadcast (the caller holds the sender's lock). Returns
+ * the hash, or null for a copy past its deadline once signed (record.notAfter), neither recorded nor sent (or, every
+ * private relay refusing it, past it then: recorded as failed, not sent).
+ */
 async function send(chain, contract, exec, data, record) {
   const p = provider(chain);
   const relays = privateSend.relays(chain);
@@ -279,17 +353,47 @@ async function send(chain, contract, exec, data, record) {
   await require('./signers').logSignature(exec.address, unsigned.unsignedHash, `dex_budget:${record.side}:${record.budget_id}`);
   const raw = await exec.signer.signTransaction(t);
   const hash = ethers.keccak256(raw);
-  await db.query(
-    `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-    [record.budget_id, record.position_id || null, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+  // Recorded with its position in one transaction, which commits only while a copy's deadline (record.notAfter) still
+  // holds, checked last, once signed and written: past it, rolled back, so nothing is recorded (its position neither)
+  // nor sent (its nonce is still free: nextNonce counts only what was recorded and the node's own pending count). The
+  // check comes just before the commit, so a commit that ends after the deadline still stands, and its buy is sent a
+  // moment late (within its least out).
+  const late = new Error('past its deadline');
+  let positionId = null;
+  const recorded = await db.tx(async c => {
+    positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
+    await c.query(
+      `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+    if (record.notAfter != null && (await c.query('SELECT clock_timestamp() > $1::timestamptz AS late', [record.notAfter])).rows[0].late) throw late;
+    return true;
+  }).catch(err => { if (err === late) return false; throw err; });
+  if (!recorded) return null;
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
+    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, only while a copy's
+    // deadline still holds. Past it, and only if every relay plainly refused it (one that timed out may hold it, so
+    // then it's sent as before, a late buy still within its least out, and stays tracked with its nonce): not sent,
+    // marked failed (its nonce is free again: nextNonce counts only trades still sent, and none was signed after it
+    // under the lock) and its position read back from the chain. Not if confirmTrades has already sent it publicly.
+    if (!sent.unsure && await pastDeadline(record.notAfter)) {
+      const marked = await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL`, [hash, 'not sent: every private relay refused it, and its deadline had passed']);
+      if (!marked.rowCount) return hash;
+      if (positionId) await syncPosition(positionId).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
+      return null;
+    }
     await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1', [hash]);
   }
   try { await p.broadcastTransaction(raw); } catch (err) {
-    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${err.shortMessage || err.message}`.slice(0, 500)]);
+    const m = err.shortMessage || err.message || String(err);
+    // Not failed when it's already out: the node has it, or its nonce is used (most likely by this very transaction).
+    // It stays sent, so the confirmation worker follows it and nextNonce keeps its nonce. Any other error (even after
+    // a relay that didn't answer plainly) fails it as before: keeping it would hold its nonce, and every later trade
+    // and exit behind it, for up to 30 minutes on a transaction nothing may hold.
+    if (alreadyOut(err)) { logger.warn('dex budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
+    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${m}`.slice(0, 500)]);
   }
   return hash;
 }
@@ -323,10 +427,23 @@ async function buyInto(b, m, contract, exec) {
   // The contract's own price, simulated with the checks service's signature for a least out no trade can meet; then
   // the checks service checks the coin and prices the trade itself, and signs this exact buy at its least out.
   const route = routeOnly(m.route);
-  const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString() };
+  // Through 0x: one quote for exactly what the contract trades (the amount less the fee), the coins to the user's hold;
+  // the same calldata is simulated, signed and sent.
+  // Its least out is the budget's price-impact check there (the checks service holds it within max_impact_bps of
+  // DexScreener's price), so it allows half of that for the price moving, leaving half for the trade's own impact.
+  let swapData = '0x';
+  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2)) : env.sniperSlippageBps;
+  if (zx.isZeroEx(route)) {
+    const hold = String(await read(chain, contract, B, 'holdOf', [b.owner])).toLowerCase();
+    const z = await zx.quoteTrade({ chain, contract, side: 'buy', coin: m.token, quote: b.quote, amount: zx.buyToTrade(amount), hold, provider: provider(chain), slippageBps })
+      .catch(err => ({ error: err.message }));
+    if (z.error) return { budget: b.id, skipped: `0x couldn't route it: ${z.error}` };
+    swapData = z.swapData;
+  }
+  const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString(), ...(swapData !== '0x' ? { swapData } : {}) };
   const s0 = await checked({ ...req, simulate: true });
   if (s0.refused) return { budget: b.id, skipped: s0.refused };
-  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature));
+  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, swapData));
   if (sim.delivered === undefined) return { budget: b.id, skipped: `the contract refuses it: ${sim.error}` };
   if (sim.delivered === 0n || amount * supply > BigInt(ob.maxMcap) * sim.delivered) return { budget: b.id, skipped: 'its market cap is above the budget\'s ceiling' };
   // Not much over what the copied wallet paid (the budget's own setting): a copy that pays far more isn't a copy.
@@ -335,27 +452,46 @@ async function buyInto(b, m, contract, exec) {
     const over = (ours / m.usdPerCoin - 1) * 100;
     if (over > Number(b.max_slip_pct)) return { budget: b.id, skipped: `it would pay ${over.toFixed(1)}% over the copied wallet's price (the budget allows ${Number(b.max_slip_pct)}%)` };
   }
-  let minOut = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+  let minOut = sim.delivered * BigInt(10_000 - slippageBps) / 10_000n;
   if (minOut <= 0n) minOut = 1n;
   const c = await checked({ ...req, minOut: minOut.toString() });
   if (c.refused) return { budget: b.id, skipped: c.refused };
-  const { rows: [p] } = await db.query(
-    `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-     ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, quote = EXCLUDED.quote,
+  // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
+  if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
+  // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
+  // A sale by the wallet it copies, in the copied buy's block or later (while this one was prepared, say, before the
+  // position was there to take it), is kept: the position opens, or stays, with it requested. An open position's request
+  // from an earlier sale is dropped only if that same wallet bought again (another wallet's sale stays requested). One
+  // recorded while this commits: soldWhileRecorded, and missedSales on every pass after.
+  let positionId = null;
+  const openPosition = async (q = db) => (positionId = (await q.query(
+    `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, symbol, decimals, route, pool, quote, copy_wallet, sell_requested, copied_tx, copied_block)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN ${SOLD_SINCE_SQL('$3', '$11', '$5', '$13::text')} THEN $12::text END, $13::text, ${BUY_BLOCK_SQL('$3', '$11', '$5', '$13::text')})
+     ON CONFLICT (chain, owner, token) DO UPDATE SET budget_id = EXCLUDED.budget_id, route = EXCLUDED.route, pool = EXCLUDED.pool, copy_wallet = EXCLUDED.copy_wallet, copied_tx = EXCLUDED.copied_tx, copied_block = EXCLUDED.copied_block, quote = EXCLUDED.quote,
        state = 'open', opened_at = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.opened_at ELSE now() END,
        cost = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.cost ELSE 0 END,
        amount = CASE WHEN dex_budget_positions.state = 'open' THEN dex_budget_positions.amount ELSE 0 END,
-       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
-    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null]);
-  const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut, c.deadline, c.signature),
-    { budget_id: b.id, position_id: p.id, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy' });
+       exit_reason = NULL, last_error = NULL, closed_at = NULL,
+       sell_requested = CASE WHEN EXCLUDED.sell_requested IS NOT NULL OR dex_budget_positions.state <> 'open'
+         OR dex_budget_positions.copy_wallet IS NOT DISTINCT FROM EXCLUDED.copy_wallet THEN EXCLUDED.sell_requested ELSE dex_budget_positions.sell_requested END,
+       next_attempt_at = CASE WHEN EXCLUDED.sell_requested IS NULL THEN dex_budget_positions.next_attempt_at END RETURNING id`,
+    [b.id, b.account_id, chain, b.owner, m.token, m.symbol || null, decimals, JSON.stringify(route), m.route.pool || null, b.quote, m.copyWallet || null,
+      `the wallet it copied (${short(m.copyWallet || '')}) sold`, m.copiedTx || null])).rows[0].id);
+  const hash = await send(chain, contract, exec, tx.buyData(id, m.token, route, amount, minOut, c.deadline, c.signature, swapData),
+    { budget_id: b.id, openPosition, side: 'buy', token: m.token, route, amount_in: amount, min_out: minOut, reason: 'copy', notAfter: m.notAfter });
+  // Past the deadline once signed: neither its position nor the trade recorded, nor sent. (Or recorded, and past it once
+  // every private relay refused it: marked failed, not sent.)
+  if (hash === null) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
+  await soldWhileRecorded(positionId, m.copiedTx).catch(err => logger.warn('dex budgets: a sale during the copy wasn\'t checked', { chain, token: m.token, error: err.message }));
   return { budget: b.id, sent: true, hash, amount: amount.toString() };
 }
 
 /* ── Copy buys ── */
 
 /** The Wallet Tracker: a followed wallet bought `token`. A signal when someone copies it with a DEX budget. Never throws. */
-async function onFollowedBuy(chain, d) {
+// notAfter (seconds since 1970): the buy's own deadline (its block's time plus the tracker's MAX_BEHIND_S). The signal
+// is created only if the database's clock is still before it when the row is written, after every wait above.
+async function onFollowedBuy(chain, d, { notAfter = null } = {}) {
   if (!env.dexBudgetsEnabled || !env.databaseUrl || !CHAINS[chain]) return null;
   try {
     const { rows: [any] } = await db.query(
@@ -366,8 +502,11 @@ async function onFollowedBuy(chain, d) {
     const pools = receipt ? tx.poolsIn(chain, receipt.logs) : null;
     const usdPerCoin = d.usd && d.amount_whole ? Number(d.usd) / Number(d.amount_whole) : null;
     const { rows: [sg] } = await db.query(
-      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
-      [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null]);
+      `INSERT INTO dex_copy_signals (chain, wallet, token, tx_hash, pools, usd_per_coin, not_after)
+       SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::numeric, to_timestamp($7::float8)
+        WHERE $7::float8 IS NULL OR extract(epoch FROM clock_timestamp()) <= $7::float8
+       ON CONFLICT (chain, tx_hash, token) DO NOTHING RETURNING id`,
+      [chain, d.wallet, d.token, d.tx, pools ? JSON.stringify(pools) : null, Number.isFinite(usdPerCoin) && usdPerCoin > 0 ? usdPerCoin : null, notAfter]);
     if (sg) await db.query('SELECT pg_notify($1, $2)', [COPY_CHANNEL, String(sg.id)]);
     return sg ? Number(sg.id) : null;
   } catch (err) {
@@ -390,7 +529,7 @@ async function copySellSignal(chain, wallet, token) {
 async function fireCopy(id) {
   const cfg = config();
   if (cfg.off) return { skipped: cfg.off };
-  const { rows: [sg] } = await db.query(`UPDATE dex_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *`, [id]);
+  const { rows: [sg] } = await db.query(`UPDATE dex_copy_signals SET fired_at = now() WHERE id = $1 AND state = 'pending' AND fired_at IS NULL RETURNING *, clock_timestamp() > not_after AS late`, [id]);
   if (!sg) return { skipped: 'not a pending signal, or already taken' };
   const skip = async (reason, checks = null) => {
     await db.query(`UPDATE dex_copy_signals SET state = 'skipped', reason = $2, checks = $3 WHERE id = $1`, [id, reason, checks ? JSON.stringify(checks) : null]);
@@ -399,6 +538,7 @@ async function fireCopy(id) {
   const chain = sg.chain;
   if (!cfg.contracts[chain]) return skip(`Copy budgets in DEX pools aren't open on ${CHAINS[chain]?.label || chain}.`);
   if (Date.now() - new Date(sg.created_at).getTime() > COPY_MAX_AGE_S * 1000) return skip(`It was over ${COPY_MAX_AGE_S / 60} minutes old: a late copy isn't a copy.`);
+  if (sg.late) return skip(PAST_DEADLINE);
   if (await require('../admin/stops').isStopped('auto_trading')) return skip('Automatic trading is stopped (RektBull\'s emergency stop).');
   if (await require('../admin/services').isPaused('sniper')) return skip('Automatic buys are paused by RektBull.');
   const contract = cfg.contracts[chain];
@@ -424,23 +564,34 @@ async function fireCopy(id) {
   const symbol = await read(chain, sg.token, ERC20, 'symbol').catch(() => null);
   const exec = await executor(chain);
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
+  // The pool for each quote asset, found before the sender's lock (every budget's buys and exits wait on it): reading
+  // the routes, and finding a v4 pool with an unusual tick spacing, take time nothing else should wait for.
   const routes = {};
+  for (const q of new Set(budgets.map(b => b.quote))) {
+    routes[q] = await routeFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+  }
+  if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, cc.checks);
+  if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) return skip(SOLD_SINCE, cc.checks);
   const results = await withSender(async () => {
     const out = [];
     for (const b of budgets) {
-      routes[b.quote] ||= await routeFor(chain, contract, sg.token, b.quote, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+      // Again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier buys sent.
+      if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) { out.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
       const rt = routes[b.quote];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
-      out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet }, contract, exec).catch(err => {
+      out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, copiedTx: sg.tx_hash, notAfter: sg.not_after }, contract, exec).catch(err => {
         logger.error('dex budgets: a buy failed', { budget: b.id, token: sg.token, error: err.message });
         return { budget: b.id, error: err.message };
       }));
+      if (out.at(-1).late) break;
     }
     return out;
   }) || [{ skipped: 'another sender held the lock: the next pass buys' }];
   const sent = results.filter(x => x.sent).length;
   const used = Object.values(routes).find(x => x.route)?.route;
-  const checks = [...cc.checks, ...(used ? [{ check: 'pool', ok: true, detail: `${tx.venueName(chain, used)}${Object.values(routes).some(x => x.matched) ? ', the pool the wallet bought in' : ', the deepest (the wallet bought elsewhere)'}`, source: `${CHAINS[chain].label} RPC (the venues' factories, through the contract)` }] : [])];
+  const how = zx.isZeroEx(used || {}) ? ': no venue the contract has holds a pool of it, so through 0x (AllowanceHolder and the Settler 0x\'s registry names)'
+    : Object.values(routes).some(x => x.matched) ? ', the pool the wallet bought in' : ', the deepest (the wallet bought elsewhere)';
+  const checks = [...cc.checks, ...(used ? [{ check: 'pool', ok: true, detail: `${tx.venueName(chain, used)}${how}`, source: `${CHAINS[chain].label} RPC (the venues' factories, through the contract)` }] : [])];
   await db.query(`UPDATE dex_copy_signals SET state = $2, checks = $3, reason = $4 WHERE id = $1`, [id, sent ? 'bought' : 'skipped', JSON.stringify(checks), sent ? null : (results[0]?.skipped || results[0]?.error || 'no budget could buy it')]);
   return { sent, results };
 }
@@ -477,7 +628,8 @@ async function exits(cfg) {
     `SELECT p.*, b.take_profit_x, b.max_hold_hours, b.stop_loss_pct, b.max_loss_bps, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id
       WHERE p.state = 'open' AND CAST(p.amount AS NUMERIC) > 0 AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= now())
         AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent')
-      ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK]);
+        AND b.contract = ($2::jsonb ->> p.chain)
+      ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK, JSON.stringify(cfg.contracts)]); // only this deployment's: others can't fill the batch
   let sold = 0;
   const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, String(why).slice(0, 500), wait]);
   for (const p of rows) {
@@ -494,10 +646,18 @@ async function exits(cfg) {
       const exec = await executor(p.chain);
       if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
       const route = routeOnly(p.route);
-      const req = { chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner, amount: amount.toString() };
+      // Through 0x: one quote for exactly these coins, the proceeds to the contract (which pays the owner after the fee).
+      let swapData = '0x';
+      if (zx.isZeroEx(route)) {
+        const z = await zx.quoteTrade({ chain: p.chain, contract: p.contract, side: 'sell', coin: p.token, quote: p.quote, amount, provider: provider(p.chain), slippageBps: env.sniperSlippageBps })
+          .catch(err => ({ error: err.message }));
+        if (z.error) { await later(p, `0x couldn't route a sale: ${z.error}`); continue; }
+        swapData = z.swapData;
+      }
+      const req = { chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner, amount: amount.toString(), ...(swapData !== '0x' ? { swapData } : {}) };
       const s0 = await checked({ ...req, simulate: true });
       if (s0.refused) { await later(p, `a sale wasn't signed: ${s0.refused}`); continue; }
-      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature));
+      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, swapData));
       if (sim.delivered === undefined) { await later(p, `a sale is refused by the contract: ${sim.error}`); continue; }
       const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
       const q = quoteBy(p.chain, p.quote);
@@ -512,7 +672,7 @@ async function exits(cfg) {
       const c = await checked({ ...req, minOut: minOut.toString() });
       if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
       await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason, sim.delivered.toString()]);
-      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature),
+      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature, swapData),
         { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, route, amount_in: amount, min_out: minOut, reason: why.reason }));
       if (hash) sold++;
     } catch (err) {
@@ -533,10 +693,11 @@ async function confirmTrades() {
     if (!receipt) {
       const age = Date.now() - new Date(t.created_at).getTime();
       if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
-        await db.query('UPDATE dex_budget_trades SET public_at = now() WHERE id = $1', [t.id]);
+        // Claimed only while still sent and not yet broadcast: a buy its sender has just marked not sent isn't.
+        if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
-          if (!/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
+          if (!alreadyOut(err)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
       } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
@@ -601,6 +762,7 @@ async function tick() {
   if (cfg.off || !env.databaseUrl) return { skipped: cfg.off || 'no database' };
   await reconcile();
   await confirmTrades();
+  await missedSales().catch(err => logger.warn('dex budgets: missed sales not checked', { error: err.message }));
   const sold = await exits(cfg);
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   const { rows: copies } = await db.query(`SELECT id FROM dex_copy_signals WHERE state = 'pending' AND fired_at IS NULL ORDER BY id LIMIT 10`);
@@ -642,7 +804,7 @@ const num = (v, lo, hi, dflt, name) => {
 
 /** What the budget screen starts from, per chain and quote asset: Solana's defaults in dollars, in the quote asset. */
 async function defaults(chain, quoteAddress = null) {
-  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base or bsc.', 400);
+  if (!CHAINS[chain]) throw refuse('chain must be ethereum, arbitrum, base, bsc or robinhood.', 400);
   const q = quoteAddress ? quoteBy(chain, quoteAddress) : quotesOf(chain)[0];
   if (!q) throw refuse(`quote must be one of ${quotesOf(chain).map(x => x.symbol).join(', ')} on ${CHAINS[chain].label}.`, 400);
   const [solUsd, qUsd] = await Promise.all([require('../providers/prices').usdPrice('coingecko:solana').catch(() => null), quoteUsd(q)]);
@@ -665,6 +827,7 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
     dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
+    zero_ex: `A coin none of those venues has a pool of in ${symbol} is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A sale is checked only against DexScreener's price (within ${env.checksMaxPriceGapBps / 100}%). Your limits, the ceiling and the floor are still the contract's.`,
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };
@@ -840,7 +1003,7 @@ async function list(account) {
 
 module.exports = {
   DEFAULTS, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, LOCK_ID, CHAINS,
-  config, ready, contractCheck, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, fireCopy,
+  config, ready, contractCheck, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, missedSales, fireCopy,
   exitReason, valueOf, exits, confirmTrades, syncPosition, reconcile, tick, listen, unlisten,
   prepare, confirm, cancel, withdraw, setSettings, list, defaults, disclosure, nextNonce,
   _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },

@@ -1,0 +1,59 @@
+/**
+ * How the trade service (and the API, for a user's signed terms) reach the signing service (SERVICE_ROLE=signer): a
+ * private Cloud Run service only their accounts may call (Cloud Run checks the ID token; the service checks it names one
+ * of SIGNER_CALLERS too). In local development and tests, where one process runs every role and no SIGNER_SERVICE_URL is
+ * set, the call is made in the same process.
+ *
+ * The trade service never signs with a Hyperliquid agent key itself: in production it has no permission to.
+ */
+const axios = require('axios');
+const env = require('../config/env');
+
+const METADATA = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity';
+let token = { value: null, until: 0, audience: null };
+
+async function idToken(audience) {
+  if (token.value && token.audience === audience && Date.now() < token.until) return token.value;
+  const r = await axios.get(METADATA, { params: { audience }, headers: { 'Metadata-Flavor': 'Google' }, timeout: 5000 });
+  token = { value: String(r.data), until: Date.now() + 50 * 60_000, audience };
+  return token.value;
+}
+
+/** The signing service couldn't be asked (not set up, or no answer): nothing was signed. */
+class SignerUnavailable extends Error {
+  constructor(m) { super(m); this.status = 503; this.code = 'signer_unavailable'; }
+}
+/** The signing service refused: its reason, its code and the checks it ran. */
+class SignerRefused extends Error {
+  constructor(m, code, status, checks) { super(m); this.code = code || 'signer_refused'; this.status = status || 422; this.checks = checks || []; this.refused = true; }
+}
+
+async function call(path, body, local) {
+  if (!env.signerServiceUrl) {
+    if (env.serviceRole !== 'all') throw new SignerUnavailable('the signing service isn\'t set up (SIGNER_SERVICE_URL), so nothing was signed');
+    try {
+      return await local(body);
+    } catch (err) {
+      if (err.status && err.status < 500) throw new SignerRefused(err.message, err.code, err.status, err.checks);
+      throw new SignerUnavailable(`the signing service couldn't answer: ${err.message}`);
+    }
+  }
+  try {
+    const r = await axios.post(`${env.signerServiceUrl}${path}`, body, { headers: { authorization: `Bearer ${await idToken(env.signerServiceUrl)}` }, timeout: 30_000 });
+    return r.data;
+  } catch (err) {
+    const d = err.response?.data;
+    if (err.response && err.response.status < 500 && d?.error) throw new SignerRefused(d.error, d.code, err.response.status, d.checks);
+    throw new SignerUnavailable(`the signing service didn't answer: ${d?.error || err.message}`);
+  }
+}
+
+const policy = () => require('./policy');
+/** Asks for an action to be signed: { payload, checks }. */
+const sign = req => call('/internal/signer/hl/sign', req, b => policy().sign(b));
+/** Sends terms the user just signed: { stored, terms }. */
+const sendTerms = body => call('/internal/signer/hl/terms', body, b => policy().receiveTerms(b));
+/** The terms in force for an agent, as the signing service holds them: { terms } (null when there are none). */
+const currentTerms = agent => call('/internal/signer/hl/terms/current', { agent }, b => policy().currentTerms(b.agent).then(t => ({ terms: t })));
+
+module.exports = { sign, sendTerms, currentTerms, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

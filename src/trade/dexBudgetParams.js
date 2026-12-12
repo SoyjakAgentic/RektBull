@@ -5,7 +5,7 @@
  * coin's pool there, and how that pool swaps) are fixed in it. This one list is read by the checks on copies of each
  * chain (contracts/test/dexBudgets*.test.js), by the trade service, and by the deployment.
  *
- * Every factory below was read onchain on 3 December 2026: each returned its pool for the chain's wrapped native coin
+ * Every factory below was read onchain on 3 December 2026 (Robinhood Chain's on 6 December): each returned its pool for the chain's wrapped native coin
  * and USDC (Uniswap v2 and v3, SushiSwap v2, PancakeSwap v2 and v3, Camelot v2 and v3, Aerodrome's classic factory and
  * Slipstream's first factory); Slipstream's second factory has no WETH/USDC pool at tick spacing 100 but is
  * Aerodrome's newer concentrated-liquidity factory. Uniswap v4's PoolManager has code at each address.
@@ -25,6 +25,12 @@ const v4 = factory => ({ name: 'Uniswap v4', lookup: LOOKUP.v4, swapKind: SWAP.v
 const UNI_V3 = '0x1f98431c8ad98523631ae4a59f267346ea31f984'; // Ethereum and Arbitrum
 const PCS_V3 = '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'; // the same on every chain
 const bases = chain => TRADE_CHAINS[chain].bases;
+
+// 0x (the contract's venue ZEROEX, 255): only for a coin no venue below has. AllowanceHolder (Cancun chains; the same
+// code at the same address on all five, read 6 December 2026) and the Settler registry (0x's Deployer), whose
+// ownerOf(2) names the Settler an AllowanceHolder call reaches. Both are fixed in the contract; Settler is read from the
+// registry at each trade, as 0x asks integrators to (never a Settler address written down).
+const ZEROEX = { venue: 255, allowanceHolder: '0x0000000000001ff3684f28c67538d4d072c22734', registry: '0x00000000000004533fe15556b1e086bb1a72ceae', settlerFeature: 2 };
 
 // A venue's id in the contract is its place in the list, from 1.
 const PARAMS = {
@@ -80,6 +86,23 @@ const PARAMS = {
       v4('0x28e2ea090877bf75740558f6bfb36a5ffee9e9df'),
     ],
   },
+  // Robinhood Chain (added 6 December 2026): only venues whose code is the same as a deployment already listed here,
+  // read onchain that day (each contract's code with its own address masked: Uniswap's factory and PoolManager keep
+  // their own address in their code). Uniswap v2's factory is Base's; Uniswap v3's and SushiSwap v3's are Uniswap v3's
+  // factory, as on Arbitrum; the PoolManager is Base's and Arbitrum's. The chain's dollar is Paxos's USDG.
+  // Not included: Aero and Ramses v3 pools there swap like Slipstream and Uniswap v3, but their factories' code is
+  // their own (Aero's has an owner and a pool implementation it names), so they need a review of their own first.
+  robinhood: {
+    chainId: 4663,
+    wrapped: bases('robinhood').WETH.address,
+    stableQuotes: [bases('robinhood').USDG.address],
+    venues: [
+      v2('Uniswap v2', '0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f', 30),
+      v3('Uniswap v3', '0x1f7d7550b1b028f7571e69a784071f0205fd2efa'),
+      v3('SushiSwap v3', '0xe51960f1b45f1c9fb6d166e6a884f866fc70433b'),
+      v4('0x8366a39cc670b4001a1121b8f6a443a643e40951'),
+    ],
+  },
 };
 
 /** A venue's id (its place in the chain's list, from 1) by name. */
@@ -96,7 +119,8 @@ const constructorConfig = (chain, feeWallet) => {
   return {
     feeWallet, feeBps: FEE_BPS, wrapped: p.wrapped, stableQuotes: p.stableQuotes,
     venues: p.venues.map(({ lookup, swapKind, feeBps, factory }) => ({ lookup, swapKind, feeBps, factory })),
+    zeroExAllowanceHolder: ZEROEX.allowanceHolder, zeroExRegistry: ZEROEX.registry,
   };
 };
 
-module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, venueId, constructorConfig };
+module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, ZEROEX, venueId, constructorConfig };

@@ -4,12 +4,18 @@
  * check (and, for a token under a week old, the bundle check) already run and
  * the buy ready on the Trade desk for your own wallet to sign.
  *
- * How a trade is seen, on Base, Ethereum, Arbitrum and BNB Chain: every few
- * seconds, two eth_getLogs per chain ask for the ERC-20 Transfer events from
- * and to any followed wallet in the blocks since the last read (wallets in
- * groups of 100, everyone's in the same calls). Those queries name no contract,
- * so they go to your own RPC_URLS_<CHAIN> first, then keyless endpoints that
- * answer them (providers/chains.js TOPIC_LOGS_RPC). Per transaction and wallet:
+ * How a trade is seen, on every EVM chain the Trade desk trades on (Base,
+ * Ethereum, Arbitrum and BNB Chain always; Robinhood Chain, Polygon, HyperEVM,
+ * Avalanche, Monad, Arc, Optimism and Unichain once their RPC_URLS_<CHAIN> is
+ * set): where the chain's WebSocket URL is set, the chain pushes each followed
+ * wallet's Transfer events as they happen (services/walletStream.js), and the
+ * tracker reads the chain itself once a minute as a backstop; elsewhere, every
+ * few seconds. A read is two eth_getLogs per chain asking for the ERC-20
+ * Transfer events from and to any followed wallet in the blocks since the last
+ * read (wallets in groups of 100, everyone's in the same calls). Those queries
+ * name no contract, so they go to your own RPC_URLS_<CHAIN> first, then keyless
+ * endpoints that answer them (providers/chains.js TOPIC_LOGS_RPC). Per
+ * transaction and wallet:
  *
  *   - it received a token and gave something in the same transaction: a swap,
  *     so a buy of what came in (and a sale of what went out);
@@ -20,8 +26,9 @@
  *     ETH or BNB came back, which its receipt shows (the router unwrapping WETH
  *     or WBNB, with the amount, or four.meme's curve paying out); otherwise it
  *     was a transfer, a deposit or a repayment;
- *   - ETH, WETH, BNB, WBNB, stablecoins and VIRTUAL are what trades are paid
- *     in, not what is traded; a token minted to the wallet or burnt from it
+ *   - ETH, WETH, BNB, WBNB, stablecoins and VIRTUAL (and on the other chains,
+ *     the Trade desk's own bases: the wrapped native coin and the dollars) are
+ *     what trades are paid in, not what is traded; a token minted to the wallet or burnt from it
  *     (pool or vault shares, a loan's debt token, an LP token) means it isn't
  *     a trade.
  *
@@ -46,12 +53,16 @@
 const { ethers } = require('ethers');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const env = require('../config/env');
 const rpc = require('../providers/rpc');
 const prices = require('../providers/prices');
 const { cached } = require('../lib/cache');
 const passes = require('../payments/passes');
 const { SAFETY_PRO } = require('../payments/catalog');
 const { TRADE_CHAINS } = require('../trade/chains');
+const { topicLogsRpcUrls } = require('../providers/chains');
+
+const lower = a => String(a || '').toLowerCase();
 const agentStates = require('../admin/agentStates');
 
 class TrackerRefused extends Error {
@@ -60,9 +71,12 @@ class TrackerRefused extends Error {
 
 const FREE_WALLETS = 5;
 const PRO_WALLETS = SAFETY_PRO.follow.wallets;
-const CHAINS = ['base', 'ethereum', 'arbitrum', 'bsc'];
+// Every EVM chain the Trade desk trades on. One is read once it has endpoints that answer Transfer logs by topic alone:
+// keyless ones on the first four (TOPIC_LOGS_RPC), your own RPC_URLS_<CHAIN> on the rest (tracked(), below).
+const CHAINS = Object.keys(TRADE_CHAINS);
 // Further behind than two minutes, the read starts again from the newest block: a late alert isn't a signal.
 const MAX_BEHIND_S = 120;
+const LOOKUP = { ms: 10000 }; // the block-time lookups for one batch's automatic copies, all told (a setting for the tests)
 const WALLETS_PER_CALL = 100;
 const CHECK_MS = 8000; // the token and bundle checks an alert carries; past this it says they run on the Trade desk
 const ALERTS_PER_TICK = 20; // a wallet trading in bursts: the rest are recorded and shown, not alerted
@@ -78,8 +92,24 @@ const QUOTE = {
   bsc: { '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c': 'WBNB', '0x55d398326f99059ff775485246999027b3197955': 'USDT', '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d': 'USDC', '0xe9e7cea3dedca5984780bafc599bd69add087d56': 'BUSD' },
 };
 const NATIVE = { base: { symbol: 'ETH', wrapped: '0x4200000000000000000000000000000000000006' }, ethereum: { symbol: 'ETH', wrapped: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2' }, arbitrum: { symbol: 'ETH', wrapped: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1' }, bsc: { symbol: 'BNB', wrapped: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c' } };
+// The other chains: from the Trade desk's own bases (trade/chains.js, each read onchain). What trades are paid in is
+// every base but the native coin; the native coin is the base at the native address, wrapped as W<symbol>. Arc's native
+// coin is USDC itself (18 decimals natively, 6 as its ERC-20 at 0x3600…), with no wrapped form: its price is USDC's.
+const NATIVE_ADDRESS = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+for (const [chain, c] of Object.entries(TRADE_CHAINS)) {
+  if (QUOTE[chain]) continue;
+  const bases = Object.entries(c.bases);
+  QUOTE[chain] = Object.fromEntries(bases.filter(([, b]) => lower(b.address) !== NATIVE_ADDRESS).map(([sym, b]) => [lower(b.address), sym]));
+  const native = bases.find(([, b]) => lower(b.address) === NATIVE_ADDRESS);
+  const wrapped = native && c.bases[`W${native[0]}`];
+  NATIVE[chain] = native
+    ? { symbol: native[0], wrapped: wrapped ? lower(wrapped.address) : null }
+    : { symbol: 'USDC', wrapped: null, priced: lower(c.bases.USDC.address) };
+}
 
-const lower = a => String(a || '').toLowerCase();
+/** The chains read now: those with endpoints that answer Transfer logs by topic alone (providers/chains.js). */
+const tracked = () => CHAINS.filter(c => topicLogsRpcUrls(c).length > 0);
+
 const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 const pad32 = a => '0x' + lower(a).slice(2).padStart(64, '0');
 const unpad = t => '0x' + String(t).slice(-40).toLowerCase();
@@ -103,7 +133,7 @@ async function limitFor(accountId) {
 async function follow(accountId, { address, label } = {}) {
   const w = parseAddress(address);
   if (w.family === 'solana' && !require('../providers/yellowstone').configured()) {
-    throw new TrackerRefused('Following Solana wallets needs RektBull\'s Solana stream, which isn\'t switched on here yet. Wallets on Base, Ethereum, Arbitrum and BNB Chain (0x…) can be followed now.', 503);
+    throw new TrackerRefused(`Following Solana wallets needs RektBull's Solana stream, which isn't switched on here yet. Wallets on ${chainList(tracked())} (0x…) can be followed now.`, 503);
   }
   const { pro, limit } = await limitFor(accountId);
   const { rows: [{ n }] } = await db.query('SELECT count(*)::int AS n FROM followed_wallets WHERE account_id = $1 AND address <> $2', [accountId, w.address]);
@@ -180,6 +210,7 @@ async function unfollow(accountId, id) {
 /** A chain's name and transaction links: the Trade desk's EVM chains, and Solana (its own module, trade/solana.js). */
 const SOLANA = { label: 'Solana', explorerTx: sig => `https://solscan.io/tx/${sig}` };
 const chainOf = c => (c === 'solana' ? SOLANA : TRADE_CHAINS[c]);
+const chainList = cs => { const n = cs.map(c => TRADE_CHAINS[c].label); return n.length > 1 ? `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}` : n[0] || 'no chain yet'; };
 
 const tradeLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy#trade-card`;
 /** A buy alert's copy: the Trade desk prefilled with the follower's settings. The user's wallet still signs it. */
@@ -211,9 +242,9 @@ async function list(accountId) {
   return {
     wallets: wallets.rows.map(w => ({ id: w.id, address: w.address, family: w.family, label: w.label, created_at: w.created_at, copy: copyOf(w), auto_copy: !!w.auto_copy })),
     copy_limits: { min_usd: COPY_USD.min, max_usd: COPY_USD.max }, limit, free_limit: FREE_WALLETS, pro_limit: PRO_WALLETS, safety_pro: pro, alerts_on: on,
-    chains: [...CHAINS.map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
+    chains: [...tracked().map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
     trades: trades.map(t => presentTrade(t, t.label)),
-    source: 'Token transfers read from each chain every few seconds (ERC-20 Transfer events); on Solana, each followed wallet\'s transactions as the chain confirms them (Yellowstone gRPC). A check that couldn\'t run says why',
+    source: 'Token transfers (ERC-20 Transfer events) pushed by the chain as they happen where RektBull streams it, and read from each chain every few seconds where it doesn\'t (once a minute as a backstop where it does); on Solana, each followed wallet\'s transactions as the chain confirms them (Yellowstone gRPC). A check that couldn\'t run says why',
     note: 'A wallet\'s trades are information, not advice. Wallets that did well before can lose everything on the next trade, and some wallets trade to be copied.',
   };
 }
@@ -293,7 +324,7 @@ async function tradesIn(chain, logs, walletSet, txOf, receiptOf) {
       // WETH or WBNB, or four.meme's curve paying out). Otherwise it's a transfer, a deposit or a repayment.
       const r = await receiptOf(e.tx).catch(() => null);
       if (!r || lower(r.from) !== e.wallet || gave.some(([t]) => t === lower(r.to))) continue;
-      const unwrapped = (r.logs || []).filter(l => lower(l.address) === NATIVE[chain].wrapped && l.topics?.[0] === WITHDRAWAL);
+      const unwrapped = NATIVE[chain]?.wrapped ? (r.logs || []).filter(l => lower(l.address) === NATIVE[chain].wrapped && l.topics?.[0] === WITHDRAWAL) : [];
       const curve = chain === 'bsc' && (r.logs || []).some(l => lower(l.address) === FOURMEME_MANAGER);
       if (!unwrapped.length && !curve) continue;
       native = { native: true, amount: unwrapped.length ? BigInt(unwrapped[unwrapped.length - 1].data) : null };
@@ -320,7 +351,7 @@ async function describe(t) {
   // Worth: from what was paid or received when that's priced (ETH, a stablecoin), else from the token's own price.
   let usd = null;
   try {
-    const otherId = other.native ? `${t.chain}:${NATIVE[t.chain].wrapped}` : `${t.chain}:${other.token}`;
+    const otherId = other.native ? `${t.chain}:${NATIVE[t.chain].wrapped || NATIVE[t.chain].priced}` : `${t.chain}:${other.token}`;
     const tokenId = `${t.chain}:${t.token}`;
     const p = await within(prices.usdPrices([otherId, tokenId]), 5000, 'DefiLlama');
     if (other.amount !== null && p[otherId]) usd = other.amount * p[otherId];
@@ -412,7 +443,9 @@ async function followersOf(address) {
 function secondsPerBlock(chain, head) {
   return cached(`tracker:pace:${chain}`, 3600, async () => {
     const [a, b] = await Promise.all([head, head - 1000].map(n => rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + n.toString(16), false])));
-    return Math.max(0.05, (Number(a.timestamp) - Number(b.timestamp)) / 1000);
+    const s = (Number(a?.timestamp) - Number(b?.timestamp)) / 1000;
+    if (!Number.isFinite(s)) throw new Error(`${chain}: block times unreadable`); // never cached as a pace
+    return Math.max(0.05, s);
   });
 }
 
@@ -426,13 +459,32 @@ async function pool(items, n, fn) {
 
 /** Reads one chain from where it was left, records the trades, and raises the alerts. */
 async function tickChain(chain, wallets, budget) {
+  // The cursor, and the database's clock before the newest block is asked for: every block after it came after that
+  // moment, so it's what the cursor is stamped with (not the write's time, which is after the read's work).
+  const askedAt = Date.now(); // before the query: its own wait counts toward the last read's age
+  const { rows: [cur] } = await db.query(
+    `SELECT clock_timestamp() AS seen_at, c.block, EXTRACT(EPOCH FROM clock_timestamp() - c.updated_at)::float AS since_s
+       FROM (SELECT 1) one LEFT JOIN wallet_tracker_cursors c ON c.chain = $1`, [chain]);
   const head = Number(await rpc.evmRpc(chain, 'eth_blockNumber', []));
-  const { rows: [cur] } = await db.query('SELECT block FROM wallet_tracker_cursors WHERE chain = $1', [chain]);
-  let from = cur ? Number(cur.block) + 1 : head;
+  let from = cur.block != null ? Number(cur.block) + 1 : head;
   if (from > head) return { chain, blocks: 0, trades: 0 };
+  let copyBuys = true;
   if (head - from > 50) {
-    const maxBehind = Math.ceil(MAX_BEHIND_S / await secondsPerBlock(chain, head));
-    if (head - from > maxBehind) {
+    // Block times unreadable: every missed block came after the last read asked for the newest block (the cursor), so
+    // if that was within MAX_BEHIND_S they're all young enough and the read goes on from the cursor (a sale or an
+    // alert in them isn't lost). Otherwise how old they are can't be told, so they're treated as too old (their
+    // trades could start copies at today's prices) and the read starts again from the newest block, as when it's too
+    // far behind. Never stuck on it either: the next read goes on from there.
+    const { pace, err } = await secondsPerBlock(chain, head).then(p => ({ pace: p }), e => ({ err: e || new Error('no answer') }));
+    // The last read's age now, after the lookup's wait, not when the cursor was read.
+    const lastRead = Number(cur.since_s) + (Date.now() - askedAt) / 1000;
+    const tooOld = err ? !(lastRead <= MAX_BEHIND_S) : !(head - from <= Math.ceil(MAX_BEHIND_S / pace));
+    if (err) logger.warn('wallet tracker: block times unreadable', { chain, error: err.message, last_read_s: lastRead, reading_on: !tooOld });
+    // Read on without block times: the last read's time is no proof of the trades' age (a node can give a newest
+    // block that's minutes old), so they're recorded, alerted and their sales fire the copies' exits, but no buy in
+    // them starts an automatic copy.
+    if (err && !tooOld) copyBuys = false;
+    if (tooOld) {
       logger.warn('wallet tracker: behind, starting again from the newest block', { chain, skipped: head - from });
       from = head;
     }
@@ -441,35 +493,127 @@ async function tickChain(chain, wallets, budget) {
   const txOf = hash => cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
   const receiptOf = hash => cached(`tracker:receipt:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionReceipt', [hash]));
   const found = await module.exports.tradesIn(chain, logs, new Set(wallets), txOf, receiptOf);
+  const { trades } = await record(chain, found, budget, { copyBuys });
+  await db.query(
+    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, $3)
+     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = EXCLUDED.updated_at`, [chain, head, cur.seen_at]);
+  return { chain, blocks: head - from + 1, trades };
+}
 
-  // Recorded first (a trade seen before is skipped), then the checks for the new buys, each token once and
-  // several at a time, so one slow check doesn't hold up the rest; then one alert per follower.
+/**
+ * Records the trades found on a chain (read by tickChain, or pushed: services/walletStream.js) and acts on the new
+ * ones. Recorded first (a trade seen before is skipped, so one both pushed and read is acted on once), then the copies
+ * and the alerts at once, neither waiting for the other: a slow block-time lookup for a copy holds up no alert.
+ */
+async function record(chain, found, budget, { source = 'read', copyBuys = true } = {}) {
+  if (!found.length) return { trades: 0 };
+  // Those recorded already (the backstop reading what the stream had) aren't described again.
+  const { rows: known } = await db.query(
+    `SELECT tx_hash, wallet, token, side FROM wallet_trades WHERE chain = $1 AND tx_hash = ANY($2::text[])`, [chain, [...new Set(found.map(d => d.tx))]]);
+  const seen = new Set(known.map(k => `${k.tx_hash}|${k.wallet}|${k.token}|${k.side}`));
   const fresh = [];
-  for (const d of await pool(found, 4, describe)) {
+  for (const d of await pool(found.filter(d => !seen.has(`${d.tx}|${d.wallet}|${d.token}|${d.side}`)), 4, describe)) {
     const { rows } = await db.query(
       `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token, symbol, amount, other, usd)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (chain, tx_hash, wallet, token, side) DO NOTHING RETURNING id`,
       [chain, d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]);
     if (rows.length) fresh.push(d);
   }
+  const [copied, alerted] = await Promise.allSettled([startCopies(chain, fresh, { source, copyBuys }), sendAlerts(chain, fresh, budget, source)]);
+  for (const r of [copied, alerted]) if (r.status === 'rejected') throw r.reason;
+  return { trades: fresh.length };
+}
+
+/** The copies' side of record(): the exits a sale fires, then the automatic copies of fresh buys. */
+async function startCopies(chain, fresh, { source, copyBuys }) {
   // Every sale fires the copies' stop-losses that sell with this wallet, alerted or not.
   for (const d of fresh.filter(x => x.side === 'sell')) await copySold(d);
-  // Every buy on BNB Chain or Base that someone copies automatically, with a copy budget (trade/memeBudgets.js).
-  if (['base', 'bsc'].includes(chain)) for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx);
-  // And on every EVM chain, with a copy budget in DEX pools (trade/dexBudgets.js): the pool it bought in and its price.
-  for (const d of fresh.filter(x => x.side === 'buy')) await require('../trade/dexBudgets').onFollowedBuy(chain, d);
+  // Every buy someone copies automatically, with a copy budget: on BNB Chain or Base (trade/memeBudgets.js), and on
+  // every EVM chain in DEX pools (trade/dexBudgets.js). Not when the buys' age can't be told (copyBuys false: read
+  // without block times): they're recorded and alerted only. And only a buy whose own block is at most MAX_BEHIND_S
+  // old, by that block's time: not the newest block's number (a node can give one minutes old) nor how far behind the
+  // read was. A block time that can't be read: not copied.
+  const newBuys = await copiedAutomatically(chain, fresh.filter(x => x.side === 'buy'));
+  if (!newBuys.length) return;
+  if (!copyBuys) return logger.warn('wallet tracker: buys of unknown age; not copied automatically', { chain, source, buys: newBuys.length });
+  const buysToCopy = await youngEnough(chain, newBuys);
+  // Each signal carries its buy's deadline (notAfter): it's created only if that hasn't passed when the row is written,
+  // however long the lookups above and the handlers' own took.
+  if (['base', 'bsc'].includes(chain)) for (const { d, notAfter } of buysToCopy) await require('../trade/memeBudgets').onFollowedBuy(chain, d.wallet, d.token, d.tx, { notAfter });
+  for (const { d, notAfter } of buysToCopy) await require('../trade/dexBudgets').onFollowedBuy(chain, d, { notAfter });
+}
+
+/**
+ * The buys that may start an automatic copy: a copy service is on here, and someone copies the wallet automatically.
+ * Only these need their block's time (the handlers check the budgets themselves).
+ */
+async function copiedAutomatically(chain, buys) {
+  const meme = env.memeBudgetsEnabled && ['base', 'bsc'].includes(chain), dex = !!env.dexBudgetsEnabled;
+  if (!buys.length || !(meme || dex)) return [];
+  // Followed with auto_copy by an account that has a copy budget open on this chain (the handlers' own condition), so
+  // switching auto_copy on alone makes no lookups.
+  const { rows } = await db.query(
+    `SELECT DISTINCT f.address FROM followed_wallets f
+      WHERE f.address = ANY($1::text[]) AND f.auto_copy AND (
+        ($2 AND EXISTS (SELECT 1 FROM meme_budgets b WHERE b.account_id = f.account_id AND b.kind = 'copy' AND b.state = 'open' AND b.valid_until > now() AND b.chain = $4))
+        OR ($3 AND EXISTS (SELECT 1 FROM dex_budgets b WHERE b.account_id = f.account_id AND b.state = 'open' AND b.valid_until > now() AND b.chain = $4)))`,
+    [[...new Set(buys.map(d => d.wallet))], meme, dex, chain]);
+  const copied = new Set(rows.map(r => r.address));
+  return buys.filter(d => copied.has(d.wallet));
+}
+
+/** The alerts' side of record(): the checks for the new buys, each token once and several at a time, then one alert per follower. */
+async function sendAlerts(chain, fresh, budget, source) {
   const toAlert = fresh.slice(0, Math.max(0, budget.left));
   budget.left -= toAlert.length;
-  if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, not_alerted: fresh.length - toAlert.length });
+  if (fresh.length > toAlert.length) logger.warn('wallet tracker: too many trades at once; recorded, not alerted', { chain, source, not_alerted: fresh.length - toAlert.length });
   const buys = [...new Set(toAlert.filter(d => d.side === 'buy').map(d => d.token))];
   const checks = Object.fromEntries(await pool(buys, 4, async token => [token, await checksFor(chain, token)]));
   for (const d of toAlert) {
     for (const f of await followersOf(d.wallet)) await require('./myAgents').raise(f.account_id, [alertFor(d, f, checks[d.token] || null)]);
   }
-  await db.query(
-    `INSERT INTO wallet_tracker_cursors (chain, block, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (chain) DO UPDATE SET block = EXCLUDED.block, updated_at = now()`, [chain, head]);
-  return { chain, blocks: head - from + 1, trades: fresh.length };
+}
+
+/**
+ * The buys whose block is at most MAX_BEHIND_S old by its own time, each with its deadline (notAfter: that block's
+ * time plus MAX_BEHIND_S, in seconds); the rest are logged and left uncopied. Each block is asked for once per batch,
+ * a failure too, several at a time, and all of them within LOOKUP.ms: a time not read by then counts as unknown, and
+ * no lookup starts after it. One timer for the batch ends the lookups under way and marks the time up, before any of
+ * them hears of it, so a lookup that ends with the time can't let another start (a timer per lookup, with the clock
+ * read again, could: a timer can fire a millisecond before the clock shows its time).
+ */
+async function youngEnough(chain, buys) {
+  const late = () => new Error(`the block times for copies took longer than ${LOOKUP.ms / 1000} seconds`);
+  let over = false, timer;
+  const timeUp = new Promise(resolve => { timer = setTimeout(() => { over = true; resolve(); }, LOOKUP.ms); });
+  const times = new Map(); // block -> its time, or why it couldn't be read
+  const timeOf = block => {
+    if (!times.has(block)) {
+      // None started once the time is up (here, or after the cache was read): an answer then would be of no use.
+      times.set(block, over ? Promise.resolve(late()) : Promise.race([
+        cached(`tracker:blocktime:${chain}:${block}`, 3600, async () => {
+          if (over) throw late();
+          const b = await rpc.evmRpc(chain, 'eth_getBlockByNumber', ['0x' + block.toString(16), false]);
+          const t = Number(b?.timestamp);
+          if (!Number.isFinite(t) || t <= 0) throw new Error(`${chain}: block ${block} time unreadable`); // never cached
+          return t;
+        }),
+        timeUp.then(() => { throw late(); }),
+      ]).catch(err => err));
+    }
+    return times.get(block);
+  };
+  // Each buy's age is taken as soon as its block's time is in.
+  try {
+    const checked = await pool(buys, 4, async d => {
+      const t = Number.isSafeInteger(Number(d.block)) && Number(d.block) > 0 ? await timeOf(Number(d.block)) : new Error('no block');
+      const age = t instanceof Error ? null : Date.now() / 1000 - t;
+      if (age !== null && age <= MAX_BEHIND_S) return { d, notAfter: t + MAX_BEHIND_S };
+      logger.warn('wallet tracker: buy too old or of unknown age; not copied automatically', { chain, tx: d.tx, block: d.block, age_s: age, error: t instanceof Error ? t.message : undefined });
+      return null;
+    });
+    return checked.filter(Boolean);
+  } finally { clearTimeout(timer); }
 }
 
 /**
@@ -496,21 +640,50 @@ async function copySold(d) {
   return 0;
 }
 
-/** One pass over every chain (the worker runs it every few seconds). */
+const lastRead = new Map(); // chain -> when the tracker last read it itself (ms)
+
+/**
+ * How many more trades may be alerted now: ALERTS_PER_TICK every 5 seconds, shared by every chain and by the pushed
+ * trades (services/walletStream.js), as when every chain was read in one pass. The rest are recorded and shown.
+ */
+let alerts = { at: 0, left: ALERTS_PER_TICK };
+function alertWindow(now = Date.now()) {
+  // Reset in place: a pass still recording under the last window charges the same budget, never a second one.
+  if (now - alerts.at >= 5000) { alerts.at = now; alerts.left = ALERTS_PER_TICK; }
+  return alerts;
+}
+
+/**
+ * One pass over the chains that are due (the worker runs it every 5 seconds): a chain whose Transfers are pushed
+ * (services/walletStream.js) is read itself every `backstop_s`, and at once after its connection opens; any other,
+ * every `poll_s`.
+ */
 async function tick() {
   if (agentStates.isOff('wallet_tracker')) return [];
   const wallets = await walletsWatched();
   if (!wallets.length) return [];
-  const budget = { left: ALERTS_PER_TICK };
-  const out = await Promise.allSettled(CHAINS.map(c => tickChain(c, wallets, budget)));
+  const stream = require('./walletStream');
+  const chains = tracked();
+  const pace = await stream.paces(chains);
+  const now = Date.now();
+  // Polled every 5 seconds: every run (the job's own pace). Slower: when due, with a second's slack.
+  const due = chains.filter(c => pace[c] <= 5 || now - (lastRead.get(c) || 0) >= pace[c] * 1000 - 1000);
+  const budget = alertWindow();
+  const marks = Object.fromEntries(due.map(c => [c, stream.mark(c)])); // the catch-ups these reads answer
+  const out = await Promise.allSettled(due.map(c => tickChain(c, wallets, budget)));
   return out.map((r, i) => {
-    if (r.status === 'rejected') logger.warn('wallet tracker: a chain couldn\'t be read', { chain: CHAINS[i], error: r.reason.message });
-    return r.status === 'fulfilled' ? r.value : { chain: CHAINS[i], error: r.reason.message };
+    if (r.status === 'rejected') {
+      logger.warn('wallet tracker: a chain couldn\'t be read', { chain: due[i], error: r.reason.message });
+      return { chain: due[i], error: r.reason.message };
+    }
+    lastRead.set(due[i], now);
+    stream.read(due[i], marks[due[i]]);
+    return r.value;
   });
 }
 
 module.exports = {
-  setAutoCopy,
-  follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  TrackerRefused, CHAINS, QUOTE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, KEEP_DAYS, ALERTS_PER_TICK,
+  setAutoCopy, _lastRead: lastRead,
+  follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
+  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, LOOKUP, KEEP_DAYS, ALERTS_PER_TICK,
 };

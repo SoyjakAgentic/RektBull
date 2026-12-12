@@ -29,9 +29,9 @@ async function balance(accountId, c = db) {
 const hasRoom = async accountId => (await balance(accountId)) > 0;
 
 /** Counts a run's AI cost (or a proposal's price) against the top-up. */
-async function use(accountId, usd, ref = crypto.randomUUID(), note = null) {
+async function use(accountId, usd, ref = crypto.randomUUID(), note = null, c = db) {
   if (!(usd > 0)) return;
-  await db.query(`INSERT INTO ai_topups (account_id, usd, kind, ref, note) VALUES ($1, $2, 'use', $3, $4) ON CONFLICT (ref) DO NOTHING`, [accountId, -usd, String(ref), note]);
+  await c.query(`INSERT INTO ai_topups (account_id, usd, kind, ref, note) VALUES ($1, $2, 'use', $3, $4) ON CONFLICT (ref) DO NOTHING`, [accountId, -usd, String(ref), note]);
 }
 
 /** Buys a top-up of `usd` (one of SIZES_USD), paid with credits or points. */

@@ -5,6 +5,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY src ./src
 COPY migrations ./migrations
+COPY migrations-signer ./migrations-signer
 COPY public ./public
 USER node
 EXPOSE 8080

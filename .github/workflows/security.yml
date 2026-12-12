@@ -45,7 +45,8 @@ jobs:
 
   dependencies:
     # Known vulnerabilities in every lockfile (npm, Cargo, pip), from OSV (GitHub's advisories, RustSec, PyPA), with
-    # the reviewed exceptions in osv-scanner.toml.
+    # the reviewed exceptions in each lockfile's own directory's osv-scanner.toml (contracts/, snap/, solana/). No
+    # --config: one would apply its exceptions to every lockfile in the repository.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -58,7 +59,7 @@ jobs:
         run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
         env:
           GOTOOLCHAIN: auto
-      - run: ~/go/bin/osv-scanner scan source -r --config osv-scanner.toml .
+      - run: ~/go/bin/osv-scanner scan source -r .
 
   codeql:
     # GitHub's CodeQL (free for public repositories): data-flow analysis of the JavaScript, the Python analyzer and

@@ -16,7 +16,8 @@ Crypto only. Every paid run goes through the same payment gate
 | **AI proposal fee** | Acting on a Polymarket AI proposal: $0.25 of Safety Pro AI credits, once (seeing it is free). Meme coin picks are free (docs/MEME_PROPOSALS.md) | Yes (Safety Pro) | `forecasts/proposals.js` |
 | **Automation fee** (Polymarket) | Each automatic entry RektBull's Session Key places that fills: 1% of what filled, at least $0.25, from Safety Pro AI credits, on top of the AI builder fee | Yes (wallet sign-in; Safety Pro) | `polymarket/auto.js` |
 | **Predictions fee** (a Polymarket builder code) | Each order prepared on `/predictions`: 0.1% of what fills, charged by Polymarket on the fill | Yes (wallet sign-in) | `polymarket/desk.js`, `polymarket/orders.js` |
-| **Perps fee** (a Hyperliquid builder code) | Each perp order RektBull sends to Hyperliquid, placed by the user or by their agent: 0.01% of what fills, taken by Hyperliquid on the fill. A fix from a RektBull proposal (a stop-loss, reducing by half): 0.05% | Yes (wallet sign-in) | `hyperliquid/relay.js`, `routes/hyperliquid.js`, `hyperliquid/protect.js` |
+| **Agent key fee** (Hyperliquid automatic trading only) | Each automatic-trading approval (up to 30 days): $3 (`HL_AGENT_KEY_FEE_USD`) of Safety Pro AI credits, the allowance first, then a top-up, charged once, when Hyperliquid accepts the approval; not refunded if it ends early. It pays for the approval's own agent key in Cloud KMS (docs/HYPERLIQUID.md, "The agent key fee") | Yes (Safety Pro) | `hyperliquid/keyFee.js` |
+| **Perps fee** (a Hyperliquid builder code) | Each perp order RektBull sends to Hyperliquid, placed by the user or by their agent: 0.025% of what fills, taken by Hyperliquid on the fill. A fix from a RektBull proposal (a stop-loss, reducing by half): 0.05% | Yes (wallet sign-in) | `hyperliquid/relay.js`, `routes/hyperliquid.js`, `hyperliquid/protect.js` |
 | **Cross-chain swap fee** (Relay app fee, LI.FI integrator fee) | Each cross-chain swap: 0.5% of what's sent, on top of the provider's own, shown in the quote. Relay keeps it as a balance at Relay that the fee wallet claims (its own signature); LI.FI pays it onchain in the same transaction (docs/CROSSCHAIN.md) | Yes (wallet sign-in) | `trade/crosschain.js`, `trade/crosschainFees.js` |
 | **Referral cash** (paid out, not charged) | Of each fee a referred user pays, for 12 months: 30% to the referrer and 10% to the referred user, withdrawn by them from RektBull's payout wallets (a float the owner tops up) to their own wallet, signed by that wallet (docs/REFERRALS.md) | Yes (wallet sign-in) | `rewards/referrals.js`, `rewards/payouts.js` |
 | **CoW Swap partner fee** | Each filled CoW order: `SWAP_FEE_BPS` (1%) of the trade, a partner fee in the order's appData, taken by CoW at settlement only if it fills and shown in the quote. CoW pays it weekly in WETH on Ethereum, keeping CoW DAO's 25% (docs/COWSWAP.md) | Yes (wallet sign-in) | `trade/cow.js` |
@@ -293,13 +294,15 @@ fee is what RektBull's checks and the prepared trade cost.
 Perp orders sent through RektBull ([HYPERLIQUID.md](HYPERLIQUID.md)) carry a
 **builder code**: `builder: { b, f }` in the order, where `b` is RektBull's
 builder address (`HL_BUILDER_ADDRESS`, a public address only) and `f` the fee
-in tenths of a basis point (`HL_BUILDER_FEE_TENTHS_BPS`, default 10 = 0.01%).
-The default is what Axiom charges on Hyperliquid ("Axiom takes a 0.01% fee per
-transaction", docs.axiom.trade/perpetuals/deposit, read 16 November 2026).
+in tenths of a basis point (`HL_BUILDER_FEE_TENTHS_BPS`, default 25 = 0.025%: the owner, 6 December 2026).
+The default is level with what trading terminals charge on Hyperliquid: Axiom
+0.024% and Based about 0.025%, against Insilico 0.01%, Phantom 0.05% and
+MetaMask 0.1% (WatchCrypto, measured from Hyperliquid's fills 23 to 29 November
+2026; Proliquid, from the apps' docs, 3 November 2026). It was 0.01% before.
 
 - **The user approves it once.** Their wallet signs Hyperliquid's
   `approveBuilderFee` for RektBull's builder address with a **maximum rate**
-  (the same 0.01%). Hyperliquid refuses any order whose fee is above what the
+  (the same 0.025%). Hyperliquid refuses any order whose fee is above what the
   user approved, and caps builder fees on perps at 0.1% whatever is approved.
   It is not a token approval (no token can be pulled with it) and not a
   recurring pull.
@@ -322,7 +325,7 @@ transaction", docs.axiom.trade/perpetuals/deposit, read 16 November 2026).
     decides the trades.
   - The relay accepts these rates only on the trade service's own orders,
     never from the page.
-  - Orders the user decides, signed or queued for the agent, still carry 0.01%,
+  - Orders the user decides, signed or queued for the agent, still carry 0.025%,
     even when a proposal guided them.
 - **Orders from a RektBull proposal: 0.05%** (`HL_PROPOSAL_FEE_TENTHS_BPS`,
   the owner, 23 November 2026). This is a fix for a position the user holds:
@@ -331,7 +334,7 @@ transaction", docs.axiom.trade/perpetuals/deposit, read 16 November 2026).
     fee is only on what fills.
   - Hyperliquid sets the builder fee per order, so it's the same builder
     address. The user approves the higher rate once, and their own orders
-    still carry 0.01%.
+    still carry 0.025%.
   - The relay accepts 0.05% only on a live proposal's reduce-only orders, in
     its market, for the account it was made for.
 - **Unset address, no fee.** With `HL_BUILDER_ADDRESS` unset, orders are sent
@@ -350,7 +353,7 @@ transaction", docs.axiom.trade/perpetuals/deposit, read 16 November 2026).
 
 Orders through RektBull on Aster ([ASTER.md](ASTER.md)) carry **Aster Code**, Aster's builder fee: each order names
 RektBull's builder address (`ASTER_BUILDER_ADDRESS`, a public address registered on Aster) and its rate
-(`ASTER_BUILDER_FEE_RATE`, 0.01% by default, the same as Hyperliquid's; Aster's cap is 0.1%).
+(`ASTER_BUILDER_FEE_RATE`, 0.025% by default, the same as Hyperliquid's; Aster's cap is 0.1%).
 
 - **The user approves it once**: their wallet signs Aster's `ApproveBuilder` for RektBull's builder with a most-per-fill
   rate. Aster refuses an order whose rate is above it. It isn't a token approval and can't be raised without a new
@@ -361,9 +364,26 @@ RektBull's builder address (`ASTER_BUILDER_ADDRESS`, a public address registered
   close), and a fee approval only for that builder at that rate.
 - **Trades RektBull decides** (copy trading onto Aster, [ASTER.md](ASTER.md)) carry `ASTER_AUTO_FEE_RATE` (0.05%) to open
   and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit, nothing at a loss, the same as Hyperliquid's; the
-  user approves up to 0.10% once to use them. Orders the user queues carry their own 0.01%. The relay accepts the higher
+  user approves up to 0.10% once to use them. Orders the user queues carry their own 0.025%. The relay accepts the higher
   rates only from the trade service.
 - Aster requires the builder to hold at least 100 ASTER in its futures account. Points on Aster fills aren't credited yet.
+
+## GMX perps fees (UI fee)
+
+Orders prepared on `/gmx` ([GMX.md](GMX.md)), which the user's own wallet sends to GMX's contracts on Arbitrum, name
+RektBull's **UI fee receiver** (`GMX_UI_FEE_RECEIVER`, a public address). GMX fixes the receiver's rate into each order
+when it's created and takes the fee from the order's size **only when it executes**; a cancelled order pays nothing.
+
+- **The rate is set onchain by the receiver** (`ExchangeRouter.setUiFeeFactor`), capped by GMX at 0.1%; it's meant to
+  be 0.025%. The server reads it before preparing any order and prepares nothing while it's above
+  `GMX_UI_FEE_TENTHS_BPS` (25 = 0.025%).
+- **No approval for the fee**: the only approval is the order's own USDC, exactly, to GMX's Router, for trading.
+- The receiver claims what's built up with `ExchangeRouter.claimUiFees`. Points and referral credit on GMX fees aren't
+  counted yet.
+- **GMX's referral program** (`GMX_REFERRAL_CODE`, [GMX.md](GMX.md#gmxs-referral-program-rektbulls-code)): for a trader
+  with no code of their own, orders carry RektBull's code, so GMX gives back part of **its own** position fee: on GMX's
+  first tier, 5% off for the trader and 5% to RektBull. It's paid from GMX's fee, never charged to the trader; GMX keeps
+  any code a trader already has.
 
 ## Polymarket fees (builder code)
 

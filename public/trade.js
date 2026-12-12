@@ -204,7 +204,7 @@
     tradeState.seq++; // a preview still on its way is for the trade as it was
     $('go').disabled = !(isSell() && tokenOk());
     $('token-link').hidden = !tokenOk() || !['base', 'ethereum', 'arbitrum', 'bsc'].includes($('chain').value);
-    $('token-link').href = `/token?chain=${$('chain').value}&token=${$('token').value.trim().toLowerCase()}`;
+    $('token-link').href = `/token?chain=${encodeURIComponent($('chain').value)}&token=${encodeURIComponent($('token').value.trim().toLowerCase())}`;
     if (!tokenOk()) { $('plan').hidden = true; say('trade-msg', ''); return; }
     debounce = setTimeout(previewNow, 500);
   }

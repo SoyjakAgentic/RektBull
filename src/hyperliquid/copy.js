@@ -76,7 +76,12 @@ function status(venue = 'hyperliquid') {
     doesnt_copy: 'Adds and partial reductions, positions the trader held before you started, anything in a market where you hold a position copying didn\'t open, and an open once the price has moved past the limit since the trader\'s entry.',
     delay: `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
     ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' } : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
-    enforced_by_rektbull: `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`,
+    enforced_by_rektbull: venue === 'aster'
+      ? `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`
+      : `Your automatic-trading terms (per trade, per 24 hours, leverage, markets, and the market risks you chose) and the copy's own settings. These are checked by RektBull's signing service on every order, not onchain.`,
+    ...(venue === 'aster' ? {} : {
+      market_risks: 'A copy opens only where your terms allow: in a thin market, a market priced only by its exchange (a pre-launch token, a pre-IPO stock, an index) or a stock outside its market hours only if you chose that risk when you signed your terms. A trade the trader makes in a market you didn\'t choose isn\'t copied, and the copy says why. Change your choices under Automatic trading.',
+    }),
     most_you_can_lose: a.most_you_can_lose,
     not_advice: 'RektBull doesn\'t vet traders: any address can be copied. Past results don\'t predict future ones.',
   };
@@ -95,11 +100,25 @@ const presentTrade = t => ({
 
 /* ── reading traders ── */
 
-/** A Hyperliquid account's open positions. Throws when they can't be read: never taken as "no positions". */
+/**
+ * A Hyperliquid account's open positions: on Hyperliquid's own perps and on each HIP-3 dex automatic trading may open on
+ * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when any of them can't be read: never taken as
+ * "no positions", which would close the copies.
+ */
 async function positionsOf(user, ms = 0) {
-  const s = await hl.info({ type: 'clearinghouseState', user }, { ms });
-  if (!s || !Array.isArray(s.assetPositions)) throw new Error('Hyperliquid answered without a positions list');
-  return s.assetPositions.map(markets.position).filter(p => p.size > 0);
+  const read = async dex => {
+    const s = await hl.info({ type: 'clearinghouseState', user, ...(dex ? { dex } : {}) }, { ms });
+    if (!s || !Array.isArray(s.assetPositions)) throw new Error(`Hyperliquid answered without a positions list${dex ? ` for ${dex}` : ''}`);
+    return s.assetPositions.map(markets.position).filter(p => p.size > 0);
+  };
+  const auto = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
+  // Each dex automatic trading opens on is read; one whose markets couldn't be read is a failed read, never "no positions
+  // there" (that would close the copies). A dex that isn't tradable for a known reason (its margin token) has no copies.
+  const listed = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name)) : [];
+  const unread = listed.find(d => !d.tradable && /couldn't be read/.test(d.why || ''));
+  if (unread) throw new Error(`${unread.name}'s markets couldn't be read from Hyperliquid (${unread.why})`);
+  const dexes = listed.filter(d => d.tradable).map(d => d.name);
+  return (await Promise.all([read(null), ...dexes.map(read)])).flat();
 }
 
 async function part(fn) {
@@ -171,7 +190,7 @@ async function follow(account, body, { before } = {}) {
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
-  if (leader === env.hlAgentAddress || leader === relay.builder()?.b || leader === env.asterAgentAddress) no('That address is RektBull\'s own.', 400, 'bad_request');
+  if (leader === relay.builder()?.b || leader === env.asterAgentAddress || await require('./agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
   if (asterAuto && require('../aster/relay').builder()) {
     // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).
@@ -231,13 +250,18 @@ async function stop(account, id, { close = false } = {}) {
   if (f.status === 'active') {
     ({ rows: [row] } = await db.query(`UPDATE hl_copy_follows SET status = 'stopped', stop_reason = 'Stopped by you.', stopped_at = now() WHERE id = $1 RETURNING *`, [id]));
   }
+  // Opens this follow queued and hasn't sent yet are cancelled with it (audit B, finding 9); closes go ahead.
+  for (const table of ['hl_auto_intents', 'aster_auto_intents']) {
+    await db.query(`UPDATE ${table} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
+      WHERE follow_id = $1 AND status = 'queued' AND side <> 'close'`, [id]);
+  }
   const closes = [];
   if (close && f.venue === 'aster') return { follow: presentFollow(row), closes: await require('../aster/copy').closeAll(account, f) };
   if (close) {
     const { rows: open } = await db.query(`SELECT * FROM hl_copy_trades WHERE follow_id = $1 AND status = 'open'`, [id]);
     for (const t of open) {
       try {
-        const intent = await auto.queue(account, { coin: t.coin, side: 'close' }, { source: 'user', reason: `You stopped copying ${short(f.leader)} and closed its copies`, followId: f.id });
+        const intent = await auto.queue(account, { coin: t.coin, side: 'close' }, { source: 'user', reason: `You stopped copying ${short(f.leader)} and closed its copies`, followId: f.id, closeOf: t.open_intent });
         await db.query(`UPDATE hl_copy_trades SET status = 'closed', close_intent = $2, reason = 'Closed when you stopped copying.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
         closes.push({ coin: t.coin, intent });
       } catch (err) {
@@ -308,11 +332,12 @@ async function copyClose(f, p) {
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
-    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = 'The trader closed; your copy hadn\'t opened, so there was nothing to close.', closed_at = now() WHERE id = $1`, [t.id]);
+    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1`, [t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.']);
   }
   try {
+    // closeOf: the close is sized to what this copy filled, not the whole position (hyperliquid/auto.js, copiedSize).
     const intent = await auto.queue({ id: f.account_id, wallet: f.wallet }, { coin: p.coin, side: 'close' },
-      { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id });
+      { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent });
     await db.query(`UPDATE hl_copy_trades SET status = 'closed', close_intent = $2, reason = 'Closed when the trader closed.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
@@ -390,4 +415,4 @@ async function overview(account, { venue = 'hyperliquid' } = {}) {
   return { ...status(v), follows: follows.map(presentFollow), trades: trades.map(presentTrade) };
 }
 
-module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview };
+module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview, _positionsOf: positionsOf };

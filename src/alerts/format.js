@@ -27,6 +27,7 @@ const AGENT_LINKS = {
   agent_paused: { action: 'See your agents', path: () => '/agents#yours' },
   meme_watch: { action: 'Review the sell', path: a => a.detail?.sell || '/trade' },
   perps_guard: { action: a => (a.detail?.has_fix ? 'Review the fix' : 'See your position'), path: () => '/perps#protect-card' },
+  gmx_copy: { action: a => (a.detail?.kind === 'close' ? 'Review and close yours' : 'Review and copy'), path: a => a.detail?.link || '/gmx#copy-card' },
   polymarket_copy: { action: a => (a.detail?.automatic ? 'See what was copied' : 'Review and copy'), path: a => a.detail?.link || '/predictions#copy-card' },
   wallet_trade: { action: a => (a.detail?.copy ? `Copy it ($${a.detail.copy.usd}): review and sign` : a.detail?.side === 'buy' ? 'Review the buy' : 'See the token'), path: a => a.detail?.link || '/launches#follow-card' },
   solana_order: { action: 'See your orders', path: () => '/trade?chain=solana#sol-orders-card' },
@@ -42,7 +43,7 @@ function message(alert) {
     return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/research#review`, action: 'Review and publish' };
   }
   // A followed wallet's trade is a signal, not a risk: its severity is only named when the token check found a critical risk.
-  const plain = ['wallet_trade', 'polymarket_copy'].includes(alert.kind) && alert.severity === 'medium';
+  const plain = ['wallet_trade', 'polymarket_copy', 'gmx_copy'].includes(alert.kind) && alert.severity === 'medium';
   const lines = [
     plain ? alert.title : `${SEVERITY[alert.severity] || alert.severity}: ${alert.title}`,
     `Wallet ${short(alert.wallet)}`,

@@ -22,9 +22,10 @@ function memSet(key, value, ttlSeconds, now = Date.now()) {
   memory.set(key, { value, expiresAt: now + ttlSeconds * 1000 });
 }
 
-// The checks service (SERVICE_ROLE=checks) keeps its cache in its own memory only: it never trusts a result another
-// service wrote to the shared database, since its job is to check the trade service's proposals on its own.
-const dbEnabled = () => !!env.databaseUrl && env.serviceRole !== 'checks';
+// The checks service (SERVICE_ROLE=checks) and the signing service (signer) keep their cache in their own memory only:
+// neither trusts a result another service wrote to the shared database, since their job is to check the trade service's
+// proposals on their own.
+const dbEnabled = () => !!env.databaseUrl && env.serviceRole !== 'checks' && env.serviceRole !== 'signer';
 
 async function get(key) {
   const m = memGet(key);

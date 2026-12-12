@@ -32,6 +32,8 @@
     $('copy-rb').textContent = st.enforced_by_rektbull;
     $('copy-lose').textContent = st.most_you_can_lose;
     $('copy-advice').textContent = st.not_advice;
+    $('copy-risks-li').hidden = !st.market_risks;
+    $('copy-risks').textContent = st.market_risks || '';
     $('copy-off').hidden = !st.why_off;
     $('copy-off').textContent = st.why_off || '';
     const active = st.follows.filter(f => f.status === 'active');

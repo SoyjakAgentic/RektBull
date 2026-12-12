@@ -36,6 +36,17 @@ a settings change, not a rebuild, unless noted.
 | `max_insider_coins`: Meme Watch coins streamed per chain | 50, coins with an exit first | The rest get Meme Watch's 6-hour check instead of alerts within seconds | Raise in the admin panel |
 | `rankings_daily_budget`: four.meme events a day for the wallet rankings (BNB Chain), counted apart from `daily_budget` | 50,000 (four.meme sent about 10,000 a day of trades and creations when measured, 25 November 2026) | At it, the ranking stops counting until the next UTC day: partial on a busy day, and the page says so | Raise in the admin panel; 0 switches it off |
 
+## The Wallet Tracker's trades pushed (`services/walletStream.js`, admin panel: Controls, "Wallet Tracker over WebSocket")
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| `daily_budget`: pushed logs a day, all chains | 300,000 (about 9 million a month) | At it, the connections close until the next UTC day: every chain is read every `poll_s` seconds, so alerts still come within seconds, at the polling's cost | Raise in the admin panel; check the month's total against the plan |
+| `backstop_s`: how often a streamed chain is read itself | 60 seconds (10 to 60) | A pushed log that was lost is alerted up to a minute late | Lower in the admin panel (each read is 2 requests per 100 followed wallets, plus one) |
+| `poll_s`: how often a chain that isn't streamed is read | 5 seconds (5 to 60) | Slower alerts on chains without a WebSocket URL | Set `RPC_WS_<CHAIN>` instead |
+| Other Trade desk chains (Robinhood Chain, Polygon, HyperEVM, Avalanche, Monad, Arc, Optimism, Unichain) | Not read until `RPC_URLS_<CHAIN>` is set | Wallets aren't followed there | Set the chain's endpoint, and its WebSocket URL to stream it |
+
+Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how-a-trade-is-seen).
+
 ## Not built yet, to keep scope and cost down
 
 - **Wallet rankings on Base.** Virtuals' curve trades are emitted by a
@@ -70,6 +81,19 @@ allows only 10 users per IP, so followed traders are read over REST.
 | Traders watched in all | 30 (`HL_COPY_MAX_LEADERS`): 30 × 4 reads a minute × weight 2 = 240 weight a minute | A new trader can't be followed once 30 are watched; traders others already copy still can | Raise it, or read from a second IP |
 | How often a trader is read | Every 15 seconds (`HL_COPY_POLL_MS`) | Copies are placed about 15 to 30 seconds after the trader's trade | Lower it: the weight grows with it |
 | Traders per account | 3 (`MAX_FOLLOWS` in `copy.js`, a code change) | | |
+
+## GMX traders (`gmx/rankings.js`, `gmx/copy.js`)
+
+The board reads GMX's own indexer (free, no key): 4 queries of every account's period stats and 1 to 3 pages of the
+positions open now, at most once every 15 minutes (`lib/cache`), counted as `gmx-squid`. Followed traders' positions are
+read from GMX's Reader onchain, through `providers/rpc` on Arbitrum.
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| Traders read in all | 100 (`GMX_COPY_MAX_LEADERS`): one Multicall3 `eth_call` per 25, so 4 calls every 15 seconds, about 23,000 a day | A new trader can't be followed once 100 are read; traders others already follow still can | Raise it: each 25 more is one more call a read |
+| How often a trader is read | Every 15 seconds (`GMX_COPY_POLL_MS`) | An open or close is shown and alerted 15 to 30 seconds after it | Lower it: the calls grow with it |
+| Traders per account | 10 (`MAX_FOLLOWS` in `gmx/copy.js`, a code change) | | |
+| Open positions read for the board | 20 pages of 1,000 (`RULES.max_pages` in `gmx/rankings.js`) | Over that, the board says it couldn't be read (about 2,000 were open on 7 December 2026) | A code change |
 
 ## Other costs held down
 
