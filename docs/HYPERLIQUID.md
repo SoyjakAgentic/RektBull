@@ -675,6 +675,10 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
     never "margined in another token". A follower's own positions on the dex must be read before a copy opens there.
     A follow that starts a trader's first snapshot while a dex can't be read starts without it (the dex isn't in
     `read_dexes`), so the first read of that dex is its starting point; the user is told.
+    A follow of a trader whose snapshot already covers a dex that can't be read waits (503): what the trader opened
+    there meanwhile would otherwise be copied to the new follower once it's read. Each follow records what the trader
+    held when it started (`hl_copy_follows.baseline`): the first comparison after the follow, against a snapshot taken
+    before it, never copies those to it.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 

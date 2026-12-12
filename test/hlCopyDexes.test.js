@@ -111,4 +111,22 @@ test('copy trading: a dex read for the first time isn\'t copied; one that couldn
   await copy.watch(leader);
   assert.deepEqual(await copied(), ['long ETH', 'long xyz:TSLA']);
   assert.deepEqual(await snapshot(), ['BTC', 'ETH', 'xyz:TSLA']);
+
+  // The trader opens SOL, and someone follows them before the next read: the shared snapshot hasn't caught up, but SOL
+  // was held when they followed, so it isn't copied to them (it is to the earlier follower: copying is paused here, so
+  // that's a "skipped" row with the pause's reason).
+  held[''] = [pos('BTC', 1, 65000), pos('ETH', 2, 1800), pos('SOL', 10, 150)];
+  serve();
+  auto.activeGrant = async () => ({ max_trade_usd: 500, max_leverage: 5 });
+  auto.whyOff = () => null;
+  const { rows: [late] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ethers.Wallet.createRandom().address.toLowerCase()]);
+  const lf = await copy.follow(late, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  auto.activeGrant = activeGrant; auto.whyOff = whyOff;
+  assert.ok(lf.not_copied.includes('long SOL'));
+  serve();
+  await copy.watch(leader);
+  const sol = (await db.query(`SELECT f.account_id, t.reason FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id WHERE t.coin = 'SOL'`)).rows;
+  assert.equal(sol.length, 2);
+  assert.match(sol.find(r => r.account_id === late.id).reason, /held this when you started copying them/);
+  assert.match(sol.find(r => r.account_id === acct.id).reason, /paused/);
 });

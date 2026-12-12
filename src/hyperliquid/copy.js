@@ -250,9 +250,9 @@ async function follow(account, body, { before } = {}) {
     if (blind.length) no(`The trader's positions on ${blind.join(', ')} couldn't be read just now, so copying can't start yet (what they opened there meanwhile would be copied as new). Try again in a minute. Nothing was set up.`, 503, 'hyperliquid_unavailable');
     if (first) await saveSnapshot(c, leader, now, now.dexes);
     const { rows } = await c.query(
-      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue],
+      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue, baseline)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue, now.map(p => `${p.side} ${p.coin}`)],
     );
     return { ...rows[0], first };
   });
@@ -402,7 +402,16 @@ async function watch(leader) {
         // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
         const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
         for (const p of closed) await into.copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
-        for (const p of opened) await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+        // A follow made since the last snapshot: what the trader held when it started isn't new to it, though the snapshot
+        // (shared by every follower) hadn't caught up with it yet.
+        const held = new Date(f.created_at) > new Date(l.read_at) ? new Set(f.baseline || []) : new Set();
+        for (const p of opened) {
+          if (held.has(`${p.side} ${p.coin}`)) {
+            await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
+            continue;
+          }
+          await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+        }
       }
       logger.info('copied a trader', { leader, opened: opened.map(p => p.coin), closed: closed.map(p => p.coin), follows: follows.length });
     }
