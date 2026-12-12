@@ -436,7 +436,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   answer was lost does the same once it's read back as filled (that cancel is
   recorded with the close, in the same write, so a trade service that stops
   between the two leaves it to the passes below, which look for the copy's
-  exits again and cancel any still resting; an exit whose
+  exits again and cancel any still resting; until the cancel goes through,
+  the close tells the user it's under way and to cancel them on the Perps
+  page if that note stays, and it becomes the warning below if RektBull stops
+  trying; an exit whose
   state Hyperliquid can't give then is taken as still resting and cancelled;
   as before any order, nothing is signed unless the account still lists
   RektBull's agent, and nothing at all once the user has stopped automatic

@@ -450,7 +450,8 @@ test('a copy whose result couldn\'t be recorded keeps its stop-loss: its close c
   assert.doesNotMatch(o2.error, /weren't placed/, 'its stop-loss was placed, and the user isn\'t told otherwise');
 });
 
-test('a copy\'s close read back as filled records its exits\' cleanup with it: a stop before the cancel leaves it to the next passes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+/** A copy whose close, its answer lost, is read back as filled in full, and the service stops before its stop-loss is cancelled. */
+async function readBackThenStop(t) {
   const s = await setup(t);
   const leader = ethers.Wallet.createRandom().address.toLowerCase();
   s.held[leader] = [];
@@ -488,6 +489,15 @@ test('a copy\'s close read back as filled records its exits\' cleanup with it: a
   ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
   assert.equal(lc.status, 'done');
   assert.ok(lc.exits_missing_since, 'the cleanup was recorded with the close');
+  assert.match(lc.error, /stop-loss and take-profit are being cancelled: if this note stays, cancel them on the Perps page/, 'the user is told now');
+  return { s, lc };
+}
+
+test('a copy\'s close read back as filled records its exits\' cleanup with it: a stop before the cancel leaves it to the next passes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const rb = await readBackThenStop(t);
+  const { s } = rb;
+  let { lc } = rb;
+  let n;
   // The next passes find the stop-loss still resting and cancel it.
   await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [lc.id]);
   n = s.sent.length;
@@ -498,10 +508,25 @@ test('a copy\'s close read back as filled records its exits\' cleanup with it: a
   ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
   assert.equal(lc.exits_missing_since, null);
   assert.ok(lc.result.some(x => x.rechecked) && lc.result.some(x => x.cancelled?.includes(2)));
+  assert.doesNotMatch(lc.error, /being cancelled/); assert.match(lc.error, /Its stop-loss and take-profit were cancelled\./);
   // Nothing more is sent after that.
   n = s.sent.length;
   await auto.restoreExits();
   assert.equal(s.sent.length, n);
+});
+
+test('a copy\'s close read back as filled whose exits the next passes can\'t cancel in time warns the user', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const rb = await readBackThenStop(t);
+  const { s } = rb;
+  let { lc } = rb;
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [lc.id]);
+  const n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(s.sent.length, n, 'given up: nothing sent');
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.exits_missing_since, null);
+  assert.doesNotMatch(lc.error, /being cancelled/);
+  assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the warning stays');
 });
 
 test('a copy its stop-loss already closed isn\'t closed again, and its take-profit, still resting, is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

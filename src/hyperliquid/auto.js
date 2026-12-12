@@ -608,7 +608,7 @@ async function settle(r, { neverPlacedAfterMs }) {
   const u = await db.tx(async c => {
     const { rows: [d] } = await c.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4,
         exits_missing_since = CASE WHEN $5 THEN now() END WHERE id = $1 AND status = 'unknown' RETURNING *`,
-      [r.id, usd, JSON.stringify(recorded), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`, due || closed]);
+      [r.id, usd, JSON.stringify(recorded), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}${closed ? ` ${cancelPending(r.coin)}` : ''}`, due || closed]);
     if (!d || !r.close_of || !(Number(o.sz) > 0)) return d;
     const w = await closeRest(d, `Hyperliquid closed ${filledSz} of the copy's ${o.origSz} ${r.coin}`, c);
     return (await c.query('UPDATE hl_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [d.id, `${d.error} ${w}`])).rows[0];
@@ -671,6 +671,8 @@ async function afterCopyClosed(row, wallet) {
       warning = cancelLeftWarning(row.coin);
     }
   }
+  // A read-back's note that the cancel is under way (settle) gives way to how it went.
+  if (pending) warning = swapPending(row, warning || '') ?? warning;
   // One left resting is cancelled by the next passes (restoreExits), once signing is allowed again.
   const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
       exits_missing_since = CASE WHEN $4 THEN now() WHEN $5 THEN NULL ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
@@ -911,27 +913,29 @@ async function retryCancels(r) {
        exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
     [r.id, JSON.stringify(results), message, finished]);
   const finish = message => record(true, message);
+  // Stopping without having cancelled them: a read-back's note that the cancel was under way becomes the warning.
+  const giveUp = () => finish(swapPending(r, cancelLeftWarning(r.coin)));
   const done = new Set(past.flatMap(x => x.cancelled || []).map(Number));
   const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(Number))].filter(o => !done.has(o));
   const recheck = recheckDue(past);
   if (!left.length && !recheck) return finish(null);
-  if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return finish(null); // the warning stands
+  if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return giveUp(); // the warning stands
   const why = await mayNotSign(r.grant_id);
   if (why === 'automatic trading is paused by RektBull') return null; // tried again once the pause ends
-  if (why) return finish(null);
+  if (why) return giveUp();
   const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [r.grant_id]);
   let signer;
   try {
     signer = await grantSigner(g);
   } catch (err) {
-    if (err.code === 'agent_key_disabled') return finish(null);
+    if (err.code === 'agent_key_disabled') return giveUp();
     throw err;
   }
   const agent = await agentApproved(g);
   if (!agent.ok) {
     if (agent.unknown) return null;
     await endGrant(g, agent.why);
-    return finish(null);
+    return giveUp();
   }
   // Exits not yet looked for: one placed with its answer lost and unreadable at the close, or all of them when the
   // service stopped between recording a read-back close and cancelling them. Looked for again (a failed read throws).
@@ -948,12 +952,12 @@ async function retryCancels(r) {
   if (left.length) {
     const m = await markets.market(r.coin, { ms: 0 });
     const w = await cancelExits(left, m.asset, r, g, signer, results);
-    if (w) return record(false, null); // still resting: the next pass tries again
+    if (w) return record(false, swapPending(r, w)); // still resting: the next pass tries again, the user told
   }
   const warned = cancelLeftWarning(r.coin);
   return finish(String(r.error || '').includes(warned)
     ? r.error.replace(warned, 'The copy was closed; its stop-loss and take-profit were cancelled after a delay.')
-    : null);
+    : swapPending(r, 'Its stop-loss and take-profit were cancelled.'));
 }
 
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
@@ -1166,6 +1170,13 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
   return cancelLeftWarning(intent.coin);
 }
 const cancelLeftWarning = coin => `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+// Recorded with a copy's close read back as filled, until its exits' cancel has gone through (or not): see settle().
+const cancelPending = coin => `Its stop-loss and take-profit are being cancelled: if this note stays, cancel them on the Perps page, or they could close part of your own ${coin} position.`;
+/** The row's error with that note replaced by `to`; null when it has none. */
+const swapPending = (r, to) => {
+  const e = String(r.error || '');
+  return e.includes(cancelPending(r.coin)) ? e.replace(cancelPending(r.coin), to).replace(/\s+$/, '') : null;
+};
 const cancelLeft = results => results.some(x => x.exit && (x.not_cancelled?.length || x.recheck));
 /** Whether a close's copy has exits still to look for (a recheck marker not followed by a recheck). */
 const recheckDue = result => {
