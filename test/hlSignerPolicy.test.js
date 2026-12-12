@@ -7,8 +7,11 @@
  *   - an open: immediate-or-cancel, within the band, one at a time, with a client id signed once, in the terms' markets,
  *     under the per-trade and 24-hour amounts, isolated at no more than the cap, and the market rules with the user's
  *     opt-ins;
- *   - triggers that would fire at once, leverage over the cap, anything that isn't an order, cancel or leverage change,
- *     a signature that would live over a minute, an agent Hyperliquid doesn't show, a key disabled in KMS: refused.
+ *   - triggers that would fire at once or aren't reduce-only, leverage over the cap, anything that isn't an order, cancel
+ *     or leverage change, a signature that would live over a minute, an agent Hyperliquid doesn't show, a key disabled
+ *     in KMS: refused;
+ *   - the terms in force: only those the trade service holds too; ended terms stop opens, never closes, stops or cancels;
+ *   - the book's share exactly, with no allowance on top.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -58,7 +61,7 @@ async function setup(t) {
       userRole: body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
       orderStatus: { status: 'unknownOid' },
     }[body.type];
-    return v !== undefined ? v : hlSigner.answer(body, META, { leverage: s.leverage });
+    return v !== undefined ? v : hlSigner.answer(body, META, { leverage: s.leverage, bookUsd: s.bookUsd });
   });
   s.kms = fakeKms();
   agentKeys.setClientForTests(s.kms);
@@ -72,16 +75,18 @@ async function setup(t) {
 async function sendTerms(s, o = {}) {
   const b = await hlSigner.signedTerms(o.signer || s.user, { agent: s.agent, validUntil: Date.now() + 20 * DAY, limits: { ...LIMITS, ...o.limits }, optIns: o.optIns, issuedAt: o.issuedAt });
   if (o.signer) b.terms.account = s.user.address; // signed by another wallet, in this account's name
-  return policy.receiveTerms(b);
+  const r = await policy.receiveTerms(b);
+  s.termsAt = Math.max(s.termsAt || 0, r.terms.issued_at); // the terms the trade service holds: the latest sent
+  return r;
 }
 
 const open = (o = {}) => H.orderWire({ asset: o.asset ?? BTC, isBuy: o.isBuy ?? true, px: String(o.px ?? Math.round(MARK * 1.003)), sz: o.sz ?? '0.004', tif: o.tif ?? 'Ioc', cloid: 'cloid' in o ? o.cloid : H.cloid() });
 const close = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', ...o });
 const req = (s, action, o = {}) => {
   const nonce = o.nonce ?? Date.now();
-  return { account: s.wallet, agent: s.agent, key_version: s.keyVersion, action, nonce, expires_after: o.expiresAfter ?? nonce + 30000, purpose: 'test' };
+  return { account: s.wallet, agent: s.agent, key_version: s.keyVersion, action, nonce, expires_after: o.expiresAfter ?? nonce + 30000, purpose: 'test', terms_issued_at: 'termsAt' in o ? o.termsAt : s.termsAt };
 };
-const sign = (s, action, o) => policy.sign(req(s, action, o));
+const sign = (s, action, o = {}) => policy.sign(req(s, action, o), o.now ? { now: o.now } : undefined);
 const refused = (code, why) => err => {
   assert.ok(err instanceof policy.SignRefused, `${err.constructor.name}: ${err.message}`);
   assert.equal(err.code, code, err.message);
@@ -172,6 +177,9 @@ test('triggers, leverage, actions and signatures it never signs', { skip: !DB &&
   await assert.rejects(sign(s, H.orderAction([trig(MARK * 1.05, 'sl')])), refused('trigger_fires_now'));
   await assert.rejects(sign(s, H.orderAction([trig(MARK * 0.95, 'tp')])), refused('trigger_fires_now'));
   await assert.rejects(sign(s, H.orderAction([trig(MARK * 0.95, 'sl', MARK * 0.95 * 0.8)])), refused('trigger_too_wide'));
+  // A trigger that isn't reduce-only could open a position: never signed.
+  const opener = H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: false, trigger: { triggerPx: String(Math.round(MARK * 0.95)), isMarket: true, tpsl: 'sl' }, cloid: H.cloid() });
+  await assert.rejects(sign(s, H.orderAction([opener])), refused('not_reduce_only')); // the relay's rule, then the signing service's own
   // Leverage: isolated, at most the terms' cap.
   assert.ok((await sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 5 }))).payload.signature);
   await assert.rejects(sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 6 })), refused('over_leverage'));
@@ -187,4 +195,36 @@ test('triggers, leverage, actions and signatures it never signs', { skip: !DB &&
   // A key disabled in KMS signs nothing.
   for (const v of s.kms.keys.values()) if (v.wallet.address.toLowerCase() === s.agent) v.state = 'DISABLED';
   await assert.rejects(sign(s, H.orderAction([close()])), refused('agent_key_disabled'));
+});
+
+test('the terms in force: only those the trade service holds too; ended terms stop opens, never closes, stops or cancels', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  // The trade service holds other terms (older ones, where newer never reached it, or none): nothing that needs terms.
+  await assert.rejects(sign(s, H.orderAction([open()]), { termsAt: s.termsAt - 1 }), refused('terms_not_current'));
+  await assert.rejects(sign(s, H.orderAction([open()]), { termsAt: null }), refused('terms_not_current'));
+  await assert.rejects(sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 2 }), { termsAt: null }), refused('terms_not_current'));
+  assert.ok((await sign(s, H.orderAction([close()]), { termsAt: null })).payload.signature, 'a close needs no terms');
+  assert.ok((await sign(s, H.orderAction([open()]))).payload.signature, 'the same terms: signed');
+
+  // Once the terms have ended (the agent's approval still running): no opens or leverage changes; closes, stops and
+  // cancels as ever.
+  const later = Date.now() + 21 * DAY;
+  const at = { now: later, nonce: later };
+  await assert.rejects(sign(s, H.orderAction([open()]), at), refused('terms_ended'));
+  await assert.rejects(sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 2 }), at), refused('terms_ended'));
+  assert.ok((await sign(s, H.orderAction([close()]), at)).payload.signature, 'a close');
+  const stop = H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: true, trigger: { triggerPx: String(Math.round(MARK * 0.95)), isMarket: true, tpsl: 'sl' }, cloid: H.cloid() });
+  assert.ok((await sign(s, H.orderAction([stop]), at)).payload.signature, 'a stop-loss');
+  assert.ok((await sign(s, H.cancelAction([{ asset: BTC, oid: 7 }]), at)).payload.signature, 'a cancel');
+});
+
+test('the book\'s share exactly: no allowance on top of it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  // $1,000 within the band: 25% is $250, so an open of about $260 is refused (it would have passed with any slack).
+  s.bookUsd = 1000;
+  await assert.rejects(sign(s, H.orderAction([open()])), refused('over_book_share', /over 25% of BTC's book/));
+  s.bookUsd = 1100; // $275
+  assert.ok((await sign(s, H.orderAction([open()]))).payload.signature);
 });

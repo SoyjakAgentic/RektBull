@@ -15,7 +15,8 @@
  *                        market's first week), or average daily volume over the days it's been listed (up to 7) under
  *                        HL_AUTO_MIN_DAY_VOLUME_USD;
  *       exchange_priced: no outside price to check against (pre-launch markets, pre-IPO stocks, indexes, commodities,
- *                        a coin no outside exchange lists): the price is the exchange's own;
+ *                        a coin no outside exchange lists): the price is the exchange's own. Only where that's known:
+ *                        an outside price that couldn't be read refuses the open, whatever the user opted into;
  *       off_hours:       a stock whose market is closed (or whose hours couldn't be read).
  *
  * Every check names its source, and one that couldn't run says why. Hyperliquid has no listing date in its API: a
@@ -27,7 +28,11 @@ const exchanges = require('../providers/exchanges');
 
 const DAY = 86400000;
 const NEW_DAYS = 7;
-const SAME_ASSET_PCT = 20; // an outside price further away than this is another asset with the same ticker, not a check
+/**
+ * Outside listings under a Hyperliquid coin's ticker that are another asset (reviewed one by one; never inferred from a
+ * price that disagrees, which is refused): coin -> the venues not asked. Kraken's LIT is Litentry, not Lighter.
+ */
+const OTHER_ASSET = { LIT: ['kraken'] };
 const CANDLE_TTL_S = 600;
 const LISTING_SOURCE = `${hl.SOURCE}: candleSnapshot, daily candles (volume × the day's typical price)`;
 const BOOK_SOURCE = `${hl.SOURCE}: l2Book`;
@@ -113,8 +118,14 @@ async function outside(m) {
     const k = /^k[A-Z0-9]{2,}$/.exec(name); // Hyperliquid's thousand-unit markets (kPEPE is 1,000 PEPE)
     const base = k ? name.slice(1) : name;
     const mult = k ? 1000 : 1;
-    const { quotes, errors } = await exchanges.coinQuotes(base);
-    if (!quotes.length) return { none: errors.length ? `no outside price could be read (${errors.join('; ')})` : `neither Coinbase nor Kraken lists ${base} against the US dollar`, open: true };
+    const except = OTHER_ASSET[base.toUpperCase()] || [];
+    const { quotes, errors } = await exchanges.coinQuotes(base, { except });
+    // A venue that couldn't be read may list it: unknown, not "no outside price".
+    if (!quotes.length && errors.length) throw new Error(errors.join('; '));
+    if (!quotes.length) {
+      const other = except.length ? ` (${except.map(v => v[0].toUpperCase() + v.slice(1)).join(' and ')}'s ${base} is another asset)` : '';
+      return { none: `neither Coinbase nor Kraken lists ${base} against the US dollar${other}`, open: true };
+    }
     return { quotes: quotes.map(q => ({ price: q.mid * mult, source: q.source, spread_bps: q.spread_bps })), open: true };
   }
   if (OUTSIDE_PAIRS[name]) {
@@ -183,7 +194,10 @@ async function assess(m, { side, optIns = {}, now = Date.now(), shareSlack = 1 }
   try {
     o = await outside(m);
   } catch (err) {
-    o = { none: `no outside price could be read (${err.message})`, open: true };
+    // Not the same as no outside price: it may well have one. Refused, whatever the user opted into (and a stock's
+    // market hours aren't taken from a read that failed).
+    add('outside_price', false, `couldn't be read (${err.message})`, 'Coinbase Exchange and Kraken');
+    return result(`${m.coin}'s price elsewhere couldn't be read (${err.message}), so it couldn't be checked`, needs);
   }
   if (o.hours) add('market_hours', o.open, o.hours, o.hours_source);
   if (!o.open) needs.push('off_hours');
@@ -194,15 +208,12 @@ async function assess(m, { side, optIns = {}, now = Date.now(), shareSlack = 1 }
     const limit = env.hlAutoOutsidePriceBps / 10000;
     const gaps = o.quotes.map(x => ({ ...x, gap: Math.abs(m.oracle_px - x.price) / x.price }));
     const agree = gaps.find(x => x.gap <= limit);
-    const same = gaps.filter(x => x.gap * 100 < SAME_ASSET_PCT);
     if (agree) {
       add('outside_price', true, `oracle ${m.oracle_px}, ${agree.price.toPrecision(6)} on ${agree.source.replace(/'s .*$/, '')} (${pct(agree.gap)} apart; at most ${pct(limit)})`, agree.source);
-    } else if (!same.length) {
-      // Every outside price is far off: a different asset sharing the ticker, not this market's price.
-      add('outside_price', false, `the outside prices found (${gaps.map(x => `${x.price.toPrecision(6)} on ${x.source.replace(/'s .*$/, '')}`).join(', ')}) are over ${SAME_ASSET_PCT}% from ${m.coin}'s, so they're taken as another asset with the same ticker`, gaps.map(x => x.source).join(', '));
-      needs.push('exchange_priced');
     } else {
-      const g = same.sort((a, b) => a.gap - b.gap)[0];
+      // However far off: a bigger gap is no reason to stop checking (another asset under the same ticker is listed in
+      // OTHER_ASSET, once reviewed).
+      const g = gaps.sort((a, b) => a.gap - b.gap)[0];
       add('outside_price', false, `oracle ${m.oracle_px}, ${g.price.toPrecision(6)} on ${g.source.replace(/'s .*$/, '')} (${pct(g.gap)} apart; at most ${pct(limit)})`, g.source);
       return result(`${m.coin}'s price on Hyperliquid (${m.oracle_px}) is ${pct(g.gap)} from its price on ${g.source.replace(/'s .*$/, '')} (${g.price.toPrecision(6)}), over the ${pct(limit)} RektBull allows`, needs);
     }
@@ -230,4 +241,4 @@ function why(a) {
   return null;
 }
 
-module.exports = { assess, quick, why, listing, outside, closingDepth, parts, OPT_INS, OPT_IN_KEYS, NOT_STOCKS, MIN_ORDER_USD };
+module.exports = { assess, quick, why, listing, outside, closingDepth, parts, OPT_INS, OPT_IN_KEYS, NOT_STOCKS, OTHER_ASSET, MIN_ORDER_USD };

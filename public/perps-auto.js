@@ -11,6 +11,14 @@
   let st = null;
 
   const usd = v => (v === null || v === undefined ? '—' : `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
+  // A market as Hyperliquid names it: a HIP-3 dex in lower case before its colon (xyz:TSLA); the name in capitals, but
+  // for the k of Hyperliquid's thousand-unit markets (kPEPE).
+  const marketName = s => {
+    const i = s.indexOf(':');
+    const name = i < 0 ? s : s.slice(i + 1);
+    const n = /^k[A-Z0-9]{2,}$/.test(name) ? name : name.toUpperCase();
+    return i < 0 ? n : `${s.slice(0, i).toLowerCase()}:${n}`;
+  };
   const describe = i => (i.side === 'close' ? `Close ${i.coin}` : `${i.side === 'long' ? 'Long' : 'Short'} ${i.coin} ${usd(i.size_usd)} at ${i.leverage}x${i.stop_loss_pct ? `, stop ${i.stop_loss_pct}%` : ''}${i.take_profit_pct ? `, take profit ${i.take_profit_pct}%` : ''}`);
   const outcome = i => (i.status === 'done' ? `Done${i.filled_usd ? `: ${usd(i.filled_usd)} filled` : ''}` : i.status === 'failed' ? `Not done: ${i.error}` : i.status === 'cancelled' ? `Cancelled${i.error ? `: ${i.error}` : ''}` : i.status);
 
@@ -130,7 +138,7 @@
     const btn = $('auto-grant');
     btn.disabled = true;
     try {
-      const markets = $('a-markets').value.split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+      const markets = $('a-markets').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).map(marketName);
       const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
       const days = Math.min(Math.max(Math.floor(Number($('a-days').value)) || 30, 1), st.max_days);
       const optIns = readOptIns('a-opt');

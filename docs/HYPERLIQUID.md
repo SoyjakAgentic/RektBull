@@ -89,27 +89,35 @@ what its owner signed.
   (`POST /internal/signer/hl/terms`). The signing service checks them again (signed by the account's own wallet within
   the last 10 minutes; Hyperliquid shows that account approving the agent and the agent trading for it) and keeps the
   latest the user signed for that agent in its own records (`signer.hl_terms`, migrations in `migrations-signer/`); an
-  older set is refused (`older_terms`). If they don't arrive, the grant says so, nothing new opens, and the page asks
-  the user to sign again.
+  older set is refused (`older_terms`), at the API too. The grant is marked delivered only by the answer for the terms
+  it holds. If they don't arrive, the grant says so, nothing new opens, and the page asks the user to sign again.
+- **Which terms are in force.** Every request to sign names when the trade service's terms for the grant were signed
+  (`terms_issued_at`); anything that needs terms is refused unless those are the ones the signing service holds
+  (`terms_not_current`). Ended terms stop opens and leverage changes (`terms_ended`), never a close, a stop-loss, a
+  take-profit or a cancel.
 - **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
   account, the agent and its KMS version. The signing service:
   - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
     that passes the relay's rules (`relay.check`, `{ auto: true }`): no transfer, no withdrawal, RektBull's fees only;
   - reads Hyperliquid itself: the account's approved agents (`extraAgents`) and the agent's role (`userRole`);
-  - an **open**: needs the stored terms, re-checked as signed; one immediate-or-cancel order with a client id, priced
+  - an **open**: needs the stored terms, unended, re-checked as signed and the ones the trade service holds; one
+    immediate-or-cancel order with a client id, priced
     within the band of the mark it reads itself; in the terms' markets; the market rules with the user's choices
-    (below); at most the per-trade amount and the book's share; the account's leverage on that market read
+    (below); at most the per-trade amount and the book's share (exactly; the trade service sizes to 90% of it on its
+    own read, so a book that thinned a little between the two reads still passes); the account's leverage on that market read
     (`activeAssetData`) as isolated and no more than the cap; and, under a lock per account (advisory lock 727061),
     within the 24-hour amount by its own ledger (`signer.hl_opens`: each open's notional, then what filled, read back by
     client id once it expired). A client id is signed once;
   - a **close**: reduce-only, immediate-or-cancel within the band. It needs no terms: stopping is never blocked;
-  - a **stop-loss or take-profit**: reduce-only market triggers that don't fire at once, their limit within
+  - a **stop-loss or take-profit**: reduce-only market triggers (needing no terms) that don't fire at once, their limit within
     Hyperliquid's own 10% of the trigger;
   - a **leverage change**: isolated, at most the terms' cap and the market's;
   - then checks the KMS version is the agent's own, on the ring and enabled, logs the signature
     (`signer.hl_signatures` and `key_signatures`, before signing) and signs.
 - **Who can call it**: only the trade service's service account can ask for a signature (`SIGNER_CALLERS`, checked on
-  the ID token Cloud Run verified); the API's can only hand over terms a user just signed (`SIGNER_TERMS_CALLERS`).
+  the ID token Cloud Run verified: `X-Serverless-Authorization` when sent, `Authorization` otherwise, and a request with
+  both is refused, since Cloud Run then checks only the first); the API's can only hand over terms a user just signed
+  (`SIGNER_TERMS_CALLERS`).
   Production refuses every call while `SIGNER_CALLERS` is unset.
 - **Who can sign**: only the signing service's service account has `cloudkms.signer` on the `hl-agents` ring. The trade
   service keeps making, reading and disabling keys (a custom role without sign or `setIamPolicy`).
@@ -126,10 +134,13 @@ it signs. Two kinds of rule:
 - where the same thing trades elsewhere, Hyperliquid's oracle agrees with that price within
   `HL_AUTO_OUTSIDE_PRICE_BPS` (0.5%): coins against Coinbase Exchange's ticker, then Kraken's (`src/providers/exchanges.js`;
   Hyperliquid's thousand-unit markets, kPEPE and the like, × 1,000); stocks on xyz against Kraken's tokenized stock
-  (xStocks); xyz's euro against Kraken's EURUSD. An outside price over 20% away is another asset with the same ticker
-  (LIT on Kraken is), so it counts as none;
+  (xStocks); xyz's euro against Kraken's EURUSD. However far off, a price that disagrees refuses the open: a listing
+  that is another asset under the same ticker is left out only once reviewed (`rules.OTHER_ASSET`: Kraken's LIT is
+  Litentry, not Lighter). An outside price that couldn't be read refuses the open too, whatever the user opted into:
+  it isn't taken as "no outside price";
 - an order takes at most `HL_AUTO_BOOK_SHARE_PCT` (25%) of the book it would close into within the band (`l2Book`): a
-  bigger one is sized down by the trade service, and the order says so; under $10 it isn't sent.
+  bigger one is sized down by the trade service (to 90% of that share, on its read), and the order says so; under $10
+  it isn't sent.
 
 **Market risks, each the user's own choice** (ticked on the page, each with its risk notice, confirmed once more, and
 signed into the terms; `rules.OPT_INS`):
@@ -138,7 +149,7 @@ signed into the terms; `rules.OPT_INS`):
 | --- | --- | --- |
 | Thin markets (`thinMarkets`) | Open interest under `HL_AUTO_MIN_OPEN_INTEREST_USD` ($5M; `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, $2M, in a market's first week), or average daily volume under `HL_AUTO_MIN_DAY_VOLUME_USD` ($2M) over the days it's been listed, up to 7 | Prices move further on less money; a stop may fill well past its price |
 | Markets priced only by their exchange (`exchangePriced`) | No outside price to check against: pre-launch tokens (hyperps), pre-IPO stocks, indexes, commodities, a coin no outside exchange lists | The price can jump, be set wrong, or be settled at a price the exchange chooses |
-| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`), or when the hours couldn't be read | The price can jump to wherever the stock opens, past a stop-loss |
+| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`, kept 5 minutes, but an open market counts as closed from the `next_close` it named), or when the hours couldn't be read | The price can jump to wherever the stock opens, past a stop-loss |
 
 Without the choice, an open there is refused before it's queued (`needs_opt_in`), and again by the signing service.
 Copy trading and Telegram follow the same terms: a trader's open in a market the user didn't choose isn't copied, and

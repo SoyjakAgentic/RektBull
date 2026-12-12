@@ -549,10 +549,11 @@ test('an order bigger than its share of the book is sized down, and says why; on
   await auto.tick();
   const o = orders(s).find(b => !b.action.orders[0].r).action.orders[0];
   const mark = hlSigner.marketIn(fixture('metaAndAssetCtxs'), 'BTC').mark;
-  assert.ok(Number(o.s) * mark <= 300 && Number(o.s) * mark > 290, `sent $${Number(o.s) * mark}`);
+  // 25% of $1,200 is $300, and the trade service sizes to 90% of that ($270), under the signing service's exact share.
+  assert.ok(Number(o.s) * mark <= 270 && Number(o.s) * mark > 260, `sent $${Number(o.s) * mark}`);
   const { rows: [i] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1`, [s.acct.id]);
   assert.equal(i.status, 'done');
-  assert.match(i.error, /^Sized down from \$400 to \$29\d: BTC's book within 0\.5% of the mark holds only enough for that/);
+  assert.match(i.error, /^Sized down from \$400 to \$2[67]\d: BTC's book within 0\.5% of the mark holds only enough for that/);
 
   // $30 a side: $7 at most, under Hyperliquid's smallest order. Nothing sent.
   s.bookUsd = 30;

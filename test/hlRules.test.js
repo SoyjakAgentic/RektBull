@@ -3,8 +3,8 @@
  * the order book) and stand-in outside prices (Coinbase, Kraken) and stock hours (Pyth's feed list):
  *   - protections that no opt-in waives: mark against oracle, the outside price, a dex not reviewed, a book too thin;
  *   - market risks that need the user's opt-in: thin markets (with the lower floor in a market's first week),
- *     markets priced only by their exchange (none listed, or only a different asset with the same ticker), stocks
- *     outside market hours;
+ *     markets priced only by their exchange (none listed, or only a reviewed different asset with the same ticker),
+ *     stocks outside market hours; an outside price that couldn't be read, or that disagrees however far, is refused;
  *   - an order's most by the book it would close into; each check names its source.
  */
 const test = require('node:test');
@@ -42,7 +42,8 @@ function stand({ px, dayUsd = 50e6, days = 9, bookUsd = 10e6, candlesFail = fals
 /** Stand-in outside prices and hours. */
 function outsideAt({ coin = null, stock = null, eur = null, open = true, coinErrors = [] } = {}) {
   const q = (p, source) => ({ mid: p, bid: p, ask: p, spread_bps: 0, source });
-  ex.coinQuotes = async () => ({ quotes: coin === null ? [] : [q(coin, 'Coinbase Exchange\'s ticker')], errors: coinErrors });
+  // A venue left out (rules.OTHER_ASSET) isn't asked: here the one quote stands for it.
+  ex.coinQuotes = async (_base, { except = [] } = {}) => ({ quotes: coin === null || except.length ? [] : [q(coin, 'Coinbase Exchange\'s ticker')], errors: coinErrors });
   ex.stockQuote = async () => (stock === null ? null : q(stock, 'Kraken\'s tokenized stock'));
   ex.kraken = async () => (eur === null ? null : q(eur, 'Kraken\'s ticker'));
   ex.usMarketOpen = async () => (open === null ? { open: null, why: 'Pyth didn\'t answer' } : { open, source: 'Pyth\'s feed list' });
@@ -124,15 +125,20 @@ test('markets priced only by their exchange, and stocks outside market hours', a
   let a = await rules.assess(market('GRAM', 50), { side: 'long', now: nextNow() });
   assert.deepEqual(a.needs, ['exchange_priced']);
   assert.match(check(a, 'outside_price').detail, /neither Coinbase nor Kraken lists GRAM against the US dollar/);
-  // The outside price couldn't be read: the same, and says why.
-  outsideAt({ coin: null, coinErrors: ['Coinbase: timeout'] });
-  a = await rules.assess(market('GRAM', 50), { side: 'long', now: nextNow() });
-  assert.match(check(a, 'outside_price').detail, /no outside price could be read \(Coinbase: timeout\)/);
-  // Only a different asset with the same ticker (over 20% away): not a check, so priced only by the exchange.
+  // The outside price couldn't be read: it may well have one, so refused, even for a user who opted in.
+  outsideAt({ coin: null, coinErrors: ['coinbase: timeout'] });
+  a = await rules.assess(market('GRAM', 50), { side: 'long', optIns: { exchange_priced: true }, now: nextNow() });
+  assert.match(a.refusal, /GRAM's price elsewhere couldn't be read \(coinbase: timeout\)/);
+  assert.match(check(a, 'outside_price').detail, /couldn't be read \(coinbase: timeout\)/);
+  // A listing reviewed as another asset with the same ticker (Kraken's LIT is Litentry) isn't asked: priced only by
+  // the exchange.
   outsideAt({ coin: 2100 });
   a = await rules.assess(market('LIT', 50), { side: 'long', now: nextNow() });
   assert.deepEqual([a.refusal, a.needs], [null, ['exchange_priced']]);
-  assert.match(check(a, 'outside_price').detail, /taken as another asset with the same ticker/);
+  assert.match(check(a, 'outside_price').detail, /Kraken's LIT is another asset/);
+  // Any other price far off is refused, however far, opt-in or not: a bigger gap is no reason to stop checking.
+  a = await rules.assess(market('SUI', 50), { side: 'long', optIns: { exchange_priced: true }, now: nextNow() });
+  assert.match(a.refusal, /SUI's price on Hyperliquid \(50\) is .* from its price on Coinbase Exchange/);
   // A thousand-unit market (kPEPE is 1,000 PEPE) checks against the coin's price × 1,000.
   outsideAt({ coin: 0.05 });
   a = await rules.assess(market('kPEPE', 50), { side: 'long', now: nextNow() });

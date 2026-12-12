@@ -32,7 +32,6 @@ const ledger = require('./ledger');
 const SIGNATURE_LIFE_MS = 60 * 1000;
 const PRICE_SLACK = 0.001; // the trade service read the mark a moment before this did
 const SIZE_SLACK = 1.01; // sizes are rounded to the market's decimals
-const SHARE_SLACK = 1.2; // the book moved between the trade service's sizing and this check
 const TRIGGER_SLIPPAGE = 0.1; // Hyperliquid's own on market take-profit and stop-loss orders
 const ROLE_TTL_MS = 10 * 60 * 1000;
 const ADDR = /^0x[0-9a-f]{40}$/;
@@ -115,6 +114,7 @@ const isSellPxOk = (px, mark, band) => px >= mark * (1 - band - PRICE_SLACK);
 /** Checks a reduce-only market trigger (a stop-loss or take-profit) against the mark. */
 function checkTrigger(o, m, i) {
   const t = o.t.trigger;
+  if (!o.r) no(`Order ${i + 1}: automatic stop-losses and take-profits are reduce-only: they only close.`, 'trigger_not_reduce_only');
   if (t.isMarket !== true) no(`Order ${i + 1}: automatic stop-losses and take-profits are market triggers.`);
   const trig = Number(t.triggerPx);
   const px = Number(o.p);
@@ -130,7 +130,8 @@ function checkTrigger(o, m, i) {
 
 /**
  * Checks an action and signs it with the agent's KMS key. req: { account, agent, key_version, action, nonce,
- * expires_after, purpose }. Returns { payload, checks }.
+ * expires_after, purpose, terms_issued_at }. Returns { payload, checks }. terms_issued_at: when the terms the trade
+ * service holds for this grant were signed; anything that needs terms is signed only when those are the ones here.
  */
 async function sign(req, { now = Date.now() } = {}) {
   const account = String(req?.account || '').toLowerCase();
@@ -153,14 +154,21 @@ async function sign(req, { now = Date.now() } = {}) {
   await agentTradesFor(account, agent);
   const stored = await ledger.terms(agent);
   let t = null;
+  let ended = false;
   if (stored) {
     // Checked again as signed: the records hold only what the user's wallet signed.
     const v = terms.verify({ terms: stored.terms, chain_id: Number(stored.chain_id), signature: stored.signature }, { account, agent, now: Math.min(now, Number(stored.terms.validUntil)) });
     if (stored.account !== account) no('The terms stored for this agent are another account\'s.', 'wrong_account', 409);
-    if (v.terms.validUntil <= now) no('The terms this user signed for automatic trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409);
-    t = v;
+    // Ended terms stop what needs them (opens, leverage changes); closes, stops and cancels never needed them.
+    if (v.terms.validUntil <= now) ended = true;
+    else t = v;
   }
-  const needTerms = what => { if (!t) no(`${what} needs the user's signed terms for automatic trading. They sign them once on the Perps page.`, 'no_terms', 409); };
+  const needTerms = what => {
+    if (ended) no('The terms this user signed for automatic trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409);
+    if (!t) no(`${what} needs the user's signed terms for automatic trading. They sign them once on the Perps page.`, 'no_terms', 409);
+    // The trade service and this service must agree on which terms are in force: the latest the user signed reached here.
+    if (Number(req.terms_issued_at) !== t.terms.issuedAt) no('The terms the trade service holds for this grant aren\'t the ones the user last sent here: nothing that needs terms is signed until they agree (the user signs them again on the Perps page).', 'terms_not_current', 409);
+  };
   const band = env.hlAutoPriceBandBps / 10000;
   const checks = [];
   let open = null;
@@ -188,7 +196,8 @@ async function sign(req, { now = Date.now() } = {}) {
       if (!o.c) no('An automatic open carries a client order id, so it can be read back.', 'no_cloid');
       const side = o.b ? 'long' : 'short';
       if (t.markets && !t.markets.includes(m.coin)) no(`The user's terms cover only ${t.markets.join(', ')}.`, 'market_not_allowed');
-      const a = await rules.assess(m, { side, optIns: t.opt_ins, now, shareSlack: SHARE_SLACK });
+      // The book's share exactly (the trade service sizes under it, so a book that thinned a little meanwhile still passes).
+      const a = await rules.assess(m, { side, optIns: t.opt_ins, now });
       checks.push(...a.checks);
       const why = rules.why(a);
       if (why) no(`Not opened in ${m.coin}: ${why}.`, a.refusal ? 'market_refused' : 'needs_opt_in', 422, a.checks);

@@ -6,21 +6,31 @@
  * (the API, which is public-facing, so it can never ask for a signature). Never mounted in the public web service.
  */
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const policy = require('../signer/policy');
 
+/** The claims of a JWT, read without checking its signature (Cloud Run has checked it), or null. */
+function claimsOf(raw) {
+  const part = String(raw || '').replace(/^Bearer\s+/i, '').split('.')[1];
+  if (!part) return null;
+  try { return JSON.parse(Buffer.from(part, 'base64url').toString('utf8')); } catch { return null; }
+}
+
 /**
- * The caller must be one of the accounts `allowed()` lists (Cloud Run has already verified the token's signature). With
- * SIGNER_CALLERS unset, production answers no one; development, anyone.
+ * The caller must be one of the accounts `allowed()` lists, by the one token Cloud Run checked: X-Serverless-Authorization
+ * when it's sent (Cloud Run then checks only that one and passes Authorization on unchecked), Authorization otherwise. A
+ * request with both is refused, so no unchecked token is ever read. With SIGNER_CALLERS unset, production answers no one;
+ * development, anyone.
  */
 const caller = allowed => (req, res, next) => {
   if (!env.signerCallers.length) {
     if (env.nodeEnv === 'production') return res.status(503).json({ error: 'SIGNER_CALLERS isn\'t set: the signing service answers no one' });
     return next();
   }
-  const raw = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  const claims = raw ? jwt.decode(raw) : null;
+  const serverless = req.get('x-serverless-authorization');
+  const plain = req.get('authorization');
+  if (serverless && plain) return res.status(403).json({ error: 'send one identity token, not two' });
+  const claims = claimsOf(serverless || plain);
   if (!claims || !allowed().includes(String(claims.email || '').toLowerCase()) || claims.email_verified === false) return res.status(403).json({ error: 'not a service the signing service answers here' });
   return next();
 };

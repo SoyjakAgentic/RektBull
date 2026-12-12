@@ -112,7 +112,12 @@ async function positionsOf(user, ms = 0) {
     return s.assetPositions.map(markets.position).filter(p => p.size > 0);
   };
   const auto = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
-  const dexes = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => d.tradable && auto.includes(d.name)).map(d => d.name) : [];
+  // Each dex automatic trading opens on is read; one whose markets couldn't be read is a failed read, never "no positions
+  // there" (that would close the copies). A dex that isn't tradable for a known reason (its margin token) has no copies.
+  const listed = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name)) : [];
+  const unread = listed.find(d => !d.tradable && /couldn't be read/.test(d.why || ''));
+  if (unread) throw new Error(`${unread.name}'s markets couldn't be read from Hyperliquid (${unread.why})`);
+  const dexes = listed.filter(d => d.tradable).map(d => d.name);
   return (await Promise.all([read(null), ...dexes.map(read)])).flat();
 }
 
@@ -410,4 +415,4 @@ async function overview(account, { venue = 'hyperliquid' } = {}) {
   return { ...status(v), follows: follows.map(presentFollow), trades: trades.map(presentTrade) };
 }
 
-module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview };
+module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview, _positionsOf: positionsOf };

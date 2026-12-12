@@ -69,11 +69,15 @@ async function listed(key, fn) {
   return gone.gone ? null : fn();
 }
 
-/** A coin's USD price from Coinbase, then Kraken: a list of the quotes found (0, 1 or 2). */
-async function coinQuotes(base) {
+/**
+ * A coin's USD price from Coinbase, then Kraken: { quotes (0, 1 or 2), errors (each venue that couldn't be read) }.
+ * except: venues not to ask (their listing under this ticker is another asset).
+ */
+async function coinQuotes(base, { except = [] } = {}) {
   const out = [];
   const errors = [];
   for (const [name, fn] of [['coinbase', () => coinbase(base)], ['kraken', () => kraken(`${base.toUpperCase()}USD`)]]) {
+    if (except.includes(name)) continue;
     try {
       const q = await listed(`${name}:${base}`, fn);
       if (q) out.push(q);
@@ -91,9 +95,10 @@ async function stockQuote(ticker) {
 
 /**
  * Is the US stock market open for this ticker right now, by Pyth's feed list (Equity.US.{TICKER}/USD)?
- * { open: true|false, source } or { open: null, why } when it couldn't be told.
+ * { open: true|false, source } or { open: null, why } when it couldn't be told. The list is kept 5 minutes, but an "open"
+ * holds only until the close it names (market_hours.next_close): from then on it's closed until a fresh read says open.
  */
-async function usMarketOpen(ticker) {
+async function usMarketOpen(ticker, now = Date.now()) {
   if (!SAFE.test(ticker)) return { open: null, why: 'not a stock ticker' };
   const symbol = `Equity.US.${ticker.toUpperCase()}/USD`;
   try {
@@ -102,7 +107,9 @@ async function usMarketOpen(ticker) {
     }))).data);
     const f = (Array.isArray(feeds) ? feeds : []).find(x => x?.attributes?.symbol === symbol);
     if (!f || typeof f.market_hours?.is_open !== 'boolean') return { open: null, why: `Pyth lists no ${symbol} feed with market hours` };
-    return { open: f.market_hours.is_open, source: `Pyth's feed list (${symbol} market hours)` };
+    const closeAt = Number(f.market_hours.next_close) * 1000;
+    const open = f.market_hours.is_open && !(Number.isFinite(closeAt) && closeAt > 0 && now >= closeAt);
+    return { open, source: `Pyth's feed list (${symbol} market hours)` };
   } catch (err) {
     return { open: null, why: `Pyth's feed list couldn't be read (${err.message})` };
   }

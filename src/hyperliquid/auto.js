@@ -57,6 +57,9 @@ const MAX_DAYS = 30;
 const DAY = 86400000;
 const MIN_ORDER_USD = 10; // Hyperliquid's smallest order
 const STALE_MS = 2 * 60 * 1000; // a queued order older than this is refused, not sent at a price nobody saw
+// Orders are sized to this much of the book's share (rules.assess); the signing service allows the whole share, on its
+// own read a moment later, so a book that thinned a little meanwhile isn't refused there.
+const SIZE_UNDER_SHARE = 0.9;
 const LOCK_ID = 727033; // one trader at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727045; // with the account's id: one queue at a time per account, so two can't both pass the 24-hour check
 const ROLE_TTL_S = 600; // how long Hyperliquid's word that an agent trades for this account is reused
@@ -118,7 +121,10 @@ const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); retur
 async function signed(action, intent, g, signer) {
   const nonce = nextNonce();
   try {
-    const { payload } = await signerClient.sign({ account: g.wallet, agent: g.agent_address, key_version: signer.keyVersion, action, nonce, expires_after: nonce + 30000, purpose: intent.id });
+    const { payload } = await signerClient.sign({
+      account: g.wallet, agent: g.agent_address, key_version: signer.keyVersion, action, nonce, expires_after: nonce + 30000, purpose: intent.id,
+      terms_issued_at: termsOf(g)?.issuedAt ?? null,
+    });
     return payload;
   } catch (err) {
     if (err instanceof signerClient.SignerRefused) throw new AutoRefused(`RektBull's signing service refused it: ${err.message}`, err.status === 409 ? 409 : 422, err.code);
@@ -272,11 +278,18 @@ function checkTerms(account, body, { agent, until }) {
   return { v, limits };
 }
 
-/** Sends the signed terms to the signing service; the grant records whether it has them. */
+/** The terms a grant records, as signed (jsonb, or text from an older driver), or null. */
+const termsOf = g => (g?.terms ? (typeof g.terms === 'string' ? JSON.parse(g.terms) : g.terms) : null);
+
+/**
+ * Sends the signed terms to the signing service; the grant records that it has them, only while they're still the
+ * grant's own (newer terms sent meanwhile aren't marked delivered by this one's answer).
+ */
 async function deliverTerms(g, body) {
   try {
     await signerClient.sendTerms(body);
-    const { rows: [r] } = await db.query('UPDATE hl_auto_grants SET terms_delivered_at = now() WHERE id = $1 RETURNING *', [g.id]);
+    const { rows: [r] } = await db.query('UPDATE hl_auto_grants SET terms_delivered_at = now() WHERE id = $1 AND terms_signature = $2 RETURNING *', [g.id, body.signature]);
+    if (!r) return { ...g, terms_error: 'Newer terms were sent for this grant meanwhile; the Perps page shows which are in force.' };
     return r;
   } catch (err) {
     logger.error('hyperliquid automatic-trading terms not delivered to the signing service', { grant: g.id, error: err.message });
@@ -294,9 +307,10 @@ async function setTerms(account, body) {
   const { v, limits } = checkTerms(account, body, { agent: g.agent_address, until: new Date(g.valid_until).getTime() });
   const { rows: [r] } = await db.query(
     `UPDATE hl_auto_grants SET max_trade_usd = $2, max_day_usd = $3, max_leverage = $4, markets = $5, terms = $6, terms_chain_id = $7, terms_signature = $8,
-       opt_ins = $9, terms_delivered_at = NULL WHERE id = $1 AND status = 'active' RETURNING *`,
-    [g.id, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, JSON.stringify(v.terms), v.chainId, v.signature, JSON.stringify(v.opt_ins)]);
-  if (!r) no('The grant ended meanwhile.', 409, 'no_grant');
+       opt_ins = $9, terms_delivered_at = NULL
+     WHERE id = $1 AND status = 'active' AND (terms IS NULL OR (terms->>'issuedAt')::bigint < $10) RETURNING *`,
+    [g.id, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, JSON.stringify(v.terms), v.chainId, v.signature, JSON.stringify(v.opt_ins), v.terms.issuedAt]);
+  if (!r) no('The grant ended meanwhile, or newer terms are already in place for it.', 409, 'no_grant');
   const out = await deliverTerms(r, body);
   return { ...presentGrant(out), ...(out.terms_error ? { terms_error: out.terms_error } : {}) };
 }
@@ -356,7 +370,10 @@ async function queue(account, input, { source = 'user', reason = null, followId 
     if (!g.terms) no('Sign your automatic-trading terms on the Perps page first (once): RektBull\'s signing service checks every order against them.', 409, 'no_terms');
     const q = rules.quick(m);
     if (q.closed) no(`Automatic trading doesn't open positions in ${coin}: ${q.closed}.`, 422, 'market_not_deep');
-    const missing = q.needs.filter(n => !g.opt_ins?.[n]);
+    let missing = q.needs.filter(n => !g.opt_ins?.[n]);
+    // The quick verdict reads only open interest and the last 24 hours: the full check (a market's first-week floor, its
+    // average over the days it's been listed) may find it isn't thin after all.
+    if (missing.length) missing = (await rules.assess(m, { side, optIns: g.opt_ins || {} })).needs.filter(n => missing.includes(n));
     if (missing.length) no(`Automatic trading opens positions in ${coin} only for users who opted into ${missing.map(n => rules.OPT_INS[n].label.toLowerCase()).join(' and ')} (open interest $${Math.round(m.open_interest_usd || 0).toLocaleString('en-US')}, 24-hour volume $${Math.round(m.day_volume_usd || 0).toLocaleString('en-US')}).`, 422, 'needs_opt_in');
     size = Number(input.size_usd);
     if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}, Hyperliquid's smallest order.`, 400, 'bad_request');
@@ -736,8 +753,12 @@ async function execute(row) {
         warning = await cancelExits(exits, m.asset, intent, g, signer, results);
       }
     } else {
-      // The market rules (hyperliquid/rules.js), on the market as it is now; the signing service checks them again.
-      const a = await rules.assess(m, { side: intent.side, optIns: g.opt_ins || {} });
+      // Only under the terms the signing service has: the user's latest, delivered (it refuses anything else too).
+      if (!g.terms_delivered_at) return fail(intent, 'Not opened: RektBull\'s signing service doesn\'t have your latest terms. Sign them again on the Perps page. Nothing was sent.');
+      if (Number(intent.size_usd) > Number(g.max_trade_usd)) return fail(intent, `Not opened: $${Number(intent.size_usd)} is over your per-trade amount of $${Number(g.max_trade_usd)} (changed since it was queued). Nothing was sent.`);
+      // The market rules (hyperliquid/rules.js), on the market as it is now; the signing service checks them again, at
+      // the book's share exactly, so this sizes a little under it (a book that thinned meanwhile still passes there).
+      const a = await rules.assess(m, { side: intent.side, optIns: g.opt_ins || {}, shareSlack: SIZE_UNDER_SHARE });
       const why = rules.why(a);
       if (why) return fail(intent, `Not opened in ${intent.coin}: ${why}. Nothing was sent.`);
       // A pause made after this was queued holds for it too (closes are never paused).
