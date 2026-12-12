@@ -219,20 +219,31 @@ async function signerFor(grant) {
     no('This grant\'s agent key isn\'t live.', 409, 'agent_key_not_live');
   }
   if (!ring() || !k.key_version.startsWith(`${ring()}/cryptoKeys/${k.key_id}/`)) no('This grant\'s agent key isn\'t on RektBull\'s key ring.', 503, 'agent_key_mismatch');
+  return signerAt(k.key_version, grant.agent_address);
+}
+
+/**
+ * The KMS signer for an agent key version on RektBull's ring, only while KMS shows it enabled and its address is
+ * `expected` (the address the user approved). The signing service calls this with what the trade service asks for, and
+ * checks both against KMS itself.
+ */
+async function signerAt(keyVersion, expected) {
+  const m = new RegExp(`^${(ring() || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/cryptoKeys/(hl-agent-[0-9a-f]{32})/cryptoKeyVersions/1$`).exec(String(keyVersion || ''));
+  if (!ring() || !m) no('That isn\'t an agent key on RektBull\'s key ring.', 503, 'agent_key_mismatch');
   // A version the owner disabled in KMS (to stop one account at once), or scheduled for destruction: the grant ends with
   // it (the caller ends it on this code), so re-enabling the key never restarts trading under the same grant.
-  const v = await keyRing.version(kms(), k.key_version);
+  const v = await keyRing.version(kms(), keyVersion);
   if (['DISABLED', 'DESTROY_SCHEDULED', 'DESTROYED'].includes(v?.state)) {
     no(`This grant's agent key is ${String(v.state).toLowerCase().replace('_', ' ')} in KMS.`, 409, 'agent_key_disabled');
   }
   if (v?.state !== 'ENABLED') no(`This grant's agent key can't sign right now (KMS shows it ${v?.state || 'in no state'}).`, 503, 'agent_key_unavailable');
-  const signer = new KmsSigner({ keyVersion: k.key_version, client: kms() });
+  const signer = new KmsSigner({ keyVersion, client: kms() });
   const address = (await signer.getAddress()).toLowerCase();
-  if (address !== grant.agent_address) no(`KMS's key is ${address}, but the grant approved ${grant.agent_address}.`, 503, 'agent_key_mismatch');
+  if (address !== String(expected).toLowerCase()) no(`KMS's key is ${address}, but the grant approved ${expected}.`, 503, 'agent_key_mismatch');
   return signer;
 }
 
 module.exports = {
-  KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, setClientForTests, ring,
+  KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

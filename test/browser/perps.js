@@ -30,6 +30,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
   require('../../src/providers/llama').protocols = async () => [];
+  await require('../../src/signer/ledger').resetForTests(); // the signing service's own records (role "all" here)
   // The browser's requests carry no country, so Hyperliquid's own region list would refuse them: clear it here.
   await require('../../src/compliance/regions').set('hyperliquid', [], { wallet: '0xtest', reason: 'tests run from no country' });
   await require('../../src/compliance/regions').set('hyperliquid_auto', [], { wallet: '0xtest', reason: 'tests run from no country' });
@@ -151,7 +152,7 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.match(await page.textContent('#markets tr:has-text("xyz:TSLA")'), /HIP-3 · XYZ/);
     assert.match(await page.textContent('#m-hip3-note'), /run by their deployer, who sets their prices/);
     await page.locator('#markets tr', { hasText: 'xyz:TSLA' }).getByRole('button', { name: 'xyz:TSLA' }).click();
-    assert.match(await page.textContent('#o-market-facts'), /A HIP-3 market run by XYZ.*sets its prices.*2× Hyperliquid's usual.*automatic trading doesn't trade it/);
+    assert.match(await page.textContent('#o-market-facts'), /A HIP-3 market run by XYZ.*sets its prices.*2× Hyperliquid's usual.*Open to RektBull's automatic trading, under its market rules \(for a stock, its price elsewhere and its market hours\)/);
     await page.locator('#dex-margins').waitFor({ state: 'visible' });
     assert.match(await page.textContent('#dex-list'), /XYZ · \$0\.00 in its margin/);
     await page.fill('#mv-amount', '25');
@@ -241,6 +242,10 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.fill('#a-day', '400');
     await page.fill('#a-lev', '2');
     await page.fill('#a-markets', 'btc, eth');
+    // The market risks: off unless ticked, each with its notice; ticked here, and confirmed once more, naming it.
+    assert.match(await page.textContent('#a-optins'), /Thin markets\..*can be pushed by a few traders.*Markets priced only by their exchange\..*Stocks outside market hours\./);
+    assert.equal(await page.isChecked('#a-opt-thin'), false);
+    await page.check('#a-opt-thin');
     await page.click('#auto-grant');
     await page.locator('#auto-status', { hasText: 'On until' }).waitFor();
     assert.match(await page.textContent('#auto-status'), /\$200 a trade and \$400 opened in 24 hours.*up to 2x, BTC, ETH/);
@@ -249,8 +254,21 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     assert.equal(grant.action.agentAddress, key.address, 'the account\'s own key, made for it');
     assert.match(grant.action.agentName, /^rektbull-auto valid_until \d+$/);
     assert.ok((await page.evaluate(() => window.__confirms)).some(m => /costs \$3 of your Safety Pro AI credits/.test(m) && /Why:/.test(m)), 'the user agreed to the fee first');
-    const { rows: [paid] } = await db.query(`SELECT key_fee_usd FROM hl_auto_grants WHERE status = 'active'`);
+    const { rows: [paid] } = await db.query(`SELECT key_fee_usd, terms, opt_ins, terms_delivered_at FROM hl_auto_grants WHERE status = 'active'`);
     assert.equal(Number(paid.key_fee_usd), 3);
+    assert.ok((await page.evaluate(() => window.__confirms)).some(m => /You're choosing to let automatic trading open in:.*Thin markets/s.test(m)), 'the risk confirmed first');
+    // The terms the wallet signed, with the signing service: these limits and the one risk chosen.
+    assert.deepEqual([paid.terms.maxTradeUsd, paid.terms.maxDayUsd, paid.terms.maxLeverage, paid.terms.markets, paid.terms.thinMarkets, paid.terms.exchangePriced], [200, 400, 2, 'BTC,ETH', true, false]);
+    assert.ok(paid.terms_delivered_at);
+    const ledger = require('../../src/signer/ledger');
+    assert.equal((await ledger.terms(key.address)).terms.thinMarkets, true);
+    assert.match(await page.textContent('#auto-terms-note'), /Your terms are with RektBull's signing service/);
+    // Changing the risks later: untick, sign again; the signing service keeps the newer terms.
+    assert.equal(await page.isChecked('#t-opt-thin'), true);
+    await page.uncheck('#t-opt-thin');
+    await page.click('#auto-terms-sign');
+    await page.locator('#auto-msg', { hasText: 'Your new terms are signed' }).waitFor();
+    assert.equal((await ledger.terms(key.address)).terms.thinMarkets, false);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     console.log('✔ automatic trading approved with limits');
 
@@ -295,5 +313,6 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     server.close();
     clearInterval(making);
     await db.getPool().end();
+    await require('../../src/signer/ledger').end();
   }
 })().catch(err => { console.error(err); process.exit(1); });

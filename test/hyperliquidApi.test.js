@@ -285,7 +285,7 @@ test('signed in: the account, approvals and the relay through the app', { skip: 
   assert.deepEqual(regions.countries('hyperliquid'), []);
 });
 
-test('HIP-3 markets: orders only on a dex RektBull lists, never automatic; USDC moved only to the user\'s own address, between their own margin accounts', async () => {
+test('HIP-3 markets: orders only on a dex RektBull lists, automatic only on a reviewed one; USDC moved only to the user\'s own address, between their own margin accounts', async () => {
   const hip3 = new Map([[1, 'xyz']]); // xyz is perp dex 1
   const ctx = { wallet, hip3 };
   const tsla = H.hip3Asset(1, 1); // xyz:TSLA
@@ -299,8 +299,14 @@ test('HIP-3 markets: orders only on a dex RektBull lists, never automatic; USDC 
   refused(() => relay.check({ action: H.orderAction([order({ asset: H.hip3Asset(2, 0) })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, ctx), 'market_not_relayed', /HIP-3 dexes RektBull doesn't list/);
   refused(() => relay.check({ action: H.orderAction([order({ asset: 10001 })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, ctx), 'market_not_relayed');
   refused(() => relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { wallet }), 'market_not_relayed');
-  // RektBull's own trade service never trades a HIP-3 market.
-  refused(() => relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { ...ctx, auto: true }), 'hip3_not_automatic', /stays on Hyperliquid's own perps/);
+  // RektBull's own trade service trades a HIP-3 market only on a dex reviewed for it (HL_AUTO_HIP3_DEXES, xyz here).
+  assert.equal(relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { ...ctx, auto: true }).type, 'order');
+  const env = require('../src/config/env');
+  const reviewed = env.hlAutoHip3Dexes;
+  env.hlAutoHip3Dexes = [];
+  try {
+    refused(() => relay.check({ action: H.orderAction([order({ asset: tsla })]), nonce: Date.now(), signature: { r: '0x1', s: '0x2', v: 27 } }, { ...ctx, auto: true }), 'hip3_not_automatic', /only on Hyperliquid's own perps and the HIP-3 dexes it reviewed for it \(none\)/);
+  } finally { env.hlAutoHip3Dexes = reviewed; }
 
   // Moving USDC: signed by the user's own wallet, to their own address, between Hyperliquid's perps ("") and xyz.
   const usdc = require('../src/hyperliquid/markets').USDC_SEND.testnet;

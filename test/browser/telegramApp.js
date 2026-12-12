@@ -43,11 +43,12 @@ function initData(fields) {
     clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '33', totalNtlPos: '65' }, withdrawable: '900', time: Date.now(),
       assetPositions: [{ type: 'oneWay', position: { coin: 'BTC', szi: '0.001', entryPx: '65000', positionValue: '65.4', unrealizedPnl: '0.4', liquidationPx: '33000', marginUsed: '33', leverage: { type: 'isolated', value: 2 }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } }] },
   }[body.type]));
-  const wallet = ethers.Wallet.createRandom().address.toLowerCase();
+  const user = ethers.Wallet.createRandom();
+  const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [wallet]);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@ada', now())`, [acct.id, String(USER.id)]);
   require('../../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
-  await grantRow(db, { id: acct.id, wallet });
+  await grantRow(db, { id: acct.id, wallet }, { user }); // with terms the same wallet signed
   await require('../../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
   await db.query(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key) VALUES ($1, $2, 'wallet_trade', 'medium', 'Smart money bought MEME on Base: copy it for $25?', $3, 'x1')`,
     [acct.id, wallet, JSON.stringify({ link: '/trade?chain=base&token=0x' + 'ab'.repeat(20) + '&side=buy&amount=25#trade-card', copy: { usd: 25, stop_pct: 30, sell_with: true } })]);

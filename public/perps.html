@@ -170,9 +170,23 @@
           <label>Days<input id="a-days" type="number" min="1" max="30" step="1" value="30"></label>
           <label>Markets<input id="a-markets" type="text" placeholder="Any deep market, or BTC, ETH"></label>
         </div>
+        <fieldset class="optins">
+          <legend>Market risks you can choose to take</legend>
+          <p class="small">Off unless you tick them. Each is a higher-risk kind of market automatic trading otherwise stays out of. Some of RektBull's protections never switch off: no transfers or withdrawals, every order within the price band, isolated margin, and only exchanges RektBull reviewed.</p>
+          <div id="a-optins"></div>
+        </fieldset>
+        <p class="small">Your wallet signs twice: your terms (these limits and choices, which RektBull's signing service checks every order against), then Hyperliquid's approval of your agent.</p>
         <div class="row"><button id="auto-grant" class="primary">Approve automatic trading</button></div>
       </div>
       <p id="auto-status" class="msg"></p>
+      <div id="auto-terms" hidden>
+        <p id="auto-terms-note" class="msg"></p>
+        <fieldset class="optins">
+          <legend>Market risks you chose</legend>
+          <div id="t-optins"></div>
+        </fieldset>
+        <div class="row"><button id="auto-terms-sign">Sign your terms again</button></div>
+      </div>
       <div class="row"><button id="auto-revoke" class="danger" hidden>Stop automatic trading</button></div>
       <div id="tg-wrap" hidden>
         <label class="inline"><input type="checkbox" id="tg-on"> Trade from Telegram</label>
@@ -195,6 +209,7 @@
         <li><strong>RektBull enforces, not onchain:</strong> <span id="copy-rb"></span></li>
         <li><strong>The most you can lose:</strong> <span id="copy-lose"></span></li>
         <li><span id="copy-advice"></span></li>
+        <li id="copy-risks-li" hidden><strong>Market risks:</strong> <span id="copy-risks"></span></li>
       </ul>
       <p id="copy-off" class="msg bad" hidden></p>
       <div id="copy-form">

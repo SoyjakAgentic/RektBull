@@ -14,7 +14,7 @@ function json(name, fallback) {
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: int(process.env.PORT, 8080),
-  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | all
+  serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | signer | all
   databaseUrl: process.env.DATABASE_URL || '',
 
   // Sign in with your wallet
@@ -143,6 +143,15 @@ const env = {
   checksServiceUrl: (process.env.CHECKS_SERVICE_URL || '').trim().replace(/\/+$/, ''),
   // The trade service's service account: the only caller the checks service answers (Cloud Run checks the token).
   checksCaller: (process.env.CHECKS_CALLER || '').trim().toLowerCase(),
+  // The signing service (SERVICE_ROLE=signer, src/signer/): the only service that may sign with a Hyperliquid agent key.
+  // The trade service and the API reach it at SIGNER_SERVICE_URL. It signs only for the accounts in SIGNER_CALLERS (the
+  // trade service's), and takes a user's newly signed terms from those or SIGNER_TERMS_CALLERS (the API's, which can
+  // never ask for a signature). Its own records live under its own database role (SIGNER_DATABASE_URL); in one-process
+  // development they share DATABASE_URL.
+  signerServiceUrl: (process.env.SIGNER_SERVICE_URL || '').trim().replace(/\/+$/, ''),
+  signerCallers: (process.env.SIGNER_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+  signerTermsCallers: (process.env.SIGNER_TERMS_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+  signerDatabaseUrl: process.env.SIGNER_DATABASE_URL || '',
   // The least out a trade may ask for, below the checks service's own quote (Jupiter's best price), at most.
   checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
   // How long a check's signature is good for (the program and the contract allow at most 15 minutes).
@@ -285,8 +294,20 @@ const env = {
   // HIP-3 (builder-deployed) perp dexes the Perps page lists, by name (docs/HYPERLIQUID.md "HIP-3 markets"). Each is run by
   // its deployer, who sets its prices: add one only after reviewing it. Only dexes margined in USDC are traded.
   hlHip3Dexes: (process.env.HL_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
+  // The market rules for automatic opens (src/hyperliquid/rules.js, docs/HYPERLIQUID.md "Which markets automatic trading
+  // opens in"). Below these a market is "thin": opened only for users who opted in. Open interest (HL_AUTO_NEW_MIN_… in a
+  // market's first week), and average daily volume over the days it's been listed, up to 7.
   hlAutoMinOpenInterestUsd: int(process.env.HL_AUTO_MIN_OPEN_INTEREST_USD, 5000000),
-  hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 5000000),
+  hlAutoNewMinOpenInterestUsd: int(process.env.HL_AUTO_NEW_MIN_OPEN_INTEREST_USD, 2000000),
+  hlAutoMinDayVolumeUsd: int(process.env.HL_AUTO_MIN_DAY_VOLUME_USD, 2000000),
+  // Never waived: Hyperliquid's oracle within this of the same thing's price on Coinbase or Kraken (where it trades
+  // there), and an order at most this share of the book it would close into, within the price band.
+  hlAutoOutsidePriceBps: Math.min(500, Math.max(5, int(process.env.HL_AUTO_OUTSIDE_PRICE_BPS, 50))),
+  hlAutoBookSharePct: Math.min(100, Math.max(1, int(process.env.HL_AUTO_BOOK_SHARE_PCT, 25))),
+  // HIP-3 dexes automatic trading may open on (each also in HL_HIP3_DEXES), reviewed one by one: their deployers set
+  // their prices, so a stock is opened only while its market is open (or for users who opted in) and its price agrees
+  // with Kraken's tokenized stock.
+  hlAutoHip3Dexes: (process.env.HL_AUTO_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_AUTO_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
   // Automatic trading (src/hyperliquid/auto.js): off until switched on. Each grant has its own agent key, made by the
   // trade service in Cloud KMS on this key ring (projects/…/locations/…/keyRings/hl-agents; src/hyperliquid/agentKeys.js).
   // A signed-in account with money on Hyperliquid may ask for at most HL_AGENT_KEYS_PER_ACCOUNT_DAY keys a day, and at

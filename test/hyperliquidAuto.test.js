@@ -24,6 +24,7 @@ const hl = require('../src/providers/hyperliquid');
 const env = require('../src/config/env');
 const auto = require('../src/hyperliquid/auto');
 const agentKeys = require('../src/hyperliquid/agentKeys');
+const hlSigner = require('./helpers/hlSigner');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 const user = ethers.Wallet.createRandom();
@@ -35,7 +36,7 @@ async function approval(action, signer = user) {
   const t = H.userTypedData(action);
   return { action, nonce: action.nonce, signature: H.wireSignature(await signer.signTypedData(t.domain, t.types, t.message)) };
 }
-const grantApproval = (days = 30, agentAddress = agent, name = auto.AGENT_NAME) => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress, name, validUntilMs: Date.now() + days * DAY, nonce: Date.now() }));
+const grantApproval = (days = 30, agentAddress = agent, name = auto.AGENT_NAME, validUntilMs = Date.now() + days * DAY) => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress, name, validUntilMs, nonce: Date.now() }));
 const LIMITS = { max_trade_usd: 500, max_day_usd: 800, max_leverage: 5, markets: null };
 
 test('the settings a user may choose, and the approval RektBull accepts', () => {
@@ -84,6 +85,8 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   let meta = fixture('metaAndAssetCtxs');
   let fill = { totalSz: '0.00764', avgPx: '65400' };
   hl._reset();
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => meta));
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
       sent.push(body);
@@ -92,12 +95,13 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
       }
       return { status: 'ok', response: { type: 'default' } };
     }
-    return {
+    const v = {
       metaAndAssetCtxs: meta,
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
       frontendOpenOrders: [], extraAgents: agentListed ? [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }] : [], maxBuilderFee: builderApproved,
       userRole: agentListed && body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, meta);
   });
   const kms = fakeKms();
   agentKeys.setClientForTests(kms);
@@ -126,20 +130,43 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS, key_fee_usd: 3 });
   assert.equal(other.status, 422); assert.equal(other.body.error, 'wrong_agent');
   // Signed by someone else's wallet: refused, nothing recorded.
-  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval()).action, ethers.Wallet.createRandom()), limits: LIMITS, key_fee_usd: 3 });
+  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval(30, agent, auto.AGENT_NAME, Date.now() + 30 * DAY)).action, ethers.Wallet.createRandom()), terms: await hlSigner.signedTerms(user, { agent, validUntil: Date.now() + 30 * DAY, limits: LIMITS }), key_fee_usd: 3 });
   assert.equal(forged.status, 403);
   assert.equal(sent.length, 0);
 
-  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 3 });
+  // The terms the user's wallet signs with the approval: the limits and opt-ins the signing service enforces.
+  const until = Date.now() + 30 * DAY;
+  const terms = (extra = {}) => hlSigner.signedTerms(user, { agent, validUntil: until, limits: LIMITS, ...extra });
+  const noTerms = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), key_fee_usd: 3 });
+  assert.equal(noTerms.status, 400); assert.equal(noTerms.body.error, 'no_terms');
+  const otherWallet = await hlSigner.signedTerms(ethers.Wallet.createRandom(), { agent, validUntil: until, limits: LIMITS });
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: otherWallet, key_fee_usd: 3 })).status, 403, 'terms another wallet signed');
+  const longer = await terms({ validUntil: until + 2 * DAY });
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: longer, key_fee_usd: 3 })).body.error, 'bad_terms', 'terms past the approval');
+  assert.equal(sent.length, 0);
+
+  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: await terms(), key_fee_usd: 3 });
   assert.equal(g.status, 201, JSON.stringify(g.body));
   assert.equal(g.body.max_trade_usd, 500); assert.equal(g.body.agent_address, agent);
+  assert.equal(g.body.terms_delivered, true); assert.deepEqual(g.body.opt_ins, { thin: false, exchange_priced: false, off_hours: false });
   assert.equal(sent.at(-1).action.type, 'approveAgent');
 
   // The limits, checked when queued.
   const q = body => call('POST', '/v1/hyperliquid/auto/intents', body);
   assert.equal((await q({ coin: 'BTC', side: 'long', size_usd: 600, leverage: 2 })).body.error, 'over_trade_limit');
   assert.equal((await q({ coin: 'BTC', side: 'long', size_usd: 100, leverage: 6 })).body.error, 'over_leverage');
-  assert.equal((await q({ coin: 'ATOM', side: 'long', size_usd: 100, leverage: 2 })).body.error, 'market_not_deep', 'thin markets: no automatic opens');
+  assert.equal((await q({ coin: 'ATOM', side: 'long', size_usd: 100, leverage: 2 })).body.error, 'needs_opt_in', 'thin markets: only for users who opt in');
+  assert.equal((await q({ coin: 'MATIC', side: 'long', size_usd: 100, leverage: 2 })).body.error, 'market_not_deep', 'a delisted market: for no one');
+  // Opting in: new terms, signed by the user's wallet, replace the old ones; the thin market can then be queued.
+  const optIn = await call('POST', '/v1/hyperliquid/auto/terms', await terms({ optIns: { thin: true }, issuedAt: Date.now() + 1 }));
+  assert.equal(optIn.status, 200, JSON.stringify(optIn.body)); assert.equal(optIn.body.opt_ins.thin, true); assert.equal(optIn.body.terms_delivered, true);
+  const atom = await q({ coin: 'ATOM', side: 'long', size_usd: 100, leverage: 2 });
+  assert.equal(atom.status, 201, JSON.stringify(atom.body));
+  await call('DELETE', `/v1/hyperliquid/auto/intents/${atom.body.id}`);
+  // An older signing never replaces a newer one at the signing service.
+  const stale = await terms({ issuedAt: Date.now() - 60000 });
+  await assert.rejects(require('../src/signer/client').sendTerms(stale), err => err.code === 'older_terms');
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/terms', await terms({ issuedAt: Date.now() + 2 }))).body.opt_ins.thin, false, 'opting out again');
   assert.equal((await q({ coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 60 })).status, 400, 'a stop past liquidation');
 
   // A long with a stop: leverage set to isolated, an IOC within the band, carrying RektBull's fee, then the stop.

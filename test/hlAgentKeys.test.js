@@ -28,6 +28,7 @@ const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');
 const agentKeys = require('../src/hyperliquid/agentKeys');
 const audit = require('../src/hyperliquid/agentKeyAudit');
+const hlSigner = require('./helpers/hlSigner');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 const DAY = 86400000;
@@ -42,6 +43,8 @@ async function setup(t, kmsOpts) {
   const kms = fakeKms(kmsOpts);
   agentKeys.setClientForTests(kms);
   t.after(() => agentKeys.setClientForTests(null));
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   const s = { db, kms, sent: [], roles: new Map(), listed: new Map() };
   hl._reset();
   auto._resetNonce();
@@ -63,13 +66,20 @@ async function approval(a, agent) {
   return { action, nonce: action.nonce, signature: H.wireSignature(await a.user.signTypedData(td.domain, td.types, td.message)) };
 }
 
+/** What the page sends to grant: the approval, and the terms the same wallet signed for the same agent and end. */
+async function grantBody(a, agent, keyFeeUsd = 3) {
+  const ap = await approval(a, agent);
+  const terms = await hlSigner.signedTerms(a.user, { agent, validUntil: Number(ap.action.agentName.split(" valid_until ")[1]), limits: LIMITS });
+  return { approval: ap, terms, key_fee_usd: keyFeeUsd };
+}
+
 /** An account with a grant on its own key, approved on (stand-in) Hyperliquid. */
 async function granted(s) {
   const a = await account(s.db);
   const agent = await agentKeyFor(a);
   s.listed.set(a.wallet, [agent]);
   s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
-  const g = await auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 });
+  const g = await auto.grant(a, await grantBody(a, agent, 3));
   return { a, agent, g };
 }
 
@@ -131,8 +141,8 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   // Another account can't approve it, and the same account can't approve it for a second grant.
   const b = await account(s.db);
   const n = s.sent.length;
-  await assert.rejects(auto.grant(b, { approval: await approval(b, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(b, await grantBody(b, agent, 3)), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, await grantBody(a, agent, 3)), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, n, 'nothing relayed to Hyperliquid for either');
   // Approving through the plain relay: refused for any of RektBull's keys.
   assert.equal(await agentKeys.isOurs(agent), true);
@@ -142,7 +152,7 @@ test('a key belongs to one account and one grant for good', { skip: !DB && 'set 
   s.listed.set(a.wallet, [agent2]);
   s.roles.set(agent2, { role: 'agent', data: { user: a.wallet } });
   await auto.queue(a, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
-  await auto.grant(a, { approval: await approval(a, agent2), limits: LIMITS, key_fee_usd: 3 });
+  await auto.grant(a, await grantBody(a, agent2, 3));
   const { rows: [q] } = await s.db.query(`SELECT status FROM hl_auto_intents WHERE account_id = $1`, [a.id]);
   assert.equal(q.status, 'cancelled', 'what the old grant queued isn\'t sent with the new key');
   await auto.tick();
@@ -199,7 +209,8 @@ function hlTransport(s) {
     if (body.type === 'userRole') return s.roles.get(body.user) || { role: 'missing' };
     if (body.type === 'extraAgents') return (s.listed.get(body.user) || []).map(address => ({ name: auto.AGENT_NAME, address, validUntil: Date.now() + DAY }));
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: [], time: Date.now() };
-    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100 }[body.type];
+    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100 }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   };
 }
 
@@ -213,7 +224,7 @@ test('unapproved keys are disabled after 24 hours; grants on the old shared agen
   assert.equal((await agentKeys.current(a)).status, 'unused');
   assert.equal(s.kms.stateOf(agent), 'DISABLED');
   // Too late to approve it now.
-  await assert.rejects(auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(a, await grantBody(a, agent, 3)), err => err.code === 'wrong_agent');
   // A request KMS never got to: closed without a KMS key to disable.
   const b = await account(s.db);
   await agentKeys.prepare(b, { fundsUsd: 50 });
@@ -274,7 +285,7 @@ test('the most open keys holds for accounts asking at once; a grant ends with it
   const late = await agentKeyFor(c);
   await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '23 hours 59 minutes 30 seconds' WHERE account_id = $1`, [c.id]);
   const m = s.sent.length;
-  await assert.rejects(auto.grant(c, { approval: await approval(c, late), limits: LIMITS, key_fee_usd: 3 }), err => err.code === 'wrong_agent');
+  await assert.rejects(auto.grant(c, await grantBody(c, late, 3)), err => err.code === 'wrong_agent');
   assert.equal(s.sent.length, m, 'the approval wasn\'t sent');
 });
 
@@ -440,7 +451,7 @@ test('each approval pays $3 of Safety Pro AI credits for its own agent key, once
     const agent = await agentKeyFor(a);
     s.listed.set(a.wallet, [agent]);
     s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
-    return auto.grant(a, { approval: await approval(a, agent), limits: LIMITS, key_fee_usd: shown });
+    return auto.grant(a, await grantBody(a, agent, shown));
   };
   const holds = async id => (await s.db.query('SELECT status FROM hl_key_fee_holds WHERE account_id = $1 ORDER BY created_at', [id])).rows.map(r => r.status);
 

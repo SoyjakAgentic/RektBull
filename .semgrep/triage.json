@@ -27,6 +27,12 @@
       "reason": "Google Cloud's metadata server, which serves only plain http inside Google's network (metadata.google.internal, with the Metadata-Flavor header). It mints the ID token for the call to the checks service; it is never reachable from outside."
     },
     {
+      "rule": "react-insecure-request",
+      "file": "src/signer/client.js",
+      "code": "const r = await axios.get(METADATA, { params: { audience }, headers: { 'Metadata-Flavor': 'Google' }, timeout: 5000 });",
+      "reason": "Google Cloud's metadata server, which serves only plain http inside Google's network (metadata.google.internal, with the Metadata-Flavor header). It mints the ID token for the trade service's call to the signing service; it is never reachable from outside."
+    },
+    {
       "rule": "res-render-injection",
       "file": "src/routes/index.js",
       "code": "const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });",

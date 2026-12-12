@@ -255,6 +255,41 @@
   }
   const cancelAction = cancels => ({ type: 'cancel', cancels: cancels.map(c => ({ a: c.asset, o: c.oid })) });
   const updateLeverageAction = ({ asset, isCross, leverage }) => ({ type: 'updateLeverage', asset, isCross: !!isCross, leverage });
+  /* ── RektBull's automatic-trading terms (src/signer/terms.js) ──
+   * The limits and opt-ins the user signs with their own wallet, for one agent: the signing service checks every
+   * automatic order against these, never against what RektBull's database says. Not a Hyperliquid action: Hyperliquid
+   * never sees it. */
+  const TERMS_DOMAIN_NAME = 'RektBull automatic trading';
+  const TERMS_TYPES = {
+    AutoTradingTerms: [
+      { name: 'venue', type: 'string' }, { name: 'account', type: 'address' }, { name: 'agent', type: 'address' },
+      { name: 'validUntil', type: 'uint64' }, { name: 'maxTradeUsd', type: 'uint64' }, { name: 'maxDayUsd', type: 'uint64' },
+      { name: 'maxLeverage', type: 'uint8' }, { name: 'markets', type: 'string' },
+      { name: 'thinMarkets', type: 'bool' }, { name: 'exchangePriced', type: 'bool' }, { name: 'offHours', type: 'bool' },
+      { name: 'issuedAt', type: 'uint64' },
+    ],
+  };
+  /** The terms as they're signed: every field, in its own type (markets: sorted names joined by commas, "" for any). */
+  function termsMessage(t) {
+    return {
+      venue: String(t.venue), account: ethers.getAddress(t.account), agent: ethers.getAddress(t.agent),
+      validUntil: Number(t.validUntil), maxTradeUsd: Number(t.maxTradeUsd), maxDayUsd: Number(t.maxDayUsd), maxLeverage: Number(t.maxLeverage),
+      markets: Array.isArray(t.markets) ? [...new Set(t.markets)].sort().join(',') : String(t.markets || ''),
+      thinMarkets: t.thinMarkets === true, exchangePriced: t.exchangePriced === true, offHours: t.offHours === true,
+      issuedAt: Number(t.issuedAt),
+    };
+  }
+  /** The EIP-712 typed data the user's wallet signs, on whichever chain the wallet is on (chainId). */
+  function termsTypedData(t, chainId) {
+    return { domain: { name: TERMS_DOMAIN_NAME, version: '1', chainId: Number(chainId) }, types: TERMS_TYPES, primaryType: 'AutoTradingTerms', message: termsMessage(t) };
+  }
+  /** Who signed the terms (lower case). signature: 65 bytes, hex. */
+  function recoverTerms(t, chainId, signature) {
+    const d = termsTypedData(t, chainId);
+    return ethers.verifyTypedData(d.domain, d.types, d.message, signature).toLowerCase();
+  }
+  const termsVenue = mainnet => `Hyperliquid ${mainnet ? 'Mainnet' : 'Testnet'}`;
+
   /** A random 128-bit client order id. */
   const cloid = () => ethers.hexlify(ethers.randomBytes(16));
 
@@ -263,5 +298,6 @@
     userTypedData, recoverUser, approveAgentAction, approveBuilderFeeAction, sendAssetAction, hip3Asset, agentName, feeRate, chainHex, MAX_AGENT_DAYS,
     stripZeros, priceDecimals, formatPrice, formatSize, slippagePrice,
     orderWire, orderAction, cancelAction, updateLeverageAction, cloid, TIFS, L1_DOMAIN, L1_TYPES, USER_TYPES,
+    termsMessage, termsTypedData, recoverTerms, termsVenue, TERMS_TYPES,
   };
 });
