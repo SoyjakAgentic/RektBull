@@ -241,7 +241,10 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   exits, at the old fill price, wouldn't match it), the price has already
   passed the trigger (it would fire at once: close or protect the position),
   the grant or the agent key has ended, the signing service refuses it, or 30
-  minutes have passed. A copy's are placed until its close has filled in full:
+  minutes have passed. Before it stops for any of those, it looks for each by its
+  client id once more (a read, nothing signed): one Hyperliquid holds is recorded
+  and the user is told it's there and to check it still matches the position,
+  not to set it again; one it can't read, the user is told to check. A copy's are placed until its close has filled in full:
   while a close is queued, being sent or read back they wait (its close cancels
   what's resting), and after a close that failed they're still placed. A
   copy's close cancels its exits by the order ids recorded and, for one not

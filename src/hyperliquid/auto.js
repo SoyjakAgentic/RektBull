@@ -797,12 +797,33 @@ async function restoreExitsOf(r) {
   const finish = message => record(true, message);
   const due = missingExits(r, past);
   const left = (kinds, why) => `The position opened, but its ${names(kinds)} couldn't be placed: ${why}. Set ${kinds.length > 1 ? 'them' : 'it'} on the Perps page.`;
+  const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [r.grant_id]);
+  // Stopping here hands the exits back to the user: first, without signing anything, one sent before whose answer was
+  // lost is looked for by its client id, so the user isn't told to set one Hyperliquid holds (or told when it can't say).
+  const handBack = async say => {
+    const live = [];
+    const unread = [];
+    for (const k of due) {
+      const st = g ? await hl.info({ type: 'orderStatus', user: g.wallet, oid: exitCloid(r, k) }, { ttl: 0 }).catch(() => null) : null;
+      if (st?.status === 'unknownOid') continue;
+      if (!st?.order?.order) { unread.push(k); continue; }
+      if (['open', 'triggered', 'filled'].includes(st.order.status)) {
+        live.push(k);
+        results.push({ exit: true, tpsl: k, oid: st.order.order.oid, read_back: true, status: st.order.status });
+      }
+    }
+    const rest = due.filter(k => !live.includes(k));
+    const notes = [];
+    if (rest.length) notes.push(say(rest));
+    if (live.length) notes.push(`Hyperliquid shows its ${names(live)} placed though the answer was lost: check on the Perps page that ${live.length > 1 ? 'they still match' : 'it still matches'} the position.`);
+    if (unread.length) notes.push(`Whether its ${names(unread)} was placed though the answer was lost couldn't be read from Hyperliquid: check the Perps page.`);
+    return finish(notes.join(' ') || null);
+  };
   const entry = [...past].reverse().find(x => x.filled && !x.exit && Number(x.avg_px) > 0 && Number(x.size) > 0);
   if (!due.length) return finish(null);
-  if (!entry) return finish(left(due, 'its fill price couldn\'t be read'));
-  if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return finish(left(due, `RektBull tried for ${EXITS_GIVE_UP_MS / 60000} minutes`));
-  const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [r.grant_id]);
-  if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return finish(left(due, 'automatic trading ended for this account first'));
+  if (!entry) return handBack(k => left(k, 'its fill price couldn\'t be read'));
+  if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return handBack(k => left(k, `RektBull tried for ${EXITS_GIVE_UP_MS / 60000} minutes`));
+  if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return handBack(k => left(k, 'automatic trading ended for this account first'));
   // A copy is closed only when its close has filled: one queued, being sent or read back is waited for (its close cancels
   // what's placed; placing during it could leave one behind), and one that failed leaves the copy to protect.
   let closedSz = 0;
@@ -811,26 +832,26 @@ async function restoreExitsOf(r) {
     const { rows: [c] } = await db.query('SELECT status, close_intent FROM hl_copy_trades WHERE open_intent = $1', [r.id]);
     const { rows: closes } = await db.query(`SELECT status, result FROM hl_auto_intents WHERE close_of = $1 AND side = 'close'`, [r.id]);
     // Closed without a close of its own (outside copying, by the user or an exit): nothing of the copy is left to protect.
-    if (c && c.status !== 'open' && !c.close_intent && !closes.length) return finish(`The copy closed before its ${names(due)} was placed: none is needed now.`);
+    if (c && c.status !== 'open' && !c.close_intent && !closes.length) return handBack(k => `The copy closed before its ${names(k)} was placed: none is needed now.`);
     if (closes.some(x => ['queued', 'sending', 'unknown'].includes(x.status))) return null; // its close is under way: next pass
     for (const x of closes.filter(y => y.status === 'done')) {
       closedSz += filledOf(x.result);
       for (const f of (Array.isArray(x.result) ? x.result : []).filter(y => y.filled && !y.exit && y.oid)) closeOids.add(Number(f.oid));
     }
-    if (closedSz >= Number(entry.size) * (1 - 1e-9)) return finish(`The copy closed before its ${names(due)} was placed: none is needed now.`);
+    if (closedSz >= Number(entry.size) * (1 - 1e-9)) return handBack(k => `The copy closed before its ${names(k)} was placed: none is needed now.`);
   }
   let signer;
   try {
     signer = await grantSigner(g);
   } catch (err) {
-    if (err.code === 'agent_key_disabled') return finish(left(due, err.message));
+    if (err.code === 'agent_key_disabled') return handBack(k => left(k, err.message));
     throw err;
   }
   const agent = await agentApproved(g);
   if (!agent.ok) {
     if (agent.unknown) return null; // tried again next pass
     await endGrant(g, agent.why);
-    return finish(left(due, agent.why));
+    return handBack(k => left(k, agent.why));
   }
   const m = await markets.market(r.coin, { ms: 0 });
   const acct = await markets.account(g.wallet, { ms: 0 });
@@ -841,7 +862,7 @@ async function restoreExitsOf(r) {
     if (!d || d.error) return null;
   }
   const pos = acct.positions.find(p => p.coin === r.coin);
-  if (!pos || pos.side !== r.side) return finish(`The position was closed before its ${names(due)} was placed: none is needed now.`);
+  if (!pos || pos.side !== r.side) return handBack(k => `The position was closed before its ${names(k)} was placed: none is needed now.`);
   // The same position, not one opened since on the same side: nothing in this market was sold back (bought back, for a
   // short) since the open, but a copy's own closes. Otherwise its exits, at the old fill price, aren't placed.
   const fills = await hl.info({ type: 'userFills', user: g.wallet }, { ttl: 0 });
@@ -849,7 +870,7 @@ async function restoreExitsOf(r) {
   const since = new Date(r.created_at).getTime();
   const reducing = r.side === 'long' ? 'A' : 'B';
   if (fills.some(f => f.coin === r.coin && f.side === reducing && Number(f.time) >= since && !closeOids.has(Number(f.oid)))) {
-    return finish(left(due, 'the position was reduced or closed since it opened, so they would no longer match it'));
+    return handBack(k => left(k, 'the position was reduced or closed since it opened, so they would no longer match it'));
   }
 
   // Any Hyperliquid took though its answer was lost: read back by client id, never sent twice.

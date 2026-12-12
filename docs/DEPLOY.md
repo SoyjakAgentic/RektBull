@@ -297,8 +297,12 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   stopping a follow does (`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled
   back an update: close the copy on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued'
   AND close_of IS NOT NULL`), and their users told too: an older build would send them without this one's check that
-  nothing else reduced the position since the copy opened. Only then start the older
-  build.
+  nothing else reduced the position since the copy opened. An older build also ignores which dexes a trader's
+  snapshot covers (migration 083) and each follow's starting positions (085), so it could copy as new what a follower's
+  trader held when they followed, or held on a dex this build hadn't read yet. So every trader's snapshot is reset
+  (`UPDATE hl_copy_leaders SET read_at = NULL`): the older build then takes its first read of each trader as the
+  starting point, as at a first follow, and copies only what's opened after it (an open between this build's last read
+  and that one isn't copied). Only then start the older build.
 
 ## The checks service and its keys
 

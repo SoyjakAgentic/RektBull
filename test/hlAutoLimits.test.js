@@ -832,6 +832,28 @@ test('missing exits are left to the user, and they\'re told, once automatic trad
   assert.equal(triggersSent(s, n).length, 0);
   u = await row(s, r.id);
   assert.match(u.error, /couldn't be placed: automatic trading ended for this account first\. Set them on the Perps page/);
+
+  // Handed back only after looking for them: the lost send's stop-loss landed (Hyperliquid holds it), its take-profit
+  // can't be read. The user isn't told to set the stop-loss again, and is told the take-profit's state is unknown.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  await s.db.query(`UPDATE hl_auto_grants SET status = 'active'`).catch(() => {});
+  r = await openWithLostExits(s);
+  s.orderStatus = b => {
+    if (b.oid === auto.exitCloid(r, 'sl')) return { status: 'order', order: { status: 'open', order: { oid: 950, origSz: '0.001', sz: '0.001' } } };
+    if (b.oid === auto.exitCloid(r, 'tp')) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return { status: 'unknownOid' };
+  };
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [r.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing signed');
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /its take-profit couldn't be placed: RektBull tried for 30 minutes\. Set it on the Perps page/);
+  assert.match(u.error, /Hyperliquid shows its stop-loss placed though the answer was lost: check on the Perps page/);
+  assert.match(u.error, /Whether its take-profit was placed though the answer was lost couldn't be read from Hyperliquid/);
+  assert.doesNotMatch(u.error, /stop-loss and take-profit couldn't be placed/);
+  assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 950]], 'recorded: a copy\'s close would cancel it');
 });
 
 test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on a position reduced since; none for exits recorded before they carried their kind', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -908,7 +930,8 @@ test('a copy\'s missing exits wait while its close is under way; its close cance
   assert.equal(cl.status, 'done');
   const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
   assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(x => x.o)), [950]);
-  // Its close filled: nothing is left to protect.
+  // Its close filled: nothing is left to protect (and Hyperliquid now shows the stop-loss cancelled).
+  s.orderStatus = b => (b.oid === auto.exitCloid(open, 'sl') ? { status: 'order', order: { status: 'canceled', order: { oid: 950, origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
   s.held[s.wallet] = [];
   n = s.sent.length;
   await auto.restoreExits();
