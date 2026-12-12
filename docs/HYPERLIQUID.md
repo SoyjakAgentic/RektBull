@@ -94,7 +94,9 @@ what its owner signed.
 - **Which terms are in force.** Every request to sign names when the trade service's terms for the grant were signed
   (`terms_issued_at`); anything that needs terms is refused unless those are the ones the signing service holds
   (`terms_not_current`). Ended terms stop opens and leverage changes (`terms_ended`), never a close, a stop-loss, a
-  take-profit or a cancel.
+  take-profit or a cancel. What was checked against the terms is signed only if they're still in force at that moment:
+  the signature is made in a transaction that holds the terms' row (`termsStill`), so newer terms that arrived during
+  the checks refuse it (`terms_not_current`), and newer terms arriving during the signature wait for it.
 - **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
   account, the agent and its KMS version. The signing service:
   - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
@@ -624,6 +626,11 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   Kraken and its market hours; an index, a commodity or a pre-IPO stock has no outside price, so it needs the
   "priced only by their exchange" choice. xyz markets are isolated only, and margined in xyz's own margin: the user moves
   USDC there first. Copy trading reads the followed trader's positions on each reviewed dex.
+  - Each trader's snapshot records which dexes it covers (`hl_copy_leaders.read_dexes`). A dex read for the first time
+    (newly reviewed, or a trader followed before dexes were read) is a starting point, as at a follow: what the trader
+    already holds there isn't copied. A dex the last read covered and this one couldn't keeps its last snapshot, never
+    taken as closed. A dex's metadata without its markets and margin token is a failed read, never "margined in
+    another token". A follower's own positions on the dex must be read before a copy opens there.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
@@ -635,6 +642,8 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   - automatic trading only on a reviewed dex;
   - `market()` finding a HIP-3 coin;
   - the account reading each dex's positions, orders and margin.
+- `test/hlCopyDexes.test.js`: malformed dex metadata as a failed read; a dex read for the first time not copied; a dex
+  that couldn't be read keeping its snapshot, and copied again once it's read.
 - `test/hyperliquidApi.test.js`:
   - HIP-3 orders, cancels and leverage on a listed dex only, and from the trade service only on a reviewed one;
   - `sendAsset` signed as Hyperliquid's SDK signs it (`SEND_ASSET_SIGN_TYPES`);

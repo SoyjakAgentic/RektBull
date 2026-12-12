@@ -101,7 +101,11 @@ async function hip3({ ms = 10000 } = {}) {
   await Promise.all(dexes.map(async d => {
     try {
       const answer = await hl.info({ type: 'metaAndAssetCtxs', dex: d.name }, { ms });
-      if (answer?.[0]?.collateralToken !== USDC_TOKEN) {
+      // Only a well-formed answer says which token margins the dex: anything else is a failed read, never "not USDC".
+      if (!Array.isArray(answer) || !Array.isArray(answer[0]?.universe) || !Array.isArray(answer[1]) || !Number.isInteger(answer[0].collateralToken)) {
+        throw new Error('Hyperliquid answered without its markets and margin token');
+      }
+      if (answer[0].collateralToken !== USDC_TOKEN) {
         Object.assign(d, { tradable: false, why: 'its margin is in a token other than USDC, which RektBull doesn\'t trade yet' });
         return;
       }

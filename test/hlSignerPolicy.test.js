@@ -61,6 +61,11 @@ async function setup(t) {
       userRole: body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
       orderStatus: { status: 'unknownOid' },
     }[body.type];
+    if (body.type === 'activeAssetData' && s.during) { // something happening while an open is being checked
+      const during = s.during;
+      s.during = null;
+      await during();
+    }
     return v !== undefined ? v : hlSigner.answer(body, META, { leverage: s.leverage, bookUsd: s.bookUsd });
   });
   s.kms = fakeKms();
@@ -217,6 +222,35 @@ test('the terms in force: only those the trade service holds too; ended terms st
   const stop = H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: true, trigger: { triggerPx: String(Math.round(MARK * 0.95)), isMarket: true, tpsl: 'sl' }, cloid: H.cloid() });
   assert.ok((await sign(s, H.orderAction([stop]), at)).payload.signature, 'a stop-loss');
   assert.ok((await sign(s, H.cancelAction([{ asset: BTC, oid: 7 }]), at)).payload.signature, 'a cancel');
+});
+
+test('the terms stay in force until the signature is made: newer terms arriving meanwhile refuse it, or wait for it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  // A $400 open passes the $500 cap; while it's being checked the user sends terms with a $100 cap: not signed.
+  const big = open({ sz: String((400 / MARK).toFixed(5)) });
+  s.during = () => sendTerms(s, { limits: { max_trade_usd: 100 }, issuedAt: s.termsAt + 1000 });
+  await assert.rejects(sign(s, H.orderAction([big])), refused('terms_not_current', /Newer terms arrived while this was checked/));
+  assert.equal(s.during, null, 'the newer terms arrived mid-check');
+  const { rows: [r] } = await s.ledger.query('SELECT issued_at FROM signer.hl_terms WHERE agent = $1', [s.agent]);
+  assert.equal(Number(r.issued_at), s.termsAt);
+
+  // Newer terms that arrive while a signature holds the terms wait for it, then replace them.
+  let release;
+  const held = new Promise(res => { release = res; });
+  const signing = s.ledger.withAccount(s.wallet, async c => {
+    assert.ok(await s.ledger.termsStill(c, s.agent, s.termsAt));
+    await held;
+  });
+  await new Promise(res => setTimeout(res, 50));
+  let stored = false;
+  const newer = sendTerms(s, { issuedAt: s.termsAt + 1000 }).then(() => { stored = true; });
+  await new Promise(res => setTimeout(res, 300));
+  assert.equal(stored, false, 'waits for the signature');
+  release();
+  await signing;
+  await newer;
+  assert.equal(stored, true);
 });
 
 test('the book\'s share exactly: no allowance on top of it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
