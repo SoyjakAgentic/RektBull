@@ -292,7 +292,12 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   placed, or a copy's close whose exits aren't cancelled yet (or not yet looked for); one `unknown` is an order whose
   answer was lost, not yet read back: if it filled, the older build may leave its missing exits (or, for a copy's
   close, the cancel of the copy's exits) to the user. Its message already tells the user what RektBull was doing; tell each of them it has stopped, and to
-  check their position and set or cancel its stop-loss and take-profit on the Perps page. Only then start the older
+  check their position and set or cancel its stop-loss and take-profit on the Perps page. Copy closes still queued (`SELECT id, account_id, coin, error FROM hl_auto_intents WHERE status = 'queued' AND
+  close_of IS NOT NULL`; this build keeps one queued while the signing service can't be reached) are cancelled first, as
+  stopping a follow does (`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled
+  back an update: close the copy on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued'
+  AND close_of IS NOT NULL`), and their users told too: an older build would send them without this one's check that
+  nothing else reduced the position since the copy opened. Only then start the older
   build.
 
 ## The checks service and its keys

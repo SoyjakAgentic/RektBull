@@ -129,4 +129,76 @@ test('copy trading: a dex read for the first time isn\'t copied; one that couldn
   assert.equal(sol.length, 2);
   assert.match(sol.find(r => r.account_id === late.id).reason, /held this when you started copying them/);
   assert.match(sol.find(r => r.account_id === acct.id).reason, /paused/);
+  const baseline = async id => (await db.query('SELECT baseline FROM hl_copy_follows WHERE account_id = $1', [id])).rows[0].baseline;
+  assert.deepEqual(await baseline(late.id), [], 'that read started after the follow and covered everything: the snapshot holds it now');
+
+  const rows = async coin => (await db.query(`SELECT f.account_id, t.reason FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id WHERE t.coin = $1`, [coin])).rows;
+  const followNow = async () => {
+    auto.activeGrant = async () => ({ max_trade_usd: 500, max_leverage: 5 });
+    auto.whyOff = () => null;
+    try {
+      const { rows: [a] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ethers.Wallet.createRandom().address.toLowerCase()]);
+      await copy.follow(a, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+      return a;
+    } finally { auto.activeGrant = activeGrant; auto.whyOff = whyOff; }
+  };
+
+  // A read that started before a follow but was saved after it: the trader opens AVAX while it's in flight, and someone
+  // follows. The snapshot saved then lacks AVAX though it's newer than the follow; AVAX still isn't copied to them.
+  let during = null;
+  const plain = () => held[''];
+  hl._reset();
+  hl.setTransport(async (_p, body) => {
+    if (body.type === 'clearinghouseState' && !body.dex && during) {
+      const answer = { marginSummary: { accountValue: '1000' }, assetPositions: [...plain()] }; // read before the follow
+      const d = during; during = null;
+      await d();
+      return answer;
+    }
+    if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '1000' }, assetPositions: held[body.dex || ''] || [] };
+    return { perpDexs: [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x1' }], metaAndAssetCtxs: meta }[body.type];
+  });
+  let racer;
+  during = async () => {
+    held[''] = [...held[''], pos('AVAX', 5, 30)];
+    serve();
+    racer = await followNow();
+  };
+  await copy.watch(leader);
+  assert.ok(racer, 'followed while the read was in flight');
+  assert.ok(!(await snapshot()).includes('AVAX'), 'saved without AVAX, after the follow');
+  assert.ok((await baseline(racer.id)).includes('long AVAX'), 'kept: that read started before the follow');
+  serve();
+  await copy.watch(leader);
+  let avax = await rows('AVAX');
+  assert.match(avax.find(r => r.account_id === racer.id).reason, /held this when you started copying them/);
+  assert.match(avax.find(r => r.account_id === acct.id).reason, /paused/);
+  assert.deepEqual(await baseline(racer.id), []);
+
+  // The trader opens AMD on xyz and someone follows; then xyz can't be read for a pass. AMD stays in their baseline
+  // until a read covers xyz, and isn't copied to them then.
+  held.xyz = [pos('xyz:TSLA', 1, 250), pos('xyz:AMD', 3, 160)];
+  serve();
+  const amdFollower = await followNow();
+  meta = [];
+  serve();
+  await copy.watch(leader);
+  assert.deepEqual(await baseline(amdFollower.id), ['long xyz:TSLA', 'long xyz:AMD'], 'xyz unread: its entries stay; the native ones are dropped');
+  meta = XYZ_META;
+  serve();
+  await copy.watch(leader);
+  const amd = await rows('xyz:AMD');
+  assert.match(amd.find(r => r.account_id === amdFollower.id).reason, /held this when you started copying them/);
+  assert.match(amd.find(r => r.account_id === acct.id).reason, /paused/);
+  assert.deepEqual(await baseline(amdFollower.id), []);
+
+  // Once dropped from the baseline, a reopen is copied like any open: the trader closes AVAX, then opens it again.
+  held[''] = held[''].filter(p => p.position.coin !== 'AVAX');
+  serve();
+  await copy.watch(leader);
+  held[''] = [...held[''], pos('AVAX', 5, 31)];
+  serve();
+  await copy.watch(leader);
+  avax = await rows('AVAX');
+  assert.equal(avax.filter(r => r.account_id === racer.id && /paused/.test(r.reason)).length, 1, 'the reopen reaches them (paused here)');
 });

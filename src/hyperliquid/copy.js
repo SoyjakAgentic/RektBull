@@ -376,7 +376,9 @@ async function copyClose(f, p) {
 
 /** Reads one trader and copies what changed since the last read. */
 async function watch(leader) {
-  await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1`, [leader]);
+  // When this read starts, by the database's clock (a follow's created_at is too): see the baselines below.
+  const { rows: [r] } = await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1 RETURNING clock_timestamp() AS started`, [leader]);
+  const started = r?.started || new Date(0); // no row: nobody follows them yet, so no baseline to drop
   let now;
   try { now = await positionsOf(leader); } catch (err) {
     await db.query(`UPDATE hl_copy_leaders SET error = $2 WHERE leader = $1`, [leader, String(err.message).slice(0, 300)]);
@@ -402,9 +404,9 @@ async function watch(leader) {
         // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
         const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
         for (const p of closed) await into.copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
-        // A follow made since the last snapshot: what the trader held when it started isn't new to it, though the snapshot
-        // (shared by every follower) hadn't caught up with it yet.
-        const held = new Date(f.created_at) > new Date(l.read_at) ? new Set(f.baseline || []) : new Set();
+        // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
+        // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
+        const held = new Set(f.baseline || []);
         for (const p of opened) {
           if (held.has(`${p.side} ${p.coin}`)) {
             await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
@@ -418,7 +420,18 @@ async function watch(leader) {
   }
   // Saved after copying: should this stop partway, the next read sees the same change again, and the one open copy
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
-  await db.tx(c => saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]));
+  await db.tx(async c => {
+    await saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]);
+    // A follow's starting positions are in the snapshot now, held or not, where this read, started after the follow,
+    // covered them: they're dropped from its baseline, so a later reopen there is copied. Those on a dex this read couldn't
+    // cover stay until one does; a read started before the follow (saved after it) drops nothing.
+    const { rows: due } = await c.query(`SELECT id, baseline FROM hl_copy_follows
+      WHERE leader = $1 AND status = 'active' AND cardinality(baseline) > 0 AND created_at < $2 FOR UPDATE`, [leader, started]);
+    for (const f of due) {
+      const left = f.baseline.filter(b => { const d = dexOf(b.slice(b.indexOf(' ') + 1)); return d && !readNow.has(d); });
+      if (left.length < f.baseline.length) await c.query('UPDATE hl_copy_follows SET baseline = $2 WHERE id = $1', [f.id, left]);
+    }
+  });
 }
 
 /** One pass: end copies whose automatic trading ended, then read the traders that are due. Run before auto.tick(). */
