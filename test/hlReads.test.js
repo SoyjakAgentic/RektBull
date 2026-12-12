@@ -31,6 +31,38 @@ test('a stock market Pyth showed open counts as closed from the close it named',
   assert.equal(calls, 1, 'read once: the decision follows the close the feed named, not a fresh read');
 });
 
+test('an open stock feed with no close time is unknown hours (taken as closed), never open', async t => {
+  const get = axios.get;
+  t.after(() => { axios.get = get; });
+  for (const [i, next_close] of [null, undefined, 'soon', 0].entries()) {
+    const ticker = `TSTB${i}`; // a ticker each: the feed list is kept 5 minutes
+    axios.get = async () => ({ data: [{ attributes: { symbol: `Equity.US.${ticker}/USD` }, market_hours: { is_open: true, next_close } }] });
+    const h = await ex.usMarketOpen(ticker, Date.now());
+    assert.equal(h.open, null, String(next_close));
+    assert.match(h.why, /names no close time/);
+  }
+});
+
+test('an exchange that lists a coin but gives no valid bid and ask is unreadable, never "not listed"', async t => {
+  const get = axios.get;
+  t.after(() => { axios.get = get; });
+  axios.get = async url => {
+    if (/coinbase/.test(url)) return { data: { bid: '0', ask: '' } };
+    return { data: { error: ['EQuery:Unknown asset pair'] } }; // Kraken doesn't list it
+  };
+  const r = await ex.coinQuotes('TSTC');
+  assert.deepEqual(r.quotes, []);
+  assert.equal(r.errors.length, 1, 'counted as a failed read, so the outside-price check refuses the open');
+  assert.match(r.errors[0], /coinbase: .*no valid bid and ask/);
+  // A Kraken pair answered without a valid bid and ask, the same.
+  axios.get = async url => {
+    if (/coinbase/.test(url)) throw Object.assign(new Error('not found'), { response: { status: 404 } });
+    return { data: { error: [], result: { TSTDUSD: { b: ['abc'], a: ['1'] } } } };
+  };
+  const k = await ex.coinQuotes('TSTD');
+  assert.match(k.errors.join(), /kraken: .*no valid bid and ask/);
+});
+
 test('copy trading: a HIP-3 dex whose markets couldn\'t be read fails the read; it never looks like no positions', async t => {
   const hip3 = markets.hip3;
   t.after(() => { markets.hip3 = hip3; hl._reset(); });
