@@ -5,6 +5,8 @@
  *   trade  - the trade service: confirms trades, runs exits, and sends
  *            automatic trades; the only role allowed to sign with RektBull's KMS key
  *   checks - the checks service: checks and signs DEX budget trades with its own key (src/checks/)
+ *   signer - the signing service: the only role allowed to sign with a Hyperliquid agent key, and only what passes the
+ *            user's signed terms and the market rules (src/signer/)
  *   all    - all of them (local development)
  */
 const env = require('./config/env');
@@ -17,10 +19,12 @@ const tradePositions = require('./trade/positions');
 const jobs = require('./admin/jobs');
 
 async function main() {
-  if (env.databaseUrl) await migrate();
-  else logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
-
   const role = env.serviceRole;
+  // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema:
+  // it never changes the main schema.
+  if (env.databaseUrl && role !== 'signer') await migrate();
+  else if (!env.databaseUrl) logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
+
   if (role === 'web' || role === 'all') {
     createApp().listen(env.port, () => logger.info(`RektBull API listening on ${env.port}`));
   }
@@ -112,6 +116,16 @@ async function main() {
   if (role === 'checks') {
     // The checks service: the second key on DEX budget trades (src/checks/). Its own small app, its own service account.
     require('./routes/checks').app().listen(env.port, () => logger.info(`checks service listening on ${env.port}`));
+  }
+  if (role === 'signer' || role === 'all') {
+    // Its own records, under its own database role (SIGNER_DATABASE_URL): applied before it answers anyone.
+    await require('./signer/ledger').migrate().catch(err => {
+      if (role === 'signer') throw err;
+      logger.warn('signing service records not set up: automatic Hyperliquid trading signs nothing until they are', { error: err.message });
+    });
+  }
+  if (role === 'signer') {
+    require('./routes/signer').app().listen(env.port, () => logger.info(`signing service listening on ${env.port}`));
   }
   if (role === 'worker' || role === 'trade') {
     // Cloud Run needs something listening on PORT even for a background service.

@@ -30,12 +30,18 @@ const user = ethers.Wallet.createRandom();
 const wallet = user.address.toLowerCase();
 const leader = ethers.Wallet.createRandom().address.toLowerCase();
 const DAY = 86400000;
+const hlSigner = require('./helpers/hlSigner');
 
 async function approval(action, signer = user) {
   const t = H.userTypedData(action);
   return { action, nonce: action.nonce, signature: H.wireSignature(await signer.signTypedData(t.domain, t.types, t.message)) };
 }
-const grantApproval = () => approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agent, name: auto.AGENT_NAME, validUntilMs: Date.now() + 30 * DAY, nonce: Date.now() }));
+/** The approval of the account's agent and the terms the same wallet signed for it, as the page sends them to grant. */
+async function grantBody() {
+  const until = Date.now() + 30 * DAY;
+  const ap = await approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agent, name: auto.AGENT_NAME, validUntilMs: until, nonce: Date.now() }));
+  return { approval: ap, terms: await hlSigner.signedTerms(user, { agent, validUntil: until, limits: LIMITS }), key_fee_usd: 3 };
+}
 const LIMITS = { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null };
 /** A position as Hyperliquid's clearinghouseState gives it. */
 const pos = (coin, szi, entryPx, lev = 3, pnl = '0') => ({ type: 'oneWay', position: { coin, szi: String(szi), entryPx: String(entryPx), positionValue: String(Math.abs(szi * entryPx)), unrealizedPnl: pnl, liquidationPx: null, marginUsed: '1', leverage: { type: 'isolated', value: lev }, maxLeverage: 40, cumFunding: { sinceOpen: '0' } } });
@@ -48,6 +54,8 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   require('../src/admin/settings').reset();
   await require('../src/compliance/regions').set('hyperliquid', [], { wallet: '0xtest', reason: 'tests run from no country' });
   await require('../src/compliance/regions').set('hyperliquid_auto', [], { wallet: '0xtest', reason: 'tests run from no country' });
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   const { issueToken } = require('../src/auth/siwe');
   const server = require('../src/app').createApp().listen(0);
   t.after(() => server.close());
@@ -79,7 +87,8 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
     if (body.type === 'portfolio') return [['perpMonth', { accountValueHistory: [[1, '20000'], [2, '25000']], pnlHistory: [[1, '0.0'], [2, '4200.5']], vlm: '900000' }], ['perpAllTime', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '-310']], vlm: '5000000' }]];
-    return { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
+    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   });
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
   t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
@@ -90,6 +99,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   const ov = (await call('GET', '/v1/hyperliquid/copy')).body;
   assert.equal(ov.enabled, true);
   assert.match(ov.enforced_by_rektbull, /not onchain/);
+  assert.match(ov.market_risks, /only if you chose that risk when you signed your terms/);
   assert.match(ov.most_you_can_lose, /margin in your Hyperliquid account/);
   assert.match(ov.not_advice, /doesn't vet traders/);
   assert.deepEqual([ov.fee.decided.open_rate, ov.fee.decided.profit_close_rate], ['0.05%', '0.1%']);
@@ -102,7 +112,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // Copy trading runs on automatic trading: a grant first, then RektBull's fees on decided trades approved.
   assert.equal((await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW)).body.error, 'no_grant');
   agent = await agentKeyFor(acct);
-  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(), limits: LIMITS, key_fee_usd: 3 })).status, 201);
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', await grantBody())).status, 201);
   const unpaid = await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW);
   assert.equal(unpaid.status, 409); assert.equal(unpaid.body.error, 'fee_not_approved');
   assert.match(unpaid.body.message, /0\.05% to open, 0\.1% to close at a profit, nothing at a loss/);

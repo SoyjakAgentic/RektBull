@@ -8,24 +8,29 @@
  * key is made in Google Cloud KMS by the trade service, the only service that
  * uses it, and is disabled once the grant ends (agentKeys.js).
  *
- * The user's limits (per trade, per 24 hours, leverage, markets) are enforced
- * HERE, by RektBull's trade service, not onchain: Hyperliquid has no such
- * limits for agents. The page says so, and that the most a user can lose is
- * the margin in their Hyperliquid account.
+ * The user's limits (per trade, per 24 hours, leverage, markets) and the market
+ * risks they opted into are in terms their own wallet signs (signer/terms.js),
+ * and are enforced by RektBull's services, not onchain: Hyperliquid has no such
+ * limits for agents. This file checks them before it asks for a signature, and
+ * the signing service (src/signer/, the only service allowed to sign with an
+ * agent key) checks them again on its own reads before it signs. The page says
+ * so, and that the most a user can lose is the margin in their Hyperliquid
+ * account.
  *
  * Against a stolen agent key trading the account into an attacker's orders,
  * every automatic order is checked here before it's signed:
- *   - opens only in deep markets (open interest and 24-hour volume above
- *     HL_AUTO_MIN_OPEN_INTEREST_USD and HL_AUTO_MIN_DAY_VOLUME_USD);
+ *   - opens only under the market rules (hyperliquid/rules.js): deep markets,
+ *     a price that agrees with the same thing's price elsewhere, a stock only
+ *     while its market is open, unless the user opted into that risk; and at
+ *     most HL_AUTO_BOOK_SHARE_PCT of the book it would close into (sized down);
  *   - immediate-or-cancel only, priced within HL_AUTO_PRICE_BAND_BPS of the
  *     mark price, and refused when the mark and the oracle disagree by more;
  *   - isolated margin, at most HL_AUTO_MAX_LEVERAGE (and the user's own cap);
  *   - the same relay rules as the page (relay.check): no transfer or
  *     withdrawal is ever signed, and the fee is RektBull's builder code only.
- * These hold for code that goes through this file. Someone who could sign with
- * a grant's KMS key itself could still trade that one account badly within
- * Hyperliquid's rules, which is why the keys are in KMS, usable only by the
- * trade service's account, and every signature is logged first
+ * These hold twice: here, and in the signing service, which holds the only
+ * permission to sign with the agent keys in KMS (the trade service can make,
+ * read and disable them, never sign). Every signature is logged first
  * (key_signatures) and matched daily against KMS's audit log (agentKeyAudit.js).
  *
  * One trade service sends at a time (a Postgres advisory lock), so an agent's
@@ -40,10 +45,12 @@ const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
 const markets = require('./markets');
 const relay = require('./relay');
+const rules = require('./rules');
 const H = require('../../public/hl-core.js');
+const signerClient = require('../signer/client');
+const termsLib = require('../signer/terms');
 const keys = require('./agentKeys');
 const keyFee = require('./keyFee');
-const { logSignature } = require('../trade/signers');
 
 const AGENT_NAME = 'rektbull-auto';
 const MAX_DAYS = 30;
@@ -103,14 +110,20 @@ async function agentApproved(g) {
 let lastNonce = 0;
 const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); return lastNonce; };
 
-/** Signs an L1 action with the grant's agent key (logged first) and checks it against the relay's rules. */
-async function signed(action, intent, g, signer) { // RektBull's own automatic order: the relay accepts the rates on trades RektBull decides
+/**
+ * Has the signing service sign an L1 action with the grant's agent key (src/signer/policy.js): it checks the action
+ * against the user's signed terms, the market rules and the relay's rules on its own reads, logs it and signs it, or
+ * refuses. signer: the grant's key (agentKeys.signerFor), named by its KMS version; this service never signs with it.
+ */
+async function signed(action, intent, g, signer) {
   const nonce = nextNonce();
-  const expiresAfter = nonce + 30000;
-  const opts = { nonce, mainnet: hl.isMainnet(), expiresAfter };
-  await logSignature(g.agent_address, H.l1Digest(action, opts), `hl:${intent.id}:${action.type}`);
-  const payload = { action, nonce, signature: await H.signL1(signer, action, opts), expiresAfter };
-  return relay.check(payload, { wallet: g.wallet, auto: true }).payload; // the same rules as the page: nothing that moves money, RektBull's fees only
+  try {
+    const { payload } = await signerClient.sign({ account: g.wallet, agent: g.agent_address, key_version: signer.keyVersion, action, nonce, expires_after: nonce + 30000, purpose: intent.id });
+    return payload;
+  } catch (err) {
+    if (err instanceof signerClient.SignerRefused) throw new AutoRefused(`RektBull's signing service refused it: ${err.message}`, err.status === 409 ? 409 : 422, err.code);
+    throw err;
+  }
 }
 
 /* ── what's on, and the settings a user can choose ── */
@@ -135,9 +148,11 @@ function status() {
       decided: { open_rate: H.feeRate(relay.decidedRates().open), profit_close_rate: H.feeRate(relay.decidedRates().profitClose), loss_close_rate: '0%', tenths_bps: relay.decidedRates().profitClose },
     } : null,
     max_leverage: env.hlAutoMaxLeverage, price_band_pct: env.hlAutoPriceBandBps / 100,
-    min_open_interest_usd: env.hlAutoMinOpenInterestUsd, min_day_volume_usd: env.hlAutoMinDayVolumeUsd,
+    min_open_interest_usd: env.hlAutoMinOpenInterestUsd, new_min_open_interest_usd: env.hlAutoNewMinOpenInterestUsd, min_day_volume_usd: env.hlAutoMinDayVolumeUsd,
+    outside_price_pct: env.hlAutoOutsidePriceBps / 100, book_share_pct: env.hlAutoBookSharePct, hip3_dexes: env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d)),
+    opt_ins: rules.OPT_INS, // the market risks a user may choose to take, each with its notice
     enforced_by_hyperliquid: 'The agent can place and cancel orders and change leverage, and can never withdraw or transfer funds. It ends when you revoke it or at the expiry you signed.',
-    enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets, isolated margin, deep markets only, and prices within a small band of the mark price. These are checked by RektBull\'s trade service, not onchain.',
+    enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets and the market risks you opted into are in terms your wallet signs. RektBull\'s signing service, the only part of RektBull allowed to sign with your agent key, checks every order against them before it signs it, along with isolated margin, the market rules, and prices within a small band of the mark price. These are checked by RektBull\'s services, not onchain.',
     most_you_can_lose: 'The margin in your Hyperliquid account. Keep there only what you are willing to let the agent trade.',
   };
 }
@@ -171,6 +186,10 @@ const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, valid_until: g.valid_until,
   max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
   created_at: g.created_at, ended_at: g.ended_at, key_fee_usd: g.key_fee_usd === null || g.key_fee_usd === undefined ? null : Number(g.key_fee_usd),
+  // The terms the user's wallet signed (null for a grant made before terms: its opens wait until they're signed), and
+  // whether the signing service has them.
+  terms: g.terms ? termsLib.present(g.terms) : null, opt_ins: g.opt_ins || { thin: false, exchange_priced: false, off_hours: false },
+  terms_delivered: Boolean(g.terms_delivered_at),
 });
 const presentIntent = r => ({
   id: r.id, coin: r.coin, side: r.side, size_usd: r.size_usd === null ? null : Number(r.size_usd), leverage: r.leverage,
@@ -195,11 +214,13 @@ async function grant(account, body, { before, place = null } = {}) {
   const off = whyOff();
   if (off) no(off, 503, 'not_enabled');
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now.', 503, 'stopped');
-  const limits = checkLimits(body?.limits);
   const until = grantValidUntil(body?.approval?.action);
   const agent = String(body.approval.action.agentAddress).toLowerCase();
   // The key must be this account's own open one before anything goes to Hyperliquid; it's claimed with the grant below.
   if (!await keys.claimable(account, agent)) no('This approval names an agent key that isn\'t this account\'s open RektBull key. Reload the page for a fresh one.', 422, 'wrong_agent');
+  // The terms the user's wallet signed for this agent: the limits and opt-ins the signing service enforces.
+  const signedTerms = checkTerms(account, body?.terms, { agent, until });
+  const limits = signedTerms.limits;
   // The approval's own agent key is paid for from AI credits (keyFee.js), at the price the page showed: held before
   // anything goes to Hyperliquid, kept with the grant, and given back if the approval or the grant doesn't go through.
   const id = crypto.randomUUID();
@@ -211,9 +232,11 @@ async function grant(account, body, { before, place = null } = {}) {
       await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
       await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
       await c.query(
-        `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at)
-         VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now())`,
-        [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
+        `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at,
+           terms, terms_chain_id, terms_signature, opt_ins)
+         VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)`,
+        [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place,
+          JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
       );
       const k = await keys.claim(c, account, agent, id);
       // Kept with the grant, once Hyperliquid has the approval: no grant, no charge.
@@ -227,7 +250,55 @@ async function grant(account, body, { before, place = null } = {}) {
     if (held) await keyFee.release(id).catch(e => logger.error('hyperliquid agent key fee not given back yet: the trade service will', { hold: id, error: e.message }));
     throw err;
   }
-  return presentGrant(g);
+  const out = await deliverTerms(g, body.terms);
+  return { ...presentGrant(out), ...(out.terms_error ? { terms_error: out.terms_error } : {}) };
+}
+
+/**
+ * Checks the terms a user's wallet signed for their grant's agent: signed by their own wallet just now, for this agent,
+ * ending no later than the agent's approval. Returns { v (as signed), limits (as hl_auto_grants keeps them) }.
+ */
+function checkTerms(account, body, { agent, until }) {
+  if (!body) no('Automatic trading needs your terms, signed by your wallet: the limits and the market risks you choose. Reload the Perps page and sign them.', 400, 'no_terms');
+  let v;
+  try {
+    v = termsLib.verify(body, { account: account.wallet, agent, fresh: true });
+  } catch (err) {
+    if (err instanceof termsLib.TermsRefused) no(err.message, err.status, err.code);
+    throw err;
+  }
+  if (v.terms.validUntil > Number(until) + 60000) no('Your terms run past the agent\'s approval. Sign them again with the same end.', 422, 'bad_terms');
+  const limits = checkLimits({ max_trade_usd: v.terms.maxTradeUsd, max_day_usd: v.terms.maxDayUsd, max_leverage: v.terms.maxLeverage, markets: v.markets });
+  return { v, limits };
+}
+
+/** Sends the signed terms to the signing service; the grant records whether it has them. */
+async function deliverTerms(g, body) {
+  try {
+    await signerClient.sendTerms(body);
+    const { rows: [r] } = await db.query('UPDATE hl_auto_grants SET terms_delivered_at = now() WHERE id = $1 RETURNING *', [g.id]);
+    return r;
+  } catch (err) {
+    logger.error('hyperliquid automatic-trading terms not delivered to the signing service', { grant: g.id, error: err.message });
+    return { ...g, terms_error: `RektBull's signing service didn't take your terms (${err.message}). Sign them again on the Perps page; until then nothing new is opened.` };
+  }
+}
+
+/**
+ * New terms for the active grant, signed by the user's wallet: the first ones for a grant made before terms, or changed
+ * limits and opt-ins. The signing service keeps only the latest the user signed.
+ */
+async function setTerms(account, body) {
+  const g = await activeGrant(account.id);
+  if (!g) no('There is no active automatic-trading grant for this account. Approve RektBull\'s agent on the Perps page first.', 409, 'no_grant');
+  const { v, limits } = checkTerms(account, body, { agent: g.agent_address, until: new Date(g.valid_until).getTime() });
+  const { rows: [r] } = await db.query(
+    `UPDATE hl_auto_grants SET max_trade_usd = $2, max_day_usd = $3, max_leverage = $4, markets = $5, terms = $6, terms_chain_id = $7, terms_signature = $8,
+       opt_ins = $9, terms_delivered_at = NULL WHERE id = $1 AND status = 'active' RETURNING *`,
+    [g.id, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, JSON.stringify(v.terms), v.chainId, v.signature, JSON.stringify(v.opt_ins)]);
+  if (!r) no('The grant ended meanwhile.', 409, 'no_grant');
+  const out = await deliverTerms(r, body);
+  return { ...presentGrant(out), ...(out.terms_error ? { terms_error: out.terms_error } : {}) };
 }
 
 /**
@@ -278,12 +349,15 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   if (!COIN.test(coin)) no('coin must be a market name, such as BTC.', 400, 'bad_request');
   const side = input?.side;
   if (!['long', 'short', 'close'].includes(side)) no('side must be long, short or close.', 400, 'bad_request');
-  if (g.markets && !g.markets.includes(coin)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
+  if (side !== 'close' && g.markets && !g.markets.includes(coin)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
   const m = await markets.market(coin);
   let size = null; let lev = null; let sl = null; let tp = null;
   if (side !== 'close') {
-    const refusal = markets.autoRefusal(m);
-    if (refusal) no(`Automatic trading doesn't open positions in ${coin}: ${refusal}.`, 422, 'market_not_deep');
+    if (!g.terms) no('Sign your automatic-trading terms on the Perps page first (once): RektBull\'s signing service checks every order against them.', 409, 'no_terms');
+    const q = rules.quick(m);
+    if (q.closed) no(`Automatic trading doesn't open positions in ${coin}: ${q.closed}.`, 422, 'market_not_deep');
+    const missing = q.needs.filter(n => !g.opt_ins?.[n]);
+    if (missing.length) no(`Automatic trading opens positions in ${coin} only for users who opted into ${missing.map(n => rules.OPT_INS[n].label.toLowerCase()).join(' and ')} (open interest $${Math.round(m.open_interest_usd || 0).toLocaleString('en-US')}, 24-hour volume $${Math.round(m.day_volume_usd || 0).toLocaleString('en-US')}).`, 422, 'needs_opt_in');
     size = Number(input.size_usd);
     if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}, Hyperliquid's smallest order.`, 400, 'bad_request');
     if (size > Number(g.max_trade_usd)) no(`$${size} is over your per-trade amount of $${Number(g.max_trade_usd)}.`, 422, 'over_trade_limit');
@@ -608,6 +682,12 @@ async function execute(row) {
     if (Math.abs(mark - m.oracle_px) / m.oracle_px > band()) return fail(intent, `${intent.coin}'s mark price (${mark}) and oracle price (${m.oracle_px}) are more than ${band() * 100}% apart, so the market may be off. Nothing was sent.`);
     const acct = await markets.account(g.wallet, { ms: 0 });
     if (acct.positions_error) return fail(intent, `${acct.positions_error}. Nothing was sent.`);
+    // A HIP-3 market's positions are on its own dex: that dex must have been read, or a position there would look absent.
+    const dexOf = rules.parts(intent.coin).dex;
+    if (dexOf) {
+      const d = (acct.dexes || []).find(x => x.dex === dexOf);
+      if (!d || d.error) return fail(intent, `Your ${dexOf} positions couldn't be read from Hyperliquid (${d?.error || acct.dexes_error || 'that dex isn\'t listed'}). Nothing was sent.`);
+    }
     const pos = acct.positions.find(p => p.coin === intent.coin) || null;
     let closeFee = null; // the fee a close carried, for its Points
     let warning = null; // something the user must see on an order that otherwise went through
@@ -656,8 +736,10 @@ async function execute(row) {
         warning = await cancelExits(exits, m.asset, intent, g, signer, results);
       }
     } else {
-      const refusal = markets.autoRefusal(m);
-      if (refusal) return fail(intent, `Not opened: ${intent.coin} is no longer deep enough for automatic trading (${refusal}).`);
+      // The market rules (hyperliquid/rules.js), on the market as it is now; the signing service checks them again.
+      const a = await rules.assess(m, { side: intent.side, optIns: g.opt_ins || {} });
+      const why = rules.why(a);
+      if (why) return fail(intent, `Not opened in ${intent.coin}: ${why}. Nothing was sent.`);
       // A pause made after this was queued holds for it too (closes are never paused).
       if (await services.isPaused('perps') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
       // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
@@ -686,8 +768,15 @@ async function execute(row) {
         const lev = H.updateLeverageAction({ asset: m.asset, isCross: false, leverage: intent.leverage });
         await send(await signed(lev, intent, g, signer));
       }
-      const sz = H.formatSize(Number(intent.size_usd) / mark, m.sz_decimals);
-      if (!(Number(sz) > 0)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.coin} order. Nothing was sent.`);
+      // At most the book's share (HL_AUTO_BOOK_SHARE_PCT of what it would close into, within the band): sized down, with why.
+      let sizeUsd = Number(intent.size_usd);
+      if (sizeUsd > a.cap_usd) {
+        warning = `Sized down from $${sizeUsd} to $${a.cap_usd}: ${intent.coin}'s book within ${band() * 100}% of the mark holds only enough for that (RektBull keeps each automatic order to ${env.hlAutoBookSharePct}% of it, so it can be closed again).`;
+        sizeUsd = a.cap_usd;
+      }
+      if (sizeUsd < MIN_ORDER_USD) return fail(intent, `Not opened: ${intent.coin}'s book is too thin for even Hyperliquid's smallest order within ${band() * 100}% of the mark. Nothing was sent.`);
+      const sz = H.formatSize(sizeUsd / mark, m.sz_decimals);
+      if (!(Number(sz) > 0)) return fail(intent, `$${sizeUsd} is less than the smallest ${intent.coin} order. Nothing was sent.`);
       const entry = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: false, tif: 'Ioc', cloid: cloidOf(intent) });
       const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g, signer);
       inFlight = true;
@@ -832,6 +921,6 @@ async function cancel(account, id) {
 }
 
 module.exports = {
-  AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, revoke, queue, execute, tick, overview, cancel,
+  AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, overview, cancel,
   reconcile, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
 };

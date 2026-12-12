@@ -28,6 +28,7 @@ const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');
 const copy = require('../src/hyperliquid/copy');
 const agentKeys = require('../src/hyperliquid/agentKeys');
+const hlSigner = require('./helpers/hlSigner');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 const DAY = 86400000;
@@ -51,6 +52,8 @@ async function setup(t) {
   };
   hl._reset();
   auto._resetNonce();
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
       s.sent.push(body);
@@ -62,19 +65,23 @@ async function setup(t) {
     if (body.type === 'orderStatus') return s.orderStatus(body);
     if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
-    return {
+    const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
       extraAgents: s.agentListed ? [{ name: auto.AGENT_NAME, address: s.agent, validUntil: Date.now() + DAY }] : [],
       userRole: s.agentListed && body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'), { bookUsd: s.bookUsd });
   });
   s.kms = fakeKms();
   agentKeys.setClientForTests(s.kms);
   t.after(() => agentKeys.setClientForTests(null));
   s.agent = await agentKeyFor(acct); // the account's own agent key, made in (a stand-in for) KMS
-  const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: s.agent, name: auto.AGENT_NAME, validUntilMs: Date.now() + 20 * DAY, nonce: Date.now() });
+  const until = Date.now() + 20 * DAY;
+  const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: s.agent, name: auto.AGENT_NAME, validUntilMs: until, nonce: Date.now() });
   const td = H.userTypedData(action);
-  s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, limits: LIMITS, key_fee_usd: 3 });
+  const terms = await hlSigner.signedTerms(user, { agent: s.agent, validUntil: until, limits: LIMITS });
+  s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, terms, key_fee_usd: 3 });
+  assert.equal(s.grant.terms_delivered, true, s.grant.terms_error);
   return s;
 }
 const orders = s => s.sent.filter(b => b.action.type === 'order');
@@ -532,4 +539,28 @@ test('a read-back signs no cancel once the user has stopped automatic trading, w
     const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE account_id = $1', [s.acct.id]);
     assert.equal(g.status, how === 'paused' ? 'active' : 'revoked', `${how}: the grant`);
   }
+});
+
+test('an order bigger than its share of the book is sized down, and says why; one too small for any order isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // About $1,200 on each side within the band: at most 25% of it, about $300, of a $400 order.
+  s.bookUsd = 1200;
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 400, leverage: 2 });
+  await auto.tick();
+  const o = orders(s).find(b => !b.action.orders[0].r).action.orders[0];
+  const mark = hlSigner.marketIn(fixture('metaAndAssetCtxs'), 'BTC').mark;
+  assert.ok(Number(o.s) * mark <= 300 && Number(o.s) * mark > 290, `sent $${Number(o.s) * mark}`);
+  const { rows: [i] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1`, [s.acct.id]);
+  assert.equal(i.status, 'done');
+  assert.match(i.error, /^Sized down from \$400 to \$29\d: BTC's book within 0\.5% of the mark holds only enough for that/);
+
+  // $30 a side: $7 at most, under Hyperliquid's smallest order. Nothing sent.
+  s.bookUsd = 30;
+  const n = orders(s).length;
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  await auto.tick();
+  assert.equal(orders(s).length, n);
+  const { rows: [j] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, [s.acct.id]);
+  assert.equal(j.status, 'failed');
+  assert.match(j.error, /book is too thin/);
 });

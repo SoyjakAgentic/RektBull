@@ -212,7 +212,7 @@ test('the weight budget: reads are refused before Hyperliquid would block the se
   await assert.rejects(hl.exchange(payload), /rate-limiting RektBull just now\. Nothing was sent/);
 });
 
-test('HIP-3 markets: the listed dexes, their asset ids, the deployer\'s fee and growth mode, closed to automatic trading; the account reads each dex', async () => {
+test('HIP-3 markets: the listed dexes, their asset ids, the deployer\'s fee and growth mode, automatic trading only on a reviewed dex; the account reads each dex', async () => {
   const env = require('../src/config/env');
   const saved = env.hlHip3Dexes;
   env.hlHip3Dexes = ['xyz', 'flx'];
@@ -248,9 +248,13 @@ test('HIP-3 markets: the listed dexes, their asset ids, the deployer\'s fee and 
     assert.equal(x100.hip3.dex_name, 'XYZ');
     assert.equal(x100.hip3.fee_multiplier, 0.2, 'a scale of 1 doubles the fees; growth mode cuts them by 90%');
     assert.equal(tsla.hip3.fee_multiplier, 1.5, 'a scale under 1 adds itself');
-    assert.equal(tsla.auto, false);
-    assert.match(tsla.auto_refusal, /a HIP-3 market: its prices are set by its deployer \(XYZ\)/);
-    assert.match(markets.autoRefusal(tsla), /HIP-3/, 'whoever asks, automatic trading refuses it, deep or not');
+    assert.equal(tsla.auto_closed, null, 'xyz is reviewed for automatic trading (HL_AUTO_HIP3_DEXES), under the market rules');
+    const env = require('../src/config/env');
+    const reviewed = env.hlAutoHip3Dexes;
+    env.hlAutoHip3Dexes = [];
+    try {
+      assert.match(markets.autoRefusal(tsla), /a HIP-3 market on XYZ, a dex RektBull hasn't reviewed for automatic trading/, 'a dex not reviewed: refused, deep or not');
+    } finally { env.hlAutoHip3Dexes = reviewed; }
     assert.equal((await markets.market('xyz:TSLA')).asset, 110001);
     assert.deepEqual([...(await markets.hip3Dexes())], [[1, 'xyz']]);
     assert.equal(markets.feeMultiplier(2, false), 4, 'from 1 up, the protocol fee rises to match: twice the scale');

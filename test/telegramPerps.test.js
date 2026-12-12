@@ -26,7 +26,9 @@ const auto = require('../src/hyperliquid/auto');
 const bot = require('../src/providers/telegramBot');
 
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
-const wallet = ethers.Wallet.createRandom().address.toLowerCase();
+const user = ethers.Wallet.createRandom();
+const wallet = user.address.toLowerCase();
+const hlSigner = require('./helpers/hlSigner');
 const CHAT = '5550001';
 
 test('perps from Telegram: switched on from the page, an open confirmed with a tap, its result sent back, closing always', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -36,6 +38,8 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   t.after(() => db.getPool().end());
   require('../src/admin/settings').reset();
   const tg = require('../src/telegram/perps');
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   const channels = require('../src/alerts/channels');
 
   // The stand-ins: what the bot sends, and Hyperliquid.
@@ -56,12 +60,13 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: '0.0015', avgPx: '65400', oid: 1 } })) } } };
       return { status: 'ok', response: { type: 'default' } };
     }
-    return {
+    const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'),
       clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: positions, time: Date.now() },
       frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
       userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     }[body.type];
+    return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   });
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
   t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
@@ -79,7 +84,7 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   await assert.rejects(tg.setEnabled(account, true), /Link Telegram first/);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@me', now())`, [acct.id, CHAT]);
   await assert.rejects(tg.setEnabled(account, true), /approve RektBull's agent/);
-  const g = await grantRow(db, account, { country: 'DE' });
+  const g = await grantRow(db, account, { country: 'DE', user });
   agent = g.address;
   const st = await tg.setEnabled(account, true);
   assert.deepEqual([st.linked, st.enabled], [true, true]);
@@ -129,7 +134,7 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   await message('/long BTC');
   assert.match(last(), /^Usage: \/long BTC 100 3x sl 5 tp 10/);
   await message('/long ATOM 20');
-  assert.match(last(), /doesn't open positions in ATOM: open interest under/, 'thin markets: no automatic opens');
+  assert.match(last(), /doesn't open positions in ATOM: a thin market \(open interest under .*opt in to thin markets in your terms, on the Perps page/, 'thin markets: only for users who opt in');
   await message('/long BTC 100 3x maybe');
   assert.match(last(), /didn't understand "maybe"/);
   // Over the limits: refused on Confirm by automatic trading's own checks.

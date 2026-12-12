@@ -77,7 +77,11 @@
     if (!m) return;
     const h = m.hip3;
     $('o-market-facts').textContent = `${m.coin}: mark ${px(m.mark_px)}, oracle ${px(m.oracle_px)}, funding ${m.funding_hourly_pct === null ? '—' : pct(m.funding_hourly_pct, 4)} an hour, up to ${m.max_leverage}x. Source: Hyperliquid's info API.`
-      + (h ? ` A HIP-3 market run by ${h.dex_name} (deployer ${short(h.deployer)}), who sets its prices: Hyperliquid's validators don't. Its fees are ${h.fee_multiplier}× Hyperliquid's usual (the deployer's share${h.growth_mode ? ', less growth mode\'s 90% discount' : ''}), plus RektBull's ${hl.config?.builder?.max_fee_rate || 'fee'}. It uses ${h.dex_name}'s own margin: move USDC there under "Margin on HIP-3 exchanges" first. RektBull's automatic trading doesn't trade it.` : '');
+      + (h ? ` A HIP-3 market run by ${h.dex_name} (deployer ${short(h.deployer)}), who sets its prices: Hyperliquid's validators don't. Its fees are ${h.fee_multiplier}× Hyperliquid's usual (the deployer's share${h.growth_mode ? ', less growth mode\'s 90% discount' : ''}), plus RektBull's ${hl.config?.builder?.max_fee_rate || 'fee'}. It uses ${h.dex_name}'s own margin: move USDC there under "Margin on HIP-3 exchanges" first.` : '')
+      // Automatic trading here (hyperliquid/rules.js, by open interest and volume alone; the signing service checks more).
+      + (m.auto_closed ? ` RektBull's automatic trading doesn't trade it: ${m.auto_closed}.`
+        : m.auto_refusal ? ` RektBull's automatic trading: ${m.auto_refusal}.`
+          : ` Open to RektBull's automatic trading, under its market rules${h ? ' (for a stock, its price elsewhere and its market hours)' : ''}.`);
   }
 
   /* ── the account: positions, margin, liquidation prices, open orders ── */

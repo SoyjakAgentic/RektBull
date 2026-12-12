@@ -60,17 +60,100 @@ the user sets.
 | --- | --- |
 | The agent can trade, and can never withdraw or transfer | **Hyperliquid** |
 | The approval ends at the expiry the user signed (at most 30 days), or when replaced | **Hyperliquid** |
-| Per-trade amount, amount opened per 24 hours, leverage cap, allowed markets | **RektBull's trade service, not onchain** |
-| Deep markets only (open interest and 24-hour volume at least $5M each by default) | RektBull |
-| Immediate-or-cancel, within 0.5% of the mark price (`HL_AUTO_PRICE_BAND_BPS`); refused when mark and oracle disagree by more | RektBull |
-| Isolated margin, at most `HL_AUTO_MAX_LEVERAGE` (10x by default) and the user's cap | RektBull |
-| Stops and take-profits are reduce-only | RektBull |
+| Per-trade amount, amount opened per 24 hours, leverage cap, allowed markets, the market risks the user chose: the **terms the user's wallet signs** | **RektBull's signing service, not onchain** |
+| The market rules (below): mark against oracle, the outside price, depth, the book's share | RektBull's signing service |
+| Immediate-or-cancel, within 0.5% of the mark price (`HL_AUTO_PRICE_BAND_BPS`) | RektBull's signing service |
+| Isolated margin, at most `HL_AUTO_MAX_LEVERAGE` (10x by default) and the user's cap | RektBull's signing service |
+| Stops and take-profits are reduce-only, and never fire at once | RektBull's signing service |
 
 **The most a user can lose is the margin in their Hyperliquid account.** The
 page says this, and that the limits are RektBull's, not onchain. This is the
 one exception to CLAUDE.md's rule that session-key limits are enforced
 onchain. The owner approved it, because Hyperliquid has no onchain spend
 limits for agents.
+
+### The signing service (built 9 December 2026)
+
+The trade service decides what to trade; it can't sign. Only the signing service (`SERVICE_ROLE=signer`, its own
+private Cloud Run service, `src/signer/`) can sign with an agent key, and it signs only what the user's own terms and
+the market rules allow, on its own reads. So a trade service that's broken or taken over can't trade an account past
+what its owner signed.
+
+- **The terms** (`public/hl-core.js` `termsTypedData`, `src/signer/terms.js`): EIP-712 typed data the user's wallet signs
+  when they turn automatic trading on, for that grant's agent: the venue (`Hyperliquid Mainnet` or `Testnet`), the
+  account, the agent, the end (no later than the approval's), the most per trade, the most opened per 24 hours, the
+  leverage cap, the markets (any, or a list), the three market risks they chose (below), and when they signed. The
+  domain is `RektBull automatic trading`, version 1, on the chain the wallet is on. Hyperliquid never sees them.
+- **Delivery.** The API checks them (`POST /v1/hyperliquid/auto/grant`, or `POST /v1/hyperliquid/auto/terms` to sign
+  new ones for an active grant), keeps a copy with the grant (migration 082) and sends them on
+  (`POST /internal/signer/hl/terms`). The signing service checks them again (signed by the account's own wallet within
+  the last 10 minutes; Hyperliquid shows that account approving the agent and the agent trading for it) and keeps the
+  latest the user signed for that agent in its own records (`signer.hl_terms`, migrations in `migrations-signer/`); an
+  older set is refused (`older_terms`). If they don't arrive, the grant says so, nothing new opens, and the page asks
+  the user to sign again.
+- **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
+  account, the agent and its KMS version. The signing service:
+  - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
+    that passes the relay's rules (`relay.check`, `{ auto: true }`): no transfer, no withdrawal, RektBull's fees only;
+  - reads Hyperliquid itself: the account's approved agents (`extraAgents`) and the agent's role (`userRole`);
+  - an **open**: needs the stored terms, re-checked as signed; one immediate-or-cancel order with a client id, priced
+    within the band of the mark it reads itself; in the terms' markets; the market rules with the user's choices
+    (below); at most the per-trade amount and the book's share; the account's leverage on that market read
+    (`activeAssetData`) as isolated and no more than the cap; and, under a lock per account (advisory lock 727061),
+    within the 24-hour amount by its own ledger (`signer.hl_opens`: each open's notional, then what filled, read back by
+    client id once it expired). A client id is signed once;
+  - a **close**: reduce-only, immediate-or-cancel within the band. It needs no terms: stopping is never blocked;
+  - a **stop-loss or take-profit**: reduce-only market triggers that don't fire at once, their limit within
+    Hyperliquid's own 10% of the trigger;
+  - a **leverage change**: isolated, at most the terms' cap and the market's;
+  - then checks the KMS version is the agent's own, on the ring and enabled, logs the signature
+    (`signer.hl_signatures` and `key_signatures`, before signing) and signs.
+- **Who can call it**: only the trade service's service account can ask for a signature (`SIGNER_CALLERS`, checked on
+  the ID token Cloud Run verified); the API's can only hand over terms a user just signed (`SIGNER_TERMS_CALLERS`).
+  Production refuses every call while `SIGNER_CALLERS` is unset.
+- **Who can sign**: only the signing service's service account has `cloudkms.signer` on the `hl-agents` ring. The trade
+  service keeps making, reading and disabling keys (a custom role without sign or `setIamPolicy`).
+
+### Which markets automatic trading opens in
+
+`src/hyperliquid/rules.js`, run by the trade service to size and queue an order, and again by the signing service before
+it signs. Two kinds of rule:
+
+**Protections, never waived:**
+- the market isn't delisted; it's on Hyperliquid's own perps, or on a HIP-3 dex reviewed for automatic trading
+  (`HL_AUTO_HIP3_DEXES`, default `xyz`);
+- Hyperliquid's mark and oracle prices agree within the band (0.5%);
+- where the same thing trades elsewhere, Hyperliquid's oracle agrees with that price within
+  `HL_AUTO_OUTSIDE_PRICE_BPS` (0.5%): coins against Coinbase Exchange's ticker, then Kraken's (`src/providers/exchanges.js`;
+  Hyperliquid's thousand-unit markets, kPEPE and the like, × 1,000); stocks on xyz against Kraken's tokenized stock
+  (xStocks); xyz's euro against Kraken's EURUSD. An outside price over 20% away is another asset with the same ticker
+  (LIT on Kraken is), so it counts as none;
+- an order takes at most `HL_AUTO_BOOK_SHARE_PCT` (25%) of the book it would close into within the band (`l2Book`): a
+  bigger one is sized down by the trade service, and the order says so; under $10 it isn't sent.
+
+**Market risks, each the user's own choice** (ticked on the page, each with its risk notice, confirmed once more, and
+signed into the terms; `rules.OPT_INS`):
+
+| Opt-in | The market | Its notice, in short |
+| --- | --- | --- |
+| Thin markets (`thinMarkets`) | Open interest under `HL_AUTO_MIN_OPEN_INTEREST_USD` ($5M; `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, $2M, in a market's first week), or average daily volume under `HL_AUTO_MIN_DAY_VOLUME_USD` ($2M) over the days it's been listed, up to 7 | Prices move further on less money; a stop may fill well past its price |
+| Markets priced only by their exchange (`exchangePriced`) | No outside price to check against: pre-launch tokens (hyperps), pre-IPO stocks, indexes, commodities, a coin no outside exchange lists | The price can jump, be set wrong, or be settled at a price the exchange chooses |
+| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`), or when the hours couldn't be read | The price can jump to wherever the stock opens, past a stop-loss |
+
+Without the choice, an open there is refused before it's queued (`needs_opt_in`), and again by the signing service.
+Copy trading and Telegram follow the same terms: a trader's open in a market the user didn't choose isn't copied, and
+says why.
+
+**Listing dates.** Hyperliquid's API has no listing date, so a market's first day is its first daily candle
+(`candleSnapshot`, `1d`) within the last 8 days; volume is each day's base volume × its typical price
+((high + low + close) / 3), averaged over full days.
+
+**Pyth.** Pyth's Hermes prices need a paid API key since 26 August 2026 (an unkeyed request gets 401), so RektBull reads
+only Pyth's feed list there (keyless), for US market hours. The prices come from Coinbase and Kraken.
+
+On 9 December 2026, read live: BTC, SUI, UNI, kPEPE and xyz:EUR passed every check; LIT, GRAM, xyz:SP500 and xyz:GOLD
+needed the "priced only by their exchange" choice; xyz:NVDA needed "outside market hours" (its market was closed);
+FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
 
 - **The key: one per grant** (see "The agent keys" below). Each grant approves
   an agent key RektBull made for that account alone, in Google Cloud KMS, on
@@ -134,8 +217,10 @@ limits for agents.
 
 **What a stolen KMS key could still do.** It could trade a user's account
 badly within Hyperliquid's rules: it could not withdraw or transfer. That's why
-the key stays in KMS behind the trade service's account, and why the most a
-user can lose is what they keep in that Hyperliquid account.
+the key stays in KMS behind the signing service's account, and why the most a
+user can lose is what they keep in that Hyperliquid account. Whoever takes over
+the trade service gets no more than the signing service allows: trades within
+each user's signed terms and the market rules.
 
 ## The agent keys
 
@@ -149,12 +234,12 @@ carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
 | Rule | Where it holds |
 | --- | --- |
 | Keys are made only on the key ring `KMS_HL_AGENT_KEY_RING` (say `hl-agents`), as HSM keys (`EC_SIGN_SECP256K1_SHA256`, which KMS offers only in an HSM), generated in KMS | KMS; the trade service refuses a version KMS shows as imported, or as anything but an enabled HSM secp256k1 key |
-| Only the trade service's account has any role on the ring (create, sign, disable); the API and the worker have none | IAM (docs/DEPLOY.md) |
+| Only the signing service's account can sign with a key on the ring; the trade service's can create, read and disable keys, never sign or change who may; the API and the worker have no role | IAM (docs/DEPLOY.md) |
 | No key is ever imported | IAM: no one is given the right to import (`cloudkms.importJobs.create`); the check above refuses a version KMS shows as imported; the daily check alerts on any import on the ring. Google has no org policy that blocks import itself; the org policies that exist hold keys to HSM, destruction to disabled keys, and the destroy wait to at least 30 days |
 | Only a signed-in account with at least $10 on Hyperliquid gets a key | The API (`POST /v1/hyperliquid/auto/agent-key`) |
 | An unapproved key is offered again for 24 hours, not remade (not with under a minute left: granting with it would be refused); at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account and one for the overall cap |
 | A key belongs to one account for good and to one grant: never offered to another account, never approved twice | The database (one address, one grant), checked when granting and before every send |
-| Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service (`extraAgents`, `userRole`) |
+| Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service and, before every signature, the signing service (`extraAgents`, `userRole`) |
 | A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above, before an order or when an order is read back), or after 24 hours unapproved; a key disabled in KMS ends its grant | The trade service (`retire`), on its next pass, even while automatic trading is off; a disable that fails is retried |
 | Keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
 | Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted per key from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged, while a request logged but never signed is no cover for a signature KMS makes later); a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first), as is one an older worker recorded without per-key counts; checks start from yesterday even before any agent key is made (a stray key or an import during setup is found); a day with more than 50,000 log entries, more than the check reads, is reported as unmatched rather than holding up the days after it (its alert says nothing counted showed signing RektBull didn't ask for, and asks the owners to look rather than stop signing), and since its keys' counts are short, the next day is counted afresh, as a first day is (a request logged just before that midnight and signed just after it shows as unmatched, rather than the short count hiding a signature RektBull didn't ask for); each day gets its own alert, and one that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
@@ -198,7 +283,7 @@ confirms it before their wallet signs. 0 turns it off.
 
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
-remove the trade service's role on the `hl-agents` ring; to stop one account,
+remove the signing service's role on the `hl-agents` ring; to stop one account,
 disable its key version in KMS (its next order fails, nothing is sent, and the
 grant ends; the order is failed with that reason).
 
@@ -523,10 +608,12 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
 
   It's the one money move the relay carries. The trade service never sends one.
 - **Orders, cancels and leverage** may name a HIP-3 market only on a listed dex (the relay's `checkAsset`).
-- **Automatic trading never trades a HIP-3 market:** AI entries, copy trading and Telegram all keep to Hyperliquid's
-  own deep markets.
-  - `autoRefusal` refuses HIP-3 markets whatever their depth, because a deployer sets their prices.
-  - The relay refuses a HIP-3 order from the trade service (`hip3_not_automatic`).
+- **Automatic trading on HIP-3 markets** (the owner's call, 9 December 2026): only on a dex reviewed for it
+  (`HL_AUTO_HIP3_DEXES`, default `xyz`), under the market rules above. A stock is checked against its tokenized price on
+  Kraken and its market hours; an index, a commodity or a pre-IPO stock has no outside price, so it needs the
+  "priced only by their exchange" choice. xyz markets are isolated only, and margined in xyz's own margin: the user moves
+  USDC there first. Copy trading reads the followed trader's positions on each reviewed dex.
+  - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
 **Tests:**
@@ -534,11 +621,11 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   - the listed dexes and only those read;
   - a dex margined in another token not traded;
   - the asset ids and the fee multiple;
-  - closed to automatic trading;
+  - automatic trading only on a reviewed dex;
   - `market()` finding a HIP-3 coin;
   - the account reading each dex's positions, orders and margin.
 - `test/hyperliquidApi.test.js`:
-  - HIP-3 orders, cancels and leverage on a listed dex only, never from the trade service;
+  - HIP-3 orders, cancels and leverage on a listed dex only, and from the trade service only on a reviewed one;
   - `sendAsset` signed as Hyperliquid's SDK signs it (`SEND_ASSET_SIGN_TYPES`);
   - carried between the user's own accounts both ways;
   - refused to anyone else, to or from spot, to an unlisted dex, in another token, from a subaccount, signed by
@@ -584,7 +671,12 @@ the blocks refuse everyone.
 | `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
 | `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($3; 0 for none) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
-| `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | How deep a market must be for automatic opens ($5M each) |
+| `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | Below these a market is thin, open only to users who chose it: open interest ($5M; $2M in a market's first week), average daily volume ($2M) |
+| `HL_AUTO_OUTSIDE_PRICE_BPS`, `HL_AUTO_BOOK_SHARE_PCT` | How far Hyperliquid's oracle may be from the outside price (50 = 0.5%); the most of the closing side's book an order may take (25%) |
+| `HL_AUTO_HIP3_DEXES` | The HIP-3 dexes reviewed for automatic trading (`xyz`; each must also be in `HL_HIP3_DEXES`) |
+| `SIGNER_SERVICE_URL` | The signing service's URL (trade service and API) |
+| `SIGNER_CALLERS`, `SIGNER_TERMS_CALLERS` | On the signing service: the accounts it signs for (the trade service's), and those that may only hand over a user's terms (the API's) |
+| `SIGNER_DATABASE_URL` | The signing service's own database role, for its schema `signer` (signing service) |
 | `HL_WEIGHT_PER_MINUTE` | RektBull's share of Hyperliquid's 1,200 request weight a minute per IP |
 | `HL_COPY_ENABLED` | Copy trading (also needs automatic trading on) |
 | `HL_COPY_POLL_MS`, `HL_COPY_MAX_LEADERS`, `HL_COPY_MAX_DRIFT_BPS` | How often a followed trader is read (15000), how many traders are watched in all (30), how far the price may have moved against the follower since the trader's entry (100 = 1%) |
@@ -594,9 +686,13 @@ the blocks refuse everyone.
 
 1. Create the `hl-agents` key ring, its roles, the import-blocking org policy
    and the audit logs (docs/DEPLOY.md, "Hyperliquid agent keys"). Set
-   `KMS_HL_AGENT_KEY_RING` on the trade service, the API and the worker.
-2. Try it end to end on Hyperliquid's testnet first (`HL_NETWORK=testnet`).
-3. Fund the builder address with at least 100 USDC on Hyperliquid, so it can
+   `KMS_HL_AGENT_KEY_RING` on the signing service, the trade service, the API
+   and the worker.
+2. Deploy the signing service (docs/DEPLOY.md, "The signing service"), and
+   set `SIGNER_SERVICE_URL` on the trade service. Until it's there, the trade
+   service signs nothing automatic.
+3. Try it end to end on Hyperliquid's testnet first (`HL_NETWORK=testnet`).
+4. Fund the builder address with at least 100 USDC on Hyperliquid, so it can
    collect fees.
 
 ## Tests
@@ -605,9 +701,19 @@ the blocks refuse everyone.
   tick and lot rules.
 - `test/hyperliquidApi.test.js`: the relay's rules, the fee and region blocks
   through the app.
-- `test/hyperliquidAuto.test.js`: grants, limits, the price band, the fee
-  check, isolated margin, closing, region blocks, the emergency stop and
+- `test/hyperliquidAuto.test.js`: grants (with terms: none, another wallet's,
+  running past the approval), limits, opting in and out, the price band, the
+  fee check, isolated margin, closing, region blocks, the emergency stop and
   revoking.
+- `test/hlRules.test.js`: the market rules: protections no choice waives, thin
+  markets (and the first-week floor), markets priced only by their exchange,
+  stocks outside market hours, the book's share; each check's source.
+- `test/hlSignerPolicy.test.js`: the signing service: the terms (whose, how
+  fresh, the latest kept), closes signed without terms, every open rule,
+  the 24-hour ledger, client ids signed once, triggers, leverage, actions it
+  never signs, an agent Hyperliquid doesn't show, a key disabled in KMS.
+- `test/hlAutoLimits.test.js`: the 24-hour limit under concurrency, and orders
+  sized down to the book's share.
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
   answer recorded as `unknown`, counted in full and read back by its client id

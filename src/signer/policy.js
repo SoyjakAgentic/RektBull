@@ -1,0 +1,255 @@
+/**
+ * The signing service's rules for Hyperliquid automatic trading (docs/HYPERLIQUID.md, "The signing service").
+ *
+ * The trade service decides what to trade; this service decides whether it may be signed, on its own reads: the
+ * terms the user signed (signer/terms.js, stored in its own records, signer/ledger.js), Hyperliquid's own word that the
+ * agent trades for that account, the market as Hyperliquid shows it now, the market rules (hyperliquid/rules.js) and
+ * what it has itself signed in the last 24 hours. It never takes the trade service's word for any of them. It is the
+ * only service allowed to sign with a Hyperliquid agent key in KMS.
+ *
+ * What it signs, and nothing else:
+ *   - an open: one immediate-or-cancel order with a client id, priced within the band of the mark, under the user's
+ *     terms (market, per trade, 24 hours, leverage, opt-ins) and the market rules, at most the book's share;
+ *   - a close: reduce-only, immediate-or-cancel within the band (needs no terms: stopping is never blocked);
+ *   - a stop-loss or take-profit: reduce-only market triggers that don't fire at once, within Hyperliquid's own 10% of
+ *     their trigger;
+ *   - a leverage change: isolated, at most the terms' cap and the market's;
+ *   - a cancel.
+ * Each also passes the relay's rules (relay.check, { auto: true }): RektBull's fees only, nothing that moves money.
+ * Each signature lives at most a minute (expiresAfter).
+ */
+const env = require('../config/env');
+const logger = require('../config/logger');
+const hl = require('../providers/hyperliquid');
+const H = require('../../public/hl-core.js');
+const markets = require('../hyperliquid/markets');
+const relay = require('../hyperliquid/relay');
+const rules = require('../hyperliquid/rules');
+const agentKeys = require('../hyperliquid/agentKeys');
+const terms = require('./terms');
+const ledger = require('./ledger');
+
+const SIGNATURE_LIFE_MS = 60 * 1000;
+const PRICE_SLACK = 0.001; // the trade service read the mark a moment before this did
+const SIZE_SLACK = 1.01; // sizes are rounded to the market's decimals
+const SHARE_SLACK = 1.2; // the book moved between the trade service's sizing and this check
+const TRIGGER_SLIPPAGE = 0.1; // Hyperliquid's own on market take-profit and stop-loss orders
+const ROLE_TTL_MS = 10 * 60 * 1000;
+const ADDR = /^0x[0-9a-f]{40}$/;
+
+class SignRefused extends Error {
+  constructor(message, status = 422, code = 'signer_refused', checks = []) { super(message); this.status = status; this.code = code; this.checks = checks; }
+}
+const no = (m, code = 'signer_refused', status = 422, checks = []) => { throw new SignRefused(m, status, code, checks); };
+
+/* ── the agent, by Hyperliquid's own word ── */
+
+const roles = new Map(); // agent -> { user, at }: only a matching answer is reused, for 10 minutes, in this process
+/** Does Hyperliquid show this account approving this agent, unexpired, and the agent trading for this account? */
+async function agentTradesFor(account, agent) {
+  const ap = await markets.approvals(account, { ms: 0 });
+  if (ap.agents_error) no(`Hyperliquid's approved agents couldn't be read (${ap.agents_error}), so nothing was signed.`, 'hyperliquid_unreadable', 503);
+  const a = (ap.agents || []).find(x => x.address === agent);
+  if (!a) no('Hyperliquid doesn\'t show this account approving this agent.', 'agent_not_approved', 409);
+  if (a.valid_until && Number(a.valid_until) < Date.now() + 30000) no('This agent\'s approval on Hyperliquid has expired.', 'agent_not_approved', 409);
+  const hit = roles.get(agent);
+  if (!(hit && hit.user === account && Date.now() - hit.at < ROLE_TTL_MS)) {
+    let role;
+    try { role = await hl.info({ type: 'userRole', user: agent }); } catch (err) { no(`The agent's role couldn't be read from Hyperliquid (${err.message}), so nothing was signed.`, 'hyperliquid_unreadable', 503); }
+    const user = String(role?.data?.user || '').toLowerCase();
+    if (role?.role !== 'agent' || user !== account) no('Hyperliquid doesn\'t show this agent trading for this account.', 'agent_not_approved', 409);
+    roles.set(agent, { user, at: Date.now() });
+  }
+  return ap;
+}
+
+/* ── the market an asset id names ── */
+
+async function marketOf(asset) {
+  const dex = markets.dexOfAsset(asset);
+  if (dex === null) no('Automatic trading signs perp orders only, never spot.', 'not_perps');
+  if (dex === 0) {
+    const m = (await markets.markets({ ms: 0 })).find(x => x.asset === asset);
+    if (!m) no(`Hyperliquid has no perp market ${asset}.`, 'unknown_market');
+    return m;
+  }
+  const { markets: list } = await markets.hip3({ ms: 0 });
+  const m = list.find(x => x.asset === asset);
+  if (!m) no(`Hyperliquid shows no HIP-3 market ${asset} on a dex RektBull lists.`, 'unknown_market');
+  return m;
+}
+
+/** The HIP-3 dexes the relay may pass for automatic trading: Map(index -> name). */
+async function autoHip3() {
+  const { dexes } = await markets.hip3({ ms: 0 });
+  const auto = new Set(env.hlAutoHip3Dexes);
+  return new Map(dexes.filter(d => d.tradable && auto.has(d.name)).map(d => [d.index, d.name]));
+}
+
+/* ── the 24-hour ledger, read back from Hyperliquid ── */
+
+/** Reads back the opens that can no longer change: what they filled, by their client ids (orderStatus). */
+async function settleAccount(account) {
+  const band = env.hlAutoPriceBandBps / 10000;
+  for (const o of await ledger.unsettled(account)) {
+    try {
+      const s = await hl.info({ type: 'orderStatus', user: account, oid: o.cloid });
+      if (s?.status === 'unknownOid') { await ledger.settle(o.cloid, 0); continue; } // never placed, and past its expiry
+      const st = s?.order?.status;
+      const ord = s?.order?.order;
+      if (!st || !ord || st === 'open' || st === 'triggered') continue;
+      const filled = Math.max(0, Number(ord.origSz) - Number(ord.sz));
+      if (!Number.isFinite(filled)) continue;
+      await ledger.settle(o.cloid, Math.round(filled * Number(o.px_ref) * (1 + band) * 100) / 100);
+    } catch (err) {
+      logger.warn('signer: an open couldn\'t be read back yet; it counts at its full amount', { cloid: o.cloid, error: err.message });
+    }
+  }
+}
+
+/* ── the checks ── */
+
+const isBuyPxOk = (px, mark, band) => px <= mark * (1 + band + PRICE_SLACK);
+const isSellPxOk = (px, mark, band) => px >= mark * (1 - band - PRICE_SLACK);
+
+/** Checks a reduce-only market trigger (a stop-loss or take-profit) against the mark. */
+function checkTrigger(o, m, i) {
+  const t = o.t.trigger;
+  if (t.isMarket !== true) no(`Order ${i + 1}: automatic stop-losses and take-profits are market triggers.`);
+  const trig = Number(t.triggerPx);
+  const px = Number(o.p);
+  const mark = m.mark_px;
+  // A buy closes a short; a sell closes a long. A take-profit fires on a move in the position's favour, a stop on one
+  // against it: either way, never at once.
+  const closesLong = !o.b;
+  const fires = (t.tpsl === 'tp') === closesLong ? trig > mark : trig < mark;
+  if (!fires) no(`Order ${i + 1}: this ${t.tpsl === 'tp' ? 'take-profit' : 'stop-loss'} would fire at once (trigger ${trig}, mark ${mark}). Automatic triggers must wait for the price to move.`, 'trigger_fires_now');
+  const ok = o.b ? px <= trig * (1 + TRIGGER_SLIPPAGE + PRICE_SLACK) : px >= trig * (1 - TRIGGER_SLIPPAGE - PRICE_SLACK);
+  if (!ok) no(`Order ${i + 1}: its limit (${px}) is over ${TRIGGER_SLIPPAGE * 100}% from its trigger (${trig}).`, 'trigger_too_wide');
+}
+
+/**
+ * Checks an action and signs it with the agent's KMS key. req: { account, agent, key_version, action, nonce,
+ * expires_after, purpose }. Returns { payload, checks }.
+ */
+async function sign(req, { now = Date.now() } = {}) {
+  const account = String(req?.account || '').toLowerCase();
+  const agent = String(req?.agent || '').toLowerCase();
+  if (!ADDR.test(account) || !ADDR.test(agent)) no('account and agent must be addresses.', 'bad_request', 400);
+  const { action, nonce } = req;
+  const expiresAfter = req.expires_after;
+  if (!Number.isSafeInteger(nonce) || Math.abs(nonce - now) > SIGNATURE_LIFE_MS) no('nonce must be the time now, in milliseconds.', 'bad_request', 400);
+  if (!Number.isSafeInteger(expiresAfter) || expiresAfter <= now || expiresAfter > nonce + SIGNATURE_LIFE_MS) no(`expires_after must be within ${SIGNATURE_LIFE_MS / 1000} seconds of the nonce: a signature lives no longer.`, 'bad_request', 400);
+  if (!['order', 'cancel', 'cancelByCloid', 'updateLeverage'].includes(action?.type)) no(`Automatic trading signs orders, cancels and leverage changes only, never "${action?.type}".`, 'action_not_signed');
+
+  // The relay's rules first, on the action as it will be signed (with a stand-in signature: it checks only its form).
+  const hip3 = await autoHip3();
+  try {
+    relay.check({ action, nonce, expiresAfter, signature: { r: '0x01', s: '0x01', v: 27 } }, { wallet: account, auto: true, hip3, now });
+  } catch (err) {
+    no(err.message, err.code || 'relay_refused', err.status || 422);
+  }
+
+  await agentTradesFor(account, agent);
+  const stored = await ledger.terms(agent);
+  let t = null;
+  if (stored) {
+    // Checked again as signed: the records hold only what the user's wallet signed.
+    const v = terms.verify({ terms: stored.terms, chain_id: Number(stored.chain_id), signature: stored.signature }, { account, agent, now: Math.min(now, Number(stored.terms.validUntil)) });
+    if (stored.account !== account) no('The terms stored for this agent are another account\'s.', 'wrong_account', 409);
+    if (v.terms.validUntil <= now) no('The terms this user signed for automatic trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409);
+    t = v;
+  }
+  const needTerms = what => { if (!t) no(`${what} needs the user's signed terms for automatic trading. They sign them once on the Perps page.`, 'no_terms', 409); };
+  const band = env.hlAutoPriceBandBps / 10000;
+  const checks = [];
+  let open = null;
+
+  if (action.type === 'updateLeverage') {
+    needTerms('A leverage change');
+    const m = await marketOf(action.asset);
+    const cap = Math.min(t.terms.maxLeverage, m.max_leverage || 1);
+    if (action.isCross) no('Automatic trading uses isolated margin only.', 'not_isolated');
+    if (action.leverage > cap) no(`${action.leverage}x is over ${cap}x (the user's cap and ${m.coin}'s).`, 'over_leverage');
+  } else if (action.type === 'order') {
+    if (action.grouping !== 'na') no('Automatic orders are sent one by one (grouping "na").', 'bad_grouping');
+    const opens = action.orders.filter(o => !o.r);
+    if (opens.length > 1) no('One automatic open is signed at a time.', 'one_open');
+    for (const [i, o] of action.orders.entries()) {
+      const m = await marketOf(o.a);
+      const px = Number(o.p);
+      if (o.t.trigger) { checkTrigger(o, m, i); continue; }
+      if (o.t.limit.tif !== 'Ioc') no(`Order ${i + 1}: automatic orders are immediate-or-cancel.`, 'not_ioc');
+      const mark = m.mark_px;
+      if (!(mark > 0)) no(`Hyperliquid shows no mark price for ${m.coin} right now.`, 'no_price', 503);
+      if (!(o.b ? isBuyPxOk(px, mark, band) : isSellPxOk(px, mark, band))) no(`Order ${i + 1}: its price (${px}) is over ${band * 100}% from ${m.coin}'s mark (${mark}).`, 'outside_band');
+      if (o.r) continue; // a close: reduce-only, within the band
+      needTerms('Opening a position');
+      if (!o.c) no('An automatic open carries a client order id, so it can be read back.', 'no_cloid');
+      const side = o.b ? 'long' : 'short';
+      if (t.markets && !t.markets.includes(m.coin)) no(`The user's terms cover only ${t.markets.join(', ')}.`, 'market_not_allowed');
+      const a = await rules.assess(m, { side, optIns: t.opt_ins, now, shareSlack: SHARE_SLACK });
+      checks.push(...a.checks);
+      const why = rules.why(a);
+      if (why) no(`Not opened in ${m.coin}: ${why}.`, a.refusal ? 'market_refused' : 'needs_opt_in', 422, a.checks);
+      const notional = Number(o.s) * mark;
+      if (notional > t.terms.maxTradeUsd * SIZE_SLACK) no(`$${Math.round(notional)} is over the user's per-trade amount of $${t.terms.maxTradeUsd}.`, 'over_trade_limit');
+      if (notional > a.cap_usd) no(`$${Math.round(notional)} is over ${env.hlAutoBookSharePct}% of ${m.coin}'s book within the band ($${a.cap_usd} at most now).`, 'over_book_share', 422, a.checks);
+      let lev;
+      try { lev = await hl.info({ type: 'activeAssetData', user: account, coin: m.coin }); } catch (err) { no(`The account's leverage on ${m.coin} couldn't be read (${err.message}).`, 'hyperliquid_unreadable', 503); }
+      const cap = Math.min(t.terms.maxLeverage, m.max_leverage || 1);
+      if (lev?.leverage?.type !== 'isolated' || !(Number(lev.leverage.value) <= cap)) no(`The account's ${m.coin} leverage is ${lev?.leverage?.value ?? '?'}x ${lev?.leverage?.type || ''}; automatic opens need isolated margin at ${cap}x or less.`, 'over_leverage');
+      open = { cloid: String(o.c).toLowerCase(), coin: m.coin, notional, mark };
+    }
+  }
+
+  const signer = await agentKeys.signerAt(req.key_version, agent).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
+  const opts = { nonce, mainnet: hl.isMainnet(), expiresAfter };
+  const digest = H.l1Digest(action, opts);
+  const kind = action.type === 'order' ? (open ? 'open' : action.orders.every(o => o.t.trigger) ? 'exits' : 'close') : action.type;
+  const signNow = async c => {
+    await ledger.logSignature(c, { agent, account, digest, kind, action, checks });
+    await require('../trade/signers').logSignature(agent, digest, `hl:${String(req.purpose || kind).slice(0, 80)}:${action.type}`);
+    return H.signL1(signer, action, opts);
+  };
+  let signature;
+  if (open) {
+    await settleAccount(account);
+    signature = await ledger.withAccount(account, async c => {
+      const used = await ledger.usedToday(c, account);
+      if (used + open.notional > t.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${t.terms.maxDayUsd} a day.`, 'over_day_limit');
+      const { rowCount } = await c.query(
+        `INSERT INTO signer.hl_opens (cloid, account, agent, coin, notional_usd, px_ref, expires_at) VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7 / 1000.0))
+         ON CONFLICT (cloid) DO NOTHING`, [open.cloid, account, agent, open.coin, Math.round(open.notional * 100) / 100, open.mark, expiresAfter]);
+      if (!rowCount) no('This client order id was signed before: every open is signed once.', 'cloid_reused', 409);
+      return signNow(c);
+    });
+  } else {
+    signature = await signNow(null);
+  }
+  const payload = { action, nonce, signature, expiresAfter };
+  return { payload: relay.check(payload, { wallet: account, auto: true, hip3, now }).payload, checks };
+}
+
+/**
+ * Stores terms the user signed (sent on by the API as they arrive). Refused unless signed by the account's own wallet,
+ * just now, for an agent Hyperliquid shows that account approving.
+ */
+async function receiveTerms(body, { now = Date.now() } = {}) {
+  const account = String(body?.terms?.account || '').toLowerCase();
+  if (!ADDR.test(account)) no('The terms name no account.', 'bad_request', 400);
+  const v = terms.verify(body, { account, now, fresh: true });
+  const agent = v.terms.agent.toLowerCase();
+  await agentTradesFor(account, agent);
+  const r = await ledger.storeTerms({ agent, account, terms: v.terms, chainId: v.chainId, signature: v.signature });
+  if (!r.stored && Number(r.current?.issued_at) !== v.terms.issuedAt) no('Newer terms are already in place for this agent.', 'older_terms', 409);
+  return { stored: true, terms: terms.present(v.terms) };
+}
+
+/** The terms in force for an agent, as the API shows them, or null. */
+async function currentTerms(agent) {
+  const r = await ledger.terms(String(agent || '').toLowerCase());
+  return r ? terms.present(r.terms) : null;
+}
+
+module.exports = { sign, receiveTerms, currentTerms, settleAccount, agentTradesFor, SignRefused, SIGNATURE_LIFE_MS, _roles: roles };

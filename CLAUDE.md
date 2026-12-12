@@ -69,20 +69,28 @@
   (docs/MEME_ROUTER.md; on Solana, its twin the order program,
   docs/SOLANA_ORDERS.md).
   Never to any address RektBull controls. RektBull's own keys live in Google Cloud KMS, used only by the
-  trade service.
+  trade service (the Hyperliquid agent keys only by the signing service, below).
   **The one exception, approved by the owner: Hyperliquid perps** (docs/HYPERLIQUID.md). Hyperliquid
   has no onchain spend limits for agents, so the permission is the user's `approveAgent` of an agent wallet
   RektBull made for that grant alone ("rektbull-auto", at most 30 days, revocable): one KMS key per grant
   (docs/HYPERLIQUID.md, "The agent keys"), made by the trade service on its own key ring (`KMS_HL_AGENT_KEY_RING`),
-  never imported, bound to that one account, disabled when the grant ends, and destroyed only by the owner; nothing is
-  signed unless Hyperliquid shows that account approving it and names it as the account the key trades for. Hyperliquid
-  enforces that it can trade and never withdraw or transfer. The user's per-trade, 24-hour, leverage and market limits are
-  enforced by the trade service (`src/hyperliquid/auto.js`), **not onchain**, and the page must say so,
-  and that the most a user can lose is the margin in their Hyperliquid account. Every automatic order
-  is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, deep markets
-  only, and passes the relay's rules (`relay.check`): no transfer or withdrawal is ever signed. Copy trading
+  never imported, bound to that one account, disabled when the grant ends, and destroyed only by the owner; used
+  only by the **signing service** (`src/signer/`, approved by the owner 9 December 2026: its own Cloud Run service,
+  service account and database role; the trade service can make, read and disable keys, never sign), which signs only
+  what the user's own **terms** allow: EIP-712 the user's wallet signs for that grant's agent (per trade, 24 hours,
+  leverage, markets, and the market risks they chose), checked on the signing service's own reads; nothing is signed
+  unless Hyperliquid shows that account approving the key and names it as the account the key trades for. Hyperliquid
+  enforces that it can trade and never withdraw or transfer. The user's terms are enforced by the signing service
+  (`src/signer/policy.js`), **not onchain**, and the page must say so, and that the most a user can lose is the margin
+  in their Hyperliquid account. Every automatic order is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS` of the
+  mark, isolated margin, and passes the relay's rules (`relay.check`): no transfer or withdrawal is ever signed. The
+  market rules (`src/hyperliquid/rules.js`, docs/HYPERLIQUID.md): protections never waived (Hyperliquid's own perps or a
+  HIP-3 dex reviewed for it, `HL_AUTO_HIP3_DEXES`; mark within the band of the oracle; the oracle within
+  `HL_AUTO_OUTSIDE_PRICE_BPS` of the same thing's price elsewhere; at most `HL_AUTO_BOOK_SHARE_PCT` of the book it would
+  close into), and market risks only for users who opt in, in the terms they sign, after the page shows each one's risk
+  notice (thin markets, markets priced only by their exchange, stocks outside market hours). Copy trading
   (`src/hyperliquid/copy.js`) and Telegram commands (`src/telegram/perps.js`, opt-in, each open confirmed) run on
-  it, with the same approval and limits.
+  it, with the same approval and terms.
   **The same exception on Aster perps, approved by the owner (30 November 2026)** (docs/ASTER.md). The permission is
   the user's `ApproveAgent` of RektBull's Aster key ("rektbull-auto", KMS key, used only by the trade service):
   perps only, never spot, never withdrawals, **locked to the trade service's own outbound IP addresses**

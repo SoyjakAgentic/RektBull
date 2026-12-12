@@ -18,13 +18,25 @@ const isAddress = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
  * null when it may. A thin market is where a stolen agent key could trade a
  * user's margin away to an accomplice, so automatic trading keeps to deep ones.
  */
+/**
+ * Why automatic trading wouldn't open in this market for a user who opted into nothing (the quick verdict of
+ * hyperliquid/rules.js, from what the market list shows), or null. The full check runs before each order is signed.
+ */
 function autoRefusal(m) {
-  if (m.hip3) return `a HIP-3 market: its prices are set by its deployer (${m.hip3.dex_name}), not Hyperliquid's validators`;
-  if (m.delisted) return 'delisted';
-  if (m.only_isolated) return 'isolated-only market';
-  if (!(m.open_interest_usd >= env.hlAutoMinOpenInterestUsd)) return `open interest under $${env.hlAutoMinOpenInterestUsd.toLocaleString('en-US')}`;
-  if (!(m.day_volume_usd >= env.hlAutoMinDayVolumeUsd)) return `24-hour volume under $${env.hlAutoMinDayVolumeUsd.toLocaleString('en-US')}`;
+  const q = require('./rules').quick(m);
+  if (q.closed) return q.closed;
+  if (q.needs.includes('thin')) return `a thin market (open interest under $${env.hlAutoMinOpenInterestUsd.toLocaleString('en-US')} or 24-hour volume under $${env.hlAutoMinDayVolumeUsd.toLocaleString('en-US')}): only if you opt in to thin markets in your terms, on the Perps page`;
   return null;
+}
+
+/**
+ * The market with its automatic-trading verdict: auto (opens for anyone with automatic trading), auto_closed (never,
+ * and why) and auto_needs (the opt-ins it calls for, by its open interest and volume).
+ */
+function withAuto(m) {
+  const q = require('./rules').quick(m);
+  const refusal = autoRefusal(m);
+  return { ...m, auto: refusal === null, auto_closed: q.closed, auto_needs: q.needs, ...(refusal ? { auto_refusal: refusal } : {}) };
 }
 
 function shape([meta, ctxs], dex = null) {
@@ -43,17 +55,16 @@ function shape([meta, ctxs], dex = null) {
     };
     if (dex) {
       // A HIP-3 market: its deployer runs it and sets its prices, and its fees carry the deployer's share
-      // (Hyperliquid's fee formula: docs/HYPERLIQUID.md "HIP-3 markets"). RektBull's automatic trading stays off it.
+      // (Hyperliquid's fee formula: docs/HYPERLIQUID.md "HIP-3 markets"). Automatic trading opens on it only on a dex
+      // reviewed for that (HL_AUTO_HIP3_DEXES), under the market rules (hyperliquid/rules.js).
       const scale = Number(u.deployerFeeScale ?? 0);
       const growth = u.growthMode === 'enabled';
       m.hip3 = {
         dex: dex.name, dex_name: dex.full_name, deployer: dex.deployer, growth_mode: growth, deployer_fee_scale: scale,
         fee_multiplier: Math.round(feeMultiplier(scale, growth) * 1000) / 1000,
       };
-      return { ...m, auto: false, auto_refusal: autoRefusal(m) };
     }
-    const refusal = autoRefusal(m);
-    return { ...m, auto: refusal === null, ...(refusal ? { auto_refusal: refusal } : {}) };
+    return withAuto(m);
   });
 }
 

@@ -1,0 +1,143 @@
+/**
+ * The signing service's own records (migrations-signer/), in the `signer` schema, reached under its own database role
+ * (SIGNER_DATABASE_URL) in production: the terms each user signed, the opens it signed (what counts against the 24-hour
+ * limit) and every signature. No other service holds that role, so a trade service that's been taken over can't loosen
+ * a user's terms or forget what was spent.
+ *
+ * In one-process development and tests (SERVICE_ROLE=all, no SIGNER_DATABASE_URL), the schema lives in DATABASE_URL.
+ */
+const fs = require('fs');
+const path = require('path');
+const { Pool } = require('pg');
+const env = require('../config/env');
+const logger = require('../config/logger');
+
+const ACCOUNT_LOCK_ID = 727061; // with the account: one open at a time per account passes the 24-hour check (test/advisoryLocks.test.js)
+let pool = null;
+let ready = null;
+
+class LedgerUnavailable extends Error {
+  constructor(m) { super(m); this.status = 503; this.code = 'signer_ledger_unavailable'; }
+}
+
+function url() {
+  if (env.signerDatabaseUrl) return env.signerDatabaseUrl;
+  if (env.serviceRole === 'all' && env.databaseUrl) return env.databaseUrl;
+  throw new LedgerUnavailable('The signing service has no database of its own (SIGNER_DATABASE_URL), so it signs nothing.');
+}
+
+function getPool() {
+  if (!pool) pool = new Pool({ connectionString: url(), max: 5 });
+  return pool;
+}
+
+/** Applies migrations-signer/*.sql in name order, each once (its own record of them, in the signer schema). */
+async function migrate() {
+  const p = getPool();
+  await p.query('CREATE SCHEMA IF NOT EXISTS signer');
+  await p.query('CREATE TABLE IF NOT EXISTS signer.schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+  const dir = path.join(__dirname, '..', '..', 'migrations-signer');
+  const done = new Set((await p.query('SELECT name FROM signer.schema_migrations')).rows.map(r => r.name));
+  for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort()) {
+    if (done.has(file)) continue;
+    await tx(async c => {
+      await c.query(fs.readFileSync(path.join(dir, file), 'utf8'));
+      await c.query('INSERT INTO signer.schema_migrations (name) VALUES ($1)', [file]);
+    }, { skipReady: true });
+    logger.info(`signer: applied ${file}`);
+  }
+}
+
+const ensure = () => { ready = ready || migrate().catch(err => { ready = null; throw err; }); return ready; };
+
+async function query(text, params) {
+  await ensure();
+  return getPool().query(text, params);
+}
+
+async function tx(fn, { skipReady = false } = {}) {
+  if (!skipReady) await ensure();
+  const c = await getPool().connect();
+  try {
+    await c.query('BEGIN');
+    const out = await fn(c);
+    await c.query('COMMIT');
+    return out;
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    c.release();
+  }
+}
+
+/* ── terms ── */
+
+/** The latest terms stored for this agent, or null. */
+async function terms(agent) {
+  const { rows: [r] } = await query('SELECT * FROM signer.hl_terms WHERE agent = $1', [String(agent).toLowerCase()]);
+  return r || null;
+}
+
+/**
+ * Stores terms the user signed, unless the stored ones were signed later (or at the same time): an older signing can
+ * never replace a newer one. Returns { stored, current }.
+ */
+async function storeTerms({ agent, account, terms: t, chainId, signature }) {
+  const { rows } = await query(
+    `INSERT INTO signer.hl_terms (agent, account, terms, chain_id, signature, issued_at) VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (agent) DO UPDATE SET terms = EXCLUDED.terms, chain_id = EXCLUDED.chain_id, signature = EXCLUDED.signature,
+       issued_at = EXCLUDED.issued_at, received_at = now()
+     WHERE signer.hl_terms.issued_at < EXCLUDED.issued_at AND signer.hl_terms.account = EXCLUDED.account
+     RETURNING *`,
+    [agent, account, JSON.stringify(t), chainId, signature, t.issuedAt]);
+  return { stored: rows.length > 0, current: rows[0] || await terms(agent) };
+}
+
+/* ── opens and the 24-hour limit ── */
+
+/**
+ * What this account's automatic opens used of the last 24 hours: what filled, where Hyperliquid has said, and the full
+ * notional while it hasn't. c: the transaction holding the account's lock.
+ */
+async function usedToday(c, account) {
+  const { rows: [r] } = await c.query(
+    `SELECT COALESCE(SUM(COALESCE(filled_usd, notional_usd)), 0) AS used FROM signer.hl_opens WHERE account = $1 AND signed_at > now() - interval '24 hours'`,
+    [account]);
+  return Number(r.used);
+}
+
+/** Runs fn(c) holding this account's lock, in one transaction. */
+function withAccount(account, fn) {
+  return tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [ACCOUNT_LOCK_ID, account]);
+    return fn(c);
+  });
+}
+
+/** Opens this account signed that can no longer change and haven't been read back yet. */
+async function unsettled(account, limit = 20) {
+  const { rows } = await query(
+    `SELECT * FROM signer.hl_opens WHERE account = $1 AND settled_at IS NULL AND expires_at < now() - interval '15 seconds'
+       AND signed_at > now() - interval '24 hours' ORDER BY signed_at LIMIT $2`, [account, limit]);
+  return rows;
+}
+
+async function settle(cloid, filledUsd) {
+  await query('UPDATE signer.hl_opens SET filled_usd = $2, settled_at = now() WHERE cloid = $1 AND settled_at IS NULL', [cloid, filledUsd]);
+}
+
+async function logSignature(c, { agent, account, digest, kind, action, checks }) {
+  await (c || { query }).query(
+    'INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, checks) VALUES ($1, $2, $3, $4, $5, $6)',
+    [agent, account, digest, kind, JSON.stringify(action), checks ? JSON.stringify(checks) : null]);
+}
+
+/** Tests: drops the schema, so the next call applies the migrations again. */
+async function resetForTests() {
+  await getPool().query('DROP SCHEMA IF EXISTS signer CASCADE');
+  ready = null;
+}
+async function end() { if (pool) await pool.end(); pool = null; ready = null; }
+
+module.exports = { query, tx, migrate, terms, storeTerms, usedToday, withAccount, unsettled, settle, logSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };

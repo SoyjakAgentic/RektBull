@@ -206,6 +206,10 @@ router.post('/v1/hyperliquid/auto/agent-key', requireEvmWallet, require('../admi
 }));
 router.get('/v1/hyperliquid/auto/agent-key', requireEvmWallet, refusal(async (req, res) => res.json({ key: await agentKeys.current(req.account) })));
 
+// New terms for the active grant, signed by the user's wallet (signer/terms.js): the first ones for a grant made before
+// terms, or changed limits and opt-ins. Lowering limits and opting out are never blocked.
+router.post('/v1/hyperliquid/auto/terms', requireEvmWallet, refusal(async (req, res) => res.json(await auto.setTerms(req.account, req.body || {}))));
+
 router.post('/v1/hyperliquid/auto/revoke', requireEvmWallet, refusal(async (req, res) => res.json(await auto.revoke(req.account, req.body || {}))));
 
 router.post('/v1/hyperliquid/auto/intents', requireEvmWallet, require('../admin/services').gate('perps', req => req.body?.side === 'close'), refusal(async (req, res) => {

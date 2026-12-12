@@ -13,6 +13,7 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 const BOT = '123456:TEST-bot-token';
 const { fakeKms, grantRow, RING } = require('./helpers/fakeKms');
+const hlSigner = require('./helpers/hlSigner');
 let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
@@ -66,7 +67,9 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
     metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + 86400000 }], maxBuilderFee: 10,
     userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
     clearinghouseState: { marginSummary: { accountValue: '1000', totalMarginUsed: '33', totalNtlPos: '65' }, withdrawable: '900', assetPositions: positions, time: Date.now() },
-  }[body.type]));
+  }[body.type] ?? hlSigner.answer(body, fixture('metaAndAssetCtxs'))));
+  await hlSigner.freshLedger(t); // the signing service's own records
+  t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
 
   const server = require('../src/app').createApp().listen(0);
   t.after(() => server.close());
@@ -75,7 +78,8 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
     return { status: r.status, body: await r.json().catch(() => null), headers: r.headers };
   };
-  const wallet = ethers.Wallet.createRandom().address.toLowerCase();
+  const user = ethers.Wallet.createRandom();
+  const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
 
   // Not linked yet: told how, no token.
@@ -115,7 +119,7 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
   assert.equal((await call('POST', '/v1/tg/perps/open', LONG, tok)).body.error, 'telegram_trading_off');
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
   t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
-  agent = (await grantRow(db, { id: acct.id, wallet })).address;
+  agent = (await grantRow(db, { id: acct.id, wallet }, { user })).address;
   await require('../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
   const opened = await call('POST', '/v1/tg/perps/open', LONG, tok);
   assert.equal(opened.status, 201, JSON.stringify(opened.body));

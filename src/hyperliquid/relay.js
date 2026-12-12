@@ -18,8 +18,8 @@
  *
  * HIP-3 markets (docs/HYPERLIQUID.md "HIP-3 markets"): orders, cancels and
  * leverage changes may name a HIP-3 market (asset 100000 + dex × 10000 + i)
- * only on a dex RektBull lists and trades (ctx.hip3), and never from the
- * trade service ({ auto: true }): automatic trading stays on Hyperliquid's own perps.
+ * only on a dex RektBull lists and trades (ctx.hip3); from the trade service
+ * ({ auto: true }) only on one also reviewed for automatic trading (HL_AUTO_HIP3_DEXES).
  *
  * Trigger orders (take-profit and stop-loss) must be reduce-only, so they can
  * close a position but never open one.
@@ -70,7 +70,9 @@ function checkAsset(a, what, hip3, auto) {
   if (a < 10000) return;
   const dex = a >= 100000 ? Math.floor((a - 100000) / 10000) : null;
   if (dex === null || !hip3 || !hip3.has(dex)) throw new RelayRefused(`${what}: this isn't a perp market RektBull trades (spot pairs, and HIP-3 dexes RektBull doesn't list, aren't relayed).`, 422, 'market_not_relayed');
-  if (auto) throw new RelayRefused(`${what}: RektBull's automatic trading stays on Hyperliquid's own perps, never a HIP-3 market.`, 422, 'hip3_not_automatic');
+  // Automatic trading: only on a HIP-3 dex RektBull reviewed for it (HL_AUTO_HIP3_DEXES), with the market rules of
+  // hyperliquid/rules.js checked by the signing service before it signs.
+  if (auto && !env.hlAutoHip3Dexes.includes(hip3.get(dex))) throw new RelayRefused(`${what}: RektBull's automatic trading opens only on Hyperliquid's own perps and the HIP-3 dexes it reviewed for it (${env.hlAutoHip3Dexes.join(', ') || 'none'}).`, 422, 'hip3_not_automatic');
 }
 
 function checkOrder(o, i, hip3, auto) {

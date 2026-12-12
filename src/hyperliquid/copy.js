@@ -76,7 +76,12 @@ function status(venue = 'hyperliquid') {
     doesnt_copy: 'Adds and partial reductions, positions the trader held before you started, anything in a market where you hold a position copying didn\'t open, and an open once the price has moved past the limit since the trader\'s entry.',
     delay: `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
     ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' } : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
-    enforced_by_rektbull: `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`,
+    enforced_by_rektbull: venue === 'aster'
+      ? `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`
+      : `Your automatic-trading terms (per trade, per 24 hours, leverage, markets, and the market risks you chose) and the copy's own settings. These are checked by RektBull's signing service on every order, not onchain.`,
+    ...(venue === 'aster' ? {} : {
+      market_risks: 'A copy opens only where your terms allow: in a thin market, a market priced only by its exchange (a pre-launch token, a pre-IPO stock, an index) or a stock outside its market hours only if you chose that risk when you signed your terms. A trade the trader makes in a market you didn\'t choose isn\'t copied, and the copy says why. Change your choices under Automatic trading.',
+    }),
     most_you_can_lose: a.most_you_can_lose,
     not_advice: 'RektBull doesn\'t vet traders: any address can be copied. Past results don\'t predict future ones.',
   };
@@ -95,11 +100,20 @@ const presentTrade = t => ({
 
 /* ── reading traders ── */
 
-/** A Hyperliquid account's open positions. Throws when they can't be read: never taken as "no positions". */
+/**
+ * A Hyperliquid account's open positions: on Hyperliquid's own perps and on each HIP-3 dex automatic trading may open on
+ * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when any of them can't be read: never taken as
+ * "no positions", which would close the copies.
+ */
 async function positionsOf(user, ms = 0) {
-  const s = await hl.info({ type: 'clearinghouseState', user }, { ms });
-  if (!s || !Array.isArray(s.assetPositions)) throw new Error('Hyperliquid answered without a positions list');
-  return s.assetPositions.map(markets.position).filter(p => p.size > 0);
+  const read = async dex => {
+    const s = await hl.info({ type: 'clearinghouseState', user, ...(dex ? { dex } : {}) }, { ms });
+    if (!s || !Array.isArray(s.assetPositions)) throw new Error(`Hyperliquid answered without a positions list${dex ? ` for ${dex}` : ''}`);
+    return s.assetPositions.map(markets.position).filter(p => p.size > 0);
+  };
+  const auto = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
+  const dexes = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => d.tradable && auto.includes(d.name)).map(d => d.name) : [];
+  return (await Promise.all([read(null), ...dexes.map(read)])).flat();
 }
 
 async function part(fn) {

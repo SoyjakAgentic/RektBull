@@ -85,8 +85,12 @@ async function agentKeyFor(account, { fundsUsd = 1000 } = {}) {
 
 module.exports = { fakeKms, agentKeyFor, RING };
 
-/** An active grant for this account, written as the grant route writes it, on the account's own new key. */
-async function grantRow(db, account, { wallet = account.wallet, maxTradeUsd = 200, maxDayUsd = 500, maxLeverage = 5, country = null, days = 20 } = {}) {
+/**
+ * An active grant for this account, written as the grant route writes it, on the account's own new key. With `user`
+ * (the account's ethers wallet), it has terms that wallet signed, already with the signing service, as the grant route
+ * leaves them; without, it has none, and the signing service signs no opens for it.
+ */
+async function grantRow(db, account, { wallet = account.wallet, maxTradeUsd = 200, maxDayUsd = 500, maxLeverage = 5, country = null, days = 20, user = null, optIns = {} } = {}) {
   const agentKeys = require('../../src/hyperliquid/agentKeys');
   const address = await agentKeyFor(account);
   const id = require('crypto').randomUUID();
@@ -96,6 +100,18 @@ async function grantRow(db, account, { wallet = account.wallet, maxTradeUsd = 20
     [id, account.id, wallet, address, days, maxTradeUsd, maxDayUsd, maxLeverage, country]);
   const k = await agentKeys.claim(db, account, address, id);
   await db.query('UPDATE hl_auto_grants SET agent_key_id = $2 WHERE id = $1', [id, k.id]);
+  if (user) {
+    const hlSigner = require('./hlSigner');
+    const ledger = require('../../src/signer/ledger');
+    const limits = { max_trade_usd: maxTradeUsd, max_day_usd: maxDayUsd, max_leverage: maxLeverage, markets: null };
+    const { rows: [g] } = await db.query('SELECT valid_until FROM hl_auto_grants WHERE id = $1', [id]);
+    const b = await hlSigner.signedTerms(user, { agent: address, validUntil: g.valid_until.getTime(), limits, optIns });
+    await db.query(
+      `UPDATE hl_auto_grants SET terms = $2, terms_chain_id = $3, terms_signature = $4, opt_ins = $5, terms_delivered_at = now() WHERE id = $1`,
+      [id, JSON.stringify(b.terms), b.chain_id, b.signature, JSON.stringify({ thin: !!optIns.thin, exchange_priced: !!optIns.exchange_priced, off_hours: !!optIns.off_hours })]);
+    await ledger.migrate();
+    await ledger.storeTerms({ agent: address.toLowerCase(), account: wallet.toLowerCase(), terms: b.terms, chainId: b.chain_id, signature: b.signature });
+  }
   return { id, address };
 }
 
