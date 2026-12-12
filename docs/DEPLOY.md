@@ -289,26 +289,29 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
      `HL_AUTO_ENABLED` on for now: the current build still reads back orders whose answer was lost (a read, nothing
      signed), and its pause cancels what's queued.
   2. Wait until its last send has ended (`SELECT count(*) FROM hl_auto_intents WHERE status = 'sending'` is 0) and no
-     copy's close is still `unknown` (`SELECT count(*) FROM hl_auto_intents WHERE status = 'unknown' AND close_of IS NOT
-     NULL` is 0; each is read back about two minutes after its answer was lost). An older build would read one back
-     itself and could send a fresh close for what it didn't fill, without this build's check that nothing else reduced
-     the position since the copy opened. One that still can't be read back after half an hour is set aside, and its
-     user told: `UPDATE hl_auto_intents SET status = 'failed', error = 'RektBull rolled back an update before it could
-     read this close back from Hyperliquid: check your position on the Perps page, close what is left of the copy, and
-     cancel its stop-loss and take-profit.' WHERE status = 'unknown' AND close_of IS NOT NULL`.
+     order's answer is still lost (`SELECT count(*) FROM hl_auto_intents WHERE status = 'unknown'` is 0; each is read
+     back about two minutes after its answer was lost, and a filled open's exits it can't place are then marked
+     missing, for step 4). An older build would read one back itself: a copy's close it could follow with a fresh
+     close for what didn't fill, without this build's check that nothing else reduced the position since the copy
+     opened. One that still can't be read back after half an hour is set aside, and its user told: `UPDATE
+     hl_auto_intents SET status = 'failed', error = 'RektBull rolled back an update before it could read this order
+     back from Hyperliquid: check your position on the Perps page, and set or cancel its stop-loss and take-profit (for
+     a copy''s close, close what is left of the copy).' WHERE status = 'unknown'`.
   3. Switch it off (`HL_AUTO_ENABLED=false`) and wait for nothing new in its logs, so nothing is recorded after the
-     lists below are taken.
+     list below is taken.
   4. List what's pending (`SELECT id, account_id, coin, side, status, error FROM hl_auto_intents WHERE
-     exits_missing_since IS NOT NULL OR status = 'unknown'`): one with `exits_missing_since` is an open whose stop-loss
-     or take-profit isn't placed, or a copy's close whose exits aren't cancelled yet (or not yet looked for); one
-     `unknown` is an open whose answer was lost, not yet read back: if it filled, the older build may leave its missing
-     exits to the user. Its message already tells the user what RektBull was doing; tell each of them it has stopped,
-     and to check their position and set or cancel its stop-loss and take-profit on the Perps page.
+     exits_missing_since IS NOT NULL`): an open whose stop-loss or take-profit isn't placed, or a copy's close whose
+     exits aren't cancelled yet (or not yet looked for). Hand each over to its user, durably, so a later upgrade back to
+     this build never places an exit the user has set themselves by then (it looks only for its own):
+     `UPDATE hl_auto_intents SET exits_missing_since = NULL, error = COALESCE(error || ' ', '') || 'RektBull has
+     stopped doing this while it rolled back an update: check your position on the Perps page, and set or cancel its
+     stop-loss and take-profit there.' WHERE exits_missing_since IS NOT NULL`, and tell each of them the same.
   5. Cancel the copy closes still queued (`SELECT id, account_id, coin, error FROM hl_auto_intents WHERE status =
      'queued' AND close_of IS NOT NULL`; the pause cancels them, but check), as stopping a follow does (`UPDATE
      hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled back an update: close the copy
      on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued' AND close_of IS NOT NULL`),
-     and tell their users too, for the same reason as in step 2.
+     and tell their users too: an older build would send them without this build's check that nothing else reduced
+     the position since the copy opened.
   6. Reset every trader's snapshot (`UPDATE hl_copy_leaders SET read_at = NULL`). An older build ignores which dexes a
      trader's snapshot covers (migration 083) and each follow's starting positions (085), so it could copy as new what
      a follower's trader held when they followed, or held on a dex this build hadn't read yet. After the reset it takes
