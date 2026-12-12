@@ -46,5 +46,7 @@ test('copy trading: a HIP-3 dex whose markets couldn\'t be read fails the read; 
   await assert.rejects(copy._positionsOf(leader), /xyz's markets couldn't be read from Hyperliquid/);
   // A dex not tradable for a known reason (its margin token) simply has nothing to copy.
   markets.hip3 = async () => ({ dexes: [{ index: 1, name: 'xyz', tradable: false, why: 'its margin is in a token other than USDC' }], markets: [] });
-  assert.deepEqual(await copy._positionsOf(leader), []);
+  const read = await copy._positionsOf(leader);
+  assert.deepEqual([...read], []);
+  assert.deepEqual(read.dexes, [], 'xyz isn\'t read: its positions are neither copied nor taken as closed');
 });

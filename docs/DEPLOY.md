@@ -272,8 +272,10 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
 - On `rektbull-trade` and `rektbull-api`: `SIGNER_SERVICE_URL` (the signing service's URL). Until it's set, nothing
   automatic is signed, and new terms wait (the page asks the user to sign them again).
 - If automatic trading was already on before the signing service: its 24-hour ledger starts empty, so it doesn't
-  count opens made before it. Keep automatic opens stopped (the admin panel's stop for `auto_trading`) for 24 hours
-  after the switch, so every account's first day under it is a clear one. Closes keep working meanwhile.
+  count opens made before it. Pause **Perps (Hyperliquid)** in the admin panel's services for 24 hours after the switch,
+  so every account's first day under it is a clear one. That pause stops only opens (automatic and on the Perps page),
+  leverage changes and new approvals; closes, copies' closes, stop-losses, cancels and revokes go on. Don't use the
+  `auto_trading` emergency stop for this: it cancels every queued automatic order, closes included, and signs nothing.
 - Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring (above), or the trade service's
   `run.invoker` binding on `rektbull-signer`.
 

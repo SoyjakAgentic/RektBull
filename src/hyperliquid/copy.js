@@ -103,7 +103,8 @@ const presentTrade = t => ({
 /**
  * A Hyperliquid account's open positions: on Hyperliquid's own perps and on each HIP-3 dex automatic trading may open on
  * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when any of them can't be read: never taken as
- * "no positions", which would close the copies.
+ * "no positions", which would close the copies. `.dexes` names the HIP-3 dexes read (a dex not tradable for a known reason
+ * isn't, so its positions are neither copied nor taken as closed).
  */
 async function positionsOf(user, ms = 0) {
   const read = async dex => {
@@ -118,8 +119,11 @@ async function positionsOf(user, ms = 0) {
   const unread = listed.find(d => !d.tradable && /couldn't be read/.test(d.why || ''));
   if (unread) throw new Error(`${unread.name}'s markets couldn't be read from Hyperliquid (${unread.why})`);
   const dexes = listed.filter(d => d.tradable).map(d => d.name);
-  return (await Promise.all([read(null), ...dexes.map(read)])).flat();
+  const positions = (await Promise.all([read(null), ...dexes.map(read)])).flat();
+  positions.dexes = dexes;
+  return positions;
 }
+const dexOf = coin => (String(coin).includes(':') ? String(coin).split(':')[0] : null);
 
 async function part(fn) {
   try { return { ok: true, value: await fn() } } catch (err) { return { ok: false, error: err.message }; }
@@ -166,13 +170,14 @@ function checkSettings(body, g) {
 }
 
 /** Writes a trader's positions as the last seen, and marks them read. */
-async function saveSnapshot(c, leader, positions) {
+/** Saves a trader's read. `dexes`: the HIP-3 dexes the snapshot covers (it holds their positions, even none). */
+async function saveSnapshot(c, leader, positions, dexes) {
   await c.query(`DELETE FROM hl_copy_leader_positions WHERE leader = $1`, [leader]);
   for (const p of positions) {
     await c.query(`INSERT INTO hl_copy_leader_positions (leader, coin, side, size, entry_px, leverage) VALUES ($1, $2, $3, $4, $5, $6)`,
       [leader, p.coin, p.side, p.size, p.entry_px, p.leverage]);
   }
-  await c.query(`UPDATE hl_copy_leaders SET read_at = now(), checked_at = now(), error = NULL WHERE leader = $1`, [leader]);
+  await c.query(`UPDATE hl_copy_leaders SET read_at = now(), checked_at = now(), error = NULL, read_dexes = $2 WHERE leader = $1`, [leader, dexes]);
 }
 
 /**
@@ -227,7 +232,7 @@ async function follow(account, body, { before } = {}) {
   const f = await db.tx(async c => {
     const { rows: [fresh] } = await c.query(`INSERT INTO hl_copy_leaders (leader) VALUES ($1) ON CONFLICT (leader) DO NOTHING RETURNING leader`, [leader]);
     const { rows: [known] } = await c.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
-    if (fresh || !known.read_at) await saveSnapshot(c, leader, now);
+    if (fresh || !known.read_at) await saveSnapshot(c, leader, now, now.dexes);
     const { rows } = await c.query(
       `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
@@ -288,7 +293,11 @@ async function copyOpen(f, p) {
   const skip = reason => record(f, p, 'skipped', reason);
   if (await services.isPaused('perps') || await services.isPaused('perps_copy')) return skip('Copy trading is paused by RektBull for now: nothing was opened.');
   let held;
-  try { held = (await positionsOf(f.wallet)).find(x => x.coin === p.coin) || null; } catch (err) {
+  try {
+    const mine = await positionsOf(f.wallet);
+    if (dexOf(p.coin) && !mine.dexes.includes(dexOf(p.coin))) throw new Error(`your ${dexOf(p.coin)} positions weren't read`);
+    held = mine.find(x => x.coin === p.coin) || null;
+  } catch (err) {
     return skip(`Your positions couldn't be read from Hyperliquid (${err.message}), so nothing was opened.`);
   }
   const { rows: [prev] } = await db.query(
@@ -354,13 +363,19 @@ async function watch(leader) {
     await db.query(`UPDATE hl_copy_leaders SET error = $2 WHERE leader = $1`, [leader, String(err.message).slice(0, 300)]);
     return; // never taken as a close
   }
-  const { rows: [l] } = await db.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
+  const { rows: [l] } = await db.query(`SELECT read_at, read_dexes FROM hl_copy_leaders WHERE leader = $1`, [leader]);
   const { rows: prev } = await db.query(`SELECT * FROM hl_copy_leader_positions WHERE leader = $1`, [leader]);
+  // Only what both reads covered is compared. A dex this read covers for the first time (newly reviewed, or read since
+  // this change) is a starting point, as at a follow: what's held there isn't copied. A dex the last read covered and this
+  // one didn't keeps its last snapshot: never taken as closed.
+  const covered = new Set(l?.read_dexes || []);
+  const readNow = new Set(now.dexes);
+  const kept = prev.filter(p => dexOf(p.coin) && !readNow.has(dexOf(p.coin)));
   if (l?.read_at) {
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
-    const closed = prev.filter(p => after.get(p.coin)?.side !== p.side);
-    const opened = now.filter(p => before.get(p.coin)?.side !== p.side);
+    const closed = prev.filter(p => !kept.includes(p) && after.get(p.coin)?.side !== p.side);
+    const opened = now.filter(p => (!dexOf(p.coin) || covered.has(dexOf(p.coin))) && before.get(p.coin)?.side !== p.side);
     if (closed.length || opened.length) {
       const { rows: follows } = await db.query(
         `SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.leader = $1 AND f.status = 'active' ORDER BY f.created_at`, [leader]);
@@ -375,7 +390,7 @@ async function watch(leader) {
   }
   // Saved after copying: should this stop partway, the next read sees the same change again, and the one open copy
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
-  await db.tx(c => saveSnapshot(c, leader, now));
+  await db.tx(c => saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]));
 }
 
 /** One pass: end copies whose automatic trading ended, then read the traders that are due. Run before auto.tick(). */
