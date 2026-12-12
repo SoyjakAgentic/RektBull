@@ -245,7 +245,9 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   while a close is queued, being sent or read back they wait (its close cancels
   what's resting), and after a close that failed they're still placed. A
   copy's close cancels its exits by the order ids recorded and, for one not
-  recorded (placed late, its answer lost), by its client id. An exit recorded
+  recorded (placed late, its answer lost), by its client id: while that can't
+  be read the close waits (or, once it has filled, the next passes look again
+  and cancel it). An exit recorded
   before exits carried their kind (a random client id) is taken as placed. A
   read that fails, or no answer, is tried again on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
@@ -412,7 +414,12 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   stop-loss or take-profit filled; if one did, nothing is sent. One that has
   only triggered (an order now, not yet filled: it may fill in part, or not at
   all) isn't taken as a close: nothing is sent, the other still rests, and the
-  close waits in the queue until it settles. If the open's
+  close waits in the queue until it settles. If anything else sold back (for a
+  short, bought back) in that market since the copy opened (the user, or a
+  liquidation: any fill but the copy's own closes and exits), nothing is sent:
+  what's held now may be the user's own, opened since, and the user is told to
+  close it on the Perps page if they want to; the copy's exits still resting are
+  cancelled. If the open's
   own outcome is still `unknown` (or an earlier close's is), it's read from
   Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
   all), or the signing service can't be reached, nothing is sent and the close
@@ -779,7 +786,9 @@ the blocks refuse everyone.
   Hyperliquid rejected not counted as placed, none on a position reduced since
   the open, none for an exit recorded before exits carried their kind; a copy's
   waiting while its close is under way, and its close cancelling one that
-  landed though its answer was lost (found by client id).
+  landed though its answer was lost (found by client id), waiting while that
+  can't be read; a copy's close that closes nothing once something else reduced
+  the position since the copy opened; a read-back close keeping its order id.
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
   answer recorded as `unknown`, counted in full and read back by its client id

@@ -150,6 +150,7 @@ test('an order whose answer is lost is unknown, counted in full, then read back 
   assert.equal(r.status, 'done');
   assert.equal(Number(r.filled_usd), Math.round((half * 65000 + (Number(entry.s) - half) * 65100) * 100) / 100, 'counted at what it filled at');
   assert.equal(r.result.at(-1).avg_px, (half * 65000 + (Number(entry.s) - half) * 65100) / Number(entry.s));
+  assert.equal(r.result.at(-1).oid, 77, 'its order id kept: a copy\'s own close is told apart from other fills by it');
 
   // One Hyperliquid never saw (its expiresAfter long past) was never placed: it stops counting.
   const j = await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, finished_at)
@@ -834,4 +835,41 @@ test('a copy\'s missing exits wait while its close is under way; its close cance
   const u = await row(s, open.id);
   assert.equal(u.exits_missing_since, null);
   assert.match(u.error, /The copy closed before its stop-loss was placed: none is needed now/);
+});
+
+test('a copy\'s close looks for an exit recorded without its order id, and waits while it can\'t be read; it closes nothing once something else reduced the position', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.loseTriggers = 1; // the copy's stop-loss is sent, and its answer lost
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  s.loseTriggers = 0;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+
+  // The trader closes; whether the lost stop-loss reached Hyperliquid can't be read: the close waits, nothing sent.
+  s.orderStatus = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  s.held[leader] = [];
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued');
+  assert.match(c.error, /Waiting: .*couldn't be read from Hyperliquid/);
+  assert.equal(s.sent.length, n, 'nothing sent');
+
+  // Read now (Hyperliquid never had it); meanwhile the user sold ETH themselves and holds a new long: what's held may be
+  // theirs, so nothing is closed, and they're told.
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  s.fills = [{ coin: 'ETH', side: 'A', time: Date.now(), oid: 4243, sz: String(eth), px: '1840' }];
+  await s.db.query(`UPDATE hl_auto_intents SET tried_at = NULL WHERE id = $1`, [c.id]);
+  n = s.sent.length;
+  await auto.tick();
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'failed');
+  assert.match(c.error, /Nothing to close: your ETH position was reduced outside copying since the copy opened, so what's held now may be your own/);
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'the user\'s ETH isn\'t touched');
 });

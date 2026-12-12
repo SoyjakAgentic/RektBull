@@ -275,9 +275,20 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   count opens made before it. Pause **Perps (Hyperliquid)** in the admin panel's services for 24 hours after the switch,
   so every account's first day under it is a clear one. That pause stops only opens (automatic and on the Perps page),
   leverage changes and new approvals; closes, copies' closes, stop-losses, cancels and revokes go on. Don't use the
-  `auto_trading` emergency stop for this: it cancels every queued automatic order, closes included, and signs nothing.
+  `auto_trading` emergency stop for this: it cancels every queued automatic order, closes included, and signs nothing
+  but the missing stop-loss or take-profit of a position already open (reduce-only: it only protects the position).
 - Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring (above), or the trade service's
-  `run.invoker` binding on `rektbull-signer`.
+  `run.invoker` binding on `rektbull-signer`. This, not the `auto_trading` stop, is what stops every signature.
+- **Upgrading to the build that places missing exits** (migration 084): first pause **Perps (Hyperliquid)** and wait
+  until no automatic order is being sent (`SELECT count(*) FROM hl_auto_intents WHERE status = 'sending'` is 0). An
+  exit an older build was sending when it stopped carries a random client id the new build can't look up, and the new
+  build would place another.
+- **Rolling the trade service back past migration 084**: an older build neither places missing exits nor retries a
+  copy's cancels. First list what's pending
+  (`SELECT id, account_id, coin, side, error FROM hl_auto_intents WHERE exits_missing_since IS NOT NULL`): each is an
+  open whose stop-loss or take-profit isn't placed, or a copy's close whose exits aren't cancelled yet. Its message
+  already tells the user what RektBull was doing; tell each of them it has stopped, and to set or cancel it on the
+  Perps page.
 
 ## The checks service and its keys
 
