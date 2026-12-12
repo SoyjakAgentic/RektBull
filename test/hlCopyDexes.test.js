@@ -2,7 +2,8 @@
  * Copy trading's reads of a trader's HIP-3 positions (hyperliquid/copy.js watch), against Postgres
  * (TEST_DATABASE_URL) and a stand-in Hyperliquid:
  *   - a dex the trader's snapshot didn't cover before (read for the first time) is a starting point: never copied;
- *   - a dex the last read covered and this one couldn't (malformed metadata) keeps its snapshot: never taken as closed;
+ *   - a dex the last read covered and this one couldn't (malformed metadata) keeps its snapshot: never taken as closed,
+ *     and Hyperliquid's own perps are still copied meanwhile;
  *   - a dex's metadata without its margin token is a failed read, never "margined in another token".
  */
 const test = require('node:test');
@@ -77,15 +78,18 @@ test('copy trading: a dex read for the first time isn\'t copied; one that couldn
   // xyz's metadata comes back malformed: its positions aren't read, and the NVDA long isn't taken as closed (kept).
   meta = [];
   serve();
-  await assert.rejects(copy._positionsOf(leader), /xyz's markets couldn't be read/, 'a failed read, as before');
+  assert.deepEqual((await copy._positionsOf(leader)).dexes, [], 'xyz not counted as read');
+  // Meanwhile the trader opens ETH on Hyperliquid's own perps: copied, though xyz couldn't be read.
+  held[''] = [pos('BTC', 1, 65000), pos('ETH', 2, 1800)];
   await copy.watch(leader);
-  assert.deepEqual(await snapshot(), ['BTC', 'xyz:NVDA'], 'the last snapshot is kept');
+  assert.deepEqual(await snapshot(), ['BTC', 'ETH', 'xyz:NVDA'], 'xyz\'s last snapshot is kept');
+  assert.deepEqual(await copied(), ['long ETH']);
 
   // Read again: a new xyz open is copied now (xyz is covered), and the NVDA close is seen against the kept snapshot.
   meta = XYZ_META;
   serve();
   held.xyz = [pos('xyz:TSLA', 1, 250)];
   await copy.watch(leader);
-  assert.deepEqual(await copied(), ['long xyz:TSLA']);
-  assert.deepEqual(await snapshot(), ['BTC', 'xyz:TSLA']);
+  assert.deepEqual(await copied(), ['long ETH', 'long xyz:TSLA']);
+  assert.deepEqual(await snapshot(), ['BTC', 'ETH', 'xyz:TSLA']);
 });

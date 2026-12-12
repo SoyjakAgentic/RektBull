@@ -50,7 +50,6 @@ function router() {
   r.use(express.json({ limit: '64kb' }));
   r.post('/internal/signer/hl/sign', caller(signers), answer(b => policy.sign(b)));
   r.post('/internal/signer/hl/terms', caller(termsSenders), answer(b => policy.receiveTerms(b)));
-  r.post('/internal/signer/hl/terms/current', caller(termsSenders), answer(async b => ({ terms: await policy.currentTerms(b.agent) })));
   return r;
 }
 

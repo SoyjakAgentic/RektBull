@@ -549,10 +549,63 @@ test('a read-back signs no cancel once the user has stopped automatic trading, w
     assert.equal(lc.status, 'done', 'what it did is still recorded');
     assert.ok(lc.result.some(x => x.not_cancelled?.includes(2)));
     assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the user is told to cancel it');
-    if (how === 'paused') await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+    assert.ok(lc.exits_missing_since, 'its cancel is to be tried again');
+    // The next passes: while paused, nothing; once the pause ends, the cancel is sent again (and the user told it was
+    // done); once the grant has ended, never.
+    await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [lc.id]);
+    await auto.restoreExits();
+    if (how === 'paused') {
+      assert.equal(s.sent.slice(n).length, 0, 'paused: nothing signed yet');
+      await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+      await auto.restoreExits();
+      const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+      assert.equal(cancels.length, 1);
+      assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+      ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+      assert.equal(lc.exits_missing_since, null);
+      assert.match(lc.error, /its stop-loss and take-profit were cancelled after a delay/);
+      assert.doesNotMatch(lc.error, /couldn't be cancelled/);
+    } else {
+      assert.equal(s.sent.slice(n).length, 0, `${how}: nothing signed`);
+      ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+      assert.equal(lc.exits_missing_since, null, 'given up: the user was told');
+      assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/);
+    }
     const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE account_id = $1', [s.acct.id]);
     assert.equal(g.status, how === 'paused' ? 'active' : 'revoked', `${how}: the grant`);
   }
+});
+
+test('a copy\'s close that couldn\'t reach the signing service waits and is tried again; it isn\'t dropped', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  s.orderStatus = b => (b.oid === 2 ? { status: 'order', order: { status: 'open', order: { origSz: String(eth), sz: String(eth), limitPx: '1700' } } } : { status: 'unknownOid' });
+  s.fills = [];
+  // The trader closes; the signing service can't be reached.
+  const signerClient = require('../src/signer/client');
+  const sign = signerClient.sign;
+  t.after(() => { signerClient.sign = sign; });
+  signerClient.sign = async () => { throw new signerClient.SignerUnavailable('RektBull\'s signing service couldn\'t be reached (ECONNREFUSED)'); };
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued', 'back in the queue');
+  assert.match(c.error, /Waiting: RektBull's signing service couldn't be reached/);
+  assert.equal(s.sent.length, n, 'nothing sent');
+  // It's back: the close goes out.
+  signerClient.sign = sign;
+  await auto.tick();
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'done');
+  assert.ok(s.sent.slice(n).some(b => b.action.type === 'order' && b.action.orders[0].r && !b.action.orders[0].t.trigger), 'the copy closed');
 });
 
 test('an order bigger than its share of the book is sized down, and says why; one too small for any order isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

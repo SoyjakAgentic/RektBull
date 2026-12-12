@@ -23,7 +23,7 @@ async function serve(t) {
   const base = `http://127.0.0.1:${server.address().port}`;
   return async (path, who, extra = {}) => {
     const r = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...(who ? { authorization: `Bearer ${token(who)}` } : {}), ...extra }, body: '{}' });
-    return { status: r.status, body: await r.json() };
+    return { status: r.status, body: await r.json().catch(() => null) };
   };
 }
 
@@ -38,7 +38,9 @@ test('the signing service signs only for the trade service; the API may only han
   assert.equal((await call('/internal/signer/hl/sign', API)).status, 403, 'the API never asks for a signature');
   assert.ok(passed(await call('/internal/signer/hl/terms', API)));
   assert.ok(passed(await call('/internal/signer/hl/terms', TRADE)));
-  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms', '/internal/signer/hl/terms/current']) {
+  // Nobody reads the signing service's terms back (the API keeps the grant's own copy).
+  assert.equal((await call('/internal/signer/hl/terms/current', API)).status, 404);
+  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms']) {
     assert.equal((await call(p, 'someone@else.iam.gserviceaccount.com')).status, 403);
     assert.equal((await call(p, null)).status, 403);
   }

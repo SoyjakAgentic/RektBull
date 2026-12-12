@@ -642,10 +642,12 @@ async function afterCopyClosed(row, wallet) {
     warning = await cancelExits(exits, m.asset, row, g, signer, results);
   } catch (err) {
     results.push({ exit: true, not_cancelled: exits, error: err.message });
-    warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${row.coin} position.`;
+    warning = cancelLeftWarning(row.coin);
   }
-  const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error) WHERE id = $1 RETURNING *`,
-    [row.id, JSON.stringify(results), warning]);
+  // One left resting is cancelled by the next passes (restoreExits), once signing is allowed again.
+  const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
+      exits_missing_since = CASE WHEN $4 THEN now() ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
+    [row.id, JSON.stringify(results), warning, cancelLeft(results)]);
   return u;
 }
 
@@ -721,7 +723,7 @@ const names = kinds => kinds.map(k => EXIT_NAME[k]).join(' and ');
  */
 async function restoreExits() {
   const { rows } = await db.query(
-    `SELECT i.* FROM hl_auto_intents i WHERE i.status = 'done' AND i.exits_missing_since IS NOT NULL
+    `SELECT i.* FROM hl_auto_intents i WHERE i.status IN ('done', 'failed') AND i.exits_missing_since IS NOT NULL
        AND i.exits_missing_since < now() - make_interval(secs => $1) ORDER BY random() LIMIT 10`, [EXITS_RETRY_AFTER_MS / 1000]);
   // In random order: ten that can't be placed yet never hold up the rest.
   for (const r of rows) {
@@ -734,6 +736,7 @@ async function restoreExits() {
 }
 
 async function restoreExitsOf(r) {
+  if (r.side === 'close') return retryCancels(r);
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
   const record = (finished, message) => db.query(
@@ -822,6 +825,49 @@ async function restoreExitsOf(r) {
   return finish(notes.join(' ') || null);
 }
 
+/**
+ * A copy's close whose stop-loss or take-profit couldn't be cancelled: the cancel is sent again (cancelling one already
+ * gone is harmless), under the same conditions as the read-back's (nothing signed once the grant has ended, its agent is
+ * gone, or while RektBull has paused automatic trading), for up to EXITS_GIVE_UP_MS; the user was told already.
+ */
+async function retryCancels(r) {
+  const past = Array.isArray(r.result) ? r.result : [];
+  const results = [];
+  const record = (finished, message) => db.query(
+    `UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
+       exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
+    [r.id, JSON.stringify(results), message, finished]);
+  const finish = message => record(true, message);
+  const done = new Set(past.flatMap(x => x.cancelled || []).map(Number));
+  const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(Number))].filter(o => !done.has(o));
+  if (!left.length) return finish(null);
+  if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return finish(null); // the warning stands
+  const why = await mayNotSign(r.grant_id);
+  if (why === 'automatic trading is paused by RektBull') return null; // tried again once the pause ends
+  if (why) return finish(null);
+  const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [r.grant_id]);
+  let signer;
+  try {
+    signer = await grantSigner(g);
+  } catch (err) {
+    if (err.code === 'agent_key_disabled') return finish(null);
+    throw err;
+  }
+  const agent = await agentApproved(g);
+  if (!agent.ok) {
+    if (agent.unknown) return null;
+    await endGrant(g, agent.why);
+    return finish(null);
+  }
+  const m = await markets.market(r.coin, { ms: 0 });
+  const w = await cancelExits(left, m.asset, r, g, signer, results);
+  if (w) return record(false, null); // still resting: the next pass tries again
+  const warned = cancelLeftWarning(r.coin);
+  return finish(String(r.error || '').includes(warned)
+    ? r.error.replace(warned, 'The copy was closed; its stop-loss and take-profit were cancelled after a delay.')
+    : null);
+}
+
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
 async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE hl_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
@@ -883,7 +929,7 @@ async function execute(row) {
         if (c.none) {
           const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g, signer, results) : null;
           await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
-          if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2 WHERE id = $1', [intent.id, JSON.stringify(results)]);
+          if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2, exits_missing_since = CASE WHEN $3 THEN now() END WHERE id = $1', [intent.id, JSON.stringify(results), cancelLeft(results)]);
           return;
         }
         size = c.size;
@@ -985,7 +1031,7 @@ async function execute(row) {
       await c.query(
         `UPDATE hl_auto_intents SET status = $2, result = $3, filled_usd = $4, error = $5, finished_at = now(),
            exits_missing_since = CASE WHEN $6 THEN now() END WHERE id = $1`,
-        [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : warning, exitsMissing && !refusedAll],
+        [intent.id, refusedAll ? 'failed' : 'done', JSON.stringify(results), Math.round(filledUsd * 100) / 100, refusedAll ? results.map(x => x.error).join(' ') : warning, (exitsMissing && !refusedAll) || cancelLeft(results)],
       );
     });
     recorded = true;
@@ -1003,6 +1049,9 @@ async function execute(row) {
     if (recorded) return logger.error('automatic perps order recorded, then failed', { intent: intent.id, error: err.message });
     // Sent and answered, but not recorded: read back from Hyperliquid like a lost answer, never taken as not sent.
     if (sent) return unknown(intent, `It was sent, but its result couldn't be recorded (${err.message}).`, results);
+    // A copy's close that couldn't be sent for want of an answer (the signing service, a read): it waits and is tried
+    // again, as when it can't be sized, until COPY_CLOSE_WAIT_MS; the trader's close is never just dropped.
+    if (intent.close_of && !inFlight && !(err instanceof AutoRefused)) return later(intent, `Waiting: ${err.message}. Nothing was sent yet; it's tried again shortly.`);
     await fail(intent, err instanceof AutoRefused || err.isHyperliquid ? err.message : `Not sent: ${err.message}`);
   }
 }
@@ -1026,8 +1075,10 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
     results.push({ exit: true, not_cancelled: oids, error: err.message });
     logger.error('copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, error: err.message });
   }
-  return `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${intent.coin} position.`;
+  return cancelLeftWarning(intent.coin);
 }
+const cancelLeftWarning = coin => `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+const cancelLeft = results => results.some(x => x.exit && x.not_cancelled?.length);
 
 /** One pass of the trade service: end lapsed grants, honour the emergency stop, send what's queued. */
 async function tick() {

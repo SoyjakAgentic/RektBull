@@ -405,8 +405,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   close waits in the queue until it settles. If the open's
   own outcome is still `unknown` (or an earlier close's is), it's read from
   Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
-  all), nothing is sent and the close waits in the queue, tried again each
-  pass behind orders not yet tried (`tried_at`), for up to 30 minutes
+  all), or the signing service can't be reached, nothing is sent and the close
+  waits in the queue, tried again each pass behind orders not yet tried
+  (`tried_at`), for up to 30 minutes
   (`COPY_CLOSE_WAIT_MS`); then it fails and the user is told to close the copy
   on the Perps page. An immediate-or-cancel close can fill only part of the
   copy: the rest is queued as a new close at once, up to 5 closes in all
@@ -421,7 +422,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   RektBull's agent, and nothing at all once the user has stopped automatic
   trading or while RektBull has paused it). If one can't be cancelled, or
   isn't for those reasons, the close says so and tells the user to cancel it
-  on the Perps page.
+  on the Perps page, and the trade service's passes (`restoreExits`, from 90
+  seconds on) send the cancel again, under the same conditions (while paused
+  it waits; once the grant or its agent has ended it stops), for up to 30
+  minutes; once it goes through the user is told it was done.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
@@ -648,9 +652,10 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   USDC there first. Copy trading reads the followed trader's positions on each reviewed dex.
   - Each trader's snapshot records which dexes it covers (`hl_copy_leaders.read_dexes`). A dex read for the first time
     (newly reviewed, or a trader followed before dexes were read) is a starting point, as at a follow: what the trader
-    already holds there isn't copied. A dex the last read covered and this one couldn't keeps its last snapshot, never
-    taken as closed. A dex's metadata without its markets and margin token is a failed read, never "margined in
-    another token". A follower's own positions on the dex must be read before a copy opens there.
+    already holds there isn't copied. A dex that couldn't be read (its markets or its positions) is left out of the
+    read, never taken as empty: it keeps its last snapshot (no closes, no opens there) while Hyperliquid's own perps
+    and the other dexes are still copied. A dex's metadata without its markets and margin token is a failed read,
+    never "margined in another token". A follower's own positions on the dex must be read before a copy opens there.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
@@ -663,7 +668,8 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   - `market()` finding a HIP-3 coin;
   - the account reading each dex's positions, orders and margin.
 - `test/hlCopyDexes.test.js`: malformed dex metadata as a failed read; a dex read for the first time not copied; a dex
-  that couldn't be read keeping its snapshot, and copied again once it's read.
+  that couldn't be read keeping its snapshot while Hyperliquid's own perps are still copied, and copied again once it's
+  read.
 - `test/hyperliquidApi.test.js`:
   - HIP-3 orders, cancels and leverage on a listed dex only, and from the trade service only on a reviewed one;
   - `sendAsset` signed as Hyperliquid's SDK signs it (`SEND_ASSET_SIGN_TYPES`);
@@ -770,8 +776,11 @@ the blocks refuse everyone.
   stop-loss cancelled once it's fully closed, and nothing once its stop-loss
   closed it (nothing, and nothing cancelled, while it has only triggered); a
   read-back that signs no cancel once the user stopped automatic trading or
-  while RektBull has paused it, nor once the agent is gone (the grant ends); and
-  stopping a follow cancels its queued opens.
+  while RektBull has paused it, nor once the agent is gone (the grant ends), the
+  cancel then sent again by the next pass once the pause ends (never once the
+  grant has ended); a copy's close that couldn't reach the signing service
+  waiting in the queue and going out once it can; and stopping a follow cancels
+  its queued opens.
 - `test/hlAgentKeys.test.js` (one agent key per grant, against Postgres and a
   stand-in KMS that signs with real secp256k1 keys in DER, as KMS does): who
   may ask for a key, the per-account and overall caps, and one key offered at a

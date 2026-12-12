@@ -102,9 +102,9 @@ const presentTrade = t => ({
 
 /**
  * A Hyperliquid account's open positions: on Hyperliquid's own perps and on each HIP-3 dex automatic trading may open on
- * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when any of them can't be read: never taken as
- * "no positions", which would close the copies. `.dexes` names the HIP-3 dexes read (a dex not tradable for a known reason
- * isn't, so its positions are neither copied nor taken as closed).
+ * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when Hyperliquid's own perps can't be read:
+ * never taken as "no positions", which would close the copies. `.dexes` names the HIP-3 dexes read; one that wasn't (it
+ * couldn't be, or it isn't tradable) has its positions neither copied nor taken as closed.
  */
 async function positionsOf(user, ms = 0) {
   const read = async dex => {
@@ -115,12 +115,18 @@ async function positionsOf(user, ms = 0) {
   const auto = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
   // Each dex automatic trading opens on is read; one whose markets couldn't be read is a failed read, never "no positions
   // there" (that would close the copies). A dex that isn't tradable for a known reason (its margin token) has no copies.
-  const listed = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name)) : [];
-  const unread = listed.find(d => !d.tradable && /couldn't be read/.test(d.why || ''));
-  if (unread) throw new Error(`${unread.name}'s markets couldn't be read from Hyperliquid (${unread.why})`);
-  const dexes = listed.filter(d => d.tradable).map(d => d.name);
-  const positions = (await Promise.all([read(null), ...dexes.map(read)])).flat();
-  positions.dexes = dexes;
+  // A dex that couldn't be read (its markets or its positions) is left out of `.dexes`, not taken as empty: the rest of
+  // the account is still read, and watch() keeps that dex's last snapshot (no closes, no opens there) until it's read.
+  let listed = [];
+  if (auto.length) {
+    try {
+      listed = (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name));
+    } catch { /* none read: Hyperliquid's own perps only */ }
+  }
+  const tradable = listed.filter(d => d.tradable).map(d => d.name);
+  const [main, ...rest] = await Promise.all([read(null), ...tradable.map(d => read(d).catch(() => null))]);
+  const positions = [...main, ...rest.filter(Boolean).flat()];
+  positions.dexes = tradable.filter((d, i) => rest[i] !== null);
   return positions;
 }
 const dexOf = coin => (String(coin).includes(':') ? String(coin).split(':')[0] : null);
