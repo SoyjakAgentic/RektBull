@@ -630,6 +630,24 @@ async function mayNotSign(grantId) {
   return null;
 }
 
+/**
+ * A copy's close that sends nothing (no copy left to close), whose copy's exits are to be cancelled: failed, with a note
+ * that they're being cancelled and the marker the next passes (retryCancels) look for, in one write; then cancelled as
+ * after a close (afterCopyClosed). The Telegram chat it came from hears how it ended.
+ */
+async function failClosed(intent, message, wallet) {
+  const { rows: [row] } = await db.query(`UPDATE hl_auto_intents SET status = 'failed', error = $2, finished_at = now(),
+      result = COALESCE(result, '[]'::jsonb) || $3::jsonb, exits_missing_since = now() WHERE id = $1 RETURNING *`,
+    [intent.id, `${message} ${cancelPending(intent.coin)}`, JSON.stringify([{ exit: true, not_cancelled: [], recheck: true, close_cleanup: true }])]);
+  logger.info('automatic perps order refused', { intent: intent.id, reason: message });
+  try {
+    await afterCopyClosed(row, wallet);
+  } catch (err) { // the note stays, and the next passes look for them again
+    logger.error('copy\'s exits not looked for after its close', { intent: intent.id, error: err.message });
+  }
+  await finished(intent.id);
+}
+
 /** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
 async function afterCopyClosed(row, wallet) {
   const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [row.close_of]);
@@ -787,14 +805,24 @@ async function restoreExits() {
   }
 }
 
+/**
+ * Records a recovery pass (restoreExits): what it did, a new note for the user (null keeps the last), and whether it's
+ * finished. A new note also goes to the Telegram chat the order came from, if any: the order shows done, so the user
+ * would otherwise not hear that its stop-loss or take-profit wasn't placed or cancelled.
+ */
+async function recordExits(r, results, message, done) {
+  await db.query(
+    `UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
+       exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
+    [r.id, JSON.stringify(results), message, done]);
+  if (message && message !== r.error) await finished(r.id);
+}
+
 async function restoreExitsOf(r) {
   if (r.side === 'close') return retryCancels(r);
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
-  const record = (finished, message) => db.query(
-    `UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
-       exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
-    [r.id, JSON.stringify(results), message, finished]);
+  const record = (done, message) => recordExits(r, results, message, done);
   const finish = message => record(true, message);
   const due = missingExits(r, past);
   const left = (kinds, why) => `The position opened, but its ${names(kinds)} couldn't be placed: ${why}. Set ${kinds.length > 1 ? 'them' : 'it'} on the Perps page.`;
@@ -930,10 +958,7 @@ async function restoreExitsOf(r) {
 async function retryCancels(r) {
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
-  const record = (finished, message) => db.query(
-    `UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
-       exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
-    [r.id, JSON.stringify(results), message, finished]);
+  const record = (done, message) => recordExits(r, results, message, done);
   const finish = message => record(true, message);
   // Stopping without having cancelled them: a read-back's note that the cancel was under way becomes the warning.
   const giveUp = () => finish(swapPending(r, cancelLeftWarning(r.coin)));
@@ -1029,20 +1054,9 @@ async function execute(row) {
     let exitsMissing = false; // an open that filled without all its exits: placed by the next passes (restoreExits)
 
     if (intent.side === 'close') {
-      if (!pos && intent.close_of) {
-        // Nothing held: the copy is closed already (by its own stop-loss or take-profit, or outside copying). Its exits,
-        // one placed with its answer lost included, are still looked for and cancelled, as after a close.
-        await fail(intent, `There is no ${intent.coin} position to close: the copy is already closed. Nothing was sent.`);
-        const { rows: [row] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [intent.id]);
-        try {
-          await afterCopyClosed(row, g.wallet);
-        } catch (err) { // looked for again by the next passes (retryCancels)
-          logger.error('copy\'s exits not looked for after its close', { intent: intent.id, error: err.message });
-          await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = error || ' ' || $3, exits_missing_since = now() WHERE id = $1`,
-            [intent.id, JSON.stringify([{ exit: true, not_cancelled: [], recheck: true, error: err.message }]), cancelLeftWarning(intent.coin)]);
-        }
-        return;
-      }
+      // Nothing held: the copy is closed already (by its own stop-loss or take-profit, or outside copying). Its exits,
+      // one placed with its answer lost included, are still looked for and cancelled, as after a close.
+      if (!pos && intent.close_of) return failClosed(intent, `There is no ${intent.coin} position to close: the copy is already closed. Nothing was sent.`, g.wallet);
       if (!pos) return fail(intent, `There is no ${intent.coin} position to close.`);
       let size = pos.size;
       let exits = [];
@@ -1055,10 +1069,10 @@ async function execute(row) {
         }
         if (c.wait) return later(intent, `Waiting: ${c.wait}. Nothing was sent yet; it's tried again shortly.`);
         if (c.none) {
-          const w = c.exits?.length ? await cancelExits(c.exits, m.asset, intent, g, signer, results) : null;
-          await fail(intent, `Nothing to close: ${c.none}. Nothing was sent.${w ? ` ${w}` : ''}`);
-          if (results.length) await db.query('UPDATE hl_auto_intents SET result = $2, exits_missing_since = CASE WHEN $3 THEN now() END WHERE id = $1', [intent.id, JSON.stringify(results), cancelLeft(results)]);
-          return;
+          // The copy's exits still resting are cancelled, as after a close (its own exit closed it, or something else
+          // reduced the position): recorded with the failed close, so the next passes finish it if this stops.
+          if (c.exits?.length) return failClosed(intent, `Nothing to close: ${c.none}. Nothing was sent.`, g.wallet);
+          return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         }
         size = c.size;
         exits = c.exits;

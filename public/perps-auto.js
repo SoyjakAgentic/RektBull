@@ -20,7 +20,8 @@
     return i < 0 ? n : `${s.slice(0, i).toLowerCase()}:${n}`;
   };
   const describe = i => (i.side === 'close' ? `Close ${i.coin}` : `${i.side === 'long' ? 'Long' : 'Short'} ${i.coin} ${usd(i.size_usd)} at ${i.leverage}x${i.stop_loss_pct ? `, stop ${i.stop_loss_pct}%` : ''}${i.take_profit_pct ? `, take profit ${i.take_profit_pct}%` : ''}`);
-  const outcome = i => (i.status === 'done' ? `Done${i.filled_usd ? `: ${usd(i.filled_usd)} filled` : ''}` : i.status === 'failed' ? `Not done: ${i.error}` : i.status === 'cancelled' ? `Cancelled${i.error ? `: ${i.error}` : ''}` : i.status);
+  // A done order's note matters too: an exit not placed yet or not cancelled, and what to do about it.
+  const outcome = i => (i.status === 'done' ? `Done${i.filled_usd ? `: ${usd(i.filled_usd)} filled` : ''}${i.error ? `. ${i.error}` : ''}` : i.status === 'failed' ? `Not done: ${i.error}` : i.status === 'cancelled' ? `Cancelled${i.error ? `: ${i.error}` : ''}` : i.status);
 
   /* The market risks a user may choose (hyperliquid/rules.js OPT_INS), each with its notice. */
   function renderOptIns(box, prefix, chosen = {}) {

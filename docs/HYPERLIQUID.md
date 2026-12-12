@@ -439,7 +439,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   could close part of a position the user holds themselves. A copy's close that
   finds nothing held (the copy already closed, by an exit or outside copying)
   sends nothing, and still looks for and cancels them the same way. A close whose
-  answer was lost does the same once it's read back as filled (that cancel is
+  answer was lost does the same once it's read back as filled (in both, that cancel is
   recorded with the close, in the same write, so a trade service that stops
   between the two leaves it to the passes below, which look for the copy's
   exits again and cancel any still resting; until the cancel goes through,

@@ -583,6 +583,51 @@ test('a copy its stop-loss already closed isn\'t closed again, and its take-prof
   const { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
   assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
   assert.ok(c.result.some(x => x.cancelled?.includes(exits[1])));
+  assert.doesNotMatch(c.error, /being cancelled/, 'cancelled: the note that it was under way is gone');
+  assert.equal(c.exits_missing_since, null);
+});
+
+test('a copy\'s close that sends nothing records its exits\' cancel with it: a stop in between leaves it to the next passes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: 'filled', order: { origSz: '1', sz: '0', limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', 1, 1832)];
+  s.held[leader] = [];
+  // The service stops right after recording the failed close, before the take-profit is cancelled.
+  const query = s.db.query;
+  let recorded = false;
+  s.db.query = async (sql, params) => {
+    if (recorded && /^SELECT \* FROM hl_auto_intents WHERE id = \$1/.test(sql) && params?.[0] === open.id) throw new Error('the service stopped');
+    const out = await query.call(s.db, sql, params);
+    if (/SET status = 'failed', error = \$2, finished_at = now\(\),\s+result/.test(sql)) recorded = true;
+    return out;
+  };
+  let n = s.sent.length;
+  try { await copy.watch(leader); await auto.tick(); } finally { s.db.query = query; }
+  assert.ok(recorded);
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'cancel').length, 0, 'stopped before the cancel');
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed');
+  assert.ok(c.exits_missing_since, 'the cancel was recorded with the failed close');
+  assert.match(c.error, /already closed by its own stop-loss.*stop-loss and take-profit are being cancelled: if this note stays/);
+  // The next passes cancel the take-profit and tell the user.
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [c.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(x => x.o)), [exits[1]]);
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.exits_missing_since, null);
+  assert.match(c.error, /Its stop-loss and take-profit were cancelled\./);
 });
 
 test('a copy whose stop-loss has triggered but not filled isn\'t closed yet, and its take-profit isn\'t cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

@@ -284,25 +284,52 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   exit an older build was sending when it stopped carries a random client id the new build can't look up, and the new
   build would place another.
 - **Rolling the trade service back past migration 084**: an older build neither places missing exits nor retries a
-  copy's cancels. Fence the hand-over: first stop the current build from signing (the emergency stop above, and
-  `HL_AUTO_ENABLED=false`), then wait until its last pass has ended (`SELECT count(*) FROM hl_auto_intents WHERE status
-  = 'sending'` is 0, and nothing new in its logs), so nothing is recorded after the list below is taken. Then list
-  what's pending (`SELECT id, account_id, coin, side, status, error FROM hl_auto_intents WHERE exits_missing_since IS
-  NOT NULL OR status = 'unknown'`): one with `exits_missing_since` is an open whose stop-loss or take-profit isn't
-  placed, or a copy's close whose exits aren't cancelled yet (or not yet looked for); one `unknown` is an order whose
-  answer was lost, not yet read back: if it filled, the older build may leave its missing exits (or, for a copy's
-  close, the cancel of the copy's exits) to the user. Its message already tells the user what RektBull was doing; tell each of them it has stopped, and to
-  check their position and set or cancel its stop-loss and take-profit on the Perps page. Copy closes still queued (`SELECT id, account_id, coin, error FROM hl_auto_intents WHERE status = 'queued' AND
-  close_of IS NOT NULL`; this build keeps one queued while the signing service can't be reached) are cancelled first, as
-  stopping a follow does (`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled
-  back an update: close the copy on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued'
-  AND close_of IS NOT NULL`), and their users told too: an older build would send them without this one's check that
-  nothing else reduced the position since the copy opened. An older build also ignores which dexes a trader's
-  snapshot covers (migration 083) and each follow's starting positions (085), so it could copy as new what a follower's
-  trader held when they followed, or held on a dex this build hadn't read yet. So every trader's snapshot is reset
-  (`UPDATE hl_copy_leaders SET read_at = NULL`): the older build then takes its first read of each trader as the
-  starting point, as at a first follow, and copies only what's opened after it (an open between this build's last read
-  and that one isn't copied). Only then start the older build.
+  copy's cancels. Fence the hand-over:
+  1. Stop the current build from signing (the emergency stop above) and pause **Perps (Hyperliquid)**, but leave
+     `HL_AUTO_ENABLED` on for now: the current build still reads back orders whose answer was lost (a read, nothing
+     signed), and its pause cancels what's queued.
+  2. Wait until its last send has ended (`SELECT count(*) FROM hl_auto_intents WHERE status = 'sending'` is 0) and no
+     copy's close is still `unknown` (`SELECT count(*) FROM hl_auto_intents WHERE status = 'unknown' AND close_of IS NOT
+     NULL` is 0; each is read back about two minutes after its answer was lost). An older build would read one back
+     itself and could send a fresh close for what it didn't fill, without this build's check that nothing else reduced
+     the position since the copy opened. One that still can't be read back after half an hour is set aside, and its
+     user told: `UPDATE hl_auto_intents SET status = 'failed', error = 'RektBull rolled back an update before it could
+     read this close back from Hyperliquid: check your position on the Perps page, close what is left of the copy, and
+     cancel its stop-loss and take-profit.' WHERE status = 'unknown' AND close_of IS NOT NULL`.
+  3. Switch it off (`HL_AUTO_ENABLED=false`) and wait for nothing new in its logs, so nothing is recorded after the
+     lists below are taken.
+  4. List what's pending (`SELECT id, account_id, coin, side, status, error FROM hl_auto_intents WHERE
+     exits_missing_since IS NOT NULL OR status = 'unknown'`): one with `exits_missing_since` is an open whose stop-loss
+     or take-profit isn't placed, or a copy's close whose exits aren't cancelled yet (or not yet looked for); one
+     `unknown` is an open whose answer was lost, not yet read back: if it filled, the older build may leave its missing
+     exits to the user. Its message already tells the user what RektBull was doing; tell each of them it has stopped,
+     and to check their position and set or cancel its stop-loss and take-profit on the Perps page.
+  5. Cancel the copy closes still queued (`SELECT id, account_id, coin, error FROM hl_auto_intents WHERE status =
+     'queued' AND close_of IS NOT NULL`; the pause cancels them, but check), as stopping a follow does (`UPDATE
+     hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled back an update: close the copy
+     on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued' AND close_of IS NOT NULL`),
+     and tell their users too, for the same reason as in step 2.
+  6. Reset every trader's snapshot (`UPDATE hl_copy_leaders SET read_at = NULL`). An older build ignores which dexes a
+     trader's snapshot covers (migration 083) and each follow's starting positions (085), so it could copy as new what
+     a follower's trader held when they followed, or held on a dex this build hadn't read yet. After the reset it takes
+     its first read of each trader as the starting point, as at a first follow, and copies only what's opened after
+     it: an open between this build's last read and that one isn't copied, and **a close in that gap isn't either**.
+  7. Start the older build, unpause, and once it has read every followed trader (`SELECT count(*) FROM hl_copy_leaders
+     l WHERE read_at IS NULL AND EXISTS (SELECT 1 FROM hl_copy_follows f WHERE f.leader = l.leader AND f.status =
+     'active')` is 0), find the copies whose trader closed in the gap: open copies the trader's new snapshot doesn't
+     hold on the same side (a copy whose close was queued is already marked closed).
+
+     ```sql
+     SELECT t.id, f.account_id, f.leader, t.coin, t.side FROM hl_copy_trades t
+       JOIN hl_copy_follows f ON f.id = t.follow_id
+       LEFT JOIN hl_copy_leader_positions p ON p.leader = f.leader AND p.coin = t.coin AND p.side = t.side
+      WHERE t.status = 'open' AND p.leader IS NULL;
+     ```
+
+     Mark each one closed, so a later read never closes it out of what the user holds by then, and tell its user to
+     close it on the Perps page: `UPDATE hl_copy_trades SET status = 'closed', closed_at = now(), reason = 'Its trader
+     closed while RektBull rolled back an update: close it on the Perps page if it is still open, and cancel its
+     stop-loss and take-profit.' WHERE id IN (…)`.
 
 ## The checks service and its keys
 
