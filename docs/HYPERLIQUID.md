@@ -433,7 +433,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   (after the close, so a close that doesn't go through, or goes through only
   in part, leaves the copy protected): left resting at the copy's size, they
   could close part of a position the user holds themselves. A close whose
-  answer was lost does the same once it's read back as filled (an exit whose
+  answer was lost does the same once it's read back as filled (that cancel is
+  recorded with the close, in the same write, so a trade service that stops
+  between the two leaves it to the passes below, which look for the copy's
+  exits again and cancel any still resting; an exit whose
   state Hyperliquid can't give then is taken as still resting and cancelled;
   as before any order, nothing is signed unless the account still lists
   RektBull's agent, and nothing at all once the user has stopped automatic

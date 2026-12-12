@@ -599,18 +599,23 @@ async function settle(r, { neverPlacedAfterMs }) {
   // any whose answer was lost too.
   const due = filledSz > 0 && r.side !== 'close' && missingExits(r, Array.isArray(r.result) ? r.result : []).length > 0;
   const note = due ? ` It filled; ${EXITS_PENDING.charAt(0).toLowerCase()}${EXITS_PENDING.slice(1)}` : '';
+  // A copy's close that filled in full: its copy's exits are to be cancelled (afterCopyClosed, below). That's recorded
+  // with the close itself, so the next passes (retryCancels) look for them and cancel them if the service stops first.
+  const closed = !!r.close_of && filledSz > 0 && Number(o.sz) === 0;
+  const recorded = [{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx, oid: o.oid }];
+  if (closed) recorded.push({ exit: true, not_cancelled: [], recheck: true, close_cleanup: true });
   // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
   const u = await db.tx(async c => {
     const { rows: [d] } = await c.query(`UPDATE hl_auto_intents SET status = 'done', filled_usd = $2, result = COALESCE(result, '[]'::jsonb) || $3::jsonb, error = $4,
         exits_missing_since = CASE WHEN $5 THEN now() END WHERE id = $1 AND status = 'unknown' RETURNING *`,
-      [r.id, usd, JSON.stringify([{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx, oid: o.oid }]), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`, due]);
+      [r.id, usd, JSON.stringify(recorded), `Its answer was lost; Hyperliquid shows it ${st.order.status}.${note}`, due || closed]);
     if (!d || !r.close_of || !(Number(o.sz) > 0)) return d;
     const w = await closeRest(d, `Hyperliquid closed ${filledSz} of the copy's ${o.origSz} ${r.coin}`, c);
     return (await c.query('UPDATE hl_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [d.id, `${d.error} ${w}`])).rows[0];
   });
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
-  if (u && r.close_of && filledSz > 0 && Number(o.sz) === 0) return afterCopyClosed(u, r.wallet);
+  if (u && closed) return afterCopyClosed(u, r.wallet);
   return u || (await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -636,8 +641,11 @@ async function afterCopyClosed(row, wallet) {
   }
   const results = [];
   let warning;
+  // A read-back records the cleanup with the close (settle): done here, unless something below is left to retry.
+  const pending = recheckDue(row.result);
   try {
     if (open) for (const { oid, st } of await unrecordedExits(open, wallet)) if (st.order.status === 'open') exits.push(oid);
+    if (pending) results.push({ exit: true, rechecked: true });
   } catch (err) { // looked for again by the next passes (retryCancels), and cancelled if it rests
     results.push({ exit: true, not_cancelled: [], recheck: true, error: err.message });
     warning = cancelLeftWarning(row.coin);
@@ -665,8 +673,8 @@ async function afterCopyClosed(row, wallet) {
   }
   // One left resting is cancelled by the next passes (restoreExits), once signing is allowed again.
   const { rows: [u] } = await db.query(`UPDATE hl_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
-      exits_missing_since = CASE WHEN $4 THEN now() ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
-    [row.id, JSON.stringify(results), warning, cancelLeft(results)]);
+      exits_missing_since = CASE WHEN $4 THEN now() WHEN $5 THEN NULL ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
+    [row.id, JSON.stringify(results), warning, cancelLeft(results), pending]);
   return u;
 }
 
@@ -905,7 +913,7 @@ async function retryCancels(r) {
   const finish = message => record(true, message);
   const done = new Set(past.flatMap(x => x.cancelled || []).map(Number));
   const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(Number))].filter(o => !done.has(o));
-  const recheck = past.some(x => x.recheck) && !past.some(x => x.rechecked);
+  const recheck = recheckDue(past);
   if (!left.length && !recheck) return finish(null);
   if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return finish(null); // the warning stands
   const why = await mayNotSign(r.grant_id);
@@ -925,9 +933,16 @@ async function retryCancels(r) {
     await endGrant(g, agent.why);
     return finish(null);
   }
-  if (recheck) { // an exit placed with its answer lost, unreadable at the close: looked for again (a failed read throws)
+  // Exits not yet looked for: one placed with its answer lost and unreadable at the close, or all of them when the
+  // service stopped between recording a read-back close and cancelling them. Looked for again (a failed read throws).
+  if (recheck) {
     const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [r.close_of]);
-    if (open) for (const { oid, st } of await unrecordedExits(open, g.wallet)) if (st.order.status === 'open' && !done.has(oid)) left.push(oid);
+    for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
+      // One that can't be read is taken as still resting, as at the close: cancelling is safe.
+      const st = await hl.info({ type: 'orderStatus', user: g.wallet, oid: x.oid }, { ttl: 0 }).catch(() => null);
+      if ((!st?.order || st.order.status === 'open') && !done.has(Number(x.oid)) && !left.includes(Number(x.oid))) left.push(Number(x.oid));
+    }
+    if (open) for (const { oid, st } of await unrecordedExits(open, g.wallet)) if (st.order.status === 'open' && !done.has(oid) && !left.includes(oid)) left.push(oid);
     results.push({ exit: true, rechecked: true });
   }
   if (left.length) {
@@ -1152,6 +1167,11 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
 }
 const cancelLeftWarning = coin => `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
 const cancelLeft = results => results.some(x => x.exit && (x.not_cancelled?.length || x.recheck));
+/** Whether a close's copy has exits still to look for (a recheck marker not followed by a recheck). */
+const recheckDue = result => {
+  const r = Array.isArray(result) ? result : [];
+  return r.some(x => x.recheck) && !r.some(x => x.rechecked);
+};
 
 /** One pass of the trade service: end lapsed grants, honour the emergency stop, send what's queued. */
 async function tick() {

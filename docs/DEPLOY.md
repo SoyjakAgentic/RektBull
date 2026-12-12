@@ -284,11 +284,16 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   exit an older build was sending when it stopped carries a random client id the new build can't look up, and the new
   build would place another.
 - **Rolling the trade service back past migration 084**: an older build neither places missing exits nor retries a
-  copy's cancels. First list what's pending
-  (`SELECT id, account_id, coin, side, error FROM hl_auto_intents WHERE exits_missing_since IS NOT NULL`): each is an
-  open whose stop-loss or take-profit isn't placed, or a copy's close whose exits aren't cancelled yet. Its message
-  already tells the user what RektBull was doing; tell each of them it has stopped, and to set or cancel it on the
-  Perps page.
+  copy's cancels. Fence the hand-over: first stop the current build from signing (the emergency stop above, and
+  `HL_AUTO_ENABLED=false`), then wait until its last pass has ended (`SELECT count(*) FROM hl_auto_intents WHERE status
+  = 'sending'` is 0, and nothing new in its logs), so nothing is recorded after the list below is taken. Then list
+  what's pending (`SELECT id, account_id, coin, side, status, error FROM hl_auto_intents WHERE exits_missing_since IS
+  NOT NULL OR status = 'unknown'`): one with `exits_missing_since` is an open whose stop-loss or take-profit isn't
+  placed, or a copy's close whose exits aren't cancelled yet (or not yet looked for); one `unknown` is an order whose
+  answer was lost, not yet read back: if it filled, the older build may leave its missing exits (or, for a copy's
+  close, the cancel of the copy's exits) to the user. Its message already tells the user what RektBull was doing; tell each of them it has stopped, and to
+  check their position and set or cancel its stop-loss and take-profit on the Perps page. Only then start the older
+  build.
 
 ## The checks service and its keys
 
