@@ -113,7 +113,7 @@ async function hip3({ ms = 10000 } = {}) {
       d.collateral = 'USDC';
       markets.push(...shape(answer, d));
     } catch (err) {
-      Object.assign(d, { tradable: false, why: `its markets couldn't be read: ${err.message}` });
+      Object.assign(d, { tradable: false, unread: true, why: `its markets couldn't be read: ${err.message}` });
     }
   }));
   return { dexes, markets, source: `${hl.SOURCE}: perpDexs and each dex's metaAndAssetCtxs` };

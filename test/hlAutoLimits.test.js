@@ -751,3 +751,87 @@ test('missing exits are left to the user, and they\'re told, once automatic trad
   u = await row(s, r.id);
   assert.match(u.error, /couldn't be placed: automatic trading ended for this account first\. Set them on the Perps page/);
 });
+
+test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on a position reduced since; none for exits recorded before they carried their kind', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // The lost send reached Hyperliquid, which rejected the stop-loss and never saw the take-profit: the take-profit is
+  // placed, the stop-loss isn't sent again under its client id, and the user is told.
+  let r = await openWithLostExits(s);
+  s.orderStatus = b => (b.oid === auto.exitCloid(r, 'sl') ? { status: 'order', order: { status: 'rejected', order: { oid: 960, origSz: '0.001', sz: '0.001' } } } : { status: 'unknownOid' });
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.deepEqual(triggersSent(s, n).flatMap(b => b.action.orders.map(o => o.t.trigger.tpsl)), ['tp']);
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.deepEqual(u.result.filter(x => x.exit && x.oid).map(x => x.tpsl), ['tp'], 'the rejected stop-loss isn\'t recorded as placed');
+  assert.match(u.error, /Its take-profit was placed after a delay\. The position opened, but its stop-loss couldn't be placed: Hyperliquid shows it rejected\. Set it on the Perps page/);
+
+  // Something sold BTC since the open (the user closed it and opened another long): the old open's exits, at its fill
+  // price, aren't put on what's held now.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  r = await openWithLostExits(s);
+  s.fills = [{ coin: 'BTC', side: 'A', time: Date.now(), oid: 4242, sz: '0.001', px: '65000' }];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /its stop-loss and take-profit couldn't be placed: the position was reduced or closed since it opened/);
+  s.fills = [];
+
+  // An exit recorded before exits carried their kind (a random client id that can't be read back): taken as placed.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  r = await openWithLostExits(s);
+  await s.db.query(`UPDATE hl_auto_intents SET result = result || '[{"exit": true, "resting": true, "oid": 700}]'::jsonb WHERE id = $1`, [r.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing sent twice');
+  assert.equal((await row(s, r.id)).exits_missing_since, null);
+});
+
+test('a copy\'s missing exits wait while its close is under way; its close cancels one that landed though its answer was lost', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.loseTriggers = 1; // the copy's stop-loss is sent, and its answer lost
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  s.loseTriggers = 0;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.ok(open.exits_missing_since);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [open.id]);
+
+  // The trader closes: the copy is marked closed as its close is queued, but nothing has closed yet. The missing
+  // stop-loss isn't given up on (the close could still fail), and isn't placed while the close is on its way.
+  s.held[leader] = [];
+  await copy.watch(leader);
+  const { rows: [c] } = await s.db.query(`SELECT status FROM hl_copy_trades WHERE open_intent = $1`, [open.id]);
+  assert.equal(c.status, 'closed');
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(s.sent.length, n, 'nothing sent');
+  assert.ok((await row(s, open.id)).exits_missing_since, 'still to place');
+
+  // The lost stop-loss did land: the close finds it by its client id, though its order id was never recorded, and
+  // cancels it, so it can't close part of the user's own ETH later.
+  s.orderStatus = b => (b.oid === auto.exitCloid(open, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 950, origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
+  n = s.sent.length;
+  await auto.tick();
+  const { rows: [cl] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(cl.status, 'done');
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(x => x.o)), [950]);
+  // Its close filled: nothing is left to protect.
+  s.held[s.wallet] = [];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  const u = await row(s, open.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /The copy closed before its stop-loss was placed: none is needed now/);
+});

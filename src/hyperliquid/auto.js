@@ -519,7 +519,6 @@ async function copiedSize(intent, pos, wallet) {
     if (open.status === 'unknown') return { wait: `what the copy filled can't be read from Hyperliquid yet (${open.why || 'it isn\'t settled'})` };
   }
   if (open.status !== 'done') return { none: 'the copy never opened' };
-  const filledOf = rs => (Array.isArray(rs) ? rs : []).filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
   const copied = filledOf(open.result);
   if (!(copied > 0)) return { none: 'the copy never filled' };
   // What earlier closes of this copy already took (one that only partly filled is followed by another).
@@ -531,11 +530,13 @@ async function copiedSize(intent, pos, wallet) {
   const exits = [];
   let closedByExit = false;
   let triggered = false;
-  for (const x of results.filter(r => r.exit && r.oid)) { // its stop-loss and take-profit
-    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid });
+  const seen = [];
+  for (const x of results.filter(r => r.exit && r.oid)) seen.push({ oid: Number(x.oid), st: await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }) });
+  seen.push(...await unrecordedExits(open, wallet)); // one placed late whose answer was lost (restoreExits)
+  for (const { oid, st } of seen) { // its stop-loss and take-profit
     if (st?.order?.status === 'filled') closedByExit = true;
     if (st?.order?.status === 'triggered') triggered = true;
-    if (st?.order?.status === 'open') exits.push(Number(x.oid));
+    if (st?.order?.status === 'open') exits.push(oid);
   }
   // One that has triggered is an order now, not yet filled (it may fill only in part, or not at all): until it settles,
   // nothing is sent and the other still rests, so the copy is never left without its stop-loss.
@@ -616,13 +617,14 @@ async function mayNotSign(grantId) {
 
 /** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
 async function afterCopyClosed(row, wallet) {
-  const { rows: [open] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [row.close_of]);
+  const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [row.close_of]);
   const exits = [];
   for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
     // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const st = await hl.info({ type: 'orderStatus', user: wallet, oid: x.oid }, { ttl: 0 }).catch(() => null);
     if (!st?.order || st.order.status === 'open') exits.push(Number(x.oid));
   }
+  if (open) for (const { oid, st } of await unrecordedExits(open, wallet)) if (st.order.status === 'open') exits.push(oid);
   if (!exits.length) return row;
   const results = [];
   let warning;
@@ -709,8 +711,27 @@ async function sendExits(exits, intent, g, signer, results, extra = {}) {
   }
 }
 
-/** The exits an open asked for that its results don't show placed (by Hyperliquid's answer with an order id). */
-const missingExits = (intent, results) => EXIT_KINDS(intent).filter(k => !results.some(x => x.exit && x.oid && x.tpsl === k));
+/**
+ * The exits an open asked for that its results don't show placed (by Hyperliquid's answer with an order id). One recorded
+ * before exits carried their kind (no tpsl, and a random client id) can't be told apart or read back: all are taken as
+ * placed, so none is ever sent twice.
+ */
+const missingExits = (intent, results) => (results.some(x => x.exit && x.oid && !x.tpsl) ? []
+  : EXIT_KINDS(intent).filter(k => !results.some(x => x.exit && x.oid && x.tpsl === k)));
+const filledOf = rs => (Array.isArray(rs) ? rs : []).filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
+
+/**
+ * An open's exits Hyperliquid has that its results don't record (sent, and its answer lost): found by client id, so a
+ * copy's close cancels them too. [{ oid, st }] of those Hyperliquid shows; one that can't be read is left out.
+ */
+async function unrecordedExits(open, wallet) {
+  const out = [];
+  for (const k of missingExits(open, Array.isArray(open.result) ? open.result : [])) {
+    const st = await hl.info({ type: 'orderStatus', user: wallet, oid: exitCloid(open, k) }, { ttl: 0 }).catch(() => null);
+    if (st?.order?.order?.oid) out.push({ oid: Number(st.order.order.oid), st });
+  }
+  return out;
+}
 const EXITS_PENDING = 'Its stop-loss or take-profit isn\'t placed yet: RektBull is placing it, and says so here if it can\'t.';
 const EXIT_NAME = { sl: 'stop-loss', tp: 'take-profit' };
 const names = kinds => kinds.map(k => EXIT_NAME[k]).join(' and ');
@@ -752,9 +773,21 @@ async function restoreExitsOf(r) {
   if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return finish(left(due, `RektBull tried for ${EXITS_GIVE_UP_MS / 60000} minutes`));
   const { rows: [g] } = await db.query('SELECT * FROM hl_auto_grants WHERE id = $1', [r.grant_id]);
   if (!g || g.status !== 'active' || new Date(g.valid_until).getTime() < Date.now() + 30000) return finish(left(due, 'automatic trading ended for this account first'));
+  // A copy is closed only when its close has filled: one queued, being sent or read back is waited for (its close cancels
+  // what's placed; placing during it could leave one behind), and one that failed leaves the copy to protect.
+  let closedSz = 0;
+  const closeOids = new Set();
   if (r.follow_id) {
-    const { rows: [c] } = await db.query('SELECT status FROM hl_copy_trades WHERE open_intent = $1', [r.id]);
-    if (c && c.status !== 'open') return finish(`The copy closed before its ${names(due)} was placed: none is needed now.`);
+    const { rows: [c] } = await db.query('SELECT status, close_intent FROM hl_copy_trades WHERE open_intent = $1', [r.id]);
+    const { rows: closes } = await db.query(`SELECT status, result FROM hl_auto_intents WHERE close_of = $1 AND side = 'close'`, [r.id]);
+    // Closed without a close of its own (outside copying, by the user or an exit): nothing of the copy is left to protect.
+    if (c && c.status !== 'open' && !c.close_intent && !closes.length) return finish(`The copy closed before its ${names(due)} was placed: none is needed now.`);
+    if (closes.some(x => ['queued', 'sending', 'unknown'].includes(x.status))) return null; // its close is under way: next pass
+    for (const x of closes.filter(y => y.status === 'done')) {
+      closedSz += filledOf(x.result);
+      for (const f of (Array.isArray(x.result) ? x.result : []).filter(y => y.filled && !y.exit && y.oid)) closeOids.add(Number(f.oid));
+    }
+    if (closedSz >= Number(entry.size) * (1 - 1e-9)) return finish(`The copy closed before its ${names(due)} was placed: none is needed now.`);
   }
   let signer;
   try {
@@ -779,19 +812,31 @@ async function restoreExitsOf(r) {
   }
   const pos = acct.positions.find(p => p.coin === r.coin);
   if (!pos || pos.side !== r.side) return finish(`The position was closed before its ${names(due)} was placed: none is needed now.`);
+  // The same position, not one opened since on the same side: nothing in this market was sold back (bought back, for a
+  // short) since the open, but a copy's own closes. Otherwise its exits, at the old fill price, aren't placed.
+  const fills = await hl.info({ type: 'userFills', user: g.wallet }, { ttl: 0 });
+  if (!Array.isArray(fills)) return null;
+  const since = new Date(r.created_at).getTime();
+  const reducing = r.side === 'long' ? 'A' : 'B';
+  if (fills.some(f => f.coin === r.coin && f.side === reducing && Number(f.time) >= since && !closeOids.has(Number(f.oid)))) {
+    return finish(left(due, 'the position was reduced or closed since it opened, so they would no longer match it'));
+  }
 
   // Any Hyperliquid took though its answer was lost: read back by client id, never sent twice.
+  // Only one resting, triggered or filled counts as placed; one Hyperliquid rejected or cancelled isn't sent again under
+  // the same client id: the user is told.
   const missing = [];
   for (const k of due) {
     const st = await hl.info({ type: 'orderStatus', user: g.wallet, oid: exitCloid(r, k) }, { ttl: 0 });
     if (st?.status === 'unknownOid') missing.push(k);
-    else if (st?.order?.order?.oid) results.push({ exit: true, tpsl: k, oid: st.order.order.oid, status: st.order.status, read_back: true });
+    else if (st?.order?.order?.oid && ['open', 'triggered', 'filled'].includes(st.order.status)) results.push({ exit: true, tpsl: k, oid: st.order.order.oid, status: st.order.status, read_back: true });
+    else if (st?.order?.order?.oid) results.push({ exit: true, tpsl: k, status: st.order.status, read_back: true, not_placed: [k], error: `Hyperliquid shows it ${st.order.status}` });
     else return null; // couldn't be read: next pass
   }
   const mark = m.mark_px;
   if (!(mark > 0)) return null;
   // At the size opened, never more than the position now (reduce-only either way), at the open's fill price.
-  const sz = H.formatSize(Math.min(Number(entry.size), pos.size), m.sz_decimals);
+  const sz = H.formatSize(Math.min(Number(entry.size) - closedSz, pos.size), m.sz_decimals);
   const orders = exitOrders(r, m, Number(entry.avg_px), sz, missing);
   // One whose trigger the price has already passed would fire at once: not placed, and the user told.
   const passed = orders.filter(o => {

@@ -229,15 +229,25 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   user is told RektBull is placing it. From 90 seconds later (past the
   first send's `expiresAfter`), each trade-service pass (`restoreExits`, up to
   10 at a time) first asks Hyperliquid for each one by its client id: one it
-  took is recorded, never sent twice. The rest are placed, at the size the open
-  filled (never more than the position now), from its fill price. RektBull's
-  pause doesn't hold this up: it only protects a position. Nothing is placed,
-  and the user is told why and to set it on the Perps page, when the position
-  is gone or on the other side (none is needed), the copy has closed, the price
-  has already passed the trigger (it would fire at once: close or protect the
-  position), the grant or the agent key has ended, the signing service refuses
-  it, or 30 minutes have passed. A read that fails, or no answer, is tried again
-  on the next pass.
+  has resting, triggered or filled is recorded, never sent twice; one it
+  rejected or cancelled isn't sent again under that client id (the user is
+  told). The rest are placed, at the size the open filled less what a copy's
+  closes took (never more than the position now), from its fill price.
+  RektBull's pause doesn't hold this up: it only protects a position. Nothing
+  is placed, and the user is told why and to set it on the Perps page, when the
+  position is gone or on the other side (none is needed), something in that
+  market was sold back (bought back, for a short) since the open other than a
+  copy's own closes (the position held now may not be the one opened: its
+  exits, at the old fill price, wouldn't match it), the price has already
+  passed the trigger (it would fire at once: close or protect the position),
+  the grant or the agent key has ended, the signing service refuses it, or 30
+  minutes have passed. A copy's are placed until its close has filled in full:
+  while a close is queued, being sent or read back they wait (its close cancels
+  what's resting), and after a close that failed they're still placed. A
+  copy's close cancels its exits by the order ids recorded and, for one not
+  recorded (placed late, its answer lost), by its client id. An exit recorded
+  before exits carried their kind (a random client id) is taken as placed. A
+  read that fails, or no answer, is tried again on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
   Closes are never paused.
@@ -656,6 +666,8 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
     read, never taken as empty: it keeps its last snapshot (no closes, no opens there) while Hyperliquid's own perps
     and the other dexes are still copied. A dex's metadata without its markets and margin token is a failed read,
     never "margined in another token". A follower's own positions on the dex must be read before a copy opens there.
+    A follow that starts a trader's first snapshot while a dex can't be read starts without it (the dex isn't in
+    `read_dexes`), so the first read of that dex is its starting point; the user is told.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
@@ -763,7 +775,11 @@ the blocks refuse everyone.
   placed on the next pass (with the same client ids, even while RektBull has
   paused), read back and never sent twice when Hyperliquid took them, and left
   to the user (who's told) once the position is gone, the price has passed the
-  trigger, automatic trading has ended, or 30 minutes have passed.
+  trigger, automatic trading has ended, or 30 minutes have passed; one
+  Hyperliquid rejected not counted as placed, none on a position reduced since
+  the open, none for an exit recorded before exits carried their kind; a copy's
+  waiting while its close is under way, and its close cancelling one that
+  landed though its answer was lost (found by client id).
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
   answer recorded as `unknown`, counted in full and read back by its client id

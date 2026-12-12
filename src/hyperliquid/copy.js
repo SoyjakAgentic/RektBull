@@ -118,15 +118,18 @@ async function positionsOf(user, ms = 0) {
   // A dex that couldn't be read (its markets or its positions) is left out of `.dexes`, not taken as empty: the rest of
   // the account is still read, and watch() keeps that dex's last snapshot (no closes, no opens there) until it's read.
   let listed = [];
+  let unlisted = false;
   if (auto.length) {
     try {
       listed = (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name));
-    } catch { /* none read: Hyperliquid's own perps only */ }
+    } catch { unlisted = true; /* none read: Hyperliquid's own perps only */ }
   }
   const tradable = listed.filter(d => d.tradable).map(d => d.name);
   const [main, ...rest] = await Promise.all([read(null), ...tradable.map(d => read(d).catch(() => null))]);
   const positions = [...main, ...rest.filter(Boolean).flat()];
   positions.dexes = tradable.filter((d, i) => rest[i] !== null);
+  // `.unread`: the dexes that may be tradable and weren't read (all of them when their markets couldn't be listed).
+  positions.unread = unlisted ? auto : [...listed.filter(d => d.unread).map(d => d.name), ...tradable.filter((d, i) => rest[i] === null)];
   return positions;
 }
 const dexOf = coin => (String(coin).includes(':') ? String(coin).split(':')[0] : null);
@@ -238,15 +241,21 @@ async function follow(account, body, { before } = {}) {
   const f = await db.tx(async c => {
     const { rows: [fresh] } = await c.query(`INSERT INTO hl_copy_leaders (leader) VALUES ($1) ON CONFLICT (leader) DO NOTHING RETURNING leader`, [leader]);
     const { rows: [known] } = await c.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
-    if (fresh || !known.read_at) await saveSnapshot(c, leader, now, now.dexes);
+    // A dex this read couldn't cover isn't in the snapshot's read_dexes: watch() takes its first read of it as a starting
+    // point too, so what the trader holds there is never copied as new (only what they open there after that read).
+    const first = Boolean(fresh) || !known.read_at;
+    if (first) await saveSnapshot(c, leader, now, now.dexes);
     const { rows } = await c.query(
       `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue],
     );
-    return rows[0];
+    return { ...rows[0], first };
   });
-  return { follow: presentFollow(f), not_copied: now.map(p => `${p.side} ${p.coin}`), note: now.length ? 'What the trader holds now isn\'t copied: only what they open from here.' : null };
+  const notes = [];
+  if (now.length) notes.push('What the trader holds now isn\'t copied: only what they open from here.');
+  if (f.first && now.unread?.length) notes.push(`Their positions on ${now.unread.join(', ')} couldn't be read just now: nothing held there by the time RektBull first reads it is copied, only what they open there after that.`);
+  return { follow: presentFollow(f), not_copied: now.map(p => `${p.side} ${p.coin}`), note: notes.join(' ') || null };
 }
 
 /**
