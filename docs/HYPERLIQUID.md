@@ -221,6 +221,23 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   take-profit it placed are kept on it, so the copy's close still cancels them
   (what it filled comes only from Hyperliquid, never counted twice). A copy's close and the
   close of its rest (above) are recorded in one transaction: both or neither.
+- **An open's stop-loss and take-profit are placed even when they weren't at
+  first.** Each carries its own client id (`exitCloid`: the first 32 hex
+  characters of sha256 of the intent's id and `sl` or `tp`). When an open fills
+  but one of them isn't placed (its answer was lost, or the signing service or
+  Hyperliquid refused it), the order is marked (`exits_missing_since`) and the
+  user is told RektBull is placing it. From 90 seconds later (past the
+  first send's `expiresAfter`), each trade-service pass (`restoreExits`, up to
+  10 at a time) first asks Hyperliquid for each one by its client id: one it
+  took is recorded, never sent twice. The rest are placed, at the size the open
+  filled (never more than the position now), from its fill price. RektBull's
+  pause doesn't hold this up: it only protects a position. Nothing is placed,
+  and the user is told why and to set it on the Perps page, when the position
+  is gone or on the other side (none is needed), the copy has closed, the price
+  has already passed the trigger (it would fire at once: close or protect the
+  position), the grant or the agent key has ended, the signing service refuses
+  it, or 30 minutes have passed. A read that fails, or no answer, is tried again
+  on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
   Closes are never paused.
@@ -736,7 +753,11 @@ the blocks refuse everyone.
   the 24-hour ledger, client ids signed once, triggers, leverage, actions it
   never signs, an agent Hyperliquid doesn't show, a key disabled in KMS.
 - `test/hlAutoLimits.test.js`: the 24-hour limit under concurrency, and orders
-  sized down to the book's share.
+  sized down to the book's share; an open's missing stop-loss and take-profit
+  placed on the next pass (with the same client ids, even while RektBull has
+  paused), read back and never sent twice when Hyperliquid took them, and left
+  to the user (who's told) once the position is gone, the price has passed the
+  trigger, automatic trading has ended, or 30 minutes have passed.
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
   answer recorded as `unknown`, counted in full and read back by its client id

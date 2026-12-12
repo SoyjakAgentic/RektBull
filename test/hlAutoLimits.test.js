@@ -5,7 +5,10 @@
  *   - an order whose answer is lost is 'unknown', counted at its full amount, then read back by its client id;
  *   - nothing is signed for an account whose own list of agents doesn't hold RektBull's (the grant ends);
  *   - a copy's close closes only what the copy filled, and nothing once its own stop-loss closed it;
- *   - stopping a follow cancels the opens it queued.
+ *   - stopping a follow cancels the opens it queued;
+ *   - an open that filled without its stop-loss and take-profit gets them placed by the next passes (read back by client
+ *     id first, never sent twice; not while the position is gone or the price has passed the trigger; not held up by
+ *     RektBull's pause).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -47,7 +50,7 @@ async function setup(t) {
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
   await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const s = {
-    db, acct, wallet, sent: [], held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
+    db, acct, wallet, sent: [], lost: [], loseTriggers: 0, held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
     onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
   };
   hl._reset();
@@ -56,6 +59,12 @@ async function setup(t) {
   t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
+      // A stop-loss or take-profit whose answer is lost on the way back (Hyperliquid may or may not have it).
+      if (s.loseTriggers && body.action.type === 'order' && body.action.orders.some(o => o.t.trigger)) {
+        s.loseTriggers -= 1;
+        s.lost.push(body);
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
       s.sent.push(body);
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => s.onOrder(o)) } } };
       if (body.action.type === 'cancel') return { status: 'ok', response: { type: 'cancel', data: { statuses: body.action.cancels.map(() => 'success') } } };
@@ -584,4 +593,108 @@ test('an open checked against terms that changed meanwhile isn\'t sent', { skip:
   assert.equal(r.status, 'failed');
   assert.match(r.error, /terms for automatic trading changed while this was being checked/);
   assert.equal(s.sent.length, n, 'nothing sent');
+});
+
+/** An open with a stop-loss and take-profit that filled, but whose exits' answer was lost: the row, the exits sent. */
+async function openWithLostExits(s, o = {}) {
+  s.onOrder = x => (x.t.trigger ? { resting: { oid: 900 + (x.t.trigger.tpsl === 'tp' ? 1 : 0) } } : { filled: { totalSz: x.s, avgPx: o.avgPx || x.p, oid: 55 } });
+  s.loseTriggers = 1;
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.equal(r.status, 'done');
+  assert.ok(r.exits_missing_since, 'marked: its exits are still to place');
+  assert.match(r.error, /stop-loss or take-profit isn't placed yet: RektBull is placing it/);
+  s.loseTriggers = 0; // (unused when the signing service refused the exits before they were sent)
+  const entry = r.result.find(x => x.filled && !x.exit);
+  s.held[s.wallet] = [pos('BTC', entry.size, entry.avg_px)];
+  // Past the exits' expiresAfter: the next pass may place them.
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [r.id]);
+  return r;
+}
+const row = async (s, id) => (await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [id])).rows[0];
+const triggersSent = (s, from) => s.sent.slice(from).filter(b => b.action.type === 'order' && b.action.orders.some(o => o.t.trigger));
+
+test('an open whose stop-loss and take-profit weren\'t placed gets them on the next pass, even while RektBull has paused', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const r = await openWithLostExits(s);
+  assert.equal(s.lost.length, 1);
+  const stops = require('../src/admin/stops');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+  t.after(() => stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+  // Hyperliquid never had them: placed now, with the client ids they were first sent with.
+  const n = s.sent.length;
+  await auto.tick();
+  const sent = triggersSent(s, n);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].action.orders.map(o => [o.t.trigger.tpsl, o.r, o.c]), [['sl', true, auto.exitCloid(r, 'sl')], ['tp', true, auto.exitCloid(r, 'tp')]]);
+  assert.deepEqual(sent[0].action.orders.map(o => o.c), s.lost[0].action.orders.map(o => o.c), 'the same client ids as the lost send');
+  const u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /Its stop-loss and take-profit were placed after a delay/);
+  assert.deepEqual(u.result.filter(x => x.exit && x.oid).map(x => x.tpsl), ['sl', 'tp']);
+  // Done: the next pass sends nothing.
+  await auto.tick();
+  assert.equal(triggersSent(s, n).length, 1);
+});
+
+test('missing exits Hyperliquid took after all are read back, never sent twice; none once the position is gone; none past the price', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  let r = await openWithLostExits(s);
+  // The lost send landed: Hyperliquid knows both client ids.
+  s.orderStatus = b => ([auto.exitCloid(r, 'sl'), auto.exitCloid(r, 'tp')].includes(b.oid)
+    ? { status: 'order', order: { status: 'open', order: { oid: b.oid === auto.exitCloid(r, 'sl') ? 900 : 901, origSz: '0.001', sz: '0.001' } } }
+    : { status: 'unknownOid' });
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing sent twice');
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 900], ['tp', 901]]);
+
+  // The position was closed meanwhile: nothing to protect, nothing placed, and the user told.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  r = await openWithLostExits(s);
+  s.held[s.wallet] = [];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /The position was closed before its stop-loss and take-profit was placed: none is needed now/);
+
+  // The price has passed the stop-loss (filled 20% over the mark: its 5% stop is above it): the take-profit is placed,
+  // the stop-loss isn't (it would fire at once), and the user is told to close or protect the position.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  const mark = Number(fixture('metaAndAssetCtxs')[1][0].markPx);
+  r = await openWithLostExits(s, { avgPx: String(Math.round(mark * 1.2)) });
+  n = s.sent.length;
+  await auto.restoreExits();
+  const sent = triggersSent(s, n);
+  assert.deepEqual(sent.flatMap(b => b.action.orders.map(o => o.t.trigger.tpsl)), ['tp']);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /Its take-profit was placed after a delay\. The price \(.*\) passed its stop-loss \(.*\) before it could be placed, so it wasn't: close or protect the position on the Perps page/);
+});
+
+test('missing exits are left to the user, and they\'re told, once automatic trading ends or after 30 minutes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  let r = await openWithLostExits(s);
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [r.id]);
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /its stop-loss and take-profit couldn't be placed: RektBull tried for 30 minutes\. Set them on the Perps page/);
+
+  await s.db.query('DELETE FROM hl_auto_intents');
+  r = await openWithLostExits(s);
+  await auto.revoke(s.acct);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.match(u.error, /couldn't be placed: automatic trading ended for this account first\. Set them on the Perps page/);
 });
