@@ -301,7 +301,11 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });
     leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
-    await copy.watch(LEADER);
+    // A deep book never waits on the follow's second read (so a failed read can't drop it).
+    const q0 = db.query; let reread = 0;
+    db.query = (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND status = 'active'/.test(sql)) reread++; return q0.call(db, sql, ...a); };
+    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    assert.equal(reread, 0);
     o = await latest();
     assert.equal(o.status, 'unknown'); assert.ok(o.unknown_at); assert.ok(o.order_hash);
     assert.equal(await auto.usedToday(sess.id), Number(o.amount_usd), 'counted at its full amount');

@@ -232,17 +232,19 @@ async function setOptIns(account, body = {}) {
   if (!Array.isArray(body.opt_ins) || !body.opt_ins.every(k => known.includes(k))) no(`opt_ins must be a list of the market risks you accept: ${known.join(', ')} (or empty).`, 400, 'bad_request');
   if (!/^[0-9a-f-]{36}$/.test(String(body.grant_id))) no('grant_id must be the grant the page shows.', 400, 'bad_request');
   const want = [...new Set(body.opt_ins)];
-  // Only the grant the page showed (a replacement since keeps its own choice), and a risk turned on only by the wallet
-  // that approved the key, with the notice accepted; turning one off is never refused.
+  // Only the grant the page showed (a replacement since keeps its own choice), and a risk turned on only in a session
+  // the wallet that approved the key signed in to (`sw`, not just the account's linked wallet), with the notice
+  // accepted; turning one off is never refused.
+  const signer = String(account.sw || '').toLowerCase();
   const { rows: [g] } = await db.query(
     `UPDATE aster_auto_grants SET opt_ins = $2
      WHERE id = $5 AND account_id = $1 AND status = 'active' AND valid_until > now() AND (opt_ins @> $2 OR ($3 AND wallet = $4)) RETURNING *`,
-    [account.id, want, body.accept_risks === true, String(account.wallet).toLowerCase(), body.grant_id]);
+    [account.id, want, body.accept_risks === true, signer, body.grant_id]);
   if (g) return { grant: presentGrant(g) };
   const now = await activeGrant(account.id);
   if (!now) no('Automatic trading isn\'t on.', 409, 'no_grant');
   if (now.id !== body.grant_id) no('Automatic trading was approved again since this page loaded: reload it and choose again.', 409, 'grant_changed');
-  if (now.wallet !== String(account.wallet).toLowerCase()) no(`This grant was approved by ${now.wallet}: sign in with that wallet to turn a market risk on, or approve the key again.`, 403, 'other_wallet');
+  if (now.wallet !== signer) no(`This grant was approved by ${now.wallet}: sign in with that wallet to turn a market risk on, or approve the key again.`, 403, 'other_wallet');
   no('Read the risk notice of each market risk you turn on, and accept them (accept_risks: true).', 400, 'not_accepted');
 }
 

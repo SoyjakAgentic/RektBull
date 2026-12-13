@@ -279,6 +279,10 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
     assert.equal(thinOpened() - before, path === '/fapi/v3/positionRisk' ? 0 : 2, path === '/fapi/v3/positionRisk' ? 'not even the margin or leverage was set' : 'the margin and leverage set before it, never the order');
   }
+  // A session another of the account's wallets signed in to (here a Solana one) can't turn a risk on; it can turn one off.
+  const asOther = (b) => fetch(base + '/v1/aster/auto/opt-ins', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct, { signer: 'So1anaSigner1111111111111111111111111111111' })}` }, body: JSON.stringify({ grant_id: g2.body.id, ...b }) }).then(async r => ({ status: r.status, body: await r.json() }));
+  assert.equal((await asOther({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');
+  assert.equal((await asOther({ opt_ins: [] })).status, 200);
   // Another wallet linked to the account can't turn a risk on for the wallet that approved the key; it can turn one off.
   await db.query(`UPDATE aster_auto_grants SET wallet = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [g2.body.id]);
   assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');

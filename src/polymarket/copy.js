@@ -404,6 +404,15 @@ async function thinBooksNow(f) {
   return { ...f, thin_books: !!same && r.thin_books === true };
 }
 
+/**
+ * Why the book is too thin to copy into, or null. The follow is read again only when the waiver would decide it (the
+ * batch saw thin books on, and the book fails the spread or liquidity check), so a deep book never waits on that read.
+ */
+async function thinRefusal(book, market, f) {
+  const strict = thinBook(book, market, { ...f, thin_books: false });
+  return strict && f.thin_books ? thinBook(book, market, await thinBooksNow(f)) : strict;
+}
+
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
 async function copyBuy(f, sess, sig) {
   if (Number(sig.usd) < Number(f.min_leader_usd)) return null; // smaller than the user's minimum: not a signal for them
@@ -425,7 +434,7 @@ async function copyBuy(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
     if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
-    const thin = thinBook(book, market, await thinBooksNow(f));
+    const thin = await thinRefusal(book, market, f);
     if (thin) return finish(row.id, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
     const b = builders.ai(); // copies are trades RektBull places: the AI builder code
     const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
@@ -493,7 +502,7 @@ async function copySell(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
-    const thin = thinBook(book, market, await thinBooksNow(f));
+    const thin = await thinRefusal(book, market, f);
     if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
     const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {

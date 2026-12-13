@@ -117,8 +117,8 @@ their limits.
   again, against the grant as it is then, before the symbol's margin and leverage are set and just before the order
   is sent. While the key is on, the user changes it without approving the key again (`POST /v1/aster/auto/opt-ins`,
   so copy trading and its queued exits carry on): the request names the grant the page showed (`grant_id`; a grant
-  approved since keeps its own choice), turning a risk on needs `accept_risks: true` and the wallet that approved the
-  key, checked against the grant as it's written, and turning one off is never refused. Never waived, opted in or not: only markets Aster lists, the price band of the mark, the mark and index
+  approved since keeps its own choice), turning a risk on needs `accept_risks: true` and a session the wallet that
+  approved the key signed in to, checked against the grant as it's written, and turning one off is never refused. Never waived, opted in or not: only markets Aster lists, the price band of the mark, the mark and index
   agreeing, isolated margin, the leverage caps, the user's limits and region, and the relay's rules (no transfer or
   withdrawal). The price band and the mark and index check apply to the orders RektBull sends: a stop-loss or
   take-profit, once triggered, is filled by Aster at market, and the notice says so.
