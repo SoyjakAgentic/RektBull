@@ -292,16 +292,38 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       return r;
     };
     try {
-      await assert.rejects(copy.update(acct, follow.id, { label: 'stale save' }), e => e.code === 'not_accepted');
+      await assert.rejects(copy.update(acct, follow.id, { label: 'stale save' }), e => e.code === 'changed');
     } finally { db.query = q; }
     assert.equal((await db.query('SELECT thin_books FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].thin_books, false, 'still off');
     liquidity = 20000;
     assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
+    // A save that leaves a setting out doesn't put back what another save changed since it read the follow.
+    const sells = (await db.query('SELECT follow_sells FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].follow_sells;
+    db.query = async (sql, params) => {
+      const r = await q.call(db, sql, params);
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND account_id/.test(sql)) { db.query = q; await q.call(db, 'UPDATE polymarket_copy_follows SET follow_sells = NOT follow_sells WHERE id = $1', [follow.id]); }
+      return r;
+    };
+    try {
+      await assert.rejects(copy.update(acct, follow.id, { thin_books: true, accept_risks: true }), e => e.code === 'changed');
+    } finally { db.query = q; }
+    const { rows: [kept] } = await db.query('SELECT follow_sells, thin_books FROM polymarket_copy_follows WHERE id = $1', [follow.id]);
+    assert.deepEqual([kept.follow_sells, kept.thin_books], [!sells, false], 'the other save kept; nothing of this one written');
+    await db.query('UPDATE polymarket_copy_follows SET follow_sells = $2 WHERE id = $1', [follow.id, sells]);
+    // A stop during a pass applies to the pass's next trade: each is copied with the follow as it is then.
+    const ordersNow = async () => (await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders WHERE follow_id = $1', [follow.id])).rows[0].n;
+    const before2 = await ordersNow();
+    desk.context = async (...a) => { desk.context = ctx; await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped' WHERE id = $1`, [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), trade('BUY', 100, 0.5, 1), ...leaderTrades];
+    await copy.watch(LEADER);
+    desk.context = ctx;
+    assert.equal(await ordersNow(), before2 + 1, 'the first trade only: the stop holds for the second');
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active' WHERE id = $1`, [follow.id]);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });
     leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
-    // A deep book never waits on the follow's second read (so a failed read can't drop it).
+    // A deep book never waits on the thin-book check's read of the follow (so a failed read can't drop it).
     const q0 = db.query; let reread = 0;
     db.query = (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND status = 'active'/.test(sql)) reread++; return q0.call(db, sql, ...a); };
     try { await copy.watch(LEADER); } finally { db.query = q0; }

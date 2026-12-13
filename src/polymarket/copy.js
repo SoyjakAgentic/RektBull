@@ -261,6 +261,9 @@ async function load(account, id) {
 }
 
 /** Changes a follow's settings. Turning automatic copies on needs the key (and the route's region check); off never waits. */
+const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
+const SAVED = ['label', 'alerts', ...COPY_SETTINGS];
+
 async function update(account, id, body = {}, { before } = {}) {
   const f = await load(account, id);
   if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
@@ -272,13 +275,18 @@ async function update(account, id, body = {}, { before } = {}) {
   const { rows: [r] } = await db.query(
     `UPDATE polymarket_copy_follows SET label = $2, automatic = $3, alerts = $4, order_usd = $5, max_over_cents = $6, follow_sells = $7, min_hours_left = $8, min_leader_usd = $9,
        thin_books = $10
-     WHERE id = $1 AND status = 'active' AND (NOT $10 OR thin_books OR $11) RETURNING *`,
-    [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, body.accept_risks === true]);
-  // Thin books are accepted against the row as it's written: a save that read them on, after another turned them off,
+     WHERE id = $1 AND status = 'active' AND (NOT $10 OR thin_books OR $11)
+       AND label IS NOT DISTINCT FROM $12 AND automatic = $13 AND alerts = $14 AND order_usd = $15 AND max_over_cents = $16
+       AND follow_sells = $17 AND min_hours_left = $18 AND min_leader_usd = $19 AND thin_books = $20 RETURNING *`,
+    [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, body.accept_risks === true,
+      f.label, f.automatic, f.alerts, f.order_usd, f.max_over_cents, f.follow_sells, f.min_hours_left, f.min_leader_usd, f.thin_books]);
+  // Written only over the settings this save read (a setting it left out is kept as read, so it must still be that),
+  // and thin books accepted against the row as it's written: a save that read them on, after another turned them off,
   // doesn't turn them back on without the notice accepted again.
   if (!r) {
     const now = await load(account, id);
     if (now.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+    if (SAVED.some(k => String(now[k]) !== String(f[k]))) no('This follow was changed elsewhere since it was read: reload it and save again. Nothing was saved.', 409, 'changed');
     no('Read the thin-books risk notice and accept it (accept_risks: true) to copy this trader where the book is thin.', 400, 'not_accepted');
   }
   return { follow: presentFollow(r) };
@@ -391,7 +399,6 @@ function thinBook(book, market, f) {
 }
 
 /** The settings a copy is made by: the thin-books waiver holds only with the same settings it was saved with. */
-const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
 
 /**
  * The follow as the thin-book check sees it: thin books are waived only if the follow, read again now, is still active,
@@ -571,8 +578,11 @@ async function watch(leader) {
   if (fresh.length) {
     const { rows: follows } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active' ORDER BY created_at`, [leader]);
     for (const sig of fresh) {
-      for (const f of follows) {
-        if (Math.floor(new Date(f.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
+      for (const first of follows) {
+        if (Math.floor(new Date(first.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
+        // Each signal with the follow as it is now: a stop or a change saved during the pass applies to the next signal.
+        const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]);
+        if (!f) continue;
         await onSignal(f, sig).catch(err => logger.error('Polymarket copy failed', { follow: f.id, signal: sig.id, error: err.message }));
       }
     }

@@ -286,6 +286,10 @@ never waits.
   per-order and 24-hour limits and the region (a sale, an exit, is never stopped by the region, as above). The choice is
   read again just before each copy, so turning it off holds for the next copy, and turning it on is accepted against
   the follow as it's saved.
+- **Each trade is copied with the follow as it is then**: a pass that reads several of the trader's trades reads the
+  follow again before each, so a stop or a change saved during the pass holds from the next trade. A save is written
+  only over the settings it read (one it leaves out is kept as read): if another save changed the follow since, it's
+  refused (`changed`) and nothing of it is written.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
