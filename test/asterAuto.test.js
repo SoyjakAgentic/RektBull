@@ -222,6 +222,20 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await copy.watch(leader); await tick();
   const [close2] = lastOrders(1);
   assert.deepEqual([close2.reduceOnly, close2.feeRate], ['true', undefined], 'a close at a loss carries no fee');
+  // A copy opened in another wallet's Aster account (an earlier grant) is never closed, sized or read back through this one.
+  held[leader] = [hlPos('ETH', 2, 3000), hlPos('BTC', 0.1, 65000)];
+  await copy.watch(leader); await tick();
+  const { rows: [opening] } = await db.query(`SELECT id, grant_id FROM aster_auto_intents WHERE account_id = $1 AND side = 'long' AND symbol = 'BTCUSDT' ORDER BY created_at DESC LIMIT 1`, [acct.id]);
+  const otherGrant = require('node:crypto').randomUUID();
+  await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, status)
+    SELECT $2, account_id, '0x00000000000000000000000000000000000000aa', agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, 'revoked' FROM aster_auto_grants WHERE id = $1`, [opening.grant_id, otherGrant]);
+  await db.query(`UPDATE aster_auto_intents SET grant_id = $2 WHERE id = $1`, [opening.id, otherGrant]);
+  const before = sent.length;
+  held[leader] = [hlPos('ETH', 2, 3000)];
+  await copy.watch(leader); await tick();
+  assert.equal(sent.slice(before).filter(x => x.path === '/fapi/v3/order').length, 0, 'no order and no read of the opening through this wallet');
+  assert.match((await intents()).find(i => i.side === 'close').error, /opened in 0x0+aa's Aster account/);
+  await db.query(`UPDATE aster_auto_intents SET grant_id = $2, created_at = now() - interval '25 hours' WHERE id = $1`, [opening.id, opening.grant_id]); // out of the day's limit for the tests below
 
   // The page can't use RektBull's automatic rates.
   const pageKey = ethers.Wallet.createRandom();

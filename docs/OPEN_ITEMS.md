@@ -154,10 +154,12 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
 Found in CodeRabbit's review of PR #185. An account can unlink its EVM wallet and link another while an automatic-trading
 permission the first wallet signed is still on (an Aster grant, a Polymarket Session Key on the first wallet's Deposit
 Wallet). PR #185 closed the parts the opt-ins touched: an Aster opening is queued only for the wallet that approved the
-key, and a market risk is turned on only in a session that wallet signed in to. What's left predates it:
+key, a market risk is turned on only in a session that wallet signed in to, and a copy's close is sent only in the Aster
+account the copy was opened in. What's left predates it:
 
-- A copy's close on Aster is sized from what copying filled; after a replacement grant for another wallet it could
-  read the new wallet's position. Reduce-only limits it to closing, never opening.
+- Hyperliquid's copy close (`copiedSize` in `src/hyperliquid/auto.js`) doesn't yet check, as Aster's now does, that the
+  copy was opened under a grant for the same wallet: after a replacement grant for another wallet it could be sized from,
+  or read the opening back through, the new wallet. Reduce-only limits it to closing, never opening.
 - Polymarket counts what copying bought per follow and outcome, across Session Keys: after the account authorises a
   different Deposit Wallet, a copied sale could count shares bought in the old one (capped by the new wallet's own
   balance).
@@ -167,6 +169,12 @@ key, and a market risk is turned on only in a session that wallet signed in to. 
   exit could sell those shares (in any book, thin or deep). The fix: cap what copying sells at the shares copying bought
   that the wallet still holds since the last copied buy, reading the wallet's own trades (Polymarket's data API) for
   sales copying didn't make, and say on the page that selling copied shares by hand ends copying's claim to them.
+
+- Also without a wallet change (CodeRabbit, a later review), on Aster as on Hyperliquid: a copy's close is sized from what
+  copying filled, less its closes and its own stop-loss and take-profit. If the user closes the copy by hand and opens
+  their own position on the same side before the trader exits, the trader's exit could reduce that position (by at most
+  what the copy filled; reduce-only, so never opening one). The fix: at the trader's exit, read the account's trades since
+  the copy opened (Aster's and Hyperliquid's own fills) and count a close the copy didn't make as closing the copy first.
 
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go

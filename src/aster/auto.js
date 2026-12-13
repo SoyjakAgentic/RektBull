@@ -388,6 +388,9 @@ async function settled(o, intent, wallet, purpose) {
 async function copiedQty(intent, pos, wallet, purpose) {
   let { rows: [open] } = await db.query('SELECT * FROM aster_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
   if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
+  // Only in the Aster account the copy was opened in: never sized from, or read back through, another wallet's.
+  const { rows: [og] } = await db.query('SELECT wallet FROM aster_auto_grants WHERE id = $1', [open.grant_id]);
+  if (og?.wallet !== wallet) return { none: `the copy was opened in ${og?.wallet || 'another wallet'}'s Aster account, not ${wallet}'s: close it there on the Aster page` };
   const amt = Number(pos.positionAmt);
   const side = amt > 0 ? 'long' : 'short';
   if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };

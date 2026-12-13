@@ -139,7 +139,9 @@ their limits.
   it stays `failed`. An order Aster answered but RektBull couldn't record (its database write failed) is `unknown` too,
   read back the same way, keeping its stop-loss and take-profit. A copy's close and the close of its rest are recorded in
   one transaction: both or neither.
-- **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, less what earlier closes
+- **A copy's close takes only the copy.** It's sent only in the Aster account the copy was opened in (a copy opened under
+  an earlier grant for another wallet is never closed, sized or read back through the new one: the user closes it there),
+  and closes at most what the copy filled, on its side, less what earlier closes
   of it took and less what its own stop-loss or take-profit already filled of it (one can fill in part), and nothing
   once either filled in full (or together they used it up): then nothing is sent, and what still rests of them is
   cancelled, so it can't close the user's own position later. A copy whose outcome is still `unknown`
