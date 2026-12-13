@@ -296,7 +296,8 @@ never waits.
   copying trades with was authorised by that same wallet: after a key from another wallet, thin books must be turned
   on again with it.
 - **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
-  planned signs nothing (`Not sent: the key isn't active`).
+  planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
+  may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

@@ -69,9 +69,12 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
   });
 
   await t.test('download: everything about the account in one file; not with an extension token', async () => {
+    // A stopped follow whose thin-book choice (and the wallet that accepted it) is still kept.
+    await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, status, thin_books, thin_books_by) VALUES (gen_random_uuid(), $1, $2, 5, 'stopped', true, $3)`, [acct.id, '0x' + 'cd'.repeat(20), acct.wallet]);
     const r = await call('GET', '/v1/me/export');
     assert.equal(r.status, 200);
     assert.equal(r.body.account.email, 'me@example.com');
+    assert.deepEqual([r.body.polymarket_copy_follows[0].thin_books, r.body.polymarket_copy_follows[0].thin_books_by], [true, acct.wallet]);
     assert.equal(r.body.credit_ledger[0].delta_cents, 500);
     assert.equal(r.body.monitored_wallets[0].label, 'main');
     assert.equal(r.body.alert_channels[0].label, '@me');
@@ -95,6 +98,7 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.equal(after.account.email, null);
     assert.deepEqual([after.monitored_wallets, after.alert_channels, after.extension_links, after.monitor_alerts], [[], [], [], []]);
     assert.ok(after.credit_ledger.length && after.runs.length, 'payment records stay');
+    assert.deepEqual([after.polymarket_copy_follows[0].thin_books, after.polymarket_copy_follows[0].thin_books_by], [false, null], 'the wallet that accepted thin books goes too');
     assert.equal((await call('GET', '/v1/me', null, ext)).status, 401, 'the extension link is gone');
   });
 

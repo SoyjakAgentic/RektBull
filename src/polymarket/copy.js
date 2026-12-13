@@ -386,8 +386,14 @@ async function send(row, built, { exit = false } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
   let answer;
   try {
-    // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing.
-    const { rows: [now] } = await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [row.session_id]);
+    // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing. If it can't be
+    // read, nothing is sent (a stop may have just landed); a sale says so, so the user can sell it themselves.
+    let now;
+    try { ({ rows: [now] } = await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [row.session_id])); } catch (err) {
+      return await finish(row.id, 'failed', { error: exit
+        ? `The trader sold, but RektBull couldn't read your key just before selling (${err.message}): nothing was sold. Sell it on this page if you want to.`
+        : `Not sent: RektBull couldn't read your key just before signing (${err.message}). Nothing was sent.` });
+    }
     const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
