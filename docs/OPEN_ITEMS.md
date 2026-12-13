@@ -12,6 +12,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 5 | The browser signing guard | Code | To build |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
+| 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
 
 ## 1. Key storage for the agent keys
 
@@ -124,3 +125,25 @@ RektBull's systems, on the backend and the frontend, and harden them. Starting p
 
 The result is a written threat review with each attack path, what stops it today, and the fix, turned into PRs and
 items on the owner checklist (item 4).
+
+## 8. Automatic GMX copy trading
+
+**Approved by the owner, 13 December 2026, with a 0.05% UI fee on automatic orders.** Copies a followed GMX trader, or a
+Hyperliquid trader (as Aster does), onto GMX automatically.
+
+- **The permission:** GMX's own subaccounts (`SubaccountRouter`). The user's wallet adds a RektBull key as its
+  subaccount once. GMX's contracts then hold it to: orders whose receiver and cancellation receiver are the user's
+  own wallet; an expiry (at most 30 days); a most number of orders; collateral only up to the USDC the user approved to
+  GMX's Router; execution fees topped up from the user's wrapped ETH, at most a set amount each. Revocable at any time.
+- **Not onchain:** the per-trade size, the 24-hour amount, the leverage cap and the markets, kept by the trade service;
+  the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC they approved.
+- **The fee:** a second UI fee receiver at 0.05% for automatic orders, open and close, at a loss too (GMX's rate is
+  fixed per receiver, so it can't be profit-only); manual orders keep 0.025%. Owner's setup, before it can run:
+  1. Pick a second address the owner controls (another Ledger account is fine; it only sets its rate and claims), with
+     a little ETH on Arbitrum for gas.
+  2. From it, call `setUiFeeFactor(500000000000000000000000000)` (5e26 = 0.05%) on GMX's ExchangeRouter
+     (`0x6776c2b52179bc737193de3bc75262681006aa27`).
+  3. Set its address and rate in the trade service's settings (names come with the PR).
+  4. Claim later from it with `claimUiFees(markets, tokens, receiver)`.
+- **Also:** a new exception in CLAUDE.md, like Aster's; the key stored by envelope encryption (item 1); the same
+  market-risk opt-ins as the other venues.
