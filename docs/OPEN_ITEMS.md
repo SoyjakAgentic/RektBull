@@ -1,0 +1,103 @@
+# Open items before launch
+
+Decisions and work that must be finished before RektBull launches. Each item says what it is, what's recommended,
+who has to act, and its status. When one is done, mark it done here, with the PR or date, rather than deleting it.
+
+| # | Item | Who acts | Status |
+|---|------|----------|--------|
+| 1 | Key storage for the agent keys | Owner decides, then code | Waiting on the owner's choice |
+| 2 | Public contracts repo, main repo private | Owner decides; the split is code, the visibility switch is the owner's | Waiting on the owner's choice |
+| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | To build |
+| 4 | The owner checklist | Owner (settings), written up here | To do |
+| 5 | The browser signing guard | Code | To build |
+| 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
+
+## 1. Key storage for the agent keys
+
+Blocks two pieces of work: the Hyperliquid key audit fixes (HK-2 to HK-11, with free keys) and Aster's per-account
+agent keys.
+
+- **Option A (recommended):** Aster agent keys use envelope encryption under one KMS key (about $0.06 a month), and
+  Hyperliquid stays on one HSM key per grant. Aster's IP lock means a copied Aster key is useless from anywhere but the
+  trade service, so encryption is enough there. A Hyperliquid key has no such lock, and an HSM key never leaves KMS, so
+  a breach of the signing service ends when the attacker is removed.
+- **Option B:** both on envelope encryption. Cheaper, but a breach of the signing service could then take every
+  Hyperliquid key with it. Only with VPC Service Controls around KMS first (item 4).
+
+Either way, CLAUDE.md's key rules ("RektBull's own keys live in Google Cloud KMS"; the Hyperliquid exception's "one KMS
+key per grant, never imported") are rewritten to match, and keys stay free to users.
+
+## 2. Public contracts repo, main repo private
+
+The pages say limits are enforced onchain by audited contracts, so users should be able to read that code. They don't
+need the server code.
+
+- **Recommended:** make this repo private, and publish the contracts (`contracts/`) and the Solana program (`solana/`)
+  in a separate public repo that matches what's verified onchain (Basescan, BscScan, the Solana program's verified
+  build).
+- **Code:** set up the public repo's contents and keep it in step with this one (a PR).
+- **Owner only:** Settings → General → Danger Zone → Change visibility.
+- **Costs of going private:** CodeQL needs GitHub's paid Code Security add-on (about $30 per committer a month) or is
+  dropped (Semgrep and gitleaks keep working); CI minutes are no longer free, and our CI is heavy, so expect extra
+  minutes or trim what runs on every push; Socket's and CodeRabbit's free plans cover public repos only.
+
+## 3. The 0x route fixes (ZX-1, ZX-2, ZX-3)
+
+From the audit of the 0x route in `RektBullDexBudgets` (PR #167). The contract's own 0x code is sound; the gaps are in
+the checks service.
+
+- **ZX-1 (medium, proven on a copy of Base):** the checks service reads only the final recipient and token of a 0x
+  route, so someone with the trade service's key could route about 20% of each trade to themselves and still be
+  approved. Fix: the checks service fetches the 0x quote itself and approves only that one; the price within 1–2% of
+  its own fresh quote, not 20% of DexScreener's; 0x sales only of positions bought through 0x. Correct
+  docs/BUDGET_ORDERS.md, which says this can't happen.
+- **ZX-2 (medium, proven):** "no 0x buy while a listed venue has a pool" checks a fixed list of pool settings, missing
+  some Uniswap v3 and Aerodrome fee tiers on Base and hookless Uniswap v4 pools. Fix: read each venue's pool settings.
+- **ZX-3 (low):** an empty pool opened on a listed venue stops copies of a 0x-only coin. Fix: count only pools with at
+  least the budget's minimum liquidity.
+
+The most any of these can cost a user is still their budget (the contract's limits hold).
+
+## 4. The owner checklist
+
+Settings only the owner can change. Tick each when done.
+
+- [ ] Hardware security keys (2FA) on the owner's Google and GitHub accounts.
+- [ ] No downloadable service-account key files in Google Cloud (an organization policy that forbids them).
+- [ ] Required reviews on `main`.
+- [ ] VPC Service Controls around KMS, so KMS refuses calls from outside RektBull's own network and a stolen token
+      can't be used elsewhere. The biggest single protection, and needed before option B of item 1.
+- [ ] Alerts on any KMS signing or decrypting that doesn't come from the service meant to use that key.
+- [ ] The signing service (docs/DEPLOY.md): the `rektbull-signer` service account and its signing role, its own
+      database user and secret, `SIGNER_CALLERS` (the trade service's account) and `SIGNER_TERMS_CALLERS` (the API's).
+      Until `SIGNER_CALLERS` is set, the signing service refuses every request in production.
+- [ ] The app's database user is not a superuser and has no `CREATEROLE`, so it can't take over the signing service's
+      role.
+- [ ] `ASTER_AGENT_IP_WHITELIST` set to the trade service's outbound addresses (Aster automatic trading stays off until
+      it is).
+- [ ] A small referral payout float, with an alert when it's spent faster than usual.
+
+Code side of the same list:
+
+- [ ] GitHub Actions pinned to exact versions (a PR).
+
+## 5. The browser signing guard
+
+Transactions and typed data the user's wallet signs are prepared by the API and signed as sent (`public/common.js`,
+`public/trade.js`, and the typed data in `cow.js`, `trade.js`, `evm-orders.js`, `governance.js`, `predictions.js`). A
+compromised API could ask users to sign an unlimited approval or a Permit2 permit to an attacker; today only the
+wallet's own prompt stands in the way.
+
+The guard: every signing path in the browser checks the contract against a pinned list, the function, the spender,
+the exact amount, that the recipient is the user, and typed data only for known contracts; it refuses Permit2,
+unlimited approvals and `setApprovalForAll`. The site's files are served from a deployment separate from the API, so a
+takeover of the API can't replace the guard.
+
+## 6. The security thread on PR #182
+
+CodeRabbit's finding on `src/routes/signer.js` (CWE-287): when a request carries both identity headers, Cloud Run
+checks only `X-Serverless-Authorization` and passes `Authorization` on unchecked, which the caller check read.
+
+Fixed in b503315 (on main): the caller's identity comes only from the token Cloud Run checked, and a request with both
+headers is refused (`test/signerRoutes.test.js`). The thread was left open for the owner to read and resolve, as with
+every security finding.
