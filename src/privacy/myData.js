@@ -69,6 +69,15 @@ async function deleteMine(account, { confirm } = {}) {
   if (confirm !== 'DELETE') throw new DataRefused('Type DELETE to confirm.');
   const { rows: active } = await db.query(`SELECT count(*)::int AS n FROM trade_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`, [account.id]);
   if (active[0].n) throw new DataRefused('Stop automatic trading first (on the Trade page, "Stop all automatic trading"), so no permission is left running.', 409);
+  // Automatic trading on perps and predictions: a grant or Session Key still on would keep trading for the account.
+  for (const [sql, where] of [
+    [`SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Hyperliquid (on the Perps page)'],
+    [`SELECT count(*)::int AS n FROM aster_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Aster (on the Aster page)'],
+    [`SELECT count(*)::int AS n FROM polymarket_sessions WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on Polymarket (on the Predictions page)'],
+  ]) {
+    const { rows: [on] } = await db.query(sql, [account.id]);
+    if (on.n) throw new DataRefused(`Stop automatic trading ${where} first, so no permission is left running.`, 409);
+  }
   const { rows: yieldActive } = await db.query(`SELECT count(*)::int AS n FROM yield_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`, [account.id]);
   if (yieldActive[0].n) throw new DataRefused('Stop automatic yield rebalancing first, so no permission is left running.', 409);
   const { rows: solOrders } = await db.query(`SELECT count(*)::int AS n FROM solana_orders WHERE account_id = $1 AND state IN ('open', 'triggered')`, [account.id]);

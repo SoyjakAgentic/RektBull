@@ -95,6 +95,12 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.equal(refused.status, 409);
     assert.match(refused.body.message, /Stop automatic trading first/);
     await db.query(`UPDATE trade_permissions SET status = 'revoked' WHERE account_id = $1`, [acct.id]);
+    // Nor while an Aster grant is on (or a Hyperliquid grant, or a Polymarket Session Key).
+    const { rows: [ag] } = await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
+      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '1 day', 50, 200, 3) RETURNING id`, [acct.id, acct.wallet]);
+    const onAster = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
+    assert.equal(onAster.status, 409); assert.match(onAster.body.message, /Stop automatic trading on Aster/);
+    await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1`, [ag.id]);
     const r = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.deepEqual([r.body.removed.alert_channels, r.body.removed.monitored_wallets, r.body.removed.monitor_alerts, r.body.removed.extension_links, r.body.removed.email], [1, 1, 1, 1, 1]);
