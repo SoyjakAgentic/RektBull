@@ -251,8 +251,7 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   copy's close cancels its exits by the order ids recorded and, for one not
   recorded (placed late, its answer lost), by its client id: while that can't
   be read the close waits (or, once it has filled, the next passes look again
-  and cancel it). An exit recorded
-  before exits carried their kind (a random client id) is taken as placed. A
+  and cancel it). A
   read that fails, or no answer, is tried again on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
@@ -291,7 +290,7 @@ carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
 | Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service and, before every signature, the signing service (`extraAgents`, `userRole`) |
 | A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above, before an order or when an order is read back), or after 24 hours unapproved; a key disabled in KMS ends its grant | The trade service (`retire`), on its next pass, even while automatic trading is off; a disable that fails is retried |
 | Keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
-| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted per key from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged, while a request logged but never signed is no cover for a signature KMS makes later); a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first), as is one an older worker recorded without per-key counts; checks start from yesterday even before any agent key is made (a stray key or an import during setup is found); a day with more than 50,000 log entries, more than the check reads, is reported as unmatched rather than holding up the days after it (its alert says nothing counted showed signing RektBull didn't ask for, and asks the owners to look rather than stop signing), and since its keys' counts are short, the next day is counted afresh, as a first day is (a request logged just before that midnight and signed just after it shows as unmatched, rather than the short count hiding a signature RektBull didn't ask for); each day gets its own alert, and one that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
+| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted per key from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged, while a request logged but never signed is no cover for a signature KMS makes later); a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first); checks start from yesterday even before any agent key is made (a stray key or an import during setup is found); a day with more than 50,000 log entries, more than the check reads, is reported as unmatched rather than holding up the days after it (its alert says nothing counted showed signing RektBull didn't ask for, and asks the owners to look rather than stop signing), and since its keys' counts are short, the next day is counted afresh, as a first day is (a request logged just before that midnight and signed just after it shows as unmatched, rather than the short count hiding a signature RektBull didn't ask for); each day gets its own alert, and one that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
 
 **What it costs.** An active HSM key version costs about $2.50 a month (about
 $1.00 past 2,000 in an account), billed by the hour, and $0.03 per 10,000
@@ -335,10 +334,6 @@ approved it: never withdraw or transfer. To stop all automatic signing at once,
 remove the signing service's role on the `hl-agents` ring; to stop one account,
 disable its key version in KMS (its next order fails, nothing is sent, and the
 grant ends; the order is failed with that reason).
-
-**Grants from before per-grant keys** (approved for the old shared agent,
-`HL_AGENT_ADDRESS`): ended on the trade service's first pass, their queued
-orders cancelled. Users approve their own key on the Perps page.
 
 ## From Telegram
 
@@ -804,7 +799,7 @@ the blocks refuse everyone.
   to the user (who's told) once the position is gone, the price has passed the
   trigger, automatic trading has ended, or 30 minutes have passed; one
   Hyperliquid rejected not counted as placed, none on a position reduced since
-  the open, none for an exit recorded before exits carried their kind; a copy's
+  the open; a copy's
   waiting while its close is under way, and its close cancelling one that
   landed though its answer was lost (found by client id), waiting while that
   can't be read; a copy's close that closes nothing once something else reduced
@@ -833,7 +828,7 @@ the blocks refuse everyone.
   software one refused and disabled; a key bound to one account and one grant;
   nothing signed unless Hyperliquid's `userRole` names the account (and the
   grant kept when it can't be read); keys disabled when their grant ends or
-  after 24 hours unapproved; grants on the old shared agent ended; the overall
+  after 24 hours unapproved; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
   each approval charged $3 of Safety Pro AI credits (the allowance first, then
   a top-up), held before it goes out so an AI run spending meanwhile can't undo

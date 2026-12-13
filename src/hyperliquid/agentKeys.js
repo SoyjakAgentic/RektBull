@@ -213,7 +213,7 @@ async function retire() {
  * is the address the user approved.
  */
 async function signerFor(grant) {
-  if (!grant.agent_key_id) no('This grant was made with RektBull\'s old shared agent. Approve automatic trading again on the Perps page.', 409, 'old_agent');
+  if (!grant.agent_key_id) no('This grant has no agent key of its own. Approve automatic trading again on the Perps page.', 409, 'no_agent_key');
   const { rows: [k] } = await db.query('SELECT * FROM hl_agent_keys WHERE id = $1', [grant.agent_key_id]);
   if (!k || k.status !== 'granted' || k.grant_id !== grant.id || String(k.account_id) !== String(grant.account_id) || k.address !== grant.agent_address || k.disabled_at) {
     no('This grant\'s agent key isn\'t live.', 409, 'agent_key_not_live');

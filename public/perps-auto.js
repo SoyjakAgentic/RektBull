@@ -53,7 +53,7 @@
     return { terms: td.message, chain_id: chainId, signature };
   }
 
-  /* An active grant's terms: none yet (a grant from before terms), not with the signing service, or to change. */
+  /* An active grant's terms: none (never, for a grant made here), not with the signing service, or to change. */
   function showTerms(g) {
     $('auto-terms').hidden = !g;
     if (!g) return;

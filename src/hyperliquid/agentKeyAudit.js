@@ -20,9 +20,8 @@ const keys = require('./agentKeys');
 
 const SOURCE = 'Google Cloud KMS Data Access audit log, compared with RektBull\'s key_signatures';
 const SLACK_MS = 5 * 60 * 1000; // a signature logged just before midnight may be made just after it
-// A day this check has finished: no error, and its per-key counts recorded (a row an older worker wrote, without them,
-// even after migration 080, is checked again).
-const CHECKED = `error IS NULL AND (kms_count = 0 OR kms_by_key <> '{}'::jsonb)`;
+// A day this check has finished: no error (its per-key counts are recorded with it).
+const CHECKED = `error IS NULL`;
 const MAX_PAGES = 50; // 50,000 log entries a day: past that, the day is reported as unmatched (check())
 const DAY_MS = 86400000;
 

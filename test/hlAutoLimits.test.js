@@ -927,7 +927,7 @@ test('missing exits are left to the user, and they\'re told, once automatic trad
   assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 950]], 'recorded: a copy\'s close would cancel it');
 });
 
-test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on a position reduced since; none for exits recorded before they carried their kind', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on a position reduced since', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   // The lost send reached Hyperliquid, which rejected the stop-loss and never saw the take-profit: the take-profit is
   // placed, the stop-loss isn't sent again under its client id, and the user is told.
@@ -954,15 +954,6 @@ test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on 
   assert.equal(u.exits_missing_since, null);
   assert.match(u.error, /its stop-loss and take-profit couldn't be placed: the position was reduced or closed since it opened/);
   s.fills = [];
-
-  // An exit recorded before exits carried their kind (a random client id that can't be read back): taken as placed.
-  await s.db.query('DELETE FROM hl_auto_intents');
-  r = await openWithLostExits(s);
-  await s.db.query(`UPDATE hl_auto_intents SET result = result || '[{"exit": true, "resting": true, "oid": 700}]'::jsonb WHERE id = $1`, [r.id]);
-  n = s.sent.length;
-  await auto.restoreExits();
-  assert.equal(triggersSent(s, n).length, 0, 'nothing sent twice');
-  assert.equal((await row(s, r.id)).exits_missing_since, null);
 });
 
 test('a copy\'s missing exits wait while its close is under way; its close cancels one that landed though its answer was lost', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
