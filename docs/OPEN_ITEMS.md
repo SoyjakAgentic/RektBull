@@ -176,6 +176,14 @@ account the copy was opened in. What's left predates it:
   what the copy filled; reduce-only, so never opening one). The fix: at the trader's exit, read the account's trades since
   the copy opened (Aster's and Hyperliquid's own fills) and count a close the copy didn't make as closing the copy first.
 
+- When a copy's close is refused because the copy was opened in another wallet's Aster account (PR #185), the copy is
+  already marked closed in the copy ledger (it's marked when the close is queued), so it isn't tried again: the user is
+  told, on the order, to close it in that account. The wallet-change fix below makes this unreachable.
+- The last read of the follow and the grant is taken just before an automatic opening is signed (Aster, Polymarket;
+  CodeRabbit on PR #185). A stop that lands in the few milliseconds between that read and the order reaching the venue
+  doesn't stop that one order. Closing it fully needs the stop and the send to share a lock held across the venue's
+  call; the stop's own close then follows the order as usual.
+
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
