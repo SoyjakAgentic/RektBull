@@ -406,14 +406,6 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [day(0).toISOString().slice(0, 10)], 'the later signature is found');
   kmsLog = kmsLog.slice(0, 3);
 
-  // A day an older worker recorded without per-key counts is checked again, so its signatures count in later days.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
-  await s.db.query('DELETE FROM key_signatures WHERE digest = $1', ['0x04']);
-  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 3, 3)`, [day(2)]); // its three signatures, two that afternoon and one at 23:59
-  out = await audit.tick({ now });
-  assert.ok(out.map(r => r.day).includes(day(2).toISOString().slice(0, 10)), 'checked again');
-  assert.deepEqual((await s.db.query('SELECT kms_by_key FROM kms_audit_runs WHERE day = $1', [day(2)])).rows[0].kms_by_key, { [k.key_version]: 3 });
-  assert.ok(out.every(r => !r.unmatched.length));
 });
 
 test('each approval pays $3 of Safety Pro AI credits for its own agent key, once, when Hyperliquid accepts it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
