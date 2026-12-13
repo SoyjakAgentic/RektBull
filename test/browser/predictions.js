@@ -211,17 +211,16 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#cp-trader', { hasText: 'Whale' }).waitFor();
     assert.equal(await page.inputValue('#cp-leader'), LEADER);
     assert.equal(await page.isDisabled('#cp-auto'), true, 'automatic copies need the automatic-trading key');
+    // Thin books: a market risk for automatic copies, opted into per trader, with its notice, asked once more.
+    assert.match(await page.textContent('#cp-thin-notice'), /a trader can set that price themselves/);
+    await page.check('#cp-thin');
+    let asked = '';
+    page.once('dialog', d => { asked = d.message(); d.accept(); });
     await page.click('#cp-follow');
     await page.locator('#copy-msg', { hasText: 'Following' }).waitFor();
     await page.locator('#copy-follows', { hasText: 'Whale' }).waitFor();
-    // Thin books: a market risk for automatic copies, opted into per trader, with its notice, asked once more.
-    assert.match(await page.textContent('#cp-thin-notice'), /a trader can set that price themselves/);
-    await page.locator('#copy-follows input[id^="cp-thin-"]').check();
-    let asked = '';
-    page.once('dialog', d => { asked = d.message(); d.accept(); });
-    await page.locator('#copy-follows button', { hasText: 'Save' }).click();
-    await page.locator('#copy-follows', { hasText: 'also in thin books' }).waitFor();
     assert.match(asked, /also where the book is thin/);
+    assert.match(await page.textContent('#copy-follows'), /also in thin books/);
     leaderTrades = [{ transaction_hash: '0x' + 'cd'.repeat(32), side: 'BUY', size: 1000, price: 0.02, timestamp: Math.floor(Date.now() / 1000) + 1, token_id: asset0, slug: m.slug, outcome: outcome0, title: m.question }];
     assert.equal(await require('../../src/polymarket/copy').watch(LEADER), 1);
     await page.reload();
