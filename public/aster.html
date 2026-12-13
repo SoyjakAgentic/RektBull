@@ -97,13 +97,14 @@
           <label>Leverage cap<input id="a-lev" type="number" min="1" step="1" value="3"></label>
           <label>Markets (optional)<input id="a-markets" placeholder="BTCUSDT, ETHUSDT (empty: any deep market)"></label>
         </div>
-        <fieldset class="optins">
-          <legend>Market risks you can choose to take</legend>
-          <p class="small">Off unless you tick them. Each is a higher-risk kind of market automatic trading otherwise stays out of, copy trading included. Some of RektBull's protections never switch off: no transfers or withdrawals, every order within the price band of the mark, the mark and the index agreeing, isolated margin, and only markets Aster lists.</p>
-          <div id="a-optins"></div>
-        </fieldset>
-        <div class="row"><button id="a-grant" class="primary">Approve RektBull's key with these limits</button></div>
       </div>
+      <fieldset class="optins" id="a-optins-wrap">
+        <legend>Market risks you can choose to take</legend>
+        <p class="small">Off unless you tick them. Each is a higher-risk kind of market automatic trading otherwise stays out of, copy trading included. Some of RektBull's protections never switch off: no transfers or withdrawals, every order RektBull sends within the price band of the mark and only while the mark and the index agree (a triggered stop-loss or take-profit fills at market), isolated margin, and only markets Aster lists.</p>
+        <div id="a-optins"></div>
+        <div class="row"><button id="a-risks-save" type="button" hidden>Save these market risks</button></div>
+      </fieldset>
+      <div class="row" id="a-grant-row"><button id="a-grant" class="primary">Approve RektBull's key with these limits</button></div>
       <p id="a-status" class="msg"></p>
       <div class="row"><button id="a-fee" hidden>Approve RektBull's fees on the trades it decides</button><button id="a-revoke" hidden>Stop automatic trading</button></div>
       <div class="tablewrap"><table class="rank"><thead><tr><th>When</th><th>Market</th><th>Side</th><th class="num">Size</th><th>Status</th></tr></thead><tbody id="a-intents"></tbody></table></div>

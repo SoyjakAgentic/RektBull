@@ -100,8 +100,8 @@
   margin in their Aster account. Every automatic order is a limit order, immediate-or-cancel within
   `ASTER_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, only in markets Aster lists, and passes the relay's rules
   (`relay.check`, `{ auto: true }`): no transfer or withdrawal is ever signed. Thin markets (24-hour volume under
-  `ASTER_AUTO_MIN_DAY_VOLUME_USD`) only for users who opt in when they approve the key, after the page shows the risk
-  notice (`optIns()` in `src/aster/auto.js`, docs/ASTER.md). Copy trading onto Aster
+  `ASTER_AUTO_MIN_DAY_VOLUME_USD`) only for users who opt in (when they approve the key, or later), after the page shows the
+  risk notice (`optIns()` in `src/aster/auto.js`, docs/ASTER.md). Copy trading onto Aster
   (`src/aster/auto.js` with `src/aster/copy.js`) copies Hyperliquid traders (Aster doesn't publish other traders'
   activity), with the same approval and limits.
   **Referral payouts, approved by the owner (1 December 2026)** (docs/REFERRALS.md). RektBull's payout wallets are KMS

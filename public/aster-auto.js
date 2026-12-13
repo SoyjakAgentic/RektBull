@@ -42,8 +42,12 @@
     ].map(([k, v]) => el('li', {}, el('strong', {}, `${k}: `), v)));
     $('auto-off').hidden = o.enabled; $('auto-off').textContent = o.why_off || '';
     const g = o.grant?.status === 'active' ? o.grant : null;
-    $('auto-setup').hidden = !o.enabled || !!g;
+    $('auto-setup').hidden = $('a-grant-row').hidden = !o.enabled || !!g;
     renderOptIns();
+    // While the key is on, its market risks can be changed without approving it again (copy trading carries on).
+    $('a-optins-wrap').hidden = !o.enabled && !g;
+    $('a-risks-save').hidden = !g;
+    if (g) for (const k of Object.keys(o.opt_ins || {})) { const box = $(`a-opt-${k}`); if (box) box.checked = (g.opt_ins || []).includes(k); }
     $('a-revoke').hidden = !g;
     const needFee = g && o.fee && !o.fee_approval?.decided_approved;
     $('a-fee').hidden = !needFee;
@@ -71,6 +75,18 @@
       const signed = await signed_('ApproveAgent', params);
       await api('POST', '/v1/aster/auto/grant', { limits, signed });
       say('a-msg', 'Automatic trading is on.', 'ok');
+      await load();
+    } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
+  }
+  async function saveRisks() {
+    const btn = $('a-risks-save'); btn.disabled = true;
+    try {
+      const had = s.ov.grant?.opt_ins || [];
+      const on = chosenOptIns();
+      const added = on.filter(k => !had.includes(k));
+      if (!confirmRisks(added)) return;
+      await api('POST', '/v1/aster/auto/opt-ins', { opt_ins: on, ...(added.length ? { accept_risks: true } : {}) });
+      say('a-msg', on.length ? `Saved: automatic trading may now open in ${on.map(k => s.ov.opt_ins[k].label.toLowerCase()).join(', ')}.` : 'Saved: automatic trading takes no market risks you can opt into.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }
@@ -143,6 +159,7 @@
   $('a-grant').addEventListener('click', grant);
   $('a-fee').addEventListener('click', approveFee);
   $('a-revoke').addEventListener('click', revoke);
+  $('a-risks-save').addEventListener('click', saveRisks);
   $('c-go').addEventListener('click', follow);
   RB.state.asterAuto = { load };
 })();

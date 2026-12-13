@@ -113,9 +113,13 @@ their limits.
   key: the page shows its risk notice (a few trades can move the price; partial fills; an exit or stop-loss far past
   its price, or not at all) and asks once more, and the grant is refused without `accept_risks: true`. It's stored on
   the grant (`aster_auto_grants.opt_ins`), applies to copy trading too, and is checked when an order is queued and
-  again just before it's signed. To change it the user approves the key again. Never waived, opted in or not: only
-  markets Aster lists, the price band of the mark, the mark and index agreeing, isolated margin, the leverage caps, the
-  user's limits and region, and the relay's rules (no transfer or withdrawal).
+  again, against the grant as it is then, just before the order is sent. While the key is on, the user changes it
+  without approving the key again (`POST /v1/aster/auto/opt-ins`, so copy trading and its queued exits carry on):
+  turning a risk on needs `accept_risks: true`, checked against the grant as it's written; turning one off is never
+  refused. Never waived, opted in or not: only markets Aster lists, the price band of the mark, the mark and index
+  agreeing, isolated margin, the leverage caps, the user's limits and region, and the relay's rules (no transfer or
+  withdrawal). The price band and the mark and index check apply to the orders RektBull sends: a stop-loss or
+  take-profit, once triggered, is filled by Aster at market, and the notice says so.
 - **What filled is read from Aster's final answer.** Aster answers a new order with `ACK` (the order as accepted,
   before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
   intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by

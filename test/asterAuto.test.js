@@ -48,6 +48,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   const positions = {};
   let index = { BTCUSDT: 65000, ETHUSDT: 3000 };
   let pnl = '5';
+  let onPositions = null; // runs once, as the worker reads a THINUSDT position (just before it sends)
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -61,6 +62,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     const p = form(query || body);
     sent.push({ method, path, p, signed: query || body });
     if (path === '/fapi/v3/builder') return ok(builders);
+    if (path === '/fapi/v3/positionRisk' && onPositions && p.symbol === 'THINUSDT') { const f = onPositions; onPositions = null; await f(); }
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), symbol: p.symbol, status: 'CANCELED' });
@@ -254,4 +256,21 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await db.query(`UPDATE aster_auto_grants SET opt_ins = '{}' WHERE status = 'active'`);
   await tick();
   assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
+
+  // Changed while the key is on, without approving it again: turning one on needs the notice accepted; off never waits.
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'] })).body.error, 'not_accepted');
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['nope'], accept_risks: true })).status, 400);
+  const on = await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'], accept_risks: true });
+  assert.deepEqual([on.status, on.body.grant.opt_ins, on.body.grant.id], [200, ['thin'], g2.body.id], 'the same grant');
+  assert.deepEqual((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'] })).body.grant.opt_ins, ['thin'], 'keeping one on asks nothing more');
+  // Turned off after the worker read the grant, before it sent: the grant as it is then holds, and nothing is sent.
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+  const ordersBefore = lastOrders(1000).length;
+  onPositions = async () => assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: [] })).status, 200);
+  await tick();
+  assert.equal(onPositions, null, 'the opt-out landed mid-send');
+  assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
+  assert.equal(lastOrders(1000).length, ordersBefore, 'nothing was sent');
+  await call('POST', '/v1/aster/auto/revoke', {});
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: [] })).body.error, 'no_grant');
 });

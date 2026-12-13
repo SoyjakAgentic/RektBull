@@ -282,8 +282,10 @@ never waits.
   `polymarket_copy_follows`; `optIns()` in `src/polymarket/copy.js`): the page shows its risk notice (the trader can
   set the price their copiers pay, or get, in a thin book) and asks once more, and turning it on is refused without
   `accept_risks: true`. It waives only the spread and liquidity checks. Never waived: a book with no bid or no ask, the
-  trader's price plus (or, on a sale, minus) the user's limit, the slippage cap, the per-order and 24-hour limits, the
-  stop date and the region.
+  trader's price plus (or, on a sale, minus) the user's limit, the slippage cap, the stop date, and on a buy the
+  per-order and 24-hour limits and the region (a sale, an exit, is never stopped by the region, as above). The choice is
+  read again just before each copy, so turning it off holds for the next copy, and turning it on is accepted against
+  the follow as it's saved.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

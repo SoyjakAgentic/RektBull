@@ -272,8 +272,15 @@ async function update(account, id, body = {}, { before } = {}) {
   const { rows: [r] } = await db.query(
     `UPDATE polymarket_copy_follows SET label = $2, automatic = $3, alerts = $4, order_usd = $5, max_over_cents = $6, follow_sells = $7, min_hours_left = $8, min_leader_usd = $9,
        thin_books = $10
-     WHERE id = $1 RETURNING *`,
-    [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books]);
+     WHERE id = $1 AND status = 'active' AND (NOT $10 OR thin_books OR $11) RETURNING *`,
+    [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, body.accept_risks === true]);
+  // Thin books are accepted against the row as it's written: a save that read them on, after another turned them off,
+  // doesn't turn them back on without the notice accepted again.
+  if (!r) {
+    const now = await load(account, id);
+    if (now.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+    no('Read the thin-books risk notice and accept it (accept_risks: true) to copy this trader where the book is thin.', 400, 'not_accepted');
+  }
   return { follow: presentFollow(r) };
 }
 
@@ -383,6 +390,15 @@ function thinBook(book, market, f) {
   return null;
 }
 
+/**
+ * The follow's thin-books choice as it is now, not as the batch read it: an opt-out saved since holds for the next copy.
+ * A follow that's gone or stopped counts as not opted in.
+ */
+async function thinBooksNow(f) {
+  const { rows: [r] } = await db.query(`SELECT thin_books FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [f.id]);
+  return { ...f, thin_books: r?.thin_books === true };
+}
+
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
 async function copyBuy(f, sess, sig) {
   if (Number(sig.usd) < Number(f.min_leader_usd)) return null; // smaller than the user's minimum: not a signal for them
@@ -404,7 +420,7 @@ async function copyBuy(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
     if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
-    const thin = thinBook(book, market, f);
+    const thin = thinBook(book, market, await thinBooksNow(f));
     if (thin) return finish(row.id, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
     const b = builders.ai(); // copies are trades RektBull places: the AI builder code
     const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
@@ -472,7 +488,7 @@ async function copySell(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
-    const thin = thinBook(book, market, f);
+    const thin = thinBook(book, market, await thinBooksNow(f));
     if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
     const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {

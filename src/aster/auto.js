@@ -136,7 +136,7 @@ function optIns() {
   return {
     thin: {
       label: 'Thin markets',
-      notice: `Markets that trade less than $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')} in 24 hours. Few orders rest near the price, so a few trades can move it a long way: an order may fill only in part, an exit may cost much more than you expect or not fill at all, and a stop-loss can fill far past its price. Every order still fills only within ${env.asterAutoPriceBandBps / 100}% of Aster's mark price, and only while the mark and the index agree.`,
+      notice: `Markets that trade less than $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')} in 24 hours. Few orders rest near the price, so a few trades can move it a long way: an order may fill only in part, an exit may cost much more than you expect or not fill at all, and a stop-loss can fill far past its price. Every order RektBull sends is still immediate-or-cancel within ${env.asterAutoPriceBandBps / 100}% of Aster's mark price, sent only while the mark and the index agree. A stop-loss or take-profit is different: once its trigger price is reached, Aster fills it at market, with no price band and no check of the mark and the index.`,
     },
   };
 }
@@ -220,6 +220,23 @@ async function revoke(account, body = {}) {
     onAster = 'RektBull\'s key is removed from your Aster account.';
   }
   return { revoked: rows.length > 0, grant: presentGrant(rows[0]) || null, on_aster: onAster };
+}
+
+/**
+ * Changes the market risks of the grant that's on, without approving the key again (so copy trading and its queued
+ * exits carry on). Turning a risk on needs its notice accepted (`accept_risks: true`), checked against the grant as
+ * it's written; turning one off is never refused.
+ */
+async function setOptIns(account, body = {}) {
+  const known = Object.keys(optIns());
+  if (!Array.isArray(body.opt_ins) || !body.opt_ins.every(k => known.includes(k))) no(`opt_ins must be a list of the market risks you accept: ${known.join(', ')} (or empty).`, 400, 'bad_request');
+  const want = [...new Set(body.opt_ins)];
+  const { rows: [g] } = await db.query(
+    `UPDATE aster_auto_grants SET opt_ins = $2 WHERE account_id = $1 AND status = 'active' AND valid_until > now() AND ($3 OR opt_ins @> $2) RETURNING *`,
+    [account.id, want, body.accept_risks === true]);
+  if (g) return { grant: presentGrant(g) };
+  if (!(await activeGrant(account.id))) no('Automatic trading isn\'t on.', 409, 'no_grant');
+  no('Read the risk notice of each market risk you turn on, and accept them (accept_risks: true).', 400, 'not_accepted');
 }
 
 /* ── queueing an order ── */
@@ -612,6 +629,11 @@ async function execute(row) {
       }
       const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
+      // The grant as it is now, not as it was read above: a revoke, a replacement or a market risk turned off since holds.
+      const { rows: [now] } = await db.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1`, [g.id]);
+      if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
+      const still = marketRefusal(m, now.opt_ins || []);
+      if (still) return fail(intent, `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${still}). Nothing was sent.`);
       // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
       inFlight = true;
       const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
@@ -708,5 +730,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
-  positionOf, approvedRate, market, marketRefusal, optIns, reconcile, setSignerForTests,
+  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, reconcile, setSignerForTests,
 };

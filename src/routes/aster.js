@@ -84,6 +84,8 @@ router.post('/v1/aster/auto/grant', requireEvmWallet, refusal(async (req, res) =
 }));
 /** Stopping is never blocked. With { signed } (the wallet's removal of RektBull's key), Aster removes it too. */
 router.post('/v1/aster/auto/revoke', requireEvmWallet, refusal(async (req, res) => res.json(await auto.revoke(req.account, req.body || {}))));
+/** { opt_ins, accept_risks }: the market risks of the grant that's on; turning one off is never refused. */
+router.post('/v1/aster/auto/opt-ins', requireEvmWallet, refusal(async (req, res) => res.json(await auto.setOptIns(req.account, req.body || {}))));
 
 /** An automatic order the user queues: opens are held to the region and the switch; closes never are. */
 router.post('/v1/aster/auto/orders', requireEvmWallet, refusal(async (req, res) => {

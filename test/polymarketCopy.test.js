@@ -266,7 +266,27 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await copy.watch(LEADER);
     o = await latest();
     assert.equal(o.status, 'refused'); assert.match(o.error, /no bid or no ask/);
-    book.best_bid = bid; liquidity = 20000;
+    book.best_bid = bid;
+    // Turned off after the batch read the follow: the copy reads it again just before the check, and is refused.
+    const ctx = desk.context;
+    desk.context = async (...a) => { desk.context = ctx; await db.query('UPDATE polymarket_copy_follows SET thin_books = false WHERE id = $1', [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused', 'the opt-out holds mid-batch'); assert.match(o.error, /liquidity \(\$800\) is under/);
+    // A save that read it on, written after another save turned it off, doesn't turn it back on without the notice.
+    await db.query('UPDATE polymarket_copy_follows SET thin_books = true WHERE id = $1', [follow.id]);
+    const q = db.query;
+    db.query = async (sql, params) => {
+      const r = await q.call(db, sql, params);
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND account_id/.test(sql)) { db.query = q; await q.call(db, 'UPDATE polymarket_copy_follows SET thin_books = false WHERE id = $1', [follow.id]); }
+      return r;
+    };
+    try {
+      await assert.rejects(copy.update(acct, follow.id, { label: 'stale save' }), e => e.code === 'not_accepted');
+    } finally { db.query = q; }
+    assert.equal((await db.query('SELECT thin_books FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].thin_books, false, 'still off');
+    liquidity = 20000;
     assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
