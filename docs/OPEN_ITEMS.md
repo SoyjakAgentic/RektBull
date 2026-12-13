@@ -154,8 +154,8 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
 Found in CodeRabbit's review of PR #185. An account can unlink its EVM wallet and link another while an automatic-trading
 permission the first wallet signed is still on (an Aster grant, a Polymarket Session Key on the first wallet's Deposit
 Wallet). PR #185 closed the parts the opt-ins touched: an Aster opening is queued only for the wallet that approved the
-key, a market risk is turned on only in a session that wallet signed in to, and a copy's close is sent only in the Aster
-account the copy was opened in. What's left predates it:
+key, a market risk is turned on only in a session that wallet signed in to (on Polymarket, the wallet that authorised
+the Session Key), and a copy's close is sent only in the Aster account the copy was opened in. What's left predates it:
 
 - Hyperliquid's copy close (`copiedSize` in `src/hyperliquid/auto.js`) doesn't yet check, as Aster's now does, that the
   copy was opened under a grant for the same wallet: after a replacement grant for another wallet it could be sized from,

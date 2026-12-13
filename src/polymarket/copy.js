@@ -241,6 +241,7 @@ async function follow(account, body = {}, { before } = {}) {
   if (!watched.some(w => w.leader === leader) && watched.length >= env.polymarketCopyMaxLeaders) {
     no(`RektBull is reading as many traders as it can for now (${env.polymarketCopyMaxLeaders}). Follow one that others already follow, or try again later.`, 503, 'copy_full');
   }
+  if (s.thin_books) await thinSigner(account);
   if (before) await before(s);
   const f = await db.tx(async c => {
     // From now on: what the trader did before isn't copied.
@@ -264,10 +265,29 @@ async function load(account, id) {
 const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
 const SAVED = ['label', 'alerts', ...COPY_SETTINGS];
 
+/**
+ * Thin books are turned on only by the wallet that authorised the account's Session Key, signed in now (`sw`): never
+ * for an older wallet's key after the account links another wallet. No active key: nothing to widen.
+ */
+async function thinSigner(account) {
+  const { rows: [sess] } = await db.query(`SELECT signer FROM polymarket_sessions WHERE account_id = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`, [account.id]);
+  if (sess && String(sess.signer).toLowerCase() !== String(account.sw || '').toLowerCase()) {
+    no(`Your automatic-trading key was authorised by ${sess.signer}: sign in with that wallet to copy in thin books, or authorise the key again with this one.`, 403, 'other_wallet');
+  }
+}
+
 async function update(account, id, body = {}, { before } = {}) {
   const f = await load(account, id);
   if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+  // The follow as the page showed it (`seen`, optional): a save from a page showing older settings than these is refused,
+  // so it can't put them back (and turn thin books on with them).
+  if (body.seen !== undefined) {
+    if (!body.seen || typeof body.seen !== 'object' || Array.isArray(body.seen)) no('seen must be the follow\'s settings as the page showed them.', 400, 'bad_request');
+    const shown = presentFollow(f);
+    if (SAVED.some(k => k in body.seen && String(body.seen[k] ?? null) !== String(shown[k] ?? null))) no('This follow was changed elsewhere since this page showed it: reload it and save again. Nothing was saved.', 409, 'changed');
+  }
   const s = checkSettings(body, presentFollow(f));
+  if (s.thin_books && !f.thin_books) await thinSigner(account);
   if (s.automatic && !f.automatic) {
     await canAuto(account.id);
     if (before) await before(s);
@@ -581,9 +601,11 @@ async function watch(leader) {
       for (const first of follows) {
         if (Math.floor(new Date(first.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
         // Each signal with the follow as it is now: a stop or a change saved during the pass applies to the next signal.
-        const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]);
-        if (!f) continue;
-        await onSignal(f, sig).catch(err => logger.error('Polymarket copy failed', { follow: f.id, signal: sig.id, error: err.message }));
+        // A failed read fails this follow's copy of this signal only, as a failed copy does, never the rest of the pass.
+        await (async () => {
+          const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]);
+          if (f) await onSignal(f, sig);
+        })().catch(err => logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message }));
       }
     }
     logger.info('Polymarket trader read', { leader, trades: fresh.length, follows: follows.length });

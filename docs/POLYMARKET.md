@@ -289,7 +289,10 @@ never waits.
 - **Each trade is copied with the follow as it is then**: a pass that reads several of the trader's trades reads the
   follow again before each, so a stop or a change saved during the pass holds from the next trade. A save is written
   only over the settings it read (one it leaves out is kept as read): if another save changed the follow since, it's
-  refused (`changed`) and nothing of it is written.
+  refused (`changed`) and nothing of it is written. The page also sends the follow as it showed it (`seen`), so a page
+  older than another save is refused too, and can't put older settings back. Thin books are turned on only in a
+  session the wallet that authorised the Session Key signed in to (`other_wallet` otherwise); turning them off is
+  never refused.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

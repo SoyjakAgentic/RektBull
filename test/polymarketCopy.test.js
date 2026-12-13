@@ -90,6 +90,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
 
   const owner = ethers.Wallet.createRandom();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING *', [owner.address.toLowerCase()]);
+  acct.sw = acct.wallet; // signed in with the wallet that authorises the Session Key
   const WALLET = require('../src/polymarket/wallets').depositWalletAddress(owner.address);
   const later = new Date(Date.now() + 30 * 86400000);
   const newSession = async (over = {}) => (await db.query(
@@ -319,6 +320,21 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     desk.context = ctx;
     assert.equal(await ordersNow(), before2 + 1, 'the first trade only: the stop holds for the second');
     await db.query(`UPDATE polymarket_copy_follows SET status = 'active' WHERE id = $1`, [follow.id]);
+    // A failed read of the follow fails that trade's copy only, never the rest of the pass.
+    const before3 = await ordersNow();
+    const q3 = db.query;
+    db.query = async (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q3; throw new Error('read failed'); } return q3.call(db, sql, ...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), trade('BUY', 100, 0.5, 1), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q3; }
+    assert.equal(await ordersNow(), before3 + 1, 'the other trade is still copied');
+    // A page showing older settings than the follow has now can't save over them (or turn thin books on with them).
+    const shown = (await copy.update(acct, follow.id, {})).follow;
+    await assert.rejects(copy.update(acct, follow.id, { thin_books: true, accept_risks: true, max_over_cents: shown.max_over_cents + 1, seen: { ...shown, max_over_cents: shown.max_over_cents + 1 } }), e => e.code === 'changed');
+    assert.equal((await copy.update(acct, follow.id, {})).follow.thin_books, false);
+    // Thin books only from the wallet that authorised the Session Key, signed in now; turning them off, from any.
+    await assert.rejects(copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: true, accept_risks: true, seen: shown }), e => e.code === 'other_wallet');
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true, seen: shown })).follow.thin_books, true);
+    assert.equal((await copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: false })).follow.thin_books, false);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });

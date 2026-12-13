@@ -157,6 +157,8 @@
       await api('PUT', `/v1/polymarket/copy/follows/${f.id}`, {
         order_usd: Number(v('usd').value), max_over_cents: Number(v('over').value), automatic: v('auto').checked, follow_sells: v('sells').checked, alerts: v('alerts').checked,
         thin_books: v('thin').checked, ...(thinOn ? { accept_risks: true } : {}),
+        // the follow as this page shows it: a save from a page older than another save is refused, not written over it
+        seen: { order_usd: f.order_usd, max_over_cents: f.max_over_cents, automatic: f.automatic, follow_sells: f.follow_sells, alerts: f.alerts, thin_books: f.thin_books },
       });
       msg('Saved.', 'ok');
       await load();
