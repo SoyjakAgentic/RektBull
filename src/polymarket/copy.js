@@ -281,6 +281,10 @@ async function thinSigner(account) {
   }
 }
 
+/** Whether settings `s` would copy more than the follow `f` does now. */
+const widens = (s, f) => (s.automatic && !f.automatic) || (s.follow_sells && !f.follow_sells) || Number(s.order_usd) > Number(f.order_usd)
+  || Number(s.max_over_cents) > Number(f.max_over_cents) || Number(s.min_hours_left) < Number(f.min_hours_left) || Number(s.min_leader_usd) < Number(f.min_leader_usd);
+
 async function update(account, id, body = {}, { before } = {}) {
   const f = await load(account, id);
   if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
@@ -293,6 +297,12 @@ async function update(account, id, body = {}, { before } = {}) {
   }
   const s = checkSettings(body, presentFollow(f));
   if (s.thin_books && !f.thin_books) await thinSigner(account);
+  // Thin books stay on: copying more under them (automatic turned on, a larger order or price limit, a shorter time left
+  // or a smaller trade from the trader, sales followed) is the choice of the wallet that accepted them, never another
+  // wallet signed in to the account. Narrowing, and turning thin books off, are anyone's.
+  if (s.thin_books && f.thin_books && widens(s, f) && String(account.sw || '').toLowerCase() !== f.thin_books_by) {
+    no(`Thin books were turned on by ${f.thin_books_by}: copy more under them only from that wallet, or turn thin books off (or on again from this wallet). Nothing was saved.`, 403, 'other_wallet');
+  }
   if (s.automatic && !f.automatic) {
     await canAuto(account.id);
     if (before) await before(s);
@@ -302,17 +312,17 @@ async function update(account, id, body = {}, { before } = {}) {
        thin_books = $10, thin_books_by = CASE WHEN NOT $10 THEN NULL WHEN thin_books THEN thin_books_by ELSE $21 END
      WHERE id = $1 AND status = 'active' AND (NOT $10 OR thin_books OR $11)
        AND label IS NOT DISTINCT FROM $12 AND automatic = $13 AND alerts = $14 AND order_usd = $15 AND max_over_cents = $16
-       AND follow_sells = $17 AND min_hours_left = $18 AND min_leader_usd = $19 AND thin_books = $20 RETURNING *`,
+       AND follow_sells = $17 AND min_hours_left = $18 AND min_leader_usd = $19 AND thin_books = $20 AND thin_books_by IS NOT DISTINCT FROM $22 RETURNING *`,
     [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, body.accept_risks === true,
       f.label, f.automatic, f.alerts, f.order_usd, f.max_over_cents, f.follow_sells, f.min_hours_left, f.min_leader_usd, f.thin_books,
-      s.thin_books && !f.thin_books ? acceptedBy(account) : null]);
+      s.thin_books && !f.thin_books ? acceptedBy(account) : null, f.thin_books_by]);
   // Written only over the settings this save read (a setting it left out is kept as read, so it must still be that),
   // and thin books accepted against the row as it's written: a save that read them on, after another turned them off,
   // doesn't turn them back on without the notice accepted again.
   if (!r) {
     const now = await load(account, id);
     if (now.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
-    if (SAVED.some(k => String(now[k]) !== String(f[k]))) no('This follow was changed elsewhere since it was read: reload it and save again. Nothing was saved.', 409, 'changed');
+    if ([...SAVED, 'thin_books_by'].some(k => String(now[k]) !== String(f[k]))) no('This follow was changed elsewhere since it was read: reload it and save again. Nothing was saved.', 409, 'changed');
     no('Read the thin-books risk notice and accept it (accept_risks: true) to copy this trader where the book is thin.', 400, 'not_accepted');
   }
   return { follow: presentFollow(r) };
@@ -548,7 +558,10 @@ async function copySell(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
-    const thin = await thinRefusal(book, market, f, sess);
+    let thin;
+    try { thin = await thinRefusal(book, market, f, sess); } catch (err) {
+      return finish(row.id, 'failed', { error: `The trader sold, but your thin-books choice couldn't be read (${err.message}) and the book is thin: nothing was sold. Sell it on this page if you want out.` });
+    }
     if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
     const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {

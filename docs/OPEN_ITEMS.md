@@ -190,6 +190,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
   re-read before `sendAsSession`.
 
+- A copied Polymarket sale that fails on a read (the positions, the key, the thin-books choice) isn't tried again: it
+  sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next
+  pass, for as long as the trader's sale is recent, with the same checks.
+
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.

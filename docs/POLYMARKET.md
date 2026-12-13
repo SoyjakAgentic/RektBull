@@ -294,7 +294,10 @@ never waits.
   session the wallet that authorised the Session Key signed in to (`other_wallet` otherwise); turning them off is
   never refused. The choice is kept as that wallet's (`thin_books_by`), and the waiver holds only while the key
   copying trades with was authorised by that same wallet: after a key from another wallet, thin books must be turned
-  on again with it.
+  on again with it. While they stay on, only that wallet can make the follow copy more (automatic turned on, a larger
+  order or price limit, a shorter time left or a smaller trade from the trader, sales followed; `other_wallet`
+  otherwise); copying less, and turning thin books off, are open to any wallet signed in to the account. A copied sale
+  into a thin book whose thin-books choice can't be read sells nothing and says so, so the user can sell it themselves.
 - **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
   planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
   may have just landed): a copied sale says so, and that the user can sell it on the page themselves.

@@ -334,7 +334,17 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     // Thin books only from the wallet that authorised the Session Key, signed in now; turning them off, from any.
     await assert.rejects(copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: true, accept_risks: true, seen: shown }), e => e.code === 'other_wallet');
     assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true, seen: shown })).follow.thin_books, true);
-    assert.equal((await copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: false })).follow.thin_books, false);
+    // Another wallet signed in to the account can't copy more under them (a larger order, sales followed, a wider price
+    // limit), but can copy less, and turn them off.
+    const other = { ...acct, sw: '0x00000000000000000000000000000000000000aa' };
+    const was = (await db.query('SELECT order_usd, follow_sells, max_over_cents FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0];
+    for (const wider of [{ order_usd: Number(was.order_usd) + 1 }, { max_over_cents: Number(was.max_over_cents) + 1 }]) {
+      await assert.rejects(copy.update(other, follow.id, wider), e => e.code === 'other_wallet' && /turned on by 0x[0-9a-f]{40}/.test(e.message), JSON.stringify(wider));
+    }
+    await assert.rejects(copy.update({ ...acct, sw: undefined }, follow.id, { order_usd: Number(was.order_usd) + 1 }), e => e.code === 'other_wallet');
+    assert.equal(Number((await copy.update(other, follow.id, { order_usd: Number(was.order_usd) - 1 })).follow.order_usd), Number(was.order_usd) - 1);
+    assert.equal(Number((await copy.update(acct, follow.id, { order_usd: Number(was.order_usd) })).follow.order_usd), Number(was.order_usd), 'the accepting wallet can');
+    assert.equal((await copy.update(other, follow.id, { thin_books: false })).follow.thin_books, false);
     // The waiver is the choice of the wallet whose key copies: one accepted by another wallet (say, before that key was
     // authorised) doesn't apply to it.
     await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // room in the day's limit
@@ -418,6 +428,20 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
+    // The book is thin and the thin-books choice can't be read: nothing is sold, and the user is told to sell it.
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books = true, thin_books_by = $2 WHERE id = $1`, [follow.id, acct.wallet]);
+    liquidity = 800;
+    db.query = function (sql, ...a) {
+      if (String(sql).startsWith('SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
+      return q0.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    assert.equal(sent.length, before, 'nothing signed or sent');
+    const { rows: [thinUnread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold\. Sell it on this page/);
+    liquidity = 20000;
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books = false, thin_books_by = NULL WHERE id = $1`, [follow.id]);
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
     await copy.watch(LEADER);
     const s = sent.at(-1);
