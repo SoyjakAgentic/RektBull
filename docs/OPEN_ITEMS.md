@@ -162,7 +162,11 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   or read the opening back through, the new wallet. Reduce-only limits it to closing, never opening.
 - Polymarket counts what copying bought per follow and outcome, across Session Keys: after the account authorises a
   different Deposit Wallet, a copied sale could count shares bought in the old one (capped by the new wallet's own
-  balance).
+  balance), and sell the new wallet's own shares of that outcome. The fix: keep the tally per Deposit Wallet.
+- Aster's direct automatic-order route (`queue` in `src/aster/auto.js`) checks the linked wallet only for openings: after
+  a wallet change, the account can still ask for a reduce-only close in the old wallet's Aster account (of any
+  position there, a thin one included), under the old grant while it's on. Reduce-only: it can only close, never open
+  or move money.
 
 - Also without a wallet change (CodeRabbit, same review): Polymarket's tally of copied shares subtracts only the sales
   copying made. If the user sells copied shares by hand and later buys the same outcome themselves, a trader's later
