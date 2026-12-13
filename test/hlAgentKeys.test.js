@@ -4,7 +4,7 @@
  *   - who may ask for a key, how often, and how many may be open;
  *   - a key is made in an HSM in KMS, never imported, and belongs to one account and one grant for good;
  *   - nothing is signed unless Hyperliquid names this account as the one the grant's key trades for;
- *   - keys are disabled once their grant ends, or after 24 hours unapproved; grants on the old shared agent end;
+ *   - keys are disabled once their grant ends, or after 24 hours unapproved;
  *   - the daily check alerts the owners about signatures RektBull didn't ask for, and when it can't run.
  */
 const test = require('node:test');
@@ -214,7 +214,7 @@ function hlTransport(s) {
   };
 }
 
-test('unapproved keys are disabled after 24 hours; grants on the old shared agent end', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('unapproved keys are disabled after 24 hours', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const a = await account(s.db);
   const agent = await agentKeyFor(a);
@@ -233,19 +233,6 @@ test('unapproved keys are disabled after 24 hours; grants on the old shared agen
   const { rows: [r] } = await s.db.query('SELECT status, disabled_at FROM hl_agent_keys WHERE account_id = $1', [b.id]);
   assert.equal(r.status, 'unused'); assert.ok(r.disabled_at);
 
-  // A grant from before per-grant keys (no key of its own): ended, its queue cancelled, nothing signed.
-  const c = await account(s.db);
-  const { rows: [old] } = await s.db.query(
-    `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage)
-     VALUES (gen_random_uuid(), $1, $2, $3, now() + interval '10 days', 100, 200, 2) RETURNING id`, [c.id, c.wallet, '0x' + '77'.repeat(20)]);
-  await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'long', 50, 1, 'user')`, [c.id, old.id]);
-  const n = s.sent.length;
-  await auto.tick();
-  assert.equal(s.sent.length, n);
-  const { rows: [og] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [old.id]);
-  assert.equal(og.status, 'revoked');
-  const { rows: [oi] } = await s.db.query('SELECT status, error FROM hl_auto_intents WHERE grant_id = $1', [old.id]);
-  assert.equal(oi.status, 'cancelled'); assert.match(oi.error, /its own agent key/);
 });
 
 test('the most open keys holds for accounts asking at once; a grant ends with its key', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

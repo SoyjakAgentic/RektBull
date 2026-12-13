@@ -251,8 +251,7 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   copy's close cancels its exits by the order ids recorded and, for one not
   recorded (placed late, its answer lost), by its client id: while that can't
   be read the close waits (or, once it has filled, the next passes look again
-  and cancel it). An exit recorded
-  before exits carried their kind (a random client id) is taken as placed. A
+  and cancel it). A
   read that fails, or no answer, is tried again on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
@@ -335,10 +334,6 @@ approved it: never withdraw or transfer. To stop all automatic signing at once,
 remove the signing service's role on the `hl-agents` ring; to stop one account,
 disable its key version in KMS (its next order fails, nothing is sent, and the
 grant ends; the order is failed with that reason).
-
-**Grants from before per-grant keys** (approved for the old shared agent,
-`HL_AGENT_ADDRESS`): ended on the trade service's first pass, their queued
-orders cancelled. Users approve their own key on the Perps page.
 
 ## From Telegram
 
@@ -804,7 +799,7 @@ the blocks refuse everyone.
   to the user (who's told) once the position is gone, the price has passed the
   trigger, automatic trading has ended, or 30 minutes have passed; one
   Hyperliquid rejected not counted as placed, none on a position reduced since
-  the open, none for an exit recorded before exits carried their kind; a copy's
+  the open; a copy's
   waiting while its close is under way, and its close cancelling one that
   landed though its answer was lost (found by client id), waiting while that
   can't be read; a copy's close that closes nothing once something else reduced
@@ -833,7 +828,7 @@ the blocks refuse everyone.
   software one refused and disabled; a key bound to one account and one grant;
   nothing signed unless Hyperliquid's `userRole` names the account (and the
   grant kept when it can't be read); keys disabled when their grant ends or
-  after 24 hours unapproved; grants on the old shared agent ended; the overall
+  after 24 hours unapproved; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
   each approval charged $3 of Safety Pro AI credits (the allowance first, then
   a top-up), held before it goes out so an AI run spending meanwhile can't undo
