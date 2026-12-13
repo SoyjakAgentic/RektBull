@@ -287,6 +287,17 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await db.query(`UPDATE aster_auto_grants SET wallet = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [g2.body.id]);
   assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');
   assert.equal((await optIn({ opt_ins: [] })).status, 200);
+  // Nor open on that wallet's grant: openings only for the wallet that approved the key.
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'other_wallet');
+  await db.query(`UPDATE aster_auto_grants SET wallet = $2 WHERE id = $1`, [g2.body.id, wallet.toLowerCase()]);
+  // A copy's opening only while its follow is on: a stopped follow queues nothing, and one stopped since isn't sent.
+  const { rows: [stopped] } = await db.query(`SELECT id FROM hl_copy_follows WHERE account_id = $1 AND status <> 'active' LIMIT 1`, [acct.id]);
+  await assert.rejects(auto.queue({ id: acct.id, wallet }, { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 }, { source: 'agent', followId: stopped.id }), e => e.code === 'follow_stopped');
+  await db.query(`UPDATE hl_copy_follows SET status = 'active' WHERE id = $1`, [stopped.id]);
+  await auto.queue({ id: acct.id, wallet }, { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 }, { source: 'agent', followId: stopped.id });
+  await db.query(`UPDATE hl_copy_follows SET status = 'stopped' WHERE id = $1`, [stopped.id]);
+  await tick();
+  assert.equal((await intents())[0].error, 'Not opened: you stopped copying this trader. Nothing was sent.');
   // A grant approved since the page loaded keeps its own choice.
   const g3 = await grantWith({ ...LIMITS });
   assert.equal(g3.status, 201);

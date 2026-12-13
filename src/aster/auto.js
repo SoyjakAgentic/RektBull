@@ -291,6 +291,9 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   if (g.markets && !g.markets.includes(symbol)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
   let size = null; let lev = null; let sl = null; let tp = null;
   if (side !== 'close') {
+    // Openings only for the wallet that approved the key, and only for a follow that's still on (closes never wait).
+    if (account.wallet && g.wallet !== String(account.wallet).toLowerCase()) no(`Automatic trading on Aster was approved by ${g.wallet}, not this account's wallet now: approve RektBull's key again with it. Nothing was queued.`, 409, 'other_wallet');
+    if (followId && !(await followActive(followId))) no('This copy was stopped. Nothing was queued.', 409, 'follow_stopped');
     const refusal = marketRefusal(await market(symbol), g.opt_ins || []);
     if (refusal) no(`Automatic trading doesn't open positions in ${symbol}: ${refusal}.`, 422, 'market_not_deep');
     size = Number(input.size_usd);
@@ -547,8 +550,11 @@ async function reconcile() {
   }
 }
 
-/** Why the grant, read again now, no longer lets this opening go ahead, or null. */
+const followActive = async id => (await db.query(`SELECT 1 FROM hl_copy_follows WHERE id = $1 AND status = 'active'`, [id])).rows.length > 0;
+
+/** Why the grant (or the copy's follow), read again now, no longer lets this opening go ahead, or null. */
 async function grantRefusal(g, m, intent) {
+  if (intent.follow_id && !(await followActive(intent.follow_id))) return 'Not opened: you stopped copying this trader. Nothing was sent.';
   const { rows: [now] } = await db.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1`, [g.id]);
   if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return 'The automatic-trading grant ended before this was sent. Nothing was sent.';
   const still = marketRefusal(m, now.opt_ins || []);

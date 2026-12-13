@@ -13,6 +13,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
+| 9 | Automatic trading when the account's linked wallet changes | Code | To build |
 
 ## 1. Key storage for the agent keys
 
@@ -147,3 +148,20 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   4. Claim later from it with `claimUiFees(markets, tokens, receiver)`.
 - **Also:** a new exception in CLAUDE.md, like Aster's; the key stored by envelope encryption (item 1); the same
   market-risk opt-ins as the other venues.
+
+## 9. Automatic trading when the account's linked wallet changes
+
+Found in CodeRabbit's review of PR #185. An account can unlink its EVM wallet and link another while an automatic-trading
+permission the first wallet signed is still on (an Aster grant, a Polymarket Session Key on the first wallet's Deposit
+Wallet). PR #185 closed the parts the opt-ins touched: an Aster opening is queued only for the wallet that approved the
+key, and a market risk is turned on only in a session that wallet signed in to. What's left predates it:
+
+- A copy's close on Aster is sized from what copying filled; after a replacement grant for another wallet it could
+  read the new wallet's position. Reduce-only limits it to closing, never opening.
+- Polymarket counts what copying bought per follow and outcome, across Session Keys: after the account authorises a
+  different Deposit Wallet, a copied sale could count shares bought in the old one (capped by the new wallet's own
+  balance).
+
+The fix: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
+Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
+through), and say so on the page before the user confirms the change.
