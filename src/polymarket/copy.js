@@ -247,9 +247,9 @@ async function follow(account, body = {}, { before } = {}) {
     // From now on: what the trader did before isn't copied.
     await c.query(`INSERT INTO polymarket_copy_leaders (leader, since) VALUES ($1, extract(epoch from now())::bigint) ON CONFLICT (leader) DO NOTHING`, [leader]);
     const { rows: [r] } = await c.query(
-      `INSERT INTO polymarket_copy_follows (id, account_id, leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books]);
+      `INSERT INTO polymarket_copy_follows (id, account_id, leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+      [crypto.randomUUID(), account.id, leader, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, s.thin_books ? acceptedBy(account) : null]);
     return r;
   });
   return { follow: presentFollow(f), note: 'Only trades from now on are copied, never what the trader already holds.' };
@@ -269,6 +269,11 @@ const SAVED = ['label', 'alerts', ...COPY_SETTINGS];
  * Thin books are turned on only by the wallet that authorised the account's Session Key, signed in now (`sw`): never
  * for an older wallet's key after the account links another wallet. No active key: nothing to widen.
  */
+function acceptedBy(account) {
+  const sw = String(account.sw || '').toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(sw)) no('Sign in with your EVM wallet to turn thin books on: the choice is kept as that wallet\'s.', 403, 'other_wallet');
+  return sw;
+}
 async function thinSigner(account) {
   const { rows: [sess] } = await db.query(`SELECT signer FROM polymarket_sessions WHERE account_id = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`, [account.id]);
   if (sess && String(sess.signer).toLowerCase() !== String(account.sw || '').toLowerCase()) {
@@ -294,12 +299,13 @@ async function update(account, id, body = {}, { before } = {}) {
   }
   const { rows: [r] } = await db.query(
     `UPDATE polymarket_copy_follows SET label = $2, automatic = $3, alerts = $4, order_usd = $5, max_over_cents = $6, follow_sells = $7, min_hours_left = $8, min_leader_usd = $9,
-       thin_books = $10
+       thin_books = $10, thin_books_by = CASE WHEN NOT $10 THEN NULL WHEN thin_books THEN thin_books_by ELSE $21 END
      WHERE id = $1 AND status = 'active' AND (NOT $10 OR thin_books OR $11)
        AND label IS NOT DISTINCT FROM $12 AND automatic = $13 AND alerts = $14 AND order_usd = $15 AND max_over_cents = $16
        AND follow_sells = $17 AND min_hours_left = $18 AND min_leader_usd = $19 AND thin_books = $20 RETURNING *`,
     [id, s.label, s.automatic, s.alerts, s.order_usd, s.max_over_cents, s.follow_sells, s.min_hours_left, s.min_leader_usd, s.thin_books, body.accept_risks === true,
-      f.label, f.automatic, f.alerts, f.order_usd, f.max_over_cents, f.follow_sells, f.min_hours_left, f.min_leader_usd, f.thin_books]);
+      f.label, f.automatic, f.alerts, f.order_usd, f.max_over_cents, f.follow_sells, f.min_hours_left, f.min_leader_usd, f.thin_books,
+      s.thin_books && !f.thin_books ? acceptedBy(account) : null]);
   // Written only over the settings this save read (a setting it left out is kept as read, so it must still be that),
   // and thin books accepted against the row as it's written: a save that read them on, after another turned them off,
   // doesn't turn them back on without the notice accepted again.
@@ -376,10 +382,14 @@ async function finish(id, status, x = {}) {
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
-async function send(row, built) {
+async function send(row, built, { exit = false } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
   let answer;
   try {
+    // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing.
+    const { rows: [now] } = await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [row.session_id]);
+    const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
+    if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
@@ -418,26 +428,29 @@ function thinBook(book, market, f) {
   return null;
 }
 
-/** The settings a copy is made by: the thin-books waiver holds only with the same settings it was saved with. */
-
 /**
  * The follow as the thin-book check sees it: thin books are waived only if the follow, read again now, is still active,
  * still opted in, and still has every setting this copy was made by (`f`, read by the batch). An opt-out, or any other
  * change saved since, means the spread and liquidity checks apply: the waiver is never combined with older settings.
  */
-async function thinBooksNow(f) {
+async function thinBooksNow(f, sess) {
   const { rows: [r] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [f.id]);
   const same = r && COPY_SETTINGS.every(k => String(r[k]) === String(f[k]));
-  return { ...f, thin_books: !!same && r.thin_books === true };
+  // ...and accepted by the wallet that authorised the Session Key this copy trades with, never another wallet's choice
+  return { ...f, thin_books: !!same && r.thin_books === true && r.thin_books_by === String(sess.signer).toLowerCase(), by: r?.thin_books_by };
 }
 
 /**
  * Why the book is too thin to copy into, or null. The follow is read again only when the waiver would decide it (the
  * batch saw thin books on, and the book fails the spread or liquidity check), so a deep book never waits on that read.
  */
-async function thinRefusal(book, market, f) {
+async function thinRefusal(book, market, f, sess) {
   const strict = thinBook(book, market, { ...f, thin_books: false });
-  return strict && f.thin_books ? thinBook(book, market, await thinBooksNow(f)) : strict;
+  if (!strict || !f.thin_books) return strict;
+  const now = await thinBooksNow(f, sess);
+  const why = thinBook(book, market, now);
+  return why && now.by && now.by !== String(sess.signer).toLowerCase()
+    ? `${why} (thin books were turned on by ${now.by}, not ${String(sess.signer).toLowerCase()}, whose key copies: turn them on again with it)` : why;
 }
 
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
@@ -461,7 +474,7 @@ async function copyBuy(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
     if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
-    const thin = await thinRefusal(book, market, f);
+    const thin = await thinRefusal(book, market, f, sess);
     if (thin) return finish(row.id, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
     const b = builders.ai(); // copies are trades RektBull places: the AI builder code
     const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
@@ -529,7 +542,7 @@ async function copySell(f, sess, sig) {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
-    const thin = await thinRefusal(book, market, f);
+    const thin = await thinRefusal(book, market, f, sess);
     if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
     const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
@@ -538,7 +551,7 @@ async function copySell(f, sess, sig) {
     if (Number(built.summary.price) < floor) {
       return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
-    return await send(row, built);
+    return await send(row, built, { exit: true });
   } catch (err) {
     return refusedOr(row, err);
   }

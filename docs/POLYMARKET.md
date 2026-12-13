@@ -292,7 +292,11 @@ never waits.
   refused (`changed`) and nothing of it is written. The page also sends the follow as it showed it (`seen`), so a page
   older than another save is refused too, and can't put older settings back. Thin books are turned on only in a
   session the wallet that authorised the Session Key signed in to (`other_wallet` otherwise); turning them off is
-  never refused.
+  never refused. The choice is kept as that wallet's (`thin_books_by`), and the waiver holds only while the key
+  copying trades with was authorised by that same wallet: after a key from another wallet, thin books must be turned
+  on again with it.
+- **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
+  planned signs nothing (`Not sent: the key isn't active`).
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

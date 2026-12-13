@@ -335,6 +335,33 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await assert.rejects(copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: true, accept_risks: true, seen: shown }), e => e.code === 'other_wallet');
     assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true, seen: shown })).follow.thin_books, true);
     assert.equal((await copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: false })).follow.thin_books, false);
+    // The waiver is the choice of the wallet whose key copies: one accepted by another wallet (say, before that key was
+    // authorised) doesn't apply to it.
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // room in the day's limit
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true })).follow.thin_books, true);
+    assert.equal((await db.query('SELECT thin_books_by FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].thin_books_by, acct.wallet);
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books_by = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [follow.id]);
+    liquidity = 800;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /turned on by 0x0+aa, not 0x[0-9a-f]{40}, whose key copies/);
+    await db.query('UPDATE polymarket_copy_follows SET thin_books_by = $2 WHERE id = $1', [follow.id, acct.wallet]);
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal((await latest()).status, 'filled', 'its own wallet\'s choice holds');
+    liquidity = 20000;
+    // A key stopped while a copy is being priced signs nothing.
+    const { rows: [live] } = await db.query(`SELECT id FROM polymarket_sessions WHERE account_id = $1 AND status = 'active'`, [acct.id]);
+    const sentBefore = sent.length;
+    desk.context = async (...a) => { desk.context = ctx; await db.query(`UPDATE polymarket_sessions SET status = 'revoked' WHERE id = $1`, [live.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /Not sent: the key isn't active/);
+    assert.equal(sent.length, sentBefore, 'nothing signed or sent');
+    await db.query(`UPDATE polymarket_sessions SET status = 'active' WHERE id = $1`, [live.id]);
+    assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });

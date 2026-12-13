@@ -186,6 +186,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   needs the stop and the send to share a lock held across the venue's call; the stop's own close then follows the order
   as usual. The order's own limits (per order, 24 hours) apply either way.
 
+- Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
+  planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
+  re-read before `sendAsSession`.
+
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
