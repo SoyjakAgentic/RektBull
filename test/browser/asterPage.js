@@ -160,8 +160,15 @@ Object.assign(process.env, {
     assert.match(await page.textContent('#auto-terms'), /not onchain and not by Aster/);
     assert.match(await page.textContent('#auto-terms'), /margin in your Aster account/);
     await page.fill('#a-trade', '100'); await page.fill('#a-day', '300'); await page.fill('#a-lev', '3');
+    // A market risk to opt into, with its notice, asked once more before it's taken.
+    assert.match(await page.textContent('#a-optins'), /Thin markets\..*less than \$5,000,000 in 24 hours/);
+    await page.check('#a-opt-thin');
+    let asked = '';
+    page.once('dialog', d => { asked = d.message(); d.accept(); });
     await page.click('#a-grant');
     await page.locator('#a-status', { hasText: 'On until' }).waitFor();
+    assert.match(asked, /Thin markets: .*margin in your Aster account/s);
+    assert.match(await page.textContent('#a-status'), /you chose: Thin markets/);
     const grantReq = sent.filter(s => s.path === '/fapi/v3/approveAgent').at(-1);
     assert.deepEqual([grantReq.p.agentAddress, grantReq.p.agentName, grantReq.p.ipWhitelist, grantReq.p.canWithdraw], [rektbullKey.address.toLowerCase(), 'rektbull-auto', IPS, 'false']);
     assert.equal(A.recoverUser('ApproveAgent', grantReq.p), wallet.address.toLowerCase(), 'the wallet signed it');

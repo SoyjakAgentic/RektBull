@@ -69,7 +69,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
       if (p.type === 'LIMIT') {
         if (p.reduceOnly === 'true') delete positions[p.symbol];
         else positions[p.symbol] = { symbol: p.symbol, positionAmt: String(p.side === 'BUY' ? qty : -qty), marginType: 'isolated', leverage: '3', unRealizedProfit: pnl };
-        return ok({ orderId: sent.length, symbol: p.symbol, side: p.side, executedQty: p.quantity, avgPrice: p.symbol === 'BTCUSDT' ? '65000' : '3000', status: 'FILLED' });
+        return ok({ orderId: sent.length, symbol: p.symbol, side: p.side, executedQty: p.quantity, avgPrice: { BTCUSDT: '65000', THINUSDT: '1' }[p.symbol] || '3000', status: 'FILLED' });
       }
       return ok({ orderId: sent.length, status: 'NEW' });
     }
@@ -235,4 +235,23 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await copy.tick();
   assert.equal((await call('GET', '/v1/aster/copy')).body.follows[0].status, 'stopped');
   assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'no_grant');
+
+  // Thin markets: a market risk the user opts into, after accepting its notice; a market Aster doesn't list, for no one.
+  assert.match(ov.opt_ins.thin.notice, /less than \$5,000,000 in 24 hours.*within 0\.5% of Aster's mark price/);
+  const grantWith = async limits => call('POST', '/v1/aster/auto/grant', { limits, signed: await userSigned('ApproveAgent', agentParams()) });
+  assert.equal((await grantWith({ ...LIMITS, opt_ins: ['thin'] })).body.error, 'not_accepted', 'the notice must be accepted');
+  assert.equal((await grantWith({ ...LIMITS, opt_ins: ['no_limits'], accept_risks: true })).status, 400, 'only the risks the page lists');
+  const g2 = await grantWith({ ...LIMITS, max_day_usd: 1000, opt_ins: ['thin', 'thin'], accept_risks: true });
+  assert.equal(g2.status, 201);
+  assert.deepEqual(g2.body.opt_ins, ['thin']);
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'NOPEUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'market_not_deep', 'not listed: for no one');
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+  await tick();
+  assert.equal((await intents())[0].error, null);
+  assert.equal(lastOrders(1)[0].symbol, 'THINUSDT', 'opened, as for any market: IOC within the band of the mark');
+  // Checked again before signing, against the grant as it is then.
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+  await db.query(`UPDATE aster_auto_grants SET opt_ins = '{}' WHERE status = 'active'`);
+  await tick();
+  assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
 });

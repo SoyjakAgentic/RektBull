@@ -250,6 +250,25 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(o.status, 'refused'); assert.match(o.error, /more than 5¢ apart/);
     Object.assign(book, tight);
     assert.equal(sent.length, n, 'nothing sent');
+    // Thin books: a market risk the user opts into for this trader, after accepting its notice. No bid or no ask: for no one.
+    assert.match(copy.status().opt_ins.thin_books.notice, /more than 5¢ apart, or the market has under \$5,000 of liquidity.*a trader can set that price themselves/);
+    await assert.rejects(copy.update(acct, follow.id, { thin_books: true }), e => e.code === 'not_accepted');
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true })).follow.thin_books, true);
+    assert.equal((await copy.update(acct, follow.id, { label: 'thin ok' })).follow.thin_books, true, 'kept: accepted once, when it was turned on');
+    liquidity = 800;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'filled', 'copied in the thin market'); assert.equal(sent.length, n + 1);
+    const bid = book.best_bid;
+    book.best_bid = 0;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /no bid or no ask/);
+    book.best_bid = bid; liquidity = 20000;
+    assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });
     leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];

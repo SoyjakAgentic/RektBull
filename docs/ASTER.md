@@ -101,12 +101,21 @@ their limits.
   Automatic trading stays off until the IP list is set.
 - **The limits** (per trade, per 24 hours, leverage, markets) are enforced by RektBull's trade service, **not onchain
   and not by Aster**. The page says so, and that the most a user can lose is the margin in their Aster account.
-- **Every order** is checked just before it's signed, against prices read then: deep markets only (24-hour volume of
-  at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
+- **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep
+  ones only (24-hour volume of at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M) unless the user opted into thin markets
+  (below); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
   (0.5%) of the mark, and refused when the mark and index disagree by more; isolated margin, at most
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
+- **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
+  markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
+  key: the page shows its risk notice (a few trades can move the price; partial fills; an exit or stop-loss far past
+  its price, or not at all) and asks once more, and the grant is refused without `accept_risks: true`. It's stored on
+  the grant (`aster_auto_grants.opt_ins`), applies to copy trading too, and is checked when an order is queued and
+  again just before it's signed. To change it the user approves the key again. Never waived, opted in or not: only
+  markets Aster lists, the price band of the mark, the mark and index agreeing, isolated margin, the leverage caps, the
+  user's limits and region, and the relay's rules (no transfer or withdrawal).
 - **What filled is read from Aster's final answer.** Aster answers a new order with `ACK` (the order as accepted,
   before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
   intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by

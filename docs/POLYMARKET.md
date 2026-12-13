@@ -273,11 +273,17 @@ never waits.
   per-order limit and what's left of its 24-hour limit (shared with the AI's entries), at least $5, at no more than
   the trader's price plus the user's limit. Not chased: if the book has moved past it, nothing is sent. Not in a
   market closing within the user's minimum hours.
-- **Not in a thin market.** A copy is priced from the trader's own fill, so in a thin market a trader could rest
-  orders far from fair value and trade with themselves to set it. A copy (buy or sale) is sent only where the best
-  bid and ask are at most `POLYMARKET_COPY_MAX_SPREAD_CENTS` (5¢) apart and the market's liquidity is at least
-  `POLYMARKET_COPY_MIN_LIQUIDITY_USD` ($5,000), and fills at most `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` (5%) past the
-  best price. Otherwise it's refused with the reason, and nothing is sent.
+- **Not in a thin market, unless the user opts in.** A copy is priced from the trader's own fill, so in a thin market
+  a trader could rest orders far from fair value and trade with themselves to set it. A copy (buy or sale) is sent
+  only where the best bid and ask are at most `POLYMARKET_COPY_MAX_SPREAD_CENTS` (5¢) apart and the market's liquidity
+  is at least `POLYMARKET_COPY_MIN_LIQUIDITY_USD` ($5,000), and fills at most `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` (5%)
+  past the best price. Otherwise it's refused with the reason, and nothing is sent.
+  **Thin books** are a market risk the user may opt into, per followed trader (`thin_books` on
+  `polymarket_copy_follows`; `optIns()` in `src/polymarket/copy.js`): the page shows its risk notice (the trader can
+  set the price their copiers pay, or get, in a thin book) and asks once more, and turning it on is refused without
+  `accept_risks: true`. It waives only the spread and liquidity checks. Never waived: a book with no bid or no ask, the
+  trader's price plus (or, on a sale, minus) the user's limit, the slippage cap, the per-order and 24-hour limits, the
+  stop date and the region.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
