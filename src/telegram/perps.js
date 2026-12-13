@@ -223,7 +223,7 @@ async function notify(intent) {
   if (!intent?.notify_chat) return;
   const what = intent.side === 'close' ? `Close ${intent.coin}` : describe({ ...intent, size_usd: Number(intent.size_usd), stop_loss_pct: intent.stop_loss_pct && Number(intent.stop_loss_pct), take_profit_pct: intent.take_profit_pct && Number(intent.take_profit_pct) });
   const text = intent.status === 'done'
-    ? `Done: ${what}${Number(intent.filled_usd) > 0 ? `, ${usd(intent.filled_usd)} filled` : ', nothing filled'}.`
+    ? `Done: ${what}${Number(intent.filled_usd) > 0 ? `, ${usd(intent.filled_usd)} filled` : ', nothing filled'}.${intent.error ? ` ${intent.error}` : ''}`
     : `Not done: ${what}. ${intent.error || ''}`.trim();
   await bot.send(String(intent.notify_chat), text).catch(err => logger.warn('telegram perps: result not sent', { error: err.message }));
 }

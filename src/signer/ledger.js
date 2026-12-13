@@ -107,6 +107,15 @@ async function usedToday(c, account) {
   return Number(r.used);
 }
 
+/**
+ * Inside a transaction: whether the terms in force for this agent are still the ones signed at `issuedAt`, holding their
+ * row until the transaction ends, so newer terms (storeTerms) wait for a signature checked against the older ones.
+ */
+async function termsStill(c, agent, issuedAt) {
+  const { rows: [r] } = await c.query('SELECT issued_at FROM signer.hl_terms WHERE agent = $1 FOR UPDATE', [String(agent).toLowerCase()]);
+  return !!r && Number(r.issued_at) === Number(issuedAt);
+}
+
 /** Runs fn(c) holding this account's lock, in one transaction. */
 function withAccount(account, fn) {
   return tx(async c => {
@@ -140,4 +149,4 @@ async function resetForTests() {
 }
 async function end() { if (pool) await pool.end(); pool = null; ready = null; }
 
-module.exports = { query, tx, migrate, terms, storeTerms, usedToday, withAccount, unsettled, settle, logSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };
+module.exports = { query, tx, migrate, terms, storeTerms, termsStill, usedToday, withAccount, unsettled, settle, logSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };

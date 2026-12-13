@@ -102,8 +102,9 @@ const presentTrade = t => ({
 
 /**
  * A Hyperliquid account's open positions: on Hyperliquid's own perps and on each HIP-3 dex automatic trading may open on
- * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when any of them can't be read: never taken as
- * "no positions", which would close the copies.
+ * (HL_AUTO_HIP3_DEXES; their coins name the dex, as in "xyz:NVDA"). Throws when Hyperliquid's own perps can't be read:
+ * never taken as "no positions", which would close the copies. `.dexes` names the HIP-3 dexes read; one that wasn't (it
+ * couldn't be, or it isn't tradable) has its positions neither copied nor taken as closed.
  */
 async function positionsOf(user, ms = 0) {
   const read = async dex => {
@@ -114,12 +115,26 @@ async function positionsOf(user, ms = 0) {
   const auto = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
   // Each dex automatic trading opens on is read; one whose markets couldn't be read is a failed read, never "no positions
   // there" (that would close the copies). A dex that isn't tradable for a known reason (its margin token) has no copies.
-  const listed = auto.length ? (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name)) : [];
-  const unread = listed.find(d => !d.tradable && /couldn't be read/.test(d.why || ''));
-  if (unread) throw new Error(`${unread.name}'s markets couldn't be read from Hyperliquid (${unread.why})`);
-  const dexes = listed.filter(d => d.tradable).map(d => d.name);
-  return (await Promise.all([read(null), ...dexes.map(read)])).flat();
+  // A dex that couldn't be read (its markets or its positions) is left out of `.dexes`, not taken as empty: the rest of
+  // the account is still read, and watch() keeps that dex's last snapshot (no closes, no opens there) until it's read.
+  let listed = [];
+  let unlisted = false;
+  if (auto.length) {
+    try {
+      listed = (await markets.hip3({ ms: Math.max(ms, 10000) })).dexes.filter(d => auto.includes(d.name));
+    } catch { unlisted = true; /* none read: Hyperliquid's own perps only */ }
+  }
+  const tradable = listed.filter(d => d.tradable).map(d => d.name);
+  const [main, ...rest] = await Promise.all([read(null), ...tradable.map(d => read(d).catch(() => null))]);
+  const positions = [...main, ...rest.filter(Boolean).flat()];
+  positions.dexes = tradable.filter((d, i) => rest[i] !== null);
+  // `.unread`: the dexes that may be tradable and weren't read (all of them when their markets couldn't be listed).
+  positions.unread = unlisted ? auto : [...listed.filter(d => d.unread).map(d => d.name), ...tradable.filter((d, i) => rest[i] === null)];
+  return positions;
 }
+const dexOf = coin => (String(coin).includes(':') ? String(coin).split(':')[0] : null);
+/** The dex a follow's baseline entry ("side coin", or "* dex" for a whole dex unread at the follow) is on; null: Hyperliquid's own. */
+const baselineDex = b => (b.startsWith('* ') ? b.slice(2) : dexOf(b.slice(b.indexOf(' ') + 1)));
 
 async function part(fn) {
   try { return { ok: true, value: await fn() } } catch (err) { return { ok: false, error: err.message }; }
@@ -166,13 +181,14 @@ function checkSettings(body, g) {
 }
 
 /** Writes a trader's positions as the last seen, and marks them read. */
-async function saveSnapshot(c, leader, positions) {
+/** Saves a trader's read. `dexes`: the HIP-3 dexes the snapshot covers (it holds their positions, even none). */
+async function saveSnapshot(c, leader, positions, dexes) {
   await c.query(`DELETE FROM hl_copy_leader_positions WHERE leader = $1`, [leader]);
   for (const p of positions) {
     await c.query(`INSERT INTO hl_copy_leader_positions (leader, coin, side, size, entry_px, leverage) VALUES ($1, $2, $3, $4, $5, $6)`,
       [leader, p.coin, p.side, p.size, p.entry_px, p.leverage]);
   }
-  await c.query(`UPDATE hl_copy_leaders SET read_at = now(), checked_at = now(), error = NULL WHERE leader = $1`, [leader]);
+  await c.query(`UPDATE hl_copy_leaders SET read_at = now(), checked_at = now(), error = NULL, read_dexes = $2 WHERE leader = $1`, [leader, dexes]);
 }
 
 /**
@@ -226,16 +242,27 @@ async function follow(account, body, { before } = {}) {
   }
   const f = await db.tx(async c => {
     const { rows: [fresh] } = await c.query(`INSERT INTO hl_copy_leaders (leader) VALUES ($1) ON CONFLICT (leader) DO NOTHING RETURNING leader`, [leader]);
-    const { rows: [known] } = await c.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
-    if (fresh || !known.read_at) await saveSnapshot(c, leader, now);
+    const { rows: [known] } = await c.query(`SELECT read_at, read_dexes FROM hl_copy_leaders WHERE leader = $1 FOR UPDATE`, [leader]);
+    // A dex this read couldn't cover isn't in the snapshot's read_dexes: watch() takes its first read of it as a starting
+    // point too, so what the trader holds there is never copied as new (only what they open there after that read).
+    const first = Boolean(fresh) || !known.read_at;
+    // A snapshot that already covers a dex this read couldn't: what the trader opened there since would be copied to
+    // this new follower too, once it's read, though they held it before the follow. So the follow waits for that read.
+    const blind = first ? [] : (now.unread || []).filter(d => (known.read_dexes || []).includes(d));
+    if (blind.length) no(`The trader's positions on ${blind.join(', ')} couldn't be read just now, so copying can't start yet (what they opened there meanwhile would be copied as new). Try again in a minute. Nothing was set up.`, 503, 'hyperliquid_unavailable');
+    if (first) await saveSnapshot(c, leader, now, now.dexes);
     const { rows } = await c.query(
-      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue],
+      `INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct, take_profit_pct, venue, baseline)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      // A dex this read couldn't cover ("* dex"): all of it is the follow's starting point, until a read after the follow.
+      [crypto.randomUUID(), account.id, leader, s.trade, s.lev, s.sl, s.tp, venue, [...now.map(p => `${p.side} ${p.coin}`), ...(now.unread || []).map(d => `* ${d}`)]],
     );
-    return rows[0];
+    return { ...rows[0], first };
   });
-  return { follow: presentFollow(f), not_copied: now.map(p => `${p.side} ${p.coin}`), note: now.length ? 'What the trader holds now isn\'t copied: only what they open from here.' : null };
+  const notes = [];
+  if (now.length) notes.push('What the trader holds now isn\'t copied: only what they open from here.');
+  if (f.first && now.unread?.length) notes.push(`Their positions on ${now.unread.join(', ')} couldn't be read just now: nothing held there by the time RektBull first reads it is copied, only what they open there after that.`);
+  return { follow: presentFollow(f), not_copied: now.map(p => `${p.side} ${p.coin}`), note: notes.join(' ') || null };
 }
 
 /**
@@ -288,7 +315,11 @@ async function copyOpen(f, p) {
   const skip = reason => record(f, p, 'skipped', reason);
   if (await services.isPaused('perps') || await services.isPaused('perps_copy')) return skip('Copy trading is paused by RektBull for now: nothing was opened.');
   let held;
-  try { held = (await positionsOf(f.wallet)).find(x => x.coin === p.coin) || null; } catch (err) {
+  try {
+    const mine = await positionsOf(f.wallet);
+    if (dexOf(p.coin) && !mine.dexes.includes(dexOf(p.coin))) throw new Error(`your ${dexOf(p.coin)} positions weren't read`);
+    held = mine.find(x => x.coin === p.coin) || null;
+  } catch (err) {
     return skip(`Your positions couldn't be read from Hyperliquid (${err.message}), so nothing was opened.`);
   }
   const { rows: [prev] } = await db.query(
@@ -348,19 +379,27 @@ async function copyClose(f, p) {
 
 /** Reads one trader and copies what changed since the last read. */
 async function watch(leader) {
-  await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1`, [leader]);
+  // When this read starts, by the database's clock (a follow's created_at is too): see the baselines below.
+  const { rows: [r] } = await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1 RETURNING clock_timestamp() AS started`, [leader]);
+  const started = r?.started || new Date(0); // no row: nobody follows them yet, so no baseline to drop
   let now;
   try { now = await positionsOf(leader); } catch (err) {
     await db.query(`UPDATE hl_copy_leaders SET error = $2 WHERE leader = $1`, [leader, String(err.message).slice(0, 300)]);
     return; // never taken as a close
   }
-  const { rows: [l] } = await db.query(`SELECT read_at FROM hl_copy_leaders WHERE leader = $1`, [leader]);
+  const { rows: [l] } = await db.query(`SELECT read_at, read_dexes FROM hl_copy_leaders WHERE leader = $1`, [leader]);
   const { rows: prev } = await db.query(`SELECT * FROM hl_copy_leader_positions WHERE leader = $1`, [leader]);
+  // Only what both reads covered is compared. A dex this read covers for the first time (newly reviewed, or read since
+  // this change) is a starting point, as at a follow: what's held there isn't copied. A dex the last read covered and this
+  // one didn't keeps its last snapshot: never taken as closed.
+  const covered = new Set(l?.read_dexes || []);
+  const readNow = new Set(now.dexes);
+  const kept = prev.filter(p => dexOf(p.coin) && !readNow.has(dexOf(p.coin)));
   if (l?.read_at) {
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
-    const closed = prev.filter(p => after.get(p.coin)?.side !== p.side);
-    const opened = now.filter(p => before.get(p.coin)?.side !== p.side);
+    const closed = prev.filter(p => !kept.includes(p) && after.get(p.coin)?.side !== p.side);
+    const opened = now.filter(p => (!dexOf(p.coin) || covered.has(dexOf(p.coin))) && before.get(p.coin)?.side !== p.side);
     if (closed.length || opened.length) {
       const { rows: follows } = await db.query(
         `SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.leader = $1 AND f.status = 'active' ORDER BY f.created_at`, [leader]);
@@ -368,14 +407,34 @@ async function watch(leader) {
         // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
         const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
         for (const p of closed) await into.copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
-        for (const p of opened) await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+        // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
+        // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
+        const held = new Set(f.baseline || []);
+        for (const p of opened) {
+          if (held.has(`${p.side} ${p.coin}`) || (dexOf(p.coin) && held.has(`* ${dexOf(p.coin)}`))) {
+            await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
+            continue;
+          }
+          await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+        }
       }
       logger.info('copied a trader', { leader, opened: opened.map(p => p.coin), closed: closed.map(p => p.coin), follows: follows.length });
     }
   }
   // Saved after copying: should this stop partway, the next read sees the same change again, and the one open copy
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
-  await db.tx(c => saveSnapshot(c, leader, now));
+  await db.tx(async c => {
+    await saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]);
+    // A follow's starting positions are in the snapshot now, held or not, where this read, started after the follow,
+    // covered them: they're dropped from its baseline, so a later reopen there is copied. Those on a dex this read couldn't
+    // cover stay until one does; a read started before the follow (saved after it) drops nothing.
+    const { rows: due } = await c.query(`SELECT id, baseline FROM hl_copy_follows
+      WHERE leader = $1 AND status = 'active' AND cardinality(baseline) > 0 AND created_at < $2 FOR UPDATE`, [leader, started]);
+    for (const f of due) {
+      const left = f.baseline.filter(b => { const d = baselineDex(b); return d && !readNow.has(d); });
+      if (left.length < f.baseline.length) await c.query('UPDATE hl_copy_follows SET baseline = $2 WHERE id = $1', [f.id, left]);
+    }
+  });
 }
 
 /** One pass: end copies whose automatic trading ended, then read the traders that are due. Run before auto.tick(). */

@@ -54,6 +54,5 @@ const sign = req => call('/internal/signer/hl/sign', req, b => policy().sign(b))
 /** Sends terms the user just signed: { stored, terms }. */
 const sendTerms = body => call('/internal/signer/hl/terms', body, b => policy().receiveTerms(b));
 /** The terms in force for an agent, as the signing service holds them: { terms } (null when there are none). */
-const currentTerms = agent => call('/internal/signer/hl/terms/current', { agent }, b => policy().currentTerms(b.agent).then(t => ({ terms: t })));
 
-module.exports = { sign, sendTerms, currentTerms, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+module.exports = { sign, sendTerms, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

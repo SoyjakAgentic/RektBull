@@ -94,7 +94,12 @@ what its owner signed.
 - **Which terms are in force.** Every request to sign names when the trade service's terms for the grant were signed
   (`terms_issued_at`); anything that needs terms is refused unless those are the ones the signing service holds
   (`terms_not_current`). Ended terms stop opens and leverage changes (`terms_ended`), never a close, a stop-loss, a
-  take-profit or a cancel.
+  take-profit or a cancel. What was checked against the terms is signed only if they're still in force at that moment:
+  the signature is made in a transaction that holds the terms' row (`termsStill`), so newer terms that arrived during
+  the checks refuse it (`terms_not_current`), and newer terms arriving during the signature wait for it. The trade
+  service likewise reads the grant's terms again just before asking for a signature: an open or leverage change checked
+  against terms the user has since replaced isn't sent (`terms_changed`); new terms are written to the grant before
+  they're sent to the signing service.
 - **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
   account, the agent and its KMS version. The signing service:
   - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
@@ -137,7 +142,7 @@ it signs. Two kinds of rule:
   (xStocks); xyz's euro against Kraken's EURUSD. However far off, a price that disagrees refuses the open: a listing
   that is another asset under the same ticker is left out only once reviewed (`rules.OTHER_ASSET`: Kraken's LIT is
   Litentry, not Lighter). An outside price that couldn't be read refuses the open too, whatever the user opted into:
-  it isn't taken as "no outside price";
+  it isn't taken as "no outside price" (nor is a venue that lists the coin but gives no valid bid and ask);
 - an order takes at most `HL_AUTO_BOOK_SHARE_PCT` (25%) of the book it would close into within the band (`l2Book`): a
   bigger one is sized down by the trade service (to 90% of that share, on its read), and the order says so; under $10
   it isn't sent.
@@ -149,7 +154,7 @@ signed into the terms; `rules.OPT_INS`):
 | --- | --- | --- |
 | Thin markets (`thinMarkets`) | Open interest under `HL_AUTO_MIN_OPEN_INTEREST_USD` ($5M; `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, $2M, in a market's first week), or average daily volume under `HL_AUTO_MIN_DAY_VOLUME_USD` ($2M) over the days it's been listed, up to 7 | Prices move further on less money; a stop may fill well past its price |
 | Markets priced only by their exchange (`exchangePriced`) | No outside price to check against: pre-launch tokens (hyperps), pre-IPO stocks, indexes, commodities, a coin no outside exchange lists | The price can jump, be set wrong, or be settled at a price the exchange chooses |
-| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`, kept 5 minutes, but an open market counts as closed from the `next_close` it named), or when the hours couldn't be read | The price can jump to wherever the stock opens, past a stop-loss |
+| Stocks outside market hours (`offHours`) | A stock on xyz while its US market is closed, by Pyth's feed list (`market_hours.is_open`, kept 5 minutes, but an open market counts as closed from the `next_close` it named), or when the hours couldn't be read (an open feed naming no close time included) | The price can jump to wherever the stock opens, past a stop-loss |
 
 Without the choice, an open there is refused before it's queued (`needs_opt_in`), and again by the signing service.
 Copy trading and Telegram follow the same terms: a trader's open in a market the user didn't choose isn't copied, and
@@ -216,6 +221,39 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   take-profit it placed are kept on it, so the copy's close still cancels them
   (what it filled comes only from Hyperliquid, never counted twice). A copy's close and the
   close of its rest (above) are recorded in one transaction: both or neither.
+- **An open's stop-loss and take-profit are placed even when they weren't at
+  first.** Each carries its own client id (`exitCloid`: the first 32 hex
+  characters of sha256 of the intent's id and `sl` or `tp`). When an open fills
+  but one of them isn't placed (its answer was lost, or the signing service or
+  Hyperliquid refused it), the order is marked (`exits_missing_since`) and the
+  user is told RektBull is placing it. From 90 seconds later (past the
+  first send's `expiresAfter`), each trade-service pass (`restoreExits`, up to
+  10 at a time) first asks Hyperliquid for each one by its client id: one it
+  has resting, triggered or filled is recorded, never sent twice; one it
+  rejected or cancelled isn't sent again under that client id (the user is
+  told). The rest are placed, at the size the open filled less what a copy's
+  closes took (never more than the position now), from its fill price.
+  RektBull's pause doesn't hold this up: it only protects a position. Nothing
+  is placed, and the user is told why and to set it on the Perps page, when the
+  position is gone or on the other side (none is needed), something in that
+  market was sold back (bought back, for a short) since the open other than a
+  copy's own closes (the position held now may not be the one opened: its
+  exits, at the old fill price, wouldn't match it), the price has already
+  passed the trigger (it would fire at once: close or protect the position),
+  the grant or the agent key has ended, the signing service refuses it, or 30
+  minutes have passed. Before it stops for any of those, it looks for each by its
+  client id once more (a read, nothing signed): one Hyperliquid holds is recorded
+  and the user is told it's there and to check it still matches the position,
+  not to set it again; one it can't read, the user is told its state is unknown
+  and to check (and set it if it isn't there). A copy's are placed until its close has filled in full:
+  while a close is queued, being sent or read back they wait (its close cancels
+  what's resting), and after a close that failed they're still placed. A
+  copy's close cancels its exits by the order ids recorded and, for one not
+  recorded (placed late, its answer lost), by its client id: while that can't
+  be read the close waits (or, once it has filled, the next passes look again
+  and cancel it). An exit recorded
+  before exits carried their kind (a random client id) is taken as placed. A
+  read that fails, or no answer, is tried again on the next pass.
 - **Pauses.** Pausing Perps (or, for copies, Perps copy trading) in the admin
   panel stops queued opens that haven't been sent yet, as well as new ones.
   Closes are never paused.
@@ -380,11 +418,17 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   stop-loss or take-profit filled; if one did, nothing is sent. One that has
   only triggered (an order now, not yet filled: it may fill in part, or not at
   all) isn't taken as a close: nothing is sent, the other still rests, and the
-  close waits in the queue until it settles. If the open's
+  close waits in the queue until it settles. If anything else sold back (for a
+  short, bought back) in that market since the copy opened (the user, or a
+  liquidation: any fill but the copy's own closes and exits), nothing is sent:
+  what's held now may be the user's own, opened since, and the user is told to
+  close it on the Perps page if they want to; the copy's exits still resting are
+  cancelled. If the open's
   own outcome is still `unknown` (or an earlier close's is), it's read from
   Hyperliquid first; while Hyperliquid can't say yet (or can't be read at
-  all), nothing is sent and the close waits in the queue, tried again each
-  pass behind orders not yet tried (`tried_at`), for up to 30 minutes
+  all), or the signing service can't be reached, nothing is sent and the close
+  waits in the queue, tried again each pass behind orders not yet tried
+  (`tried_at`), for up to 30 minutes
   (`COPY_CLOSE_WAIT_MS`); then it fails and the user is told to close the copy
   on the Perps page. An immediate-or-cancel close can fill only part of the
   copy: the rest is queued as a new close at once, up to 5 closes in all
@@ -392,14 +436,25 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   the copy is fully closed, its own stop-loss and take-profit are cancelled
   (after the close, so a close that doesn't go through, or goes through only
   in part, leaves the copy protected): left resting at the copy's size, they
-  could close part of a position the user holds themselves. A close whose
-  answer was lost does the same once it's read back as filled (an exit whose
+  could close part of a position the user holds themselves. A copy's close that
+  finds nothing held (the copy already closed, by an exit or outside copying)
+  sends nothing, and still looks for and cancels them the same way. A close whose
+  answer was lost does the same once it's read back as filled (in both, that cancel is
+  recorded with the close, in the same write, so a trade service that stops
+  between the two leaves it to the passes below, which look for the copy's
+  exits again and cancel any still resting; until the cancel goes through,
+  the close tells the user it's under way and to cancel them on the Perps
+  page if that note stays, and it becomes the warning below if RektBull stops
+  trying; an exit whose
   state Hyperliquid can't give then is taken as still resting and cancelled;
   as before any order, nothing is signed unless the account still lists
   RektBull's agent, and nothing at all once the user has stopped automatic
   trading or while RektBull has paused it). If one can't be cancelled, or
   isn't for those reasons, the close says so and tells the user to cancel it
-  on the Perps page.
+  on the Perps page, and the trade service's passes (`restoreExits`, from 90
+  seconds on) send the cancel again, under the same conditions (while paused
+  it waits; once the grant or its agent has ended it stops), for up to 30
+  minutes; once it goes through the user is told it was done.
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled.
   Open copies stay open with their stop-loss, or are closed too if the user
@@ -624,6 +679,22 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   Kraken and its market hours; an index, a commodity or a pre-IPO stock has no outside price, so it needs the
   "priced only by their exchange" choice. xyz markets are isolated only, and margined in xyz's own margin: the user moves
   USDC there first. Copy trading reads the followed trader's positions on each reviewed dex.
+  - Each trader's snapshot records which dexes it covers (`hl_copy_leaders.read_dexes`). A dex read for the first time
+    (newly reviewed, or a trader followed before dexes were read) is a starting point, as at a follow: what the trader
+    already holds there isn't copied. A dex that couldn't be read (its markets or its positions) is left out of the
+    read, never taken as empty: it keeps its last snapshot (no closes, no opens there) while Hyperliquid's own perps
+    and the other dexes are still copied. A dex's metadata without its markets and margin token is a failed read,
+    never "margined in another token". A follower's own positions on the dex must be read before a copy opens there.
+    A follow that starts a trader's first snapshot while a dex can't be read starts without it (the dex isn't in
+    `read_dexes`), so the first read of that dex is its starting point; the user is told.
+    A follow of a trader whose snapshot already covers a dex that can't be read waits (503): what the trader opened
+    there meanwhile would otherwise be copied to the new follower once it's read. Each follow records what the trader
+    held when it started (`hl_copy_follows.baseline`), and none of those is copied to it as new. Each stays in the
+    baseline until a read that started after the follow has covered its market and been saved (a read started before
+    the follow but saved after it doesn't count, nor one that couldn't read that dex); from then on the snapshot holds
+    it, and a later reopen there is copied. A dex the follow's read couldn't cover (allowed while the snapshot doesn't
+    cover it either) is in the baseline whole (`* dex`): nothing held there is copied to that follow until a read started
+    after it covers that dex.
   - The relay refuses a HIP-3 order from the trade service on any other dex (`hip3_not_automatic`).
   - Position checks (proposals) cover Hyperliquid's own markets, and say so for a HIP-3 position.
 
@@ -635,6 +706,9 @@ builder fee, read from Hyperliquid's own fill data (`userFills`, `builderFee`).
   - automatic trading only on a reviewed dex;
   - `market()` finding a HIP-3 coin;
   - the account reading each dex's positions, orders and margin.
+- `test/hlCopyDexes.test.js`: malformed dex metadata as a failed read; a dex read for the first time not copied; a dex
+  that couldn't be read keeping its snapshot while Hyperliquid's own perps are still copied, and copied again once it's
+  read.
 - `test/hyperliquidApi.test.js`:
   - HIP-3 orders, cancels and leverage on a listed dex only, and from the trade service only on a reviewed one;
   - `sendAsset` signed as Hyperliquid's SDK signs it (`SEND_ASSET_SIGN_TYPES`);
@@ -724,7 +798,17 @@ the blocks refuse everyone.
   the 24-hour ledger, client ids signed once, triggers, leverage, actions it
   never signs, an agent Hyperliquid doesn't show, a key disabled in KMS.
 - `test/hlAutoLimits.test.js`: the 24-hour limit under concurrency, and orders
-  sized down to the book's share.
+  sized down to the book's share; an open's missing stop-loss and take-profit
+  placed on the next pass (with the same client ids, even while RektBull has
+  paused), read back and never sent twice when Hyperliquid took them, and left
+  to the user (who's told) once the position is gone, the price has passed the
+  trigger, automatic trading has ended, or 30 minutes have passed; one
+  Hyperliquid rejected not counted as placed, none on a position reduced since
+  the open, none for an exit recorded before exits carried their kind; a copy's
+  waiting while its close is under way, and its close cancelling one that
+  landed though its answer was lost (found by client id), waiting while that
+  can't be read; a copy's close that closes nothing once something else reduced
+  the position since the copy opened; a read-back close keeping its order id.
 - `test/hlAutoLimits.test.js` (audit B's findings, against Postgres):
   concurrent queues held to the 24-hour limit, and re-checked at send; a lost
   answer recorded as `unknown`, counted in full and read back by its client id
@@ -737,8 +821,11 @@ the blocks refuse everyone.
   stop-loss cancelled once it's fully closed, and nothing once its stop-loss
   closed it (nothing, and nothing cancelled, while it has only triggered); a
   read-back that signs no cancel once the user stopped automatic trading or
-  while RektBull has paused it, nor once the agent is gone (the grant ends); and
-  stopping a follow cancels its queued opens.
+  while RektBull has paused it, nor once the agent is gone (the grant ends), the
+  cancel then sent again by the next pass once the pause ends (never once the
+  grant has ended); a copy's close that couldn't reach the signing service
+  waiting in the queue and going out once it can; and stopping a follow cancels
+  its queued opens.
 - `test/hlAgentKeys.test.js` (one agent key per grant, against Postgres and a
   stand-in KMS that signs with real secp256k1 keys in DER, as KMS does): who
   may ask for a key, the per-account and overall caps, and one key offered at a

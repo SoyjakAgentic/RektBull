@@ -272,10 +272,74 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
 - On `rektbull-trade` and `rektbull-api`: `SIGNER_SERVICE_URL` (the signing service's URL). Until it's set, nothing
   automatic is signed, and new terms wait (the page asks the user to sign them again).
 - If automatic trading was already on before the signing service: its 24-hour ledger starts empty, so it doesn't
-  count opens made before it. Keep automatic opens stopped (the admin panel's stop for `auto_trading`) for 24 hours
-  after the switch, so every account's first day under it is a clear one. Closes keep working meanwhile.
+  count opens made before it. Pause **Perps (Hyperliquid)** in the admin panel's services for 24 hours after the switch,
+  so every account's first day under it is a clear one. That pause stops only opens (automatic and on the Perps page),
+  leverage changes and new approvals; closes, copies' closes, stop-losses, cancels and revokes go on. Don't use the
+  `auto_trading` emergency stop for this: it cancels every queued automatic order, closes included, and signs nothing
+  but the missing stop-loss or take-profit of a position already open (reduce-only: it only protects the position).
 - Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring (above), or the trade service's
-  `run.invoker` binding on `rektbull-signer`.
+  `run.invoker` binding on `rektbull-signer`. This, not the `auto_trading` stop, is what stops every signature.
+- **Upgrading to the build that places missing exits** (migration 084): first pause **Perps (Hyperliquid)** and wait
+  until no automatic order is being sent or has an answer still lost (`SELECT count(*) FROM hl_auto_intents WHERE
+  status IN ('sending', 'unknown')` is 0; the older build reads each lost one back). An exit an older build sent
+  carries a random client id the new build can't look up: if the new build read an older order back itself, it would
+  look for that order's exits by its own ids, find none, and place another.
+- **Rolling the trade service back past migration 084**: an older build neither places missing exits nor retries a
+  copy's cancels. Fence the hand-over:
+  1. Stop the current build from signing (the emergency stop above), switch on the admin panel's **Automatic trading**
+     stop (it cancels what's queued on every pass; it pauses Aster's and Polymarket's automatic trading too, for the
+     hand-over) and pause **Perps (Hyperliquid)**, and stop the copy watcher for both venues (`HL_COPY_ENABLED=false`:
+     switching off one venue's automatic trading doesn't stop it while the other's is on). Leave `HL_AUTO_ENABLED` on
+     for now: the current build still reads back orders whose answer was lost (a read, nothing signed).
+  2. Wait until its last send has ended (`SELECT count(*) FROM hl_auto_intents WHERE status = 'sending'` is 0) and no
+     order's answer is still lost (`SELECT count(*) FROM hl_auto_intents WHERE status = 'unknown'` is 0; each is read
+     back about two minutes after its answer was lost, and a filled open's exits it can't place are then marked
+     missing, for step 4). An older build would read one back itself: a copy's close it could follow with a fresh
+     close for what didn't fill, without this build's check that nothing else reduced the position since the copy
+     opened. One that still can't be read back after half an hour is set aside, and its user told: `UPDATE
+     hl_auto_intents SET status = 'failed', error = 'RektBull rolled back an update before it could read this order
+     back from Hyperliquid: check your position on the Perps page, and set or cancel its stop-loss and take-profit (for
+     a copy''s close, close what is left of the copy).' WHERE status = 'unknown'`.
+  3. Switch it off (`HL_AUTO_ENABLED=false`) and wait for nothing new in its logs, so nothing is recorded after the
+     list below is taken.
+  4. List what's pending (`SELECT id, account_id, coin, side, status, error FROM hl_auto_intents WHERE
+     exits_missing_since IS NOT NULL`): an open whose stop-loss or take-profit isn't placed, or a copy's close whose
+     exits aren't cancelled yet (or not yet looked for). Hand each over to its user, durably, so a later upgrade back to
+     this build never places an exit the user has set themselves by then (it looks only for its own):
+     `UPDATE hl_auto_intents SET exits_missing_since = NULL, error = COALESCE(error || ' ', '') || 'RektBull has
+     stopped doing this while it rolled back an update: check your position on the Perps page, and set or cancel its
+     stop-loss and take-profit there.' WHERE exits_missing_since IS NOT NULL`, and tell each of them the same.
+  5. Cancel the copy closes still queued (`SELECT id, account_id, coin, error FROM hl_auto_intents WHERE status =
+     'queued' AND close_of IS NOT NULL`; the **Automatic trading** stop cancels them, but check), as stopping a follow does (`UPDATE
+     hl_auto_intents SET status = 'cancelled', error = 'Cancelled while RektBull rolled back an update: close the copy
+     on the Perps page if it is still open.', finished_at = now() WHERE status = 'queued' AND close_of IS NOT NULL`),
+     and tell their users too: an older build would send them without this build's check that nothing else reduced
+     the position since the copy opened.
+  6. Reset every trader's snapshot (`UPDATE hl_copy_leaders SET read_at = NULL`). An older build ignores which dexes a
+     trader's snapshot covers (migration 083) and each follow's starting positions (085), so it could copy as new what
+     a follower's trader held when they followed, or held on a dex this build hadn't read yet. After the reset it takes
+     its first read of each trader as the starting point, as at a first follow, and copies only what's opened after
+     it: an open between this build's last read and that one isn't copied, and **a close in that gap isn't either**.
+  7. Start the older build with `HL_COPY_ENABLED` back on, lift the **Automatic trading** stop and unpause, and as soon
+     as it has read every followed trader (`SELECT count(*) FROM hl_copy_leaders
+     l WHERE read_at IS NULL AND EXISTS (SELECT 1 FROM hl_copy_follows f WHERE f.leader = l.leader AND f.status =
+     'active')` is 0), find the copies whose trader closed in the gap: open copies the trader's new snapshot doesn't
+     hold on the same side (a copy whose close was queued is already marked closed). Run it at once: a trader who
+     closed in the gap and has reopened on the same side by then isn't found, and their follower's copy stays open as a
+     copy of the new position (closed when the trader closes it, or by its own stop-loss).
+
+     ```sql
+     SELECT t.id, f.account_id, f.leader, t.coin, t.side FROM hl_copy_trades t
+       JOIN hl_copy_follows f ON f.id = t.follow_id
+       LEFT JOIN hl_copy_leader_positions p ON p.leader = f.leader AND p.coin = t.coin AND p.side = t.side
+      WHERE t.status = 'open' AND p.leader IS NULL;
+     ```
+
+     Mark each one closed, so a later read never closes it out of what the user holds by then, and tell its user to
+     close it themselves, on the Perps page (or the Aster page, for a copy on Aster): marking it closed closes nothing
+     at the venue. `UPDATE hl_copy_trades SET status = 'closed', closed_at = now(), reason = 'Its trader
+     closed while RektBull rolled back an update: close it on the Perps page if it is still open, and cancel its
+     stop-loss and take-profit.' WHERE id IN (…)`.
 
 ## The checks service and its keys
 

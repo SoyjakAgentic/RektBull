@@ -155,6 +155,7 @@ async function sign(req, { now = Date.now() } = {}) {
   const stored = await ledger.terms(agent);
   let t = null;
   let ended = false;
+  let usedTerms = false; // something below was checked against the terms: signed only while they're still in force
   if (stored) {
     // Checked again as signed: the records hold only what the user's wallet signed.
     const v = terms.verify({ terms: stored.terms, chain_id: Number(stored.chain_id), signature: stored.signature }, { account, agent, now: Math.min(now, Number(stored.terms.validUntil)) });
@@ -167,7 +168,8 @@ async function sign(req, { now = Date.now() } = {}) {
     if (ended) no('The terms this user signed for automatic trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409);
     if (!t) no(`${what} needs the user's signed terms for automatic trading. They sign them once on the Perps page.`, 'no_terms', 409);
     // The trade service and this service must agree on which terms are in force: the latest the user signed reached here.
-    if (Number(req.terms_issued_at) !== t.terms.issuedAt) no('The terms the trade service holds for this grant aren\'t the ones the user last sent here: nothing that needs terms is signed until they agree (the user signs them again on the Perps page).', 'terms_not_current', 409);
+    if (Number(req.terms_issued_at) !== t.terms.issuedAt) no(TERMS_NOT_CURRENT, 'terms_not_current', 409);
+    usedTerms = true;
   };
   const band = env.hlAutoPriceBandBps / 10000;
   const checks = [];
@@ -222,9 +224,13 @@ async function sign(req, { now = Date.now() } = {}) {
     return H.signL1(signer, action, opts);
   };
   let signature;
-  if (open) {
-    await settleAccount(account);
+  if (open) await settleAccount(account);
+  if (usedTerms) {
+    // Checked against the terms read above: signed only if they're still the ones in force, and newer terms wait for
+    // this signature (their row is held), so a lower cap sent meanwhile is never signed past.
     signature = await ledger.withAccount(account, async c => {
+      if (!await ledger.termsStill(c, agent, t.terms.issuedAt)) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409);
+      if (!open) return signNow(c);
       const used = await ledger.usedToday(c, account);
       if (used + open.notional > t.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${t.terms.maxDayUsd} a day.`, 'over_day_limit');
       const { rowCount } = await c.query(
@@ -239,6 +245,8 @@ async function sign(req, { now = Date.now() } = {}) {
   const payload = { action, nonce, signature, expiresAfter };
   return { payload: relay.check(payload, { wallet: account, auto: true, hip3, now }).payload, checks };
 }
+
+const TERMS_NOT_CURRENT = 'The terms the trade service holds for this grant aren\'t the ones the user last sent here: nothing that needs terms is signed until they agree (the user signs them again on the Perps page).';
 
 /**
  * Stores terms the user signed (sent on by the API as they arrive). Refused unless signed by the account's own wallet,

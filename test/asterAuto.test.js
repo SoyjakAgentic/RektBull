@@ -81,7 +81,14 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   const hl = require('../src/providers/hyperliquid');
   hl._reset();
   const held = { [leader]: [hlPos('ETH', 2, 3000)] };
-  hl.setTransport(async (_p, b) => (b.type === 'clearinghouseState' ? { marginSummary: { accountValue: '1000' }, assetPositions: held[b.user] || [] } : null));
+  // As Hyperliquid answers: a HIP-3 dex's positions (xyz:...) only when that dex is asked for, and xyz listed in USDC.
+  const XYZ = [{ universe: [{ name: 'xyz:TSLA', szDecimals: 3, maxLeverage: 10 }], collateralToken: 0 }, [{ markPx: '400', oraclePx: '400' }]];
+  hl.setTransport(async (_p, b) => {
+    if (b.type === 'clearinghouseState') return { marginSummary: { accountValue: '1000' }, assetPositions: (held[b.user] || []).filter(x => (x.position.coin.split(':')[1] ? x.position.coin.split(':')[0] : '') === (b.dex || '')) };
+    if (b.type === 'perpDexs') return [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x1' }];
+    if (b.type === 'metaAndAssetCtxs' && b.dex === 'xyz') return XYZ;
+    return null;
+  });
 
   const { issueToken } = require('../src/auth/siwe');
   const server = require('../src/app').createApp().listen(0);

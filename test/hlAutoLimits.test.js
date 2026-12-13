@@ -5,7 +5,10 @@
  *   - an order whose answer is lost is 'unknown', counted at its full amount, then read back by its client id;
  *   - nothing is signed for an account whose own list of agents doesn't hold RektBull's (the grant ends);
  *   - a copy's close closes only what the copy filled, and nothing once its own stop-loss closed it;
- *   - stopping a follow cancels the opens it queued.
+ *   - stopping a follow cancels the opens it queued;
+ *   - an open that filled without its stop-loss and take-profit gets them placed by the next passes (read back by client
+ *     id first, never sent twice; not while the position is gone or the price has passed the trigger; not held up by
+ *     RektBull's pause).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -47,7 +50,7 @@ async function setup(t) {
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
   await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const s = {
-    db, acct, wallet, sent: [], held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
+    db, acct, wallet, sent: [], lost: [], loseTriggers: 0, held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
     onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
   };
   hl._reset();
@@ -56,6 +59,12 @@ async function setup(t) {
   t.after(hlSigner.outsidePrices(() => fixture('metaAndAssetCtxs')));
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
+      // A stop-loss or take-profit whose answer is lost on the way back (Hyperliquid may or may not have it).
+      if (s.loseTriggers && body.action.type === 'order' && body.action.orders.some(o => o.t.trigger)) {
+        s.loseTriggers -= 1;
+        s.lost.push(body);
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
       s.sent.push(body);
       if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => s.onOrder(o)) } } };
       if (body.action.type === 'cancel') return { status: 'ok', response: { type: 'cancel', data: { statuses: body.action.cancels.map(() => 'success') } } };
@@ -64,6 +73,11 @@ async function setup(t) {
     if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
     if (body.type === 'orderStatus') return s.orderStatus(body);
     if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
+    if (body.type === 'clearinghouseState' && s.onAccountRead) { // something happening while an order is being checked
+      const f = s.onAccountRead;
+      s.onAccountRead = null;
+      await f();
+    }
     if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
     const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], maxBuilderFee: 100,
@@ -136,6 +150,7 @@ test('an order whose answer is lost is unknown, counted in full, then read back 
   assert.equal(r.status, 'done');
   assert.equal(Number(r.filled_usd), Math.round((half * 65000 + (Number(entry.s) - half) * 65100) * 100) / 100, 'counted at what it filled at');
   assert.equal(r.result.at(-1).avg_px, (half * 65000 + (Number(entry.s) - half) * 65100) / Number(entry.s));
+  assert.equal(r.result.at(-1).oid, 77, 'its order id kept: a copy\'s own close is told apart from other fills by it');
 
   // One Hyperliquid never saw (its expiresAfter long past) was never placed: it stops counting.
   const j = await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, status, finished_at)
@@ -271,6 +286,8 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   assert.deepEqual(readBack[0].action.cancels.map(c => c.o), [2]);
   ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
   assert.equal(lc.status, 'done'); assert.ok(lc.result.some(x => x.cancelled?.includes(2)));
+  assert.equal(lc.exits_missing_since, null, 'the cleanup recorded with the close is done: nothing left for the next passes');
+  assert.ok(lc.result.some(x => x.close_cleanup) && lc.result.some(x => x.rechecked));
 
   // 2b. A copy whose answer was lost: its close is sized from what Hyperliquid says it filled, not what it asked for.
   s.orderStatus = () => ({ status: 'unknownOid' });
@@ -433,6 +450,112 @@ test('a copy whose result couldn\'t be recorded keeps its stop-loss: its close c
   assert.doesNotMatch(o2.error, /weren't placed/, 'its stop-loss was placed, and the user isn\'t told otherwise');
 });
 
+/** A copy whose close, its answer lost, is read back as filled in full, and the service stops before its stop-loss is cancelled. */
+async function readBackThenStop(t) {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 77 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH'`);
+  assert.equal(open.status, 'done'); assert.deepEqual(open.result.filter(x => x.exit && x.oid).map(x => x.oid), [2]);
+  const copied = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  // The trader closes; the user holds 5 ETH of their own too. The copy's close is sent, and its answer lost.
+  s.held[s.wallet] = [pos('ETH', copied + 5, 1832)];
+  s.held[leader] = [];
+  s.fills = [{ oid: 77, sz: String(copied), px: '1832' }];
+  const keep = s.onOrder;
+  s.onOrder = o => { if (o.r && !o.t.trigger) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return keep(o); };
+  await copy.watch(leader); await auto.tick();
+  s.onOrder = keep;
+  let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(lc.status, 'unknown');
+  // Read back as filled in full, but the service stops right after recording it, before the stop-loss is cancelled.
+  s.orderStatus = b => (b.oid === auto.cloidOf(lc)
+    ? { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(copied), sz: '0', limitPx: '1800' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: String(copied), sz: String(copied), limitPx: '1700' } } });
+  s.fills = [{ oid: 77, sz: String(copied), px: '1832' }, { oid: 99, sz: String(copied), px: '1832' }];
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [lc.id]);
+  const query = s.db.query;
+  s.db.query = async (sql, params) => {
+    if (/^SELECT \* FROM hl_auto_intents WHERE id = \$1/.test(sql) && params?.[0] === open.id) throw new Error('the service stopped');
+    return query.call(s.db, sql, params);
+  };
+  let n = s.sent.length;
+  try { await auto.reconcile(); } finally { s.db.query = query; }
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'cancel').length, 0, 'stopped before the cancel');
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.status, 'done');
+  assert.ok(lc.exits_missing_since, 'the cleanup was recorded with the close');
+  assert.match(lc.error, /stop-loss and take-profit are being cancelled: if this note stays, cancel them on the Perps page/, 'the user is told now');
+  return { s, lc };
+}
+
+test('a copy\'s close read back as filled records its exits\' cleanup with it: a stop before the cancel leaves it to the next passes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const rb = await readBackThenStop(t);
+  const { s } = rb;
+  let { lc } = rb;
+  let n;
+  // The next passes find the stop-loss still resting and cancel it.
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [lc.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.exits_missing_since, null);
+  assert.ok(lc.result.some(x => x.rechecked) && lc.result.some(x => x.cancelled?.includes(2)));
+  assert.doesNotMatch(lc.error, /being cancelled/); assert.match(lc.error, /Its stop-loss and take-profit were cancelled\./);
+  // Nothing more is sent after that.
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(s.sent.length, n);
+});
+
+test('a copy\'s close read back as filled whose exits the next passes can\'t cancel in time warns the user', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const rb = await readBackThenStop(t);
+  const { s } = rb;
+  let { lc } = rb;
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [lc.id]);
+  const n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(s.sent.length, n, 'given up: nothing sent');
+  ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+  assert.equal(lc.exits_missing_since, null);
+  assert.doesNotMatch(lc.error, /being cancelled/);
+  assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the warning stays');
+});
+
+test('a copy\'s close with nothing held still looks for the copy\'s stop-loss and cancels it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 77 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long' AND coin = 'ETH'`);
+  assert.equal(open.status, 'done');
+  // The user closed the ETH themselves; the copy's stop-loss still rests. Then the trader closes.
+  s.held[s.wallet] = [];
+  s.held[leader] = [];
+  s.orderStatus = b => (b.oid === 2 ? { status: 'order', order: { status: 'open', order: { oid: 2, origSz: '0.05', sz: '0.05' } } } : { status: 'unknownOid' });
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const after = s.sent.slice(n);
+  assert.equal(after.filter(b => b.action.type === 'order').length, 0, 'nothing to close');
+  const cancels = after.filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(c => c.o)), [2], 'its stop-loss is cancelled');
+  const { rows: [cl] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(cl.status, 'failed');
+  assert.match(cl.error, /There is no ETH position to close: the copy is already closed/);
+  assert.ok(cl.result.some(x => x.cancelled?.includes(2)));
+  assert.equal(cl.exits_missing_since, null);
+});
+
 test('a copy its stop-loss already closed isn\'t closed again, and its take-profit, still resting, is cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const leader = ethers.Wallet.createRandom().address.toLowerCase();
@@ -460,6 +583,51 @@ test('a copy its stop-loss already closed isn\'t closed again, and its take-prof
   const { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
   assert.equal(c.status, 'failed'); assert.match(c.error, /already closed by its own stop-loss/);
   assert.ok(c.result.some(x => x.cancelled?.includes(exits[1])));
+  assert.doesNotMatch(c.error, /being cancelled/, 'cancelled: the note that it was under way is gone');
+  assert.equal(c.exits_missing_since, null);
+});
+
+test('a copy\'s close that sends nothing records its exits\' cancel with it: a stop in between leaves it to the next passes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  let next = 10;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const exits = open.result.filter(x => x.exit && x.oid).map(x => x.oid);
+  s.orderStatus = b => (b.oid === exits[0] ? { status: 'order', order: { status: 'filled', order: { origSz: '1', sz: '0', limitPx: '1700' } } }
+    : { status: 'order', order: { status: 'open', order: { origSz: '1', sz: '1', limitPx: '2000' } } });
+  s.held[s.wallet] = [pos('ETH', 1, 1832)];
+  s.held[leader] = [];
+  // The service stops right after recording the failed close, before the take-profit is cancelled.
+  const query = s.db.query;
+  let recorded = false;
+  s.db.query = async (sql, params) => {
+    if (recorded && /^SELECT \* FROM hl_auto_intents WHERE id = \$1/.test(sql) && params?.[0] === open.id) throw new Error('the service stopped');
+    const out = await query.call(s.db, sql, params);
+    if (/SET status = 'failed', error = \$2, finished_at = now\(\),\s+result/.test(sql)) recorded = true;
+    return out;
+  };
+  let n = s.sent.length;
+  try { await copy.watch(leader); await auto.tick(); } finally { s.db.query = query; }
+  assert.ok(recorded);
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'cancel').length, 0, 'stopped before the cancel');
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed');
+  assert.ok(c.exits_missing_since, 'the cancel was recorded with the failed close');
+  assert.match(c.error, /already closed by its own stop-loss.*stop-loss and take-profit are being cancelled: if this note stays/);
+  // The next passes cancel the take-profit and tell the user.
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [c.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(x => x.o)), [exits[1]]);
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.exits_missing_since, null);
+  assert.match(c.error, /Its stop-loss and take-profit were cancelled\./);
 });
 
 test('a copy whose stop-loss has triggered but not filled isn\'t closed yet, and its take-profit isn\'t cancelled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -535,10 +703,63 @@ test('a read-back signs no cancel once the user has stopped automatic trading, w
     assert.equal(lc.status, 'done', 'what it did is still recorded');
     assert.ok(lc.result.some(x => x.not_cancelled?.includes(2)));
     assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/, 'the user is told to cancel it');
-    if (how === 'paused') await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+    assert.ok(lc.exits_missing_since, 'its cancel is to be tried again');
+    // The next passes: while paused, nothing; once the pause ends, the cancel is sent again (and the user told it was
+    // done); once the grant has ended, never.
+    await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [lc.id]);
+    await auto.restoreExits();
+    if (how === 'paused') {
+      assert.equal(s.sent.slice(n).length, 0, 'paused: nothing signed yet');
+      await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+      await auto.restoreExits();
+      const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+      assert.equal(cancels.length, 1);
+      assert.deepEqual(cancels[0].action.cancels.map(c => c.o), [2]);
+      ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+      assert.equal(lc.exits_missing_since, null);
+      assert.match(lc.error, /its stop-loss and take-profit were cancelled after a delay/);
+      assert.doesNotMatch(lc.error, /couldn't be cancelled/);
+    } else {
+      assert.equal(s.sent.slice(n).length, 0, `${how}: nothing signed`);
+      ({ rows: [lc] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [lc.id]));
+      assert.equal(lc.exits_missing_since, null, 'given up: the user was told');
+      assert.match(lc.error, /couldn't be cancelled: cancel it on the Perps page/);
+    }
     const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE account_id = $1', [s.acct.id]);
     assert.equal(g.status, how === 'paused' ? 'active' : 'revoked', `${how}: the grant`);
   }
+});
+
+test('a copy\'s close that couldn\'t reach the signing service waits and is tried again; it isn\'t dropped', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const eth = Number(orders(s).find(b => !b.action.orders[0].r && !b.action.orders[0].t.trigger).action.orders[0].s);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  s.orderStatus = b => (b.oid === 2 ? { status: 'order', order: { status: 'open', order: { origSz: String(eth), sz: String(eth), limitPx: '1700' } } } : { status: 'unknownOid' });
+  s.fills = [];
+  // The trader closes; the signing service can't be reached.
+  const signerClient = require('../src/signer/client');
+  const sign = signerClient.sign;
+  t.after(() => { signerClient.sign = sign; });
+  signerClient.sign = async () => { throw new signerClient.SignerUnavailable('RektBull\'s signing service couldn\'t be reached (ECONNREFUSED)'); };
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued', 'back in the queue');
+  assert.match(c.error, /Waiting: RektBull's signing service couldn't be reached/);
+  assert.equal(s.sent.length, n, 'nothing sent');
+  // It's back: the close goes out.
+  signerClient.sign = sign;
+  await auto.tick();
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'done');
+  assert.ok(s.sent.slice(n).some(b => b.action.type === 'order' && b.action.orders[0].r && !b.action.orders[0].t.trigger), 'the copy closed');
 });
 
 test('an order bigger than its share of the book is sized down, and says why; one too small for any order isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -564,4 +785,266 @@ test('an order bigger than its share of the book is sized down, and says why; on
   const { rows: [j] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, [s.acct.id]);
   assert.equal(j.status, 'failed');
   assert.match(j.error, /book is too thin/);
+});
+
+test('an open checked against terms that changed meanwhile isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  // The user's newer terms are written to the grant while the open is being checked (setTerms writes them before
+  // sending them to the signing service).
+  s.onAccountRead = () => s.db.query(`UPDATE hl_auto_grants SET terms = jsonb_set(terms, '{issuedAt}', to_jsonb((terms->>'issuedAt')::bigint + 1000))`);
+  const n = s.sent.length;
+  await auto.tick();
+  assert.equal(s.onAccountRead, null, 'the terms changed mid-check');
+  const { rows: [r] } = await s.db.query(`SELECT status, error FROM hl_auto_intents WHERE side = 'long'`);
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /terms for automatic trading changed while this was being checked/);
+  assert.equal(s.sent.length, n, 'nothing sent');
+});
+
+/** An open with a stop-loss and take-profit that filled, but whose exits' answer was lost: the row, the exits sent. */
+async function openWithLostExits(s, o = {}) {
+  s.onOrder = x => (x.t.trigger ? { resting: { oid: 900 + (x.t.trigger.tpsl === 'tp' ? 1 : 0) } } : { filled: { totalSz: x.s, avgPx: o.avgPx || x.p, oid: 55 } });
+  s.loseTriggers = 1;
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.equal(r.status, 'done');
+  assert.ok(r.exits_missing_since, 'marked: its exits are still to place');
+  assert.match(r.error, /stop-loss or take-profit isn't placed yet: RektBull is placing it/);
+  s.loseTriggers = 0; // (unused when the signing service refused the exits before they were sent)
+  const entry = r.result.find(x => x.filled && !x.exit);
+  s.held[s.wallet] = [pos('BTC', entry.size, entry.avg_px)];
+  // Past the exits' expiresAfter: the next pass may place them.
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [r.id]);
+  return r;
+}
+const row = async (s, id) => (await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [id])).rows[0];
+const triggersSent = (s, from) => s.sent.slice(from).filter(b => b.action.type === 'order' && b.action.orders.some(o => o.t.trigger));
+
+test('an open whose stop-loss and take-profit weren\'t placed gets them on the next pass, even while RektBull has paused', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const r = await openWithLostExits(s);
+  assert.equal(s.lost.length, 1);
+  const stops = require('../src/admin/stops');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+  t.after(() => stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+  // Hyperliquid never had them: placed now, with the client ids they were first sent with.
+  const n = s.sent.length;
+  await auto.tick();
+  const sent = triggersSent(s, n);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].action.orders.map(o => [o.t.trigger.tpsl, o.r, o.c]), [['sl', true, auto.exitCloid(r, 'sl')], ['tp', true, auto.exitCloid(r, 'tp')]]);
+  assert.deepEqual(sent[0].action.orders.map(o => o.c), s.lost[0].action.orders.map(o => o.c), 'the same client ids as the lost send');
+  const u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /Its stop-loss and take-profit were placed after a delay/);
+  assert.deepEqual(u.result.filter(x => x.exit && x.oid).map(x => x.tpsl), ['sl', 'tp']);
+  // Done: the next pass sends nothing.
+  await auto.tick();
+  assert.equal(triggersSent(s, n).length, 1);
+});
+
+test('missing exits Hyperliquid took after all are read back, never sent twice; none once the position is gone; none past the price', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  let r = await openWithLostExits(s);
+  // The lost send landed: Hyperliquid knows both client ids.
+  s.orderStatus = b => ([auto.exitCloid(r, 'sl'), auto.exitCloid(r, 'tp')].includes(b.oid)
+    ? { status: 'order', order: { status: 'open', order: { oid: b.oid === auto.exitCloid(r, 'sl') ? 900 : 901, origSz: '0.001', sz: '0.001' } } }
+    : { status: 'unknownOid' });
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing sent twice');
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 900], ['tp', 901]]);
+
+  // The position was closed meanwhile: nothing to protect, nothing placed, and the user told.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  r = await openWithLostExits(s);
+  s.held[s.wallet] = [];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /The position was closed before its stop-loss and take-profit was placed: none is needed now/);
+
+  // The price has passed the stop-loss (filled 20% over the mark: its 5% stop is above it): the take-profit is placed,
+  // the stop-loss isn't (it would fire at once), and the user is told to close or protect the position.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  const mark = Number(fixture('metaAndAssetCtxs')[1][0].markPx);
+  r = await openWithLostExits(s, { avgPx: String(Math.round(mark * 1.2)) });
+  n = s.sent.length;
+  await auto.restoreExits();
+  const sent = triggersSent(s, n);
+  assert.deepEqual(sent.flatMap(b => b.action.orders.map(o => o.t.trigger.tpsl)), ['tp']);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /Its take-profit was placed after a delay\. The price \(.*\) passed its stop-loss \(.*\) before it could be placed, so it wasn't: close or protect the position on the Perps page/);
+});
+
+test('missing exits are left to the user, and they\'re told, once automatic trading ends or after 30 minutes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  let r = await openWithLostExits(s);
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [r.id]);
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /its stop-loss and take-profit couldn't be placed: RektBull tried for 30 minutes\. Set them on the Perps page/);
+
+  await s.db.query('DELETE FROM hl_auto_intents');
+  r = await openWithLostExits(s);
+  await auto.revoke(s.acct);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.match(u.error, /couldn't be placed: automatic trading ended for this account first\. Set them on the Perps page/);
+
+  // Handed back only after looking for them: the lost send's stop-loss landed (Hyperliquid holds it), its take-profit
+  // can't be read. The user isn't told to set the stop-loss again, and is told the take-profit's state is unknown.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  await s.db.query(`UPDATE hl_auto_grants SET status = 'active'`).catch(() => {});
+  r = await openWithLostExits(s);
+  s.orderStatus = b => {
+    if (b.oid === auto.exitCloid(r, 'sl')) return { status: 'order', order: { status: 'open', order: { oid: 950, origSz: '0.001', sz: '0.001' } } };
+    if (b.oid === auto.exitCloid(r, 'tp')) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return { status: 'unknownOid' };
+  };
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [r.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing signed');
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /Hyperliquid shows its stop-loss placed though the answer was lost: check on the Perps page/);
+  assert.match(u.error, /Whether its take-profit was placed \(its answer was lost\) couldn't be read from Hyperliquid, and RektBull has stopped trying: check the Perps page, and set it there if it isn't/);
+  assert.doesNotMatch(u.error, /couldn't be placed/, 'not told either failed: one is there, the other unknown');
+  assert.deepEqual(u.result.filter(x => x.read_back).map(x => [x.tpsl, x.oid]), [['sl', 950]], 'recorded: a copy\'s close would cancel it');
+});
+
+test('missing exits: one Hyperliquid rejected isn\'t counted as placed; none on a position reduced since; none for exits recorded before they carried their kind', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  // The lost send reached Hyperliquid, which rejected the stop-loss and never saw the take-profit: the take-profit is
+  // placed, the stop-loss isn't sent again under its client id, and the user is told.
+  let r = await openWithLostExits(s);
+  s.orderStatus = b => (b.oid === auto.exitCloid(r, 'sl') ? { status: 'order', order: { status: 'rejected', order: { oid: 960, origSz: '0.001', sz: '0.001' } } } : { status: 'unknownOid' });
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.deepEqual(triggersSent(s, n).flatMap(b => b.action.orders.map(o => o.t.trigger.tpsl)), ['tp']);
+  let u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.deepEqual(u.result.filter(x => x.exit && x.oid).map(x => x.tpsl), ['tp'], 'the rejected stop-loss isn\'t recorded as placed');
+  assert.match(u.error, /Its take-profit was placed after a delay\. The position opened, but its stop-loss couldn't be placed: Hyperliquid shows it rejected\. Set it on the Perps page/);
+
+  // Something sold BTC since the open (the user closed it and opened another long): the old open's exits, at its fill
+  // price, aren't put on what's held now.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  r = await openWithLostExits(s);
+  s.fills = [{ coin: 'BTC', side: 'A', time: Date.now(), oid: 4242, sz: '0.001', px: '65000' }];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /its stop-loss and take-profit couldn't be placed: the position was reduced or closed since it opened/);
+  s.fills = [];
+
+  // An exit recorded before exits carried their kind (a random client id that can't be read back): taken as placed.
+  await s.db.query('DELETE FROM hl_auto_intents');
+  r = await openWithLostExits(s);
+  await s.db.query(`UPDATE hl_auto_intents SET result = result || '[{"exit": true, "resting": true, "oid": 700}]'::jsonb WHERE id = $1`, [r.id]);
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0, 'nothing sent twice');
+  assert.equal((await row(s, r.id)).exits_missing_since, null);
+});
+
+test('a copy\'s missing exits wait while its close is under way; its close cancels one that landed though its answer was lost', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.loseTriggers = 1; // the copy's stop-loss is sent, and its answer lost
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  s.loseTriggers = 0;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.ok(open.exits_missing_since);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [open.id]);
+
+  // The trader closes: the copy is marked closed as its close is queued, but nothing has closed yet. The missing
+  // stop-loss isn't given up on (the close could still fail), and isn't placed while the close is on its way.
+  s.held[leader] = [];
+  await copy.watch(leader);
+  const { rows: [c] } = await s.db.query(`SELECT status FROM hl_copy_trades WHERE open_intent = $1`, [open.id]);
+  assert.equal(c.status, 'closed');
+  let n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(s.sent.length, n, 'nothing sent');
+  assert.ok((await row(s, open.id)).exits_missing_since, 'still to place');
+
+  // The lost stop-loss did land: the close finds it by its client id, though its order id was never recorded, and
+  // cancels it, so it can't close part of the user's own ETH later.
+  s.orderStatus = b => (b.oid === auto.exitCloid(open, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 950, origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
+  n = s.sent.length;
+  await auto.tick();
+  const { rows: [cl] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(cl.status, 'done');
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.deepEqual(cancels.flatMap(b => b.action.cancels.map(x => x.o)), [950]);
+  // Its close filled: nothing is left to protect (and Hyperliquid now shows the stop-loss cancelled).
+  s.orderStatus = b => (b.oid === auto.exitCloid(open, 'sl') ? { status: 'order', order: { status: 'canceled', order: { oid: 950, origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
+  s.held[s.wallet] = [];
+  n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 0);
+  const u = await row(s, open.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /The copy closed before its stop-loss was placed: none is needed now/);
+});
+
+test('a copy\'s close looks for an exit recorded without its order id, and waits while it can\'t be read; it closes nothing once something else reduced the position', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.loseTriggers = 1; // the copy's stop-loss is sent, and its answer lost
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  s.loseTriggers = 0;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+
+  // The trader closes; whether the lost stop-loss reached Hyperliquid can't be read: the close waits, nothing sent.
+  s.orderStatus = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  s.held[leader] = [];
+  let n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  let { rows: [c] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued');
+  assert.match(c.error, /Waiting: .*couldn't be read from Hyperliquid/);
+  assert.equal(s.sent.length, n, 'nothing sent');
+
+  // Read now (Hyperliquid never had it); meanwhile the user sold ETH themselves and holds a new long: what's held may be
+  // theirs, so nothing is closed, and they're told.
+  s.orderStatus = () => ({ status: 'unknownOid' });
+  s.fills = [{ coin: 'ETH', side: 'A', time: Date.now(), oid: 4243, sz: String(eth), px: '1840' }];
+  await s.db.query(`UPDATE hl_auto_intents SET tried_at = NULL WHERE id = $1`, [c.id]);
+  n = s.sent.length;
+  await auto.tick();
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'failed');
+  assert.match(c.error, /Nothing to close: your ETH position was reduced outside copying since the copy opened, so what's held now may be your own/);
+  assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'the user\'s ETH isn\'t touched');
 });
