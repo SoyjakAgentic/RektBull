@@ -13,7 +13,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
-| 9 | Automatic trading when the account's linked wallet changes | Code | To build |
+| 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
 
 ## 1. Key storage for the agent keys
 
@@ -149,7 +149,7 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
 - **Also:** a new exception in CLAUDE.md, like Aster's; the key stored by envelope encryption (item 1); the same
   market-risk opt-ins as the other venues.
 
-## 9. Automatic trading when the account's linked wallet changes
+## 9. Automatic trading when the account's linked wallet changes; copied-share accounting
 
 Found in CodeRabbit's review of PR #185. An account can unlink its EVM wallet and link another while an automatic-trading
 permission the first wallet signed is still on (an Aster grant, a Polymarket Session Key on the first wallet's Deposit
@@ -162,6 +162,12 @@ key, and a market risk is turned on only in a session that wallet signed in to. 
   different Deposit Wallet, a copied sale could count shares bought in the old one (capped by the new wallet's own
   balance).
 
-The fix: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
+- Also without a wallet change (CodeRabbit, same review): Polymarket's tally of copied shares subtracts only the sales
+  copying made. If the user sells copied shares by hand and later buys the same outcome themselves, a trader's later
+  exit could sell those shares (in any book, thin or deep). The fix: cap what copying sells at the shares copying bought
+  that the wallet still holds since the last copied buy, reading the wallet's own trades (Polymarket's data API) for
+  sales copying didn't make, and say on the page that selling copied shares by hand ends copying's claim to them.
+
+The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
