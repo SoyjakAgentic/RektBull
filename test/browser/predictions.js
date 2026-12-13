@@ -237,6 +237,22 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     const { rows: [co] } = await db.query(`SELECT source, copy_signal_id, status FROM polymarket_orders WHERE source = 'copy'`);
     assert.equal(co.status, 'submitted'); assert.ok(co.copy_signal_id);
     console.log('✔ copy trading: a trader found, followed, and their trade copied with a tap, signed by the wallet');
+    // A save sends the follow as the page showed it, every setting the server checks (the filters without a field too), so
+    // one from a page older than another save is refused (the server's side: test/polymarketCopy.test.js). Answered here,
+    // not by the server, to stay within its rate limit.
+    let put = null;
+    await page.route('**/v1/polymarket/copy/follows/*', r => {
+      if (r.request().method() !== 'PUT') return r.fallback();
+      put = JSON.parse(r.request().postData());
+      return r.fulfill({ status: 409, json: { error: 'changed', message: 'This follow was changed elsewhere since this page showed it.' } });
+    });
+    await page.locator('#copy-follows button', { hasText: 'Save' }).click();
+    await page.locator('#copy-msg', { hasText: 'changed elsewhere' }).waitFor();
+    const { rows: [fl] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active'`, [LEADER]);
+    assert.deepEqual(put.seen, { order_usd: Number(fl.order_usd), max_over_cents: Number(fl.max_over_cents), automatic: fl.automatic, follow_sells: fl.follow_sells,
+      alerts: fl.alerts, thin_books: fl.thin_books, min_hours_left: Number(fl.min_hours_left), min_leader_usd: Number(fl.min_leader_usd), label: fl.label });
+    await page.unroute('**/v1/polymarket/copy/follows/*');
+    console.log('✔ copy trading: a save sends the follow as the page showed it');
     assert.deepEqual(errors, []);
     console.log('ok: the Predictions page');
   } finally {

@@ -71,8 +71,12 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
   await t.test('download: everything about the account in one file; not with an extension token', async () => {
     // A stopped follow whose thin-book choice (and the wallet that accepted it) is still kept.
     await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, status, thin_books, thin_books_by) VALUES (gen_random_uuid(), $1, $2, 5, 'stopped', true, $3)`, [acct.id, '0x' + 'cd'.repeat(20), acct.wallet]);
+    // An ended Aster grant, with the market risk the user opted into.
+    await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, opt_ins, status, ended_at)
+      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now(), 50, 200, 3, '{thin}', 'revoked', now())`, [acct.id, acct.wallet]);
     const r = await call('GET', '/v1/me/export');
     assert.equal(r.status, 200);
+    assert.deepEqual(r.body.aster_auto_grants[0].opt_ins, ['thin']);
     assert.equal(r.body.account.email, 'me@example.com');
     assert.deepEqual([r.body.polymarket_copy_follows[0].thin_books, r.body.polymarket_copy_follows[0].thin_books_by], [true, acct.wallet]);
     assert.equal(r.body.credit_ledger[0].delta_cents, 500);

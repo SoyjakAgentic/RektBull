@@ -46,6 +46,7 @@ const TABLES = {
   yield_moves: 'SELECT wallet, chain, asset, from_protocol, to_protocol, amount_raw, fee_raw, fee_bps, fee_wallet, status, tx_hashes, fee_paid_raw, created_at, confirmed_at FROM yield_moves WHERE account_id = $1 ORDER BY created_at',
   yield_permissions: 'SELECT wallet, chain_id, router, status, expires_at, created_at, revoked_at FROM yield_permissions WHERE account_id = $1',
   yield_auto_actions: 'SELECT a.kind, a.from_venue, a.to_venue, a.asset, a.amount_raw, a.reason, a.status, a.tx_hash, a.created_at FROM yield_auto_actions a JOIN yield_permissions p ON p.id = a.permission_id WHERE p.account_id = $1 ORDER BY a.created_at',
+  aster_auto_grants: 'SELECT wallet, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, status, created_at, ended_at FROM aster_auto_grants WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_follows: 'SELECT leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by, status, created_at, stopped_at FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY created_at',
   gmx_copy_follows: 'SELECT leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct, status, created_at, stopped_at FROM gmx_copy_follows WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_orders: 'SELECT side, market, asset_id, outcome, amount_usd, shares, price_limit, status, filled_usd, filled_shares, error, created_at FROM polymarket_copy_orders WHERE account_id = $1 ORDER BY created_at',
