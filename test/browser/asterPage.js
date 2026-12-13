@@ -174,7 +174,8 @@ Object.assign(process.env, {
     await page.uncheck('#a-opt-thin');
     await page.click('#a-risks-save');
     await page.locator('#a-msg', { hasText: 'takes no market risks' }).waitFor();
-    assert.doesNotMatch(await page.textContent('#a-status'), /you chose/);
+    // The message comes first, then the page reads the grant again: wait for the status to show it.
+    await page.waitForFunction(() => /On until/.test(document.getElementById('a-status').textContent) && !/you chose/.test(document.getElementById('a-status').textContent));
     await page.evaluate(() => { window.__asked = []; });
     await page.check('#a-opt-thin');
     await page.click('#a-risks-save');
