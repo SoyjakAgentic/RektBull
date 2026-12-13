@@ -234,16 +234,9 @@ copied buy's transaction and block, migration 074; the block because the tracker
 own record of the buy goes after 35 days and a copy can stay open longer), so one
 whose moment was missed (a restart just after the commit, say) is still requested.
 It's checked on the position as it is when it's written, so a newer copy recorded
-on it meanwhile is judged by its own buy. A copy opened before migration 074 (no
-block kept) isn't swept: its sale is requested only as the tracker records it.
-When another followed wallet's buy is copied into a position whose sale is already
+on it meanwhile is judged by its own buy. When another followed wallet's buy is copied into a position whose sale is already
 requested (two wallets, one budget, one coin), the request stays; it's dropped
-only when the same wallet buys again. (While a release goes out or is rolled back, a
-copy service from before `not_after` (migration 073) may take signals and ignore
-`not_after`: it applies only its own limit, `COPY_MAX_AGE_S`, five minutes
-from when the signal was written, checked when it's taken; a signal is written
-up to two minutes after the buy, so for those minutes a copy can start about
-seven minutes after the copied buy, or later after that service's own checks.)
+only when the same wallet buys again.
 A buy that every private relay plainly refuses (an error answer or an HTTP 4xx)
 is sent publicly only while its deadline still holds; past it, it's marked failed
 and not sent, unless the confirmation worker has already sent it publicly. A relay
@@ -496,8 +489,8 @@ The owner's plan of 3 December 2026 (with the defaults the owner didn't change:
   from the same stream: trades by anyone on the coin.
 - **Also left out:** an average hold (first buy to close) under 60 seconds
   (`RULES.min_hold_s`): too fast to copy. That catches most MEV and
-  bundle-flipping bots. Rows from before this change have no hold time and
-  aren't judged on it.
+  bundle-flipping bots. A wallet with no closed position yet has no hold time,
+  and isn't judged on it.
 - **Shown with each wallet:** its own profit and return, a copier's profit and
   return (over the coins worked out), coins and win rate, the profit factor
   (what its winning coins made over what its losing ones lost), its average

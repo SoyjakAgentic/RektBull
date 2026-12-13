@@ -205,7 +205,7 @@ const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, valid_until: g.valid_until,
   max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
   created_at: g.created_at, ended_at: g.ended_at, key_fee_usd: g.key_fee_usd === null || g.key_fee_usd === undefined ? null : Number(g.key_fee_usd),
-  // The terms the user's wallet signed (null for a grant made before terms: its opens wait until they're signed), and
+  // The terms the user's wallet signed (never null for a grant: it's made with them; if it were, its opens would wait until they're signed), and
   // whether the signing service has them.
   terms: g.terms ? termsLib.present(g.terms) : null, opt_ins: g.opt_ins || { thin: false, exchange_priced: false, off_hours: false },
   terms_delivered: Boolean(g.terms_delivered_at),
@@ -311,8 +311,7 @@ async function deliverTerms(g, body) {
 }
 
 /**
- * New terms for the active grant, signed by the user's wallet: the first ones for a grant made before terms, or changed
- * limits and opt-ins. The signing service keeps only the latest the user signed.
+ * New terms for the active grant, signed by the user's wallet: changed limits and opt-ins. The signing service keeps only the latest the user signed.
  */
 async function setTerms(account, body) {
   const g = await activeGrant(account.id);
@@ -757,13 +756,8 @@ async function sendExits(exits, intent, g, signer, results, extra = {}) {
   }
 }
 
-/**
- * The exits an open asked for that its results don't show placed (by Hyperliquid's answer with an order id). One recorded
- * before exits carried their kind (no tpsl, and a random client id) can't be told apart or read back: all are taken as
- * placed, so none is ever sent twice.
- */
-const missingExits = (intent, results) => (results.some(x => x.exit && x.oid && !x.tpsl) ? []
-  : EXIT_KINDS(intent).filter(k => !results.some(x => x.exit && x.oid && x.tpsl === k)));
+/** The exits an open asked for that its results don't show placed (by Hyperliquid's answer with an order id). */
+const missingExits = (intent, results) => EXIT_KINDS(intent).filter(k => !results.some(x => x.exit && x.oid && x.tpsl === k));
 const filledOf = rs => (Array.isArray(rs) ? rs : []).filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
 
 /**
@@ -1248,10 +1242,6 @@ async function tick() {
     if (!lock.ok) return;
     try {
       await db.query(`UPDATE hl_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
-      // Grants approved for RektBull's old shared agent: its orders could land on another account (one address, many
-      // approvals), so they end, and the user approves their own key.
-      const { rows: old } = await db.query(`SELECT * FROM hl_auto_grants WHERE status = 'active' AND agent_key_id IS NULL`);
-      for (const g of old) await endGrant(g, 'RektBull now gives each account its own agent key, and this approval was for the old shared one');
       await keys.retire(); // disable the keys of grants that ended, and of keys left unapproved
       await keys.provision(); // make the keys accounts asked for
       // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
