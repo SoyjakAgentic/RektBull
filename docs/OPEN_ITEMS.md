@@ -5,19 +5,25 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 
 | # | Item | Who acts | Status |
 |---|------|----------|--------|
-| 1 | Key storage for the agent keys | Owner decides, then code | Waiting on the owner's choice |
-| 2 | Public contracts repo, main repo private | Owner decides; the split is code, the visibility switch is the owner's | Waiting on the owner's choice |
+| 1 | Key storage for the agent keys | Code | Decided 13 Dec 2026: envelope encryption for both; to build |
+| 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
 | 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | To build |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
 | 5 | The browser signing guard | Code | To build |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
+| 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 
 ## 1. Key storage for the agent keys
 
 Blocks two pieces of work: the Hyperliquid key audit fixes (HK-2 to HK-11, with free keys) and Aster's per-account
 agent keys.
 
-- **Option A (recommended):** Aster agent keys use envelope encryption under one KMS key (about $0.06 a month), and
+**Decided by the owner, 13 December 2026: option B to begin with.** Both Aster and Hyperliquid agent keys start on
+envelope encryption. The HSM path (one KMS key per Hyperliquid grant) is kept in the code, idle, so Hyperliquid can be
+moved onto it about a month after launch, once there's market traction. Build it so that move is a setting plus the
+owner's go-ahead, not a rewrite. VPC Service Controls around KMS (item 4) matter more with this choice.
+
+- **Option A:** Aster agent keys use envelope encryption under one KMS key (about $0.06 a month), and
   Hyperliquid stays on one HSM key per grant. Aster's IP lock means a copied Aster key is useless from anywhere but the
   trade service, so encryption is enough there. A Hyperliquid key has no such lock, and an HSM key never leaves KMS, so
   a breach of the signing service ends when the attacker is removed.
@@ -32,7 +38,9 @@ key per grant, never imported") are rewritten to match, and keys stay free to us
 The pages say limits are enforced onchain by audited contracts, so users should be able to read that code. They don't
 need the server code.
 
-- **Recommended:** make this repo private, and publish the contracts (`contracts/`) and the Solana program (`solana/`)
+**Decided by the owner, 13 December 2026: the split.**
+
+- **The plan:** make this repo private, and publish the contracts (`contracts/`) and the Solana program (`solana/`)
   in a separate public repo that matches what's verified onchain (Basescan, BscScan, the Solana program's verified
   build).
 - **Code:** set up the public repo's contents and keep it in step with this one (a PR).
@@ -101,3 +109,18 @@ checks only `X-Serverless-Authorization` and passes `Authorization` on unchecked
 Fixed in b503315 (on main): the caller's identity comes only from the token Cloud Run checked, and a request with both
 headers is refused (`test/signerRoutes.test.js`). The thread was left open for the owner to read and resolve, as with
 every security finding.
+
+## 7. Hardening against a takeover, backend and frontend
+
+Asked by the owner, 13 December 2026: explore every measure that guards against an outside actor taking over
+RektBull's systems, on the backend and the frontend, and harden them. Starting points already known:
+
+- **Backend:** the trade service, the signing service, the checks service and the API, and each one's keys,
+  service accounts, database roles and secrets; KMS behind VPC Service Controls; alerts on key use from the wrong
+  service; the payout float; CI and its secrets (pinned Actions, required reviews); dependencies (Socket, OSV-Scanner).
+- **Frontend:** the browser signing guard (item 5); the site's files served apart from the API; the Content Security
+  Policy (`src/app.js`); third-party scripts; the browser extension and Telegram app.
+- **Accounts:** hardware 2FA for the owner's Google and GitHub accounts; no service-account key files.
+
+The result is a written threat review with each attack path, what stops it today, and the fix, turned into PRs and
+items on the owner checklist (item 4).
