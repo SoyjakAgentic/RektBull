@@ -274,6 +274,15 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await copy.watch(LEADER);
     o = await latest();
     assert.equal(o.status, 'refused', 'the opt-out holds mid-batch'); assert.match(o.error, /liquidity \(\$800\) is under/);
+    // Still on, but another setting changed since the batch read the follow: the waiver isn't combined with the older
+    // settings, so the thin book is refused (the next batch copies by the new ones).
+    await db.query('UPDATE polymarket_copy_follows SET thin_books = true WHERE id = $1', [follow.id]);
+    desk.context = async (...a) => { desk.context = ctx; await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents + 1 WHERE id = $1', [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused', 'not with the older limit'); assert.match(o.error, /liquidity \(\$800\) is under/);
+    await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1, thin_books = false WHERE id = $1', [follow.id]);
     // A save that read it on, written after another save turned it off, doesn't turn it back on without the notice.
     await db.query('UPDATE polymarket_copy_follows SET thin_books = true WHERE id = $1', [follow.id]);
     const q = db.query;

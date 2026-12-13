@@ -230,12 +230,19 @@ async function revoke(account, body = {}) {
 async function setOptIns(account, body = {}) {
   const known = Object.keys(optIns());
   if (!Array.isArray(body.opt_ins) || !body.opt_ins.every(k => known.includes(k))) no(`opt_ins must be a list of the market risks you accept: ${known.join(', ')} (or empty).`, 400, 'bad_request');
+  if (!/^[0-9a-f-]{36}$/.test(String(body.grant_id))) no('grant_id must be the grant the page shows.', 400, 'bad_request');
   const want = [...new Set(body.opt_ins)];
+  // Only the grant the page showed (a replacement since keeps its own choice), and a risk turned on only by the wallet
+  // that approved the key, with the notice accepted; turning one off is never refused.
   const { rows: [g] } = await db.query(
-    `UPDATE aster_auto_grants SET opt_ins = $2 WHERE account_id = $1 AND status = 'active' AND valid_until > now() AND ($3 OR opt_ins @> $2) RETURNING *`,
-    [account.id, want, body.accept_risks === true]);
+    `UPDATE aster_auto_grants SET opt_ins = $2
+     WHERE id = $5 AND account_id = $1 AND status = 'active' AND valid_until > now() AND (opt_ins @> $2 OR ($3 AND wallet = $4)) RETURNING *`,
+    [account.id, want, body.accept_risks === true, String(account.wallet).toLowerCase(), body.grant_id]);
   if (g) return { grant: presentGrant(g) };
-  if (!(await activeGrant(account.id))) no('Automatic trading isn\'t on.', 409, 'no_grant');
+  const now = await activeGrant(account.id);
+  if (!now) no('Automatic trading isn\'t on.', 409, 'no_grant');
+  if (now.id !== body.grant_id) no('Automatic trading was approved again since this page loaded: reload it and choose again.', 409, 'grant_changed');
+  if (now.wallet !== String(account.wallet).toLowerCase()) no(`This grant was approved by ${now.wallet}: sign in with that wallet to turn a market risk on, or approve the key again.`, 403, 'other_wallet');
   no('Read the risk notice of each market risk you turn on, and accept them (accept_risks: true).', 400, 'not_accepted');
 }
 
@@ -343,7 +350,13 @@ async function fail(intent, message) {
 }
 
 const band = () => env.asterAutoPriceBandBps / 10000;
-const limitPx = (mark, buy, tick) => A.toStep(mark * (1 + (buy ? 1 : -1) * band()), tick);
+/** The IOC order's limit: the band's edge, rounded to the tick toward the mark (a buy down, a sale up), so rounding
+ * never widens the band. */
+function limitPx(mark, buy, tick) {
+  const edge = mark * (1 + (buy ? 1 : -1) * band());
+  const down = A.toStep(edge, tick);
+  return buy || Number(down) >= edge - 1e-12 ? down : A.toStep(Number(down) + Number(tick) * 1.5, tick);
+}
 const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 
 /** The order was sent, but what it did isn't known: it counts at its full amount until reconcile() reads it from Aster. */
@@ -532,6 +545,14 @@ async function reconcile() {
   }
 }
 
+/** Why the grant, read again now, no longer lets this opening go ahead, or null. */
+async function grantRefusal(g, m, intent) {
+  const { rows: [now] } = await db.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1`, [g.id]);
+  if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return 'The automatic-trading grant ended before this was sent. Nothing was sent.';
+  const still = marketRefusal(m, now.opt_ins || []);
+  return still ? `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${still}). Nothing was sent.` : null;
+}
+
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
 async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE aster_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
@@ -623,17 +644,17 @@ async function execute(row) {
         }
       }
       feeCharged = fee;
+      // The grant as it is now, not as it was read above (a revoke, a replacement or a market risk turned off since):
+      // before the symbol's margin and leverage are set, and again just before the order is sent.
+      let refused = await grantRefusal(g, m, intent);
+      if (refused) return fail(intent, refused);
       if (!pos) {
         await call('marginType', { symbol: intent.symbol, marginType: 'ISOLATED' }, g.wallet, purpose, symbols).catch(err => { if (err.asterCode !== -4046) throw err; }); // -4046: already isolated
         await call('leverage', { symbol: intent.symbol, leverage: String(intent.leverage) }, g.wallet, purpose, symbols);
       }
       const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
-      // The grant as it is now, not as it was read above: a revoke, a replacement or a market risk turned off since holds.
-      const { rows: [now] } = await db.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1`, [g.id]);
-      if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return fail(intent, 'The automatic-trading grant ended before this was sent. Nothing was sent.');
-      const still = marketRefusal(m, now.opt_ins || []);
-      if (still) return fail(intent, `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${still}). Nothing was sent.`);
+      if ((refused = await grantRefusal(g, m, intent))) return fail(intent, refused);
       // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
       inFlight = true;
       const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
@@ -730,5 +751,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
-  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, reconcile, setSignerForTests,
+  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, limitPx, reconcile, setSignerForTests,
 };

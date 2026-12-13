@@ -390,13 +390,18 @@ function thinBook(book, market, f) {
   return null;
 }
 
+/** The settings a copy is made by: the thin-books waiver holds only with the same settings it was saved with. */
+const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
+
 /**
- * The follow's thin-books choice as it is now, not as the batch read it: an opt-out saved since holds for the next copy.
- * A follow that's gone or stopped counts as not opted in.
+ * The follow as the thin-book check sees it: thin books are waived only if the follow, read again now, is still active,
+ * still opted in, and still has every setting this copy was made by (`f`, read by the batch). An opt-out, or any other
+ * change saved since, means the spread and liquidity checks apply: the waiver is never combined with older settings.
  */
 async function thinBooksNow(f) {
-  const { rows: [r] } = await db.query(`SELECT thin_books FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [f.id]);
-  return { ...f, thin_books: r?.thin_books === true };
+  const { rows: [r] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [f.id]);
+  const same = r && COPY_SETTINGS.every(k => String(r[k]) === String(f[k]));
+  return { ...f, thin_books: !!same && r.thin_books === true };
 }
 
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */

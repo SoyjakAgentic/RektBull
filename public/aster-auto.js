@@ -85,7 +85,7 @@
       const on = chosenOptIns();
       const added = on.filter(k => !had.includes(k));
       if (!confirmRisks(added)) return;
-      await api('POST', '/v1/aster/auto/opt-ins', { opt_ins: on, ...(added.length ? { accept_risks: true } : {}) });
+      await api('POST', '/v1/aster/auto/opt-ins', { grant_id: s.ov.grant.id, opt_ins: on, ...(added.length ? { accept_risks: true } : {}) });
       say('a-msg', on.length ? `Saved: automatic trading may now open in ${on.map(k => s.ov.opt_ins[k].label.toLowerCase()).join(', ')}.` : 'Saved: automatic trading takes no market risks you can opt into.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }

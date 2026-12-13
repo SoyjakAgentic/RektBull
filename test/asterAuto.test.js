@@ -48,7 +48,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   const positions = {};
   let index = { BTCUSDT: 65000, ETHUSDT: 3000 };
   let pnl = '5';
-  let onPositions = null; // runs once, as the worker reads a THINUSDT position (just before it sends)
+  let onPath = null; // { path, fn }: fn runs once, as the worker calls that path for THINUSDT
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -62,7 +62,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     const p = form(query || body);
     sent.push({ method, path, p, signed: query || body });
     if (path === '/fapi/v3/builder') return ok(builders);
-    if (path === '/fapi/v3/positionRisk' && onPositions && p.symbol === 'THINUSDT') { const f = onPositions; onPositions = null; await f(); }
+    if (onPath && path === onPath.path && p.symbol === 'THINUSDT') { const f = onPath.fn; onPath = null; await f(); }
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), symbol: p.symbol, status: 'CANCELED' });
@@ -258,19 +258,39 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
 
   // Changed while the key is on, without approving it again: turning one on needs the notice accepted; off never waits.
-  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'] })).body.error, 'not_accepted');
-  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['nope'], accept_risks: true })).status, 400);
-  const on = await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'], accept_risks: true });
+  const optIn = body => call('POST', '/v1/aster/auto/opt-ins', { grant_id: g2.body.id, ...body });
+  assert.equal((await optIn({ opt_ins: ['thin'] })).body.error, 'not_accepted');
+  assert.equal((await optIn({ opt_ins: ['nope'], accept_risks: true })).status, 400);
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'], accept_risks: true })).status, 400, 'the grant the page showed is named');
+  const on = await optIn({ opt_ins: ['thin'], accept_risks: true });
   assert.deepEqual([on.status, on.body.grant.opt_ins, on.body.grant.id], [200, ['thin'], g2.body.id], 'the same grant');
-  assert.deepEqual((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'] })).body.grant.opt_ins, ['thin'], 'keeping one on asks nothing more');
-  // Turned off after the worker read the grant, before it sent: the grant as it is then holds, and nothing is sent.
-  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
-  const ordersBefore = lastOrders(1000).length;
-  onPositions = async () => assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: [] })).status, 200);
-  await tick();
-  assert.equal(onPositions, null, 'the opt-out landed mid-send');
-  assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
-  assert.equal(lastOrders(1000).length, ordersBefore, 'nothing was sent');
+  assert.deepEqual((await optIn({ opt_ins: ['thin'] })).body.grant.opt_ins, ['thin'], 'keeping one on asks nothing more');
+  // Turned off after the worker read the grant: read again before the symbol's margin and leverage are set, and again
+  // just before the order is sent. Either way nothing is sent.
+  const thinOpened = () => sent.filter(x => x.p.symbol === 'THINUSDT' && x.method === 'POST' && ['/fapi/v3/order', '/fapi/v3/marginType', '/fapi/v3/leverage'].includes(x.path)).length;
+  for (const path of ['/fapi/v3/positionRisk', '/fapi/v3/leverage']) {
+    delete positions.THINUSDT; // no position yet: the margin and leverage are set first
+    assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).status, 200);
+    assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+    const before = thinOpened();
+    onPath = { path, fn: async () => assert.equal((await optIn({ opt_ins: [] })).status, 200) };
+    await tick();
+    assert.equal(onPath, null, `the opt-out landed mid-send (${path})`);
+    assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
+    assert.equal(thinOpened() - before, path === '/fapi/v3/positionRisk' ? 0 : 2, path === '/fapi/v3/positionRisk' ? 'not even the margin or leverage was set' : 'the margin and leverage set before it, never the order');
+  }
+  // Another wallet linked to the account can't turn a risk on for the wallet that approved the key; it can turn one off.
+  await db.query(`UPDATE aster_auto_grants SET wallet = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [g2.body.id]);
+  assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');
+  assert.equal((await optIn({ opt_ins: [] })).status, 200);
+  // A grant approved since the page loaded keeps its own choice.
+  const g3 = await grantWith({ ...LIMITS });
+  assert.equal(g3.status, 201);
+  assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'grant_changed');
+  assert.deepEqual((await call('GET', '/v1/aster/auto')).body.grant.opt_ins, []);
+  // The IOC limit is the band's edge rounded toward the mark: rounding never widens the band (0.5% here).
+  assert.deepEqual([auto.limitPx(1, false, '0.1'), auto.limitPx(1, true, '0.1'), auto.limitPx(65000, false, '0.1'), auto.limitPx(65000, true, '0.1')], ['1', '1', '64675', '65325']);
+  assert.equal(auto.limitPx(3.21, false, '0.01'), '3.2', 'a sale: 3.19395 rounded up, never down to 3.19');
   await call('POST', '/v1/aster/auto/revoke', {});
-  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: [] })).body.error, 'no_grant');
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { grant_id: g3.body.id, opt_ins: [] })).body.error, 'no_grant');
 });
