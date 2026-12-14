@@ -196,6 +196,26 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   await assert.rejects(script.shred(ethers.Wallet.createRandom().address, '--yes', { url: DB, log: () => {} }), /no sealed key/);
 });
 
+test('after a restore of the signing service\'s database, the owner\'s script shreds again the keys the trade service ended', { skip }, async t => {
+  const s = await setup(t);
+  const a = await account(s.db);
+  const gone = await agentKeyFor(a); // ended, then brought back by the restore
+  const live = await agentKeyFor(await account(s.db)); // still in use: left alone
+  await s.db.query(`UPDATE hl_agent_keys SET status = 'ended', ended_at = now(), disabled_at = now() WHERE address = $1`, [gone]);
+  assert.ok((await sealedRow(s, gone)).sealed, 'the restore brought its sealed copy back');
+  const lines = [];
+  const script = require('../scripts/hl-agent-keys');
+  const seen = await script.reshred(undefined, { url: DB, signerUrl: DB, log: l => lines.push(l) });
+  assert.deepEqual(seen.map(k => k.address), [gone]);
+  assert.ok((await sealedRow(s, gone)).sealed, 'not without --yes');
+  await script.reshred('--yes', { url: DB, signerUrl: DB, log: l => lines.push(l) });
+  assert.equal((await sealedRow(s, gone)).sealed, null);
+  await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));
+  assert.ok((await sealedRow(s, live)).sealed, 'a live key is left alone');
+  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), [], 'nothing left to shred');
+  await assert.rejects(script.reshred('--yes', { url: '', signerUrl: DB }), /DATABASE_URL/);
+});
+
 test('HL_AGENT_KEY_STORAGE picks where new keys go; a key keeps its storage', { skip }, async t => {
   const s = await setup(t);
   const a = await account(s.db);

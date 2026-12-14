@@ -346,7 +346,11 @@ by default); someone holding one of those and the signing service's role on the 
 trade only an account still approving it on Hyperliquid, until that approval expires (at most 30 days), and never
 withdraw or transfer. Stopping automatic trading on the Perps page also replaces RektBull's agent on Hyperliquid with
 one nobody holds, once the user signs the replacement (`POST /v1/hyperliquid/auto/revoke`); until they do, the page says
-the agent is still approved there.
+the agent is still approved there. **Restoring the signing service's database** (a backup or a point in time) can bring
+back keys shredded since the point it restores to, and the trade service doesn't ask again for a key it has recorded
+ended. So after any restore, before the signing service serves again, the owner shreds them again:
+`node scripts/hl-agent-keys.js reshred --yes`, with their own connections to both databases (`DATABASE_URL` and
+`SIGNER_DATABASE_URL`), which shreds every sealed key the trade service's ledger has ended.
 
 **The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
 automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's

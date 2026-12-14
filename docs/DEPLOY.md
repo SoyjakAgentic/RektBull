@@ -216,6 +216,10 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   versions. One account: `node scripts/hl-agent-keys.js shred 0xAGENT --yes`, with the owner's own connection to the
   signing service's database (`SIGNER_DATABASE_URL` in the owner's shell). Either way an agent key can only ever trade
   the account that approved it, never withdraw or transfer.
+- **After restoring the signing service's database** (a backup or a point in time), before it serves again:
+  `node scripts/hl-agent-keys.js reshred` (lists them), then `--yes`, with the owner's own `DATABASE_URL` and
+  `SIGNER_DATABASE_URL`. A restore can bring back keys shredded since the point it restores to; this shreds again every
+  sealed key the trade service has ended.
 
 ### The `hl-agents` ring (hsm storage, for the move)
 
