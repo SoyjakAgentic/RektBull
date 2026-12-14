@@ -26,6 +26,9 @@ const tx = require('../src/trade/dexBudgetTx');
 const params = require('../src/trade/dexBudgetParams');
 const budgets = require('../src/trade/dexBudgets');
 const { standIn, E18, CONTRACT } = require('./helpers/dexBudgetChain');
+// DexScreener's pairs of a coin (the pool finder's second source): none here, so no test reaches the network; the 0x
+// tests in test/checks.test.js and test/dexBudgetPools.test.js give it pairs of their own.
+require('../src/providers/dexscreener').tokenPairs = async () => [];
 
 const WETH = params.PARAMS.base.wrapped.toLowerCase();
 const USDC = params.PARAMS.base.stableQuotes[0].toLowerCase();
@@ -191,7 +194,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.match(prep.disclosure.dex, /Someone with both of RektBull's keys .* could spend your budget, within its limits, in pools they set up.*The most you can lose is still your budget\./);
   assert.match(prep.disclosure.checks_rule, /at most 10% over what that wallet paid.*RektBull's service, not the contract/);
   assert.match(prep.disclosure.contract, /a second key's signature \(RektBull's checks service\) on every buy and sale/);
-  assert.match(prep.disclosure.zero_ex, /through 0x instead.*the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener.*summed across all its pairs.*A sale is checked only against DexScreener's price \(within 20%\)\. Your limits, the ceiling and the floor are still the contract's/);
+  assert.match(prep.disclosure.zero_ex, /through 0x instead.*the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener.*summed across all its pairs.*A buy's or a sale's price is checked by the checks service, not the contract: within 1\.5% of its own 0x quote, moments before, and within 20% of DexScreener's price\. Only coins bought through 0x are sold through 0x\. Your limits, the ceiling and the floor are still the contract's/);
   // Opened: its receipt's BudgetOpened, which must be the budget prepared.
   const openHash = '0x' + '1'.repeat(64);
   const opened = [7n, owner, executor, checker.address, WETH, p.perTradeMax, p.periodMax, p.periodSecs, p.maxBuys, p.totalMax, p.maxMcap, p.minLiquidity, p.maxImpactBps, p.validUntil, p.maxLossBps];
@@ -551,8 +554,9 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
 
   // ── 4b. A coin no venue the contract has holds a pool of: through 0x once a 0x API key is set (above, with none, no
-  // pool to buy in). One quote for exactly what the contract trades, checked by the trade service and again by the
-  // checks service, which signs the calldata's hash; the coins to the user's hold, a sale's proceeds to the contract ──
+  // pool to buy in). The checks service asks 0x itself for exactly what the contract trades, signs that calldata's hash
+  // and returns it; the coins to the user's hold, a sale's proceeds to the contract, and only a position it bought
+  // through 0x sells through 0x ──
   {
     const zeroex = require('../src/trade/zeroex');
     const zxm = require('../src/trade/dexBudgetZeroEx');
@@ -564,7 +568,9 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       asked.push(q);
       const settler = quotedSettler || chain.settler;
       const data = zxm.SETTLER.encodeFunctionData('execute', [[payTo || q.recipient || q.taker, q.buyToken, 1n], ['0x'], ethers.ZeroHash]);
-      return { liquidityAvailable: true, buyAmount: '1000', minBuyAmount: '900', transaction: { to: params.ZEROEX.allowanceHolder, data: zxm.AH.encodeFunctionData('exec', [settler, q.sellToken, q.sellAmount, settler, data]), value: '0' } };
+      // What the stand-in chain delivers for it: a buy at the coin's rate; a sale's proceeds before the contract's fee.
+      const out = q.buyToken === LONELY ? BigInt(q.sellAmount) * (chain.buyRate.get(LONELY) ?? 0n) : BigInt(q.sellAmount) / (chain.sellRate.get(LONELY) ?? 1n);
+      return { liquidityAvailable: true, buyAmount: String(out), minBuyAmount: String(out * 985n / 1000n), transaction: { to: params.ZEROEX.allowanceHolder, data: zxm.AH.encodeFunctionData('exec', [settler, q.sellToken, q.sellAmount, settler, data]), value: '0' } };
     });
     const realPairs = dexs.pairs;
     dexs.pairs = async (_c, tokens) => Object.fromEntries(tokens.map(x => [x, { price_usd: coinUsd, liquidity_usd: 1_000_000 }]));
@@ -576,11 +582,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const sentBefore0x = chain.sent.length;
       quotedSettler = '0x' + '5f'.repeat(20);
       const zs0 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
-      assert.match((await budgets.fireCopy(zs0)).results[0].skipped, /0x couldn't route it: 0x quoted another Settler than its registry names now/);
+      assert.match((await budgets.fireCopy(zs0)).results[0].skipped, /the checks service refused it: 0x couldn't quote it: 0x quoted another Settler than its registry names now/);
       quotedSettler = null;
       payTo = FOLLOWED;
       const zs1 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd2'.repeat(32), usd: 300, amount_whole: 100 });
-      assert.match((await budgets.fireCopy(zs1)).results[0].skipped, /0x couldn't route it: the 0x calldata pays/);
+      assert.match((await budgets.fireCopy(zs1)).results[0].skipped, /the checks service refused it: 0x couldn't quote it: the 0x calldata pays/);
       // The venues' pools unreadable (an RPC error): not taken for no pool, so not through 0x; skipped.
       const UNREAD = '0x' + 'c2'.repeat(20);
       chain.hold(UNREAD, ethers.ZeroAddress, 0n);
@@ -590,6 +596,33 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       chain.poolOfFails = false;
       assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       payTo = null;
+      // The user holds the coin, bought in a listed pool that has since thinned: not added to through 0x (its sales would
+      // go through 0x, which sells only what was bought there).
+      const { rows: [poolHeld] } = await db.query(
+        `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, pool, quote)
+         SELECT id, account_id, chain, owner, $1, $2, $3, quote FROM dex_budgets WHERE budget_id = 7 RETURNING id`,
+        [LONELY, JSON.stringify({ venue: 1, fee: 0, tickSpacing: 0, native: false }), V2_POOL]);
+      const zsP = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd5'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsP)).results[0].skipped, /holds this coin bought in a listed pool.*couldn't be sold through 0x/);
+      await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [poolHeld.id]);
+      // And the reverse: the user holds a coin bought through 0x, and a pool of it deep enough has opened since: not added
+      // to in that pool (its depth was checked for this buy, not for selling the whole holding, which stays on 0x).
+      const OPENED = '0x' + 'c3'.repeat(20);
+      const OPENED_POOL = '0x' + 'a7'.repeat(20);
+      chain.hold(OPENED, ethers.ZeroAddress, 0n);
+      chain.pool(OPENED, WETH, UNIV2, OPENED_POOL);
+      chain.hold(WETH, OPENED_POOL, 50n * E18);
+      chain.buyRate.set(OPENED, 1000n);
+      const { rows: [zxHeld] } = await db.query(
+        `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, pool, quote)
+         SELECT id, account_id, chain, owner, $1, $2, NULL, quote FROM dex_budgets WHERE budget_id = 7 RETURNING id`,
+        [OPENED, JSON.stringify(zxm.ROUTE)]);
+      const zsO = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: OPENED, tx: '0x' + 'd6'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsO)).results[0].skipped, /holds this coin bought through 0x: it's added to only through 0x/);
+      const { rows: [kept] } = await db.query('SELECT route, pool FROM dex_budget_positions WHERE id = $1', [zxHeld.id]);
+      assert.deepEqual([kept.route.venue, kept.pool], [255, null], 'its route still 0x');
+      await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [zxHeld.id]);
+      assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       // Bought through 0x.
       const zs = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd3'.repeat(32), usd: 300, amount_whole: 100 });
       const zr = await budgets.fireCopy(zs);
@@ -598,14 +631,14 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const [, zToken, zRoute, zAmount, zMin, zDeadline, zSig, zData] = zb.args;
       assert.deepEqual([zb.name, zToken.toLowerCase(), Number(zRoute.venue)], ['buy', LONELY, 255]);
       assert.deepEqual(zxm.readSettlerCall(zData), { recipient: hold, buyToken: LONELY, minAmountOut: 1n, actions: 1 }, 'the coins to the owner\'s hold');
-      assert.deepEqual([asked.at(-1).taker, asked.at(-1).recipient, asked.at(-1).sellAmount, asked.at(-1).slippageBps], [CONTRACT, hold, String(zAmount - zAmount / 100n), 250], 'a quote for what the contract trades, less the fee');
+      assert.deepEqual([asked.at(-1).taker, asked.at(-1).recipient, asked.at(-1).sellAmount, asked.at(-1).slippageBps], [CONTRACT, hold, String(zAmount - zAmount / 100n), 150], 'the checks service\'s quote for what the contract trades, less the fee');
       assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: false, amount: zAmount, minOut: zMin, seq: 0n, deadline: zDeadline, swapData: zData }), zSig).toLowerCase(), checker.address.toLowerCase(), 'the checks service signed this calldata');
       const zDelivered = (zAmount - zAmount / 100n) * 1000n;
-      assert.equal(zMin, zDelivered * 9750n / 10000n, 'its slippage half the budget\'s 5% price impact');
+      assert.equal(zMin, zDelivered * 9925n / 10000n, 'its slippage half the checks service\'s 1.5% gap from its own quote');
       const { rows: [zSig2] } = await db.query(`SELECT checks, pool FROM check_decisions WHERE coin = $1 AND min_out IS NOT NULL ORDER BY id DESC LIMIT 1`, [LONELY]);
       assert.deepEqual(zSig2.checks.filter(x => ['route', 'depth', 'price'].includes(x.check)).map(x => x.check), ['route', 'depth', 'price']);
       const { rows: [zsg] } = await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [zs]);
-      assert.match(zsg.checks.find(x => x.check === 'pool').detail, /^0x: no venue the contract has holds a pool of it, so through 0x/);
+      assert.match(zsg.checks.find(x => x.check === 'pool').detail, /^0x: no pool of it with WETH on the venues the contract has, so through 0x .*by the checks service's own quote/);
       const { rows: [zpos] } = await db.query('SELECT id, route, pool FROM dex_budget_positions WHERE token = $1', [LONELY]);
       assert.deepEqual([zpos.route.venue, zpos.pool], [255, null]);
       // Sold through 0x: the proceeds to the contract, which pays the owner after the fee.
@@ -613,6 +646,10 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       await budgets.syncPosition(zpos.id);
       chain.sellRate.set(LONELY, 900n);
       await db.query('UPDATE dex_budget_trades SET state = \'landed\' WHERE token = $1', [LONELY]);
+      // Its buy signed 30 minutes before it landed, under a longer signature lifetime than the one set now: the sale
+      // still finds it, by the deadline it was signed with.
+      await db.query(`UPDATE check_decisions SET created_at = now() - interval '30 minutes', deadline = extract(epoch FROM now())::bigint + 60
+        WHERE coin = $1 AND side = 'buy' AND venue = '0x' AND verdict = 'signed' AND min_out IS NOT NULL`, [LONELY]);
       assert.equal(await budgets.copySellSignal('base', FOLLOWED, LONELY), 1);
       assert.equal(await budgets.exits(budgets.config()), 1);
       const zsale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });
