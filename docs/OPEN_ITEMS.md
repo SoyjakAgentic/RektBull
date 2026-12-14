@@ -133,8 +133,9 @@ can't check is listed in docs/SIGNING_GUARD.md; the next step there is a signing
 Hyperliquid automatic key. **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
 from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
-its pins and `public/common.js` must always come from the same build: serve them under one build's names (or with no
-caching), so a browser can't hold a new guard with old pins or an old page script, or the other way round.
+its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
+serve them under one build's names (or with no caching), so a browser can't hold a new guard with old pins or an old page
+script, or the other way round.
 
 ## 6. The security thread on PR #182
 

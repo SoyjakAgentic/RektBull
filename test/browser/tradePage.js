@@ -67,8 +67,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'eth_signTypedData_v4') return '0x' + '00'.repeat(65);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
         // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
-        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler ? '77'.repeat(20) : '5e'.repeat(19) + '01');
-        if (method === 'eth_sendTransaction') return window.__sent(params[0]);
+        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler || (window.__flipAt && window.__n >= window.__flipAt) ? '77'.repeat(20) : '5e'.repeat(19) + '01');
+        if (method === 'eth_sendTransaction') { window.__n = (window.__n || 0) + 1; return window.__sent(params[0]); }
         if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
         throw new Error('stand-in wallet: ' + method);
       },
@@ -208,7 +208,33 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain; the whole trade is checked before the first');
 
-    sent.splice(2, 6); // the rest of this test counts from the first trade
+    // A step after the trade's own one that stops (here 0x's registry names another Settler by the time the swap out of
+    // VIRTUAL is checked, after a curve sale) doesn't drop the trade: it's submitted, and the page says what wasn't sent.
+    const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    const approve = new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [AH, 5n]);
+    const swap0x = () => zeroexCall({ taker: wallet.address, sellToken: USDC, sellAmount: '5', buyToken: TOKEN, minBuyAmount: '1' });
+    let submitted = null;
+    await page.route('**/v1/trading/trades', r => r.request().method() !== 'POST' ? r.fallback() : r.fulfill({ json: {
+      id: '00000000-0000-4000-8000-00000000c0de', chain: 'base', fees: { max_fee_per_gas: '0x2cb417800', max_priority_fee_per_gas: '0x3b9aca00' },
+      calls: { chainId: '0x2105', confirm_step: 'swap', calls: [
+        { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'swap', to: AH, value: '0x0', data: swap0x() },
+        { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'from_virtual', to: AH, value: '0x0', data: swap0x() },
+      ] } } }));
+    await page.route('**/v1/trading/proposals/*/submitted', r => { submitted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
+    await page.evaluate(() => { window.__flipAt = window.__n + 3; }); // after the approval, the swap and the next approval
+    await page.fill('#amount', '21');
+    await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /last step \(the swap out of VIRTUAL\) wasn't sent/ }).waitFor();
+    assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
+    assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
+    assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
+    await page.evaluate(() => { window.__flipAt = 0; });
+    await page.unroute('**/v1/trading/trades');
+    await page.unroute('**/v1/trading/proposals/*/submitted');
+    console.log('✔ a step after the trade\'s own that stops doesn\'t drop the trade: it\'s submitted, and the page says what wasn\'t sent');
+
+    sent.splice(2, 9); // the rest of this test counts from the first trade
 
     await page.fill('#l-day', '25000');
     assert.equal(await page.isVisible('#confirm-wrap'), true, 'above the defaults asks for confirmation');
