@@ -7,7 +7,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 |---|------|----------|--------|
 | 1 | Key storage for the agent keys | Code | Decided 13 Dec 2026: envelope encryption for both; to build |
 | 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
-| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | To build |
+| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | Built in PR #187 (14 Dec 2026); done once merged |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
 | 5 | The browser signing guard | Code | To build |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
@@ -67,6 +67,13 @@ the checks service.
   least the budget's minimum liquidity.
 
 The most any of these can cost a user is still their budget (the contract's limits hold).
+
+**Built in PR #187 (14 December 2026):** the trade service sends no 0x calldata. The checks service asks 0x for each
+trade itself and signs only that, within `CHECKS_ZEROEX_PRICE_GAP_BPS` (1.5%) of its own quote, and signs a 0x sale only
+of a position a 0x buy it signed opened (ZX-1). The pools finder (`src/trade/dexBudgetPools.js`) reads every pair
+DexScreener lists, at any fee tier, tick spacing or hookless v4 key, and anything it can't read keeps 0x off (ZX-2).
+Only a pool at least the budget's depth, measured as the contract measures it, keeps a coin off 0x (ZX-3).
+docs/BUDGET_ORDERS.md says what each check does and doesn't guard.
 
 ## 4. The owner checklist
 
