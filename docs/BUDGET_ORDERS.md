@@ -619,7 +619,7 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   setting that DexScreener doesn't list isn't seen; there the checks service's own depth and price checks still
   apply. The checks service enforces the rule on its own, on its own connection, before it
   signs a 0x buy. A position bought through 0x sells through 0x, and only such a position does: the checks service signs
-  a 0x sale only of a position whose opening time a 0x buy it signed for that budget and coin falls in (its own record,
+  a 0x sale only of a position whose opening time a 0x buy it signed for that budget and coin falls in, between its signing and the deadline it was signed with (its own record,
   `check_decisions`; a 0x buy isn't signed unless that record is written). It records what it signed, not what was
   mined, and it's in the database the trade service shares, so it narrows what goes through 0x rather than guarding it:
   what guards a 0x sale is that its calldata and price are the checks service's own. A position bought in a listed pool

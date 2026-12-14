@@ -646,6 +646,10 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       await budgets.syncPosition(zpos.id);
       chain.sellRate.set(LONELY, 900n);
       await db.query('UPDATE dex_budget_trades SET state = \'landed\' WHERE token = $1', [LONELY]);
+      // Its buy signed 30 minutes before it landed, under a longer signature lifetime than the one set now: the sale
+      // still finds it, by the deadline it was signed with.
+      await db.query(`UPDATE check_decisions SET created_at = now() - interval '30 minutes', deadline = extract(epoch FROM now())::bigint + 60
+        WHERE coin = $1 AND side = 'buy' AND venue = '0x' AND verdict = 'signed' AND min_out IS NOT NULL`, [LONELY]);
       assert.equal(await budgets.copySellSignal('base', FOLLOWED, LONELY), 1);
       assert.equal(await budgets.exits(budgets.config()), 1);
       const zsale = tx.BUDGETS.parseTransaction({ data: chain.sent.at(-1).tx.data });

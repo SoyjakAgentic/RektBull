@@ -171,15 +171,16 @@ const MAX_UINT = ethers.MaxUint256;
 
 /**
  * Was this position opened by a buy through 0x this service signed? Its own record of what it signed (check_decisions):
- * a signed 0x buy, for this budget and coin, from no earlier than the signature's lifetime before the position opened
- * (`openedAt`, the chain's) to shortly after (clocks differ). Throws when the record can't be read.
+ * a signed 0x buy, for this budget and coin, that could have opened it: signed no later than shortly after the position
+ * opened (`openedAt`, the chain's; clocks differ), with a deadline, the one it was signed with, no earlier than shortly
+ * before (so a change to the signatures' lifetime since doesn't move the window). Throws when the record can't be read.
  */
 async function boughtThroughZeroEx({ chain, budgetId, coin, openedAt }) {
   if (!env.databaseUrl) throw new Error('this service keeps no record of what it signed here (DATABASE_URL)');
   const { rows } = await db.query(
     `SELECT 1 FROM check_decisions WHERE chain = $1 AND side = 'buy' AND target = $2 AND coin = $3 AND venue = '0x' AND verdict = 'signed' AND min_out IS NOT NULL
-        AND created_at BETWEEN to_timestamp($4) - make_interval(secs => $5) AND to_timestamp($4) + interval '5 minutes' LIMIT 1`,
-    [chain, String(budgetId), coin, Number(openedAt), env.checksTtlSeconds + 300]);
+        AND created_at <= to_timestamp($4) + interval '5 minutes' AND deadline >= $4 - 300 LIMIT 1`,
+    [chain, String(budgetId), coin, Number(openedAt)]);
   return rows.length > 0;
 }
 
