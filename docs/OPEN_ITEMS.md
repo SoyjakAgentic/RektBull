@@ -190,7 +190,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   thin-book copy; CodeRabbit on PR #185). A stop that lands after that read, while that one order is being priced and
   sent (a read of the book, then the venue's call), doesn't stop that order; the next is read again. Closing it fully
   needs the stop and the send to share a lock held across the venue's call; the stop's own close then follows the order
-  as usual. The order's own limits (per order, 24 hours) apply either way.
+  as usual. The order's own limits (per order, 24 hours) apply either way. On Aster, an opening that fills in that
+  window then gets its stop-loss and take-profit (reduce-only, separate orders, not read again), which can rest after
+  the stop; they only protect that position, and the same lock (with the stop cancelling open orders after it) closes
+  this too.
 
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
