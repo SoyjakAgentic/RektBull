@@ -14,7 +14,11 @@ signing request goes through one of two choke points in `common.js`:
 
 - **EVM:** `RB.request`. For `eth_sendTransaction`, `wallet_sendCalls`, `eth_signTypedData_v4` (and v3, and plain),
   `personal_sign`, `eth_sign` and `eth_signTransaction` it calls `RBGuard.evm()` first. `RB.sendCalls` and every page
-  use `RB.request`, so none of them reaches the wallet without the guard.
+  use `RB.request`, so none of them reaches the wallet without the guard. It reads the wallet's chain once, checks
+  against it (0x's registry is read on that network), and a transaction without a `chainId` is sent naming that chain,
+  so the wallet refuses it if the network changed meanwhile. Steps sent one at a time (a wallet without batches, or a
+  trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run
+  before the first is sent.
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
   then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
 
@@ -121,9 +125,11 @@ deposit address, accepted only once it derives from the pinned xpub at the index
 - **0x's Settler actions, and a swap's size and price.** The guard confirms the swap goes through 0x's own Settler and
   pays the user, but not each action inside it, nor that its amount and minimum are what the user asked for: it has no
   price of its own. RektBull's builder approves the AllowanceHolder for exactly the trade, but a compromised API could
-  ask for a larger approval (the wallet shows its amount) and then a swap of it at a poor price. So the most at risk is
-  what the wallet approves to the AllowanceHolder, at whatever minimum the swap names; never more than that, and never
-  to anyone but 0x's Settler and the user.
+  ask for a larger approval (the wallet shows its amount) and then a swap of it at a poor price. The guard checks only
+  where the tokens go first (0x's Settler) and who gets the output (the user, at no less than the named minimum); the
+  Settler's actions decide where the tokens go from there, and an action can pay someone else, so long as the user
+  still gets that minimum. So the most at risk is what the wallet approves to the AllowanceHolder, with only the swap's
+  named minimum sure to come back; never more than that.
 - **Relay's and LI.FI's calldata, and Jupiter's, pump.fun's, PumpSwap's and Relay's Solana instructions:** checked by
   address (they're pinned), not decoded. The server decodes and simulates each quote before the page sees it
   (docs/CROSSCHAIN.md, `src/trade/solana.js`).

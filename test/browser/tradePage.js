@@ -67,7 +67,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'eth_signTypedData_v4') return '0x' + '00'.repeat(65);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
         // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
-        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + '5e'.repeat(19) + '01';
+        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler ? '77'.repeat(20) : '5e'.repeat(19) + '01');
         if (method === 'eth_sendTransaction') return window.__sent(params[0]);
         if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
         throw new Error('stand-in wallet: ' + method);
@@ -194,11 +194,19 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#ack').waitFor(); // the stand-in token check's high risk, confirmed again after the side switch above
     await page.check('#ack');
     await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
+    // Sent one step at a time (as with a fee), the trade is checked whole first: a swap the guard refuses stops it
+    // before the approval goes out.
+    await page.evaluate(() => { window.__otherSettler = true; });
+    await page.click('#go');
+    await page.getByText(/registry doesn't name/).first().waitFor();
+    assert.equal(sent.length, 6, 'not even the approval is sent when the swap would be refused');
+    await page.evaluate(() => { window.__otherSettler = false; });
+    await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
     await page.click('#go');
     await sentNow(8);
     assert.deepEqual(sent.slice(6).map(t => [t.maxPriorityFeePerGas, t.maxFeePerGas]), [['0x3b9aca00', '0x2cb417800'], ['0x3b9aca00', '0x2cb417800']], 'both steps carry the fee');
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
-    console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain');
+    console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain; the whole trade is checked before the first');
 
     sent.splice(2, 6); // the rest of this test counts from the first trade
 

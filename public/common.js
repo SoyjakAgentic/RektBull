@@ -56,9 +56,20 @@
     if (!window.RBGuard) throw Object.assign(new Error('RektBull\'s signing guard didn\'t load, so nothing can be signed on this page. Reload it.'), { code: 'rb_guard' });
     return window.RBGuard;
   }
+  /**
+   * Runs the guard on a request without sending it, and returns the chain it checked it against: one read of the
+   * wallet's chain, which the registry reads (`call`) and the request itself are then bound to.
+   */
+  async function check(method, params = []) {
+    const chainId = await state.provider.request({ method: 'eth_chainId' });
+    await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => state.provider.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
+    return chainId;
+  }
   async function request(method, params = []) {
     if (guard().SIGNING.has(method)) {
-      await guard().evm(method, params, { address: state.address, chainId: () => state.provider.request({ method: 'eth_chainId' }), call: (to, data) => state.provider.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
+      const chainId = await check(method, params);
+      // A transaction names the chain the guard checked, so the wallet refuses it if the network changed meanwhile.
+      if (method === 'eth_sendTransaction' && params[0] && params[0].chainId === undefined) params = [{ ...params[0], chainId }, ...params.slice(1)];
     }
     return state.provider.request({ method, params });
   }
@@ -506,6 +517,8 @@
     } catch (err) {
       if (!unsupported(err)) throw err;
     }
+    // One at a time: every step checked first, so a step the guard would refuse stops the run before anything is sent.
+    await check('wallet_sendCalls', [{ version: '2.0.0', chainId: p.chain_id, from: state.address, calls: p.calls.map(c => ({ to: c.to, data: c.data, value: c.value })) }]);
     const hashes = [];
     for (const c of p.calls) {
       const hash = await request('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value }]);
@@ -520,7 +533,7 @@
   window.RB = {
     walletApps, isPhone,
     sendCalls, sleep, markdown, toast,
-    state, el, say, api, short, usd, request, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
+    state, el, say, api, short, usd, request, check, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
     connect, signIn, link, SOL_CHAIN, base58, solSend,

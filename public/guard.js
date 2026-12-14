@@ -192,10 +192,11 @@
     const contractsOfKind = (id, kind) => Object.entries(chainPins(id).contracts).filter(([, c]) => c.kind === kind).map(([a]) => a);
     const spenderOf = (id, a) => chainPins(id).spenders[lower(a)] || null;
 
-    function ctxOf(c) {
+    function ctxOf(c, settlers = new Set()) {
       const users = new Set([...(c.users || []), c.address, ...registered.wallets].filter(Boolean).map(lower));
       // `settlers`: 0x Settlers a call reaches, confirmed against 0x's registry before the wallet is asked (confirmSettlers).
-      return { ...c, users, settlers: new Set(), isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
+      // A Deposit Wallet batch's inner context shares its request's set, so its calls' Settlers are confirmed too.
+      return { ...c, users, settlers, isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
     }
     const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
 
@@ -414,7 +415,7 @@
       if (type === 'Batch' && Array.isArray(m.calls)) {
         // A Polymarket Deposit Wallet's transactions: each call checked as if the deposit wallet sent it.
         if (Number(chainId) !== Number(T.polymarket.chainId) || vc !== fieldAddr(m, 'wallet')) no('the wallet batch is for another wallet than the one it names');
-        const inner = ctxOf({ ...ctx, chainId: T.polymarket.chainId, users: [...ctx.users, m.wallet] });
+        const inner = ctxOf({ ...ctx, chainId: T.polymarket.chainId, users: [...ctx.users, m.wallet] }, ctx.settlers);
         for (const c of m.calls) checkCall(inner, { to: c.target, data: c.data, value: c.value });
         return;
       }
@@ -527,13 +528,14 @@
       if (!ctx.settlers.size) return;
       const z = pins.zeroex || {};
       if (!z.registry || typeof ctx.call !== 'function') no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');
-      const read = async fn => {
+      // The registry's own signatures: ownerOf(uint256) (ERC-721), prev(Feature), Feature being a uint128.
+      const read = async sig => {
         try {
-          const out = await ctx.call(z.registry, E.concat([E.id(`${fn}(uint256)`).slice(0, 10), E.zeroPadValue(E.toBeHex(z.feature), 32)]));
+          const out = await ctx.call(z.registry, E.concat([E.id(sig).slice(0, 10), E.zeroPadValue(E.toBeHex(z.feature), 32)]));
           return out && out.length >= 66 ? lower(E.getAddress('0x' + out.slice(-40))) : null;
         } catch { return null; }
       };
-      const named = new Set((await Promise.all([read('ownerOf'), read('prev')])).filter(Boolean));
+      const named = new Set((await Promise.all([read('ownerOf(uint256)'), read('prev(uint128)')])).filter(Boolean));
       if (!named.size) no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');
       for (const s of ctx.settlers) if (!named.has(s)) no(`the 0x swap goes through ${short(s)}, which 0x's registry doesn't name as its Settler`);
     }

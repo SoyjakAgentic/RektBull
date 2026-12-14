@@ -386,6 +386,8 @@
       if (!/method|support|4200|-32601|unsupported/i.test(String(err.code) + ' ' + err.message)) throw err;
     }
     // One at a time: each step waits for the one before it (a curve buy spends what the swap before it delivered).
+    // Every step is checked by the guard first, so one it would refuse stops the trade before anything is sent.
+    await RB.check('wallet_sendCalls', [{ version: '2.0.0', chainId: bundle.chainId, from: state.address, calls }]);
     let last = null, confirm = null;
     sentSteps = {};
     for (const [i, c] of bundle.calls.entries()) {

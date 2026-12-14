@@ -156,7 +156,7 @@ test('0x: the AllowanceHolder call must pay the user through the Settler it lend
   const settler = addr('77');
   const swap = ({ recipient = USER, target = settler, minOut = 1n } = {}) => AHI.encodeFunctionData('exec', [settler, USDC_BASE, 5n, target, SET.encodeFunctionData('execute', [[recipient, WETH_BASE, minOut], [], ethers.ZeroHash])]);
   // 0x's registry, read through the wallet's own network: ownerOf(2) now, prev(2) the Settler before it.
-  const REG = new ethers.Interface(['function ownerOf(uint256) view returns (address)', 'function prev(uint256) view returns (address)']);
+  const REG = new ethers.Interface(['function ownerOf(uint256) view returns (address)', 'function prev(uint128) view returns (address)']);
   const registry = ({ now = settler, before = addr('76') } = {}) => async (to, data) => {
     assert.equal(to, PINS.zeroex.registry);
     const { name, args } = REG.parseTransaction({ data });
@@ -307,6 +307,16 @@ test('permits and Polymarket: spenders pinned; a Deposit Wallet batch is checked
   await sign(g, batch([{ target: C.pUSD, value: '0', data: ERC20.encodeFunctionData('transfer', [FEE, 5n]) }]), 137);
   await refused(sign(g, batch([{ target: C.pUSD, value: '0', data: ERC20.encodeFunctionData('transfer', [EVIL, 5n]) }]), 137), /neither your wallet/);
   await refused(sign(g, { ...batch([]), domain: { ...batch([]).domain, verifyingContract: EVIL } }, 137), /another wallet/);
+
+  // A 0x call inside a batch: its Settler confirmed against 0x's registry like any other call's.
+  const AHI = new ethers.Interface(['function exec(address operator, address token, uint256 amount, address target, bytes data)']);
+  const SET = new ethers.Interface(['function execute((address recipient, address buyToken, uint256 minAmountOut) slippage, bytes[] actions, bytes32 zid)']);
+  const swapTo = s => ({ target: AH, value: '0', data: AHI.encodeFunctionData('exec', [s, C.pUSD, 5n, s, SET.encodeFunctionData('execute', [[wallet, addr('42'), 1n], [], ethers.ZeroHash])]) });
+  const registry = async () => ethers.AbiCoder.defaultAbiCoder().encode(['address'], [addr('77')]);
+  const signBatch = (td, call) => g.evm('eth_signTypedData_v4', [USER, JSON.stringify(td)], { address: USER, chainId: 137, call });
+  await signBatch(batch([swapTo(addr('77'))]), registry);
+  await refused(signBatch(batch([swapTo(EVIL)]), registry), /registry doesn't name/);
+  await refused(signBatch(batch([swapTo(addr('77'))])), /couldn't confirm/);
 
   await refused(sign(g, { domain: { name: 'Mail' }, types: {}, primaryType: 'Mail', message: {} }), /never ask/);
 });
