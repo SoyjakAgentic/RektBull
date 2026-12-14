@@ -220,13 +220,16 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'swap', to: AH, value: '0x0', data: swap0x() },
         { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'from_virtual', to: AH, value: '0x0', data: swap0x() },
       ] } } }));
+    await page.route('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de', r => r.fulfill({ json: { id: '00000000-0000-4000-8000-00000000c0de', status: 'confirmed' } }));
     await page.route('**/v1/trading/proposals/*/submitted', r => { submitted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
     await page.evaluate(() => { window.__flipAt = window.__n + 3; }); // after the approval, the swap and the next approval
     await page.fill('#amount', '21');
     await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
     await page.click('#go');
     await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent/ }).waitFor();
-    assert.match(await page.textContent('#trade-msg'), /An approval sent after the trade \(0x0000…0011\) is still active/, 'the approval left behind is named');
+    assert.match(await page.textContent('#trade-msg'), /An approval sent after the trade \(0x0000…0011\) went through and is still active/, 'the approval left behind is named');
+    await page.locator('#trade-msg', { hasText: 'Trade confirmed onchain.' }).waitFor();
+    assert.match(await page.textContent('#trade-msg'), /wasn't sent.*still active/, 'the note stays once the trade is confirmed');
     assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
     assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
     assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
@@ -237,11 +240,15 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#plan', { hasText: 'Buy $22.00' }).waitFor();
     await page.click('#go');
     await page.locator('#trade-msg', { hasText: /next step, an approval \(0x0000…0014\), was sent, but a step of this trade failed onchain/ }).waitFor();
+    const failedMsg = await page.textContent('#trade-msg');
+    assert.match(failedMsg, /If that approval went through after all/);
+    assert.doesNotMatch(failedMsg, /went through and is still active/, 'a failed approval isn\'t called active');
     assert.equal(sent.length, 14, 'the approval, the trade and the next approval; nothing after the failed one');
     assert.equal(submitted.tx_hash, '0x' + String(13).padStart(64, '0'));
     await page.evaluate(() => { window.__failHash = null; });
     await page.unroute('**/v1/trading/trades');
     await page.unroute('**/v1/trading/proposals/*/submitted');
+    await page.unroute('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de');
     console.log('✔ a step after the trade\'s own that stops doesn\'t drop the trade: it\'s submitted, and the page says what wasn\'t sent');
 
     sent.splice(2, 12); // the rest of this test counts from the first trade
