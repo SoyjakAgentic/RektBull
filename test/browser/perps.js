@@ -17,11 +17,11 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-const { fakeKms, RING } = require('../helpers/fakeKms');
+const { fakeKms, RING, WRAP_KEY } = require('../helpers/fakeKms');
 const BUILDER = '0x' + 'b1'.repeat(20);
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', HL_ENABLED: 'true', HL_NETWORK: 'testnet',
-  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000', HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: 'xyz',
+  HL_AUTO_ENABLED: 'true', HL_COPY_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_WEIGHT_PER_MINUTE: '100000', HL_BUILDER_ADDRESS: BUILDER, HL_BUILDER_FEE_TENTHS_BPS: '10', HL_HIP3_DEXES: 'xyz',
 });
 const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));
 

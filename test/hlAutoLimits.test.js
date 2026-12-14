@@ -3,7 +3,8 @@
  * Postgres (TEST_DATABASE_URL) and a stand-in Hyperliquid:
  *   - concurrent queues can't together pass the 24-hour limit (a lock per account, and a re-check at send);
  *   - an order whose answer is lost is 'unknown', counted at its full amount, then read back by its client id;
- *   - nothing is signed for an account whose own list of agents doesn't hold RektBull's (the grant ends);
+ *   - nothing is signed for an account whose own list of agents doesn't hold RektBull's (the grant ends), nor with a key
+ *     the signing service has shredded (the grant ends);
  *   - a copy's close closes only what the copy filled, and nothing once its own stop-loss closed it;
  *   - stopping a follow cancels the opens it queued;
  *   - an open that filled without its stop-loss and take-profit gets them placed by the next passes (read back by client
@@ -18,11 +19,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
+const { fakeKms, agentKeyFor, RING, WRAP_KEY } = require('./helpers/fakeKms');
 Object.assign(process.env, {
   HL_WEIGHT_PER_MINUTE: '100000', // many reads in a few seconds: Hyperliquid's own limit isn't what's tested here
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_COPY_ENABLED: 'true',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_COPY_ENABLED: 'true',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -206,9 +207,29 @@ test('nothing is signed for an account whose own agents don\'t include RektBull\
   const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [s.grant.id]);
   assert.equal(g.status, 'revoked');
   await assert.rejects(auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 }), err => err.code === 'no_grant');
-  // The next pass disables the ended grant's key in KMS: it can sign nothing again.
+  // The next pass shreds the ended grant's key: it can sign nothing again.
   await auto.tick();
-  assert.equal(s.kms.stateOf(s.agent), 'DISABLED');
+  assert.ok(await s.kms.ended(s.agent));
+});
+
+test('a key the signing service has shredded signs nothing, and the grant ends', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const { rows: [k] } = await s.db.query('SELECT key_id, account_id, storage FROM hl_agent_keys WHERE address = $1', [s.agent]);
+  assert.equal(k.storage, 'envelope');
+  // The owner shreds this one account's key in the signing service's records (docs/HYPERLIQUID.md, "If a key may be misused").
+  await require('../src/signer/keystore').shred({ venue: 'hyperliquid', key_id: k.key_id, account_id: String(k.account_id), reason: 'the owner' });
+  const a = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2 });
+  const n = s.sent.length;
+  await auto.tick();
+  assert.equal(s.sent.length, n, 'nothing signed or sent');
+  const { rows: [i] } = await s.db.query('SELECT status, error FROM hl_auto_intents WHERE id = $1', [a.id]);
+  assert.equal(i.status, 'failed');
+  assert.match(i.error, /shredded/);
+  const { rows: [g] } = await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [s.grant.id]);
+  assert.equal(g.status, 'revoked', 'the grant ends with its key: a key is never made again under the same id');
+  await auto.tick();
+  const { rows: [after] } = await s.db.query('SELECT disabled_at FROM hl_agent_keys WHERE address = $1', [s.agent]);
+  assert.ok(after.disabled_at, 'retired: shredding twice is fine');
 });
 
 test('a copy\'s close closes only what the copy filled; stopping a follow cancels its queued opens', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

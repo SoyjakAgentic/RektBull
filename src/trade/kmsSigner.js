@@ -196,4 +196,34 @@ const keyRing = {
   disable: (client, name) => client.updateCryptoKeyVersion({ cryptoKeyVersion: { name, state: 'DISABLED' }, updateMask: { paths: ['state'] } }),
 };
 
-module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, checkedPem, checkedSignature, N, kmsClient, keyRing };
+/**
+ * Sealing with the signing service's wrap key (signer/keystore.js): KMS Encrypt and Decrypt under a symmetric HSM key,
+ * bound to `aad`, every call checked end to end with KMS's CRC32C fields (KMS checks what we send only when we send its
+ * checksum; we check what it sends back).
+ */
+const wrapping = {
+  /** Seals `plaintext` under the key `name`: { sealed, version, protectionLevel }. */
+  seal: async (client, name, plaintext, aad) => {
+    const [res] = await client.encrypt({
+      name, plaintext, additionalAuthenticatedData: aad,
+      plaintextCrc32c: { value: crc32c(plaintext) }, additionalAuthenticatedDataCrc32c: { value: crc32c(aad) },
+    });
+    if (!res?.verifiedPlaintextCrc32c || !res?.verifiedAdditionalAuthenticatedDataCrc32c) throw new Error('KMS didn\'t confirm it received the key intact (CRC32C)');
+    const sealed = Buffer.from(res.ciphertext || []);
+    if (!sealed.length || !matches(res.ciphertextCrc32c, sealed)) throw new Error('KMS\'s sealed key failed its integrity check (ciphertextCrc32c)');
+    if (!String(res.name || '').startsWith(`${name}/cryptoKeyVersions/`)) throw new Error('KMS sealed it with a different key');
+    return { sealed, version: res.name, protectionLevel: res.protectionLevel };
+  },
+  /** Opens what `seal` sealed under `name` with the same `aad`: the plaintext, checked against KMS's checksum. */
+  open: async (client, name, sealed, aad) => {
+    const [res] = await client.decrypt({
+      name, ciphertext: sealed, additionalAuthenticatedData: aad,
+      ciphertextCrc32c: { value: crc32c(sealed) }, additionalAuthenticatedDataCrc32c: { value: crc32c(aad) },
+    });
+    const plaintext = Buffer.from(res?.plaintext || []);
+    if (!matches(res?.plaintextCrc32c, plaintext)) { plaintext.fill(0); throw Object.assign(new Error('KMS\'s answer failed its integrity check (plaintextCrc32c)'), { integrity: true }); }
+    return plaintext;
+  },
+};
+
+module.exports = { KmsSigner, parseDer, addressFromPem, toEthSignature, checkedPem, checkedSignature, N, kmsClient, keyRing, wrapping };

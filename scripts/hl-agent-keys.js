@@ -1,7 +1,31 @@
 #!/usr/bin/env node
 /**
- * The owner's clean-up of Hyperliquid agent keys (docs/HYPERLIQUID.md, "The agent keys"). Run it with YOUR OWN
- * credentials (gcloud auth application-default login), never the trade service's: only the owner may destroy keys.
+ * The owner's tools for Hyperliquid agent keys (docs/HYPERLIQUID.md, "The agent keys"). Run them with YOUR OWN
+ * credentials, never a service's.
+ *
+ * Stopping one account at once (sealed keys, the default storage): records the stop in the trade service's ledger
+ * first (the key ended, its grant revoked, what it had queued cancelled), then shreds that agent's sealed key in the
+ * signing service's records, so it signs nothing again. Recorded in both, a restore of either database alone doesn't
+ * undo it (after a restore of the signing service's, `reshred` below shreds it again). Run it with your own
+ * connections to both databases (DATABASE_URL and SIGNER_DATABASE_URL in your shell; a role allowed to update
+ * hl_agent_keys, hl_auto_grants and hl_auto_intents, and one allowed to update signer.agent_keys):
+ *
+ *   node scripts/hl-agent-keys.js shred 0xAGENT          # shows the key it would shred
+ *   node scripts/hl-agent-keys.js shred 0xAGENT --yes    # shreds it (for good: it can't be undone)
+ *
+ * After restoring the signing service's database (a backup or a point in time): a restore can bring back sealed keys
+ * shredded after that point, which the trade service won't ask to shred again (it already recorded them ended), and
+ * lose keys made after it, which grants may still name. This shreds again every sealed key the trade service's ledger
+ * has ended (the owner's own stops included: `shred` records them there too), and leaves an empty, shredded row for
+ * every key the ledger shows made that the restore lost, so its id is never made again and a grant naming it ends on
+ * its next signature (the account approves a new key). With your own connections to both databases (DATABASE_URL,
+ * reading hl_agent_keys; SIGNER_DATABASE_URL, as above). Run it before the signing service serves again:
+ *
+ *   node scripts/hl-agent-keys.js reshred          # lists the keys a restore brought back
+ *   node scripts/hl-agent-keys.js reshred --yes    # shreds them again
+ *
+ * Clean-up of HSM keys (hsm storage), with your own Google credentials (gcloud auth application-default login): only
+ * the owner may destroy keys.
  *
  *   node scripts/hl-agent-keys.js projects/P/locations/L/keyRings/hl-agents          # lists what it would destroy
  *   node scripts/hl-agent-keys.js projects/P/locations/L/keyRings/hl-agents --yes    # schedules their destruction
@@ -15,8 +39,103 @@ const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/ke
 const KEY = /\/cryptoKeys\/hl-agent-[0-9a-f]{32}$/;
 const MAX_AGE_MS = 32 * 86400000;
 
-async function main([ring, flag]) {
-  if (!RING.test(ring || '')) throw new Error('Name the key ring: projects/…/locations/…/keyRings/hl-agents');
+/**
+ * Stops one agent's sealed key (signer/keystore.js): recorded in the trade service's ledger first (the key ended, its
+ * grant revoked, its queued orders cancelled), then shredded in the signing service's database.
+ */
+async function shred(agent, flag, { url = process.env.DATABASE_URL, signerUrl = process.env.SIGNER_DATABASE_URL, log = console.log } = {}) {
+  const address = String(agent || '').toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(address)) throw new Error('Name the agent\'s address: shred 0x…');
+  if (!url || !signerUrl) throw new Error('Set DATABASE_URL and SIGNER_DATABASE_URL to your own connections to the trade service\'s and the signing service\'s databases.');
+  const { Client } = require('pg');
+  const c = new Client({ connectionString: signerUrl });
+  await c.connect();
+  try {
+    const { rows: [k] } = await c.query('SELECT key_id, account_id, created_at, shredded_at FROM signer.agent_keys WHERE address = $1', [address]);
+    if (!k) throw new Error(`The signing service holds no sealed key for ${address} (an HSM key is stopped by disabling its version in KMS).`);
+    if (flag !== '--yes') {
+      log(k.shredded_at ? `${address} (${k.key_id}, account ${k.account_id}) was already shredded at ${k.shredded_at.toISOString()}. Run again with --yes to make sure the trade service's ledger records it ended.`
+        : `would shred  ${address}  ${k.key_id}  account ${k.account_id}  made ${k.created_at.toISOString()}\n\nRun again with --yes to shred it. It can't be undone: the account approves a new key to trade automatically again.`);
+      return k;
+    }
+    // The trade service's ledger first: if the shred below fails, the trade service shreds it on its next pass.
+    const trade = new Client({ connectionString: url });
+    await trade.connect();
+    try {
+      await trade.query('BEGIN');
+      const { rows: [ended] } = await trade.query(
+        `UPDATE hl_agent_keys SET status = 'ended', ended_at = now(), error = 'Shredded by the owner.' WHERE key_id = $1 AND storage = 'envelope' AND status IN ('requested', 'ready', 'granted') RETURNING grant_id`, [k.key_id]);
+      if (ended?.grant_id) {
+        await trade.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1 AND status = 'active'`, [ended.grant_id]);
+        await trade.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE grant_id = $1 AND status = 'queued'`,
+          [ended.grant_id, 'Cancelled: RektBull stopped this grant\'s agent key. Nothing was sent.']);
+      }
+      await trade.query('COMMIT');
+    } catch (err) {
+      await trade.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await trade.end();
+    }
+    await c.query(`UPDATE signer.agent_keys SET sealed = NULL, shredded_at = now(), shred_reason = 'the owner' WHERE address = $1 AND shredded_at IS NULL`, [address]);
+    log(`Shredded ${address} (${k.key_id}, account ${k.account_id}); the trade service's ledger records it ended and its grant revoked.`);
+    return k;
+  } finally {
+    await c.end();
+  }
+}
+
+/**
+ * Shreds again, in the signing service's database, every sealed key the trade service's ledger has ended: for after a
+ * restore of the signing service's database, which can bring back keys shredded since the point it was restored to.
+ */
+async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = process.env.SIGNER_DATABASE_URL, log = console.log } = {}) {
+  if (!url || !signerUrl) throw new Error('Set DATABASE_URL and SIGNER_DATABASE_URL to your own connections to the trade service\'s and the signing service\'s databases.');
+  const { Client } = require('pg');
+  const trade = new Client({ connectionString: url });
+  await trade.connect();
+  let ended, made;
+  try {
+    ({ rows: ended } = await trade.query(`SELECT key_id FROM hl_agent_keys WHERE storage = 'envelope' AND status IN ('ended', 'unused', 'failed')`));
+    // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
+    ({ rows: made } = await trade.query(`SELECT key_id, account_id FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`));
+  } finally {
+    await trade.end();
+  }
+  const ids = ended.map(r => r.key_id);
+  const c = new Client({ connectionString: signerUrl });
+  await c.connect();
+  try {
+    const { rows: back } = await c.query('SELECT key_id, account_id, address FROM signer.agent_keys WHERE key_id = ANY($1) AND shredded_at IS NULL ORDER BY key_id', [ids]);
+    const { rows: held } = await c.query('SELECT key_id FROM signer.agent_keys WHERE key_id = ANY($1)', [made.map(r => r.key_id)]);
+    const have = new Set(held.map(r => r.key_id));
+    const lost = made.filter(r => !have.has(r.key_id));
+    const yes = flag === '--yes';
+    for (const k of back) log(`${yes ? 'shredding' : 'would shred'}  ${k.address}  ${k.key_id}  account ${k.account_id}`);
+    for (const k of lost) log(`${yes ? 'marking shredded' : 'would mark shredded'}  ${k.key_id}  account ${k.account_id}  (made, but the restore lost it)`);
+    if (!yes) { log(`\n${back.length} sealed key(s) the trade service ended are back (of ${ids.length} it ended), and ${lost.length} it made are gone. Run again with --yes to shred them.`); return { back, lost }; }
+    await c.query('BEGIN');
+    try {
+      await c.query(`UPDATE signer.agent_keys SET sealed = NULL, shredded_at = now(), shred_reason = 'the owner, after a restore' WHERE key_id = ANY($1) AND shredded_at IS NULL`, [back.map(k => k.key_id)]);
+      for (const k of lost) {
+        await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, shredded_at, shred_reason) VALUES ($1, 'hyperliquid', $2, now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`, [k.key_id, String(k.account_id)]);
+      }
+      await c.query('COMMIT');
+    } catch (err) {
+      await c.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    log(`\nShredded ${back.length} again; marked ${lost.length} lost as shredded (their grants end on their next signature).`);
+    return { back, lost };
+  } finally {
+    await c.end();
+  }
+}
+
+async function main([ring, flag, more]) {
+  if (ring === 'shred') return shred(flag, more);
+  if (ring === 'reshred') return reshred(flag);
+  if (!RING.test(ring || '')) throw new Error('Name the key ring (projects/…/locations/…/keyRings/hl-agents), or shred 0xAGENT');
   const yes = flag === '--yes';
   const { KeyManagementServiceClient } = require('@google-cloud/kms');
   const kms = new KeyManagementServiceClient();
@@ -36,4 +155,4 @@ async function main([ring, flag]) {
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exit(1); });
-module.exports = { main };
+module.exports = { main, shred, reshred };

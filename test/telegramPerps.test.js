@@ -11,11 +11,11 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const { fakeKms, grantRow, RING } = require('./helpers/fakeKms');
+const { fakeKms, grantRow, RING, WRAP_KEY } = require('./helpers/fakeKms');
 let agent = null; // the account's own agent key, once made
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
   TELEGRAM_BOT_TOKEN: 'test-token', TELEGRAM_WEBHOOK_SECRET: 'hook-secret',
 });

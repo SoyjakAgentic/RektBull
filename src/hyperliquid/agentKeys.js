@@ -2,25 +2,33 @@
  * One Hyperliquid agent key per automatic-trading grant (docs/HYPERLIQUID.md, "The agent keys").
  *
  * An agent order names no account: Hyperliquid trades it on the one account that approved the agent. So each grant has
- * its own agent address, a key made for it inside Google Cloud KMS (HSM, EC_SIGN_SECP256K1_SHA256) on the key ring
- * KMS_HL_AGENT_KEY_RING. The private key never leaves KMS.
+ * its own agent address, a key made for it alone. Where it is kept is fixed when it's asked for (HL_AGENT_KEY_STORAGE,
+ * the row's `storage`):
+ *   - envelope (the default): the signing service makes it and keeps it sealed under its KMS wrap key
+ *     (signer/keystore.js). The trade service asks for it to be made and shredded and learns only its address.
+ *   - hsm (idle until the owner moves Hyperliquid onto it): the trade service makes it inside Google Cloud KMS (HSM,
+ *     EC_SIGN_SECP256K1_SHA256) on the key ring KMS_HL_AGENT_KEY_RING, where the private key never leaves.
+ * Either way only the signing service signs with it.
  *
  * Who does what:
  *   - The page asks for a key (prepare, the API): only a signed-in account with money on Hyperliquid, one key reused for
  *     24 hours until it's approved, at most HL_AGENT_KEYS_PER_ACCOUNT_DAY a day per account, and at most
- *     HL_AGENT_KEYS_MAX open across RektBull. The API has no KMS role: it only writes the request.
- *   - The trade service makes the key in KMS (provision), checks it was generated in an HSM there (not imported), and
- *     reads its address. It is the only service with any role on the ring.
+ *     HL_AGENT_KEYS_MAX open across RektBull. The API has no KMS role and never reaches the signing service's keys: it
+ *     only writes the request.
+ *   - The trade service has the key made (provision): by the signing service, or in KMS, where it checks the key was
+ *     generated in an HSM (not imported). It is the only service with any role on the ring.
  *   - The user's wallet approves that address (approveAgent); the grant claims the key (claim). A key belongs to one
  *     account for good and to one grant: never handed to another account, never approved twice.
- *   - Once the grant ends, or after 24 hours unapproved, the trade service disables the key's version (retire): it signs
- *     nothing again. Destroying it is the owner's, never the trade service's (scripts/hl-agent-keys.js).
+ *   - Once the grant ends, or after 24 hours unapproved, the trade service has the key shredded by the signing service,
+ *     or disables its KMS version (retire): it signs nothing again. Destroying an HSM key is the owner's, never the
+ *     trade service's (scripts/hl-agent-keys.js).
  */
 const crypto = require('crypto');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const { KmsSigner, kmsClient, keyRing } = require('../trade/kmsSigner');
+const signerClient = require('../signer/client');
 
 const ALGORITHM = 'EC_SIGN_SECP256K1_SHA256';
 const UNAPPROVED_MS = 24 * 60 * 60 * 1000; // an unapproved key is offered again for this long, then disabled
@@ -38,8 +46,8 @@ class KeyRefused extends Error {
 const no = (m, status, code) => { throw new KeyRefused(m, status, code); };
 
 let clientOverride = null;
-/** Tests: a stand-in KMS client (test/helpers/fakeKms.js). */
-const setClientForTests = c => { clientOverride = c; };
+/** Tests: a stand-in KMS client (test/helpers/fakeKms.js), for this and for the signing service's keystore. */
+const setClientForTests = c => { clientOverride = c; require('../signer/keystore').setClientForTests(c); };
 const kms = () => clientOverride || kmsClient(); // KMS is reached only through trade/kmsSigner.js
 
 /** The key ring, or why there is none. */
@@ -48,10 +56,21 @@ function ring() {
 }
 const keyName = row => `${ring()}/cryptoKeys/${row.key_id}`;
 
+/** Where new keys are kept (HL_AGENT_KEY_STORAGE), or null when that isn't a storage RektBull has. */
+const storage = () => env.hlAgentKeyStorage;
+/** Why no new agent key can be made, or null. */
+function whyNoKeys() {
+  const s = storage();
+  if (!s) return 'HL_AGENT_KEY_STORAGE isn\'t envelope or hsm, so RektBull makes no agent keys.';
+  if (s === 'envelope' && !require('../signer/keystore').wrapKey()) return 'RektBull\'s agent key wrap key isn\'t set (KMS_AGENT_WRAP_KEY).';
+  if (s === 'hsm' && !ring()) return 'RektBull\'s agent key ring isn\'t set (KMS_HL_AGENT_KEY_RING).';
+  return null;
+}
+
 const present = r => r && ({
   id: r.id, status: r.status, agent_address: r.status === 'ready' ? r.address : null,
   offered_until: new Date(new Date(r.created_at).getTime() + UNAPPROVED_MS).toISOString(),
-  ...(r.status === 'requested' ? { note: 'RektBull is making your agent key in Google Cloud KMS. This takes a few seconds.' } : {}),
+  ...(r.status === 'requested' ? { note: r.storage === 'hsm' ? 'RektBull is making your agent key in Google Cloud KMS. This takes a few seconds.' : 'RektBull\'s signing service is making your agent key. This takes a few seconds.' } : {}),
   ...(r.status === 'failed' ? { error: r.error } : {}),
 });
 
@@ -62,7 +81,8 @@ const present = r => r && ({
  * the account's value on Hyperliquid (markets.account), read by the caller.
  */
 async function prepare(account, { fundsUsd }) {
-  if (!ring()) no('RektBull\'s agent key ring isn\'t set up (KMS_HL_AGENT_KEY_RING).', 503, 'no_agent_key');
+  const why = whyNoKeys();
+  if (why) no(why, 503, 'no_agent_key');
   if (!(Number(fundsUsd) >= MIN_FUNDS_USD)) no(`Your Hyperliquid account needs at least $${MIN_FUNDS_USD} before RektBull makes an agent key for it.`, 422, 'no_funds');
   return db.tx(async c => {
     await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ACCOUNT_KEYS_LOCK_ID, Number(account.id)]);
@@ -82,8 +102,8 @@ async function prepare(account, { fundsUsd }) {
     }
     const id = crypto.randomUUID();
     const { rows: [row] } = await c.query(
-      `INSERT INTO hl_agent_keys (id, account_id, key_id) VALUES ($1, $2, $3) RETURNING *`,
-      [id, account.id, `hl-agent-${id.replace(/-/g, '')}`]);
+      `INSERT INTO hl_agent_keys (id, account_id, key_id, storage) VALUES ($1, $2, $3, $4) RETURNING *`,
+      [id, account.id, `hl-agent-${id.replace(/-/g, '')}`, storage()]);
     return present(row);
   });
 }
@@ -140,14 +160,18 @@ async function create(row, version) {
   return keyRing.version(kms(), version);
 }
 
-/** Makes the requested keys in KMS and reads their addresses. A key KMS hasn't finished generating is read next time. */
+/**
+ * Has the requested keys made, each where its row says (the signing service, or KMS), and reads their addresses. A key
+ * KMS hasn't finished generating is read next time.
+ */
 async function provision({ limit = 5 } = {}) {
-  if (!ring()) return;
   const { rows } = await db.query(
-    `SELECT * FROM hl_agent_keys WHERE status = 'requested' AND created_at > now() - make_interval(secs => $1) ORDER BY created_at LIMIT $2`,
-    [UNAPPROVED_MS / 1000, limit]);
+    `SELECT * FROM hl_agent_keys WHERE status = 'requested' AND created_at > now() - make_interval(secs => $1)
+       AND (storage = 'envelope' OR $3::boolean) ORDER BY created_at LIMIT $2`,
+    [UNAPPROVED_MS / 1000, limit, Boolean(ring())]);
   for (const row of rows) {
     if (!KEY_ID.test(row.key_id)) { await failKey(row, 'a key id RektBull didn\'t make'); continue; }
+    if (row.storage === 'envelope') { await provisionSealed(row); continue; }
     try {
       const name = keyName(row);
       const version = `${name}/cryptoKeyVersions/1`;
@@ -173,6 +197,24 @@ async function provision({ limit = 5 } = {}) {
   }
 }
 
+/** Has the signing service make the key and keep it sealed (signer/keystore.js): this service learns only the address. */
+async function provisionSealed(row) {
+  try {
+    const k = await signerClient.makeKey({ key_id: row.key_id, account_id: String(row.account_id) });
+    const address = String(k?.address || '').toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(address) || k.key_id !== row.key_id) throw new Error('the signing service gave no address for this key');
+    await db.query(`UPDATE hl_agent_keys SET status = 'ready', address = $2, ready_at = now(), error = NULL WHERE id = $1 AND status = 'requested'`, [row.id, address]);
+    logger.info('hyperliquid agent key ready (sealed by the signing service)', { key: row.id, account: row.account_id, address });
+  } catch (err) {
+    // Refused for good (an id shredded or another account's): not asked again. Anything else is tried again.
+    if (err instanceof signerClient.SignerRefused && err.status === 409) return failKey(row, `The signing service refused it: ${err.message}`);
+    const tries = row.tries + 1;
+    await db.query(`UPDATE hl_agent_keys SET tries = $2, error = $3 WHERE id = $1`, [row.id, tries, err.message]);
+    if (tries >= MAX_TRIES) await failKey(row, `The signing service couldn't make it: ${err.message}`);
+    logger.warn('hyperliquid agent key not made yet', { key: row.id, error: err.message, tries });
+  }
+}
+
 async function failKey(row, why) {
   await db.query(`UPDATE hl_agent_keys SET status = 'failed', error = $2, ended_at = now() WHERE id = $1 AND status = 'requested'`, [row.id, why]);
   logger.error('hyperliquid agent key refused', { key: row.id, why });
@@ -181,17 +223,33 @@ async function failKey(row, why) {
 const disable = version => keyRing.disable(kms(), version);
 
 /**
- * Ends what's no longer used: a grant's key once the grant has ended, and a key left unapproved for 24 hours. Each one's
- * KMS version is disabled, so it can sign nothing again; a disable that fails is tried again on the next pass.
+ * Ends what's no longer used: a grant's key once the grant has ended, and a key left unapproved for 24 hours. Each one
+ * is shredded by the signing service, or its KMS version disabled, so it can sign nothing again; one that fails is tried
+ * again on the next pass.
  */
 async function retire() {
   await db.query(
     `UPDATE hl_agent_keys k SET status = 'ended', ended_at = now() FROM hl_auto_grants g
      WHERE k.status = 'granted' AND g.id = k.grant_id AND (g.status <> 'active' OR g.valid_until <= now())`);
   await db.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
-  if (!ring()) return;
-  const { rows } = await db.query(`SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') ORDER BY ended_at LIMIT 20`);
+  // Each storage in its own batch: one whose service is down never holds up the other's.
+  const { rows } = await db.query(
+    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ORDER BY ended_at LIMIT 20)
+     UNION ALL
+     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ORDER BY ended_at LIMIT 20)`,
+    [Boolean(ring())]);
   for (const row of rows) {
+    if (row.storage === 'envelope') {
+      try {
+        // A request the signing service never made is shredded too: a make still on its way then finds it shredded.
+        await signerClient.shredKey({ key_id: row.key_id, account_id: String(row.account_id), reason: row.status });
+        await db.query('UPDATE hl_agent_keys SET disabled_at = now() WHERE id = $1', [row.id]);
+        logger.info('hyperliquid agent key shredded', { key: row.id, status: row.status });
+      } catch (err) {
+        logger.error('hyperliquid agent key not shredded yet: it will be tried again', { key: row.id, error: err.message });
+      }
+      continue;
+    }
     try {
       // A request KMS never made has nothing to disable; one KMS made after this row's last read is found by its name.
       const version = row.key_version || `${keyName(row)}/cryptoKeyVersions/1`;
@@ -209,8 +267,10 @@ async function retire() {
 }
 
 /**
- * The grant's signer: its own key, only while the grant and the key are this account's and live, and only if KMS's key
- * is the address the user approved.
+ * The grant's key, for the signing service to sign with: { key_id } (sealed there) or { key_version } (in KMS), only
+ * while the grant and the key are this account's and live; for an HSM key, only while KMS shows it enabled and its
+ * address is the one the user approved (a sealed key is checked by the signing service, which ends the grant the same
+ * way once it's shredded).
  */
 async function signerFor(grant) {
   if (!grant.agent_key_id) no('This grant has no agent key of its own. Approve automatic trading again on the Perps page.', 409, 'no_agent_key');
@@ -218,8 +278,10 @@ async function signerFor(grant) {
   if (!k || k.status !== 'granted' || k.grant_id !== grant.id || String(k.account_id) !== String(grant.account_id) || k.address !== grant.agent_address || k.disabled_at) {
     no('This grant\'s agent key isn\'t live.', 409, 'agent_key_not_live');
   }
+  if (k.storage === 'envelope') return { key_id: k.key_id };
   if (!ring() || !k.key_version.startsWith(`${ring()}/cryptoKeys/${k.key_id}/`)) no('This grant\'s agent key isn\'t on RektBull\'s key ring.', 503, 'agent_key_mismatch');
-  return signerAt(k.key_version, grant.agent_address);
+  await signerAt(k.key_version, grant.agent_address);
+  return { key_version: k.key_version };
 }
 
 /**
@@ -244,6 +306,6 @@ async function signerAt(keyVersion, expected) {
 }
 
 module.exports = {
-  KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring,
+  KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring, storage, whyNoKeys,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

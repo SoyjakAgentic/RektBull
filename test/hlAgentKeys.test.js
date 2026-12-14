@@ -1,5 +1,6 @@
 /**
- * One Hyperliquid agent key per grant (hyperliquid/agentKeys.js) and the daily check against KMS's audit log
+ * One Hyperliquid agent key per grant (hyperliquid/agentKeys.js), kept as HSM keys in KMS (HL_AGENT_KEY_STORAGE=hsm;
+ * sealed keys, the default, are in hlAgentKeyEnvelope.test.js), and the daily check against KMS's audit log
  * (hyperliquid/agentKeyAudit.js), against Postgres (TEST_DATABASE_URL), a stand-in KMS and a stand-in Hyperliquid:
  *   - who may ask for a key, how often, and how many may be open;
  *   - a key is made in an HSM in KMS, never imported, and belongs to one account and one grant for good;
@@ -19,7 +20,7 @@ const DB = process.env.TEST_DATABASE_URL;
 const OWNER = ethers.Wallet.createRandom().address.toLowerCase();
 Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_KEY_STORAGE: 'hsm', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_AGENT_KEYS_PER_ACCOUNT_DAY: '2', HL_AGENT_KEYS_MAX: '3', ADMIN_WALLETS: OWNER,
 });
 require('../src/providers/llama').protocols = async () => [];
@@ -334,7 +335,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.deepEqual(flagged[0].unmatched.map(u => [u.kms, u.excess]), [[1, 1]]);
   let a = await alerts();
   assert.equal(a.length, 1);
-  assert.match(a[0].title, /didn't ask for/);
+  assert.match(a[0].title, /more often than RektBull signed/);
   assert.equal(a[0].detail.reasons[0].source, audit.SOURCE);
   assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at), 'the alert went out');
 

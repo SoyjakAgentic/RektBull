@@ -146,7 +146,7 @@
       if (!confirmRisks(optIns)) return;
       const fee = st.key_fee; // the price confirmed here is the one sent, whatever reloads the status meanwhile
       if (fee && !window.confirm(`Turning automatic trading on costs ${usd(fee.usd)} of your Safety Pro AI credits, charged once Hyperliquid accepts your approval. ${fee.refund}\n\nWhy: ${fee.why}`)) return;
-      // This account's own agent key, made for it in Google Cloud KMS (it takes a few seconds the first time).
+      // This account's own agent key, made for it by RektBull's signing service (it takes a few seconds the first time).
       say('auto-msg', 'Getting your own agent key from RektBull…');
       let key = await api('POST', '/v1/hyperliquid/auto/agent-key', {});
       for (let i = 0; key.status === 'requested' && i < 30; i++) {

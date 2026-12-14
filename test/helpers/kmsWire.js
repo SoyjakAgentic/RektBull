@@ -27,13 +27,40 @@ const response = (rpc, res) => through(svc[rpc], 'response', res);
 const verified = (field, bytes) => field != null && String(field.value) === String(crc32c(bytes));
 
 /**
- * Wraps a fake's getPublicKey and asymmetricSign in the real wire format and KMS's integrity fields. The fake's own
+ * Wraps a fake's getPublicKey, asymmetricSign, encrypt and decrypt in the real wire format and KMS's integrity fields. The fake's own
  * functions get the decoded request and return { pem, algorithm } or { signature } (with `name` taken from the request
  * unless they give one). It replaces those two functions on the fake itself and returns it. `tamper` changes the answer
  * after KMS made it, as a corrupted reply would be.
  */
 function wire(fake, { tamper } = {}) {
-  const { getPublicKey, asymmetricSign } = fake;
+  const { getPublicKey, asymmetricSign, encrypt, decrypt } = fake;
+  if (encrypt) {
+    fake.encrypt = async req => {
+      const r = request('Encrypt', req);
+      const [out] = await encrypt.call(fake, r);
+      const ciphertext = Buffer.from(out.ciphertext);
+      let res = {
+        ...out, ciphertext, ciphertextCrc32c: { value: crc32c(ciphertext) },
+        verifiedPlaintextCrc32c: verified(r.plaintextCrc32c, r.plaintext),
+        verifiedAdditionalAuthenticatedDataCrc32c: r.additionalAuthenticatedData?.length ? verified(r.additionalAuthenticatedDataCrc32c, r.additionalAuthenticatedData) : false,
+      };
+      if (tamper?.encrypt) res = tamper.encrypt(res);
+      return [response('Encrypt', res)];
+    };
+  }
+  if (decrypt) {
+    fake.decrypt = async req => {
+      const r = request('Decrypt', req);
+      // KMS refuses a request whose checksums were sent and don't match what arrived.
+      if (r.ciphertextCrc32c != null && !verified(r.ciphertextCrc32c, r.ciphertext)) throw Object.assign(new Error('ciphertext checksum mismatch'), { code: 3 });
+      if (r.additionalAuthenticatedDataCrc32c != null && !verified(r.additionalAuthenticatedDataCrc32c, r.additionalAuthenticatedData)) throw Object.assign(new Error('aad checksum mismatch'), { code: 3 });
+      const [out] = await decrypt.call(fake, r);
+      const plaintext = Buffer.from(out.plaintext);
+      let res = { ...out, plaintext, plaintextCrc32c: { value: crc32c(plaintext) } };
+      if (tamper?.decrypt) res = tamper.decrypt(res);
+      return [response('Decrypt', res)];
+    };
+  }
   if (getPublicKey) {
     fake.getPublicKey = async req => {
       const r = request('GetPublicKey', req);
