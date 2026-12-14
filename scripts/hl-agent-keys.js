@@ -39,7 +39,7 @@
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
 const KEY = /\/cryptoKeys\/hl-agent-[0-9a-f]{32}$/;
 const MAX_AGE_MS = 32 * 86400000;
-const RESTORE_LOCK_ID = 727063; // src/hyperliquid/agentKeys.js's: every approval's claim waits while this holds it
+const RESTORE_LOCK_ID = 727063; // src/hyperliquid/agentKeys.js's: every approval is refused while this holds it
 
 /**
  * Ends keys in the trade service's ledger, in one transaction: a key not yet approved ('requested', 'ready') as unused,

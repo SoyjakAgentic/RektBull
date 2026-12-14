@@ -349,8 +349,9 @@ one nobody holds, once the user signs the replacement (`POST /v1/hyperliquid/aut
 the agent is still approved there. **Restoring the signing service's database** (a backup or a point in time) can bring
 back keys shredded since the point it restores to, and lose keys made since, and the trade service doesn't ask again for
 a key it has recorded ended. So after any restore, before the signing service serves again, the owner runs
-`node scripts/hl-agent-keys.js reshred --yes` (approvals wait while it runs: it holds a lock every approval's claim
-takes, so none claims a key the restore lost, nor is charged for one), with their own connections to both databases (`DATABASE_URL` and
+`node scripts/hl-agent-keys.js reshred --yes` (approvals are refused while it runs, never kept waiting: it holds a lock
+every approval checks before anything goes to Hyperliquid and again when it's recorded, so none claims a key the
+restore lost, nor is charged for one), with their own connections to both databases (`DATABASE_URL` and
 `SIGNER_DATABASE_URL`): it shreds again every sealed key the trade service's ledger has ended (the owner's own stops
 included, which `shred` records there too), and marks every key the ledger shows made but the restore lost as shredded,
 so its id is never made again and its grant ends (the account approves a new key); each such empty row is dated when
@@ -413,8 +414,10 @@ positions, within the user's automatic-trading limits. Code:
 - **Through automatic trading.** Each order is an automatic order
   (`hl_auto_intents`, `notify_chat` set). It goes through every limit and every
   check above, and its result comes back to the chat. So does a cancellation, however it happens (the user's stop
-  or a new approval, a grant ending, RektBull's pause, the owner's `shred` or `reshred`): the trade service's next
-  pass tells the chat once (`cancel_notified_at`, migration 089).
+  or a new approval, a grant ending, RektBull's pause, the owner's `shred` or `reshred`): a job of the trade service's
+  own (`hl_telegram_cancelled`, beside the trade pass, so a slow Telegram never holds up orders) tells the chat once
+  (`cancel_notified_at`, migration 089), within the hour. Results and cancellations go only to a chat still linked to
+  the account.
 - **The fee.** The user decided the trade, so it carries their own 0.025%, not
   the rates on trades RektBull decides.
 - **Regions.** Telegram doesn't say where a user is. So the place recorded on

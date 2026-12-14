@@ -213,13 +213,14 @@ test('the owner\'s stop of a granted key revokes its grant and cancels what it q
     `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id)
      SELECT gen_random_uuid(), $1, $3, $2, now() + interval '7 days', 100, 500, 3, id FROM hl_agent_keys WHERE address = $2 RETURNING id`, [a.id, agent, a.wallet]);
   await s.db.query(`UPDATE hl_agent_keys SET status = 'granted', grant_id = $1 WHERE address = $2`, [g.id, agent]);
-  // A close asked for from a Telegram chat, still queued.
+  // A close asked for from a Telegram chat (linked to the account), still queued.
+  await s.db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '4242', now())`, [a.id]);
   await s.db.query(`INSERT INTO hl_auto_intents (id, grant_id, account_id, coin, side, size_usd, leverage, source, status, notify_chat) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'close', 50, 2, 'user', 'queued', 4242)`, [g.id, a.id]);
   await require('../scripts/hl-agent-keys').shred(agent, '--yes', { url: DB, signerUrl: DB, log: () => {} });
   assert.equal((await keyRow(s, agent)).status, 'ended');
   assert.equal((await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [g.id])).rows[0].status, 'revoked');
   assert.deepEqual((await s.db.query('SELECT status FROM hl_auto_intents WHERE grant_id = $1', [g.id])).rows.map(r => r.status), ['cancelled']);
-  // The script can't reach Telegram; the trade service's pass tells the chat, once.
+  // The script can't reach Telegram; the trade service's job tells the chat, once.
   const bot = require('../src/providers/telegramBot');
   const send = bot.send;
   t.after(() => { bot.send = send; });

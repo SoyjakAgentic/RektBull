@@ -218,9 +218,10 @@ async function callback(q) {
   }
 }
 
-/** An automatic order from Telegram finished: its result, to the chat it came from. */
+/** An automatic order from Telegram finished: its result, to the chat it came from, while it's still linked to the account. */
 async function notify(intent) {
   if (!intent?.notify_chat) return;
+  if (!(await chatsOf(intent.account_id)).includes(String(intent.notify_chat))) return;
   const what = intent.side === 'close' ? `Close ${intent.coin}` : describe({ ...intent, size_usd: Number(intent.size_usd), stop_loss_pct: intent.stop_loss_pct && Number(intent.stop_loss_pct), take_profit_pct: intent.take_profit_pct && Number(intent.take_profit_pct) });
   const text = intent.status === 'done'
     ? `Done: ${what}${Number(intent.filled_usd) > 0 ? `, ${usd(intent.filled_usd)} filled` : ', nothing filled'}.${intent.error ? ` ${intent.error}` : ''}`

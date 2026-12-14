@@ -252,9 +252,10 @@ async function grant(account, body, { before, place = null } = {}) {
   const held = await keyFee.hold(account.id, id, body?.key_fee_usd);
   let g;
   try {
+    await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
     await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
     g = await db.tx(async c => {
-      await keys.restoreGate(c); // before any row the owner's `reshred` may update (agentKeys.js)
+      await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
       await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
       await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
       await c.query(
@@ -723,10 +724,15 @@ async function reconcile() {
 /**
  * Cancelled orders asked for from Telegram, however they were cancelled (the user's stop or a replacement approval, a
  * grant ended, RektBull's pause, the owner's shred or reshred, none of which can reach Telegram themselves): each is
- * told to its chat once (marked first, so a pass that stops never tells it twice), so a close the chat asked for
- * never goes unanswered while the position stays open.
+ * told to its chat once (marked first, so a run that stops never tells it twice), so a close the chat asked for never
+ * goes unanswered while the position stays open. A job of its own (`hl_telegram_cancelled`, src/server.js), never
+ * inside the trade pass: a slow Telegram never holds up orders or protection. Only cancellations of the last hour are
+ * told; older ones are marked without a message, and telegram/perps.js sends only to a chat still linked to the account.
  */
 async function notifyCancelled() {
+  await db.query(
+    `UPDATE hl_auto_intents SET cancel_notified_at = now()
+     WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL AND finished_at <= now() - interval '1 hour'`);
   const { rows } = await db.query(
     `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id IN (
        SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
@@ -1283,7 +1289,6 @@ async function tick() {
       for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
       await retiring;
-      await notifyCancelled().catch(err => logger.error('cancelled orders not told to telegram yet', { error: err.message }));
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
       await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message }));
       // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the

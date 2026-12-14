@@ -37,8 +37,8 @@ const MAX_TRIES = 5;
 const MIN_FUNDS_USD = 10; // Hyperliquid's smallest order: an account with less can't trade, so it gets no key
 const ACCOUNT_KEYS_LOCK_ID = 727048; // with the account's id: one request at a time per account (test/advisoryLocks.test.js)
 const KEYS_CAP_LOCK_ID = 727049; // one request at a time across accounts while the most open keys is checked
-// Shared by every approval's claim (claim()), taken alone by the owner's `reshred` (scripts/hl-agent-keys.js, the same
-// number) while it reads the keys a restore lost and ends them: no approval claims a lost key in between.
+// Shared by every approval (restoreGate()), taken alone by the owner's `reshred` (scripts/hl-agent-keys.js, the same
+// number) while it reads the keys a restore lost and ends them: approvals are refused meanwhile, none claims a lost key.
 const RESTORE_LOCK_ID = 727063;
 const KEY_ID = /^hl-agent-[0-9a-f]{32}$/;
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
@@ -139,10 +139,15 @@ async function claimable(account, address, { marginMs = 60000 } = {}) {
  * Refused for any other: another account's, one already approved, one past its 24 hours.
  */
 /**
- * Waits while the owner's `reshred` runs (and it waits for claims under way), in the grant's transaction: taken first,
- * before the grant touches any row `reshred` may update, so the two never wait on each other.
+ * Refuses while the owner's `reshred` runs, never waits on it: in the grant's transaction (`c`), held to its end, taken
+ * first, before the grant touches any row `reshred` may update; with the pool (`db`), a check before the approval goes
+ * to Hyperliquid, released at once. Not waiting keeps an approval from holding a pool connection, and its transaction's
+ * time and fee hold, for as long as a restore takes.
  */
-const restoreGate = c => c.query('SELECT pg_advisory_xact_lock_shared($1)', [RESTORE_LOCK_ID]);
+async function restoreGate(c) {
+  const { rows: [r] } = await c.query('SELECT pg_try_advisory_xact_lock_shared($1) AS ok', [RESTORE_LOCK_ID]);
+  if (!r.ok) no('RektBull is restoring its signing service. Nothing was approved; try again in a few minutes.', 503, 'restoring');
+}
 
 async function claim(c, account, address, grantId) {
   await restoreGate(c); // held already when the grant took it first; a key `reshred` ended is refused below
