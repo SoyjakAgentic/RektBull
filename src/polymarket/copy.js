@@ -607,6 +607,19 @@ async function onSignal(f, sig) {
   return sig.side === 'BUY' ? copyBuy(f, sess, sig) : copySell(f, sess, sig);
 }
 
+/** A trade the follow couldn't be read for, just before copying it: a failed copy, if the follow as the pass read it
+ *  would have copied it (a sale: of something copying bought for this trader). */
+async function readFailed(f, sig, err) {
+  if (!f.automatic || autoWhyOff()) return null;
+  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
+    : f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id));
+  if (!relevant) return null;
+  const why = String(err.message).slice(0, 120);
+  return record(f, null, sig, { status: 'failed', error: sig.side === 'SELL'
+    ? `The trader sold, but RektBull couldn't read your copy settings just before selling (${why}): nothing was sold. Sell it on this page if you want to.`
+    : `Not copied: RektBull couldn't read your copy settings just before copying (${why}). Nothing was sent.` });
+}
+
 /** Reads one trader from where it was left (less two minutes), records their new trades, and copies them. */
 async function watch(leader) {
   await db.query('UPDATE polymarket_copy_leaders SET checked_at = now() WHERE leader = $1', [leader]);
@@ -634,10 +647,16 @@ async function watch(leader) {
         if (Math.floor(new Date(first.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
         // Each signal with the follow as it is now: a stop or a change saved during the pass applies to the next signal.
         // A failed read fails this follow's copy of this signal only, as a failed copy does, never the rest of the pass.
-        await (async () => {
-          const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]);
-          if (f) await onSignal(f, sig);
-        })().catch(err => logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message }));
+        let f;
+        try {
+          ({ rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]));
+        } catch (err) {
+          logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message });
+          // The signal is already recorded, so no later pass copies it: say so on the page, as a failed copy.
+          await readFailed(first, sig, err).catch(e => logger.error('Polymarket copy failure not recorded', { follow: first.id, signal: sig.id, error: e.message }));
+          continue;
+        }
+        if (f) await onSignal(f, sig).catch(err => logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message }));
       }
     }
     logger.info('Polymarket trader read', { leader, trades: fresh.length, follows: follows.length });

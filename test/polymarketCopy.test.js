@@ -326,7 +326,9 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     db.query = async (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q3; throw new Error('read failed'); } return q3.call(db, sql, ...a); };
     leaderTrades = [trade('BUY', 100, 0.5), trade('BUY', 100, 0.5, 1), ...leaderTrades];
     try { await copy.watch(LEADER); } finally { db.query = q3; }
-    assert.equal(await ordersNow(), before3 + 1, 'the other trade is still copied');
+    assert.equal(await ordersNow(), before3 + 2, 'the other trade is still copied, and the unread one recorded as failed');
+    const { rows: [unreadFollow] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE follow_id = $1 AND status = 'failed' ORDER BY created_at DESC LIMIT 1`, [follow.id]);
+    assert.match(unreadFollow.error, /^Not copied: RektBull couldn't read your copy settings just before copying \(read failed\)\. Nothing was sent\.$/);
     // A page showing older settings than the follow has now can't save over them (or turn thin books on with them).
     const shown = (await copy.update(acct, follow.id, {})).follow;
     await assert.rejects(copy.update(acct, follow.id, { thin_books: true, accept_risks: true, max_over_cents: shown.max_over_cents + 1, seen: { ...shown, max_over_cents: shown.max_over_cents + 1 } }), e => e.code === 'changed');
@@ -427,6 +429,19 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
+    // The follow can't be read just before the sale is copied: the signal is already recorded, so no later pass copies
+    // it; nothing is sold, and the user is told to sell it themselves.
+    const q1 = db.query; const before1 = sent.length;
+    db.query = function (sql, ...a) {
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q1; return Promise.reject(new Error('connection lost')); }
+      return q1.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q1; }
+    assert.equal(sent.length, before1, 'nothing signed or sent');
+    const { rows: [unreadSell] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The book is thin and the thin-books choice can't be read: nothing is sold, and the user is told to sell it.
     await db.query(`UPDATE polymarket_copy_follows SET thin_books = true, thin_books_by = $2 WHERE id = $1`, [follow.id, acct.wallet]);
