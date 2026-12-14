@@ -90,6 +90,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
 
   const owner = ethers.Wallet.createRandom();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING *', [owner.address.toLowerCase()]);
+  acct.sw = acct.wallet; // signed in with the wallet that authorises the Session Key
   const WALLET = require('../src/polymarket/wallets').depositWalletAddress(owner.address);
   const later = new Date(Date.now() + 30 * 86400000);
   const newSession = async (over = {}) => (await db.query(
@@ -150,6 +151,20 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const m = require('../src/alerts/format').message(a);
     assert.equal(m.action, 'Review and copy');
     assert.equal(await copy.watch(LEADER), 0, 'read again: not counted twice');
+    assert.equal(sent.length, 0);
+    // The follow can't be read just before the trade is handled: the signal is already recorded, so it's alerted with
+    // the follow as the pass read it (no later pass would).
+    const q = db.query;
+    db.query = function (sql, ...a) {
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q; return Promise.reject(new Error('read failed')); }
+      return q.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('BUY', 100, 0.504), ...leaderTrades]; // as the trade above: the next test copies the newest
+    try { assert.equal(await copy.watch(LEADER), 1); } finally { db.query = q; }
+    const { rows: alerts } = await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'polymarket_copy' ORDER BY id`);
+    assert.equal(alerts.length, 2, 'alerted though the read failed');
+    assert.match(alerts[1].title, /Whale bought Yes at 50\.4¢ \(\$50\)/);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n, 0, 'no copy row: copies aren\'t automatic');
     assert.equal(sent.length, 0);
   });
 
@@ -250,10 +265,138 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(o.status, 'refused'); assert.match(o.error, /more than 5¢ apart/);
     Object.assign(book, tight);
     assert.equal(sent.length, n, 'nothing sent');
+    // Thin books: a market risk the user opts into for this trader, after accepting its notice. No bid or no ask: for no one.
+    assert.match(copy.status().opt_ins.thin_books.notice, /more than 5¢ apart, or the market has under \$5,000 of liquidity.*a trader can set that price themselves/);
+    await assert.rejects(copy.update(acct, follow.id, { thin_books: true }), e => e.code === 'not_accepted');
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true })).follow.thin_books, true);
+    assert.equal((await copy.update(acct, follow.id, { label: 'thin ok' })).follow.thin_books, true, 'kept: accepted once, when it was turned on');
+    liquidity = 800;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'filled', 'copied in the thin market'); assert.equal(sent.length, n + 1);
+    const bid = book.best_bid;
+    book.best_bid = 0;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /no bid or no ask/);
+    book.best_bid = bid;
+    // Turned off after the batch read the follow: the copy reads it again just before the check, and is refused.
+    const ctx = desk.context;
+    desk.context = async (...a) => { desk.context = ctx; await db.query('UPDATE polymarket_copy_follows SET thin_books = false WHERE id = $1', [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused', 'the opt-out holds mid-batch'); assert.match(o.error, /liquidity \(\$800\) is under/);
+    // Still on, but another setting changed since the batch read the follow: the waiver isn't combined with the older
+    // settings, so the thin book is refused (the next batch copies by the new ones).
+    await db.query('UPDATE polymarket_copy_follows SET thin_books = true WHERE id = $1', [follow.id]);
+    desk.context = async (...a) => { desk.context = ctx; await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents + 1 WHERE id = $1', [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused', 'not with the older limit'); assert.match(o.error, /liquidity \(\$800\) is under/);
+    await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1, thin_books = false WHERE id = $1', [follow.id]);
+    // A save that read it on, written after another save turned it off, doesn't turn it back on without the notice.
+    await db.query('UPDATE polymarket_copy_follows SET thin_books = true WHERE id = $1', [follow.id]);
+    const q = db.query;
+    db.query = async (sql, params) => {
+      const r = await q.call(db, sql, params);
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND account_id/.test(sql)) { db.query = q; await q.call(db, 'UPDATE polymarket_copy_follows SET thin_books = false WHERE id = $1', [follow.id]); }
+      return r;
+    };
+    try {
+      await assert.rejects(copy.update(acct, follow.id, { label: 'stale save' }), e => e.code === 'changed');
+    } finally { db.query = q; }
+    assert.equal((await db.query('SELECT thin_books FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].thin_books, false, 'still off');
+    liquidity = 20000;
+    assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
+    // A save that leaves a setting out doesn't put back what another save changed since it read the follow.
+    const sells = (await db.query('SELECT follow_sells FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].follow_sells;
+    db.query = async (sql, params) => {
+      const r = await q.call(db, sql, params);
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND account_id/.test(sql)) { db.query = q; await q.call(db, 'UPDATE polymarket_copy_follows SET follow_sells = NOT follow_sells WHERE id = $1', [follow.id]); }
+      return r;
+    };
+    try {
+      await assert.rejects(copy.update(acct, follow.id, { thin_books: true, accept_risks: true }), e => e.code === 'changed');
+    } finally { db.query = q; }
+    const { rows: [kept] } = await db.query('SELECT follow_sells, thin_books FROM polymarket_copy_follows WHERE id = $1', [follow.id]);
+    assert.deepEqual([kept.follow_sells, kept.thin_books], [!sells, false], 'the other save kept; nothing of this one written');
+    await db.query('UPDATE polymarket_copy_follows SET follow_sells = $2 WHERE id = $1', [follow.id, sells]);
+    // A stop during a pass applies to the pass's next trade: each is copied with the follow as it is then.
+    const ordersNow = async () => (await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders WHERE follow_id = $1', [follow.id])).rows[0].n;
+    const before2 = await ordersNow();
+    desk.context = async (...a) => { desk.context = ctx; await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped' WHERE id = $1`, [follow.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), trade('BUY', 100, 0.5, 1), ...leaderTrades];
+    await copy.watch(LEADER);
+    desk.context = ctx;
+    assert.equal(await ordersNow(), before2 + 1, 'the first trade only: the stop holds for the second');
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active' WHERE id = $1`, [follow.id]);
+    // A failed read of the follow fails that trade's copy only, never the rest of the pass.
+    const before3 = await ordersNow();
+    const q3 = db.query;
+    db.query = async (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q3; throw new Error('read failed'); } return q3.call(db, sql, ...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), trade('BUY', 100, 0.5, 1), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q3; }
+    assert.equal(await ordersNow(), before3 + 2, 'the other trade is still copied, and the unread one recorded as failed');
+    const { rows: [unreadFollow] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE follow_id = $1 AND status = 'failed' ORDER BY created_at DESC LIMIT 1`, [follow.id]);
+    assert.match(unreadFollow.error, /^Not copied: RektBull couldn't read your copy settings just before copying \(read failed\)\. Nothing was sent\.$/);
+    // A page showing older settings than the follow has now can't save over them (or turn thin books on with them).
+    const shown = (await copy.update(acct, follow.id, {})).follow;
+    await assert.rejects(copy.update(acct, follow.id, { thin_books: true, accept_risks: true, max_over_cents: shown.max_over_cents + 1, seen: { ...shown, max_over_cents: shown.max_over_cents + 1 } }), e => e.code === 'changed');
+    assert.equal((await copy.update(acct, follow.id, {})).follow.thin_books, false);
+    // Thin books only from the wallet that authorised the Session Key, signed in now; turning them off, from any.
+    await assert.rejects(copy.update({ ...acct, sw: '0x00000000000000000000000000000000000000aa' }, follow.id, { thin_books: true, accept_risks: true, seen: shown }), e => e.code === 'other_wallet');
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true, seen: shown })).follow.thin_books, true);
+    // Another wallet signed in to the account can't copy more under them (a larger order, sales followed, a wider price
+    // limit), but can copy less, and turn them off.
+    const other = { ...acct, sw: '0x00000000000000000000000000000000000000aa' };
+    const was = (await db.query('SELECT order_usd, follow_sells, max_over_cents FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0];
+    for (const wider of [{ order_usd: Number(was.order_usd) + 1 }, { max_over_cents: Number(was.max_over_cents) + 1 }]) {
+      await assert.rejects(copy.update(other, follow.id, wider), e => e.code === 'other_wallet' && /turned on by 0x[0-9a-f]{40}/.test(e.message), JSON.stringify(wider));
+    }
+    await assert.rejects(copy.update({ ...acct, sw: undefined }, follow.id, { order_usd: Number(was.order_usd) + 1 }), e => e.code === 'other_wallet');
+    assert.equal(Number((await copy.update(other, follow.id, { order_usd: Number(was.order_usd) - 1 })).follow.order_usd), Number(was.order_usd) - 1);
+    assert.equal(Number((await copy.update(acct, follow.id, { order_usd: Number(was.order_usd) })).follow.order_usd), Number(was.order_usd), 'the accepting wallet can');
+    assert.equal((await copy.update(other, follow.id, { thin_books: false })).follow.thin_books, false);
+    // The waiver is the choice of the wallet whose key copies: one accepted by another wallet (say, before that key was
+    // authorised) doesn't apply to it.
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // room in the day's limit
+    assert.equal((await copy.update(acct, follow.id, { thin_books: true, accept_risks: true })).follow.thin_books, true);
+    assert.equal((await db.query('SELECT thin_books_by FROM polymarket_copy_follows WHERE id = $1', [follow.id])).rows[0].thin_books_by, acct.wallet);
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books_by = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [follow.id]);
+    liquidity = 800;
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /turned on by 0x0+aa, not 0x[0-9a-f]{40}, whose key copies/);
+    await db.query('UPDATE polymarket_copy_follows SET thin_books_by = $2 WHERE id = $1', [follow.id, acct.wallet]);
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal((await latest()).status, 'filled', 'its own wallet\'s choice holds');
+    liquidity = 20000;
+    // A key stopped while a copy is being priced signs nothing.
+    const { rows: [live] } = await db.query(`SELECT id FROM polymarket_sessions WHERE account_id = $1 AND status = 'active'`, [acct.id]);
+    const sentBefore = sent.length;
+    desk.context = async (...a) => { desk.context = ctx; await db.query(`UPDATE polymarket_sessions SET status = 'revoked' WHERE id = $1`, [live.id]); return ctx(...a); };
+    leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    o = await latest();
+    assert.equal(o.status, 'refused'); assert.match(o.error, /Not sent: the key isn't active/);
+    assert.equal(sent.length, sentBefore, 'nothing signed or sent');
+    await db.query(`UPDATE polymarket_sessions SET status = 'active' WHERE id = $1`, [live.id]);
+    assert.equal((await copy.update(acct, follow.id, { thin_books: false })).follow.thin_books, false);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // so the checks below see only their own
     // Polymarket answers 'delayed' (a market's matching delay): it may still fill (audit B, finding 6).
     answer = () => ({ status: 'delayed', making: 0, taking: 0 });
     leaderTrades = [trade('BUY', 100, 0.5), ...leaderTrades];
-    await copy.watch(LEADER);
+    // A deep book never waits on the thin-book check's read of the follow (so a failed read can't drop it).
+    const q0 = db.query; let reread = 0;
+    db.query = (sql, ...a) => { if (/^SELECT \* FROM polymarket_copy_follows WHERE id = \$1 AND status = 'active'/.test(sql)) reread++; return q0.call(db, sql, ...a); };
+    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    assert.equal(reread, 0);
     o = await latest();
     assert.equal(o.status, 'unknown'); assert.ok(o.unknown_at); assert.ok(o.order_hash);
     assert.equal(await auto.usedToday(sess.id), Number(o.amount_usd), 'counted at its full amount');
@@ -288,6 +431,46 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     positions.set(WALLET.toLowerCase(), 200);
     positions.set(LEADER, 300);
     answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
+    // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
+    // is told to sell it themselves.
+    const q0 = db.query; const before = sent.length;
+    db.query = function (sql, ...a) {
+      if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
+      return q0.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    assert.equal(sent.length, before, 'nothing signed or sent');
+    const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
+    // The follow can't be read just before the sale is copied: the signal is already recorded, so no later pass copies
+    // it; nothing is sold, and the user is told to sell it themselves.
+    const q1 = db.query; const before1 = sent.length;
+    db.query = function (sql, ...a) {
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q1; return Promise.reject(new Error('connection lost')); }
+      return q1.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q1; }
+    assert.equal(sent.length, before1, 'nothing signed or sent');
+    const { rows: [unreadSell] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
+    // The book is thin and the thin-books choice can't be read: nothing is sold, and the user is told to sell it.
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books = true, thin_books_by = $2 WHERE id = $1`, [follow.id, acct.wallet]);
+    liquidity = 800;
+    db.query = function (sql, ...a) {
+      if (String(sql).startsWith('SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
+      return q0.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    assert.equal(sent.length, before, 'nothing signed or sent');
+    const { rows: [thinUnread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold\. Sell it on this page/);
+    liquidity = 20000;
+    await db.query(`UPDATE polymarket_copy_follows SET thin_books = false, thin_books_by = NULL WHERE id = $1`, [follow.id]);
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
     await copy.watch(LEADER);
     const s = sent.at(-1);

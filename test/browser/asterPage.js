@@ -160,8 +160,27 @@ Object.assign(process.env, {
     assert.match(await page.textContent('#auto-terms'), /not onchain and not by Aster/);
     assert.match(await page.textContent('#auto-terms'), /margin in your Aster account/);
     await page.fill('#a-trade', '100'); await page.fill('#a-day', '300'); await page.fill('#a-lev', '3');
+    // A market risk to opt into, with its notice, asked once more before it's taken.
+    assert.match(await page.textContent('#a-optins'), /Thin markets\..*less than \$5,000,000 in 24 hours/);
+    await page.check('#a-opt-thin');
+    await page.evaluate(() => { window.__asked = []; window.confirm = m => { window.__asked.push(m); return true; }; });
     await page.click('#a-grant');
     await page.locator('#a-status', { hasText: 'On until' }).waitFor();
+    assert.match((await page.evaluate(() => window.__asked)).join('\n'), /Thin markets: .*margin in your Aster account/s);
+    assert.match(await page.textContent('#a-status'), /you chose: Thin markets/);
+    // Changed while the key is on, without approving it again: off at once; back on, asked once more.
+    assert.equal(await page.isVisible('#a-risks-save'), true);
+    assert.equal(await page.isVisible('#a-grant'), false);
+    await page.uncheck('#a-opt-thin');
+    await page.click('#a-risks-save');
+    await page.locator('#a-msg', { hasText: 'takes no market risks' }).waitFor();
+    // The message comes first, then the page reads the grant again: wait for the status to show it.
+    await page.waitForFunction(() => /On until/.test(document.getElementById('a-status').textContent) && !/you chose/.test(document.getElementById('a-status').textContent));
+    await page.evaluate(() => { window.__asked = []; });
+    await page.check('#a-opt-thin');
+    await page.click('#a-risks-save');
+    await page.locator('#a-status', { hasText: 'you chose: Thin markets' }).waitFor();
+    assert.match((await page.evaluate(() => window.__asked)).join('\n'), /Thin markets: /);
     const grantReq = sent.filter(s => s.path === '/fapi/v3/approveAgent').at(-1);
     assert.deepEqual([grantReq.p.agentAddress, grantReq.p.agentName, grantReq.p.ipWhitelist, grantReq.p.canWithdraw], [rektbullKey.address.toLowerCase(), 'rektbull-auto', IPS, 'false']);
     assert.equal(A.recoverUser('ApproveAgent', grantReq.p), wallet.address.toLowerCase(), 'the wallet signed it');

@@ -98,8 +98,10 @@
   the permissions and the IP lock. The user's per-trade, 24-hour, leverage and market limits are enforced by the trade
   service (`src/aster/auto.js`), **not onchain**, and the page must say so, and that the most a user can lose is the
   margin in their Aster account. Every automatic order is a limit order, immediate-or-cancel within
-  `ASTER_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, deep markets only, and passes the relay's rules
-  (`relay.check`, `{ auto: true }`): no transfer or withdrawal is ever signed. Copy trading onto Aster
+  `ASTER_AUTO_PRICE_BAND_BPS` of the mark, isolated margin, only in markets Aster lists, and passes the relay's rules
+  (`relay.check`, `{ auto: true }`): no transfer or withdrawal is ever signed. Thin markets (24-hour volume under
+  `ASTER_AUTO_MIN_DAY_VOLUME_USD`) only for users who opt in (when they approve the key, or later), after the page shows the
+  risk notice (`optIns()` in `src/aster/auto.js`, docs/ASTER.md). Copy trading onto Aster
   (`src/aster/auto.js` with `src/aster/copy.js`) copies Hyperliquid traders (Aster doesn't publish other traders'
   activity), with the same approval and limits.
   **Referral payouts, approved by the owner (1 December 2026)** (docs/REFERRALS.md). RektBull's payout wallets are KMS
@@ -129,7 +131,9 @@
   same limits, and, to follow the trader's exits (if the user chose to), fill-and-kill sales of only what copying
   bought for that trader, at no less than the trader's price minus that limit; the money stays in the user's
   Polymarket wallet. Which trades are copied, and when, is the trade service's rule, not Polymarket's, and the page
-  must say so. The key is used only by the trade service (the worker only plans the AI's entries).
+  must say so. Copies only where the book is deep and tight, unless the user opts into thin books for that trader
+  after the page shows the risk notice (`optIns()` in `src/polymarket/copy.js`); never where the book has no bid or no
+  ask. The key is used only by the trade service (the worker only plans the AI's entries).
   **The third exception, approved by the owner: Solana budgets** (docs/BUDGET_ORDERS.md). RektBull's
   executor chooses the buys (automatic sniping, copy buys) instead of the user, but the limits are
   enforced **onchain** by the audited order program: per trade, per rolling period (amount and count),

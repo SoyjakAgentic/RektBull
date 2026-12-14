@@ -211,9 +211,16 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#cp-trader', { hasText: 'Whale' }).waitFor();
     assert.equal(await page.inputValue('#cp-leader'), LEADER);
     assert.equal(await page.isDisabled('#cp-auto'), true, 'automatic copies need the automatic-trading key');
+    // Thin books: a market risk for automatic copies, opted into per trader, with its notice, asked once more.
+    assert.match(await page.textContent('#cp-thin-notice'), /a trader can set that price themselves/);
+    await page.check('#cp-thin');
+    let asked = '';
+    page.once('dialog', d => { asked = d.message(); d.accept(); });
     await page.click('#cp-follow');
     await page.locator('#copy-msg', { hasText: 'Following' }).waitFor();
     await page.locator('#copy-follows', { hasText: 'Whale' }).waitFor();
+    assert.match(asked, /also where the book is thin/);
+    assert.match(await page.textContent('#copy-follows'), /also in thin books/);
     leaderTrades = [{ transaction_hash: '0x' + 'cd'.repeat(32), side: 'BUY', size: 1000, price: 0.02, timestamp: Math.floor(Date.now() / 1000) + 1, token_id: asset0, slug: m.slug, outcome: outcome0, title: m.question }];
     assert.equal(await require('../../src/polymarket/copy').watch(LEADER), 1);
     await page.reload();
@@ -230,6 +237,22 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     const { rows: [co] } = await db.query(`SELECT source, copy_signal_id, status FROM polymarket_orders WHERE source = 'copy'`);
     assert.equal(co.status, 'submitted'); assert.ok(co.copy_signal_id);
     console.log('✔ copy trading: a trader found, followed, and their trade copied with a tap, signed by the wallet');
+    // A save sends the follow as the page showed it, every setting the server checks (the filters without a field too), so
+    // one from a page older than another save is refused (the server's side: test/polymarketCopy.test.js). Answered here,
+    // not by the server, to stay within its rate limit.
+    let put = null;
+    await page.route('**/v1/polymarket/copy/follows/*', r => {
+      if (r.request().method() !== 'PUT') return r.fallback();
+      put = JSON.parse(r.request().postData());
+      return r.fulfill({ status: 409, json: { error: 'changed', message: 'This follow was changed elsewhere since this page showed it.' } });
+    });
+    await page.locator('#copy-follows button', { hasText: 'Save' }).click();
+    await page.locator('#copy-msg', { hasText: 'changed elsewhere' }).waitFor();
+    const { rows: [fl] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active'`, [LEADER]);
+    assert.deepEqual(put.seen, { order_usd: Number(fl.order_usd), max_over_cents: Number(fl.max_over_cents), automatic: fl.automatic, follow_sells: fl.follow_sells,
+      alerts: fl.alerts, thin_books: fl.thin_books, min_hours_left: Number(fl.min_hours_left), min_leader_usd: Number(fl.min_leader_usd), label: fl.label });
+    await page.unroute('**/v1/polymarket/copy/follows/*');
+    console.log('✔ copy trading: a save sends the follow as the page showed it');
     assert.deepEqual(errors, []);
     console.log('ok: the Predictions page');
   } finally {

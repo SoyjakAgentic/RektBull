@@ -10,6 +10,18 @@
   const s = { ov: null, copy: null };
   const pct = rate => `${Number(rate) * 100}%`;
 
+  /* The market risks a user may choose (aster/auto.js optIns()), each with its notice; asked once more before they're taken. */
+  function renderOptIns() {
+    if ($('a-optins').childElementCount) return;
+    $('a-optins').replaceChildren(...Object.entries(s.ov.opt_ins || {}).map(([k, o]) => el('label', { class: 'optin' },
+      el('input', { type: 'checkbox', id: `a-opt-${k}` }), el('strong', {}, ` ${o.label}. `), el('span', { class: 'small' }, o.notice))));
+  }
+  const chosenOptIns = () => Object.keys(s.ov.opt_ins || {}).filter(k => ($(`a-opt-${k}`) || {}).checked);
+  function confirmRisks(on) {
+    if (!on.length) return true;
+    return window.confirm(`You're choosing to let automatic trading, copy trading included, open in:\n\n${on.map(k => `• ${s.ov.opt_ins[k].label}: ${s.ov.opt_ins[k].notice}`).join('\n\n')}\n\nThe most you can lose is still the margin in your Aster account. Go ahead?`);
+  }
+
   async function load() {
     const aster = RB.state.aster;
     if (!aster?.st.wallet || !aster.st.config?.auto) return;
@@ -30,12 +42,17 @@
     ].map(([k, v]) => el('li', {}, el('strong', {}, `${k}: `), v)));
     $('auto-off').hidden = o.enabled; $('auto-off').textContent = o.why_off || '';
     const g = o.grant?.status === 'active' ? o.grant : null;
-    $('auto-setup').hidden = !o.enabled || !!g;
+    $('auto-setup').hidden = $('a-grant-row').hidden = !o.enabled || !!g;
+    renderOptIns();
+    // While the key is on, its market risks can be changed without approving it again (copy trading carries on).
+    $('a-optins-wrap').hidden = !o.enabled && !g;
+    $('a-risks-save').hidden = !g;
+    if (g) for (const k of Object.keys(o.opt_ins || {})) { const box = $(`a-opt-${k}`); if (box) box.checked = (g.opt_ins || []).includes(k); }
     $('a-revoke').hidden = !g;
     const needFee = g && o.fee && !o.fee_approval?.decided_approved;
     $('a-fee').hidden = !needFee;
     say('a-status', g
-      ? `On until ${new Date(g.valid_until).toLocaleDateString()}: up to $${g.max_trade_usd} a trade and $${g.max_day_usd} in 24 hours ($${o.used_24h_usd} used), ${g.max_leverage}x at most, ${g.markets ? g.markets.join(', ') : 'any deep market'}.${o.fee_approval?.error ? ` ${o.fee_approval.error}` : needFee ? ' Approve RektBull\'s fees on the trades it decides before copy trading can start.' : ''}`
+      ? `On until ${new Date(g.valid_until).toLocaleDateString()}: up to $${g.max_trade_usd} a trade and $${g.max_day_usd} in 24 hours ($${o.used_24h_usd} used), ${g.max_leverage}x at most, ${g.markets ? g.markets.join(', ') : 'any deep market'}${(g.opt_ins || []).length ? `; you chose: ${g.opt_ins.map(k => o.opt_ins?.[k]?.label || k).join(', ')}` : ''}.${o.fee_approval?.error ? ` ${o.fee_approval.error}` : needFee ? ' Approve RektBull\'s fees on the trades it decides before copy trading can start.' : ''}`
       : o.enabled ? 'Off.' : '', g ? 'ok' : '');
     $('a-intents').replaceChildren(...(o.intents || []).slice(0, 20).map(i => el('tr', {},
       el('td', {}, new Date(i.created_at).toLocaleString()), el('td', {}, i.symbol), el('td', {}, i.side + (i.source === 'agent' ? ' (copy)' : '')),
@@ -49,12 +66,27 @@
     try {
       const o = s.ov;
       const markets = $('a-markets').value.split(/[\s,]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
-      const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
+      const optIns = chosenOptIns();
+      if (!confirmRisks(optIns)) return;
+      const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null,
+        opt_ins: optIns, ...(optIns.length ? { accept_risks: true } : {}) };
       say('a-msg', `Your wallet will show the approval: RektBull's key ${short(o.agent_address)} for Aster perps only, never withdrawals, usable only from ${o.ip_whitelist}, for ${o.max_days} days.`);
       const params = A.approveAgentParams({ agentAddress: o.agent_address, expired: Date.now() + o.max_days * 86400000 - 60000, name: o.agent_name, ipWhitelist: o.ip_whitelist });
       const signed = await signed_('ApproveAgent', params);
       await api('POST', '/v1/aster/auto/grant', { limits, signed });
       say('a-msg', 'Automatic trading is on.', 'ok');
+      await load();
+    } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
+  }
+  async function saveRisks() {
+    const btn = $('a-risks-save'); btn.disabled = true;
+    try {
+      const had = s.ov.grant?.opt_ins || [];
+      const on = chosenOptIns();
+      const added = on.filter(k => !had.includes(k));
+      if (!confirmRisks(added)) return;
+      await api('POST', '/v1/aster/auto/opt-ins', { grant_id: s.ov.grant.id, opt_ins: on, ...(added.length ? { accept_risks: true } : {}) });
+      say('a-msg', on.length ? `Saved: automatic trading may now open in ${on.map(k => s.ov.opt_ins[k].label.toLowerCase()).join(', ')}.` : 'Saved: automatic trading takes no market risks you can opt into.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }
@@ -127,6 +159,7 @@
   $('a-grant').addEventListener('click', grant);
   $('a-fee').addEventListener('click', approveFee);
   $('a-revoke').addEventListener('click', revoke);
+  $('a-risks-save').addEventListener('click', saveRisks);
   $('c-go').addEventListener('click', follow);
   RB.state.asterAuto = { load };
 })();

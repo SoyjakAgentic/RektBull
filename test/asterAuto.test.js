@@ -48,6 +48,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   const positions = {};
   let index = { BTCUSDT: 65000, ETHUSDT: 3000 };
   let pnl = '5';
+  let onPath = null; // { path, fn }: fn runs once, as the worker calls that path for THINUSDT
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -61,6 +62,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     const p = form(query || body);
     sent.push({ method, path, p, signed: query || body });
     if (path === '/fapi/v3/builder') return ok(builders);
+    if (onPath && path === onPath.path && p.symbol === 'THINUSDT') { const f = onPath.fn; onPath = null; await f(); }
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), symbol: p.symbol, status: 'CANCELED' });
@@ -69,7 +71,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
       if (p.type === 'LIMIT') {
         if (p.reduceOnly === 'true') delete positions[p.symbol];
         else positions[p.symbol] = { symbol: p.symbol, positionAmt: String(p.side === 'BUY' ? qty : -qty), marginType: 'isolated', leverage: '3', unRealizedProfit: pnl };
-        return ok({ orderId: sent.length, symbol: p.symbol, side: p.side, executedQty: p.quantity, avgPrice: p.symbol === 'BTCUSDT' ? '65000' : '3000', status: 'FILLED' });
+        return ok({ orderId: sent.length, symbol: p.symbol, side: p.side, executedQty: p.quantity, avgPrice: { BTCUSDT: '65000', THINUSDT: '1' }[p.symbol] || '3000', status: 'FILLED' });
       }
       return ok({ orderId: sent.length, status: 'NEW' });
     }
@@ -220,6 +222,20 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await copy.watch(leader); await tick();
   const [close2] = lastOrders(1);
   assert.deepEqual([close2.reduceOnly, close2.feeRate], ['true', undefined], 'a close at a loss carries no fee');
+  // A copy opened in another wallet's Aster account (an earlier grant) is never closed, sized or read back through this one.
+  held[leader] = [hlPos('ETH', 2, 3000), hlPos('BTC', 0.1, 65000)];
+  await copy.watch(leader); await tick();
+  const { rows: [opening] } = await db.query(`SELECT id, grant_id FROM aster_auto_intents WHERE account_id = $1 AND side = 'long' AND symbol = 'BTCUSDT' ORDER BY created_at DESC LIMIT 1`, [acct.id]);
+  const otherGrant = require('node:crypto').randomUUID();
+  await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, status)
+    SELECT $2, account_id, '0x00000000000000000000000000000000000000aa', agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, 'revoked' FROM aster_auto_grants WHERE id = $1`, [opening.grant_id, otherGrant]);
+  await db.query(`UPDATE aster_auto_intents SET grant_id = $2 WHERE id = $1`, [opening.id, otherGrant]);
+  const before = sent.length;
+  held[leader] = [hlPos('ETH', 2, 3000)];
+  await copy.watch(leader); await tick();
+  assert.equal(sent.slice(before).filter(x => x.path === '/fapi/v3/order').length, 0, 'no order and no read of the opening through this wallet');
+  assert.match((await intents()).find(i => i.side === 'close').error, /opened in 0x0+aa's Aster account/);
+  await db.query(`UPDATE aster_auto_intents SET grant_id = $2, created_at = now() - interval '25 hours' WHERE id = $1`, [opening.id, opening.grant_id]); // out of the day's limit for the tests below
 
   // The page can't use RektBull's automatic rates.
   const pageKey = ethers.Wallet.createRandom();
@@ -235,4 +251,75 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await copy.tick();
   assert.equal((await call('GET', '/v1/aster/copy')).body.follows[0].status, 'stopped');
   assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'no_grant');
+
+  // Thin markets: a market risk the user opts into, after accepting its notice; a market Aster doesn't list, for no one.
+  assert.match(ov.opt_ins.thin.notice, /less than \$5,000,000 in 24 hours.*within 0\.5% of Aster's mark price/);
+  const grantWith = async limits => call('POST', '/v1/aster/auto/grant', { limits, signed: await userSigned('ApproveAgent', agentParams()) });
+  assert.equal((await grantWith({ ...LIMITS, opt_ins: ['thin'] })).body.error, 'not_accepted', 'the notice must be accepted');
+  assert.equal((await grantWith({ ...LIMITS, opt_ins: ['no_limits'], accept_risks: true })).status, 400, 'only the risks the page lists');
+  const g2 = await grantWith({ ...LIMITS, max_day_usd: 1000, opt_ins: ['thin', 'thin'], accept_risks: true });
+  assert.equal(g2.status, 201);
+  assert.deepEqual(g2.body.opt_ins, ['thin']);
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'NOPEUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'market_not_deep', 'not listed: for no one');
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+  await tick();
+  assert.equal((await intents())[0].error, null);
+  assert.equal(lastOrders(1)[0].symbol, 'THINUSDT', 'opened, as for any market: IOC within the band of the mark');
+  // Checked again before signing, against the grant as it is then.
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+  await db.query(`UPDATE aster_auto_grants SET opt_ins = '{}' WHERE status = 'active'`);
+  await tick();
+  assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
+
+  // Changed while the key is on, without approving it again: turning one on needs the notice accepted; off never waits.
+  const optIn = body => call('POST', '/v1/aster/auto/opt-ins', { grant_id: g2.body.id, ...body });
+  assert.equal((await optIn({ opt_ins: ['thin'] })).body.error, 'not_accepted');
+  assert.equal((await optIn({ opt_ins: ['nope'], accept_risks: true })).status, 400);
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { opt_ins: ['thin'], accept_risks: true })).status, 400, 'the grant the page showed is named');
+  const on = await optIn({ opt_ins: ['thin'], accept_risks: true });
+  assert.deepEqual([on.status, on.body.grant.opt_ins, on.body.grant.id], [200, ['thin'], g2.body.id], 'the same grant');
+  assert.deepEqual((await optIn({ opt_ins: ['thin'] })).body.grant.opt_ins, ['thin'], 'keeping one on asks nothing more');
+  // Turned off after the worker read the grant: read again before the symbol's margin and leverage are set, and again
+  // just before the order is sent. Either way nothing is sent.
+  const thinOpened = () => sent.filter(x => x.p.symbol === 'THINUSDT' && x.method === 'POST' && ['/fapi/v3/order', '/fapi/v3/marginType', '/fapi/v3/leverage'].includes(x.path)).length;
+  for (const path of ['/fapi/v3/positionRisk', '/fapi/v3/leverage']) {
+    delete positions.THINUSDT; // no position yet: the margin and leverage are set first
+    assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).status, 200);
+    assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'THINUSDT', side: 'long', size_usd: 50, leverage: 2 })).status, 201);
+    const before = thinOpened();
+    onPath = { path, fn: async () => assert.equal((await optIn({ opt_ins: [] })).status, 200) };
+    await tick();
+    assert.equal(onPath, null, `the opt-out landed mid-send (${path})`);
+    assert.match((await intents())[0].error, /^Not opened: .*THINUSDT.*haven't opted into thin markets/);
+    assert.equal(thinOpened() - before, path === '/fapi/v3/positionRisk' ? 0 : 2, path === '/fapi/v3/positionRisk' ? 'not even the margin or leverage was set' : 'the margin and leverage set before it, never the order');
+  }
+  // A session another of the account's wallets signed in to (here a Solana one) can't turn a risk on; it can turn one off.
+  const asOther = (b) => fetch(base + '/v1/aster/auto/opt-ins', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct, { signer: 'So1anaSigner1111111111111111111111111111111' })}` }, body: JSON.stringify({ grant_id: g2.body.id, ...b }) }).then(async r => ({ status: r.status, body: await r.json() }));
+  assert.equal((await asOther({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');
+  assert.equal((await asOther({ opt_ins: [] })).status, 200);
+  // Another wallet linked to the account can't turn a risk on for the wallet that approved the key; it can turn one off.
+  await db.query(`UPDATE aster_auto_grants SET wallet = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [g2.body.id]);
+  assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'other_wallet');
+  assert.equal((await optIn({ opt_ins: [] })).status, 200);
+  // Nor open on that wallet's grant: openings only for the wallet that approved the key.
+  assert.equal((await call('POST', '/v1/aster/auto/orders', { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 })).body.error, 'other_wallet');
+  await db.query(`UPDATE aster_auto_grants SET wallet = $2 WHERE id = $1`, [g2.body.id, wallet.toLowerCase()]);
+  // A copy's opening only while its follow is on: a stopped follow queues nothing, and one stopped since isn't sent.
+  const { rows: [stopped] } = await db.query(`SELECT id FROM hl_copy_follows WHERE account_id = $1 AND status <> 'active' LIMIT 1`, [acct.id]);
+  await assert.rejects(auto.queue({ id: acct.id, wallet }, { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 }, { source: 'agent', followId: stopped.id }), e => e.code === 'follow_stopped');
+  await db.query(`UPDATE hl_copy_follows SET status = 'active' WHERE id = $1`, [stopped.id]);
+  await auto.queue({ id: acct.id, wallet }, { symbol: 'BTCUSDT', side: 'long', size_usd: 50, leverage: 2 }, { source: 'agent', followId: stopped.id });
+  await db.query(`UPDATE hl_copy_follows SET status = 'stopped' WHERE id = $1`, [stopped.id]);
+  await tick();
+  assert.equal((await intents())[0].error, 'Not opened: you stopped copying this trader. Nothing was sent.');
+  // A grant approved since the page loaded keeps its own choice.
+  const g3 = await grantWith({ ...LIMITS });
+  assert.equal(g3.status, 201);
+  assert.equal((await optIn({ opt_ins: ['thin'], accept_risks: true })).body.error, 'grant_changed');
+  assert.deepEqual((await call('GET', '/v1/aster/auto')).body.grant.opt_ins, []);
+  // The IOC limit is the band's edge rounded toward the mark: rounding never widens the band (0.5% here).
+  assert.deepEqual([auto.limitPx(1, false, '0.1'), auto.limitPx(1, true, '0.1'), auto.limitPx(65000, false, '0.1'), auto.limitPx(65000, true, '0.1')], ['1', '1', '64675', '65325']);
+  assert.equal(auto.limitPx(3.21, false, '0.01'), '3.2', 'a sale: 3.19395 rounded up, never down to 3.19');
+  await call('POST', '/v1/aster/auto/revoke', {});
+  assert.equal((await call('POST', '/v1/aster/auto/opt-ins', { grant_id: g3.body.id, opt_ins: [] })).body.error, 'no_grant');
 });

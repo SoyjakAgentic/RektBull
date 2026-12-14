@@ -215,9 +215,11 @@ approves RektBull's agent wallet (`approveAgent`, "rektbull-auto", at most
 
 - **Hyperliquid enforces** that the agent can trade, and can never withdraw or
   transfer.
-- **RektBull's trade service enforces** the user's per-trade, 24-hour,
-  leverage and market limits, isolated margin, deep markets only, and prices
-  within 0.5% of the mark. None of these are onchain.
+- **RektBull's signing service enforces** the terms the user's wallet signed:
+  per-trade, 24-hour, leverage and market limits, isolated margin, prices
+  within 0.5% of the mark, the market protections, and only the market risks
+  the user opted into (thin markets, markets priced only by their exchange,
+  stocks outside market hours). None of these are onchain.
 - **The most a user can lose** is the margin in their Hyperliquid account. The
   page says so.
 
