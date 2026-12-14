@@ -12,7 +12,8 @@
  * onchain and not by Aster. The page says so, and that the most a user can lose is the margin in their Aster account.
  *
  * Every automatic order is checked here before it's signed:
- *   - opens only in deep markets (24-hour volume of at least ASTER_AUTO_MIN_DAY_VOLUME_USD);
+ *   - opens only in markets Aster lists now; in deep ones (24-hour volume of at least ASTER_AUTO_MIN_DAY_VOLUME_USD)
+ *     unless the user opted into thin markets (optIns(): a market risk they chose, after the page showed its notice);
  *   - a limit order, immediate-or-cancel, priced within ASTER_AUTO_PRICE_BAND_BPS of the mark price, and refused when
  *     the mark and the index disagree by more;
  *   - isolated margin, at most ASTER_AUTO_MAX_LEVERAGE (and the user's own cap);
@@ -120,16 +121,30 @@ function status() {
     agent_address: env.asterAgentAddress || null, agent_name: A.AUTO_AGENT_NAME, ip_whitelist: env.asterAgentIpWhitelist || null, max_days: A.MAX_AUTO_DAYS,
     fee: b ? { builder: b.address, own_orders_rate: b.rate, decided: { open_rate: r.open, profit_close_rate: r.profitClose, loss_close_rate: '0' }, approve_rate: r.profitClose } : null,
     max_leverage: env.asterAutoMaxLeverage, price_band_pct: env.asterAutoPriceBandBps / 100, min_day_volume_usd: env.asterAutoMinDayVolumeUsd,
+    opt_ins: optIns(),
     enforced_by_aster: `RektBull's key can trade perps for your account and can never withdraw or trade spot. Aster accepts it only from RektBull's trade service's own addresses (${env.asterAgentIpWhitelist || 'not set'}), and it ends when you revoke it or at the expiry you signed.`,
-    enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets, isolated margin, deep markets only, and prices within a small band of the mark price. These are checked by RektBull\'s trade service, not onchain and not by Aster.',
+    enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets, isolated margin, deep markets only (unless you opt into thin markets), and prices within a small band of the mark price. These are checked by RektBull\'s trade service, not onchain and not by Aster.',
     most_you_can_lose: 'The margin in your Aster account. Keep there only what you are willing to let RektBull\'s key trade.',
+  };
+}
+
+/**
+ * Market risks a user may opt into (docs/ASTER.md, "Market risks you opt into"), each with the notice the page shows
+ * before they can. Everything else checked before an order is signed is a protection, never waived.
+ */
+function optIns() {
+  return {
+    thin: {
+      label: 'Thin markets',
+      notice: `Markets that trade less than $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')} in 24 hours. Few orders rest near the price, so a few trades can move it a long way: an order may fill only in part, an exit may cost much more than you expect or not fill at all, and a stop-loss can fill far past its price. Every order RektBull sends is still immediate-or-cancel within ${env.asterAutoPriceBandBps / 100}% of Aster's mark price, sent only while the mark and the index agree. A stop-loss or take-profit is different: once its trigger price is reached, Aster fills it at market, with no price band and no check of the mark and the index.`,
+    },
   };
 }
 
 const SYMBOL = /^[A-Z0-9]{2,20}$/;
 function checkLimits(l) {
   const n = k => Number(l?.[k]);
-  const out = { max_trade_usd: n('max_trade_usd'), max_day_usd: n('max_day_usd'), max_leverage: n('max_leverage'), markets: l?.markets ?? null };
+  const out = { max_trade_usd: n('max_trade_usd'), max_day_usd: n('max_day_usd'), max_leverage: n('max_leverage'), markets: l?.markets ?? null, opt_ins: l?.opt_ins ?? [] };
   if (!(out.max_trade_usd >= MIN_ORDER_USD && out.max_trade_usd <= 1e6)) no(`max_trade_usd must be $${MIN_ORDER_USD} to $1,000,000.`, 400, 'bad_request');
   if (!(out.max_day_usd >= out.max_trade_usd && out.max_day_usd <= 1e7)) no('max_day_usd must be at least max_trade_usd and at most $10,000,000.', 400, 'bad_request');
   if (!(Number.isInteger(out.max_leverage) && out.max_leverage >= 1 && out.max_leverage <= env.asterAutoMaxLeverage)) no(`max_leverage must be a whole number from 1 to ${env.asterAutoMaxLeverage}.`, 400, 'bad_request');
@@ -137,12 +152,16 @@ function checkLimits(l) {
     if (!Array.isArray(out.markets) || !out.markets.length || out.markets.length > 50 || !out.markets.every(c => typeof c === 'string' && SYMBOL.test(c))) no('markets must be null (any deep market) or a list of 1 to 50 Aster markets, such as ["BTCUSDT", "ETHUSDT"].', 400, 'bad_request');
     out.markets = [...new Set(out.markets)];
   }
+  const known = Object.keys(optIns());
+  if (!Array.isArray(out.opt_ins) || !out.opt_ins.every(k => known.includes(k))) no(`opt_ins must be a list of the market risks you accept: ${known.join(', ')} (or empty).`, 400, 'bad_request');
+  out.opt_ins = [...new Set(out.opt_ins)];
+  if (out.opt_ins.length && l.accept_risks !== true) no('Read the risk notice of each market risk you opt into, and accept them (accept_risks: true).', 400, 'not_accepted');
   return out;
 }
 
 const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, ip_whitelist: g.ip_whitelist, valid_until: g.valid_until,
-  max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
+  max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, opt_ins: g.opt_ins || [], country: g.country || null,
   created_at: g.created_at, ended_at: g.ended_at,
 });
 const presentIntent = r => ({
@@ -177,9 +196,9 @@ async function grant(account, body, { before, place = null } = {}) {
   const g = await db.tx(async t => {
     await t.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
     const { rows } = await t.query(
-      `INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at)
-       VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10, $11, now()) RETURNING *`,
-      [crypto.randomUUID(), account.id, account.wallet.toLowerCase(), env.asterAgentAddress, p.ipWhitelist, Number(p.expired), limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place],
+      `INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, seen_at)
+       VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10, $11, $12, now()) RETURNING *`,
+      [crypto.randomUUID(), account.id, account.wallet.toLowerCase(), env.asterAgentAddress, p.ipWhitelist, Number(p.expired), limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, limits.opt_ins, place],
     );
     return rows[0];
   });
@@ -203,6 +222,32 @@ async function revoke(account, body = {}) {
   return { revoked: rows.length > 0, grant: presentGrant(rows[0]) || null, on_aster: onAster };
 }
 
+/**
+ * Changes the market risks of the grant that's on, without approving the key again (so copy trading and its queued
+ * exits carry on). Turning a risk on needs its notice accepted (`accept_risks: true`), checked against the grant as
+ * it's written; turning one off is never refused.
+ */
+async function setOptIns(account, body = {}) {
+  const known = Object.keys(optIns());
+  if (!Array.isArray(body.opt_ins) || !body.opt_ins.every(k => known.includes(k))) no(`opt_ins must be a list of the market risks you accept: ${known.join(', ')} (or empty).`, 400, 'bad_request');
+  if (!/^[0-9a-f-]{36}$/.test(String(body.grant_id))) no('grant_id must be the grant the page shows.', 400, 'bad_request');
+  const want = [...new Set(body.opt_ins)];
+  // Only the grant the page showed (a replacement since keeps its own choice), and a risk turned on only in a session
+  // the wallet that approved the key signed in to (`sw`, not just the account's linked wallet), with the notice
+  // accepted; turning one off is never refused.
+  const signer = String(account.sw || '').toLowerCase();
+  const { rows: [g] } = await db.query(
+    `UPDATE aster_auto_grants SET opt_ins = $2
+     WHERE id = $5 AND account_id = $1 AND status = 'active' AND valid_until > now() AND (opt_ins @> $2 OR ($3 AND wallet = $4)) RETURNING *`,
+    [account.id, want, body.accept_risks === true, signer, body.grant_id]);
+  if (g) return { grant: presentGrant(g) };
+  const now = await activeGrant(account.id);
+  if (!now) no('Automatic trading isn\'t on.', 409, 'no_grant');
+  if (now.id !== body.grant_id) no('Automatic trading was approved again since this page loaded: reload it and choose again.', 409, 'grant_changed');
+  if (now.wallet !== signer) no(`This grant was approved by ${now.wallet}: sign in with that wallet to turn a market risk on, or approve the key again.`, 403, 'other_wallet');
+  no('Read the risk notice of each market risk you turn on, and accept them (accept_risks: true).', 400, 'not_accepted');
+}
+
 /* ── queueing an order ── */
 
 /** What automatic opens used of the last 24 hours: what filled, or the full amount while that isn't known yet. */
@@ -216,7 +261,17 @@ async function usedToday(accountId, { client = db, except = null, statuses = COU
   return Number(rows[0].used);
 }
 
-const deepRefusal = m => (!m ? 'it isn\'t listed' : !(m.volume_usd >= env.asterAutoMinDayVolumeUsd) ? `its 24-hour volume ($${Math.round(m.volume_usd || 0).toLocaleString('en-US')}) is under $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')}` : null);
+/**
+ * Why automatic trading won't open in market `m` for a grant with these opt-ins, or null. Not listed: for no one. Thin
+ * (24-hour volume under ASTER_AUTO_MIN_DAY_VOLUME_USD): only for a user who opted into thin markets.
+ */
+function marketRefusal(m, opted = []) {
+  if (!m) return 'it isn\'t listed';
+  if (!(m.volume_usd >= env.asterAutoMinDayVolumeUsd) && !opted.includes('thin')) {
+    return `its 24-hour volume ($${Math.round(m.volume_usd || 0).toLocaleString('en-US')}) is under $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')}, and you haven't opted into thin markets`;
+  }
+  return null;
+}
 async function market(symbol, { fresh = false } = {}) { return (await markets.list({ fresh })).markets.find(m => m.symbol === symbol) || null; }
 
 /**
@@ -236,7 +291,10 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   if (g.markets && !g.markets.includes(symbol)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
   let size = null; let lev = null; let sl = null; let tp = null;
   if (side !== 'close') {
-    const refusal = deepRefusal(await market(symbol));
+    // Openings only for the wallet that approved the key, and only for a follow that's still on (closes never wait).
+    if (account.wallet && g.wallet !== String(account.wallet).toLowerCase()) no(`Automatic trading on Aster was approved by ${g.wallet}, not this account's wallet now: approve RektBull's key again with it. Nothing was queued.`, 409, 'other_wallet');
+    if (followId && !(await followActive(followId))) no('This copy was stopped. Nothing was queued.', 409, 'follow_stopped');
+    const refusal = marketRefusal(await market(symbol), g.opt_ins || []);
     if (refusal) no(`Automatic trading doesn't open positions in ${symbol}: ${refusal}.`, 422, 'market_not_deep');
     size = Number(input.size_usd);
     if (!(size >= MIN_ORDER_USD)) no(`size_usd must be at least $${MIN_ORDER_USD}.`, 400, 'bad_request');
@@ -297,7 +355,13 @@ async function fail(intent, message) {
 }
 
 const band = () => env.asterAutoPriceBandBps / 10000;
-const limitPx = (mark, buy, tick) => A.toStep(mark * (1 + (buy ? 1 : -1) * band()), tick);
+/** The IOC order's limit: the band's edge, rounded to the tick toward the mark (a buy down, a sale up), so rounding
+ * never widens the band. */
+function limitPx(mark, buy, tick) {
+  const edge = mark * (1 + (buy ? 1 : -1) * band());
+  const down = A.toStep(edge, tick);
+  return buy || Number(down) >= edge - 1e-12 ? down : A.toStep(Number(down) + Number(tick) * 1.5, tick);
+}
 const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 
 /** The order was sent, but what it did isn't known: it counts at its full amount until reconcile() reads it from Aster. */
@@ -324,6 +388,9 @@ async function settled(o, intent, wallet, purpose) {
 async function copiedQty(intent, pos, wallet, purpose) {
   let { rows: [open] } = await db.query('SELECT * FROM aster_auto_intents WHERE id = $1 AND account_id = $2', [intent.close_of, intent.account_id]);
   if (!open || open.side === 'close') return { none: 'the copy it closes isn\'t known' };
+  // Only in the Aster account the copy was opened in: never sized from, or read back through, another wallet's.
+  const { rows: [og] } = await db.query('SELECT wallet FROM aster_auto_grants WHERE id = $1', [open.grant_id]);
+  if (og?.wallet !== wallet) return { none: `the copy was opened in ${og?.wallet || 'another wallet'}'s Aster account, not ${wallet}'s: close it there on the Aster page` };
   const amt = Number(pos.positionAmt);
   const side = amt > 0 ? 'long' : 'short';
   if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };
@@ -486,6 +553,17 @@ async function reconcile() {
   }
 }
 
+const followActive = async id => (await db.query(`SELECT 1 FROM hl_copy_follows WHERE id = $1 AND status = 'active'`, [id])).rows.length > 0;
+
+/** Why the grant (or the copy's follow), read again now, no longer lets this opening go ahead, or null. */
+async function grantRefusal(g, m, intent) {
+  if (intent.follow_id && !(await followActive(intent.follow_id))) return 'Not opened: you stopped copying this trader. Nothing was sent.';
+  const { rows: [now] } = await db.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1`, [g.id]);
+  if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return 'The automatic-trading grant ended before this was sent. Nothing was sent.';
+  const still = marketRefusal(m, now.opt_ins || []);
+  return still ? `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${still}). Nothing was sent.` : null;
+}
+
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
 async function execute(row) {
   const { rows: [intent] } = await db.query(`UPDATE aster_auto_intents SET status = 'sending' WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
@@ -552,8 +630,8 @@ async function execute(row) {
         warning = await cancelExits(exits, intent, g.wallet, purpose, results);
       }
     } else {
-      const refusal = deepRefusal(m);
-      if (refusal) return fail(intent, `Not opened: ${intent.symbol} is no longer deep enough for automatic trading (${refusal}).`);
+      const refusal = marketRefusal(m, g.opt_ins || []);
+      if (refusal) return fail(intent, `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${refusal}). Nothing was sent.`);
       // A pause made after this was queued holds for it too (closes are never paused).
       if (await services.isPaused('aster') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
       // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
@@ -577,12 +655,17 @@ async function execute(row) {
         }
       }
       feeCharged = fee;
+      // The grant as it is now, not as it was read above (a revoke, a replacement or a market risk turned off since):
+      // before the symbol's margin and leverage are set, and again just before the order is sent.
+      let refused = await grantRefusal(g, m, intent);
+      if (refused) return fail(intent, refused);
       if (!pos) {
         await call('marginType', { symbol: intent.symbol, marginType: 'ISOLATED' }, g.wallet, purpose, symbols).catch(err => { if (err.asterCode !== -4046) throw err; }); // -4046: already isolated
         await call('leverage', { symbol: intent.symbol, leverage: String(intent.leverage) }, g.wallet, purpose, symbols);
       }
       const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
+      if ((refused = await grantRefusal(g, m, intent))) return fail(intent, refused);
       // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
       inFlight = true;
       const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
@@ -679,5 +762,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
-  positionOf, approvedRate, market, deepRefusal, reconcile, setSignerForTests,
+  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, limitPx, reconcile, setSignerForTests,
 };

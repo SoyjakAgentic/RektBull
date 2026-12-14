@@ -1,0 +1,220 @@
+# Open items before launch
+
+Decisions and work that must be finished before RektBull launches. Each item says what it is, what's recommended,
+who has to act, and its status. When one is done, mark it done here, with the PR or date, rather than deleting it.
+
+| # | Item | Who acts | Status |
+|---|------|----------|--------|
+| 1 | Key storage for the agent keys | Code | Decided 13 Dec 2026: envelope encryption for both; to build |
+| 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
+| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | To build |
+| 4 | The owner checklist | Owner (settings), written up here | To do |
+| 5 | The browser signing guard | Code | To build |
+| 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
+| 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
+| 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
+| 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
+
+## 1. Key storage for the agent keys
+
+Blocks two pieces of work: the Hyperliquid key audit fixes (HK-2 to HK-11, with free keys) and Aster's per-account
+agent keys.
+
+**Decided by the owner, 13 December 2026: option B to begin with.** Both Aster and Hyperliquid agent keys start on
+envelope encryption. The HSM path (one KMS key per Hyperliquid grant) is kept in the code, idle, so Hyperliquid can be
+moved onto it about a month after launch, once there's market traction. Build it so that move is a setting plus the
+owner's go-ahead, not a rewrite. VPC Service Controls around KMS (item 4) matter more with this choice.
+
+- **Option A:** Aster agent keys use envelope encryption under one KMS key (about $0.06 a month), and
+  Hyperliquid stays on one HSM key per grant. Aster's IP lock means a copied Aster key is useless from anywhere but the
+  trade service, so encryption is enough there. A Hyperliquid key has no such lock, and an HSM key never leaves KMS, so
+  a breach of the signing service ends when the attacker is removed.
+- **Option B:** both on envelope encryption. Cheaper, but a breach of the signing service could then take every
+  Hyperliquid key with it. Only with VPC Service Controls around KMS first (item 4).
+
+Either way, CLAUDE.md's key rules ("RektBull's own keys live in Google Cloud KMS"; the Hyperliquid exception's "one KMS
+key per grant, never imported") are rewritten to match, and keys stay free to users.
+
+## 2. Public contracts repo, main repo private
+
+The pages say limits are enforced onchain by audited contracts, so users should be able to read that code. They don't
+need the server code.
+
+**Decided by the owner, 13 December 2026: the split.**
+
+- **The plan:** make this repo private, and publish the contracts (`contracts/`) and the Solana program (`solana/`)
+  in a separate public repo that matches what's verified onchain (Basescan, BscScan, the Solana program's verified
+  build).
+- **Code:** set up the public repo's contents and keep it in step with this one (a PR).
+- **Owner only:** Settings → General → Danger Zone → Change visibility.
+- **Costs of going private:** CodeQL needs GitHub's paid Code Security add-on (about $30 per committer a month) or is
+  dropped (Semgrep and gitleaks keep working); CI minutes are no longer free, and our CI is heavy, so expect extra
+  minutes or trim what runs on every push; Socket's and CodeRabbit's free plans cover public repos only.
+
+## 3. The 0x route fixes (ZX-1, ZX-2, ZX-3)
+
+From the audit of the 0x route in `RektBullDexBudgets` (PR #167). The contract's own 0x code is sound; the gaps are in
+the checks service.
+
+- **ZX-1 (medium, proven on a copy of Base):** the checks service reads only the final recipient and token of a 0x
+  route, so someone with the trade service's key could route about 20% of each trade to themselves and still be
+  approved. Fix: the checks service fetches the 0x quote itself and approves only that one; the price within 1–2% of
+  its own fresh quote, not 20% of DexScreener's; 0x sales only of positions bought through 0x. Correct
+  docs/BUDGET_ORDERS.md, which says this can't happen.
+- **ZX-2 (medium, proven):** "no 0x buy while a listed venue has a pool" checks a fixed list of pool settings, missing
+  some Uniswap v3 and Aerodrome fee tiers on Base and hookless Uniswap v4 pools. Fix: read each venue's pool settings.
+- **ZX-3 (low):** an empty pool opened on a listed venue stops copies of a 0x-only coin. Fix: count only pools with at
+  least the budget's minimum liquidity.
+
+The most any of these can cost a user is still their budget (the contract's limits hold).
+
+## 4. The owner checklist
+
+Settings only the owner can change. Tick each when done.
+
+- [ ] Hardware security keys (2FA) on the owner's Google and GitHub accounts.
+- [ ] No downloadable service-account key files in Google Cloud (an organization policy that forbids them).
+- [ ] Required reviews on `main`.
+- [ ] VPC Service Controls around KMS, so KMS refuses calls from outside RektBull's own network and a stolen token
+      can't be used elsewhere. The biggest single protection, and needed before option B of item 1.
+- [ ] Alerts on any KMS signing or decrypting that doesn't come from the service meant to use that key.
+- [ ] The signing service (docs/DEPLOY.md): the `rektbull-signer` service account and its signing role, its own
+      database user and secret, `SIGNER_CALLERS` (the trade service's account) and `SIGNER_TERMS_CALLERS` (the API's).
+      Until `SIGNER_CALLERS` is set, the signing service refuses every request in production.
+- [ ] The app's database user is not a superuser and has no `CREATEROLE`, so it can't take over the signing service's
+      role.
+- [ ] `ASTER_AGENT_IP_WHITELIST` set to the trade service's outbound addresses (Aster automatic trading stays off until
+      it is).
+- [ ] A small referral payout float, with an alert when it's spent faster than usual.
+
+Code side of the same list:
+
+- [ ] GitHub Actions pinned to exact versions (a PR).
+
+## 5. The browser signing guard
+
+Transactions and typed data the user's wallet signs are prepared by the API and signed as sent (`public/common.js`,
+`public/trade.js`, and the typed data in `cow.js`, `trade.js`, `evm-orders.js`, `governance.js`, `predictions.js`). A
+compromised API could ask users to sign an unlimited approval or a Permit2 permit to an attacker; today only the
+wallet's own prompt stands in the way.
+
+The guard: every signing path in the browser checks the contract against a pinned list, the function, the spender,
+the exact amount, that the recipient is the user, and typed data only for known contracts; it refuses Permit2,
+unlimited approvals and `setApprovalForAll`. The site's files are served from a deployment separate from the API, so a
+takeover of the API can't replace the guard.
+
+## 6. The security thread on PR #182
+
+CodeRabbit's finding on `src/routes/signer.js` (CWE-287): when a request carries both identity headers, Cloud Run
+checks only `X-Serverless-Authorization` and passes `Authorization` on unchecked, which the caller check read.
+
+Fixed in b503315 (on main): the caller's identity comes only from the token Cloud Run checked, and a request with both
+headers is refused (`test/signerRoutes.test.js`). The thread was left open for the owner to read and resolve, as with
+every security finding.
+
+## 7. Hardening against a takeover, backend and frontend
+
+Asked by the owner, 13 December 2026: explore every measure that guards against an outside actor taking over
+RektBull's systems, on the backend and the frontend, and harden them. Starting points already known:
+
+- **Backend:** the trade service, the signing service, the checks service and the API, and each one's keys,
+  service accounts, database roles and secrets; KMS behind VPC Service Controls; alerts on key use from the wrong
+  service; the payout float; CI and its secrets (pinned Actions, required reviews); dependencies (Socket, OSV-Scanner).
+- **Frontend:** the browser signing guard (item 5); the site's files served apart from the API; the Content Security
+  Policy (`src/app.js`); third-party scripts; the browser extension and Telegram app.
+- **Accounts:** hardware 2FA for the owner's Google and GitHub accounts; no service-account key files.
+
+The result is a written threat review with each attack path, what stops it today, and the fix, turned into PRs and
+items on the owner checklist (item 4).
+
+## 8. Automatic GMX copy trading
+
+**Approved by the owner, 13 December 2026, with a 0.05% UI fee on automatic orders.** Copies a followed GMX trader, or a
+Hyperliquid trader (as Aster does), onto GMX automatically.
+
+- **The permission:** GMX's own subaccounts (`SubaccountRouter`). The user's wallet adds a RektBull key as its
+  subaccount once. GMX's contracts then hold it to: orders whose receiver and cancellation receiver are the user's
+  own wallet; an expiry (at most 30 days); a most number of orders; collateral only up to the USDC the user approved to
+  GMX's Router; execution fees topped up from the user's wrapped ETH, at most a set amount each. Revocable at any time.
+- **Not onchain:** the per-trade size, the 24-hour amount, the leverage cap and the markets, kept by the trade service;
+  the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC they approved.
+- **The fee:** a second UI fee receiver at 0.05% for automatic orders, open and close, at a loss too (GMX's rate is
+  fixed per receiver, so it can't be profit-only); manual orders keep 0.025%. Owner's setup, before it can run:
+  1. Pick a second address the owner controls (another Ledger account is fine; it only sets its rate and claims), with
+     a little ETH on Arbitrum for gas.
+  2. From it, call `setUiFeeFactor(500000000000000000000000000)` (5e26 = 0.05%) on GMX's ExchangeRouter
+     (`0x6776c2b52179bc737193de3bc75262681006aa27`).
+  3. Set its address and rate in the trade service's settings (names come with the PR).
+  4. Claim later from it with `claimUiFees(markets, tokens, receiver)`.
+- **Also:** a new exception in CLAUDE.md, like Aster's; the key stored by envelope encryption (item 1); the same
+  market-risk opt-ins as the other venues.
+
+## 9. Automatic trading when the account's linked wallet changes; copied-share accounting
+
+Found in CodeRabbit's review of PR #185. An account can unlink its EVM wallet and link another while an automatic-trading
+permission the first wallet signed is still on (an Aster grant, a Polymarket Session Key on the first wallet's Deposit
+Wallet). PR #185 closed the parts the opt-ins touched: an Aster opening is queued only for the wallet that approved the
+key, a market risk is turned on only in a session that wallet signed in to (on Polymarket, the wallet that authorised
+the Session Key), and a copy's close is sent only in the Aster account the copy was opened in. What's left predates it:
+
+- Hyperliquid's copy close (`copiedSize` in `src/hyperliquid/auto.js`) doesn't yet check, as Aster's now does, that the
+  copy was opened under a grant for the same wallet: after a replacement grant for another wallet it could be sized from,
+  or read the opening back through, the new wallet. Reduce-only limits it to closing, never opening.
+- Polymarket counts what copying bought per follow and outcome, across Session Keys: after the account authorises a
+  different Deposit Wallet, a copied sale could count shares bought in the old one (capped by the new wallet's own
+  balance), and sell the new wallet's own shares of that outcome. The fix: keep the tally per Deposit Wallet.
+- Aster's direct automatic-order route (`queue` in `src/aster/auto.js`) checks the linked wallet only for openings: after
+  a wallet change, the account can still ask for a reduce-only close in the old wallet's Aster account (of any
+  position there in a market the grant covers, a thin one included), under the old grant while it's on. Reduce-only: it can only close, never open
+  or move money.
+- An Aster opening queued before a wallet change is still sent after it, in the old wallet's account, while the old
+  grant is on: the worker re-reads the grant and the follow before sending, not the account's linked wallet.
+
+- Also without a wallet change (CodeRabbit, same review): Polymarket's tally of copied shares subtracts only the sales
+  copying made. If the user sells copied shares by hand and later buys the same outcome themselves, a trader's later
+  exit could sell those shares (in any book, thin or deep). The fix: cap what copying sells at the shares copying bought
+  that the wallet still holds since the last copied buy, reading the wallet's own trades (Polymarket's data API) for
+  sales copying didn't make, and say on the page that selling copied shares by hand ends copying's claim to them.
+
+- Also without a wallet change (CodeRabbit, a later review), on Aster as on Hyperliquid: a copy's close is sized from what
+  copying filled, less its closes and its own stop-loss and take-profit. If the user closes the copy by hand and opens
+  their own position on the same side before the trader exits, the trader's exit could reduce that position (by at most
+  what the copy filled; reduce-only, so never opening one). The fix: at the trader's exit, read the account's trades since
+  the copy opened (Aster's and Hyperliquid's own fills) and count a close the copy didn't make as closing the copy first.
+
+- When a copy's close is refused because the copy was opened in another wallet's Aster account (PR #185), the copy is
+  already marked closed in the copy ledger (it's marked when the close is queued), so it isn't tried again: the user is
+  told, on the order, to close it in that account. The wallet-change fix below makes this unreachable.
+- The last read of the follow and the grant is taken just before each automatic opening is sent (Aster: before its
+  margin and leverage and again before the order; Polymarket: before each of a pass's trades, and again before a
+  thin-book copy; CodeRabbit on PR #185). A stop that lands after that read, while that one order is being priced and
+  sent (a read of the book, then the venue's call), doesn't stop that order; the next is read again. Closing it fully
+  needs the stop and the send to share a lock held across the venue's call; the stop's own close then follows the order
+  as usual. The order's own limits (per order, 24 hours) apply either way. On Aster, an opening that fills in that
+  window then gets its stop-loss and take-profit (reduce-only, separate orders, not read again), which can rest after
+  the stop; they only protect that position, and the same lock (with the stop cancelling open orders after it) closes
+  this too.
+
+- Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
+  planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
+  re-read before `sendAsSession`.
+
+- A copied Polymarket sale that fails on a read (the positions, the key, the thin-books choice) isn't tried again: it
+  sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next
+  pass, for as long as the trader's sale is recent, with the same checks.
+
+The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
+Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
+through), and say so on the page before the user confirms the change.
+
+## 10. Deleting data while a permission is being made
+
+Found in CodeRabbit's review of PR #185. Deleting an account's data (`deleteMine` in `src/privacy/myData.js`) is refused
+while a trade or yield permission, an open order, a Hyperliquid or Aster grant or a Polymarket Session Key is on, but
+it checks before its own transaction: one being made at that moment (an Aster grant request already sent, a Polymarket
+authorisation that later turns its pending key on) can be saved after the check, and the deletion goes ahead with it
+on. The fix: take a lock on the account row in the deletion's transaction, run the checks inside it, and have every
+path that makes a grant, permission, key or order take the same lock (or refuse when the account's data was deleted).
+The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
+hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
+and saving a follow's settings, must take the lock too.
