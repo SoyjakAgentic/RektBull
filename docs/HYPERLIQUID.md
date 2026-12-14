@@ -412,7 +412,9 @@ positions, within the user's automatic-trading limits. Code:
   Closing needs no confirmation: it's a way out.
 - **Through automatic trading.** Each order is an automatic order
   (`hl_auto_intents`, `notify_chat` set). It goes through every limit and every
-  check above, and its result comes back to the chat.
+  check above, and its result comes back to the chat. So does a cancellation, however it happens (the user's stop
+  or a new approval, a grant ending, RektBull's pause, the owner's `shred` or `reshred`): the trade service's next
+  pass tells the chat once (`cancel_notified_at`, migration 089).
 - **The fee.** The user decided the trade, so it carries their own 0.025%, not
   the rates on trades RektBull decides.
 - **Regions.** Telegram doesn't say where a user is. So the place recorded on

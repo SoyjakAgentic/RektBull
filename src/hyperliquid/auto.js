@@ -720,6 +720,20 @@ async function reconcile() {
   }
 }
 
+/**
+ * Cancelled orders asked for from Telegram, however they were cancelled (the user's stop or a replacement approval, a
+ * grant ended, RektBull's pause, the owner's shred or reshred, none of which can reach Telegram themselves): each is
+ * told to its chat once (marked first, so a pass that stops never tells it twice), so a close the chat asked for
+ * never goes unanswered while the position stays open.
+ */
+async function notifyCancelled() {
+  const { rows } = await db.query(
+    `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id IN (
+       SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
+       ORDER BY finished_at LIMIT 20 FOR UPDATE SKIP LOCKED) RETURNING *`);
+  for (const row of rows) await require('../telegram/perps').notify(row).catch(err => logger.warn('telegram cancellation not sent', { intent: row.id, error: err.message }));
+}
+
 /** An order asked for from Telegram: its result goes back to that chat (telegram/perps.js). */
 async function finished(id) {
   const { rows: [row] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1 AND notify_chat IS NOT NULL', [id]);
@@ -1269,6 +1283,7 @@ async function tick() {
       for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
       await retiring;
+      await notifyCancelled().catch(err => logger.error('cancelled orders not told to telegram yet', { error: err.message }));
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
       await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message }));
       // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the
@@ -1300,5 +1315,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, overview, cancel,
-  reconcile, restoreExits, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
+  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
 };
