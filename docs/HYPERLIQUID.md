@@ -101,7 +101,8 @@ what its owner signed.
   against terms the user has since replaced isn't sent (`terms_changed`); new terms are written to the grant before
   they're sent to the signing service.
 - **Every signature** (`POST /internal/signer/hl/sign`, `src/signer/policy.js`): the trade service sends the action, the
-  account, the agent and its KMS version. The signing service:
+  account, the agent and its key (`key_id`, a key the signing service keeps sealed, or `key_version`, an HSM key in
+  KMS: one of them). The signing service:
   - signs only an order, a cancel or a leverage change, with a nonce of now and `expiresAfter` at most a minute later,
     that passes the relay's rules (`relay.check`, `{ auto: true }`): no transfer, no withdrawal, RektBull's fees only;
   - reads Hyperliquid itself: the account's approved agents (`extraAgents`) and the agent's role (`userRole`);
@@ -117,15 +118,20 @@ what its owner signed.
   - a **stop-loss or take-profit**: reduce-only market triggers (needing no terms) that don't fire at once, their limit within
     Hyperliquid's own 10% of the trigger;
   - a **leverage change**: isolated, at most the terms' cap and the market's;
-  - then checks the KMS version is the agent's own, on the ring and enabled, logs the signature
-    (`signer.hl_signatures` and `key_signatures`, before signing) and signs.
-- **Who can call it**: only the trade service's service account can ask for a signature (`SIGNER_CALLERS`, checked on
+  - then checks the key is the agent's own and live (a sealed key: its row, not shredded, for this address; an HSM key:
+    on the ring and enabled), logs the signature (`signer.hl_signatures` and `key_signatures`, before signing) and
+    signs: a sealed key is opened only then, with one KMS Decrypt, and dropped after ("The agent keys").
+- **Making and shredding sealed keys** (`POST /internal/signer/hl/keys`, `/internal/signer/hl/keys/shred`): the trade
+  service asks for a grant's key to be made (it gets back the address) and shredded when the grant ends.
+- **Who can call it**: only the trade service's service account can ask for a signature, or for a key to be made or
+  shredded (`SIGNER_CALLERS`, checked on
   the ID token Cloud Run verified: `X-Serverless-Authorization` when sent, `Authorization` otherwise, and a request with
   both is refused, since Cloud Run then checks only the first); the API's can only hand over terms a user just signed
   (`SIGNER_TERMS_CALLERS`).
   Production refuses every call while `SIGNER_CALLERS` is unset.
-- **Who can sign**: only the signing service's service account has `cloudkms.signer` on the `hl-agents` ring. The trade
-  service keeps making, reading and disabling keys (a custom role without sign or `setIamPolicy`).
+- **Who can sign**: only the signing service's service account can use the wrap key (`KMS_AGENT_WRAP_KEY`) or sign on
+  the `hl-agents` ring. For HSM keys, the trade service keeps making, reading and disabling them (a custom role without
+  sign or `setIamPolicy`); it has no role on the wrap key.
 
 ### Which markets automatic trading opens in
 
@@ -172,13 +178,13 @@ needed the "priced only by their exchange" choice; xyz:NVDA needed "outside mark
 FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
 
 - **The key: one per grant** (see "The agent keys" below). Each grant approves
-  an agent key RektBull made for that account alone, in Google Cloud KMS, on
-  the key ring `KMS_HL_AGENT_KEY_RING`. Only the trade service's account can
-  use it. Every signature is logged first (`key_signatures`) and matched daily
-  against KMS's audit log.
+  an agent key RektBull made for that account alone: kept sealed under a KMS
+  wrap key by the signing service (the default), or an HSM key in Google Cloud
+  KMS. Only the signing service can use it. Every signature is logged first
+  (`key_signatures`) and matched daily against KMS's audit log.
 - **Granting** (`POST /v1/hyperliquid/auto/agent-key`, then
   `POST /v1/hyperliquid/auto/grant`). The page asks for the account's key and
-  waits the few seconds KMS takes to make it. The user's wallet then signs
+  waits the few seconds it takes to make it. The user's wallet then signs
   `approveAgent` for that key's address under the name "rektbull-auto" with an
   expiry. RektBull checks the address is this account's open key and the
   signature is the signed-in wallet's, sends it to Hyperliquid, and records the
@@ -273,32 +279,57 @@ each user's signed terms and the market rules.
 ## The agent keys
 
 Hyperliquid trades an agent's orders on the one account that approved it, so
-each grant has its own agent address: a key RektBull makes for it in Google
-Cloud KMS (`src/hyperliquid/agentKeys.js`, migration 079). Hyperliquid also
+each grant has its own agent address: a key RektBull makes for it alone
+(`src/hyperliquid/agentKeys.js`, migrations 079 and 086). Hyperliquid also
 "strongly suggests" never reusing an agent address, because signed actions can
 be replayed once an old agent's nonces are pruned. Every automatic action also
 carries `expiresAfter` 30 seconds out, so none can be replayed later anyway.
 
+**Where the keys are kept** (the owner's call, 13 December 2026: `HL_AGENT_KEY_STORAGE`, fixed per key when it's asked
+for; a key keeps its storage after the setting changes):
+
+- **`envelope`, the default.** The signing service generates the key and keeps it only sealed: KMS Encrypt under one
+  symmetric HSM key, the **wrap key** (`KMS_AGENT_WRAP_KEY`), which only the signing service's account may use
+  (`src/signer/keystore.js`, its own schema: `signer.agent_keys`, migrations-signer/002). Each sealed key is bound (KMS's
+  additional authenticated data) to its venue, id and address, so one copied onto another row doesn't open. To sign, it
+  is opened with one KMS Decrypt, after the signature is logged, checked against its address, used once and dropped:
+  never cached, never written anywhere else. The trade service asks for a key to be made (it learns only the address)
+  and shredded; it never sees a key or a sealed copy, and has no role on the wrap key. Taking a key takes both the
+  signing service's database and its KMS role.
+- **`hsm`, built and idle.** The trade service makes the key in Cloud KMS on the key ring `KMS_HL_AGENT_KEY_RING` (say
+  `hl-agents`), as an HSM key (`EC_SIGN_SECP256K1_SHA256`), where the private key never leaves; the signing service
+  signs with it in KMS. The owner plans to move Hyperliquid onto it about a month after launch: set
+  `HL_AGENT_KEY_STORAGE=hsm` with the ring set up (docs/DEPLOY.md). Keys made before keep working, sealed, until their
+  grants end.
+
+What changes between the two: a sealed key exists, for the moment of each signature, in the signing service's memory,
+and its sealed copy can be opened by anyone who holds both the signing service's database and its role on the wrap key.
+An HSM key never exists outside KMS. Either way only the signing service signs, under the user's terms; the most a user
+can lose is the margin in their Hyperliquid account; and an agent key can never withdraw or transfer.
+
 | Rule | Where it holds |
 | --- | --- |
-| Keys are made only on the key ring `KMS_HL_AGENT_KEY_RING` (say `hl-agents`), as HSM keys (`EC_SIGN_SECP256K1_SHA256`, which KMS offers only in an HSM), generated in KMS | KMS; the trade service refuses a version KMS shows as imported, or as anything but an enabled HSM secp256k1 key |
-| Only the signing service's account can sign with a key on the ring; the trade service's can create, read and disable keys, never sign or change who may; the API and the worker have no role | IAM (docs/DEPLOY.md) |
-| No key is ever imported | IAM: no one is given the right to import (`cloudkms.importJobs.create`); the check above refuses a version KMS shows as imported; the daily check alerts on any import on the ring. Google has no org policy that blocks import itself; the org policies that exist hold keys to HSM, destruction to disabled keys, and the destroy wait to at least 30 days |
+| Sealed keys: generated in the signing service, sealed at once under the wrap key, which must be an HSM key; only the sealed copy is kept; every KMS call is checked end to end (CRC32C) | The signing service (`keystore.make`): it refuses a wrap key KMS shows as anything but HSM, and a sealing KMS didn't confirm it received intact |
+| Sealed keys: only the signing service's account can use the wrap key (Encrypt and Decrypt); no one else has any role on it; only the signing service's database role reaches `signer.agent_keys` | IAM and the database's roles (docs/DEPLOY.md) |
+| Sealed keys: a key opens only on its own row, for its own address, and is opened once per signature, after the signature is logged | KMS (the bound data) and the signing service (`keystore.open`, `signer/policy.js`) |
+| HSM keys: made only on the key ring, as HSM keys generated in KMS | KMS; the trade service refuses a version KMS shows as imported, or as anything but an enabled HSM secp256k1 key |
+| HSM keys: only the signing service's account can sign with a key on the ring; the trade service's can create, read and disable keys, never sign or change who may; the API and the worker have no role | IAM (docs/DEPLOY.md) |
+| No key is ever imported | IAM: no one is given the right to import (`cloudkms.importJobs.create`); the check above refuses a version KMS shows as imported; the daily check alerts on any import on the agent ring or the wrap key's ring. Google has no org policy that blocks import itself; the org policies that exist hold keys to HSM, destruction to disabled keys, and the destroy wait to at least 30 days |
 | Only a signed-in account with at least $10 on Hyperliquid gets a key | The API (`POST /v1/hyperliquid/auto/agent-key`) |
-| An unapproved key is offered again for 24 hours, not remade (not with under a minute left: granting with it would be refused); at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account and one for the overall cap |
-| A key belongs to one account for good and to one grant: never offered to another account, never approved twice | The database (one address, one grant), checked when granting and before every send |
+| An unapproved key is offered again for 24 hours, not remade (not with under a minute left: granting with it would be refused); at most `HL_AGENT_KEYS_PER_ACCOUNT_DAY` (3) a day per account; at most `HL_AGENT_KEYS_MAX` (500) open at once | The API, under a lock per account and one for the overall cap; the signing service also makes at most `HL_AGENT_KEYS_MAX` sealed keys in 24 hours, whoever asks |
+| A key belongs to one account for good and to one grant: never offered to another account, never approved twice | The database (one address, one grant), checked when granting and before every send; a sealed key's id belongs to the account it was made for |
 | Before every send, Hyperliquid must show this account approving the grant's key, and the key trading for this account | The trade service and, before every signature, the signing service (`extraAgents`, `userRole`) |
-| A key is disabled once its grant ends (revoked, replaced, expired or refused by the check above, before an order or when an order is read back), or after 24 hours unapproved; a key disabled in KMS ends its grant | The trade service (`retire`), on its next pass, even while automatic trading is off; a disable that fails is retried |
-| Keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
-| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted per key from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged, while a request logged but never signed is no cover for a signature KMS makes later); a key KMS signed with more often than RektBull asked, a key on the ring RektBull doesn't know, or a key import on the ring (Admin Activity log) alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first); checks start from yesterday even before any agent key is made (a stray key or an import during setup is found); a day with more than 50,000 log entries, more than the check reads, is reported as unmatched rather than holding up the days after it (its alert says nothing counted showed signing RektBull didn't ask for, and asks the owners to look rather than stop signing), and since its keys' counts are short, the next day is counted afresh, as a first day is (a request logged just before that midnight and signed just after it shows as unmatched, rather than the short count hiding a signature RektBull didn't ask for); each day gets its own alert, and one that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
+| A key ends once its grant ends (revoked, replaced, expired or refused by the check above, before an order or when an order is read back), or after 24 hours unapproved: a sealed key is shredded (its sealed copy deleted, its id never made again), an HSM key's version disabled. A key shredded or disabled ends its grant | The trade service (`retire`), on its next pass, even while automatic trading is off; one that fails is retried. A key shredded or disabled is refused by the signing service (`agent_key_disabled`), and the trade service ends the grant on that answer |
+| HSM keys are destroyed only by the owner, with KMS's 30-day wait (restorable until then) | IAM: only the owner has the destroy permission; `scripts/hl-agent-keys.js` |
+| Every signature is logged first, under the key's address (`key_signatures`), and each UTC day is matched against KMS's Data Access audit log, counted from the first key on (so a signature logged just before midnight and signed just after is counted once, not flagged, while a request logged but never signed is no cover for a use KMS logs later): for sealed keys, the wrap key's successful Decrypts against the signatures logged for all sealed keys; for HSM keys, each key's signatures against its own. More uses than signatures, a key on the ring RektBull doesn't know, a key import on either ring (Admin Activity log), or a day with signatures on sealed keys but no Decrypt in the log alerts the owners, as does a day that couldn't be checked. A day that couldn't be checked is checked again on the next pass (up to 7 days a pass, oldest first); checks start from yesterday even before any agent key is made (a stray key or an import during setup is found); a day with more than 50,000 log entries, more than the check reads, is reported as unmatched rather than holding up the days after it (its alert says nothing counted showed signing RektBull didn't ask for, and asks the owners to look rather than stop signing), and since its counts are short, the next day is counted afresh, as a first day is; each day gets its own alert, and one that couldn't be sent is sent again | The worker (`src/hyperliquid/agentKeyAudit.js`, `kms_audit_runs`), which reads the audit log and has no KMS role, whether or not automatic trading is on |
 
-**What it costs.** An active HSM key version costs about $2.50 a month (about
-$1.00 past 2,000 in an account), billed by the hour, and $0.03 per 10,000
-signatures. Google's documentation says only that *destroyed* versions aren't
-billed, so count a key as billed until it's destroyed: up to about 31 days in
-use, then until the owner schedules its destruction, then KMS's 30-day wait.
-That's roughly $2.50 a month per account trading automatically, plus about
-$2.50 per grant for the wait. Users pay for it with the agent key fee (below). Run the clean-up weekly:
+**What it costs.** Sealed keys: one HSM symmetric key version for all of them (about $1 to $2.50 a month), and $0.03
+per 10,000 Encrypts and Decrypts: next to nothing per account. HSM keys (once Hyperliquid moves onto them): an active
+HSM key version costs about $2.50 a month (about $1.00 past 2,000 in an account), billed by the hour, and $0.03 per
+10,000 signatures. Google's documentation says only that *destroyed* versions aren't billed, so count a key as billed
+until it's destroyed: up to about 31 days in use, then until the owner schedules its destruction, then KMS's 30-day
+wait. That's roughly $2.50 a month per account trading automatically, plus about $2.50 per grant for the wait. Run the
+clean-up weekly while there are HSM keys:
 
 ```bash
 node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents        # what it would destroy
@@ -308,6 +339,14 @@ node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRing
 It runs with the owner's own credentials and schedules destruction of every
 agent key whose version is disabled, or still enabled more than 32 days after
 it was made (a grant lasts at most 30 days, after at most a day unapproved).
+
+**Shredding, and backups.** Shredding deletes a sealed key from the signing service's live table. Copies of the old row
+can stay in the database's backups and logs until they expire (Cloud SQL keeps backups and point-in-time logs for 7 days
+by default); someone holding one of those and the signing service's role on the wrap key could open it. Such a key can
+trade only an account still approving it on Hyperliquid, until that approval expires (at most 30 days), and never
+withdraw or transfer. Stopping automatic trading on the Perps page also replaces RektBull's agent on Hyperliquid with
+one nobody holds, once the user signs the replacement (`POST /v1/hyperliquid/auto/revoke`); until they do, the page says
+the agent is still approved there.
 
 **The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
 automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's
@@ -331,9 +370,12 @@ confirms it before their wallet signs. 0 turns it off.
 
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
-remove the signing service's role on the `hl-agents` ring; to stop one account,
-disable its key version in KMS (its next order fails, nothing is sent, and the
-grant ends; the order is failed with that reason).
+remove the signing service's role on the wrap key (sealed keys) and on the
+`hl-agents` ring (HSM keys), or disable the wrap key's versions. To stop one
+account, shred its sealed key (`node scripts/hl-agent-keys.js shred 0xAGENT --yes`,
+with the owner's own connection to the signing service's database) or disable its
+HSM key version in KMS: its next order fails, nothing is sent, and the grant ends
+(the order is failed with that reason).
 
 ## From Telegram
 
@@ -747,7 +789,9 @@ the blocks refuse everyone.
 | `HL_AUTO_FEE_TENTHS_BPS` | The fee to open a trade RektBull decides (the AI's, copy trading's): 50 = 0.05% |
 | `HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS` | The fee to close a trade RektBull decided, at a profit: 100 = 0.10% (nothing at a loss) |
 | `HL_AUTO_ENABLED` | Automatic trading |
-| `KMS_HL_AGENT_KEY_RING` | The key ring the agent keys are made on, one per grant (trade service; the worker reads its audit log) |
+| `HL_AGENT_KEY_STORAGE` | Where new agent keys are kept: `envelope` (the default: sealed by the signing service) or `hsm` (in KMS on the ring); a key keeps its storage |
+| `KMS_AGENT_WRAP_KEY` | The wrap key sealed agent keys are kept under (an HSM symmetric key; the signing service uses it, the API, trade service and worker only need its name) |
+| `KMS_HL_AGENT_KEY_RING` | The key ring HSM agent keys are made on, one per grant (trade service; the worker reads its audit log) |
 | `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
 | `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($3; 0 for none) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
@@ -764,10 +808,11 @@ the blocks refuse everyone.
 
 ## Before switching automatic trading on
 
-1. Create the `hl-agents` key ring, its roles, the import-blocking org policy
-   and the audit logs (docs/DEPLOY.md, "Hyperliquid agent keys"). Set
-   `KMS_HL_AGENT_KEY_RING` on the signing service, the trade service, the API
-   and the worker.
+1. Create the wrap key, its role, the import-blocking org policy and the
+   audit logs (docs/DEPLOY.md, "Hyperliquid agent keys"). Set
+   `KMS_AGENT_WRAP_KEY` on the signing service, the trade service, the API and
+   the worker. (Moving onto HSM keys later: the `hl-agents` ring and
+   `KMS_HL_AGENT_KEY_RING` too, then `HL_AGENT_KEY_STORAGE=hsm`.)
 2. Deploy the signing service (docs/DEPLOY.md, "The signing service"), and
    set `SIGNER_SERVICE_URL` on the trade service. Until it's there, the trade
    service signs nothing automatic.

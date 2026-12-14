@@ -5,7 +5,8 @@
  * terms the user signed (signer/terms.js, stored in its own records, signer/ledger.js), Hyperliquid's own word that the
  * agent trades for that account, the market as Hyperliquid shows it now, the market rules (hyperliquid/rules.js) and
  * what it has itself signed in the last 24 hours. It never takes the trade service's word for any of them. It is the
- * only service allowed to sign with a Hyperliquid agent key in KMS.
+ * only service allowed to sign with a Hyperliquid agent key: one it keeps sealed under its KMS wrap key
+ * (signer/keystore.js), or an HSM key in KMS (hyperliquid/agentKeys.js, for keys made while HL_AGENT_KEY_STORAGE=hsm).
  *
  * What it signs, and nothing else:
  *   - an open: one immediate-or-cancel order with a client id, priced within the band of the mark, under the user's
@@ -26,6 +27,7 @@ const markets = require('../hyperliquid/markets');
 const relay = require('../hyperliquid/relay');
 const rules = require('../hyperliquid/rules');
 const agentKeys = require('../hyperliquid/agentKeys');
+const keystore = require('./keystore');
 const terms = require('./terms');
 const ledger = require('./ledger');
 
@@ -129,9 +131,11 @@ function checkTrigger(o, m, i) {
 }
 
 /**
- * Checks an action and signs it with the agent's KMS key. req: { account, agent, key_version, action, nonce,
- * expires_after, purpose, terms_issued_at }. Returns { payload, checks }. terms_issued_at: when the terms the trade
- * service holds for this grant were signed; anything that needs terms is signed only when those are the ones here.
+ * Checks an action and signs it with the agent's key. req: { account, agent, key_id | key_version, action, nonce,
+ * expires_after, purpose, terms_issued_at }: key_id names a key this service keeps sealed (signer/keystore.js),
+ * key_version an HSM key in KMS (hyperliquid/agentKeys.js), one or the other. Returns { payload, checks }.
+ * terms_issued_at: when the terms the trade service holds for this grant were signed; anything that needs terms is
+ * signed only when those are the ones here.
  */
 async function sign(req, { now = Date.now() } = {}) {
   const account = String(req?.account || '').toLowerCase();
@@ -141,6 +145,7 @@ async function sign(req, { now = Date.now() } = {}) {
   const expiresAfter = req.expires_after;
   if (!Number.isSafeInteger(nonce) || Math.abs(nonce - now) > SIGNATURE_LIFE_MS) no('nonce must be the time now, in milliseconds.', 'bad_request', 400);
   if (!Number.isSafeInteger(expiresAfter) || expiresAfter <= now || expiresAfter > nonce + SIGNATURE_LIFE_MS) no(`expires_after must be within ${SIGNATURE_LIFE_MS / 1000} seconds of the nonce: a signature lives no longer.`, 'bad_request', 400);
+  if (!req.key_id === !req.key_version) no('Name the agent\'s key by key_id (sealed here) or key_version (in KMS), one of them.', 'bad_request', 400);
   if (!['order', 'cancel', 'cancelByCloid', 'updateLeverage'].includes(action?.type)) no(`Automatic trading signs orders, cancels and leverage changes only, never "${action?.type}".`, 'action_not_signed');
 
   // The relay's rules first, on the action as it will be signed (with a stand-in signature: it checks only its form).
@@ -214,13 +219,20 @@ async function sign(req, { now = Date.now() } = {}) {
     }
   }
 
-  const signer = await agentKeys.signerAt(req.key_version, agent).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
+  // The key, checked live before anything is logged: a sealed key is opened only once the signature is logged, below.
+  const asKeyError = err => no(err.message, err.code || 'agent_key', err.status || 503);
+  const key = req.key_id
+    ? await keystore.live(req.key_id, agent).catch(asKeyError)
+    : await agentKeys.signerAt(req.key_version, agent).catch(asKeyError);
   const opts = { nonce, mainnet: hl.isMainnet(), expiresAfter };
   const digest = H.l1Digest(action, opts);
   const kind = action.type === 'order' ? (open ? 'open' : action.orders.every(o => o.t.trigger) ? 'exits' : 'close') : action.type;
   const signNow = async c => {
     await ledger.logSignature(c, { agent, account, digest, kind, action, checks });
     await require('../trade/signers').logSignature(agent, digest, `hl:${String(req.purpose || kind).slice(0, 80)}:${action.type}`);
+    // A sealed key is opened here, after both logs, once per signature: KMS's log of its Decrypts never shows more than
+    // RektBull logged (hyperliquid/agentKeyAudit.js).
+    const signer = req.key_id ? await keystore.open(key).catch(asKeyError) : key;
     return H.signL1(signer, action, opts);
   };
   let signature;

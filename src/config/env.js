@@ -308,11 +308,18 @@ const env = {
   // their prices, so a stock is opened only while its market is open (or for users who opted in) and its price agrees
   // with Kraken's tokenized stock.
   hlAutoHip3Dexes: (process.env.HL_AUTO_HIP3_DEXES === undefined ? 'xyz' : process.env.HL_AUTO_HIP3_DEXES).split(',').map(s => s.trim()).filter(s => /^[a-z0-9]{1,8}$/i.test(s)),
-  // Automatic trading (src/hyperliquid/auto.js): off until switched on. Each grant has its own agent key, made by the
-  // trade service in Cloud KMS on this key ring (projects/…/locations/…/keyRings/hl-agents; src/hyperliquid/agentKeys.js).
-  // A signed-in account with money on Hyperliquid may ask for at most HL_AGENT_KEYS_PER_ACCOUNT_DAY keys a day, and at
-  // most HL_AGENT_KEYS_MAX may be open (asked for, ready or granted) at once.
+  // Automatic trading (src/hyperliquid/auto.js): off until switched on. Each grant has its own agent key
+  // (src/hyperliquid/agentKeys.js), kept as HL_AGENT_KEY_STORAGE says when it's made (a key keeps its storage after):
+  //   - envelope (the default): the signing service makes the key and keeps it sealed under its KMS wrap key,
+  //     KMS_AGENT_WRAP_KEY (projects/…/locations/…/keyRings/…/cryptoKeys/…, an HSM ENCRYPT_DECRYPT key only the signing
+  //     service may use; src/signer/keystore.js);
+  //   - hsm: the trade service makes the key in Cloud KMS on this key ring (projects/…/locations/…/keyRings/hl-agents),
+  //     where it never leaves an HSM. Idle until the owner moves Hyperliquid onto it (docs/HYPERLIQUID.md).
+  // Any other value makes no keys. A signed-in account with money on Hyperliquid may ask for at most
+  // HL_AGENT_KEYS_PER_ACCOUNT_DAY keys a day, and at most HL_AGENT_KEYS_MAX may be open (asked for, ready or granted) at once.
   hlAutoEnabled: process.env.HL_AUTO_ENABLED === 'true',
+  hlAgentKeyStorage: (s => (['envelope', 'hsm'].includes(s) ? s : null))((process.env.HL_AGENT_KEY_STORAGE || 'envelope').trim().toLowerCase()),
+  kmsAgentWrapKey: (process.env.KMS_AGENT_WRAP_KEY || '').trim(),
   kmsHlAgentKeyRing: process.env.KMS_HL_AGENT_KEY_RING || '',
   hlAgentKeysPerAccountDay: Math.min(10, Math.max(1, int(process.env.HL_AGENT_KEYS_PER_ACCOUNT_DAY, 3))),
   hlAgentKeysMax: Math.max(1, int(process.env.HL_AGENT_KEYS_MAX, 500)),

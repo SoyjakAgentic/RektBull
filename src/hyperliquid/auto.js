@@ -5,8 +5,9 @@
  * for this one grant (approveAgent, name "rektbull-auto", for at most 30 days).
  * Hyperliquid enforces that an agent can place and cancel orders and change
  * leverage for the account, and can never withdraw or transfer anything. Its
- * key is made in Google Cloud KMS by the trade service, the only service that
- * uses it, and is disabled once the grant ends (agentKeys.js).
+ * key is kept sealed under a KMS key by the signing service, the only service
+ * that signs with it (or, once the owner moves Hyperliquid onto them, in an HSM
+ * in KMS), and ends once the grant ends (agentKeys.js).
  *
  * The user's limits (per trade, per 24 hours, leverage, markets) and the market
  * risks they opted into are in terms their own wallet signs (signer/terms.js),
@@ -121,7 +122,8 @@ const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); retur
 /**
  * Has the signing service sign an L1 action with the grant's agent key (src/signer/policy.js): it checks the action
  * against the user's signed terms, the market rules and the relay's rules on its own reads, logs it and signs it, or
- * refuses. signer: the grant's key (agentKeys.signerFor), named by its KMS version; this service never signs with it.
+ * refuses. signer: the grant's key (agentKeys.signerFor), { key_id } or { key_version }; this service never signs with
+ * it. A key the signing service finds shredded or disabled ends the grant, as agentKeys.signerFor's refusal does.
  */
 async function signed(action, intent, g, signer) {
   // The grant's terms as they are now, not as they were read before the checks: new terms are written to the grant
@@ -135,11 +137,12 @@ async function signed(action, intent, g, signer) {
   const nonce = nextNonce();
   try {
     const { payload } = await signerClient.sign({
-      account: g.wallet, agent: g.agent_address, key_version: signer.keyVersion, action, nonce, expires_after: nonce + 30000, purpose: intent.id,
+      account: g.wallet, agent: g.agent_address, key_id: signer.key_id, key_version: signer.key_version, action, nonce, expires_after: nonce + 30000, purpose: intent.id,
       terms_issued_at: issuedAt,
     });
     return payload;
   } catch (err) {
+    if (err instanceof signerClient.SignerRefused && err.code === 'agent_key_disabled') await endGrant(g, err.message.replace(/\.$/, ''));
     if (err instanceof signerClient.SignerRefused) throw new AutoRefused(`RektBull's signing service refused it: ${err.message}`, err.status === 409 ? 409 : 422, err.code);
     throw err;
   }
@@ -150,7 +153,8 @@ async function signed(action, intent, g, signer) {
 function whyOff() {
   if (!env.hlEnabled) return 'Perps trading is switched off on this server (HL_ENABLED).';
   if (!env.hlAutoEnabled) return 'Automatic perps trading isn\'t switched on yet (HL_AUTO_ENABLED).';
-  if (!keys.ring()) return 'RektBull\'s agent key ring isn\'t set (KMS_HL_AGENT_KEY_RING).';
+  const noKeys = keys.whyNoKeys();
+  if (noKeys) return noKeys;
   return null;
 }
 
@@ -158,7 +162,9 @@ function status() {
   const off = whyOff();
   return {
     enabled: !off, why_off: off,
-    agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.',
+    agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: keys.storage() === 'hsm'
+      ? 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.'
+      : 'Each approval is for an agent key RektBull makes for your account alone, kept encrypted by Google Cloud KMS and used only by RektBull\'s signing service. It is deleted when automatic trading ends, and never used for anyone else.',
     key_fee: keyFee.terms(), // what each approval costs, from Safety Pro AI credits, and why (keyFee.js)
     // The fees: on orders the user queues, their own rate; on trades RektBull decides (the AI's, copy trading's), 0.05% to
     // open and 0.10% to close at a profit, nothing at a loss. The approval needed for those is the profit-close rate.
@@ -487,7 +493,7 @@ async function closeRest(intent, what, q = db) { // q: the transaction that reco
 }
 
 /** Ends a grant whose agent Hyperliquid no longer lists for the account, and cancels what it had queued. */
-/** The grant's signer (agentKeys.signerFor); a key disabled in KMS ends the grant. */
+/** The grant's key (agentKeys.signerFor); a key disabled in KMS ends the grant. */
 async function grantSigner(g) {
   try {
     return await keys.signerFor(g);

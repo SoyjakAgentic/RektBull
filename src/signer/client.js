@@ -53,6 +53,10 @@ const policy = () => require('./policy');
 const sign = req => call('/internal/signer/hl/sign', req, b => policy().sign(b));
 /** Sends terms the user just signed: { stored, terms }. */
 const sendTerms = body => call('/internal/signer/hl/terms', body, b => policy().receiveTerms(b));
-/** The terms in force for an agent, as the signing service holds them: { terms } (null when there are none). */
+const keystore = () => require('./keystore');
+/** Asks for a grant's agent key to be made and kept sealed: { key_id, address } (signer/keystore.js). */
+const makeKey = ({ key_id, account_id }) => call('/internal/signer/hl/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'hyperliquid' }));
+/** Asks for an agent key to be shredded: { key_id, shredded }. */
+const shredKey = ({ key_id, account_id, reason }) => call('/internal/signer/hl/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'hyperliquid' }));
 
-module.exports = { sign, sendTerms, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+module.exports = { sign, sendTerms, makeKey, shredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

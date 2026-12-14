@@ -1,6 +1,7 @@
 /**
  * The signing service's only routes (SERVICE_ROLE=signer, src/signer/): the trade service asks it to sign a Hyperliquid
- * automatic-trading action, and the API sends it the terms a user just signed. Private: Cloud Run lets only those two
+ * automatic-trading action and to make and shred the agent keys it keeps, and the API sends it the terms a user just
+ * signed. Private: Cloud Run lets only those two
  * services' accounts call it (its invokers) and checks the ID token before a request gets here; this checks the token
  * names the right one too: signing only for SIGNER_CALLERS (the trade service), terms for those or SIGNER_TERMS_CALLERS
  * (the API, which is public-facing, so it can never ask for a signature). Never mounted in the public web service.
@@ -8,6 +9,7 @@
 const express = require('express');
 const env = require('../config/env');
 const policy = require('../signer/policy');
+const keystore = require('../signer/keystore');
 
 /** The claims of a JWT, read without checking its signature (Cloud Run has checked it), or null. */
 function claimsOf(raw) {
@@ -50,6 +52,9 @@ function router() {
   r.use(express.json({ limit: '64kb' }));
   r.post('/internal/signer/hl/sign', caller(signers), answer(b => policy.sign(b)));
   r.post('/internal/signer/hl/terms', caller(termsSenders), answer(b => policy.receiveTerms(b)));
+  // The trade service asks for a grant's agent key to be made (it gets the address) and shredded (signer/keystore.js).
+  r.post('/internal/signer/hl/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'hyperliquid' })));
+  r.post('/internal/signer/hl/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'hyperliquid' })));
   return r;
 }
 

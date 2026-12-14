@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 /**
- * The owner's clean-up of Hyperliquid agent keys (docs/HYPERLIQUID.md, "The agent keys"). Run it with YOUR OWN
- * credentials (gcloud auth application-default login), never the trade service's: only the owner may destroy keys.
+ * The owner's tools for Hyperliquid agent keys (docs/HYPERLIQUID.md, "The agent keys"). Run them with YOUR OWN
+ * credentials, never a service's.
+ *
+ * Stopping one account at once (sealed keys, the default storage): shreds that agent's sealed key in the signing
+ * service's records, so it signs nothing again and its grant ends on its next signature. Run it with your own
+ * connection to the signing service's database (SIGNER_DATABASE_URL in your shell; a role allowed to update
+ * signer.agent_keys):
+ *
+ *   node scripts/hl-agent-keys.js shred 0xAGENT          # shows the key it would shred
+ *   node scripts/hl-agent-keys.js shred 0xAGENT --yes    # shreds it (for good: it can't be undone)
+ *
+ * Clean-up of HSM keys (hsm storage), with your own Google credentials (gcloud auth application-default login): only
+ * the owner may destroy keys.
  *
  *   node scripts/hl-agent-keys.js projects/P/locations/L/keyRings/hl-agents          # lists what it would destroy
  *   node scripts/hl-agent-keys.js projects/P/locations/L/keyRings/hl-agents --yes    # schedules their destruction
@@ -15,8 +26,30 @@ const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/ke
 const KEY = /\/cryptoKeys\/hl-agent-[0-9a-f]{32}$/;
 const MAX_AGE_MS = 32 * 86400000;
 
-async function main([ring, flag]) {
-  if (!RING.test(ring || '')) throw new Error('Name the key ring: projects/…/locations/…/keyRings/hl-agents');
+/** Shreds one agent's sealed key (signer/keystore.js) in the signing service's database. */
+async function shred(agent, flag, { url = process.env.SIGNER_DATABASE_URL, log = console.log } = {}) {
+  const address = String(agent || '').toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(address)) throw new Error('Name the agent\'s address: shred 0x…');
+  if (!url) throw new Error('Set SIGNER_DATABASE_URL to your own connection to the signing service\'s database.');
+  const { Client } = require('pg');
+  const c = new Client({ connectionString: url });
+  await c.connect();
+  try {
+    const { rows: [k] } = await c.query('SELECT key_id, account_id, created_at, shredded_at FROM signer.agent_keys WHERE address = $1', [address]);
+    if (!k) throw new Error(`The signing service holds no sealed key for ${address} (an HSM key is stopped by disabling its version in KMS).`);
+    if (k.shredded_at) { log(`${address} (${k.key_id}, account ${k.account_id}) was already shredded at ${k.shredded_at.toISOString()}.`); return k; }
+    if (flag !== '--yes') { log(`would shred  ${address}  ${k.key_id}  account ${k.account_id}  made ${k.created_at.toISOString()}\n\nRun again with --yes to shred it. It can't be undone: the account approves a new key to trade automatically again.`); return k; }
+    await c.query(`UPDATE signer.agent_keys SET sealed = NULL, shredded_at = now(), shred_reason = 'the owner' WHERE address = $1 AND shredded_at IS NULL`, [address]);
+    log(`Shredded ${address} (${k.key_id}, account ${k.account_id}). Its grant ends on its next signature; the trade service marks the key ended.`);
+    return k;
+  } finally {
+    await c.end();
+  }
+}
+
+async function main([ring, flag, more]) {
+  if (ring === 'shred') return shred(flag, more);
+  if (!RING.test(ring || '')) throw new Error('Name the key ring (projects/…/locations/…/keyRings/hl-agents), or shred 0xAGENT');
   const yes = flag === '--yes';
   const { KeyManagementServiceClient } = require('@google-cloud/kms');
   const kms = new KeyManagementServiceClient();
@@ -36,4 +69,4 @@ async function main([ring, flag]) {
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exit(1); });
-module.exports = { main };
+module.exports = { main, shred };

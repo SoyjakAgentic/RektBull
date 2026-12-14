@@ -2,13 +2,18 @@
  * The daily check of the Hyperliquid agent keys against Google Cloud KMS's own audit log (docs/HYPERLIQUID.md,
  * "The agent keys").
  *
- * The trade service writes every signature it asks KMS for to key_signatures before asking (auto.js). KMS's Data Access
- * audit log records every signature KMS actually made. For each UTC day once it has ended (every day from the first key
- * on, in order; one that can't be checked is tried again, and the days after wait for it), this counts KMS's
- * AsymmetricSign entries on each agent key and compares them, summed from the first day, with what RektBull logged for
- * that key's address: a key KMS signed with more often than RektBull asked is an alarm, and so is a signature on the ring by a key RektBull
- * doesn't know. So is any key import on the ring (Admin Activity log, always on): no one is given the right to import,
- * so one would mean a key whose private part someone else has had. The owners are alerted (until the alert goes through), and when a log can't be read.
+ * The signing service writes every signature it makes to key_signatures before it signs (signer/policy.js). KMS's Data
+ * Access audit log records every use of a key:
+ *   - a sealed key (envelope storage, signer/keystore.js) is opened with one Decrypt on the wrap key per signature, so
+ *     the wrap key's successful Decrypts are compared with the signatures logged for all sealed keys together: more
+ *     Decrypts than signatures is an alarm (someone opened sealed keys RektBull didn't sign with), and so is a day with
+ *     signatures but no Decrypts in the log (the log is off or incomplete, so nothing could be checked);
+ *   - an HSM key (hsm storage) signs in KMS, so each key's AsymmetricSign entries are compared with what was logged for
+ *     its address, and a signature on the ring by a key RektBull doesn't know is an alarm.
+ * For each UTC day once it has ended (every day from the first key on, in order; one that can't be checked is tried
+ * again, and the days after wait for it), counts are summed from the first day. Any key import on the agent ring or the
+ * wrap key's ring (Admin Activity log, always on) is an alarm too: no one is given the right to import, so one would mean
+ * a key someone else has had. The owners are alerted (until the alert goes through), and when a log can't be read.
  *
  * It runs in the worker, which has no KMS role: it only reads the audit log (roles/logging.privateLogViewer).
  */
@@ -17,8 +22,10 @@ const db = require('../config/db');
 const logger = require('../config/logger');
 const usage = require('../providers/usage');
 const keys = require('./agentKeys');
+const keystore = require('../signer/keystore');
 
 const SOURCE = 'Google Cloud KMS Data Access audit log, compared with RektBull\'s key_signatures';
+const ringOf = key => key.split('/cryptoKeys/')[0];
 const SLACK_MS = 5 * 60 * 1000; // a signature logged just before midnight may be made just after it
 // A day this check has finished: no error (its per-key counts are recorded with it).
 const CHECKED = `error IS NULL`;
@@ -41,14 +48,19 @@ async function token() {
   return t.access_token;
 }
 
-/** KMS's audit log entries on the agent key ring in [from, to): a count per resource (a key version, an import job). */
-async function kmsEntries(ring, from, to, { log, methods }) {
-  const project = ring.split('/')[1];
+/**
+ * KMS's audit log entries in [from, to) under `scope` (a key ring, or with `key` a key and its versions): a count per
+ * resource (a key version, an import job). With `succeeded`, only calls that succeeded (a refused or failed one used
+ * nothing).
+ */
+async function kmsEntries(scope, from, to, { log, methods, key = false, succeeded = false }) {
+  const project = scope.split('/')[1];
   const filter = [
     `logName="projects/${project}/logs/cloudaudit.googleapis.com%2F${log}"`,
     'protoPayload.serviceName="cloudkms.googleapis.com"',
     `(${methods.map(m => `protoPayload.methodName="${m}"`).join(' OR ')})`,
-    `protoPayload.resourceName:"${ring}/"`,
+    key ? `(protoPayload.resourceName="${scope}" OR protoPayload.resourceName:"${scope}/")` : `protoPayload.resourceName:"${scope}/"`,
+    ...(succeeded ? ['(NOT protoPayload.status.code:* OR protoPayload.status.code=0)'] : []),
     `timestamp>="${from.toISOString()}"`,
     `timestamp<"${to.toISOString()}"`,
   ].join(' AND ');
@@ -98,9 +110,21 @@ const alert = (kind, title, text) => require('../alerts/owners').alertOwners({ m
  */
 async function check({ day, from, to }) {
   const ring = keys.ring();
-  if (!ring) throw new Error('KMS_HL_AGENT_KEY_RING isn\'t set');
-  const kms = await kmsEntries(ring, from, to, { log: 'data_access', methods: ['AsymmetricSign'] });
-  const imports = await kmsEntries(ring, from, to, { log: 'activity', methods: ['CreateImportJob', 'ImportCryptoKeyVersion'] });
+  const wrap = keystore.wrapKey();
+  if (!ring && !wrap) throw new Error('neither KMS_AGENT_WRAP_KEY nor KMS_HL_AGENT_KEY_RING is set');
+  // Uses, by key: each HSM key's signatures, and the wrap key's Decrypts (one per sealed key's signature) under its name.
+  const kms = ring ? await kmsEntries(ring, from, to, { log: 'data_access', methods: ['AsymmetricSign'] }) : new Map();
+  if (wrap) {
+    const opened = await kmsEntries(wrap, from, to, { log: 'data_access', methods: ['Decrypt'], key: true, succeeded: true });
+    kms.set(wrap, [...opened.values()].reduce((a, n) => a + n, 0));
+    if (opened.truncated) kms.truncated = true;
+  }
+  const imports = new Map();
+  for (const r of new Set([ring, wrap && ringOf(wrap)].filter(Boolean))) {
+    const m = await kmsEntries(r, from, to, { log: 'activity', methods: ['CreateImportJob', 'ImportCryptoKeyVersion'] });
+    for (const [name, n] of m) imports.set(name, n);
+    if (m.truncated) imports.truncated = true;
+  }
   const { rows: [cut] } = await db.query(
     `SELECT to_char(max(day), 'YYYY-MM-DD') AS day FROM kms_audit_runs
      WHERE day < $1 AND ${CHECKED} AND unmatched @> '[{"truncated":"signatures"}]'::jsonb`, [day]);
@@ -111,7 +135,13 @@ async function check({ day, from, to }) {
   const kmsBefore = new Map(before.map(r => [r.version, r.n]));
   const versions = [...new Set([...kms.keys(), ...kmsBefore.keys()])];
   const { rows: known } = await db.query('SELECT key_version, address FROM hl_agent_keys WHERE key_version = ANY($1::text[])', [versions]);
-  const byVersion = new Map(known.map(k => [k.key_version, k.address]));
+  // Each key KMS counts uses of, with the addresses whose signatures it covers: an HSM key, its own; the wrap key, every
+  // sealed key's.
+  const byVersion = new Map(known.map(k => [k.key_version, [k.address]]));
+  if (wrap) {
+    const { rows: sealed } = await db.query(`SELECT address FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
+    byVersion.set(wrap, sealed.map(k => k.address));
+  }
   const { rows: logged } = await db.query(
     `SELECT signer,
             count(*) FILTER (WHERE created_at < $2)::int AS upto_from,
@@ -119,30 +149,40 @@ async function check({ day, from, to }) {
             count(*) FILTER (WHERE created_at >= $4 AND created_at < $5)::int AS that_day,
             count(*) FILTER (WHERE created_at >= $6 AND created_at < $2)::int AS at_start
      FROM key_signatures WHERE signer = ANY($1::text[]) AND created_at >= $7 GROUP BY signer`,
-    [[...new Set(byVersion.values())], new Date(from.getTime() + SLACK_MS), new Date(to.getTime() + SLACK_MS), from, to,
+    [[...new Set([...byVersion.values()].flat())], new Date(from.getTime() + SLACK_MS), new Date(to.getTime() + SLACK_MS), from, to,
       new Date(from.getTime() - SLACK_MS), since]);
   const loggedBy = new Map(logged.map(r => [r.signer, r]));
   const unmatched = [];
   let kmsCount = 0;
-  for (const [version, address] of byVersion) {
-    const l = loggedBy.get(address) || { upto_from: 0, upto_to: 0, that_day: 0, at_start: 0 };
+  const none = { upto_from: 0, upto_to: 0, that_day: 0, at_start: 0 };
+  for (const [version, addresses] of byVersion) {
+    const l = addresses.map(a => loggedBy.get(a) || none).reduce((a, b) => ({
+      upto_from: a.upto_from + b.upto_from, upto_to: a.upto_to + b.upto_to, that_day: a.that_day + b.that_day, at_start: a.at_start + b.at_start }), none);
+    const address = version === wrap ? undefined : addresses[0];
+    const what = version === wrap ? 'KMS opened sealed agent keys more often than RektBull signed with them' : 'KMS signed more often than RektBull asked';
     // Requests not yet signed at the day's start count only as far as they were logged around it.
     const was = Math.max((kmsBefore.get(version) || 0) - l.upto_from, -l.at_start);
     const now = was + (kms.get(version) || 0) - (l.upto_to - l.upto_from);
     if (now > Math.max(0, was)) {
       const afresh = since.getTime() === from.getTime()
         ? ` (counted afresh after ${cut.day}, which was too big to count: a request logged in its last ${SLACK_MS / 60000} minutes and signed after midnight shows here too)` : '';
-      unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: `KMS signed more often than RektBull asked${afresh}` });
+      unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: `${what}${afresh}` });
+    }
+    // Signed with sealed keys, but no Decrypt in the log: the log is off or incomplete, so this day shows nothing.
+    if (version === wrap && l.that_day > 0 && !(kms.get(wrap) > 0) && !kms.truncated) {
+      unmatched.push({ key_version: wrap, unchecked: true, kms: 0, logged: l.that_day,
+        why: 'RektBull signed with sealed agent keys that day, but KMS\'s Data Access log shows no Decrypt on the wrap key: the log is off or incomplete, so that day\'s use couldn\'t be checked' });
     }
   }
   for (const [version, n] of kms) {
     kmsCount += n;
+    if (version === wrap) continue;
     if (!byVersion.has(version)) unmatched.push({ key_version: version, kms: n, logged: 0, why: 'a key on the ring RektBull has no record of' });
   }
   for (const [resource, n] of imports) unmatched.push({ key_version: resource, kms: n, logged: 0, why: 'a key import on the ring, which no one is allowed' });
   for (const [what, m, truncated] of [['signatures', kms, 'signatures'], ['import entries', imports, 'imports']]) {
     if (m.truncated) {
-      unmatched.push({ key_version: ring, truncated, kms: [...m.values()].reduce((a, n) => a + n, 0), logged: 0,
+      unmatched.push({ key_version: ring || wrap, truncated, kms: [...m.values()].reduce((a, n) => a + n, 0), logged: 0,
         why: `more than ${MAX_PAGES * 1000} ${what} on the ring that day, more than this check reads: the rest weren't counted` });
     }
   }
@@ -179,13 +219,13 @@ async function notifyPending() {
   for (const r of rows) {
     // One alert per day checked: owners' alerts are kept to one a day per kind, and a pass can find several days.
     // A day only too big to count shows nothing RektBull didn't ask for: the owners are told to look, not to stop signing.
-    const onlyTruncated = r.unmatched.every(u => u.truncated);
+    const onlyTruncated = r.unmatched.every(u => u.truncated || u.unchecked);
     const ok = await alert(`kms_audit_unmatched:${r.day}`,
-      onlyTruncated ? 'The KMS check couldn\'t count all of a day\'s Hyperliquid agent key log' : 'KMS made Hyperliquid agent signatures RektBull didn\'t ask for',
+      onlyTruncated ? 'The KMS check couldn\'t count all of a day\'s Hyperliquid agent key log' : 'KMS used Hyperliquid agent keys more often than RektBull signed',
       `On ${r.day}: ${r.unmatched.map(u => `${u.address || u.key_version}: ${u.kms} in KMS's log, ${u.logged} asked for${u.excess ? ` (${u.excess} more in all than asked for)` : ''} (${u.why})`).join('; ')}. ` +
       (onlyTruncated
         ? 'Nothing counted shows signing RektBull didn\'t ask for, but the rest of that day wasn\'t checked: look at the ring\'s audit log for that day (docs/HYPERLIQUID.md, "The agent keys"). The next day is counted afresh.'
-        : 'Someone else may be signing with these keys. Remove the trade service\'s role on the hl-agents key ring to stop all signing (docs/HYPERLIQUID.md, "The agent keys"), then look into it.'));
+        : 'Someone else may be signing with these keys. Remove the signing service\'s role on the agent wrap key (sealed keys) and the hl-agents key ring (HSM keys) to stop all signing (docs/HYPERLIQUID.md, "If a key may be misused"), then look into it.'));
     if (!ok) return;
     await db.query('UPDATE kms_audit_runs SET notified_at = now() WHERE day = $1', [r.day]);
   }
@@ -196,7 +236,7 @@ async function notifyPending() {
  * first (stopping at one that can't be checked: it's tried again next pass), then any alert not yet delivered.
  */
 async function tick({ now = new Date() } = {}) {
-  if (!keys.ring()) return null;
+  if (!keys.ring() && !keystore.wrapKey()) return null;
   const out = [];
   for (const d of await dueDays(now)) {
     try {
@@ -206,7 +246,7 @@ async function tick({ now = new Date() } = {}) {
          ON CONFLICT (day) DO UPDATE SET checked_at = now(), kms_count = EXCLUDED.kms_count, logged_count = EXCLUDED.logged_count,
            kms_by_key = EXCLUDED.kms_by_key, unmatched = EXCLUDED.unmatched, error = NULL, notified_at = NULL`,
         [d.day, r.kms_count, r.logged_count, JSON.stringify(r.kms_by_key), JSON.stringify(r.unmatched)]);
-      if (r.unmatched.length) logger.error('kms audit: signatures RektBull didn\'t ask for', { day: d.day, unmatched: r.unmatched });
+      if (r.unmatched.length) logger.error('kms audit: agent key use RektBull didn\'t log', { day: d.day, unmatched: r.unmatched });
       else logger.info('kms audit: every agent key signature matched', { day: d.day, kms: r.kms_count, logged: r.logged_count });
       out.push(r);
     } catch (err) {
