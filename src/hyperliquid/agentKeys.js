@@ -37,6 +37,9 @@ const MAX_TRIES = 5;
 const MIN_FUNDS_USD = 10; // Hyperliquid's smallest order: an account with less can't trade, so it gets no key
 const ACCOUNT_KEYS_LOCK_ID = 727048; // with the account's id: one request at a time per account (test/advisoryLocks.test.js)
 const KEYS_CAP_LOCK_ID = 727049; // one request at a time across accounts while the most open keys is checked
+// Shared by every approval's claim (claim()), taken alone by the owner's `reshred` (scripts/hl-agent-keys.js, the same
+// number) while it reads the keys a restore lost and ends them: no approval claims a lost key in between.
+const RESTORE_LOCK_ID = 727063;
 const KEY_ID = /^hl-agent-[0-9a-f]{32}$/;
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
 
@@ -136,6 +139,8 @@ async function claimable(account, address, { marginMs = 60000 } = {}) {
  * Refused for any other: another account's, one already approved, one past its 24 hours.
  */
 async function claim(c, account, address, grantId) {
+  // Waits while the owner's `reshred` runs (and it waits for claims under way): a key it ended is then refused here.
+  await c.query('SELECT pg_advisory_xact_lock_shared($1)', [RESTORE_LOCK_ID]);
   const { rows: [k] } = await c.query(
     `UPDATE hl_agent_keys SET status = 'granted', grant_id = $3, granted_at = now()
      WHERE account_id = $1 AND address = $2 AND status = 'ready' AND created_at > now() - make_interval(secs => $4) RETURNING *`,
@@ -312,6 +317,7 @@ async function signerAt(keyVersion, expected) {
 }
 
 module.exports = {
+  RESTORE_LOCK_ID,
   KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring, storage, whyNoKeys,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

@@ -264,10 +264,6 @@ async function grant(account, body, { before, place = null } = {}) {
           JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
       );
       const k = await keys.claim(c, account, agent, id);
-      // Paused while this approval was on its way (as the owner does before `reshred`, after a restore of the signing
-      // service's database): read again with the key claimed, so it's never granted and charged under a pause that
-      // the owner's script then finds it under. Hyperliquid may have the approval: the key is never signed with.
-      if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. Nothing was charged.', 503, 'stopped');
       // Kept with the grant, once Hyperliquid has the approval: no grant, no charge.
       const fee = await keyFee.settle(c, held);
       const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2, key_fee_usd = $3, key_fee_paid = $4 WHERE id = $1 RETURNING *`,

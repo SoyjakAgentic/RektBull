@@ -49,8 +49,6 @@ async function account(db) {
 const sealedRow = async (s, address) => (await s.ledger.query('SELECT * FROM signer.agent_keys WHERE address = $1', [address])).rows[0];
 const keyRow = async (s, address) => (await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [address])).rows[0];
 const refused = code => err => { assert.equal(err.code, code, err.message); return true; };
-/** The admin panel's Automatic trading stop, which the owner turns on before `reshred`. */
-const stopTrading = () => require('../src/admin/stops').set('auto_trading', true, { wallet: OWNER, reason: 'restoring the signing service' });
 const ledger = require('../src/signer/ledger');
 const openKey = row => ledger.tx(c => keystore.open(row, c)); // opened for one signature, as policy.sign does
 /** Changes env for one test. */
@@ -200,7 +198,6 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   // the key (offered, not yet approved) ended there as unused, so it can't be approved, and `reshred` finds it.
   assert.equal((await keyRow(s, agent)).status, 'unused');
   await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE address = $1`, [agent]); // a restore to before the shred
-  await stopTrading();
   assert.deepEqual((await script.reshred('--yes', { ...dbs, log: () => {} })).back.map(k => k.address), [agent]);
   assert.equal((await sealedRow(s, agent)).sealed, null);
   await assert.rejects(script.shred('0x12', '--yes', dbs), /address/);
@@ -235,10 +232,6 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   const seen = await script.reshred(undefined, { url: DB, signerUrl: DB, log: l => lines.push(l) });
   assert.deepEqual(seen.back.map(k => k.address), [gone]);
   assert.ok((await sealedRow(s, gone)).sealed, 'not without --yes');
-  // Only under the Automatic trading stop: no approval can claim a lost key while it runs.
-  await assert.rejects(script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), /Automatic trading stop/);
-  assert.ok((await sealedRow(s, gone)).sealed, 'nor without the stop');
-  await stopTrading();
   await script.reshred('--yes', { url: DB, signerUrl: DB, log: l => lines.push(l) });
   assert.equal((await sealedRow(s, gone)).sealed, null);
   await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));
@@ -248,10 +241,19 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   // made again and its grant ends on its next signature (the disabled refusal), rather than failing as a mismatch.
   const lostKey = (await keyRow(s, live)).key_id;
   await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [lostKey]);
+  // A second one, asked for two days ago: its empty row is dated then, so it doesn't take today's allowance.
+  const older = await agentKeyFor(await account(s.db));
+  const olderKey = (await keyRow(s, older)).key_id;
+  await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [olderKey]);
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '2 days', status = 'granted' WHERE key_id = $1`, [olderKey]);
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_mismatch'));
   assert.equal((await keyRow(s, live)).status, 'ready', 'offered, not yet approved');
   const r = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
-  assert.deepEqual(r.lost.map(k => k.key_id), [lostKey]);
+  assert.deepEqual(r.lost.map(k => k.key_id).sort(), [lostKey, olderKey].sort());
+  const dated = async id => (await s.ledger.query(`SELECT created_at > now() - interval '24 hours' AS today FROM signer.agent_keys WHERE key_id = $1`, [id])).rows[0].today;
+  assert.equal(await dated(lostKey), true, 'made today: counts for today');
+  assert.equal(await dated(olderKey), false, 'made two days ago: not');
+  assert.equal((await s.db.query('SELECT status FROM hl_agent_keys WHERE key_id = $1', [olderKey])).rows[0].status, 'ended');
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_disabled'));
   // Ended in the trade service's ledger too: an offer no longer claimable, so no approval (nor its fee) for it.
   assert.equal((await keyRow(s, live)).status, 'unused');

@@ -39,6 +39,7 @@
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
 const KEY = /\/cryptoKeys\/hl-agent-[0-9a-f]{32}$/;
 const MAX_AGE_MS = 32 * 86400000;
+const RESTORE_LOCK_ID = 727063; // src/hyperliquid/agentKeys.js's: every approval's claim waits while this holds it
 
 /**
  * Ends keys in the trade service's ledger, in one transaction: a key not yet approved ('requested', 'ready') as unused,
@@ -110,14 +111,13 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
   try {
     await c.connect();
     const yes = flag === '--yes';
-    // Only under the admin panel's Automatic trading stop, read before the keys are: no approval can then claim a lost
-    // key (and be charged for it) between these reads and the ledger's update below (hyperliquid/auto.js grant reads
-    // the stop again with the key claimed).
-    const { rows: [stop] } = await trade.query(`SELECT value FROM admin_settings WHERE key = 'stop:auto_trading'`);
-    if (yes && !stop?.value?.on) throw new Error('Turn on the Automatic trading stop in the admin panel first (and wait a minute), then run this again.');
+    // Held from before the keys are read until the ledger records the lost ones ended (released when this connection
+    // closes): an approval's claim waits for it, so none claims a lost key (nor is charged for one) in between, and
+    // it waits for claims already under way, whose keys it then reads as granted.
+    if (yes) await trade.query('SELECT pg_advisory_lock($1)', [RESTORE_LOCK_ID]);
     const { rows: ended } = await trade.query(`SELECT key_id FROM hl_agent_keys WHERE storage = 'envelope' AND status IN ('ended', 'unused', 'failed')`);
     // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
-    const { rows: made } = await trade.query(`SELECT key_id, account_id, status FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
+    const { rows: made } = await trade.query(`SELECT key_id, account_id, status, created_at FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
     const ids = ended.map(r => r.key_id);
     const { rows: back } = await c.query('SELECT key_id, account_id, address FROM signer.agent_keys WHERE key_id = ANY($1) AND shredded_at IS NULL ORDER BY key_id', [ids]);
     const { rows: held } = await c.query('SELECT key_id FROM signer.agent_keys WHERE key_id = ANY($1)', [made.map(r => r.key_id)]);
@@ -133,7 +133,10 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
     try {
       await c.query(`UPDATE signer.agent_keys SET sealed = NULL, shredded_at = now(), shred_reason = 'the owner, after a restore' WHERE key_id = ANY($1) AND shredded_at IS NULL`, [back.map(k => k.key_id)]);
       for (const k of lost) {
-        await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, shredded_at, shred_reason) VALUES ($1, 'hyperliquid', $2, now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`, [k.key_id, String(k.account_id)]);
+        // Dated when it was asked for, not now: it counts against the signing service's day only if it was made in it,
+        // so a restore neither hands back the day's allowance nor fills it with older keys.
+        await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, created_at, shredded_at, shred_reason) VALUES ($1, 'hyperliquid', $2, LEAST($3::timestamptz, now()), now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`,
+          [k.key_id, String(k.account_id), k.created_at]);
       }
       await c.query('COMMIT');
     } catch (err) {

@@ -86,21 +86,32 @@ async function granted(s) {
 
 test.after(() => DB && require('../src/config/db').getPool().end());
 
-test('an approval on its way when RektBull pauses automatic trading isn\'t granted or charged', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('an approval waits while the owner\'s reshred holds its lock, and a key it ended isn\'t granted or charged', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
-  const stops = require('../src/admin/stops');
   const keyFee = require('../src/hyperliquid/keyFee');
   const a = await account(s.db);
   const agent = await agentKeyFor(a);
   s.listed.set(a.wallet, [agent]);
   s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
   const before = await keyFee.credits(a.id);
-  // The owner pauses (before running `reshred` after a restore) while the approval is at Hyperliquid.
-  s.onApprove = () => stops.set('auto_trading', true, { wallet: OWNER, reason: 'restoring the signing service' });
-  await assert.rejects(auto.grant(a, await grantBody(a, agent, 3)), err => err.code === 'stopped');
+  // `reshred` takes the lock while the approval is at Hyperliquid, and ends the key (the restore lost it).
+  const { Client } = require('pg');
+  const owner = new Client({ connectionString: DB });
+  await owner.connect();
+  t.after(() => owner.end().catch(() => {}));
+  s.onApprove = () => owner.query('SELECT pg_advisory_lock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  const granting = auto.grant(a, await grantBody(a, agent, 3));
+  let settled = false;
+  granting.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise(done => setTimeout(done, 300));
+  assert.equal(settled, false, 'the claim waits for the lock');
+  await owner.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE address = $1`, [agent]);
+  await owner.query('SELECT pg_advisory_unlock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  await assert.rejects(granting, err => err.code === 'wrong_agent');
   assert.equal((await s.db.query('SELECT count(*)::int AS n FROM hl_auto_grants')).rows[0].n, 0);
-  assert.equal((await s.db.query('SELECT status FROM hl_agent_keys WHERE address = $1', [agent])).rows[0].status, 'ready', 'not claimed');
   assert.deepEqual(await keyFee.credits(a.id), before, 'the fee given back');
+  // The script's lock is the same number.
+  assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'scripts', 'hl-agent-keys.js'), 'utf8'), new RegExp(`RESTORE_LOCK_ID = ${agentKeys.RESTORE_LOCK_ID};`));
 });
 
 test('who may ask for a key, how often, and how many may be open', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
