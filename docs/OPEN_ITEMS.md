@@ -5,7 +5,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 
 | # | Item | Who acts | Status |
 |---|------|----------|--------|
-| 1 | Key storage for the agent keys | Code | Decided 13 Dec 2026: envelope encryption for both; to build |
+| 1 | Key storage for the agent keys | Code | Hyperliquid built in PR #186 (14 Dec 2026); Aster's per-account keys to build on it |
 | 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
 | 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | To build |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
@@ -34,6 +34,14 @@ owner's go-ahead, not a rewrite. VPC Service Controls around KMS (item 4) matter
 
 Either way, CLAUDE.md's key rules ("RektBull's own keys live in Google Cloud KMS"; the Hyperliquid exception's "one KMS
 key per grant, never imported") are rewritten to match, and keys stay free to users.
+
+**Built for Hyperliquid in PR #186 (14 December 2026):** `HL_AGENT_KEY_STORAGE=envelope` (the default). Each key is
+made by the signing service and kept only sealed under its HSM wrap key (`KMS_AGENT_WRAP_KEY`), in its own schema. It's
+opened with one KMS Decrypt per signature and shredded when the grant ends; a shred waits for any signature already
+opening that key. The HSM path stays built and idle (`HL_AGENT_KEY_STORAGE=hsm`), so the move later is a setting. The
+daily audit matches the wrap key's Decrypts against the signatures logged. CLAUDE.md is rewritten to match. Still to
+build: Aster's per-account agent keys on the same keystore, free, with the HK-2 to HK-11 fixes (the work this item
+blocked).
 
 ## 2. Public contracts repo, main repo private
 
