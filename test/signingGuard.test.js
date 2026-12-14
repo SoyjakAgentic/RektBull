@@ -87,6 +87,7 @@ test('the pins: every address is a lowercase address, and the script sets a froz
     for (const a of [...Object.keys(c.contracts), ...Object.keys(c.spenders)]) assert.match(a, /^0x[0-9a-f]{40}$/);
   }
   assert.equal(PINS.evm[8453].contracts[AH].kind, 'zeroex');
+  assert.equal(PINS.zeroex.registry, '0x00000000000004533fe15556b1e086bb1a72ceae');
   assert.equal(PINS.evm[8453].contracts[MEME_ROUTER].kind, 'meme_router');
   assert.ok(PINS.evmPayees[FEE]);
   const script = guardPins.script(settings);
@@ -154,7 +155,20 @@ test('0x: the AllowanceHolder call must pay the user through the Settler it lend
   const SET = new ethers.Interface(['function execute((address recipient, address buyToken, uint256 minAmountOut) slippage, bytes[] actions, bytes32 zid)']);
   const settler = addr('77');
   const swap = ({ recipient = USER, target = settler, minOut = 1n } = {}) => AHI.encodeFunctionData('exec', [settler, USDC_BASE, 5n, target, SET.encodeFunctionData('execute', [[recipient, WETH_BASE, minOut], [], ethers.ZeroHash])]);
+  // 0x's registry, read through the wallet's own network: ownerOf(2) now, prev(2) the Settler before it.
+  const REG = new ethers.Interface(['function ownerOf(uint256) view returns (address)', 'function prev(uint256) view returns (address)']);
+  const registry = ({ now = settler, before = addr('76') } = {}) => async (to, data) => {
+    assert.equal(to, PINS.zeroex.registry);
+    const { name, args } = REG.parseTransaction({ data });
+    assert.equal(args[0], 2n, 'the taker-submitted Settler');
+    return ethers.AbiCoder.defaultAbiCoder().encode(['address'], [name === 'ownerOf' ? now : before]);
+  };
+  const send = (g, call, call0 = registry()) => g.evm('eth_sendTransaction', [call], { address: USER, chainId: 8453, call: call0 });
   await send(g, tx(AH, swap()));
+  await send(g, tx(AH, swap()), registry({ now: addr('78'), before: settler })); // a quote made just before 0x moved on
+  await refused(send(g, tx(AH, swap()), registry({ now: addr('78'), before: addr('79') })), /registry doesn't name/);
+  await refused(send(g, tx(AH, swap()), async () => { throw new Error('offline'); }), /couldn't confirm/);
+  await refused(g.evm('eth_sendTransaction', [tx(AH, swap())], { address: USER, chainId: 8453 }), /couldn't confirm/);
   await refused(send(g, tx(AH, swap({ recipient: EVIL }))), /pays 0x6666/);
   await refused(send(g, tx(AH, swap({ target: EVIL }))), /another/);
   await refused(send(g, tx(AH, swap({ minOut: 0n }))), /nothing back/);
@@ -350,4 +364,11 @@ test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinne
   await refused(sendSol(g, wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n })], sol())), /paid by another wallet/);
   await refused(sendSol(g, wire([op.closeAccount({ account: sol(), to: sol(), owner: SOL_USER })])), /another wallet/);
   await refused(sendSol(g, Uint8Array.from([1, 2, 3])), /can't be read/);
+});
+
+test('the pins publish the deposit key only once it checks out as public: never an xprv, never junk', () => {
+  assert.equal(PINS.xpub, xpubNode.neuter().extendedKey);
+  assert.equal(guardPins.build({ ...settings, depositXpub: xpubNode.extendedKey }).xpub, null, 'an xprv is never published');
+  assert.ok(!guardPins.script({ ...settings, depositXpub: xpubNode.extendedKey }).includes('xprv'));
+  assert.equal(guardPins.build({ ...settings, depositXpub: 'not a key' }).xpub, null);
 });

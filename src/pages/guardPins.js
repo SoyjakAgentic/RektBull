@@ -29,6 +29,7 @@ const launchpads = require('../services/launchpads');
 const memeRouterParams = require('../trade/memeRouterParams');
 const networks = require('../trade/networks');
 const solanaOrders = require('../trade/solanaOrderProgram');
+const { ZEROEX: ZEROEX_REGISTRY } = require('../trade/dexBudgetParams'); // 0x's Settler registry (the same on every chain)
 
 const MERKL_DISTRIBUTOR = '0x3ef3d8ba38ebe18db133cec108f4d14ce00dd9ae'; // src/services/claims.js MERKL.distributor
 const HL_AGENT_NAME = 'rektbull-auto'; // src/hyperliquid/auto.js AGENT_NAME
@@ -39,6 +40,12 @@ const RELAY_SOLANA_DEPOSITORY = crosschain.RELAY_SOLANA_DEPOSITORY;
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
 const lower = a => String(a).toLowerCase();
 const chainIdOf = name => EVM[name]?.chainId || null;
+
+/** CRYPTO_DEPOSIT_XPUB as the pages get it: only once it checks out as the public key (never an xprv), else none. */
+function publicXpub(value) {
+  if (!value) return null;
+  try { return require('../payments/depositAddress').parseXpub(value).extendedKey; } catch { return null; }
+}
 
 function build(e = env) {
   const evm = {};
@@ -173,7 +180,8 @@ function build(e = env) {
     v: 1,
     evm,
     evmPayees,
-    xpub: e.depositXpub || null,
+    zeroex: { registry: ZEROEX_REGISTRY.registry, feature: ZEROEX_REGISTRY.settlerFeature }, // 0x's Settler registry: confirmSettlers in public/guard.js
+    xpub: publicXpub(e.depositXpub), // only a checked extended public key is ever published
     signIn: { domain: e.siweDomain, uri: e.siweUri }, // src/auth/siwe.js, siws.js
     budgets: { executor: isAddr(e.memeBudgetsExecutor) ? lower(e.memeBudgetsExecutor) : null, checker: isAddr(e.dexBudgetsChecker) ? lower(e.dexBudgetsChecker) : null },
     gmx: { orderVault: lower(gmx.ADDRESSES.orderVault), uiFeeReceiver: e.gmxUiFeeReceiver || null },

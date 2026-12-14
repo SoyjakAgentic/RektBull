@@ -532,7 +532,8 @@ async function exitsForBuy({ accountId, owner, token, tokenProgram, tokenAta, mi
   const first = o => worstCase({ kind: o.kind, amountWhole, symbol, minOut: o.minOut, validUntil })[0];
   return {
     instructions,
-    tables: await ownTable(cfg.lookupTable), // the delegate and the exchanges' fixed accounts, at a byte each
+    tables: await ownTable(cfg.lookupTable), // the exchanges' fixed accounts, at a byte each
+    shown: [delegate], // never from the table: the browser's signing guard reads the approval's delegate
     volumesWanted: missing.length > 0,
     // Left out to fit: the user's own one-time setup, a transaction of its own, signed just before the buy.
     ...(!volumes && missing.length ? { setup: await setupTransaction(cfg.program, owner, missing) } : {}),

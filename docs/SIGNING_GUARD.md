@@ -62,7 +62,7 @@ serves it.
 
 | Kind | Contract | Checked |
 |------|----------|---------|
-| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to; the Settler's `execute` pays the user and asks for more than nothing |
+| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`), never the API; the Settler's `execute` pays the user and asks for more than nothing |
 | `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
 | `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
@@ -105,7 +105,9 @@ associated token accounts of the user or a fee wallet; `ApproveChecked` only to 
 `Approve`, `SetAuthority` or burns; `CloseAccount` only back to the user; new accounts only for pinned programs. The
 order program only for `place_order`, `cancel_order`, `place_budget`, `cancel_budget`, `withdraw_position` and
 `close_volume_account`, with the pinned executor and checker; never the executor's instructions. An account in an
-address lookup table can't be read in the browser, so a transfer to one is refused.
+address lookup table can't be read in the browser, so a transfer or approval to one is refused; RektBull's builders
+keep what the guard reads (the fee's recipient, the order program's delegate) out of lookup tables (`compose` in
+`src/trade/solana.js`).
 
 ## Values the page made
 
@@ -116,9 +118,12 @@ deposit address, accepted only once it derives from the pinned xpub at the index
 
 ## What it can't check
 
-- **0x's Settler actions.** The guard checks that the swap pays the user, but not each action inside it. The most a
-  forged action could take is what the user approved to the AllowanceHolder for that one trade (always the exact
-  amount).
+- **0x's Settler actions, and a swap's size and price.** The guard confirms the swap goes through 0x's own Settler and
+  pays the user, but not each action inside it, nor that its amount and minimum are what the user asked for: it has no
+  price of its own. RektBull's builder approves the AllowanceHolder for exactly the trade, but a compromised API could
+  ask for a larger approval (the wallet shows its amount) and then a swap of it at a poor price. So the most at risk is
+  what the wallet approves to the AllowanceHolder, at whatever minimum the swap names; never more than that, and never
+  to anyone but 0x's Settler and the user.
 - **Relay's and LI.FI's calldata, and Jupiter's, pump.fun's, PumpSwap's and Relay's Solana instructions:** checked by
   address (they're pinned), not decoded. The server decodes and simulates each quote before the page sees it
   (docs/CROSSCHAIN.md, `src/trade/solana.js`).
@@ -126,6 +131,9 @@ deposit address, accepted only once it derives from the pinned xpub at the index
   from the API. The guard accepts it only under the automatic grant's name; a forged one could trade (never withdraw)
   the account until revoked. A later step: the signing service attests each key with a key of its own, pinned here.
 - **Polymarket orders' maker for a Deposit Wallet:** the wallet's address isn't derived in the browser.
+- **Whose deposit address it is.** A deposit address must derive from the pinned xpub, so the money only ever goes to
+  RektBull's own deposit addresses; but the index comes from the invoice, so a compromised API could name another
+  account's address and that account would be credited. Nothing leaves RektBull; the user would ask support for the credit.
 - **The pages themselves.** If the code that runs the guard were replaced, the guard would be too. That's why the pages
   move to their own bucket (below).
 
@@ -149,3 +157,7 @@ Pin its address in `src/pages/guardPins.js` (from the module the server's builde
 `public/guard.js` (`ABI` and `KINDS`) if its functions need checking, and add a case to `test/signingGuard.test.js`:
 what the server's builder prepares passes, and the same request with a swapped recipient, spender or executor is
 refused. A page flow the guard refuses in the browser tests (`test/browser/`) is a flow the pins don't cover yet.
+
+**Replacing a contract or program that holds users' state** (a new order program, Meme Router or budgets contract):
+keep the old one pinned for its exits (cancelling, revoking, withdrawing) for as long as anything is open on it, or
+users couldn't get out through RektBull's pages. Pre-launch there's nothing to keep; this belongs in that change.

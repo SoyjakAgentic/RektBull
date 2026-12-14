@@ -23,11 +23,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'high', flags: [{ id: 'upgradeable', severity: 'high', title: 'Its code can be replaced (a proxy)', evidence: 'Implementation: 0xabc' }] });
+  const quoted = []; // 0x's transactions, as quoted
   require('../../src/trade/zeroex').setTransport(async (path, params) => (params.sellToken.toLowerCase() === TOKEN
     ? (params.buyToken.toLowerCase() === '0x55d398326f99059ff775485246999027b3197955' // BNB Chain's USDT has 18 decimals
       ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(97n * 10n ** 18n), minBuyAmount: String(96n * 10n ** 18n) }
       : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '97000000', minBuyAmount: '96000000' })
-    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: zeroexCall({ taker: params.taker, sellToken: params.sellToken, sellAmount: params.sellAmount, buyToken: params.buyToken, minBuyAmount: '990000' }), value: '0', gas: '200000' } }));
+    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: (quoted.push(zeroexCall({ taker: params.taker, sellToken: params.sellToken, sellAmount: params.sellAmount, buyToken: params.buyToken, minBuyAmount: '990000' })), quoted.at(-1)), value: '0', gas: '200000' } }));
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
@@ -65,6 +66,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'personal_sign') return window.__sign(params[0]);
         if (method === 'eth_signTypedData_v4') return '0x' + '00'.repeat(65);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
+        // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
+        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + '5e'.repeat(19) + '01';
         if (method === 'eth_sendTransaction') return window.__sent(params[0]);
         if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
         throw new Error('stand-in wallet: ' + method);
@@ -105,9 +108,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     assert.equal(sent[0].to.toLowerCase(), '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913');
     assert.equal(sent[1].to.toLowerCase(), AH);
-    const [operator, , , target, inner] = new ethers.Interface(['function exec(address,address,uint256,address,bytes)']).decodeFunctionData('exec', sent[1].data);
-    assert.deepEqual([operator, target], [zeroexCall.SETTLER, zeroexCall.SETTLER].map(ethers.getAddress), '0x\'s transaction, as quoted');
-    assert.ok(inner.length > 10);
+    assert.ok(quoted.includes(sent[1].data), '0x\'s transaction, exactly as quoted');
     await page.getByText('submitted').first().waitFor();
     const { rows: [first] } = await db.query('SELECT plan FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
     assert.equal(first.plan.one_click, true);

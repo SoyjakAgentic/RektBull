@@ -194,7 +194,8 @@
 
     function ctxOf(c) {
       const users = new Set([...(c.users || []), c.address, ...registered.wallets].filter(Boolean).map(lower));
-      return { ...c, users, isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
+      // `settlers`: 0x Settlers a call reaches, confirmed against 0x's registry before the wallet is asked (confirmSettlers).
+      return { ...c, users, settlers: new Set(), isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
     }
     const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
 
@@ -257,6 +258,7 @@
         if (lower(operator) !== lower(target)) no('the 0x call lends your tokens to one contract and calls another');
         const inner = parse('settler', data);
         if (!inner) no('the 0x call isn\'t a swap through 0x\'s Settler');
+        ctx.settlers.add(lower(target)); // only the Settler 0x's registry names (confirmSettlers)
         const [recipient, , minOut] = inner.args[0];
         if (!ctx.isUser(recipient)) no(`the 0x swap pays ${short(recipient)}, not your wallet`);
         if (minOut === 0n) no('the 0x swap accepts getting nothing back');
@@ -516,7 +518,27 @@
       return no('it asks your wallet to sign a message that isn\'t RektBull\'s sign-in');
     }
 
-    /** An EVM wallet request. ctx: { address, chainId: number | () => Promise<hex|number> }. */
+    /**
+     * 0x's AllowanceHolder lends the trade's tokens to whatever contract the call names, so that contract must be 0x's
+     * own Settler: the one 0x's registry (its Deployer, pinned) names now for AllowanceHolder trades, or the one before it
+     * (quotes made just before 0x moves on). Read through the user's own wallet (`ctx.call`, its network), never the API.
+     */
+    async function confirmSettlers(ctx) {
+      if (!ctx.settlers.size) return;
+      const z = pins.zeroex || {};
+      if (!z.registry || typeof ctx.call !== 'function') no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');
+      const read = async fn => {
+        try {
+          const out = await ctx.call(z.registry, E.concat([E.id(`${fn}(uint256)`).slice(0, 10), E.zeroPadValue(E.toBeHex(z.feature), 32)]));
+          return out && out.length >= 66 ? lower(E.getAddress('0x' + out.slice(-40))) : null;
+        } catch { return null; }
+      };
+      const named = new Set((await Promise.all([read('ownerOf'), read('prev')])).filter(Boolean));
+      if (!named.size) no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');
+      for (const s of ctx.settlers) if (!named.has(s)) no(`the 0x swap goes through ${short(s)}, which 0x's registry doesn't name as its Settler`);
+    }
+
+    /** An EVM wallet request. ctx: { address, chainId: number | () => Promise<hex|number>, call?: (to, data) => Promise<hex> }. */
     async function evm(method, params = [], c = {}) {
       if (!SIGNING.has(method)) return;
       ready();
@@ -529,7 +551,8 @@
         const tx = params[0] || {};
         if (tx.from && !ctx.isUser(tx.from)) no('the transaction is from another wallet');
         if (tx.chainId !== undefined && Number(tx.chainId) !== chainId) no('the transaction is for another chain than your wallet is on');
-        return checkCall(ctx, tx);
+        checkCall(ctx, tx);
+        return confirmSettlers(ctx);
       }
       if (method === 'wallet_sendCalls') {
         const b = params[0] || {};
@@ -537,11 +560,12 @@
         if (b.from && !ctx.isUser(b.from)) no('the transactions are from another wallet');
         if (!Array.isArray(b.calls) || !b.calls.length) no('there\'s nothing to check');
         for (const call of b.calls) checkCall(ctx, call);
-        return;
+        return confirmSettlers(ctx);
       }
       if (method.startsWith('eth_signTypedData')) {
         if (!ctx.isUser(params[0])) no('the message is to be signed by another wallet');
-        return checkTyped(ctx, parseTyped(params[1]));
+        checkTyped(ctx, parseTyped(params[1]));
+        return confirmSettlers(ctx); // a Deposit Wallet batch's calls are checked as calls
       }
       if (method === 'personal_sign') {
         const [msg, signer] = params;

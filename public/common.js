@@ -58,7 +58,7 @@
   }
   async function request(method, params = []) {
     if (guard().SIGNING.has(method)) {
-      await guard().evm(method, params, { address: state.address, chainId: () => state.provider.request({ method: 'eth_chainId' }) });
+      await guard().evm(method, params, { address: state.address, chainId: () => state.provider.request({ method: 'eth_chainId' }), call: (to, data) => state.provider.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
     }
     return state.provider.request({ method, params });
   }
