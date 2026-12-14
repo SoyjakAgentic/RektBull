@@ -578,6 +578,12 @@ async function copySell(f, sess, sig) {
 
 /** One signal for one follow: an alert, and an automatic copy when the follow has them. */
 async function onSignal(f, sig) {
+  await alert(f, sig);
+  return copyOne(f, sig);
+}
+
+/** The alert for one signal, if the follow has them (once per signal: deduplicated). */
+async function alert(f, sig) {
   const automatic = f.automatic && !autoWhyOff();
   if (f.alerts && (sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd) : true)) {
     const who = f.label || short(sig.leader);
@@ -590,6 +596,11 @@ async function onSignal(f, sig) {
       },
     }]).catch(err => logger.warn('Polymarket copy alert failed', { error: err.message }));
   }
+}
+
+/** The automatic copy of one signal, when the follow has them. */
+async function copyOne(f, sig) {
+  const automatic = f.automatic && !autoWhyOff();
   if (!automatic) return null;
   // Only what copying would act on: a buy at least the user's minimum; a sale of something copying bought for this trader.
   const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
@@ -607,9 +618,10 @@ async function onSignal(f, sig) {
   return sig.side === 'BUY' ? copyBuy(f, sess, sig) : copySell(f, sess, sig);
 }
 
-/** A trade the follow couldn't be read for, just before copying it: a failed copy, if the follow as the pass read it
- *  would have copied it (a sale: of something copying bought for this trader). */
+/** A trade the follow couldn't be read for, just before copying it, with the follow as the pass read it: its alert (as
+ *  for any trade), and a failed copy if it would have copied it (a sale: of something copying bought for this trader). */
 async function readFailed(f, sig, err) {
+  await alert(f, sig);
   if (!f.automatic || autoWhyOff()) return null;
   const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
     : f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id));

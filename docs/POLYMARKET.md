@@ -302,9 +302,9 @@ never waits.
   planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
   may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
 - **Each trade is copied with the follow as it is then**, read again per trade, so a stop or a change saved during a
-  pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass copies it) is
-  a failed copy on the page, for a follow that would have copied it: a sale says nothing was sold and that the user can
-  sell it on the page themselves.
+  pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass reads it
+  again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
+  it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

@@ -152,6 +152,20 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(m.action, 'Review and copy');
     assert.equal(await copy.watch(LEADER), 0, 'read again: not counted twice');
     assert.equal(sent.length, 0);
+    // The follow can't be read just before the trade is handled: the signal is already recorded, so it's alerted with
+    // the follow as the pass read it (no later pass would).
+    const q = db.query;
+    db.query = function (sql, ...a) {
+      if (/^SELECT \* FROM polymarket_copy_follows WHERE status = 'active' AND id/.test(sql)) { db.query = q; return Promise.reject(new Error('read failed')); }
+      return q.call(this, sql, ...a);
+    };
+    leaderTrades = [trade('BUY', 100, 0.504), ...leaderTrades]; // as the trade above: the next test copies the newest
+    try { assert.equal(await copy.watch(LEADER), 1); } finally { db.query = q; }
+    const { rows: alerts } = await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'polymarket_copy' ORDER BY id`);
+    assert.equal(alerts.length, 2, 'alerted though the read failed');
+    assert.match(alerts[1].title, /Whale bought Yes at 50\.4¢ \(\$50\)/);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n, 0, 'no copy row: copies aren\'t automatic');
+    assert.equal(sent.length, 0);
   });
 
   await t.test('a one-tap copy: the user\'s own wallet, the main builder code, never past the trader\'s price plus the limit', async () => {
