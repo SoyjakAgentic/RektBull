@@ -101,7 +101,8 @@ async function tokenPairs(chain, token) {
   if (!slug) throw new Error(`DexScreener does not cover ${chain}`);
   const list = await track('dexscreener', async () => (await axios.get(`https://api.dexscreener.com/token-pairs/v1/${slug}/${token}`, { timeout: 10000 })).data);
   const low = x => String(x || '').toLowerCase();
-  return (Array.isArray(list) ? list : []).filter(p => p.chainId === slug && p.pairAddress).map(p => ({
+  if (!Array.isArray(list)) throw new Error('DexScreener gave no pair list'); // not "no pairs": the caller can't tell
+  return list.filter(p => p.chainId === slug && p.pairAddress).map(p => ({
     dex: p.dexId || null, labels: p.labels || [], pair: low(p.pairAddress), base: low(p.baseToken?.address), quote: low(p.quoteToken?.address),
     liquidity_usd: Number(p.liquidity?.usd) || 0, created_at: p.pairCreatedAt || null,
   })).sort((a, b) => b.liquidity_usd - a.liquidity_usd);

@@ -13,6 +13,7 @@ const env = require('../src/config/env');
 const params = require('../src/trade/dexBudgetParams');
 const tx = require('../src/trade/dexBudgetTx');
 const pools = require('../src/trade/dexBudgetPools');
+const realTokenPairs = require('../src/providers/dexscreener').tokenPairs; // before a test stands in for it
 const { standIn, CONTRACT } = require('./helpers/dexBudgetChain');
 
 const P = params.PARAMS.base;
@@ -125,6 +126,10 @@ test('found at any fee tier or tick spacing from DexScreener\'s pairs, each conf
   at[v3].fails = true;
   const flaky = await pools.listedPools({ chain: 'base', provider, contract: CONTRACT, token: coin, quote: WETH, pairs: pairs.slice(0, 1) });
   assert.match(flaky.unread[0], /pair 0x3131.*RPC timeout/);
+  // More pairs than it reads: the rest are unread, never taken for no pool.
+  const many = Array.from({ length: pools.MAX_PAIRS + 2 }, (_, i) => ({ pair: '0x' + (i + 1).toString(16).padStart(2, '0').repeat(20), base: coin, quote: WETH, liquidity_usd: 100 - i }));
+  const lots = await pools.listedPools({ chain: 'base', provider, contract: CONTRACT, token: coin, quote: WETH, pairs: many });
+  assert.ok(lots.unread.some(u => u === `2 of its pairs past the ${pools.MAX_PAIRS} deepest weren't read`), JSON.stringify(lots.unread));
   // Robinhood Chain lists no PositionManager: a v4 pair there is unread.
   await assert.rejects(pools.v4Route({ chain: 'robinhood', provider, id: idOf(plain), token: coin, quote: WETH }), /no Uniswap v4 PositionManager is listed for this chain/);
 });
@@ -168,4 +173,14 @@ test('where a budget\'s copy buys: a pool at least its depth (the copied wallet\
   chain.pool(coin('d3'), WETH, UNIV2, '0x' + 'a3'.repeat(20), 10n ** 18n);
   chain.poolReadFails = '0x' + 'a3'.repeat(20);
   assert.match((await at(1n, null, coin('d3'))).none, /not every pool of it could be read .*its depth couldn't be read/);
+});
+
+test('DexScreener answering with no pair list is an error, not "no pairs" (the pools finder then counts it unread)', async t => {
+  const axios = require('axios');
+  const get = axios.get;
+  t.after(() => { axios.get = get; });
+  axios.get = async () => ({ data: { schemaVersion: '1.0.0', pairs: null } });
+  await assert.rejects(realTokenPairs('base', '0x' + 'c9'.repeat(20)), /DexScreener gave no pair list/);
+  axios.get = async () => ({ data: [] });
+  assert.deepEqual(await realTokenPairs('base', '0x' + 'c9'.repeat(20)), [], 'an empty list is no pairs');
 });

@@ -596,6 +596,16 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       chain.poolOfFails = false;
       assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       payTo = null;
+      // The user holds the coin, bought in a listed pool that has since thinned: not added to through 0x (its sales would
+      // go through 0x, which sells only what was bought there).
+      const { rows: [poolHeld] } = await db.query(
+        `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, pool, quote)
+         SELECT id, account_id, chain, owner, $1, $2, $3, quote FROM dex_budgets WHERE budget_id = 7 RETURNING id`,
+        [LONELY, JSON.stringify({ venue: 1, fee: 0, tickSpacing: 0, native: false }), V2_POOL]);
+      const zsP = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd5'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsP)).results[0].skipped, /holds this coin bought in a listed pool.*couldn't be sold through 0x/);
+      await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [poolHeld.id]);
+      assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       // Bought through 0x.
       const zs = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd3'.repeat(32), usd: 300, amount_whole: 100 });
       const zr = await budgets.fireCopy(zs);

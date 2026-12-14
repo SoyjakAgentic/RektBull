@@ -614,13 +614,16 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   venues' usual settings, and every pair DexScreener lists for the coin in the quote asset, read onchain (a pool's
   factory and its own fee or tick spacing; a Uniswap v4 pool's key from Uniswap's PositionManager, checked against its
   id), each confirmed by the contract's own `poolOf` and its depth measured as the contract measures it. A pool or a
-  pair that can't be read (an RPC error, a v4 pool the PositionManager doesn't know, DexScreener down) is never taken
-  for no pool: the copy is skipped. The checks service enforces the rule on its own, on its own connection, before it
+  pair that can't be read (an RPC error, a v4 pool the PositionManager doesn't know, DexScreener down or giving no
+  list, pairs past the 12 deepest it lists) is never taken for no pool: the copy is skipped. A pool at an unusual
+  setting that DexScreener doesn't list isn't seen; there the checks service's own depth and price checks still
+  apply. The checks service enforces the rule on its own, on its own connection, before it
   signs a 0x buy. A position bought through 0x sells through 0x, and only such a position does: the checks service signs
-  a 0x sale only of a position opened by a 0x buy it signed (its own record, `check_decisions`; a 0x buy isn't signed
-  unless that record is written). That record is in the database the trade service shares, so it narrows what goes
-  through 0x rather than guarding it: what guards a 0x sale is that its calldata and price are the checks service's
-  own. Its sale isn't refused for a pool opened since (anyone can open one, and that mustn't
+  a 0x sale only of a position whose opening time a 0x buy it signed for that budget and coin falls in (its own record,
+  `check_decisions`; a 0x buy isn't signed unless that record is written). It records what it signed, not what was
+  mined, and it's in the database the trade service shares, so it narrows what goes through 0x rather than guarding it:
+  what guards a 0x sale is that its calldata and price are the checks service's own. A position bought in a listed pool
+  isn't added to through 0x (the trade service skips that copy), so it keeps selling in its pool. Its sale isn't refused for a pool opened since (anyone can open one, and that mustn't
   keep a position from selling); the floor and the price gaps still hold.
 - **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
   five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the

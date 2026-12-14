@@ -117,10 +117,13 @@ async function listedPools({ chain, provider, contract, token, quote, known = []
   if (listing === undefined) listing = await pairsOf(chain, token).catch(err => { unread.push(`DexScreener couldn't list its pairs (${err.message})`); return []; });
   const wrapped = quote === p.wrapped.toLowerCase();
   const factories = new Map(p.venues.map((v, i) => [v.factory.toLowerCase(), i + 1]));
-  const mine = (listing || []).filter(x => {
+  const matching = (listing || []).filter(x => {
     const other = x.base === token ? x.quote : x.quote === token ? x.base : null;
     return other === quote || (wrapped && other === ZERO);
-  }).slice(0, MAX_PAIRS);
+  });
+  // Past MAX_PAIRS (the deepest first, by DexScreener's dollars), the rest aren't read: unread, so 0x isn't used.
+  const mine = matching.slice(0, MAX_PAIRS);
+  if (matching.length > MAX_PAIRS) unread.push(`${matching.length - MAX_PAIRS} of its pairs past the ${MAX_PAIRS} deepest weren't read`);
   await Promise.all(mine.map(async x => {
     try {
       if (/^0x[0-9a-f]{64}$/.test(x.pair)) {

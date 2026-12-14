@@ -282,6 +282,9 @@ for k in solana-checker checker; do
   gcloud kms keys add-iam-policy-binding $k --keyring=rektbull --location=us-central1 \
     --member=serviceAccount:rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com --role=roles/cloudkms.signerVerifier
 done
+# The 0x API key, which the checks service quotes trades through 0x with (cloudbuild.yaml sets it there too).
+gcloud secrets add-iam-policy-binding rektbull-zeroex-api-key \
+  --member=serviceAccount:rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
 # Only the trade service may call it.
 gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 \
   --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com --role=roles/run.invoker
@@ -293,8 +296,9 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 
   names), `SOLANA_BUDGETS_CHECKER` and `DEX_BUDGETS_CHECKER` (the keys' addresses; it refuses to sign if they don't
   match), `CHECKS_CALLER=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com`, the same RPC settings, order program and
   `DEX_BUDGETS` as the trade service, and `JUPITER_API_KEY` if set. For DEX budget trades through 0x, also
-  `ZEROEX_API_KEY` (as a secret; it may be the trade service's key): the checks service asks 0x for each such trade itself
-  and signs only that calldata, so without a key here every 0x trade is refused. `CHECKS_ZEROEX_PRICE_GAP_BPS` (150)
+  `ZEROEX_API_KEY` (cloudbuild.yaml gives it the trade service's secret, `rektbull-zeroex-api-key`, with the binding
+  above): the checks service asks 0x for each such trade itself and signs only that calldata, so without a key here
+  every 0x trade is refused. `CHECKS_ZEROEX_PRICE_GAP_BPS` (150)
   is how far under its own 0x quote a least out may be; set the same value on the trade service, which asks for half of
   it.
 - On `rektbull-trade` (and the API, which shows them on the budget screen): `SOLANA_BUDGETS_CHECKER`,
