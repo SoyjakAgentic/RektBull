@@ -212,3 +212,6 @@ it checks before its own transaction: one being made at that moment (an Aster gr
 authorisation that later turns its pending key on) can be saved after the check, and the deletion goes ahead with it
 on. The fix: take a lock on the account row in the deletion's transaction, run the checks inside it, and have every
 path that makes a grant, permission, key or order take the same lock (or refuse when the account's data was deleted).
+The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
+hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
+and saving a follow's settings, must take the lock too.
