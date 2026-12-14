@@ -232,12 +232,16 @@ async function retire() {
     `UPDATE hl_agent_keys k SET status = 'ended', ended_at = now() FROM hl_auto_grants g
      WHERE k.status = 'granted' AND g.id = k.grant_id AND (g.status <> 'active' OR g.valid_until <= now())`);
   await db.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
-  // Each storage in its own batch: one whose service is down never holds up the other's.
+  // Each storage in its own batch: one whose service is down never holds up the other's. Keys made (with an address)
+  // first, and one refused last time after those not tried yet: an id never made, refused while the signing service's
+  // day is full, never holds up the shredding of a key that was made.
+  const order = 'ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at';
   const { rows } = await db.query(
-    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ORDER BY ended_at LIMIT 20)
+    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ${order} LIMIT 20)
      UNION ALL
-     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ORDER BY ended_at LIMIT 20)`,
+     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ${order} LIMIT 20)`,
     [Boolean(ring())]);
+  const tried = row => db.query('UPDATE hl_agent_keys SET retire_tried_at = now() WHERE id = $1', [row.id]).catch(() => {});
   for (const row of rows) {
     if (row.storage === 'envelope') {
       try {
@@ -247,6 +251,7 @@ async function retire() {
         logger.info('hyperliquid agent key shredded', { key: row.id, status: row.status });
       } catch (err) {
         logger.error('hyperliquid agent key not shredded yet: it will be tried again', { key: row.id, error: err.message });
+        await tried(row);
       }
       continue;
     }
@@ -262,6 +267,7 @@ async function retire() {
       logger.info('hyperliquid agent key disabled', { key: row.id, status: row.status });
     } catch (err) {
       logger.error('hyperliquid agent key not disabled yet: it will be tried again', { key: row.id, error: err.message });
+      await tried(row);
     }
   }
 }

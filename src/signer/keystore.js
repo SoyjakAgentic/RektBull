@@ -176,9 +176,11 @@ async function shred(req) {
   const owned = async c => {
     const { rows: [r] } = await update(c);
     if (r) return r;
-    const { rows: [other] } = await c.query('SELECT 1 FROM signer.agent_keys WHERE key_id = $1', [keyId]);
-    if (other) no('That key id belongs to another account.', 409, 'wrong_agent');
-    return null;
+    const { rows: [other] } = await c.query('SELECT account_id, venue FROM signer.agent_keys WHERE key_id = $1', [keyId]);
+    if (!other) return null;
+    // This account's own key, made between the update and this read (a make on its way): shredded now.
+    if (other.account_id === accountId && other.venue === venue) return (await update(c)).rows[0];
+    no('That key id belongs to another account.', 409, 'wrong_agent');
   };
   // A key made: shredded at once. An id not made yet: an empty row, so a make still on its way finds it shredded; it
   // takes room, so it counts against the day's limit like a make (under the same lock), which bounds what any caller
