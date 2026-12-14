@@ -51,7 +51,11 @@ function stage(t, { orders = true, volumes = false, curve = true, table = false 
   // RektBull's own lookup table (docs/SOLANA_ORDERS.md): the program's delegate, the fee wallet, wrapped SOL, the token programs.
   if (table) {
     st.tableReady = op.delegateOf(PROGRAM).then(delegate => {
-      TABLES[OWN_TABLE] = { owner: 'AddressLookupTab1e1111111111111111111111111', data: [Buffer.concat([Buffer.alloc(56), ...[delegate, FEE_WALLET, op.WSOL, op.P.token, op.P.token2022].map(a => Buffer.from(enc.encode(k.address(a))))]).toString('base64'), 'base64'] };
+      // The user's account for the coin comes after the two that must stay readable: its index must not shift.
+      return op.ataOf(USER, op.P.token2022, PUMP).then(ata => {
+        st.table = [delegate, FEE_WALLET, ata, op.WSOL, op.P.token, op.P.token2022];
+        TABLES[OWN_TABLE] = { owner: 'AddressLookupTab1e1111111111111111111111111', data: [Buffer.concat([Buffer.alloc(56), ...st.table.map(a => Buffer.from(enc.encode(k.address(a))))]).toString('base64'), 'base64'] };
+      });
     });
     t.after(() => { delete TABLES[OWN_TABLE]; });
   }
@@ -150,6 +154,11 @@ test('with RektBull\'s lookup table: the delegate and the fee wallet stay readab
   const delegate = await op.delegateOf(PROGRAM);
   assert.ok(m.staticAccounts.includes(delegate), 'the approval\'s delegate is a static key');
   assert.ok(m.staticAccounts.includes(FEE_WALLET), 'the fee\'s recipient is a static key');
+  // What the chain loads from RektBull's table, by index: the user's account for the coin, at its own index (not shifted).
+  const own = (m.addressTableLookups || []).find(l => l.lookupTableAddress === OWN_TABLE);
+  assert.ok(own, 'the table still carries the user\'s account for the coin');
+  const loaded = [...own.writableIndexes, ...own.readonlyIndexes].map(i => st.table[i]);
+  assert.deepEqual(loaded, [st.table[2]], 'the chain loads exactly that account, at its index');
   // The guard, with the pins the page would get, passes it (it refuses what it can't read).
   const { createGuard } = require('../public/guard');
   const pins = JSON.parse(JSON.stringify(require('../src/pages/guardPins').build(env)));

@@ -223,8 +223,10 @@ function compose({ wallet, b, fee, units, microLamports, extra = [], tables: own
   // Jupiter's lookup tables, and with exits, RektBull's own (the order program's fixed accounts: read from the chain).
   // Never through a table: what the browser's signing guard must read (public/guard.js): the fee's recipient, and with
   // exits the order program's delegate. A table entry is only an index to the guard, which refuses what it can't read.
+  // Each is masked in place by the table's own address (never an account of the transaction), so every other entry keeps
+  // its index: the chain reads the index, not the address.
   const keep = new Set([fee?.wallet, ...shown].filter(Boolean));
-  const tables = Object.fromEntries(Object.entries({ ...(b.addressesByLookupTableAddress || {}), ...ownTables }).map(([t, list]) => [k.address(t), list.filter(x => !keep.has(x)).map(x => k.address(x))]));
+  const tables = Object.fromEntries(Object.entries({ ...(b.addressesByLookupTableAddress || {}), ...ownTables }).map(([t, list]) => [k.address(t), list.map(x => k.address(keep.has(x) ? t : x))]));
   const msg = k.pipe(
     k.createTransactionMessage({ version: 0 }),
     m => k.setTransactionMessageFeePayer(k.address(wallet), m),
