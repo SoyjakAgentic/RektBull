@@ -623,7 +623,9 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   `check_decisions`; a 0x buy isn't signed unless that record is written). It records what it signed, not what was
   mined, and it's in the database the trade service shares, so it narrows what goes through 0x rather than guarding it:
   what guards a 0x sale is that its calldata and price are the checks service's own. A position bought in a listed pool
-  isn't added to through 0x (the trade service skips that copy), so it keeps selling in its pool. Its sale isn't refused for a pool opened since (anyone can open one, and that mustn't
+  isn't added to through 0x (the trade service skips that copy), so it keeps selling in its pool; and one bought through
+  0x isn't added to in a pool opened since (a buy sets the route the whole holding sells by, and that pool's depth was
+  checked for the buy, not the holding), so it keeps selling through 0x. Its sale isn't refused for a pool opened since (anyone can open one, and that mustn't
   keep a position from selling); the floor and the price gaps still hold.
 - **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
   five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the

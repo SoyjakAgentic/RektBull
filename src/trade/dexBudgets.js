@@ -439,11 +439,15 @@ async function buyInto(b, m, contract, exec) {
   // The contract's own price, simulated with the checks service's signature for a least out no trade can meet; then
   // the checks service checks the coin and prices the trade itself, and signs this exact buy at its least out.
   const route = routeOnly(m.route);
-  // A position bought in a listed pool isn't added to through 0x (its pools now thinner than this budget's depth): its
-  // sales would then go through 0x, which sells only what was bought there (the checks service), so none could be made.
-  if (zx.isZeroEx(route)) {
+  // A position is added to only the way it was bought, since a buy sets the route its whole holding is sold by. One
+  // bought in a listed pool isn't added to through 0x (its pools now thinner than this budget's depth): its sales would
+  // then go through 0x, which sells only what was bought there (the checks service), so none could be made. One bought
+  // through 0x isn't added to in a pool opened since: that pool's depth was checked for this buy, not for selling the
+  // whole holding, and a buy that failed would still have moved the holding's route off 0x.
+  {
     const { rows: [open] } = await db.query(`SELECT route FROM dex_budget_positions WHERE chain = $1 AND owner = $2 AND token = $3 AND state = 'open'`, [chain, b.owner, m.token]);
-    if (open && !zx.isZeroEx(open.route)) return { budget: b.id, skipped: 'the user holds this coin bought in a listed pool, now thinner than the budget\'s depth: more through 0x couldn\'t be sold through 0x' };
+    if (open && zx.isZeroEx(route) && !zx.isZeroEx(open.route)) return { budget: b.id, skipped: 'the user holds this coin bought in a listed pool, now thinner than the budget\'s depth: more through 0x couldn\'t be sold through 0x' };
+    if (open && !zx.isZeroEx(route) && zx.isZeroEx(open.route)) return { budget: b.id, skipped: 'the user holds this coin bought through 0x: it\'s added to only through 0x, so the whole holding is sold the way it was bought' };
   }
   // Through 0x the checks service asks 0x for the trade itself (the amount less the fee, the coins to the user's hold)
   // and returns the calldata it signed: the simulation uses that one, and the buy the one signed with its least out

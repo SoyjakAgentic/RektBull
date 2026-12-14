@@ -605,6 +605,23 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const zsP = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd5'.repeat(32), usd: 300, amount_whole: 100 });
       assert.match((await budgets.fireCopy(zsP)).results[0].skipped, /holds this coin bought in a listed pool.*couldn't be sold through 0x/);
       await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [poolHeld.id]);
+      // And the reverse: the user holds a coin bought through 0x, and a pool of it deep enough has opened since: not added
+      // to in that pool (its depth was checked for this buy, not for selling the whole holding, which stays on 0x).
+      const OPENED = '0x' + 'c3'.repeat(20);
+      const OPENED_POOL = '0x' + 'a7'.repeat(20);
+      chain.hold(OPENED, ethers.ZeroAddress, 0n);
+      chain.pool(OPENED, WETH, UNIV2, OPENED_POOL);
+      chain.hold(WETH, OPENED_POOL, 50n * E18);
+      chain.buyRate.set(OPENED, 1000n);
+      const { rows: [zxHeld] } = await db.query(
+        `INSERT INTO dex_budget_positions (budget_id, account_id, chain, owner, token, route, pool, quote)
+         SELECT id, account_id, chain, owner, $1, $2, NULL, quote FROM dex_budgets WHERE budget_id = 7 RETURNING id`,
+        [OPENED, JSON.stringify(zxm.ROUTE)]);
+      const zsO = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: OPENED, tx: '0x' + 'd6'.repeat(32), usd: 300, amount_whole: 100 });
+      assert.match((await budgets.fireCopy(zsO)).results[0].skipped, /holds this coin bought through 0x: it's added to only through 0x/);
+      const { rows: [kept] } = await db.query('SELECT route, pool FROM dex_budget_positions WHERE id = $1', [zxHeld.id]);
+      assert.deepEqual([kept.route.venue, kept.pool], [255, null], 'its route still 0x');
+      await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [zxHeld.id]);
       assert.equal(chain.sent.length, sentBefore0x, 'nothing sent');
       // Bought through 0x.
       const zs = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: LONELY, tx: '0x' + 'd3'.repeat(32), usd: 300, amount_whole: 100 });
