@@ -735,20 +735,18 @@ async function notifyCancelled() {
     `UPDATE hl_auto_intents SET cancel_notified_at = now()
      WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL AND finished_at <= now() - interval '1 hour'`);
   // One at a time, each marked just before its message: a run that stops loses at most the one it was sending (which
-  // may have reached Telegram), never the rest. One Telegram didn't take is unmarked, for the next run (within the hour).
-  const failed = [];
+  // may have reached Telegram), never the rest. One Telegram didn't take is unmarked, for the next run (within the hour),
+  // and goes behind every one not yet tried, so a chat Telegram keeps refusing never holds up anyone else's.
+  const start = new Date();
   for (let n = 0; n < 20; n++) {
     const { rows: [row] } = await db.query(
       `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id = (
          SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
-           AND NOT (id = ANY($1::uuid[]))
-         ORDER BY finished_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [failed]);
+           AND (cancel_notify_failed_at IS NULL OR cancel_notify_failed_at < $1)
+         ORDER BY cancel_notify_failed_at NULLS FIRST, finished_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [start]);
     if (!row) return;
     const sent = await require('../telegram/perps').notify(row).catch(err => { logger.warn('telegram cancellation not sent', { intent: row.id, error: err.message }); return false; });
-    if (!sent) {
-      failed.push(row.id);
-      await db.query('UPDATE hl_auto_intents SET cancel_notified_at = NULL WHERE id = $1', [row.id]);
-    }
+    if (!sent) await db.query('UPDATE hl_auto_intents SET cancel_notified_at = NULL, cancel_notify_failed_at = clock_timestamp() WHERE id = $1', [row.id]);
   }
 }
 
