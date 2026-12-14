@@ -301,6 +301,7 @@
 
   /** One click: the checked trade straight to the wallet, on a preview under 30 seconds old. */
   let trading = false; // one trade at a time, from the main button or a preset
+  let latestTrade = null; // the trade whose settlement the message shows (pollUntilDone)
   async function go() {
     const clickAt = performance.now();
     if (!tokenOk()) return say('trade-msg', 'Paste the token\'s address first.', 'bad');
@@ -318,6 +319,7 @@
     // Checked and set with no wait in between, so two clicks (the button, a preset) can't both send.
     if (trading) return say('trade-msg', 'A trade is already on its way to your wallet: finish or reject it there first.', 'bad');
     trading = true;
+    latestTrade = null; // a newer trade: an older one's settlement no longer writes over the message
     $('go').disabled = true;
     let t = null, txHash = null;
     const run = { steps: null, sent: [], stopped: null }; // this trade's own record of what it sent (sendCalls)
@@ -336,6 +338,7 @@
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
       await loadHistory();
+      latestTrade = t.id;
       pollUntilDone(t.id, note);
     } catch (err) {
       if (t && !txHash) await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {}); // not sent: nothing is left waiting
@@ -463,6 +466,7 @@
     for (let i = 0; i < 60; i++) {
       const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
       if (p && ['confirmed', 'failed', 'unverified'].includes(p.status)) {
+        if (id !== latestTrade) return loadHistory(); // a newer trade owns the message; history shows this one
         const msg = p.status === 'confirmed' ? 'Trade confirmed onchain.' : p.status === 'unverified' ? `Sent, but not verified: ${p.error}` : `Trade failed: ${p.error}`;
         say('trade-msg', note ? `${msg} ${note}` : msg, p.status === 'failed' ? 'bad' : p.status === 'confirmed' && !note ? 'ok' : 'warn');
         return loadHistory();

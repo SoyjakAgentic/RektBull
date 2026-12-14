@@ -130,7 +130,10 @@ takeover of the API can't replace the guard.
 **Part A, the guard, built:** `public/guard.js` at the two signing choke points in `public/common.js` (`RB.request`,
 `RB.solSend`), its pins from `src/pages/guardPins.js`, docs/SIGNING_GUARD.md, `test/signingGuard.test.js`. What it
 can't check is listed in docs/SIGNING_GUARD.md; the next step there is a signing-service attestation of each
-Hyperliquid automatic key. **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
+Hyperliquid automatic key. Follow-up on the Trade desk: a one-by-one run that stops after the trade (a Virtuals or
+four.meme sale whose conversion out of VIRTUAL or BNB didn't go out) is submitted and the page says what was left (each
+approval, the unsent conversion), but the proposal keeps only the first hash of each step; keep that record on the
+proposal, shown in history, with a "finish the conversion" action that swaps only that leg. **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
 from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
 its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
