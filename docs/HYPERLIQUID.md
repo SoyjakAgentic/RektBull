@@ -416,7 +416,7 @@ positions, within the user's automatic-trading limits. Code:
   check above, and its result comes back to the chat. So does a cancellation, however it happens (the user's stop
   or a new approval, a grant ending, RektBull's pause, the owner's `shred` or `reshred`): a job of the trade service's
   own (`hl_telegram_cancelled`, beside the trade pass, so a slow Telegram never holds up orders) tells the chat once
-  (`cancel_notified_at`, migration 089), within the hour. Results and cancellations go only to a chat still linked to
+  (`cancel_notified_at`, migration 089), within the hour; one Telegram doesn't take is tried again on the next run. Results and cancellations go only to a chat still linked to
   the account.
 - **The fee.** The user decided the trade, so it carries their own 0.025%, not
   the rates on trades RektBull decides.

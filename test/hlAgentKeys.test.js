@@ -152,6 +152,17 @@ test('the trade pass never tells Telegram of cancellations: its own job does, on
   await auto.notifyCancelled();
   assert.equal(said.length, 1, 'each told once; the old one and the unlinked chat never');
   assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 0);
+  // Telegram refusing a message: it's unmarked and tried again next run, and the run goes on to the next one.
+  await cancelled('4242', 2);
+  await cancelled('4242', 1);
+  let refuse = true;
+  bot.send = async (chat, text) => { if (refuse) { refuse = false; throw new Error('telegram down'); } said.push({ chat, text }); return {}; };
+  await auto.notifyCancelled();
+  assert.equal(said.length, 2, 'the next one still sent');
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 1, 'the refused one waits');
+  await auto.notifyCancelled();
+  assert.equal(said.length, 3, 'sent on the next run');
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 0);
   // The job is run on its own, beside the trade pass.
   assert.equal(require('../src/admin/jobs').JOBS.hl_telegram_cancelled.role, 'trade');
   assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'src', 'server.js'), 'utf8'), /jobs\.run\('hl_telegram_cancelled', \(\) => require\('\.\/hyperliquid\/auto'\)\.notifyCancelled\(\)\)/);

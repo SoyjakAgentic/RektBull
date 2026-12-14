@@ -728,16 +728,28 @@ async function reconcile() {
  * goes unanswered while the position stays open. A job of its own (`hl_telegram_cancelled`, src/server.js), never
  * inside the trade pass: a slow Telegram never holds up orders or protection. Only cancellations of the last hour are
  * told; older ones are marked without a message, and telegram/perps.js sends only to a chat still linked to the account.
+ * A message Telegram doesn't take is tried again next run (a timed-out one may then arrive twice).
  */
 async function notifyCancelled() {
   await db.query(
     `UPDATE hl_auto_intents SET cancel_notified_at = now()
      WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL AND finished_at <= now() - interval '1 hour'`);
-  const { rows } = await db.query(
-    `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id IN (
-       SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
-       ORDER BY finished_at LIMIT 20 FOR UPDATE SKIP LOCKED) RETURNING *`);
-  for (const row of rows) await require('../telegram/perps').notify(row).catch(err => logger.warn('telegram cancellation not sent', { intent: row.id, error: err.message }));
+  // One at a time, each marked just before its message: a run that stops loses at most the one it was sending (which
+  // may have reached Telegram), never the rest. One Telegram didn't take is unmarked, for the next run (within the hour).
+  const failed = [];
+  for (let n = 0; n < 20; n++) {
+    const { rows: [row] } = await db.query(
+      `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id = (
+         SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
+           AND NOT (id = ANY($1::uuid[]))
+         ORDER BY finished_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [failed]);
+    if (!row) return;
+    const sent = await require('../telegram/perps').notify(row).catch(err => { logger.warn('telegram cancellation not sent', { intent: row.id, error: err.message }); return false; });
+    if (!sent) {
+      failed.push(row.id);
+      await db.query('UPDATE hl_auto_intents SET cancel_notified_at = NULL WHERE id = $1', [row.id]);
+    }
+  }
 }
 
 /** An order asked for from Telegram: its result goes back to that chat (telegram/perps.js). */
