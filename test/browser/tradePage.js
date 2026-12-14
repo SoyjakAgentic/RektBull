@@ -69,7 +69,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
         if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler || (window.__flipAt && window.__n >= window.__flipAt) ? '77'.repeat(20) : '5e'.repeat(19) + '01');
         if (method === 'eth_sendTransaction') { window.__n = (window.__n || 0) + 1; return window.__sent(params[0]); }
-        if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
+        if (method === 'eth_getTransactionReceipt') return { status: window.__failHash === params[0] ? '0x0' : '0x1' };
         throw new Error('stand-in wallet: ' + method);
       },
     };
@@ -225,16 +225,26 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.fill('#amount', '21');
     await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
     await page.click('#go');
-    await page.locator('#trade-msg', { hasText: /last step \(the swap out of VIRTUAL\) wasn't sent/ }).waitFor();
+    await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent/ }).waitFor();
+    assert.match(await page.textContent('#trade-msg'), /An approval sent after the trade \(0x0000…0011\) is still active/, 'the approval left behind is named');
     assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
     assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
     assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
     await page.evaluate(() => { window.__flipAt = 0; });
+    // A step sent after the trade that fails onchain is reported as sent, with its hash: not as unsent.
+    await page.evaluate(n => { window.__failHash = '0x' + String(n + 3).padStart(64, '0'); }, sent.length);
+    await page.fill('#amount', '22');
+    await page.locator('#plan', { hasText: 'Buy $22.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /next step, an approval \(0x0000…0014\), was sent, but a step of this trade failed onchain/ }).waitFor();
+    assert.equal(sent.length, 14, 'the approval, the trade and the next approval; nothing after the failed one');
+    assert.equal(submitted.tx_hash, '0x' + String(13).padStart(64, '0'));
+    await page.evaluate(() => { window.__failHash = null; });
     await page.unroute('**/v1/trading/trades');
     await page.unroute('**/v1/trading/proposals/*/submitted');
     console.log('✔ a step after the trade\'s own that stops doesn\'t drop the trade: it\'s submitted, and the page says what wasn\'t sent');
 
-    sent.splice(2, 9); // the rest of this test counts from the first trade
+    sent.splice(2, 12); // the rest of this test counts from the first trade
 
     await page.fill('#l-day', '25000');
     assert.equal(await page.isVisible('#confirm-wrap'), true, 'above the defaults asks for confirmation');

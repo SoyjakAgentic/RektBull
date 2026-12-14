@@ -316,6 +316,7 @@
     }
     $('go').disabled = true;
     let t = null, txHash = null;
+    sentList = []; stopped = null;
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
@@ -327,7 +328,7 @@
         txHash = await sendCalls(t.calls, t.fees);
       }
       await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && sentSteps ? { step_hashes: sentSteps } : {}) });
-      if (unsentStep) say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain. Its last step (${stepName(unsentStep.step)}) wasn't sent: ${unsentStep.message}. What it would have swapped is still in your wallet.`, 'warn');
+      if (stopped) say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain. ${stoppedNote(stopped)}`, 'warn');
       else say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.`, 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
       await loadHistory();
@@ -335,8 +336,8 @@
     } catch (err) {
       if (t && !txHash) await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {}); // not sent: nothing is left waiting
       // Steps sent before the trade's own one (an approval) stay sent: say so, so the user knows to look in the wallet.
-      const before = t && !txHash && sentSteps ? Object.keys(sentSteps) : [];
-      if (before.length) err.message += ` Already sent before it stopped: ${before.map(stepName).join(', ')} (see your wallet; an approval can be cleared on the Safety page).`;
+      const before = t && !txHash ? sentList : [];
+      if (before.length) err.message += ` Already sent before it stopped: ${before.map(x => `${stepName(x.step)} (${short(x.hash)})`).join(', ')}. See your wallet; an approval can be cleared on the Safety page.`;
       if (['preview_stale', 'price_moved'].includes(err.data?.error)) { await previewNow(); say('trade-msg', err.message, 'bad'); }
       else if (err.data?.needs_acknowledgement) showRisks(err.data);
       else say('trade-msg', err.message, 'bad');
@@ -372,7 +373,7 @@
    */
   let sentSteps = null; // each step's transaction, when sent one by one: where the trade service looks for the fee
   async function sendCalls(bundle, fees = null) {
-    sentSteps = null; unsentStep = null;
+    sentSteps = null; stopped = null; sentList = [];
     const calls = bundle.calls.map(c => ({ to: c.to, data: c.data, value: c.value }));
     const fee = fees?.max_fee_per_gas ? { maxFeePerGas: fees.max_fee_per_gas, maxPriorityFeePerGas: fees.max_priority_fee_per_gas } : null;
     if (!fee) try {
@@ -395,23 +396,34 @@
     let last = null, confirm = null;
     sentSteps = {};
     for (const [i, c] of bundle.calls.entries()) {
+      let hash = null;
       try {
-        last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
-        if (c.step && !sentSteps[c.step]) sentSteps[c.step] = last;
-        if (c.step === (bundle.confirm_step || 'swap')) confirm = last;
-        if (i < bundle.calls.length - 1) await waitFor(last);
+        hash = last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
+        sentList.push({ step: c.step, hash, after: !!confirm });
+        if (c.step && !sentSteps[c.step]) sentSteps[c.step] = hash;
+        if (c.step === (bundle.confirm_step || 'swap')) confirm = hash;
+        if (i < bundle.calls.length - 1) await waitFor(hash);
       } catch (err) {
-        // After the trade's own step (a curve sale before its conversion out of VIRTUAL), a later step that stops is
-        // no reason to drop the trade: it's recorded as sent, and the page says what wasn't (the tokens stay in the wallet).
+        // After the trade's own step (a curve sale before its conversion out of VIRTUAL), a step that stops is no
+        // reason to drop the trade: it's recorded as sent, and the page says what happened to each step after it.
         if (!confirm) throw err;
-        unsentStep = { step: c.step, message: err.message };
+        stopped = { step: c.step, hash, message: err.message, isTrade: hash === confirm };
         break;
       }
     }
     return confirm || last;
   }
   const stepName = s => ({ approve: 'an approval', swap: 'the trade', to_virtual: 'the swap into VIRTUAL', from_virtual: 'the swap out of VIRTUAL', to_bnb: 'the swap into BNB', from_bnb: 'the swap out of BNB', fee: 'the fee' })[s] || s || 'a step';
-  let unsentStep = null; // the step a run stopped at after the trade's own step was sent (sendCalls)
+  let stopped = null; // where a run stopped after the trade's own step was sent: { step, hash (if it was sent), message }
+  let sentList = []; // every transaction a one-by-one run sent, in order: { step, hash, after (the trade's own step) }
+  /** What the user needs to know when a run stopped after the trade's own step: sent or not, and what's left behind. */
+  function stoppedNote(x) {
+    const what = x.hash
+      ? `${x.isTrade ? 'It' : `Its next step, ${stepName(x.step)} (${short(x.hash)}),`} was sent, but ${x.message}: check it in your wallet.`
+      : `Its next step, ${stepName(x.step)}, wasn't sent: ${x.message}. What it would have swapped is still in your wallet.`;
+    const approvals = sentList.filter(s => s.after && s.step === 'approve');
+    return what + (approvals.length ? ` An approval sent after the trade (${approvals.map(s => short(s.hash)).join(', ')}) is still active: clear it on the Safety page if you won't finish the swap.` : '');
+  }
 
   /**
    * The Solana transaction, signed and sent by the wallet (Wallet Standard). Returns its signature. With exits on a
