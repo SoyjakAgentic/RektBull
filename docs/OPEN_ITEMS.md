@@ -203,3 +203,12 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
+
+## 10. Deleting data while a permission is being made
+
+Found in CodeRabbit's review of PR #185. Deleting an account's data (`deleteMine` in `src/privacy/myData.js`) is refused
+while a trade or yield permission, an open order, a Hyperliquid or Aster grant or a Polymarket Session Key is on, but
+it checks before its own transaction: one being made at that moment (an Aster grant request already sent, a Polymarket
+authorisation that later turns its pending key on) can be saved after the check, and the deletion goes ahead with it
+on. The fix: take a lock on the account row in the deletion's transaction, run the checks inside it, and have every
+path that makes a grant, permission, key or order take the same lock (or refuse when the account's data was deleted).
