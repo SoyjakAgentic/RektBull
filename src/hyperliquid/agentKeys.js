@@ -138,9 +138,14 @@ async function claimable(account, address, { marginMs = 60000 } = {}) {
  * The grant's key: this account's ready key with this address, marked as the grant's (inside the grant's transaction).
  * Refused for any other: another account's, one already approved, one past its 24 hours.
  */
+/**
+ * Waits while the owner's `reshred` runs (and it waits for claims under way), in the grant's transaction: taken first,
+ * before the grant touches any row `reshred` may update, so the two never wait on each other.
+ */
+const restoreGate = c => c.query('SELECT pg_advisory_xact_lock_shared($1)', [RESTORE_LOCK_ID]);
+
 async function claim(c, account, address, grantId) {
-  // Waits while the owner's `reshred` runs (and it waits for claims under way): a key it ended is then refused here.
-  await c.query('SELECT pg_advisory_xact_lock_shared($1)', [RESTORE_LOCK_ID]);
+  await restoreGate(c); // held already when the grant took it first; a key `reshred` ended is refused below
   const { rows: [k] } = await c.query(
     `UPDATE hl_agent_keys SET status = 'granted', grant_id = $3, granted_at = now()
      WHERE account_id = $1 AND address = $2 AND status = 'ready' AND created_at > now() - make_interval(secs => $4) RETURNING *`,
@@ -317,7 +322,7 @@ async function signerAt(keyVersion, expected) {
 }
 
 module.exports = {
-  RESTORE_LOCK_ID,
+  RESTORE_LOCK_ID, restoreGate,
   KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring, storage, whyNoKeys,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

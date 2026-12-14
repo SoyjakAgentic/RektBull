@@ -254,6 +254,7 @@ async function grant(account, body, { before, place = null } = {}) {
   try {
     await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
     g = await db.tx(async c => {
+      await keys.restoreGate(c); // before any row the owner's `reshred` may update (agentKeys.js)
       await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
       await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
       await c.query(

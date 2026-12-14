@@ -245,7 +245,7 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   const older = await agentKeyFor(await account(s.db));
   const olderKey = (await keyRow(s, older)).key_id;
   await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [olderKey]);
-  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '2 days', status = 'granted' WHERE key_id = $1`, [olderKey]);
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '2 days', ready_at = now() - interval '2 days', status = 'granted' WHERE key_id = $1`, [olderKey]);
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_mismatch'));
   assert.equal((await keyRow(s, live)).status, 'ready', 'offered, not yet approved');
   const r = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });

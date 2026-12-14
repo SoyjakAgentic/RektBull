@@ -89,12 +89,13 @@ test.after(() => DB && require('../src/config/db').getPool().end());
 test('an approval waits while the owner\'s reshred holds its lock, and a key it ended isn\'t granted or charged', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const keyFee = require('../src/hyperliquid/keyFee');
-  const a = await account(s.db);
+  // A renewal: the account's grant on key A (lost in the restore), and a new key B being approved.
+  const { a, g } = await granted(s);
   const agent = await agentKeyFor(a);
   s.listed.set(a.wallet, [agent]);
   s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
   const before = await keyFee.credits(a.id);
-  // `reshred` takes the lock while the approval is at Hyperliquid, and ends the key (the restore lost it).
+  // `reshred` takes the lock while the approval is at Hyperliquid.
   const { Client } = require('pg');
   const owner = new Client({ connectionString: DB });
   await owner.connect();
@@ -104,11 +105,14 @@ test('an approval waits while the owner\'s reshred holds its lock, and a key it 
   let settled = false;
   granting.then(() => { settled = true; }, () => { settled = true; });
   await new Promise(done => setTimeout(done, 300));
-  assert.equal(settled, false, 'the claim waits for the lock');
+  assert.equal(settled, false, 'the approval waits for the lock');
+  // Meanwhile `reshred` ends both keys and A's grant: the waiting approval holds no row it needs (no deadlock).
+  await owner.query(`SET statement_timeout = '3s'`);
+  await owner.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1 AND status = 'active'`, [g.id]);
   await owner.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE address = $1`, [agent]);
   await owner.query('SELECT pg_advisory_unlock($1)', [agentKeys.RESTORE_LOCK_ID]);
   await assert.rejects(granting, err => err.code === 'wrong_agent');
-  assert.equal((await s.db.query('SELECT count(*)::int AS n FROM hl_auto_grants')).rows[0].n, 0);
+  assert.deepEqual((await s.db.query('SELECT status FROM hl_auto_grants')).rows.map(r => r.status), ['revoked'], 'no new grant');
   assert.deepEqual(await keyFee.credits(a.id), before, 'the fee given back');
   // The script's lock is the same number.
   assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'scripts', 'hl-agent-keys.js'), 'utf8'), new RegExp(`RESTORE_LOCK_ID = ${agentKeys.RESTORE_LOCK_ID};`));

@@ -117,7 +117,7 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
     if (yes) await trade.query('SELECT pg_advisory_lock($1)', [RESTORE_LOCK_ID]);
     const { rows: ended } = await trade.query(`SELECT key_id FROM hl_agent_keys WHERE storage = 'envelope' AND status IN ('ended', 'unused', 'failed')`);
     // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
-    const { rows: made } = await trade.query(`SELECT key_id, account_id, status, created_at FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
+    const { rows: made } = await trade.query(`SELECT key_id, account_id, status, COALESCE(ready_at, created_at) AS made_at FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
     const ids = ended.map(r => r.key_id);
     const { rows: back } = await c.query('SELECT key_id, account_id, address FROM signer.agent_keys WHERE key_id = ANY($1) AND shredded_at IS NULL ORDER BY key_id', [ids]);
     const { rows: held } = await c.query('SELECT key_id FROM signer.agent_keys WHERE key_id = ANY($1)', [made.map(r => r.key_id)]);
@@ -133,10 +133,11 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
     try {
       await c.query(`UPDATE signer.agent_keys SET sealed = NULL, shredded_at = now(), shred_reason = 'the owner, after a restore' WHERE key_id = ANY($1) AND shredded_at IS NULL`, [back.map(k => k.key_id)]);
       for (const k of lost) {
-        // Dated when it was asked for, not now: it counts against the signing service's day only if it was made in it,
-        // so a restore neither hands back the day's allowance nor fills it with older keys.
+        // Dated when the trade service recorded it made (ready_at, just after the signing service made it), not now: it
+        // counts against the signing service's day only if it was made in it (a moment longer, never shorter), so a
+        // restore neither hands back the day's allowance nor fills it with older keys.
         await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, created_at, shredded_at, shred_reason) VALUES ($1, 'hyperliquid', $2, LEAST($3::timestamptz, now()), now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`,
-          [k.key_id, String(k.account_id), k.created_at]);
+          [k.key_id, String(k.account_id), k.made_at]);
       }
       await c.query('COMMIT');
     } catch (err) {
