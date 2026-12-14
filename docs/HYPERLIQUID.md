@@ -347,10 +347,12 @@ trade only an account still approving it on Hyperliquid, until that approval exp
 withdraw or transfer. Stopping automatic trading on the Perps page also replaces RektBull's agent on Hyperliquid with
 one nobody holds, once the user signs the replacement (`POST /v1/hyperliquid/auto/revoke`); until they do, the page says
 the agent is still approved there. **Restoring the signing service's database** (a backup or a point in time) can bring
-back keys shredded since the point it restores to, and the trade service doesn't ask again for a key it has recorded
-ended. So after any restore, before the signing service serves again, the owner shreds them again:
+back keys shredded since the point it restores to, and lose keys made since, and the trade service doesn't ask again for
+a key it has recorded ended. So after any restore, before the signing service serves again, the owner runs
 `node scripts/hl-agent-keys.js reshred --yes`, with their own connections to both databases (`DATABASE_URL` and
-`SIGNER_DATABASE_URL`), which shreds every sealed key the trade service's ledger has ended.
+`SIGNER_DATABASE_URL`): it shreds again every sealed key the trade service's ledger has ended (the owner's own stops
+included, which `shred` records there too), and marks every key the ledger shows made but the restore lost as shredded,
+so its id is never made again and its grant ends on its next signature (the account approves a new key).
 
 **The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
 automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's
@@ -377,7 +379,8 @@ approved it: never withdraw or transfer. To stop all automatic signing at once,
 remove the signing service's role on the wrap key (sealed keys) and on the
 `hl-agents` ring (HSM keys), or disable the wrap key's versions. To stop one
 account, shred its sealed key (`node scripts/hl-agent-keys.js shred 0xAGENT --yes`,
-with the owner's own connection to the signing service's database) or disable its
+with the owner's own connections to both databases: it records the stop in the trade
+service's ledger, revoking the grant, before it shreds the key) or disable its
 HSM key version in KMS: its next order fails, nothing is sent, and the grant ends
 (the order is failed with that reason).
 

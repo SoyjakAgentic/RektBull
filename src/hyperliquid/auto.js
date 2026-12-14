@@ -1246,8 +1246,13 @@ async function tick() {
   try {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!lock.ok) return;
+    let retiring = null;
     try {
       await db.query(`UPDATE hl_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
+      // The keys of grants that ended, and of keys left unapproved, are ended first thing, alongside the work below
+      // rather than before it: a slow signing service or KMS never holds up protection, and a stalled pass never holds
+      // up a key's end. Awaited before the pass ends; one that fails is tried next pass.
+      retiring = keys.retire().catch(err => logger.error('hyperliquid agent keys not retired yet', { error: err.message }));
       // An order that was being sent when a service stopped: its outcome is unknown, so it isn't sent again; it counts
       // at its full amount until Hyperliquid says what filled.
       await db.query(`UPDATE hl_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Hyperliquid. Check your positions on the Perps page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
@@ -1262,10 +1267,9 @@ async function tick() {
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
       for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
-      // Keys are ended and made after protection and queued orders, so a slow signing service or KMS never holds those
-      // up (an ended grant's key signs nothing meanwhile: signing needs the grant live), and each is tried next pass.
-      await keys.retire().catch(err => logger.error('hyperliquid agent keys not retired yet', { error: err.message })); // the keys of grants that ended, and of keys left unapproved
-      await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message })); // the keys accounts asked for
+      await retiring;
+      // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
+      await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message }));
       // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the
       // emergency stop are done: it never waits on a hold being recorded (skipped), and a failure is tried next pass.
       await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));

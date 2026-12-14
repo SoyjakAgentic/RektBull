@@ -185,15 +185,39 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   const agent = await agentKeyFor(a);
   const lines = [];
   const script = require('../scripts/hl-agent-keys');
-  await script.shred(agent, undefined, { url: DB, log: l => lines.push(l) });
+  const dbs = { url: DB, signerUrl: DB };
+  await script.shred(agent, undefined, { ...dbs, log: l => lines.push(l) });
   assert.match(lines.pop(), /would shred/);
   assert.ok((await sealedRow(s, agent)).sealed, 'not without --yes');
-  await script.shred(agent, '--yes', { url: DB, log: l => lines.push(l) });
+  assert.equal((await keyRow(s, agent)).status, 'ready', 'nor recorded');
+  await script.shred(agent, '--yes', { ...dbs, log: l => lines.push(l) });
   assert.match(lines.pop(), /Shredded/);
   assert.ok(await s.kms.ended(agent));
   await assert.rejects(keystore.live((await keyRow(s, agent)).key_id, agent), refused('agent_key_disabled'));
-  await assert.rejects(script.shred('0x12', '--yes', { url: DB }), /address/);
-  await assert.rejects(script.shred(ethers.Wallet.createRandom().address, '--yes', { url: DB, log: () => {} }), /no sealed key/);
+  // Recorded in the trade service's ledger too, so a restore of the signing service's database alone doesn't undo it:
+  // the key ended there, and `reshred` finds it.
+  assert.equal((await keyRow(s, agent)).status, 'ended');
+  await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE address = $1`, [agent]); // a restore to before the shred
+  assert.deepEqual((await script.reshred('--yes', { ...dbs, log: () => {} })).back.map(k => k.address), [agent]);
+  assert.equal((await sealedRow(s, agent)).sealed, null);
+  await assert.rejects(script.shred('0x12', '--yes', dbs), /address/);
+  await assert.rejects(script.shred(agent, '--yes', { url: '', signerUrl: DB }), /DATABASE_URL/);
+  await assert.rejects(script.shred(ethers.Wallet.createRandom().address, '--yes', { ...dbs, log: () => {} }), /no sealed key/);
+});
+
+test('the owner\'s stop of a granted key revokes its grant and cancels what it queued', { skip }, async t => {
+  const s = await setup(t);
+  const a = await account(s.db);
+  const agent = await agentKeyFor(a);
+  const { rows: [g] } = await s.db.query(
+    `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id)
+     SELECT gen_random_uuid(), $1, $3, $2, now() + interval '7 days', 100, 500, 3, id FROM hl_agent_keys WHERE address = $2 RETURNING id`, [a.id, agent, a.wallet]);
+  await s.db.query(`UPDATE hl_agent_keys SET status = 'granted', grant_id = $1 WHERE address = $2`, [g.id, agent]);
+  await s.db.query(`INSERT INTO hl_auto_intents (id, grant_id, account_id, coin, side, size_usd, leverage, source, status) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'long', 50, 2, 'user', 'queued')`, [g.id, a.id]);
+  await require('../scripts/hl-agent-keys').shred(agent, '--yes', { url: DB, signerUrl: DB, log: () => {} });
+  assert.equal((await keyRow(s, agent)).status, 'ended');
+  assert.equal((await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [g.id])).rows[0].status, 'revoked');
+  assert.deepEqual((await s.db.query('SELECT status FROM hl_auto_intents WHERE grant_id = $1', [g.id])).rows.map(r => r.status), ['cancelled']);
 });
 
 test('after a restore of the signing service\'s database, the owner\'s script shreds again the keys the trade service ended', { skip }, async t => {
@@ -206,13 +230,22 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   const lines = [];
   const script = require('../scripts/hl-agent-keys');
   const seen = await script.reshred(undefined, { url: DB, signerUrl: DB, log: l => lines.push(l) });
-  assert.deepEqual(seen.map(k => k.address), [gone]);
+  assert.deepEqual(seen.back.map(k => k.address), [gone]);
   assert.ok((await sealedRow(s, gone)).sealed, 'not without --yes');
   await script.reshred('--yes', { url: DB, signerUrl: DB, log: l => lines.push(l) });
   assert.equal((await sealedRow(s, gone)).sealed, null);
   await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));
   assert.ok((await sealedRow(s, live)).sealed, 'a live key is left alone');
-  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), [], 'nothing left to shred');
+  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), { back: [], lost: [] }, 'nothing left to shred');
+  // A key made after the point restored to is gone from the signing service: it's marked shredded, so its id is never
+  // made again and its grant ends on its next signature (the disabled refusal), rather than failing as a mismatch.
+  const lostKey = (await keyRow(s, live)).key_id;
+  await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [lostKey]);
+  await assert.rejects(keystore.live(lostKey, live), refused('agent_key_mismatch'));
+  const r = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
+  assert.deepEqual(r.lost.map(k => k.key_id), [lostKey]);
+  await assert.rejects(keystore.live(lostKey, live), refused('agent_key_disabled'));
+  await assert.rejects(keystore.make({ venue: 'hyperliquid', key_id: lostKey, account_id: String((await keyRow(s, live)).account_id) }), err => err.status === 409);
   await assert.rejects(script.reshred('--yes', { url: '', signerUrl: DB }), /DATABASE_URL/);
 });
 
