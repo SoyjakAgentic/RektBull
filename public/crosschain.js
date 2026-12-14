@@ -107,11 +107,7 @@
         const hashes = await RB.sendCalls(q.calls, m => say('xc-msg', m));
         hash = hashes[hashes.length - 1];
       } else {
-        const send = state.sol.wallet.features['solana:signAndSendTransaction'];
-        if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
-        const transaction = Uint8Array.from(atob(q.calls.transaction), ch => ch.charCodeAt(0));
-        const [out] = await send.signAndSendTransaction({ account: state.sol.account, chain: RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
-        hash = RB.base58(out.signature);
+        hash = await RB.solSend(q.calls.transaction);
       }
       await api('POST', `/v1/crosschain/swaps/${q.id}/submitted`, { tx_hash: hash });
       quote = null; $('xc-go').hidden = true;

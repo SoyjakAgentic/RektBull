@@ -13,7 +13,11 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', TRADING_ENABLED: 'true' });
+const { b58encode } = require('../../public/guard');
+// The order program and executor, pinned in the page's signing guard (public/guard.js), which checks what the wallet signs.
+const PROGRAM = b58encode(new Uint8Array(32).fill(41));
+const EXECUTOR = b58encode(new Uint8Array(32).fill(42));
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', TRADING_ENABLED: 'true', SOLANA_ORDERS_PROGRAM_ID: PROGRAM, SOLANA_ORDERS_EXECUTOR: EXECUTOR });
 const USER = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
 const TOKEN = 'Ce9JBbxPQx2cAJjhFi9NEkmqGJGTVFBTHmYSGFTwpump';
 const SIGNATURE = '5'.repeat(88);
@@ -24,6 +28,16 @@ const SIGNATURE = '5'.repeat(88);
   await require('../../src/config/migrate').migrate();
 
   const orders = require('../../src/trade/solanaOrders');
+  // The transactions the wallet signs: built as the order service builds them (test/solanaOrders.test.js runs it).
+  const op = require('../../src/trade/solanaOrderProgram');
+  const tx = require('../../src/trade/solanaOrderTx');
+  const wire = instructions => Buffer.from(tx.compile({ payer: USER, instructions, blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 1 }).transaction, 'base64');
+  const source = await op.ataOf(USER, op.P.token, TOKEN);
+  const placed = await tx.placeInstructions({ program: PROGRAM, owner: USER, executor: EXECUTOR, nonce: 1n, token: TOKEN, tokenProgram: op.P.token, decimals: 6, source, approveAmount: 10n ** 9n, amountIn: 10n ** 9n, minOut: 594_000_000n, validUntil: 2_000_000_000 });
+  const PLACE = wire(placed.instructions);
+  const CANCEL = wire(tx.cancelInstructions({ program: PROGRAM, owner: USER, order: placed.order, revokeSource: source, tokenProgram: op.P.token }));
+  const buy = await tx.placeBuyInstructions({ program: PROGRAM, owner: USER, executor: EXECUTOR, nonce: 2n, token: TOKEN, tokenProgram: op.P.token, amountIn: 5n * 10n ** 8n, minOut: 600_190_000n, validUntil: 2_000_000_000, wrapLamports: 5n * 10n ** 8n, approveAmount: 5n * 10n ** 8n });
+  const BUY = wire(buy.instructions);
   let enabled = false;
   const calls = [];
   const open = { id: 7, kind: 'stop_loss', kind_name: 'Stop-loss', state: 'open', token: TOKEN, symbol: 'BULL', amount_whole: 1000, sold_whole: 0, floor_sol: '0.594', trigger_sol: '0.8', value_when_placed_sol: '1', delivered_sol: '0', last_error: null, order_url: 'https://solscan.io/account/x' };
@@ -38,7 +52,7 @@ const SIGNATURE = '5'.repeat(88);
         worst_case: ['Worst case, even if RektBull were hacked: your 0.5 SOL buys 600.19 BULL (your limit less your slippage), the 1% fee included.'],
         notes: ['Your 0.5 SOL is wrapped (as wrapped SOL, in your own wallet) so the order can be approved to spend it; cancelling unwraps it.'],
         costs: { order_deposit_sol: '0.00218544', order_deposit_note: 'Returned.', new_accounts_sol: '0.00203928', new_accounts_note: 'Rent for your own wrapped-SOL account.', fee: '1% of the SOL a fill spends.' },
-        checks: [], solana: { transaction: Buffer.from([7]).toString('base64') },
+        checks: [], solana: { transaction: BUY.toString('base64') },
       };
     }
     return {
@@ -46,12 +60,12 @@ const SIGNATURE = '5'.repeat(88);
       worst_case: ['Worst case, even if RektBull were hacked: your 1,000 BULL are sold for 0.594 SOL after the 1% fee (your floor), at a moment RektBull picks before 2026-12-24, even if the market is higher then.', 'Nothing else of yours can be touched.'],
       notes: [], costs: { order_deposit_sol: '0.00218544', order_deposit_note: 'Returned to you when it is filled or cancelled.', fee: 'RektBull\'s 1% of the SOL a fill brings.' },
       checks: [{ check: 'route', detail: 'they would sell for 1 SOL now', source: 'Jupiter quote' }],
-      solana: { transaction: Buffer.from([1, 2, 3]).toString('base64') },
+      solana: { transaction: PLACE.toString('base64') },
     };
   };
   let confirms = 0;
   orders.confirm = async (_a, id) => { calls.push(['confirm', Number(id)]); confirms++; if (confirms === 1) return { waiting: true }; listed = [open]; return { ...open, id: Number(id) }; };
-  orders.cancel = async (_a, id) => { calls.push(['cancel', Number(id)]); return { order: open, revokes_approval: true, solana: { transaction: Buffer.from([4, 5]).toString('base64') } }; };
+  orders.cancel = async (_a, id) => { calls.push(['cancel', Number(id)]); return { order: open, revokes_approval: true, solana: { transaction: CANCEL.toString('base64') } }; };
   orders.refresh = async (_a, id) => { calls.push(['refresh', Number(id)]); listed = [{ ...open, state: 'cancelled' }]; return { ...open, state: 'cancelled' }; };
 
   const { rows: [acct] } = await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet, solana_wallet', [USER]);
@@ -114,7 +128,7 @@ const SIGNATURE = '5'.repeat(88);
     if (process.argv[2]) await page.locator('#sol-orders-card').screenshot({ path: process.argv[2] });
     await page.click('#so-sign');
     await page.waitForFunction(() => /Your order is placed/.test(document.getElementById('so-msg').textContent), null, { timeout: 15000 });
-    assert.deepEqual(await page.evaluate(() => window.signed), [[1, 2, 3]], 'the wallet signed the prepared transaction');
+    assert.deepEqual(await page.evaluate(() => window.signed), [Array.from(PLACE)], 'the wallet signed the prepared transaction');
     assert.deepEqual(calls.filter(c => c[0] === 'confirm'), [['confirm', 8], ['confirm', 8]], 'confirmed from the chain, waiting until it landed');
     await page.waitForFunction(() => /Stop-loss/.test(document.getElementById('so-list').textContent));
     assert.match(await page.textContent('#so-list'), /1,000 BULL.*0\.8 SOL \(worth 1 when placed\).*0\.594 SOL.*Open/);
@@ -122,7 +136,7 @@ const SIGNATURE = '5'.repeat(88);
     // Cancelling: the wallet signs the cancel; the list says so.
     await page.click('#so-list button:has-text("Cancel")');
     await page.waitForFunction(() => /Cancelled\./.test(document.getElementById('so-msg').textContent), null, { timeout: 15000 });
-    assert.deepEqual((await page.evaluate(() => window.signed)).at(-1), [4, 5]);
+    assert.deepEqual((await page.evaluate(() => window.signed)).at(-1), Array.from(CANCEL));
     // The page says "Cancelled." and then refreshes the list, so wait for it.
     await page.locator('#so-list', { hasText: 'Cancelled' }).waitFor();
     // A limit buy: its own fields; the buy checks' high risks shown first, then the worst case once the user has read them.

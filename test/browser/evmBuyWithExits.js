@@ -11,6 +11,7 @@
  */
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
+const zeroexCall = require('../helpers/zeroexCall');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
@@ -38,7 +39,7 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
   require('../../src/providers/prices').usdPrice = async () => 3000;
   require('../../src/trade/fees').suggest = async speed => ({ speed, none: 'Your wallet chooses the fee.' });
   require('../../src/trade/zeroex').setTransport(async (path, params) => (params.buyToken.toLowerCase() === BULL
-    ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 10n ** 13n), minBuyAmount: String(BigInt(params.sellAmount) * 99n * 10n ** 11n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xbeef', value: '0' } }
+    ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 10n ** 13n), minBuyAmount: String(BigInt(params.sellAmount) * 99n * 10n ** 11n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: zeroexCall({ ...params, minBuyAmount: BigInt(params.sellAmount) * 99n * 10n ** 11n }), value: '0' } }
     : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 97n / 10n ** 15n), minBuyAmount: '1' }));
   const server = require('../../src/app').createApp().listen(0);
   require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)

@@ -12,7 +12,10 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+const FEE = '0x' + 'fe'.repeat(20);
+const ERC20 = new ethers.Interface(['function transfer(address to, uint256 amount)', 'function approve(address spender, uint256 amount)']);
+// The fee wallets are pinned in the page's signing guard (public/guard.js), so its transfers pass.
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', CLAIM_FEE_WALLET_EVM: FEE, YIELD_FEE_WALLET_EVM: FEE });
 
 (async () => {
   const db = require('../../src/config/db');
@@ -23,7 +26,6 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
   const me = wallet.address.toLowerCase();
   const RWD = '0x' + 'ab'.repeat(20);
   const PTS = '0x' + 'cd'.repeat(20);
-  const FEE = '0x' + 'fe'.repeat(20);
   const claims = require('../../src/services/claims');
   const item = (id, symbol, extra) => ({
     id, source: 'merkl', source_label: 'Merkl rewards', chain: 'base', chain_id: 8453, name: `${symbol} rewards from 2 Merkl campaigns`,
@@ -54,8 +56,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     return {
       claim_id: '00000000-0000-4000-8000-000000000001', wallet: input.wallet, chain: 'base', chain_id: '0x2105',
       calls: [
-        { to: claims.MERKL.distributor, value: '0x0', data: '0x2e7ba6ef', label: 'Claim RWD, PTS from Merkl' },
-        { to: RWD, value: '0x0', data: '0xa9059cbb', label: 'Claim fee: 50.0 RWD (5%) to RektBull' },
+        { to: claims.MERKL.distributor, value: '0x0', data: claims.MERKL.iface.encodeFunctionData('claim', [[input.wallet, input.wallet], [RWD, PTS], [10n ** 9n, 5n * 10n ** 8n], [[], []]]), label: 'Claim RWD, PTS from Merkl' },
+        { to: RWD, value: '0x0', data: ERC20.encodeFunctionData('transfer', [FEE, 5n * 10n ** 7n]), label: 'Claim fee: 50.0 RWD (5%) to RektBull' },
       ],
       atomic: true,
       summary: [
@@ -83,14 +85,23 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
   });
   const yAsked = [];
   const yieldVenues = require('../../src/yield/venues');
+  const yc = require('../../src/yield/calls');
+  const SPARK_BASE = yieldVenues.VENUES.find(v => v.protocol === 'spark-susdc' && v.chain === 'base');
+  const COMET_BASE = yieldVenues.VENUES.find(v => v.protocol === 'compound-v3' && v.chain === 'base');
+  const USDC_BASE = yieldVenues.tokenOf('base', 'USDC').address;
   yp.prepare = async (input, { accountId }) => {
     yAsked.push(input);
     if (input.to && !accountId) throw new yieldVenues.YieldRefused('Sign in with your wallet: yield proposals are part of Safety Pro.', 401);
     const exit = !input.to;
     return {
       move_id: '00000000-0000-4000-8000-000000000002', wallet: input.wallet, chain: 'base', chain_id: '0x2105', asset: 'USDC', from: input.from, to: input.to || null,
-      calls: exit ? [{ step: 'withdraw', to: '0x' + '51'.repeat(20), data: '0x01', value: '0x0', label: 'Withdraw all your USDC from Spark' }]
-        : ['withdraw', 'fee', 'approve', 'deposit'].map((k, i) => ({ step: k, to: '0x' + String(i + 1).repeat(40), data: '0x0' + i, value: '0x0', label: k })),
+      calls: exit ? [{ step: 'withdraw', to: SPARK_BASE.vault, data: yc.SPARK.encodeFunctionData('redeem', [500n * 10n ** 6n, input.wallet, input.wallet, 499n * 10n ** 6n]), value: '0x0', label: 'Withdraw all your USDC from Spark' }]
+        : [
+          { step: 'withdraw', to: SPARK_BASE.vault, data: yc.SPARK.encodeFunctionData('redeem', [500n * 10n ** 6n, input.wallet, input.wallet, 499n * 10n ** 6n]) },
+          { step: 'fee', to: USDC_BASE, data: ERC20.encodeFunctionData('transfer', [FEE, 5n * 10n ** 5n]) },
+          { step: 'approve', to: USDC_BASE, data: ERC20.encodeFunctionData('approve', [COMET_BASE.comet, 4995n * 10n ** 5n]) },
+          { step: 'deposit', to: COMET_BASE.comet, data: yc.COMET.encodeFunctionData('supply', [USDC_BASE, 4995n * 10n ** 5n]) },
+        ].map(c => ({ ...c, value: '0x0', label: c.step })),
       atomic: !exit,
       summary: exit ? { moved: '500.0', moved_usd: 500, fee: '0.0', fee_usd: 0, fee_reason: 'exits to your wallet are free', fee_to: null, deposited: null }
         : { moved: '500.0', moved_usd: 500, fee: '0.5', fee_usd: 0.5, fee_reason: null, fee_to: FEE, deposited: '499.5', from_apy_pct: 3.8, to_apy_pct: 7.03, gain_pct: 3.23, extra_per_year_usd: 16.13, gas_usd_max: 0.02 },

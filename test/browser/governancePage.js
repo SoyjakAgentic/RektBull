@@ -46,8 +46,9 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     not_checked: [], source: 'onchain',
   });
   const prepared = [];
-  governorsSvc.prepareDelegate = async input => { prepared.push(['delegate', input]); return { chain: 'ethereum', chain_id: '0x1', atomic: false, calls: [{ to: '0x' + '1f'.repeat(20), data: '0x5c19a95c', value: '0x0', label: 'Delegate your UNI to yourself' }], note: 'Delegating to yourself keeps your tokens.' }; };
-  governorsSvc.prepareVote = async input => { prepared.push(['vote', input]); return { chain: 'arbitrum', chain_id: '0xa4b1', atomic: false, calls: [{ to: '0x' + '7a'.repeat(20), data: '0x56781388', value: '0x0', label: 'Vote Against on "Transfer 1,800 ETH from the Treasury"' }], note: 'A vote onchain is a transaction.' }; };
+  const GOV = new ethers.Interface(['function delegate(address delegatee)', 'function castVote(uint256 proposalId, uint8 support)']);
+  governorsSvc.prepareDelegate = async input => { prepared.push(['delegate', input]); return { chain: 'ethereum', chain_id: '0x1', atomic: false, calls: [{ to: '0x' + '1f'.repeat(20), data: GOV.encodeFunctionData('delegate', [wallet.address]), value: '0x0', label: 'Delegate your UNI to yourself' }], note: 'Delegating to yourself keeps your tokens.' }; };
+  governorsSvc.prepareVote = async input => { prepared.push(['vote', input]); return { chain: 'arbitrum', chain_id: '0xa4b1', atomic: false, calls: [{ to: '0x' + '7a'.repeat(20), data: GOV.encodeFunctionData('castVote', [777n, 0]), value: '0x0', label: 'Vote Against on "Transfer 1,800 ETH from the Treasury"' }], note: 'A vote onchain is a transaction.' }; };
   require('../../src/ai/claude').write = async () => ({ text: '## In one sentence\nIt sends **500,000 USDC** to the grants multisig.\n## Money and control\n- 500,000 USDC leaves the treasury', model: 'test-model' });
   const server = require('../../src/app').createApp().listen(0);
   const url = `http://127.0.0.1:${server.address().port}`;

@@ -172,6 +172,7 @@
     try {
       // The replacement is an address made here whose key is thrown away at once: nobody can sign as it.
       const dead = ethers.Wallet.createRandom().address;
+      window.RBGuard.expect('agent', dead);
       const approval = await hl().walletSign(chainId => H.approveAgentAction({ mainnet: hl().config.network === 'mainnet', signatureChainId: chainId, agentAddress: dead, name: st.agent_name, validUntilMs: Date.now() + 86400000, nonce: Date.now() })).catch(() => null);
       const out = await api('POST', '/v1/hyperliquid/auto/revoke', approval ? { approval } : {});
       say('auto-msg', `Stopped. ${out.on_hyperliquid}`, 'ok');

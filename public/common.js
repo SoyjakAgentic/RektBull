@@ -47,7 +47,30 @@
     if (!res.ok) throw Object.assign(new Error(data.message || data.error || res.statusText), { status: res.status, data });
     return data;
   }
-  const request = (method, params = []) => state.provider.request({ method, params });
+  /**
+   * Every EVM wallet request. The ones that sign (public/guard.js SIGNING) go through RektBull's signing guard first
+   * (docs/SIGNING_GUARD.md): it refuses anything that names a contract, spender or recipient RektBull's pages don't
+   * use, before the wallet shows it. Without the guard nothing is signed.
+   */
+  function guard() {
+    if (!window.RBGuard) throw Object.assign(new Error('RektBull\'s signing guard didn\'t load, so nothing can be signed on this page. Reload it.'), { code: 'rb_guard' });
+    return window.RBGuard;
+  }
+  async function request(method, params = []) {
+    if (guard().SIGNING.has(method)) {
+      await guard().evm(method, params, { address: state.address, chainId: () => state.provider.request({ method: 'eth_chainId' }) });
+    }
+    return state.provider.request({ method, params });
+  }
+  /** Signs and sends a Solana transaction (its wire bytes, base64, as the server prepared it), after the guard checks it. */
+  async function solSend(base64, { sol = state.sol } = {}) {
+    const send = sol?.wallet?.features?.['solana:signAndSendTransaction'];
+    if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
+    const transaction = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
+    await guard().solana(transaction, { address: sol.address });
+    const [out] = await send.signAndSendTransaction({ account: sol.account, chain: SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
+    return base58(out.signature);
+  }
 
   const connected = () => state.provider || state.sol;
 
@@ -221,6 +244,7 @@
   /** The signature for a challenge, from the connected wallet of that kind. */
   async function signChallenge(ch) {
     if (ch.kind === 'solana') {
+      await guard().solanaMessage(ch.message, { address: state.sol.address });
       const [out] = await state.sol.wallet.features['solana:signMessage'].signMessage({ account: state.sol.account, message: new TextEncoder().encode(ch.message) });
       return b64(out.signature);
     }
@@ -499,7 +523,7 @@
     state, el, say, api, short, usd, request, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
-    connect, signIn, link, SOL_CHAIN, base58,
+    connect, signIn, link, SOL_CHAIN, base58, solSend,
     // Signs a plain message with the connected wallet of a kind ('evm' or 'solana'): a referral withdrawal.
     signText: (kind, message) => signChallenge({ kind, message }),
   };

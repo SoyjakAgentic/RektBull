@@ -28,14 +28,14 @@ async function create(accountId, { chain, token, amount_cents, product: productI
   if (!Number.isInteger(cents) || cents < env.minTopUpCents) {
     throw Object.assign(new Error(`the smallest top-up is ${env.minTopUpCents} cents`), { status: 400 });
   }
-  const address = await depositAddress.forAccount(accountId);
+  const { address, index } = await depositAddress.forAccountIndexed(accountId);
   const id = crypto.randomUUID();
   const { rows } = await db.query(
     `INSERT INTO invoices (id, account_id, chain, token, amount_cents, deposit_address, product, expires_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(mins => $8)) RETURNING *`,
     [id, accountId, chain, coin.symbol, cents, address, productId || null, env.invoiceExpiryMinutes],
   );
-  return present(rows[0]);
+  return present({ ...rows[0], deposit_index: index });
 }
 
 function present(inv) {
@@ -43,20 +43,20 @@ function present(inv) {
   return {
     id: inv.id, status: inv.status, chain: inv.chain, token: inv.token,
     amount_cents: inv.amount_cents, paid_cents: inv.paid_cents,
-    send: { to: inv.deposit_address, token_contract: coin.address, amount: (inv.amount_cents / 100).toFixed(2), amount_raw: centsToRaw(inv.amount_cents, coin.decimals).toString() },
+    send: { to: inv.deposit_address, index: inv.deposit_index === undefined || inv.deposit_index === null ? null : Number(inv.deposit_index), token_contract: coin.address, amount: (inv.amount_cents / 100).toFixed(2), amount_raw: centsToRaw(inv.amount_cents, coin.decimals).toString() },
     product: inv.product, created_at: inv.created_at, expires_at: inv.expires_at,
     note: 'Send only this token on this chain. Payments are credited after the chain confirms them, even after the invoice expires.',
   };
 }
 
 async function get(accountId, id) {
-  const { rows } = await db.query('SELECT * FROM invoices WHERE id = $1 AND account_id = $2', [id, accountId]);
+  const { rows } = await db.query('SELECT i.*, a.deposit_index FROM invoices i JOIN accounts a ON a.id = i.account_id WHERE i.id = $1 AND i.account_id = $2', [id, accountId]);
   if (!rows.length) throw Object.assign(new Error('invoice not found'), { status: 404 });
   return present(rows[0]);
 }
 
 async function list(accountId) {
-  const { rows } = await db.query('SELECT * FROM invoices WHERE account_id = $1 ORDER BY created_at DESC LIMIT 50', [accountId]);
+  const { rows } = await db.query('SELECT i.*, a.deposit_index FROM invoices i JOIN accounts a ON a.id = i.account_id WHERE i.account_id = $1 ORDER BY i.created_at DESC LIMIT 50', [accountId]);
   return rows.map(present);
 }
 

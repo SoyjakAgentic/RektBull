@@ -1,0 +1,151 @@
+# The signing guard
+
+RektBull's server prepares what the user's wallet signs: transactions, typed data (EIP-712) and sign-in messages. If
+the server were ever taken over, it could hand the page an unlimited approval to an attacker, a swap that pays someone
+else, or a permit, and the wallet's own prompt would be all that stands in the way. The signing guard checks every
+request in the browser, against a pinned list the server can't change, before the wallet sees it. Anything it can't
+match is refused, and the page says why. (OPEN_ITEMS item 5; the owner's choices of 14 December 2026: hosting option
+(a), strictness option (a), below.)
+
+## Where it runs
+
+`public/guard.js`, loaded on every page before `public/common.js`, with its pins (`/guard-pins.js`) before it. Every
+signing request goes through one of two choke points in `common.js`:
+
+- **EVM:** `RB.request`. For `eth_sendTransaction`, `wallet_sendCalls`, `eth_signTypedData_v4` (and v3, and plain),
+  `personal_sign`, `eth_sign` and `eth_signTransaction` it calls `RBGuard.evm()` first. `RB.sendCalls` and every page
+  use `RB.request`, so none of them reaches the wallet without the guard.
+- **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
+  then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
+
+If the guard or its pins didn't load, nothing is signed.
+
+## The pins
+
+`src/pages/guardPins.js` builds them from the same constants the server's builders use (`src/trade/chains.js`,
+`cow.js`, `crosschain.js`, `src/gmx/constants.js`, `src/polymarket/contracts.js`, `src/yield/venues.js`,
+`src/services/launchpads.js`, `src/trade/networks.js`, `src/trade/solanaOrderProgram.js`) and from the address
+settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `YIELD_ROUTERS`, `MEME_BUDGETS_EXECUTOR`,
+`DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_AGENT_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
+`POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `CRYPTO_DEPOSIT_XPUB`, `SIWE_DOMAIN`, `SIWE_URI`, the Solana order program, executor and
+checker, and the fee wallets and treasuries).
+
+- `evm[chainId].contracts`: contracts a call may go to, each with a **kind**: the guard's own rule for its functions.
+- `evm[chainId].spenders`: who an approval may name. `unlimited` only for RektBull's audited routers and budgets and
+  Polymarket's exchanges; `operator` (setApprovalForAll) only for Polymarket's exchanges, adapters and Router and the
+  Yield Router.
+- `evmPayees`: RektBull's fee wallets and treasuries.
+- `signIn`: the domain and URI RektBull's sign-in messages name (`SIWE_DOMAIN`, `SIWE_URI`), so a page can't be made
+  to sign another site's sign-in.
+- `typed`: what EIP-712 messages may name. `solana`: programs, fee wallets, the order program's executor and checker.
+
+Until the pages move to the bucket (below), the app serves `/guard-pins.js` itself, built at request time from its
+own settings. After the move, CI builds it from the committed, owner-reviewed configuration and the API no longer
+serves it.
+
+## The rules
+
+**EVM, on any contract**
+
+| Request | Allowed only when |
+|---------|-------------------|
+| `approve`, `increaseAllowance`, `increaseApproval` | the amount is 0 (a revoke), or the spender is pinned on that chain; an amount of 2^159 or more only to a spender pinned `unlimited` |
+| `setApprovalForAll(op, true)` | the operator is pinned `operator` (false, a revoke, always) |
+| Permit2 `approve`, `permit` as a transaction | the spender is pinned |
+| Permit2 `transferFrom`, NFT transfers, ERC-777 `send` and `authorizeOperator`, `transferAndCall` | never |
+| `transfer`, `transferFrom` | the recipient is the user, a pinned payee, or a deposit address the page checked against the pinned xpub |
+| native value | to a pinned contract, a payee or the user |
+| contract creation, `eth_sign`, `eth_signTransaction` | never |
+| `wallet_sendCalls` | its chain is the wallet's chain, and every call passes |
+
+**EVM, pinned contracts (by kind)**
+
+| Kind | Contract | Checked |
+|------|----------|---------|
+| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to; the Settler's `execute` pays the user and asks for more than nothing |
+| `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
+| `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
+| `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
+| `yield_router`, `aave`, `comet`, `erc4626` | Yield Router and venues | supplies, deposits and withdrawals for the user only; Compound's `allow` only to the Yield Router |
+| `trade_router`, `spend_permissions`, `safe_module` | automatic trading | `setOperator`/`setSession` only to RektBull's session key; spend permissions only for the user, to the Trade Router |
+| `fourmeme`, `virtuals` | launchpads | four.meme's buy for the user, its sale's fee only to RektBull's fee wallet, at most 1% |
+| `merkl` | Merkl Distributor | claims for the user only |
+| `pm_ramp`, `pm_redeem` | Polymarket | wraps and unwraps to the user; redeems |
+| `cow`, `relay`, `lifi`, `wrapped` | CoW settlement, Relay, LI.FI, WETH | by address (see "What it can't check") |
+
+A call to any other contract passes only in shapes that can't move the user's money: a vote, a delegation to the user,
+a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module, and Polymarket's
+`authorizeSessionSigner` (only RektBull's Session Key) and `revokeSessionSigner`. Anything else is refused.
+
+**Typed data**
+
+| Domain / type | Checked |
+|---------------|---------|
+| CoW `Order`, `OrderCancellations` | CoW's settlement; the receiver is the user (or none) |
+| RektBull Meme Router `Order` | the pinned router on that chain; the account is the user; the executor is the pinned one |
+| Polymarket `Order`, `TypedDataSign`, `ClobAuth` | Polymarket's exchanges; signed for the user (or their Deposit Wallet); RektBull's builder codes |
+| Deposit Wallet `Batch` | for the wallet it names, and every call in it passes the EVM rules as that wallet |
+| Hyperliquid `ApproveAgent` | a key the page made itself, or an automatic grant's own key (named `rektbull-auto`) |
+| Hyperliquid `ApproveBuilderFee` | RektBull's builder, at most RektBull's highest rate |
+| Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |
+| Aster `ApproveAgent` | RektBull's pinned agent or a key the page made; `ApproveBuilder`/`UpdateBuilder` RektBull's builder at most RektBull's rate; `DelAgent`, `DelBuilder` |
+| RektBull automatic-trading terms, Snapshot `Vote` | for the user |
+| MetaMask `Delegation` | MetaMask's Delegation Manager; to RektBull's session key; limited to the Trade Router, to that key as redeemer, and to listed methods |
+| `Permit`, Permit2's `PermitSingle`/`PermitBatch`/`PermitTransferFrom` and witness forms | the spender is pinned |
+| Anything else | refused |
+
+**Messages:** RektBull's own sign-in (its first line names RektBull's pinned sign-in domain, `SIWE_DOMAIN`, its address
+is the signer, its URI is RektBull's, `SIWE_URI`), a referral withdrawal (it pays the wallet signing it), and on the admin page only, a message the pinned swap fee
+wallet signs (Relay's claim of RektBull's app fees).
+
+**Solana:** the fee payer is the user and the only signer. Only pinned programs (System, Compute Budget, Token,
+Token-2022, Associated Token Account, Memo, the order program, pump.fun, PumpSwap, Jupiter, Relay's Depository). SOL
+transfers only to the user, their wrapped-SOL account and RektBull's fee wallets; token transfers only to the
+associated token accounts of the user or a fee wallet; `ApproveChecked` only to the order program's delegate; no
+`Approve`, `SetAuthority` or burns; `CloseAccount` only back to the user; new accounts only for pinned programs. The
+order program only for `place_order`, `cancel_order`, `place_budget`, `cancel_budget`, `withdraw_position` and
+`close_volume_account`, with the pinned executor and checker; never the executor's instructions. An account in an
+address lookup table can't be read in the browser, so a transfer to one is refused.
+
+## Values the page made
+
+A page may tell the guard about something it made itself, never something the API sent: a trading key it generated
+for Hyperliquid or Aster, or the throwaway address it uses to revoke one (`RBGuard.expect('agent', address)`), and a
+deposit address, accepted only once it derives from the pinned xpub at the index the invoice names
+(`RBGuard.expectDeposit(address, index)`; `send.index` on an invoice).
+
+## What it can't check
+
+- **0x's Settler actions.** The guard checks that the swap pays the user, but not each action inside it. The most a
+  forged action could take is what the user approved to the AllowanceHolder for that one trade (always the exact
+  amount).
+- **Relay's and LI.FI's calldata, and Jupiter's, pump.fun's, PumpSwap's and Relay's Solana instructions:** checked by
+  address (they're pinned), not decoded. The server decodes and simulates each quote before the page sees it
+  (docs/CROSSCHAIN.md, `src/trade/solana.js`).
+- **The Hyperliquid automatic grant's key.** It's made by the signing service for that grant, so its address comes
+  from the API. The guard accepts it only under the automatic grant's name; a forged one could trade (never withdraw)
+  the account until revoked. A later step: the signing service attests each key with a key of its own, pinned here.
+- **Polymarket orders' maker for a Deposit Wallet:** the wallet's address isn't derived in the browser.
+- **The pages themselves.** If the code that runs the guard were replaced, the guard would be too. That's why the pages
+  move to their own bucket (below).
+
+## Hosting (owner's choice, 14 December 2026: option a)
+
+Same domain, split. The load balancer sends `/v1` (and the server-rendered pages) to Cloud Run and everything else to
+a Cloud Storage bucket only CI can write. Responses from the API get `Content-Security-Policy: sandbox` and
+`X-Content-Type-Options: nosniff` from the load balancer, so even a compromised API can't serve a page or a script that
+runs. The pins are built by CI from committed configuration, and the server checks at boot that its settings match
+them. About $18 a month (the load balancer's forwarding rule and the bucket). Built in the hosting PR (OPEN_ITEMS
+item 5, part B).
+
+## Strictness (owner's choice, 14 December 2026: option a)
+
+The general rules above everywhere, pinned contracts by address, and full decoding of 0x and RektBull's own contracts
+(plus GMX, the yield venues, Polymarket's wallet calls and the automatic-trading set-up, which were cheap to decode).
+
+## Adding a contract or a flow
+
+Pin its address in `src/pages/guardPins.js` (from the module the server's builder uses), give it a kind in
+`public/guard.js` (`ABI` and `KINDS`) if its functions need checking, and add a case to `test/signingGuard.test.js`:
+what the server's builder prepares passes, and the same request with a swapped recipient, spender or executor is
+refused. A page flow the guard refuses in the browser tests (`test/browser/`) is a flow the pins don't cover yet.

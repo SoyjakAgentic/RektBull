@@ -71,6 +71,7 @@
     const btn = $('agent-approve'); btn.disabled = true;
     try {
       const key = ethers.Wallet.createRandom();
+      window.RBGuard.expect('agent', key.address); // made here: the signing guard accepts approving it
       const expired = Date.now() + st.config.agent.days * 86400000;
       say('setup-msg', 'Your wallet will show the approval: a trading key for Aster perps only, with withdrawals off.');
       await walletCall('approveAgent', 'ApproveAgent', A.approveAgentParams({ agentAddress: key.address, expired, name: st.config.agent.name }));

@@ -171,6 +171,10 @@ function createApp() {
     text('text/plain', 86400)(req, res, key);
   });
   // The Perps page signs Hyperliquid orders in the browser with ethers (already served) and public/hl-core.js.
+  // The signing guard's pins (public/guard.js, docs/SIGNING_GUARD.md), from the same constants and settings the
+  // server's builders use. Once the pages move to the CI-written bucket (docs/SIGNING_GUARD.md, "Hosting"), CI builds
+  // this file there and the API no longer serves it.
+  app.get('/guard-pins.js', (_req, res) => res.type('application/javascript').set('Cache-Control', 'no-store').send(require('./pages/guardPins').script()));
   app.get('/vendor/ethers.umd.min.js', (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('ethers')), '..', 'dist', 'ethers.umd.min.js')));
   // Fonts are served from here, not a font CDN, so no visitor's address goes to a third party.
   const FONTS = {

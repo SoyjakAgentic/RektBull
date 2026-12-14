@@ -15,11 +15,7 @@
   async function signAndSend(b64) {
     const s = RB.state.sol;
     if (!s) throw new Error('Connect your Solana wallet first (Phantom, Solflare, or MetaMask with Solana).');
-    const send = s.wallet.features['solana:signAndSendTransaction'];
-    if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
-    const transaction = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-    const [out] = await send.signAndSendTransaction({ account: s.account, chain: RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
-    return RB.base58(out.signature);
+    return RB.solSend(b64, { sol: s });
   }
 
   function worst() {

@@ -218,6 +218,7 @@
     btn.disabled = true;
     try {
       const key = ethers.Wallet.createRandom();
+      window.RBGuard.expect('agent', key.address); // made here: the signing guard accepts approving it
       const validUntil = Date.now() + hl.config.agent.days * 86400000;
       say('setup-msg', 'Your wallet will show the approval: a trading key that can trade on Hyperliquid and can\'t withdraw.');
       const signed = await walletSign(chainId => H.approveAgentAction({ mainnet: mainnet(), signatureChainId: chainId, agentAddress: key.address, name: hl.config.agent.name, validUntilMs: validUntil, nonce: nonce() }));
@@ -240,6 +241,7 @@
     try {
       say('setup-msg', 'Your wallet will show an approval that replaces the trading key with one nobody holds.');
       const dead = ethers.Wallet.createRandom().address;
+      window.RBGuard.expect('agent', dead);
       const signed = await walletSign(chainId => H.approveAgentAction({ mainnet: mainnet(), signatureChainId: chainId, agentAddress: dead, name: hl.config.agent.name, validUntilMs: Date.now() + 86400000, nonce: nonce() }));
       await api('POST', '/v1/hyperliquid/exchange', signed);
       localStorage.removeItem(keyName());
