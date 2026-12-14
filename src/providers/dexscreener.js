@@ -91,10 +91,27 @@ async function pairs(chain, tokens) {
   return out;
 }
 
+/**
+ * Every pair DexScreener lists for one token on one chain (its token-pairs endpoint), as
+ * [{ dex, labels, pair (its address, or a Uniswap v4 pool's 32-byte id), base, quote (lowercase addresses; a v4 pool in
+ * the native coin names 0x000…0), liquidity_usd, created_at (ms) }], deepest first. EVM chains only.
+ */
+async function tokenPairs(chain, token) {
+  const slug = EVM[chain]?.dexscreener;
+  if (!slug) throw new Error(`DexScreener does not cover ${chain}`);
+  const list = await track('dexscreener', async () => (await axios.get(`https://api.dexscreener.com/token-pairs/v1/${slug}/${token}`, { timeout: 10000 })).data);
+  const low = x => String(x || '').toLowerCase();
+  if (!Array.isArray(list)) throw new Error('DexScreener gave no pair list'); // not "no pairs": the caller can't tell
+  return list.filter(p => p.chainId === slug && p.pairAddress).map(p => ({
+    dex: p.dexId || null, labels: p.labels || [], pair: low(p.pairAddress), base: low(p.baseToken?.address), quote: low(p.quoteToken?.address),
+    liquidity_usd: Number(p.liquidity?.usd) || 0, created_at: p.pairCreatedAt || null,
+  })).sort((a, b) => b.liquidity_usd - a.liquidity_usd);
+}
+
 /** Prices for many tokens on one chain: { [token]: price of its most liquid pair }. */
 async function prices(chain, tokens) {
   const got = await module.exports.pairs(chain, tokens);
   return Object.fromEntries(Object.entries(got).map(([t, p]) => [t, p.price_usd]));
 }
 
-module.exports = { market, links, pairs, prices };
+module.exports = { market, links, pairs, prices, tokenPairs };

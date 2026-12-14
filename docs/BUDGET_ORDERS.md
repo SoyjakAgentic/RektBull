@@ -607,12 +607,26 @@ The owner's decision of 6 December 2026: a copied wallet may follow any coin on 
 pool on the venues above (a smaller DEX, or a pool in another quote asset). For those only, the contract trades through
 0x, as its venue `ZEROEX` (255), instead of adding a venue at a time:
 
-- **Only when no listed venue has a pool** of the coin with the budget's quote asset (`routeFor`, `src/trade/dexBudgets.js`),
-  and only when `ZEROEX_API_KEY` is set. A coin with a listed pool is always bought there. A pool lookup that can't be read
-  (an RPC error) is never taken for no pool: the copy is skipped. The checks service enforces the rule on its own: it asks
-  the contract's `poolOf` for every route before signing a 0x buy, and refuses one while any has a pool, or when any can't
-  be read. A position bought through 0x sells through 0x, and its sale isn't refused for a pool opened since (anyone can
-  open one, and that mustn't keep a position from selling); the floor and the price gap still hold.
+- **Only when no listed venue has a pool at least the budget's depth** of the coin with the budget's quote asset
+  (`pick`, `src/trade/dexBudgets.js`), and only when `ZEROEX_API_KEY` is set (on the trade service and the checks
+  service). A coin with such a pool is always bought there; a thinner pool doesn't keep it from 0x (the contract would
+  refuse a buy there anyway). The pools are found by `src/trade/dexBudgetPools.js`, at any fee tier or tick spacing: the
+  venues' usual settings, and every pair DexScreener lists for the coin in the quote asset, read onchain (a pool's
+  factory and its own fee or tick spacing; a Uniswap v4 pool's key from Uniswap's PositionManager, checked against its
+  id), each confirmed by the contract's own `poolOf` and its depth measured as the contract measures it. A pool or a
+  pair that can't be read (an RPC error, a v4 pool the PositionManager doesn't know, DexScreener down or giving no
+  list, pairs past the 12 deepest it lists) is never taken for no pool: the copy is skipped. A pool at an unusual
+  setting that DexScreener doesn't list isn't seen; there the checks service's own depth and price checks still
+  apply. The checks service enforces the rule on its own, on its own connection, before it
+  signs a 0x buy. A position bought through 0x sells through 0x, and only such a position does: the checks service signs
+  a 0x sale only of a position whose opening time a 0x buy it signed for that budget and coin falls in, between its signing and the deadline it was signed with (its own record,
+  `check_decisions`; a 0x buy isn't signed unless that record is written). It records what it signed, not what was
+  mined, and it's in the database the trade service shares, so it narrows what goes through 0x rather than guarding it:
+  what guards a 0x sale is that its calldata and price are the checks service's own. A position bought in a listed pool
+  isn't added to through 0x (the trade service skips that copy), so it keeps selling in its pool; and one bought through
+  0x isn't added to in a pool opened since (a buy sets the route the whole holding sells by, and that pool's depth was
+  checked for the buy, not the holding), so it keeps selling through 0x. Its sale isn't refused for a pool opened since (anyone can open one, and that mustn't
+  keep a position from selling); the floor and the price gaps still hold.
 - **What the contract calls:** only 0x's **AllowanceHolder** (`0x0000000000001ff3684f28c67538d4d072c22734`, the same on all
   five chains), fixed at deployment, approved for exactly the trade's amount (a buy: the amount less the fee; a sale: the
   coins that reached the contract) and set back to 0 after. AllowanceHolder lends that amount, for that one call, to the
@@ -620,18 +634,25 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   (`ownerOf(2)`): never a Settler address written down, as 0x asks integrators. While 0x moves to a new Settler, its API
   may quote the old one for a while: that quote isn't used, and the next pass tries again. A paused registry reverts,
   so 0x trades stop and pool trades don't.
-- **The calldata is signed.** The `Check` the checker signs now names `data`, the keccak256 of the calldata (a pool
-  trade signs the hash of empty calldata), so a stolen executor key can't change where 0x routes or who it pays.
+- **The calldata is the checks service's own, and signed.** The trade service sends no calldata: the checks service
+  asks 0x itself for exactly the trade (`src/trade/dexBudgetZeroEx.js`, `quoteTrade`), reads it back, signs it and
+  returns it with the signature, which the trade service then sends. The `Check` the checker signs names `data`, the
+  keccak256 of the calldata (a pool trade signs the hash of empty calldata), so neither a stolen executor key nor the
+  trade service can change where 0x routes or who it pays.
 - **Who is paid.** A buy's calldata pays the coins to the user's hold; a sale's pays the quote asset to the contract,
-  which takes the fee and pays the user. The contract measures what reached the hold (a buy) or itself (a sale):
-  calldata paying anyone else delivers nothing, and the least out refuses it. The trade service reads the calldata back
-  before using it (`src/trade/dexBudgetZeroEx.js`), and the checks service reads it again on its own before signing.
+  which takes the fee and pays the user. The contract measures what reached the hold (a buy) or itself (a sale), and
+  refuses less than the least out. That alone doesn't stop calldata from paying *part* of a trade elsewhere: the 0x
+  audit (ZX-1) showed calldata whose Settler actions hand about a fifth of a trade to another address, with its
+  recipient and token still the hold's, passing a least out 20% under DexScreener's price. So the calldata is now 0x's
+  own answer to the checks service, and the least out must be within `CHECKS_ZEROEX_PRICE_GAP_BPS` (1.5%) of that
+  quote.
 - **What the contract no longer checks there:** the pool's depth and the price impact (it can't see where 0x routes).
   **The checks service checks them instead**, and the page says so: a buy needs DexScreener's liquidity for the coin,
   summed across all its pairs (not only the pool 0x routes through), the quote side (half of it), at least the budget's
   depth, and its least out within the budget's `maxImpactBps` of DexScreener's price (as well as within
-  `CHECKS_MAX_PRICE_GAP_BPS`); a sale, only the usual gap (and the contract's floor). The trade service allows
-  half the budget's impact for slippage on these buys, leaving half for the trade's own impact. Everything else is
+  `CHECKS_MAX_PRICE_GAP_BPS`); a buy and a sale, a least out within `CHECKS_ZEROEX_PRICE_GAP_BPS` of the checks
+  service's own 0x quote, moments before it signs (and the contract's floor on a sale). The trade service asks for half
+  the smallest of those below what it simulated, so a quote that moved a little since still passes. Everything else is
   the contract's as before: the limits, the market-cap ceiling on what was paid, the coins only to the hold, exits only
   to the user and never below cost less `maxLossBps`.
 - **The worst case is unchanged:** someone with both RektBull keys could spend a budget, within its limits, at a bad
@@ -646,8 +667,10 @@ AllowanceHolder, registry and Settler (a Uniswap v3 path), the fee, no approval 
 the signature good once and for nothing else; the limits, the ceiling and the least out through 0x; and with a
 stand-in Settler, calldata paying someone else, pulling more than lent, leaving funds unspent (refunded, fee only on
 what was used), a sale paying only the owner, a paused registry, a deployment without 0x, half a 0x configuration.
-`test/dexBudgetZeroEx.test.js` and `test/checks.test.js`: the quote read back and the checks service's own checks;
-`test/dexBudgets.test.js`: a copy bought and sold through 0x end to end.
+`test/dexBudgetZeroEx.test.js` and `test/checks.test.js`: the quote read back and the checks service's own checks,
+with the 0x audit's proofs (ZX-1, ZX-2) now refused; `test/dexBudgetPools.test.js`: pools found at any fee tier or tick
+spacing, their depth, and where a budget buys (ZX-3); `test/dexBudgets.test.js`: a copy bought and sold through 0x end
+to end.
 
 **Needs the audit** before any deployment, like the rest of the contract ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), item 11).
 
@@ -727,7 +750,7 @@ The second key on DEX trades lives in a service of its own, so a stolen trade-se
 | Where | Cloud Run `rektbull-checks` (`SERVICE_ROLE=checks`; `src/checks/service.js`, `src/routes/checks.js`) |
 | Keys | `KMS_SOLANA_CHECKER_KEY_VERSION` (Ed25519, Solana) and `KMS_CHECKER_KEY_VERSION` (secp256k1, EVM), in KMS; only its service account `rektbull-checks` may sign with them. Their addresses are `SOLANA_BUDGETS_CHECKER` and `DEX_BUDGETS_CHECKER`, which users' budgets name. It refuses to start signing with a key that is the executor's (or another RektBull trading key) |
 | Callers | Only the trade service: Cloud Run checks the ID token (the trade service is its only invoker), and the service checks it names `CHECKS_CALLER` (with none set, it answers no one in production) |
-| What it checks itself | The budget or position names its key; the amount is within the per-buy limit or the position; the coin's checks; the pool (owned by the venue, of this coin, deep enough; on EVM, a pool the contract's factories record, via `poolOf`); the least out against its own price, no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under it: on Solana Jupiter's quote, on EVM DexScreener's price of the coin against the quote asset's (a stablecoin at $1, WETH or WBNB from RektBull's prices); the sequence number from the chain |
+| What it checks itself | The budget or position names its key; the amount is within the per-buy limit or the position; the coin's checks; the pool (owned by the venue, of this coin, deep enough; on EVM, a pool the contract's factories record, via `poolOf`); the least out against its own price, no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under it: on Solana Jupiter's quote, on EVM DexScreener's price of the coin against the quote asset's (a stablecoin at $1, WETH or WBNB from RektBull's prices); through 0x, also its own 0x quote for the trade (`CHECKS_ZEROEX_PRICE_GAP_BPS`, 1.5%), whose calldata is the only calldata it signs, returned to the trade service with the signature; a 0x buy only while no listed pool holds the budget's depth, a 0x sale only of a position it bought through 0x; the sequence number from the chain |
 | What it signs | Solana: the program's check message (program, budget or position, coin, venue, pool, side, amount, least out, sequence, deadline). EVM: the contract's EIP-712 `Check` ("RektBull DEX Budgets", version 1: budget, coin, route, side, amount, least out, sequence, deadline), the digest computed by `src/checks/evmCheck.js` and checked against the contract's own `checkDigest` in its tests. On EVM the trade service prices a trade first by simulating it with a signature whose least out is the most there is (`simulate: true`): it can never fill, so it needs neither the coin's checks nor the price |
 | Records | Each decision in `check_decisions` (signed or refused, with its checks); each signature in `key_signatures` before it's made |
 

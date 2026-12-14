@@ -272,32 +272,25 @@ test('the checks service\'s own EVM price: DexScreener\'s price of the coin agai
   await assert.rejects(fair({ side: 'buy', quote: usdc, amount: 1n, coin: ethers.Wallet.createRandom().address.toLowerCase() }), /DexScreener has no price/);
 });
 
-test('through 0x: the checks service reads the calldata itself (who it pays, what it buys), checks the depth and the price impact, and signs the calldata\'s hash', async t => {
+test('through 0x: the checks service quotes the trade itself and signs only its own calldata, refuses calldata sent to it, checks the venues, the depth and the price, and sells only what it bought through 0x', async t => {
   const saved = { ...env };
   t.after(() => { Object.assign(env, saved); keys._reset(); });
   const zx = require('../src/trade/dexBudgetZeroEx');
   const contract = ethers.Wallet.createRandom().address.toLowerCase();
   const checker = new ethers.Wallet('0x' + '11'.repeat(32));
   Object.assign(env, { dexBudgets: { base: contract }, devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', dexBudgetsChecker: checker.address.toLowerCase(),
-    nodeEnv: 'test', databaseUrl: '', memeBudgetsExecutor: '', memeOrdersExecutor: '', sessionKeyAddress: '', checksTtlSeconds: 120, checksMaxPriceGapBps: 2000 });
+    nodeEnv: 'test', databaseUrl: '', memeBudgetsExecutor: '', memeOrdersExecutor: '', sessionKeyAddress: '', checksTtlSeconds: 120, checksMaxPriceGapBps: 2000, checksZeroExGapBps: 150 });
   keys._reset();
   const iface = new ethers.Interface(service.DEX_BUDGETS_ABI);
   const token = ethers.Wallet.createRandom().address.toLowerCase(); const owner = ethers.Wallet.createRandom().address; const weth = '0x4200000000000000000000000000000000000006';
   const hold = ethers.Wallet.createRandom().address.toLowerCase();
-  const asked = [];
-  const pools = { at: null, fail: false }; // a listed venue's pool for the coin (by venue), or an unreadable lookup
   const provider = {
     call: async tx => {
       const p = iface.parseTransaction({ data: tx.data });
-      asked.push(p.name);
-      // maxImpactBps 300 (3%), minLiquidity 2 WETH.
+      // maxImpactBps 300 (3%), minLiquidity 2 WETH; the position opened at 1,799,999,000.
       if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 2n * 10n ** 18n, 1]);
-      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 1, 5n]);
+      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1_799_999_000, 5000, weth, 2_000_000_000, 1, 5n]);
       if (p.name === 'holdOf') { assert.equal(p.args[0], owner, 'the budget owner\'s hold'); return iface.encodeFunctionResult('holdOf', [hold]); }
-      if (p.name === 'poolOf') {
-        if (pools.fail) throw new Error('RPC timeout');
-        return iface.encodeFunctionResult('poolOf', [Number(p.args[2].venue) === pools.at ? '0x' + 'a2'.repeat(20) : ethers.ZeroAddress]);
-      }
       throw new Error(`unexpected ${p.name}`);
     },
   };
@@ -305,34 +298,68 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
   const chainId = params.base.chainId;
   params.base.chainId = 84532;
   t.after(() => { params.base.chainId = chainId; });
-  const depth = { ok: true, haveUsd: 9000, wantUsd: 7000 };
-  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => ({ passed: true, checks: [] }), fairOut: async () => 100n, depthOf: async () => depth };
   const settlerCall = (recipient, buyToken) => zx.SETTLER.encodeFunctionData('execute', [[recipient, buyToken, 1n], ['0x1234'], ethers.ZeroHash]);
-  const buyData = settlerCall(hold, token);
+  // The checks service's own quote from 0x: what it was asked, and what 0x answers (100 out; calldata to the recipient).
+  const quoted = []; const zq = { out: '100', payTo: null, fail: null };
+  const listed = { pools: [], unread: [], fail: null, asked: 0 };
+  const bought = { ok: true, fail: null, asked: [] };
+  const depth = { ok: true, haveUsd: 9000, wantUsd: 7000 };
+  let fair = 100n;
+  const deps = {
+    provider, now: () => 1_800_000_000, coinCheck: async () => ({ passed: true, checks: [] }), fairOut: async () => fair, depthOf: async () => depth,
+    quoteZeroEx: async q => {
+      quoted.push(q);
+      if (zq.fail) throw new Error(zq.fail);
+      return { swapData: settlerCall(zq.payTo || (q.side === 'buy' ? q.hold : q.contract), q.side === 'buy' ? q.coin : q.quote), buyAmount: BigInt(zq.out), minBuyAmount: 1n };
+    },
+    poolsOf: async q => { listed.asked++; assert.equal(q.provider, provider, 'its own connection'); if (listed.fail) throw new Error(listed.fail); return { pools: listed.pools, unread: listed.unread }; },
+    boughtViaZeroEx: async q => { bought.asked.push(q); if (bought.fail) throw new Error(bought.fail); return bought.ok; },
+    keep: async d => { if (kept.fail) throw new Error(kept.fail); kept.push(d); },
+  };
+  const kept = [];
   const route = { venue: 255, fee: 0, tickSpacing: 0, native: false };
-  const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '50', minOut: '97', swapData: buyData };
+  const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '50', minOut: '99' };
+
+  // Signed: its own quote for what the contract trades (the amount less the fee), the coins to the owner's hold; the
+  // calldata it signed comes back with the signature.
   const r = await service.checkEvm(BUY, deps);
-  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120, swapData: buyData });
-  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the check names the calldata\'s hash');
-  assert.notEqual(digest, service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 97n, seq: 0n, deadline: 1_800_000_120 }), 'and so is good for no other calldata');
-  const venues = require('../src/trade/dexBudgetTx').candidates('base', weth);
-  assert.equal(asked.filter(n => n === 'poolOf').length, venues.length, 'every listed route asked: none has a pool');
-  // A buy goes through 0x only for a coin no listed venue has a pool of; a lookup that can't be read refuses it.
-  pools.at = venues.at(-1).venue;
-  await assert.rejects(service.checkEvm(BUY, deps), new RegExp(`${venues.at(-1).name} has a pool for this coin and the budget's quote: it is bought there, not through 0x`));
-  pools.at = null; pools.fail = true;
-  await assert.rejects(service.checkEvm(BUY, deps), /The venues' pools couldn't be read to allow 0x/);
-  pools.fail = false;
-  assert.deepEqual(r.checks.map(c => c.check), ['budget', 'route', 'depth', 'price']);
-  // The calldata must pay the coins to the owner's hold, and buy this coin.
-  const other = ethers.Wallet.createRandom().address;
-  await assert.rejects(service.checkEvm({ ...BUY, swapData: settlerCall(other, token) }, deps), /The 0x calldata was refused: the 0x calldata pays/);
-  await assert.rejects(service.checkEvm({ ...BUY, swapData: settlerCall(hold, weth) }, deps), /The 0x calldata was refused: the 0x calldata buys/);
-  await assert.rejects(service.checkEvm({ ...BUY, swapData: '0xdeadbeef' }, deps), /isn't a Settler execute call/);
-  await assert.rejects(service.checkEvm({ ...BUY, swapData: undefined }, deps), /needs its Settler calldata/);
-  await assert.rejects(service.checkEvm({ ...BUY, route: { venue: 2, fee: 3000, tickSpacing: 0, native: false } }, deps), /only a trade through 0x carries calldata/);
-  // The price impact is the budget's (3%), tighter than the usual gap (20%): 96 is more than 3% under 100.
-  await assert.rejects(service.checkEvm({ ...BUY, minOut: '96' }, deps), /more than 3% under DexScreener's price for the same trade \(96 against 100\): over the budget's price impact through 0x/);
+  assert.deepEqual([quoted.at(-1).side, quoted.at(-1).amount, quoted.at(-1).hold, quoted.at(-1).contract, quoted.at(-1).slippageBps], ['buy', zx.buyToTrade(50n), hold, contract, 150]);
+  assert.equal(r.swapData, settlerCall(hold, token));
+  const digest = service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: false, amount: 50n, minOut: 99n, seq: 0n, deadline: 1_800_000_120, swapData: r.swapData });
+  assert.equal(ethers.recoverAddress(digest, r.signature), checker.address, 'the check names its own calldata\'s hash');
+  assert.deepEqual(r.checks.map(c => c.check), ['budget', 'venues', 'route', 'depth', 'price']);
+  // Recorded before it's returned (its position's sale through 0x needs the record); not signed without it.
+  assert.deepEqual([kept.at(-1).venue, kept.at(-1).verdict, kept.at(-1).target, kept.at(-1).minOut], ['0x', 'signed', '7', '99']);
+  kept.fail = 'the database is down';
+  await assert.rejects(service.checkEvm(BUY, deps), /It wasn't recorded, which its sale through 0x needs: the database is down/);
+  kept.fail = null;
+  // Calldata sent to it is refused, whoever it pays (the 0x audit, ZX-1): it never signs calldata it didn't get itself.
+  await assert.rejects(service.checkEvm({ ...BUY, swapData: settlerCall(hold, token) }, deps), /a trade through 0x carries no calldata: this service asks 0x for it itself/);
+  await assert.rejects(service.checkEvm({ ...BUY, route: { venue: 2, fee: 3000, tickSpacing: 0, native: false }, swapData: settlerCall(hold, token) }, deps), /only a trade through 0x carries calldata/);
+  // 0x's own calldata paying anyone else, or no quote: refused.
+  zq.payTo = ethers.Wallet.createRandom().address;
+  await assert.rejects(service.checkEvm(BUY, deps), /0x's calldata was refused: the 0x calldata pays/);
+  zq.payTo = null; zq.fail = '0x found no liquidity for this trade.';
+  await assert.rejects(service.checkEvm(BUY, deps), /0x couldn't quote it: 0x found no liquidity/);
+  zq.fail = null;
+  // The price: within 1.5% of its own quote (97 is more than 1.5% under 100), not only DexScreener's 20%.
+  await assert.rejects(service.checkEvm({ ...BUY, minOut: '97' }, deps), /more than 1.5% under 0x's quote for the same trade \(97 against 100\)/);
+  // And within the budget's price impact (3%) of DexScreener's price: 99 is more than 3% under 104.
+  fair = 104n;
+  await assert.rejects(service.checkEvm(BUY, deps), /more than 3% under DexScreener's price for the same trade \(99 against 104\): over the budget's price impact through 0x/);
+  fair = 100n;
+  // The venues (ZX-2, ZX-3): a pool at least the budget's depth on any listed venue keeps it there; a thinner one doesn't;
+  // one that couldn't be read, or a lookup that failed, refuses it.
+  listed.pools = [{ name: 'Uniswap v4', venue: 7, fee: 8000, tickSpacing: 80, depth: String(2n * 10n ** 18n) }];
+  await assert.rejects(service.checkEvm(BUY, deps), /Uniswap v4 has a pool for this coin and the budget's quote, at least the budget's depth: it is bought there, not through 0x/);
+  listed.pools = [{ name: 'Uniswap v4', venue: 7, fee: 8000, tickSpacing: 80, depth: String(2n * 10n ** 18n - 1n) }];
+  const thin = await service.checkEvm(BUY, deps);
+  assert.match(thin.checks.find(c => c.check === 'venues').detail, /^1 pool on the contract's venues, each under the budget's depth/);
+  listed.unread = ['DexScreener\'s uniswap pair 0xabc: its settings can\'t be read'];
+  await assert.rejects(service.checkEvm(BUY, deps), /Not every pool of it could be read, so it isn't bought through 0x: DexScreener's uniswap pair 0xabc/);
+  listed.unread = []; listed.pools = []; listed.fail = 'RPC timeout';
+  await assert.rejects(service.checkEvm(BUY, deps), /The venues' pools couldn't be read to allow 0x: RPC timeout/);
+  listed.fail = null;
   // The depth: under the budget's, refused; unreadable, refused.
   depth.ok = false; depth.haveUsd = 1000;
   await assert.rejects(service.checkEvm(BUY, deps), /about \$1000 on the quote side, under the budget's depth of \$7000/);
@@ -340,17 +367,89 @@ test('through 0x: the checks service reads the calldata itself (who it pays, wha
   deps.depthOf = async () => { throw new Error('DexScreener has no liquidity for the coin'); };
   await assert.rejects(service.checkEvm(BUY, deps), /liquidity couldn't be checked: DexScreener has no liquidity/);
   deps.depthOf = async () => depth;
-  // A simulation still reads the calldata (but needs no price or depth).
-  await assert.rejects(service.checkEvm({ ...BUY, minOut: undefined, simulate: true, swapData: settlerCall(other, token) }, deps), /pays/);
-  await service.checkEvm({ ...BUY, minOut: undefined, simulate: true }, deps);
-  // A sale: the proceeds in the quote asset, to the contract (which pays the owner after the fee); the usual gap only.
-  const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '81', swapData: settlerCall(contract, weth) };
-  pools.at = venues[0].venue; // a pool that appeared since the buy: the sale isn't kept from selling by it
+  // A simulation gets its own calldata too (but needs no price or depth).
+  const sim = await service.checkEvm({ ...BUY, minOut: undefined, simulate: true }, deps);
+  assert.equal(sim.swapData, settlerCall(hold, token));
+
+  // A sale: its own quote for the coins, the proceeds to the contract (which pays the owner after the fee); only a
+  // position this service bought through 0x, by its record; a pool that appeared since isn't asked about.
+  const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '98' };
+  const asked = listed.asked;
+  listed.pools = [{ name: 'Uniswap v2', venue: 1, depth: String(10n ** 30n) }];
   const s = await service.checkEvm(SELL, deps);
-  pools.at = null;
-  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, amount: 5n, minOut: 81n, seq: 5n, deadline: 1_800_000_120, swapData: SELL.swapData }), s.signature), checker.address);
-  await assert.rejects(service.checkEvm({ ...SELL, swapData: settlerCall(owner, weth) }, deps), /pays/, 'not straight to the owner: the contract takes its fee first');
-  await assert.rejects(service.checkEvm({ ...SELL, minOut: '79' }, deps), /more than 20% under/);
+  assert.equal(listed.asked, asked, 'the venues aren\'t asked for a sale');
+  assert.deepEqual([quoted.at(-1).side, quoted.at(-1).amount, quoted.at(-1).hold], ['sell', 5n, null]);
+  assert.equal(s.swapData, settlerCall(contract, weth));
+  assert.deepEqual(bought.asked.at(-1), { chain: 'base', budgetId: 7n, coin: token, openedAt: 1_799_999_000 });
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract, budgetId: 7n, token, route, sell: true, amount: 5n, minOut: 98n, seq: 5n, deadline: 1_800_000_120, swapData: s.swapData }), s.signature), checker.address);
+  // 0x's 100, less the 1% fee, is 99: 96 is more than 1.5% under it.
+  await assert.rejects(service.checkEvm({ ...SELL, minOut: '96' }, deps), /more than 1.5% under 0x's quote for the same trade \(96 against 99\)/);
+  bought.ok = false;
+  await assert.rejects(service.checkEvm(SELL, deps), /Only a position bought through 0x sells through 0x/);
+  bought.ok = true; bought.fail = 'the database is down';
+  await assert.rejects(service.checkEvm(SELL, deps), /Its buy through 0x couldn't be confirmed: the database is down/);
+});
+
+test('the 0x audit\'s proofs, now refused: calldata of the trade service\'s choosing (ZX-1), and a 0x buy while a hookless v4 pool at an unusual fee is there (ZX-2)', async t => {
+  const saved = { ...env };
+  t.after(() => { Object.assign(env, saved); keys._reset(); });
+  const zx = require('../src/trade/dexBudgetZeroEx');
+  const dexs = require('../src/providers/dexscreener');
+  const contract = ethers.Wallet.createRandom().address.toLowerCase();
+  const checker = new ethers.Wallet('0x' + '11'.repeat(32));
+  Object.assign(env, { dexBudgets: { base: contract }, devCheckerKey: checker.privateKey, kmsCheckerKeyVersion: '', dexBudgetsChecker: checker.address.toLowerCase(),
+    nodeEnv: 'test', databaseUrl: '', memeBudgetsExecutor: '', memeOrdersExecutor: '', sessionKeyAddress: '', checksTtlSeconds: 120, checksMaxPriceGapBps: 2000 });
+  keys._reset();
+  const params = require('../src/trade/dexBudgetParams').PARAMS;
+  const chainId = params.base.chainId; params.base.chainId = 84532;
+  const origPairs = dexs.tokenPairs;
+  t.after(() => { params.base.chainId = chainId; dexs.tokenPairs = origPairs; });
+  const iface = new ethers.Interface(service.DEX_BUDGETS_ABI);
+  const token = ethers.Wallet.createRandom().address.toLowerCase(); const owner = ethers.Wallet.createRandom().address;
+  const weth = '0x4200000000000000000000000000000000000006'; const hold = ethers.Wallet.createRandom().address.toLowerCase();
+  const v4Venue = params.base.venues.findIndex(v => v.name === 'Uniswap v4') + 1;
+  const manager = params.base.venues[v4Venue - 1].factory.toLowerCase();
+  const pool = { fee: 8000, tickSpacing: 80 };
+  const id = require('../src/trade/dexBudgetTx').v4PoolId(token, weth, { ...pool, native: false });
+  const positions = require('../src/trade/dexBudgetPools').V4_POSITIONS.base;
+  const PM = new ethers.Interface(['function poolKeys(bytes25) view returns (address, address, uint24, int24, address)']);
+  const MANAGER = new ethers.Interface(['function extsload(bytes32) view returns (bytes32)']);
+  const [c0, c1] = BigInt(token) < BigInt(weth) ? [token, weth] : [weth, token];
+  const provider = { call: async c => {
+    const to = c.to.toLowerCase();
+    if (to === positions) return PM.encodeFunctionResult('poolKeys', [c0, c1, pool.fee, pool.tickSpacing, ethers.ZeroAddress]);
+    // The pool's state: a price of 1, and 10 WETH of liquidity (the budget's depth is 1).
+    if (to === manager) { const slot = BigInt(MANAGER.decodeFunctionData('extsload', c.data)[0]); const base = BigInt(ethers.keccak256(ethers.concat([id, ethers.toBeHex(6n, 32)]))); return MANAGER.encodeFunctionResult('extsload', [ethers.toBeHex(slot === base ? 1n << 96n : slot === base + 3n ? 10n ** 19n : 0n, 32)]); }
+    const p = iface.parseTransaction({ data: c.data });
+    if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 2000, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 1n, 1]);
+    if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 1, 5n]);
+    if (p.name === 'holdOf') return iface.encodeFunctionResult('holdOf', [hold]);
+    if (p.name === 'poolOf') {
+      const r = p.args[2];
+      // The contract's own lookup finds the hookless v4 pool at a fee and tick spacing outside the usual ones.
+      return iface.encodeFunctionResult('poolOf', [Number(r.venue) === v4Venue && Number(r.fee) === pool.fee && Number(r.tickSpacing) === pool.tickSpacing && !r.native ? manager : ethers.ZeroAddress]);
+    }
+    throw new Error(`unexpected ${p.name}`);
+  } };
+  const quoted = [];
+  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => ({ passed: true, checks: [] }), fairOut: async () => 100n, depthOf: async () => ({ ok: true, haveUsd: 1, wantUsd: 1 }),
+    quoteZeroEx: async q => { quoted.push(q); return { swapData: zx.SETTLER.encodeFunctionData('execute', [[q.side === 'buy' ? q.hold : q.contract, q.side === 'buy' ? q.coin : q.quote, 1n], ['0x'], ethers.ZeroHash]), buyAmount: 100n }; },
+    boughtViaZeroEx: async () => false };
+  const T = (recipient, buyToken, sellToken, amount) => zx.SETTLER.encodeFunctionData('execute', [[recipient, buyToken, 0n], [
+    new ethers.Interface(['function TRANSFER_FROM(address recipient, ((address token, uint256 amount) permitted, uint256 nonce, uint256 deadline) permit, bytes sig)'])
+      .encodeFunctionData('TRANSFER_FROM', [ethers.Wallet.createRandom().address, { permitted: { token: sellToken, amount }, nonce: 0n, deadline: 2n ** 40n }, '0x']),
+  ], ethers.ZeroHash]);
+  const route = { venue: 255, fee: 0, tickSpacing: 0, native: false };
+  // ZX-1: calldata whose actions hand the trade to someone else, its slippage naming the right recipient and token.
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '80', swapData: T(contract, weth, token, 5n) }, deps), /carries no calldata/);
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '50', minOut: '99', swapData: T(hold, token, weth, 49n) }, deps), /carries no calldata/);
+  // ... and a sale through 0x of a position bought in a pool.
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '98' }, deps), /Only a position bought through 0x sells through 0x/);
+  // ZX-2: DexScreener lists the v4 pool; its key comes from Uniswap's PositionManager, the contract's lookup confirms it,
+  // and its depth (10 WETH) is over the budget's: the 0x buy is refused, with no quote asked.
+  dexs.tokenPairs = async () => [{ dex: 'uniswap', labels: ['v4'], pair: id, base: token, quote: weth, liquidity_usd: 50_000, created_at: null }];
+  await assert.rejects(service.checkEvm({ chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '50', minOut: '99' }, deps), /Uniswap v4 has a pool for this coin and the budget's quote, at least the budget's depth: it is bought there, not through 0x/);
+  assert.equal(quoted.length, 0, 'no quote asked');
 });
 
 test('through 0x, the depth: DexScreener\'s liquidity for the coin (the quote side, half of it) against the budget\'s, at the quote asset\'s price', async t => {

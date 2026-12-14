@@ -154,6 +154,9 @@ const env = {
   signerDatabaseUrl: process.env.SIGNER_DATABASE_URL || '',
   // The least out a trade may ask for, below the checks service's own quote (Jupiter's best price), at most.
   checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
+  // Through 0x: the least out a trade may ask for, below the checks service's own 0x quote for it, at most (and the
+  // slippage that quote's calldata allows). The trade service asks for half of it below what it simulated.
+  checksZeroExGapBps: int(process.env.CHECKS_ZEROEX_PRICE_GAP_BPS, 150),
   // How long a check's signature is good for (the program and the contract allow at most 15 minutes).
   checksTtlSeconds: int(process.env.CHECKS_TTL_SECONDS, 120),
   // Devnet or a local validator only, never mainnet or production: a throwaway seed instead of KMS.
