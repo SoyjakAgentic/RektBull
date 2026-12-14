@@ -232,9 +232,12 @@ async function retire() {
     `UPDATE hl_agent_keys k SET status = 'ended', ended_at = now() FROM hl_auto_grants g
      WHERE k.status = 'granted' AND g.id = k.grant_id AND (g.status <> 'active' OR g.valid_until <= now())`);
   await db.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
+  // Each storage in its own batch: one whose service is down never holds up the other's.
   const { rows } = await db.query(
-    `SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND (storage = 'envelope' OR $1::boolean)
-     ORDER BY ended_at LIMIT 20`, [Boolean(ring())]);
+    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ORDER BY ended_at LIMIT 20)
+     UNION ALL
+     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ORDER BY ended_at LIMIT 20)`,
+    [Boolean(ring())]);
   for (const row of rows) {
     if (row.storage === 'envelope') {
       try {

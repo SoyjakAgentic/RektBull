@@ -230,10 +230,12 @@ async function sign(req, { now = Date.now() } = {}) {
   const signNow = async c => {
     await ledger.logSignature(c, { agent, account, digest, kind, action, checks });
     await require('../trade/signers').logSignature(agent, digest, `hl:${String(req.purpose || kind).slice(0, 80)}:${action.type}`);
+    if (!req.key_id) return H.signL1(key, action, opts);
     // A sealed key is opened here, after both logs, once per signature: KMS's log of its Decrypts never shows more than
-    // RektBull logged (hyperliquid/agentKeyAudit.js).
-    const signer = req.key_id ? await keystore.open(key).catch(asKeyError) : key;
-    return H.signL1(signer, action, opts);
+    // RektBull logged (hyperliquid/agentKeyAudit.js). It's opened and signed with in a transaction holding its row, so a
+    // shred waits for this signature (keystore.open()).
+    const withKey = async t => H.signL1(await keystore.open(key, t).catch(asKeyError), action, opts);
+    return c ? withKey(c) : ledger.tx(withKey);
   };
   let signature;
   if (open) await settleAccount(account);

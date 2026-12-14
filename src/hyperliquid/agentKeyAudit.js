@@ -114,10 +114,13 @@ async function check({ day, from, to }) {
   if (!ring && !wrap) throw new Error('neither KMS_AGENT_WRAP_KEY nor KMS_HL_AGENT_KEY_RING is set');
   // Uses, by key: each HSM key's signatures, and the wrap key's Decrypts (one per sealed key's signature) under its name.
   const kms = ring ? await kmsEntries(ring, from, to, { log: 'data_access', methods: ['AsymmetricSign'] }) : new Map();
+  let tried = 0; // the wrap key's Decrypts that day, refused ones too: any at all shows the log is on
   if (wrap) {
     const opened = await kmsEntries(wrap, from, to, { log: 'data_access', methods: ['Decrypt'], key: true, succeeded: true });
     kms.set(wrap, [...opened.values()].reduce((a, n) => a + n, 0));
     if (opened.truncated) kms.truncated = true;
+    const asked = await kmsEntries(wrap, from, to, { log: 'data_access', methods: ['Decrypt'], key: true });
+    tried = [...asked.values()].reduce((a, n) => a + n, 0);
   }
   const imports = new Map();
   for (const r of new Set([ring, wrap && ringOf(wrap)].filter(Boolean))) {
@@ -147,17 +150,19 @@ async function check({ day, from, to }) {
             count(*) FILTER (WHERE created_at < $2)::int AS upto_from,
             count(*) FILTER (WHERE created_at < $3)::int AS upto_to,
             count(*) FILTER (WHERE created_at >= $4 AND created_at < $5)::int AS that_day,
-            count(*) FILTER (WHERE created_at >= $6 AND created_at < $2)::int AS at_start
+            count(*) FILTER (WHERE created_at >= $6 AND created_at < $2)::int AS at_start,
+            count(*) FILTER (WHERE created_at >= $4 AND created_at < $8)::int AS before_end
      FROM key_signatures WHERE signer = ANY($1::text[]) AND created_at >= $7 GROUP BY signer`,
     [[...new Set([...byVersion.values()].flat())], new Date(from.getTime() + SLACK_MS), new Date(to.getTime() + SLACK_MS), from, to,
-      new Date(from.getTime() - SLACK_MS), since]);
+      new Date(from.getTime() - SLACK_MS), since, new Date(to.getTime() - SLACK_MS)]);
   const loggedBy = new Map(logged.map(r => [r.signer, r]));
   const unmatched = [];
   let kmsCount = 0;
-  const none = { upto_from: 0, upto_to: 0, that_day: 0, at_start: 0 };
+  const none = { upto_from: 0, upto_to: 0, that_day: 0, at_start: 0, before_end: 0 };
   for (const [version, addresses] of byVersion) {
     const l = addresses.map(a => loggedBy.get(a) || none).reduce((a, b) => ({
-      upto_from: a.upto_from + b.upto_from, upto_to: a.upto_to + b.upto_to, that_day: a.that_day + b.that_day, at_start: a.at_start + b.at_start }), none);
+      upto_from: a.upto_from + b.upto_from, upto_to: a.upto_to + b.upto_to, that_day: a.that_day + b.that_day, at_start: a.at_start + b.at_start,
+      before_end: a.before_end + b.before_end }), none);
     const address = version === wrap ? undefined : addresses[0];
     const what = version === wrap ? 'KMS opened sealed agent keys more often than RektBull signed with them' : 'KMS signed more often than RektBull asked';
     // Requests not yet signed at the day's start count only as far as they were logged around it.
@@ -168,8 +173,10 @@ async function check({ day, from, to }) {
         ? ` (counted afresh after ${cut.day}, which was too big to count: a request logged in its last ${SLACK_MS / 60000} minutes and signed after midnight shows here too)` : '';
       unmatched.push({ key_version: version, address, kms: kms.get(version) || 0, logged: l.that_day, excess: now, why: `${what}${afresh}` });
     }
-    // Signed with sealed keys, but no Decrypt in the log: the log is off or incomplete, so this day shows nothing.
-    if (version === wrap && l.that_day > 0 && !(kms.get(wrap) > 0) && !kms.truncated) {
+    // Signed with sealed keys, but no Decrypt in the log, not even a refused one: the log is off or incomplete, so this
+    // day shows nothing. Only requests logged before the day's last SLACK_MS count: a later one may be opened after
+    // midnight.
+    if (version === wrap && l.before_end > 0 && !(tried > 0) && !kms.truncated) {
       unmatched.push({ key_version: wrap, unchecked: true, kms: 0, logged: l.that_day,
         why: 'RektBull signed with sealed agent keys that day, but KMS\'s Data Access log shows no Decrypt on the wrap key: the log is off or incomplete, so that day\'s use couldn\'t be checked' });
     }

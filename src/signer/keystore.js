@@ -60,6 +60,7 @@ function newKey() {
   }
 }
 
+const MAKE_LOCK_ID = 727062; // pg_advisory_xact_lock: one make at a time (make())
 const addressOf = key => ethers.computeAddress(new ethers.SigningKey(`0x${key.toString('hex')}`)).toLowerCase();
 
 /** Seals a key under the wrap key (checked end to end, trade/kmsSigner.js): { sealed, version }. Refused unless HSM. */
@@ -90,26 +91,31 @@ async function make(req) {
   };
   const had = await existing();
   if (had) return had;
-  const { rows: [made] } = await ledger.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours' AND address IS NOT NULL`);
-  if (made.n >= env.hlAgentKeysMax) {
-    logger.error('signer: agent keys refused, the most a day made', { made: made.n, max: env.hlAgentKeysMax });
-    no('The signing service made its most agent keys for a day.', 429, 'keys_full');
-  }
-  const key = newKey();
-  try {
-    const address = addressOf(key);
-    const { sealed, version } = await seal(key, aad(venue, keyId, address));
-    const { rows: [r] } = await ledger.query(
-      `INSERT INTO signer.agent_keys (key_id, venue, account_id, address, wrap_key_version, sealed) VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (key_id) DO NOTHING RETURNING *`, [keyId, venue, accountId, address, version, sealed]);
-    if (r) {
-      logger.info('signer: agent key made', { key: keyId, venue, account: accountId, address });
-      return present(r);
+  // One make at a time, from the count to the insert, so two can't both pass the day's limit.
+  const r = await ledger.tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1)', [MAKE_LOCK_ID]);
+    const { rows: [made] } = await c.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours' AND address IS NOT NULL`);
+    if (made.n >= env.hlAgentKeysMax) {
+      logger.error('signer: agent keys refused, the most a day made', { made: made.n, max: env.hlAgentKeysMax });
+      no('The signing service made its most agent keys for a day.', 429, 'keys_full');
     }
-    return (await existing()) || no('That agent key couldn\'t be made.', 503, 'agent_key_unavailable'); // made at the same moment
-  } finally {
-    key.fill(0);
+    const key = newKey();
+    try {
+      const address = addressOf(key);
+      const { sealed, version } = await seal(key, aad(venue, keyId, address));
+      const { rows: [row] } = await c.query(
+        `INSERT INTO signer.agent_keys (key_id, venue, account_id, address, wrap_key_version, sealed) VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (key_id) DO NOTHING RETURNING *`, [keyId, venue, accountId, address, version, sealed]);
+      return row;
+    } finally {
+      key.fill(0);
+    }
+  });
+  if (r) {
+    logger.info('signer: agent key made', { key: keyId, venue, account: accountId, address: r.address });
+    return present(r);
   }
+  return (await existing()) || no('That agent key couldn\'t be made.', 503, 'agent_key_unavailable'); // made at the same moment
 }
 
 /** The live key with this id and address, without opening it: refused once shredded (the grant then ends). */
@@ -126,18 +132,25 @@ async function live(keyId, agent) {
  * Opens a live key for one signature: KMS Decrypt (with its bound data, checked end to end), checked against the row's
  * address. Returns a signer for this one signature, kept by no one after it; the key's bytes are wiped here (the
  * signer's own copy can't be, and goes with it). One Decrypt per call, never cached.
+ *
+ * `c` is a transaction the caller signs in before committing: the sealed key is read again here, holding its row (FOR
+ * SHARE) until then, so a shred (here or the owner's script) waits for that signature, and one that came first leaves
+ * nothing to open. A shred, once it returns, has no signature still to come.
  */
-async function open(row) {
-  const bound = aad(row.venue, row.key_id, row.address);
+async function open(row, c) {
   const name = wrapKey() || no('The signing service has no wrap key (KMS_AGENT_WRAP_KEY).', 503, 'agent_key_unavailable');
+  const { rows: [held] } = await c.query('SELECT * FROM signer.agent_keys WHERE key_id = $1 FOR SHARE', [row.key_id]);
+  if (!held || held.shredded_at) no('This grant\'s agent key was shredded.', 409, 'agent_key_disabled');
+  if (held.address !== row.address) no('The key KMS would open isn\'t this grant\'s agent.', 503, 'agent_key_mismatch');
+  const bound = aad(held.venue, held.key_id, held.address);
   let key;
   try {
-    key = await wrapping.open(kms(), name, Buffer.from(row.sealed), bound);
+    key = await wrapping.open(kms(), name, Buffer.from(held.sealed), bound);
   } catch (err) {
     no(err.integrity ? `${err.message}: nothing was signed.` : `KMS didn't open this grant's agent key (${err.message}), so nothing was signed.`, 503, 'agent_key_unavailable');
   }
   try {
-    if (key.length !== 32 || addressOf(key) !== row.address) no('The key KMS opened isn\'t this grant\'s agent.', 503, 'agent_key_mismatch');
+    if (key.length !== 32 || addressOf(key) !== held.address) no('The key KMS opened isn\'t this grant\'s agent.', 503, 'agent_key_mismatch');
     return new ethers.Wallet(`0x${key.toString('hex')}`);
   } finally {
     key.fill(0);

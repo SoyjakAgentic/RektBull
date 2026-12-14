@@ -49,6 +49,8 @@ async function account(db) {
 const sealedRow = async (s, address) => (await s.ledger.query('SELECT * FROM signer.agent_keys WHERE address = $1', [address])).rows[0];
 const keyRow = async (s, address) => (await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [address])).rows[0];
 const refused = code => err => { assert.equal(err.code, code, err.message); return true; };
+const ledger = require('../src/signer/ledger');
+const openKey = row => ledger.tx(c => keystore.open(row, c)); // opened for one signature, as policy.sign does
 /** Changes env for one test. */
 const withEnv = (t, values) => { const saved = Object.fromEntries(Object.keys(values).map(k => [k, env[k]])); Object.assign(env, values); t.after(() => Object.assign(env, saved)); };
 
@@ -72,7 +74,7 @@ test('the signing service makes the key and keeps only its sealed copy; the trad
   assert.equal(r.wrap_key_version, `${WRAP_KEY}/cryptoKeyVersions/1`);
   assert.ok(Buffer.isBuffer(r.sealed) && r.sealed.length > 32);
   // It opens to the key of that address, with one Decrypt.
-  const w = await keystore.open(r);
+  const w = await openKey(r);
   assert.equal(w.address.toLowerCase(), agent);
   assert.equal(s.kms.wrap.decrypts, 1);
   // The sealed copy isn't the key.
@@ -100,18 +102,21 @@ test('a sealed key opens only on its own row, intact, under an HSM wrap key the 
   const rb = await sealedRow(s, await agentKeyFor(b));
 
   // B's sealed key moved onto A's row: it doesn't open (it's bound to B's id and address).
-  await assert.rejects(keystore.open({ ...ra, sealed: rb.sealed }), refused('agent_key_unavailable'));
-  await assert.rejects(keystore.open({ ...rb, address: ra.address }), refused('agent_key_unavailable'));
+  await s.ledger.query('UPDATE signer.agent_keys SET sealed = $2 WHERE key_id = $1', [ra.key_id, rb.sealed]);
+  await assert.rejects(openKey(ra), refused('agent_key_unavailable'));
+  await s.ledger.query('UPDATE signer.agent_keys SET sealed = $2 WHERE key_id = $1', [ra.key_id, ra.sealed]);
+  // Asked for under another grant's address: not opened at all.
+  await assert.rejects(openKey({ ...rb, address: ra.address }), refused('agent_key_mismatch'));
   assert.equal(s.kms.wrap.decrypts, 0);
 
   // The wrap key disabled (every key stopped at once), or the signing service's role removed: nothing opens.
   s.kms.wrap.state = 'DISABLED';
-  await assert.rejects(keystore.open(ra), refused('agent_key_unavailable'));
+  await assert.rejects(openKey(ra), refused('agent_key_unavailable'));
   s.kms.wrap.state = 'ENABLED';
   s.kms.wrap.denied = true;
-  await assert.rejects(keystore.open(ra), refused('agent_key_unavailable'));
+  await assert.rejects(openKey(ra), refused('agent_key_unavailable'));
   s.kms.wrap.denied = false;
-  assert.equal((await keystore.open(ra)).address.toLowerCase(), ra.address);
+  assert.equal((await openKey(ra)).address.toLowerCase(), ra.address);
 
   // A wrap key that isn't HSM: no key is kept.
   const soft = await setup(t, { wrapProtection: 'SOFTWARE' });
@@ -137,7 +142,7 @@ test('KMS\'s answers are checked end to end (CRC32C)', { skip }, async t => {
   s = await setup(t, { tamper: { decrypt: r => ({ ...r, plaintextCrc32c: { value: 1 } }) } });
   a = await account(s.db);
   const r = await sealedRow(s, await agentKeyFor(a));
-  await assert.rejects(keystore.open(r), refused('agent_key_unavailable'));
+  await assert.rejects(openKey(r), refused('agent_key_unavailable'));
 });
 
 test('keys are shredded when they end, and a shredded id is never made again', { skip }, async t => {
@@ -204,7 +209,7 @@ test('HL_AGENT_KEY_STORAGE picks where new keys go; a key keeps its storage', { 
   assert.match(kb.key_version, /\/cryptoKeys\/hl-agent-[0-9a-f]{32}\/cryptoKeyVersions\/1$/);
   assert.equal(s.kms.calls.filter(c => c[0] === 'createCryptoKey').length, 1);
   assert.equal((await keyRow(s, sealed)).storage, 'envelope');
-  assert.equal((await keystore.open(await sealedRow(s, sealed))).address.toLowerCase(), sealed);
+  assert.equal((await openKey(await sealedRow(s, sealed))).address.toLowerCase(), sealed);
   // Each is retired its own way.
   await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '25 hours'`);
   await agentKeys.retire();
@@ -222,6 +227,24 @@ test('HL_AGENT_KEY_STORAGE picks where new keys go; a key keeps its storage', { 
   await assert.rejects(agentKeys.prepare(c, { fundsUsd: 1000 }), err => err.code === 'no_agent_key' && /KMS_HL_AGENT_KEY_RING/.test(err.message));
 });
 
+test('a shred waits for a signature already opening its key, and nothing opens after it', { skip }, async t => {
+  const s = await setup(t);
+  const a = await account(s.db);
+  const agent = await agentKeyFor(a);
+  const r = await sealedRow(s, agent);
+  let shredded = false;
+  let shred;
+  await s.ledger.tx(async c => {
+    assert.equal((await keystore.open(r, c)).address.toLowerCase(), agent);
+    shred = keystore.shred({ venue: 'hyperliquid', key_id: r.key_id, account_id: String(a.id) }).then(x => { shredded = true; return x; });
+    await new Promise(done => setTimeout(done, 300));
+    assert.equal(shredded, false, 'the shred waits while the signature is being made');
+  });
+  assert.equal((await shred).shredded, true);
+  await assert.rejects(openKey(r), refused('agent_key_disabled'));
+  assert.equal(s.kms.wrap.decrypts, 1);
+});
+
 test('the signing service makes at most HL_AGENT_KEYS_MAX keys a day', { skip }, async t => {
   const s = await setup(t);
   withEnv(t, { hlAgentKeysMax: 2 });
@@ -235,6 +258,11 @@ test('the signing service makes at most HL_AGENT_KEYS_MAX keys a day', { skip },
   assert.equal((await make(1)).key_id, `hl-agent-${'1'.repeat(32)}`, 'one already made is still given back');
   await shred(1);
   await assert.rejects(make(3), refused('keys_full'), 'a key made and then shredded still counts for the day');
+  // Asked for at the same moment: the count and the insert are one at a time, so only the limit's worth are made.
+  withEnv(t, { hlAgentKeysMax: 4 });
+  const results = await Promise.allSettled([6, 7, 8].map(make));
+  assert.equal(results.filter(x => x.status === 'fulfilled').length, 2);
+  assert.ok(results.some(x => x.status === 'rejected' && x.reason.code === 'keys_full'));
 });
 
 test('the daily check counts the wrap key\'s Decrypts against the signatures logged', { skip }, async t => {
@@ -256,12 +284,13 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
     if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
     const f = req.data.filter;
     const from = /timestamp>="([^"]+)"/.exec(f)[1].slice(0, 10);
-    if (/data_access/.test(f) && /methodName="Decrypt"/.test(f)) return { entries: decrypts.filter(e => e.day === from).map(e => e.entry) };
+    const ok = f.includes('protoPayload.status.code=0');
+    if (/data_access/.test(f) && /methodName="Decrypt"/.test(f)) return { entries: decrypts.filter(e => e.day === from && (!ok || !e.refused)).map(e => e.entry) };
     if (/activity/.test(f)) return { entries: imports.filter(e => e.day === from).map(e => e.entry) };
     throw new Error(`no such query here: ${f}`); // no HSM ring is set
   });
   t.after(() => audit.setTransportForTests(null));
-  const dec = (at, name = WRAP_KEY) => ({ day: iso(at), entry: { protoPayload: { resourceName: name } } });
+  const dec = (at, name = WRAP_KEY, refused = false) => ({ day: iso(at), refused, entry: { protoPayload: { resourceName: name } } });
   const logged = async (at, n) => {
     for (let i = 0; i < n; i++) await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, $2, 'hl:x:order', $3)`, [agent, `0x${i}`, at]);
   };
@@ -271,10 +300,11 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   const at2 = new Date(day(2).getTime() + 3600000);
   await logged(at2, 2);
   decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`)];
-  // The day before yesterday: one signature, three Decrypts. Yesterday: one signature, no Decrypt in the log.
+  // The day before yesterday: one signature, three Decrypts, and one refused (not counted). Yesterday: one signature,
+  // no Decrypt in the log.
   const at1 = new Date(day(1).getTime() + 3600000);
   await logged(at1, 1);
-  decrypts.push(dec(at1), dec(at1), dec(at1));
+  decrypts.push(dec(at1), dec(at1), dec(at1), dec(at1, WRAP_KEY, true));
   await logged(new Date(d1.from.getTime() + 3600000), 1);
   // A key imported onto the wrap key's ring.
   imports = [dec(at1, 'projects/rektbull-test/locations/us-central1/keyRings/signer/importJobs/j1')];
@@ -304,4 +334,38 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   assert.match(a2[0].title, /more often than RektBull signed/);
   assert.match(a2[0].body, /agent wrap key/);
   assert.match(a2[1].title, /couldn't count/);
+});
+
+test('a day with no Decrypt shows the log is off only when a request that day had time to be opened, and none was tried', { skip }, async t => {
+  const s = await setup(t);
+  await s.db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
+  const a = await account(s.db);
+  const agent = await agentKeyFor(a);
+  const k = await keyRow(s, agent);
+  const now = new Date(new Date().setUTCHours(12, 0, 0, 0));
+  const d1 = audit.dayBefore(now);
+  const d2 = new Date(d1.from.getTime() - DAY);
+  const iso = d => d.toISOString().slice(0, 10);
+  await s.db.query('UPDATE hl_agent_keys SET created_at = $2 WHERE id = $1', [k.id, new Date(d2.getTime() + 60000)]);
+  const decrypts = [];
+  audit.setTransportForTests(async req => {
+    if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
+    const f = req.data.filter;
+    const from = /timestamp>="([^"]+)"/.exec(f)[1].slice(0, 10);
+    const ok = f.includes('protoPayload.status.code=0');
+    if (/methodName="Decrypt"/.test(f)) return { entries: decrypts.filter(e => e.day === from && (!ok || !e.refused)).map(() => ({ protoPayload: { resourceName: WRAP_KEY } })) };
+    return { entries: [] };
+  });
+  t.after(() => audit.setTransportForTests(null));
+  const logged = at => s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, $2, 'hl:x:order', $3)`, [agent, `0x${at.getTime()}`, at]);
+  // The day before yesterday: one request, refused by KMS (the wrap key disabled): the log is on, nothing was opened.
+  await logged(new Date(d2.getTime() + 3600000));
+  decrypts.push({ day: iso(d2), refused: true });
+  // Yesterday: its only request logged two minutes before midnight, opened just after it (today).
+  await logged(new Date(d1.to.getTime() - 120000));
+  decrypts.push({ day: iso(d1.to) });
+  const out = await audit.tick({ now });
+  const byDay = Object.fromEntries(out.map(r => [r.day, r]));
+  assert.deepEqual(byDay[iso(d2)].unmatched, [], 'a refused Decrypt shows the log is on');
+  assert.deepEqual(byDay[iso(d1.from)].unmatched, [], 'a request in the day\'s last minutes may be opened after midnight');
 });
