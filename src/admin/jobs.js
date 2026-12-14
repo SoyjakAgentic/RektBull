@@ -24,6 +24,7 @@ const JOBS = {
   wallet_tracker: { every_ms: 5 * 1000, role: 'worker', what: 'Reads followed wallets\' trades (Wallet Tracker): due chains only, once a minute where they\'re pushed' },
   alerts: { every_ms: 5 * 1000, role: 'worker', what: 'Sends alerts (Telegram, email, push)' },
   trade: { every_ms: null, role: 'trade', what: 'Trades, exits and automatic yield moves' },
+  hl_telegram_cancelled: { every_ms: null, role: 'trade', what: 'Tells Telegram chats their queued perps order was cancelled' },
   referral_payouts: { every_ms: null, role: 'trade', what: 'Referral cash withdrawals: confirm, then send' },
 };
 

@@ -105,6 +105,9 @@ async function main() {
     // Referral cash withdrawals: confirm, then send (does nothing until a payout key is set). A job of their own, so a
     // trade tick that fails never holds payouts up (final review, FR-B5).
     setInterval(() => jobs.run('referral_payouts', () => require('./rewards/payouts').tick()), env.tradeTickMs);
+    // Telegram chats told their queued automatic perps order was cancelled: a job of its own, so a slow Telegram never
+    // holds up the trade pass (hyperliquid/auto.js, notifyCancelled).
+    setInterval(() => jobs.run('hl_telegram_cancelled', () => require('./hyperliquid/auto').notifyCancelled()), env.tradeTickMs);
     // Their triggers over WebSocket (trade/memeStream.js): does nothing until its URLs are set and it's switched on in the admin panel.
     require('./trade/memeStream').start();
     // The graduation sniper hears each checked coin's migration at once (Postgres NOTIFY from the stream's worker).

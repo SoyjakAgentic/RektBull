@@ -195,8 +195,8 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   assert.ok(await s.kms.ended(agent));
   await assert.rejects(keystore.live((await keyRow(s, agent)).key_id, agent), refused('agent_key_disabled'));
   // Recorded in the trade service's ledger too, so a restore of the signing service's database alone doesn't undo it:
-  // the key ended there, and `reshred` finds it.
-  assert.equal((await keyRow(s, agent)).status, 'ended');
+  // the key (offered, not yet approved) ended there as unused, so it can't be approved, and `reshred` finds it.
+  assert.equal((await keyRow(s, agent)).status, 'unused');
   await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE address = $1`, [agent]); // a restore to before the shred
   assert.deepEqual((await script.reshred('--yes', { ...dbs, log: () => {} })).back.map(k => k.address), [agent]);
   assert.equal((await sealedRow(s, agent)).sealed, null);
@@ -213,11 +213,25 @@ test('the owner\'s stop of a granted key revokes its grant and cancels what it q
     `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id)
      SELECT gen_random_uuid(), $1, $3, $2, now() + interval '7 days', 100, 500, 3, id FROM hl_agent_keys WHERE address = $2 RETURNING id`, [a.id, agent, a.wallet]);
   await s.db.query(`UPDATE hl_agent_keys SET status = 'granted', grant_id = $1 WHERE address = $2`, [g.id, agent]);
-  await s.db.query(`INSERT INTO hl_auto_intents (id, grant_id, account_id, coin, side, size_usd, leverage, source, status) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'long', 50, 2, 'user', 'queued')`, [g.id, a.id]);
+  // A close asked for from a Telegram chat (linked to the account), still queued.
+  await s.db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '4242', now())`, [a.id]);
+  await s.db.query(`INSERT INTO hl_auto_intents (id, grant_id, account_id, coin, side, size_usd, leverage, source, status, notify_chat) VALUES (gen_random_uuid(), $1, $2, 'BTC', 'close', 50, 2, 'user', 'queued', 4242)`, [g.id, a.id]);
   await require('../scripts/hl-agent-keys').shred(agent, '--yes', { url: DB, signerUrl: DB, log: () => {} });
   assert.equal((await keyRow(s, agent)).status, 'ended');
   assert.equal((await s.db.query('SELECT status FROM hl_auto_grants WHERE id = $1', [g.id])).rows[0].status, 'revoked');
   assert.deepEqual((await s.db.query('SELECT status FROM hl_auto_intents WHERE grant_id = $1', [g.id])).rows.map(r => r.status), ['cancelled']);
+  // The script can't reach Telegram; the trade service's job tells the chat, once.
+  const bot = require('../src/providers/telegramBot');
+  const send = bot.send;
+  t.after(() => { bot.send = send; });
+  const said = [];
+  bot.send = async (chat, text) => { said.push({ chat, text }); return {}; };
+  const auto = require('../src/hyperliquid/auto');
+  await auto.notifyCancelled();
+  await auto.notifyCancelled();
+  assert.equal(said.length, 1);
+  assert.equal(said[0].chat, '4242');
+  assert.match(said[0].text, /^Not done: Close BTC\. Cancelled: RektBull stopped this grant's agent key\. Nothing was sent\./);
 });
 
 test('after a restore of the signing service\'s database, the owner\'s script shreds again the keys the trade service ended', { skip }, async t => {
@@ -241,10 +255,23 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   // made again and its grant ends on its next signature (the disabled refusal), rather than failing as a mismatch.
   const lostKey = (await keyRow(s, live)).key_id;
   await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [lostKey]);
+  // A second one, asked for two days ago: its empty row is dated then, so it doesn't take today's allowance.
+  const older = await agentKeyFor(await account(s.db));
+  const olderKey = (await keyRow(s, older)).key_id;
+  await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [olderKey]);
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '2 days', ready_at = now() - interval '2 days', status = 'granted' WHERE key_id = $1`, [olderKey]);
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_mismatch'));
+  assert.equal((await keyRow(s, live)).status, 'ready', 'offered, not yet approved');
   const r = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
-  assert.deepEqual(r.lost.map(k => k.key_id), [lostKey]);
+  assert.deepEqual(r.lost.map(k => k.key_id).sort(), [lostKey, olderKey].sort());
+  const dated = async id => (await s.ledger.query(`SELECT created_at > now() - interval '24 hours' AS today FROM signer.agent_keys WHERE key_id = $1`, [id])).rows[0].today;
+  assert.equal(await dated(lostKey), true, 'made today: counts for today');
+  assert.equal(await dated(olderKey), false, 'made two days ago: not');
+  assert.equal((await s.db.query('SELECT status FROM hl_agent_keys WHERE key_id = $1', [olderKey])).rows[0].status, 'ended');
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_disabled'));
+  // Ended in the trade service's ledger too: an offer no longer claimable, so no approval (nor its fee) for it.
+  assert.equal((await keyRow(s, live)).status, 'unused');
+  assert.equal(await agentKeys.claimable({ id: (await keyRow(s, live)).account_id }, live), false);
   await assert.rejects(keystore.make({ venue: 'hyperliquid', key_id: lostKey, account_id: String((await keyRow(s, live)).account_id) }), err => err.status === 409);
   await assert.rejects(script.reshred('--yes', { url: '', signerUrl: DB }), /DATABASE_URL/);
 });
@@ -300,22 +327,78 @@ test('a shred waits for a signature already opening its key, and nothing opens a
 
 test('the signing service makes at most HL_AGENT_KEYS_MAX keys a day', { skip }, async t => {
   const s = await setup(t);
-  withEnv(t, { hlAgentKeysMax: 2 });
+  withEnv(t, { hlAgentKeysMax: 3 });
   const a = await account(s.db);
   const make = n => keystore.make({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
   const shred = n => keystore.shred({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
-  await shred(5); // shredded before it was made: not a key made
+  await shred(5); // shredded before it was made: an empty row, which counts too
   await make(1);
   await make(2);
-  await assert.rejects(make(3), refused('keys_full'));
+  await assert.rejects(make(3), refused('keys_full'), 'the empty row counted');
   assert.equal((await make(1)).key_id, `hl-agent-${'1'.repeat(32)}`, 'one already made is still given back');
-  await shred(1);
+  await assert.rejects(shred(9), refused('keys_full'), 'nor an empty row for an id never made, past the limit');
+  assert.equal((await s.ledger.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE key_id = $1`, [`hl-agent-${'9'.repeat(32)}`])).rows[0].n, 0);
+  assert.equal((await shred(1)).shredded, true, 'a key made is shredded whatever the count');
+  assert.equal((await shred(5)).shredded, true, 'and an empty row again');
   await assert.rejects(make(3), refused('keys_full'), 'a key made and then shredded still counts for the day');
   // Asked for at the same moment: the count and the insert are one at a time, so only the limit's worth are made.
-  withEnv(t, { hlAgentKeysMax: 4 });
+  withEnv(t, { hlAgentKeysMax: 5 });
   const results = await Promise.allSettled([6, 7, 8].map(make));
   assert.equal(results.filter(x => x.status === 'fulfilled').length, 2);
   assert.ok(results.some(x => x.status === 'rejected' && x.reason.code === 'keys_full'));
+});
+
+test('retiring isn\'t held up by ids the signing service refuses while its day is full', { skip }, async t => {
+  const s = await setup(t);
+  withEnv(t, { hlAgentKeysMax: 100 });
+  const a = await account(s.db);
+  const agent = await agentKeyFor(a);
+  // A key the signing service made whose answer was lost: no address in the trade service's ledger.
+  const lostId = `hl-agent-${'e'.repeat(32)}`;
+  await keystore.make({ venue: 'hyperliquid', key_id: lostId, account_id: String(a.id) });
+  await s.db.query(`INSERT INTO hl_agent_keys (id, account_id, key_id, storage, status, ended_at) VALUES (gen_random_uuid(), $1, $2, 'envelope', 'unused', now())`, [a.id, lostId]);
+  // Ahead of both by when they ended: 25 ids never made, each refused (keys_full) once the day is full.
+  for (let i = 0; i < 25; i++) {
+    await s.db.query(`INSERT INTO hl_agent_keys (id, account_id, key_id, storage, status, ended_at) VALUES (gen_random_uuid(), $1, $2, 'envelope', 'unused', now() - interval '1 hour')`,
+      [a.id, `hl-agent-${String(i).padStart(32, 'f')}`]);
+  }
+  withEnv(t, { hlAgentKeysMax: 2 });
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '25 hours' WHERE address = $1`, [agent]);
+  await agentKeys.retire();
+  assert.ok((await keyRow(s, agent)).disabled_at, 'a key made goes first');
+  assert.equal((await sealedRow(s, agent)).sealed, null);
+  const refusedRows = (await s.db.query(`SELECT count(*)::int AS n FROM hl_agent_keys WHERE retire_tried_at IS NOT NULL AND disabled_at IS NULL`)).rows[0].n;
+  assert.equal(refusedRows, 19, 'the rest of the batch: refused, and tried later');
+  // The next pass takes the ones not tried yet first, so the lost key's turn comes.
+  await agentKeys.retire();
+  assert.ok((await s.db.query('SELECT disabled_at FROM hl_agent_keys WHERE key_id = $1', [lostId])).rows[0].disabled_at);
+  assert.equal((await s.ledger.query('SELECT sealed FROM signer.agent_keys WHERE key_id = $1', [lostId])).rows[0].sealed, null);
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_agent_keys WHERE disabled_at IS NULL`)).rows[0].n, 25, 'the ids never made wait for room');
+});
+
+test('a shred racing a make of the same account\'s key shreds it', { skip }, async t => {
+  const s = await setup(t);
+  const a = await account(s.db);
+  const id = `hl-agent-${'d'.repeat(32)}`;
+  // The make lands between the shred's update and its read: the row is this account's, so it's shredded, not refused.
+  const query = s.ledger.query;
+  let raced = false;
+  t.after(() => { s.ledger.query = query; });
+  s.ledger.query = async function (text, params) {
+    const r = await query.call(this, text, params);
+    if (!raced && /^\s*UPDATE signer\.agent_keys SET sealed = NULL/.test(text) && r.rowCount === 0) {
+      raced = true;
+      await keystore.make({ venue: 'hyperliquid', key_id: id, account_id: String(a.id) });
+    }
+    return r;
+  };
+  const r = await keystore.shred({ venue: 'hyperliquid', key_id: id, account_id: String(a.id) });
+  s.ledger.query = query;
+  assert.ok(raced);
+  assert.equal(r.shredded, true);
+  assert.equal((await s.ledger.query('SELECT sealed FROM signer.agent_keys WHERE key_id = $1', [id])).rows[0].sealed, null);
+  const other = await account(s.db);
+  await assert.rejects(keystore.shred({ venue: 'hyperliquid', key_id: id, account_id: String(other.id) }), refused('wrong_agent'));
 });
 
 test('the daily check counts the wrap key\'s Decrypts against the signatures logged', { skip }, async t => {

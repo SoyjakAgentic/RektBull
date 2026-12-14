@@ -218,14 +218,19 @@ async function callback(q) {
   }
 }
 
-/** An automatic order from Telegram finished: its result, to the chat it came from. */
+/**
+ * An automatic order from Telegram finished: its result, to the chat it came from, while it's still linked to the
+ * account. Returns false only when Telegram didn't take the message (worth trying again); true when it did, or when
+ * there's no linked chat to tell.
+ */
 async function notify(intent) {
-  if (!intent?.notify_chat) return;
+  if (!intent?.notify_chat) return true;
+  if (!(await chatsOf(intent.account_id)).includes(String(intent.notify_chat))) return true;
   const what = intent.side === 'close' ? `Close ${intent.coin}` : describe({ ...intent, size_usd: Number(intent.size_usd), stop_loss_pct: intent.stop_loss_pct && Number(intent.stop_loss_pct), take_profit_pct: intent.take_profit_pct && Number(intent.take_profit_pct) });
   const text = intent.status === 'done'
     ? `Done: ${what}${Number(intent.filled_usd) > 0 ? `, ${usd(intent.filled_usd)} filled` : ', nothing filled'}.${intent.error ? ` ${intent.error}` : ''}`
     : `Not done: ${what}. ${intent.error || ''}`.trim();
-  await bot.send(String(intent.notify_chat), text).catch(err => logger.warn('telegram perps: result not sent', { error: err.message }));
+  return bot.send(String(intent.notify_chat), text).then(() => true, err => { logger.warn('telegram perps: result not sent', { error: err.message }); return false; });
 }
 
 module.exports = { COMMAND, status, setEnabled, command, callback, notify, parseOpen, openRefusal, describe, TgRefused };

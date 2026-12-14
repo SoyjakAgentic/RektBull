@@ -86,6 +86,97 @@ async function granted(s) {
 
 test.after(() => DB && require('../src/config/db').getPool().end());
 
+test('an approval is refused, never kept waiting, while the owner\'s reshred holds its lock', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const keyFee = require('../src/hyperliquid/keyFee');
+  // A renewal: the account's grant on key A, and a new key B being approved.
+  const { a, g } = await granted(s);
+  const agent = await agentKeyFor(a);
+  s.listed.set(a.wallet, [agent]);
+  s.roles.set(agent, { role: 'agent', data: { user: a.wallet } });
+  const before = await keyFee.credits(a.id);
+  const approvals = () => s.sent.filter(b => b.action?.type === 'approveAgent').length;
+  const { Client } = require('pg');
+  const owner = new Client({ connectionString: DB });
+  await owner.connect();
+  t.after(() => owner.end().catch(() => {}));
+  const unchanged = async () => {
+    assert.deepEqual((await s.db.query('SELECT id, status FROM hl_auto_grants')).rows, [{ id: g.id, status: 'active' }], 'the old grant stays, no new one');
+    assert.equal((await s.db.query('SELECT status FROM hl_agent_keys WHERE address = $1', [agent])).rows[0].status, 'ready');
+    assert.deepEqual(await keyFee.credits(a.id), before, 'the fee given back');
+  };
+  // `reshred` running already: refused before anything goes to Hyperliquid.
+  await owner.query('SELECT pg_advisory_lock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  const sent = approvals();
+  await assert.rejects(auto.grant(a, await grantBody(a, agent, 3)), err => err.code === 'restoring' && err.status === 503);
+  assert.equal(approvals(), sent, 'nothing sent to Hyperliquid');
+  await unchanged();
+  await owner.query('SELECT pg_advisory_unlock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  // `reshred` starting while the approval is at Hyperliquid: refused at once, not left holding a connection until it ends.
+  s.onApprove = () => owner.query('SELECT pg_advisory_lock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  const started = Date.now();
+  await assert.rejects(auto.grant(a, await grantBody(a, agent, 3)), err => err.code === 'restoring');
+  assert.ok(Date.now() - started < 2000, 'not kept waiting');
+  s.onApprove = null;
+  await unchanged();
+  await owner.query('SELECT pg_advisory_unlock($1)', [agentKeys.RESTORE_LOCK_ID]);
+  // Once it's done, the same approval goes through.
+  assert.equal((await auto.grant(a, await grantBody(a, agent, 3))).status, 'active');
+  // The script's lock is the same number.
+  assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'scripts', 'hl-agent-keys.js'), 'utf8'), new RegExp(`RESTORE_LOCK_ID = ${agentKeys.RESTORE_LOCK_ID};`));
+});
+
+test('the trade pass never tells Telegram of cancellations: its own job does, once, to a chat still linked', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const { a, g } = await granted(s);
+  const bot = require('../src/providers/telegramBot');
+  const send = bot.send;
+  t.after(() => { bot.send = send; });
+  const said = [];
+  bot.send = async (chat, text) => { said.push({ chat, text }); return new Promise(() => {}); }; // Telegram never answers
+  await s.db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '4242', now())`, [a.id]);
+  const cancelled = (chat, ago) => s.db.query(
+    `INSERT INTO hl_auto_intents (id, grant_id, account_id, coin, side, size_usd, leverage, source, status, notify_chat, error, finished_at)
+     VALUES (gen_random_uuid(), $1, $2, 'BTC', 'close', 50, 2, 'user', 'cancelled', $3, 'Cancelled: test.', now() - make_interval(mins => $4))`, [g.id, a.id, chat, ago]);
+  await cancelled('4242', 1); // just now, linked
+  await cancelled('4242', 90); // over an hour ago
+  await cancelled('5555', 1); // a chat no longer linked to the account
+  await auto.tick();
+  assert.deepEqual(said, [], 'the pass sends nothing');
+  const running = auto.notifyCancelled(); // its own job: Telegram hanging holds up only itself
+  await new Promise(done => setTimeout(done, 200));
+  assert.deepEqual(said.map(m => m.chat), ['4242']);
+  assert.match(said[0].text, /^Not done: Close BTC\. Cancelled: test\./);
+  void running;
+  bot.send = async (chat, text) => { said.push({ chat, text }); return {}; };
+  await auto.notifyCancelled();
+  assert.equal(said.length, 1, 'each told once; the old one and the unlinked chat never');
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 0);
+  // Telegram refusing a message: it's unmarked and tried again next run, and the run goes on to the next one.
+  await cancelled('4242', 2);
+  await cancelled('4242', 1);
+  let refuse = true;
+  bot.send = async (chat, text) => { if (refuse) { refuse = false; throw new Error('telegram down'); } said.push({ chat, text }); return {}; };
+  await auto.notifyCancelled();
+  assert.equal(said.length, 2, 'the next one still sent');
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 1, 'the refused one waits');
+  await auto.notifyCancelled();
+  assert.equal(said.length, 3, 'sent on the next run');
+  assert.equal((await s.db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE cancel_notified_at IS NULL`)).rows[0].n, 0);
+  // A chat Telegram keeps refusing, with 20 older notices: they go behind a newer one for another chat, every run.
+  await s.db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '6666', now())`, [a.id]);
+  for (let i = 0; i < 20; i++) await cancelled('6666', 30);
+  bot.send = async (chat, text) => { if (chat === '6666') throw new Error('blocked by the user'); said.push({ chat, text }); return {}; };
+  await auto.notifyCancelled(); // tries the 20, all refused
+  await cancelled('4242', 1);
+  await auto.notifyCancelled();
+  assert.equal(said.length, 4, 'the newer one sent first, not crowded out');
+  assert.equal(said[3].chat, '4242');
+  // The job is run on its own, beside the trade pass.
+  assert.equal(require('../src/admin/jobs').JOBS.hl_telegram_cancelled.role, 'trade');
+  assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'src', 'server.js'), 'utf8'), /jobs\.run\('hl_telegram_cancelled', \(\) => require\('\.\/hyperliquid\/auto'\)\.notifyCancelled\(\)\)/);
+});
+
 test('who may ask for a key, how often, and how many may be open', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const a = await account(s.db);

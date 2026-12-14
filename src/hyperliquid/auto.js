@@ -252,8 +252,10 @@ async function grant(account, body, { before, place = null } = {}) {
   const held = await keyFee.hold(account.id, id, body?.key_fee_usd);
   let g;
   try {
+    await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
     await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
     g = await db.tx(async c => {
+      await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
       await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
       await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
       await c.query(
@@ -716,6 +718,35 @@ async function reconcile() {
     } catch (err) {
       logger.warn('automatic perps order not reconciled yet', { intent: r.id, error: err.message });
     }
+  }
+}
+
+/**
+ * Cancelled orders asked for from Telegram, however they were cancelled (the user's stop or a replacement approval, a
+ * grant ended, RektBull's pause, the owner's shred or reshred, none of which can reach Telegram themselves): each is
+ * told to its chat once (marked first, so a run that stops never tells it twice), so a close the chat asked for never
+ * goes unanswered while the position stays open. A job of its own (`hl_telegram_cancelled`, src/server.js), never
+ * inside the trade pass: a slow Telegram never holds up orders or protection. Only cancellations of the last hour are
+ * told; older ones are marked without a message, and telegram/perps.js sends only to a chat still linked to the account.
+ * A message Telegram doesn't take is tried again next run (a timed-out one may then arrive twice).
+ */
+async function notifyCancelled() {
+  await db.query(
+    `UPDATE hl_auto_intents SET cancel_notified_at = now()
+     WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL AND finished_at <= now() - interval '1 hour'`);
+  // One at a time, each marked just before its message: a run that stops loses at most the one it was sending (which
+  // may have reached Telegram), never the rest. One Telegram didn't take is unmarked, for the next run (within the hour),
+  // and goes behind every one not yet tried, so a chat Telegram keeps refusing never holds up anyone else's.
+  const start = new Date();
+  for (let n = 0; n < 20; n++) {
+    const { rows: [row] } = await db.query(
+      `UPDATE hl_auto_intents SET cancel_notified_at = now() WHERE id = (
+         SELECT id FROM hl_auto_intents WHERE status = 'cancelled' AND notify_chat IS NOT NULL AND cancel_notified_at IS NULL
+           AND (cancel_notify_failed_at IS NULL OR cancel_notify_failed_at < $1)
+         ORDER BY cancel_notify_failed_at NULLS FIRST, finished_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`, [start]);
+    if (!row) return;
+    const sent = await require('../telegram/perps').notify(row).catch(err => { logger.warn('telegram cancellation not sent', { intent: row.id, error: err.message }); return false; });
+    if (!sent) await db.query('UPDATE hl_auto_intents SET cancel_notified_at = NULL, cancel_notify_failed_at = clock_timestamp() WHERE id = $1', [row.id]);
   }
 }
 
@@ -1299,5 +1330,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, overview, cancel,
-  reconcile, restoreExits, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
+  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
 };

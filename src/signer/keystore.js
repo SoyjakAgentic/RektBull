@@ -71,13 +71,23 @@ async function seal(key, bound) {
 }
 
 /** A key's row as the trade service may see it: never the sealed key. */
+/** Refuses once HL_AGENT_KEYS_MAX rows were written in 24 hours (made keys and empty ones). Under MAKE_LOCK_ID. */
+async function dayRoom(c) {
+  const { rows: [made] } = await c.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours'`);
+  if (made.n >= env.hlAgentKeysMax) {
+    logger.error('signer: agent keys refused, the most a day made', { made: made.n, max: env.hlAgentKeysMax });
+    no('The signing service made its most agent keys for a day.', 429, 'keys_full');
+  }
+}
+
 const present = r => ({ key_id: r.key_id, venue: r.venue, address: r.address, shredded: !!r.shredded_at });
 
 /**
  * Makes an agent key for this account (the trade service's request), or gives the address of the one already made
  * under this id for it (a request whose answer was lost). Refused for a shredded id, another account's id, and past
- * HL_AGENT_KEYS_MAX keys made in 24 hours (a trade service asking for keys without end). A key made counts even once
- * shredded (it keeps its address); an id shredded before it was made (no address) doesn't.
+ * HL_AGENT_KEYS_MAX rows written in 24 hours (a trade service asking for keys without end): a key made counts even once
+ * shredded, and so does an id shredded before it was made (an empty row, which also takes room), and the empty rows the
+ * owner's `reshred` leaves after a restore (so a restore doesn't hand the day's allowance back).
  */
 async function make(req) {
   const { venue, keyId, accountId } = checkRequest(req);
@@ -94,11 +104,7 @@ async function make(req) {
   // One make at a time, from the count to the insert, so two can't both pass the day's limit.
   const r = await ledger.tx(async c => {
     await c.query('SELECT pg_advisory_xact_lock($1)', [MAKE_LOCK_ID]);
-    const { rows: [made] } = await c.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours' AND address IS NOT NULL`);
-    if (made.n >= env.hlAgentKeysMax) {
-      logger.error('signer: agent keys refused, the most a day made', { made: made.n, max: env.hlAgentKeysMax });
-      no('The signing service made its most agent keys for a day.', 429, 'keys_full');
-    }
+    await dayRoom(c);
     const key = newKey();
     try {
       const address = addressOf(key);
@@ -164,13 +170,31 @@ async function open(row, c) {
 async function shred(req) {
   const { venue, keyId, accountId } = checkRequest(req);
   const reason = String(req.reason || 'ended').slice(0, 200);
-  const { rows: [r] } = await ledger.query(
-    `INSERT INTO signer.agent_keys (key_id, venue, account_id, shredded_at, shred_reason) VALUES ($1, $2, $3, now(), $4)
-     ON CONFLICT (key_id) DO UPDATE SET sealed = NULL, shredded_at = COALESCE(signer.agent_keys.shredded_at, now()),
-       shred_reason = COALESCE(signer.agent_keys.shred_reason, EXCLUDED.shred_reason)
-     WHERE signer.agent_keys.account_id = EXCLUDED.account_id AND signer.agent_keys.venue = EXCLUDED.venue
-     RETURNING *`, [keyId, venue, accountId, reason]);
-  if (!r) no('That key id belongs to another account.', 409, 'wrong_agent');
+  const update = c => c.query(
+    `UPDATE signer.agent_keys SET sealed = NULL, shredded_at = COALESCE(shredded_at, now()), shred_reason = COALESCE(shred_reason, $4)
+     WHERE key_id = $1 AND venue = $2 AND account_id = $3 RETURNING *`, [keyId, venue, accountId, reason]);
+  const owned = async c => {
+    const { rows: [r] } = await update(c);
+    if (r) return r;
+    const { rows: [other] } = await c.query('SELECT account_id, venue FROM signer.agent_keys WHERE key_id = $1', [keyId]);
+    if (!other) return null;
+    // This account's own key, made between the update and this read (a make on its way): shredded now.
+    if (other.account_id === accountId && other.venue === venue) return (await update(c)).rows[0];
+    no('That key id belongs to another account.', 409, 'wrong_agent');
+  };
+  // A key made: shredded at once. An id not made yet: an empty row, so a make still on its way finds it shredded; it
+  // takes room, so it counts against the day's limit like a make (under the same lock), which bounds what any caller
+  // can write for ids it never had made.
+  const r = await owned(ledger) || await ledger.tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1)', [MAKE_LOCK_ID]);
+    const made = await owned(c); // made while this waited for the lock
+    if (made) return made;
+    await dayRoom(c);
+    const { rows: [row] } = await c.query(
+      `INSERT INTO signer.agent_keys (key_id, venue, account_id, shredded_at, shred_reason) VALUES ($1, $2, $3, now(), $4) RETURNING *`,
+      [keyId, venue, accountId, reason]);
+    return row;
+  });
   logger.info('signer: agent key shredded', { key: keyId, venue, account: accountId, reason });
   return present(r);
 }

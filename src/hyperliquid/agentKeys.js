@@ -37,6 +37,9 @@ const MAX_TRIES = 5;
 const MIN_FUNDS_USD = 10; // Hyperliquid's smallest order: an account with less can't trade, so it gets no key
 const ACCOUNT_KEYS_LOCK_ID = 727048; // with the account's id: one request at a time per account (test/advisoryLocks.test.js)
 const KEYS_CAP_LOCK_ID = 727049; // one request at a time across accounts while the most open keys is checked
+// Shared by every approval (restoreGate()), taken alone by the owner's `reshred` (scripts/hl-agent-keys.js, the same
+// number) while it reads the keys a restore lost and ends them: approvals are refused meanwhile, none claims a lost key.
+const RESTORE_LOCK_ID = 727063;
 const KEY_ID = /^hl-agent-[0-9a-f]{32}$/;
 const RING = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}$/;
 
@@ -135,7 +138,19 @@ async function claimable(account, address, { marginMs = 60000 } = {}) {
  * The grant's key: this account's ready key with this address, marked as the grant's (inside the grant's transaction).
  * Refused for any other: another account's, one already approved, one past its 24 hours.
  */
+/**
+ * Refuses while the owner's `reshred` runs, never waits on it: in the grant's transaction (`c`), held to its end, taken
+ * first, before the grant touches any row `reshred` may update; with the pool (`db`), a check before the approval goes
+ * to Hyperliquid, released at once. Not waiting keeps an approval from holding a pool connection, and its transaction's
+ * time and fee hold, for as long as a restore takes.
+ */
+async function restoreGate(c) {
+  const { rows: [r] } = await c.query('SELECT pg_try_advisory_xact_lock_shared($1) AS ok', [RESTORE_LOCK_ID]);
+  if (!r.ok) no('RektBull is restoring its signing service. Nothing was approved; try again in a few minutes.', 503, 'restoring');
+}
+
 async function claim(c, account, address, grantId) {
+  await restoreGate(c); // held already when the grant took it first; a key `reshred` ended is refused below
   const { rows: [k] } = await c.query(
     `UPDATE hl_agent_keys SET status = 'granted', grant_id = $3, granted_at = now()
      WHERE account_id = $1 AND address = $2 AND status = 'ready' AND created_at > now() - make_interval(secs => $4) RETURNING *`,
@@ -232,12 +247,16 @@ async function retire() {
     `UPDATE hl_agent_keys k SET status = 'ended', ended_at = now() FROM hl_auto_grants g
      WHERE k.status = 'granted' AND g.id = k.grant_id AND (g.status <> 'active' OR g.valid_until <= now())`);
   await db.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
-  // Each storage in its own batch: one whose service is down never holds up the other's.
+  // Each storage in its own batch: one whose service is down never holds up the other's. Keys made (with an address)
+  // first, and one refused last time after those not tried yet: an id never made, refused while the signing service's
+  // day is full, never holds up the shredding of a key that was made.
+  const order = 'ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at';
   const { rows } = await db.query(
-    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ORDER BY ended_at LIMIT 20)
+    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ${order} LIMIT 20)
      UNION ALL
-     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ORDER BY ended_at LIMIT 20)`,
+     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ${order} LIMIT 20)`,
     [Boolean(ring())]);
+  const tried = row => db.query('UPDATE hl_agent_keys SET retire_tried_at = now() WHERE id = $1', [row.id]).catch(() => {});
   for (const row of rows) {
     if (row.storage === 'envelope') {
       try {
@@ -247,6 +266,7 @@ async function retire() {
         logger.info('hyperliquid agent key shredded', { key: row.id, status: row.status });
       } catch (err) {
         logger.error('hyperliquid agent key not shredded yet: it will be tried again', { key: row.id, error: err.message });
+        await tried(row);
       }
       continue;
     }
@@ -262,6 +282,7 @@ async function retire() {
       logger.info('hyperliquid agent key disabled', { key: row.id, status: row.status });
     } catch (err) {
       logger.error('hyperliquid agent key not disabled yet: it will be tried again', { key: row.id, error: err.message });
+      await tried(row);
     }
   }
 }
@@ -306,6 +327,7 @@ async function signerAt(keyVersion, expected) {
 }
 
 module.exports = {
+  RESTORE_LOCK_ID, restoreGate,
   KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring, storage, whyNoKeys,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };
