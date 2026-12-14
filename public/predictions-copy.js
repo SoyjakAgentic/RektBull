@@ -20,18 +20,21 @@
   const signalId = Number(new URLSearchParams(location.search).get('signal')) || null;
 
   const nameOf = leader => o?.follows.find(f => f.leader === leader)?.label || short(leader);
+  /** Asks once more before thin books are taken (polymarket/copy.js optIns()), naming the risk. False: the user backed out. */
+  const confirmThin = () => window.confirm(`You're choosing to copy this trader automatically also where the book is thin:\n\n${o.opt_ins.thin_books.notice}\n\n${o.most_you_can_lose}\n\nGo ahead?`);
 
   function followCard(f) {
     const id = x => `cp-${x}-${f.id}`;
     return el('div', { class: 'tile small' },
       el('strong', {}, f.label || short(f.leader)), ' ', el('a', { href: `https://polymarket.com/profile/${f.leader}`, target: '_blank', rel: 'noopener' }, short(f.leader)),
-      ` · ${f.automatic ? 'copied automatically' : 'copy with a tap'} · $${f.order_usd} a copy, at most ${f.max_over_cents}¢ past their price${f.follow_sells ? ', following their sales' : ''}`,
+      ` · ${f.automatic ? 'copied automatically' : 'copy with a tap'} · $${f.order_usd} a copy, at most ${f.max_over_cents}¢ past their price${f.follow_sells ? ', following their sales' : ''}${f.thin_books ? ', also in thin books' : ''}`,
       el('div', { class: 'row' },
         el('label', { class: 'inline' }, '$', el('input', { type: 'number', min: '5', step: '1', value: f.order_usd, size: '6', id: id('usd') })),
         el('label', { class: 'inline' }, el('input', { type: 'number', min: '0', max: '20', step: '0.5', value: f.max_over_cents, size: '4', id: id('over') }), '¢'),
         el('label', { class: 'inline' }, el('input', { type: 'checkbox', id: id('auto'), ...(f.automatic ? { checked: '' } : {}) }), ' automatic'),
         el('label', { class: 'inline' }, el('input', { type: 'checkbox', id: id('sells'), ...(f.follow_sells ? { checked: '' } : {}) }), ' sales'),
         el('label', { class: 'inline' }, el('input', { type: 'checkbox', id: id('alerts'), ...(f.alerts ? { checked: '' } : {}) }), ' alerts'),
+        el('label', { class: 'inline', title: o?.opt_ins?.thin_books?.notice || '' }, el('input', { type: 'checkbox', id: id('thin'), ...(f.thin_books ? { checked: '' } : {}) }), ' thin books'),
         el('button', { type: 'button', onclick: () => save(f) }, 'Save'),
         el('button', { type: 'button', class: 'danger', onclick: () => stop(f) }, 'Stop following')));
   }
@@ -55,6 +58,8 @@
       $('copy-disclosures').hidden = false;
       $('copy-disclosures').replaceChildren(...Object.entries(LABELS).filter(([k]) => o[k]).flatMap(([k, n]) => [el('dt', {}, n), el('dd', {}, o[k])]));
       $('cp-auto').disabled = !o.automatic_enabled || o.session?.status !== 'active';
+      $('cp-optins-wrap').hidden = !o.opt_ins?.thin_books;
+      $('cp-thin-notice').textContent = o.opt_ins?.thin_books?.notice || '';
       $('cp-auto').title = !o.automatic_enabled ? o.automatic_why_off : o.session?.status !== 'active' ? 'Turn on automatic trading below first.' : '';
       const live = o.follows.filter(f => f.status === 'active');
       $('copy-follows').replaceChildren(...live.map(followCard));
@@ -130,12 +135,15 @@
     try {
       if (!RB.signedIn()) throw new Error('Sign in with your wallet first (the button at the top right).');
       if ($('cp-auto').checked && !window.confirm(`${o.automatic}\n\n${o.enforced_by_rektbull}\n\n${o.fee}\n\n${o.most_you_can_lose}\n\nCopy this trader automatically?`)) return;
+      const thin = $('cp-thin').checked;
+      if (thin && !confirmThin()) return;
       const r = await api('POST', '/v1/polymarket/copy/follows', {
+        thin_books: thin, ...(thin ? { accept_risks: true } : {}),
         leader: $('cp-leader').value.trim(), label: $('cp-label').value.trim() || null, order_usd: Number($('cp-usd').value), max_over_cents: Number($('cp-over').value),
         min_leader_usd: Number($('cp-min-leader').value), min_hours_left: Number($('cp-hours').value), alerts: $('cp-alerts').checked, automatic: $('cp-auto').checked, follow_sells: $('cp-sells').checked,
       });
       msg(`Following. ${r.note}`, 'ok');
-      $('cp-leader').value = ''; $('cp-label').value = ''; $('cp-trader').replaceChildren();
+      $('cp-leader').value = ''; $('cp-label').value = ''; $('cp-thin').checked = false; $('cp-trader').replaceChildren();
       await load();
     } catch (err) { msg(err.message, 'bad'); }
   }
@@ -144,7 +152,15 @@
     const v = x => $(`cp-${x}-${f.id}`);
     try {
       if (v('auto').checked && !f.automatic && !window.confirm(`${o.automatic}\n\n${o.enforced_by_rektbull}\n\n${o.fee}\n\n${o.most_you_can_lose}\n\nCopy this trader automatically?`)) return;
-      await api('PUT', `/v1/polymarket/copy/follows/${f.id}`, { order_usd: Number(v('usd').value), max_over_cents: Number(v('over').value), automatic: v('auto').checked, follow_sells: v('sells').checked, alerts: v('alerts').checked });
+      const thinOn = v('thin').checked && !f.thin_books;
+      if (thinOn && !confirmThin()) return;
+      await api('PUT', `/v1/polymarket/copy/follows/${f.id}`, {
+        order_usd: Number(v('usd').value), max_over_cents: Number(v('over').value), automatic: v('auto').checked, follow_sells: v('sells').checked, alerts: v('alerts').checked,
+        thin_books: v('thin').checked, ...(thinOn ? { accept_risks: true } : {}),
+        // the follow as this page shows it: a save from a page older than another save is refused, not written over it
+        seen: { order_usd: f.order_usd, max_over_cents: f.max_over_cents, automatic: f.automatic, follow_sells: f.follow_sells, alerts: f.alerts, thin_books: f.thin_books,
+          min_hours_left: f.min_hours_left, min_leader_usd: f.min_leader_usd, label: f.label },
+      });
       msg('Saved.', 'ok');
       await load();
     } catch (err) { msg(err.message, 'bad'); }

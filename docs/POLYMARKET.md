@@ -273,11 +273,38 @@ never waits.
   per-order limit and what's left of its 24-hour limit (shared with the AI's entries), at least $5, at no more than
   the trader's price plus the user's limit. Not chased: if the book has moved past it, nothing is sent. Not in a
   market closing within the user's minimum hours.
-- **Not in a thin market.** A copy is priced from the trader's own fill, so in a thin market a trader could rest
-  orders far from fair value and trade with themselves to set it. A copy (buy or sale) is sent only where the best
-  bid and ask are at most `POLYMARKET_COPY_MAX_SPREAD_CENTS` (5¢) apart and the market's liquidity is at least
-  `POLYMARKET_COPY_MIN_LIQUIDITY_USD` ($5,000), and fills at most `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` (5%) past the
-  best price. Otherwise it's refused with the reason, and nothing is sent.
+- **Not in a thin market, unless the user opts in.** A copy is priced from the trader's own fill, so in a thin market
+  a trader could rest orders far from fair value and trade with themselves to set it. A copy (buy or sale) is sent
+  only where the best bid and ask are at most `POLYMARKET_COPY_MAX_SPREAD_CENTS` (5¢) apart and the market's liquidity
+  is at least `POLYMARKET_COPY_MIN_LIQUIDITY_USD` ($5,000), and fills at most `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` (5%)
+  past the best price. Otherwise it's refused with the reason, and nothing is sent.
+  **Thin books** are a market risk the user may opt into, per followed trader (`thin_books` on
+  `polymarket_copy_follows`; `optIns()` in `src/polymarket/copy.js`): the page shows its risk notice (the trader can
+  set the price their copiers pay, or get, in a thin book) and asks once more, and turning it on is refused without
+  `accept_risks: true`. It waives only the spread and liquidity checks. Never waived: a book with no bid or no ask, the
+  trader's price plus (or, on a sale, minus) the user's limit, the slippage cap, the stop date, and on a buy the
+  per-order and 24-hour limits and the region (a sale, an exit, is never stopped by the region, as above). The choice is
+  read again just before each copy, so turning it off holds for the next copy, and turning it on is accepted against
+  the follow as it's saved.
+- **Each trade is copied with the follow as it is then**: a pass that reads several of the trader's trades reads the
+  follow again before each, so a stop or a change saved during the pass holds from the next trade. A save is written
+  only over the settings it read (one it leaves out is kept as read): if another save changed the follow since, it's
+  refused (`changed`) and nothing of it is written. The page also sends the follow as it showed it (`seen`), so a page
+  older than another save is refused too, and can't put older settings back. Thin books are turned on only in a
+  session the wallet that authorised the Session Key signed in to (`other_wallet` otherwise); turning them off is
+  never refused. The choice is kept as that wallet's (`thin_books_by`), and the waiver holds only while the key
+  copying trades with was authorised by that same wallet: after a key from another wallet, thin books must be turned
+  on again with it. While they stay on, only that wallet can make the follow copy more (automatic turned on, a larger
+  order or price limit, a shorter time left or a smaller trade from the trader, sales followed; `other_wallet`
+  otherwise); copying less, and turning thin books off, are open to any wallet signed in to the account. A copied sale
+  into a thin book whose thin-books choice can't be read sells nothing and says so, so the user can sell it themselves.
+- **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
+  planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
+  may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
+- **Each trade is copied with the follow as it is then**, read again per trade, so a stop or a change saved during a
+  pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass reads it
+  again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
+  it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still

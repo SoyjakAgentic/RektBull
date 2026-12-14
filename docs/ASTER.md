@@ -101,12 +101,29 @@ their limits.
   Automatic trading stays off until the IP list is set.
 - **The limits** (per trade, per 24 hours, leverage, markets) are enforced by RektBull's trade service, **not onchain
   and not by Aster**. The page says so, and that the most a user can lose is the margin in their Aster account.
-- **Every order** is checked just before it's signed, against prices read then: deep markets only (24-hour volume of
-  at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
-  (0.5%) of the mark, and refused when the mark and index disagree by more; isolated margin, at most
+- **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep
+  ones only (24-hour volume of at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M) unless the user opted into thin markets
+  (below); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
+  (0.5%) of the mark (its limit rounded to the tick toward the mark, so rounding never widens the band), and refused
+  when the mark and index disagree by more; isolated margin, at most
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
+- **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
+  markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
+  key: the page shows its risk notice (a few trades can move the price; partial fills; an exit or stop-loss far past
+  its price, or not at all) and asks once more, and the grant is refused without `accept_risks: true`. It's stored on
+  the grant (`aster_auto_grants.opt_ins`), applies to copy trading too, and is checked when an order is queued and
+  again, against the grant as it is then, before the symbol's margin and leverage are set and just before the order
+  is sent. While the key is on, the user changes it without approving the key again (`POST /v1/aster/auto/opt-ins`,
+  so copy trading and its queued exits carry on): the request names the grant the page showed (`grant_id`; a grant
+  approved since keeps its own choice), turning a risk on needs `accept_risks: true` and a session the wallet that
+  approved the key signed in to, checked against the grant as it's written, and turning one off is never refused.
+  An opening is queued only for the wallet that approved the key, and a copy's opening only while its follow is on
+  (checked again before it's sent). Never waived, opted in or not: only markets Aster lists, the price band of the mark, the mark and index
+  agreeing, isolated margin, the leverage caps, the user's limits and region, and the relay's rules (no transfer or
+  withdrawal). The price band and the mark and index check apply to the orders RektBull sends: a stop-loss or
+  take-profit, once triggered, is filled by Aster at market, and the notice says so.
 - **What filled is read from Aster's final answer.** Aster answers a new order with `ACK` (the order as accepted,
   before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
   intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by
@@ -122,7 +139,9 @@ their limits.
   it stays `failed`. An order Aster answered but RektBull couldn't record (its database write failed) is `unknown` too,
   read back the same way, keeping its stop-loss and take-profit. A copy's close and the close of its rest are recorded in
   one transaction: both or neither.
-- **A copy's close takes only the copy.** It closes at most what the copy filled, on its side, less what earlier closes
+- **A copy's close takes only the copy.** It's sent only in the Aster account the copy was opened in (a copy opened under
+  an earlier grant for another wallet is never closed, sized or read back through the new one: the user closes it there),
+  and closes at most what the copy filled, on its side, less what earlier closes
   of it took and less what its own stop-loss or take-profit already filled of it (one can fill in part), and nothing
   once either filled in full (or together they used it up): then nothing is sent, and what still rests of them is
   cancelled, so it can't close the user's own position later. A copy whose outcome is still `unknown`

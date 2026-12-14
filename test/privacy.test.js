@@ -69,9 +69,16 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
   });
 
   await t.test('download: everything about the account in one file; not with an extension token', async () => {
+    // A stopped follow whose thin-book choice (and the wallet that accepted it) is still kept.
+    await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, status, thin_books, thin_books_by) VALUES (gen_random_uuid(), $1, $2, 5, 'stopped', true, $3)`, [acct.id, '0x' + 'cd'.repeat(20), acct.wallet]);
+    // An ended Aster grant, with the market risk the user opted into.
+    await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, opt_ins, status, ended_at)
+      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now(), 50, 200, 3, '{thin}', 'revoked', now())`, [acct.id, acct.wallet]);
     const r = await call('GET', '/v1/me/export');
     assert.equal(r.status, 200);
+    assert.deepEqual(r.body.aster_auto_grants[0].opt_ins, ['thin']);
     assert.equal(r.body.account.email, 'me@example.com');
+    assert.deepEqual([r.body.polymarket_copy_follows[0].thin_books, r.body.polymarket_copy_follows[0].thin_books_by], [true, acct.wallet]);
     assert.equal(r.body.credit_ledger[0].delta_cents, 500);
     assert.equal(r.body.monitored_wallets[0].label, 'main');
     assert.equal(r.body.alert_channels[0].label, '@me');
@@ -88,6 +95,12 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.equal(refused.status, 409);
     assert.match(refused.body.message, /Stop automatic trading first/);
     await db.query(`UPDATE trade_permissions SET status = 'revoked' WHERE account_id = $1`, [acct.id]);
+    // Nor while an Aster grant is on (or a Hyperliquid grant, or a Polymarket Session Key).
+    const { rows: [ag] } = await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
+      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '1 day', 50, 200, 3) RETURNING id`, [acct.id, acct.wallet]);
+    const onAster = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
+    assert.equal(onAster.status, 409); assert.match(onAster.body.message, /Stop automatic trading on Aster/);
+    await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1`, [ag.id]);
     const r = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.deepEqual([r.body.removed.alert_channels, r.body.removed.monitored_wallets, r.body.removed.monitor_alerts, r.body.removed.extension_links, r.body.removed.email], [1, 1, 1, 1, 1]);
@@ -95,6 +108,7 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.equal(after.account.email, null);
     assert.deepEqual([after.monitored_wallets, after.alert_channels, after.extension_links, after.monitor_alerts], [[], [], [], []]);
     assert.ok(after.credit_ledger.length && after.runs.length, 'payment records stay');
+    assert.deepEqual([after.polymarket_copy_follows[0].thin_books, after.polymarket_copy_follows[0].thin_books_by], [false, null], 'the wallet that accepted thin books goes too');
     assert.equal((await call('GET', '/v1/me', null, ext)).status, 401, 'the extension link is gone');
   });
 
