@@ -1,13 +1,16 @@
 /**
  * A stand-in for Google Cloud KMS's KeyManagementServiceClient, for the Hyperliquid agent keys (agentKeys.js): keys made
  * on request, each a real secp256k1 key held here, signing with DER signatures as KMS does, so KmsSigner's own parsing
- * runs. It records every call and every signature, and can be told to make a key that looks imported or still pending.
+ * runs; and the signing service's wrap key (signer/keystore.js), sealing with AES-GCM bound to the data it's given. It records every call and every signature, and can be told to make a key that looks imported or still pending.
  * Its public keys and signatures go through KMS's real wire format and integrity fields (kmsWire.js).
  */
+const crypto = require('crypto');
 const { ethers } = require('ethers');
 const { wire } = require('./kmsWire');
 
 const RING = 'projects/rektbull-test/locations/us-central1/keyRings/hl-agents';
+// The signing service's wrap key (signer/keystore.js), on a ring of its own.
+const WRAP_KEY = 'projects/rektbull-test/locations/us-central1/keyRings/signer/cryptoKeys/agent-wrap';
 const SPKI = Buffer.from('3056301006072a8648ce3d020106052b8104000a034200', 'hex'); // SubjectPublicKeyInfo, secp256k1
 
 const derInt = n => {
@@ -17,10 +20,41 @@ const derInt = n => {
 };
 const der = (r, s) => { const body = Buffer.concat([derInt(r), derInt(s)]); return Buffer.concat([Buffer.from([0x30, body.length]), body]); };
 
-function fakeKms({ pendingReads = 0, imported = false, protectionLevel = 'HSM' } = {}) {
+function fakeKms({ pendingReads = 0, imported = false, protectionLevel = 'HSM', wrapProtection = 'HSM', tamper } = {}) {
   const keys = new Map(); // version name → { wallet, state, pending, importJob, protectionLevel, labels }
+  const secret = crypto.randomBytes(32); // the wrap key's own key, never outside this stand-in
   const k = {
     calls: [], signs: new Map(), keys,
+    // The wrap key: its state (ENABLED, or DISABLED to stop every sealed key), whether the caller may use it, and each
+    // Encrypt and Decrypt it answered (successful ones only, as counted by the audit's log filter).
+    wrap: { state: 'ENABLED', denied: false, encrypts: 0, decrypts: 0 },
+    async encrypt({ name, plaintext, additionalAuthenticatedData }) {
+      if (name !== WRAP_KEY) throw Object.assign(new Error('not found'), { code: 5 });
+      if (k.wrap.denied) throw Object.assign(new Error('permission denied'), { code: 7 });
+      if (k.wrap.state !== 'ENABLED') throw Object.assign(new Error(`the primary version is ${k.wrap.state}`), { code: 9 });
+      const iv = crypto.randomBytes(12);
+      const c = crypto.createCipheriv('aes-256-gcm', secret, iv);
+      c.setAAD(Buffer.from(additionalAuthenticatedData || []));
+      const body = Buffer.concat([c.update(Buffer.from(plaintext)), c.final()]);
+      k.wrap.encrypts++;
+      return [{ name: `${WRAP_KEY}/cryptoKeyVersions/1`, ciphertext: Buffer.concat([iv, c.getAuthTag(), body]), protectionLevel: wrapProtection }];
+    },
+    async decrypt({ name, ciphertext, additionalAuthenticatedData }) {
+      if (name !== WRAP_KEY) throw Object.assign(new Error('not found'), { code: 5 });
+      if (k.wrap.denied) throw Object.assign(new Error('permission denied'), { code: 7 });
+      if (k.wrap.state !== 'ENABLED') throw Object.assign(new Error(`the key version is ${k.wrap.state}`), { code: 9 });
+      const b = Buffer.from(ciphertext);
+      try {
+        const d = crypto.createDecipheriv('aes-256-gcm', secret, b.subarray(0, 12));
+        d.setAuthTag(b.subarray(12, 28));
+        d.setAAD(Buffer.from(additionalAuthenticatedData || []));
+        const plaintext = Buffer.concat([d.update(b.subarray(28)), d.final()]);
+        k.wrap.decrypts++;
+        return [{ plaintext, usedPrimary: true, protectionLevel: wrapProtection }];
+      } catch {
+        throw Object.assign(new Error('Decryption failed: the ciphertext is invalid.'), { code: 3 });
+      }
+    },
     async createCryptoKey({ parent, cryptoKeyId, cryptoKey }) {
       k.calls.push(['createCryptoKey', cryptoKeyId]);
       const version = `${parent}/cryptoKeys/${cryptoKeyId}/cryptoKeyVersions/1`;
@@ -59,13 +93,24 @@ function fakeKms({ pendingReads = 0, imported = false, protectionLevel = 'HSM' }
       v.state = cryptoKeyVersion.state;
       return [{ name: cryptoKeyVersion.name, state: v.state }];
     },
+    /**
+     * Whether the key with this address can sign nothing again: its HSM version disabled in KMS, or its sealed copy
+     * shredded by the signing service (signer/keystore.js).
+     */
+    async ended(address) {
+      const st = k.stateOf(address);
+      if (st) return st === 'DISABLED';
+      const { rows: [r] } = await require('../../src/signer/ledger').query('SELECT shredded_at, sealed FROM signer.agent_keys WHERE address = $1', [String(address).toLowerCase()]);
+      if (!r) throw new Error(`no agent key ${address}`);
+      return Boolean(r.shredded_at) && r.sealed === null;
+    },
     /** The state of the key with this address. */
     stateOf(address) {
       for (const v of keys.values()) if (v.wallet.address.toLowerCase() === String(address).toLowerCase()) return v.state;
       return null;
     },
   };
-  return wire(k);
+  return wire(k, { tamper });
 }
 
 /**
@@ -83,7 +128,7 @@ async function agentKeyFor(account, { fundsUsd = 1000 } = {}) {
   throw new Error('the agent key wasn\'t made');
 }
 
-module.exports = { fakeKms, agentKeyFor, RING };
+module.exports = { fakeKms, agentKeyFor, RING, WRAP_KEY };
 
 /**
  * An active grant for this account, written as the grant route writes it, on the account's own new key. With `user`

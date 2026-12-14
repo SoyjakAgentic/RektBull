@@ -15,10 +15,10 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BOT = '123456:TEST-bot-token';
-const { fakeKms, grantRow, RING } = require('../helpers/fakeKms');
+const { fakeKms, grantRow, RING, WRAP_KEY } = require('../helpers/fakeKms');
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', TELEGRAM_BOT_TOKEN: BOT,
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
 const USER = { id: 777000222, first_name: 'Ada', username: 'ada' };
 function initData(fields) {

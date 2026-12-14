@@ -1,6 +1,6 @@
 {
   "about": "Semgrep findings that were reviewed and accepted, each with the reason. scripts/semgrep.mjs fails CI on any warning or error not listed here. A finding is matched by its rule, file and the code on its line. Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
-  "reviewed": "2026-12-03, Semgrep 1.185.0",
+  "reviewed": "2026-12-14, Semgrep 1.185.0",
   "accepted": [
     {
       "rule": "uniswap-callback-not-protected",
@@ -37,6 +37,12 @@
       "file": "src/routes/index.js",
       "code": "const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });",
       "reason": "Not a template engine: auditPdf.render draws a PDF from the stored audit result. runId is used only after contractAudit.report found a completed audit with that id, and is printed as text."
+    },
+    {
+      "rule": "rektbull-no-local-private-key",
+      "file": "src/signer/keystore.js",
+      "code": "return new ethers.Wallet(`0x${key.toString('hex')}`);",
+      "reason": "The owner's decision of 13 December 2026 (CLAUDE.md, the Hyperliquid exception; docs/HYPERLIQUID.md, \"The agent keys\"): Hyperliquid agent keys are kept sealed under the signing service's KMS wrap key (HSM) by default. This is the one place a key is held in memory: RektBull's own agent key (never a user's), opened in the signing service only, by keystore.open, with one KMS Decrypt per signature after the signature is logged, checked against its address, used for that one signature (signer/policy.js) and dropped; its bytes are wiped here. Covered by test/hlAgentKeyEnvelope.test.js; every Decrypt is matched daily against logged signatures (hyperliquid/agentKeyAudit.js)."
     }
   ]
 }

@@ -1,5 +1,6 @@
 /**
- * Who may call the signing service (routes/signer.js): it signs only for the trade service's account (SIGNER_CALLERS);
+ * Who may call the signing service (routes/signer.js): it signs, and makes and shreds agent keys, only for the trade
+ * service's account (SIGNER_CALLERS);
  * the API's account (SIGNER_TERMS_CALLERS) may only hand over terms a user just signed; anyone else, nothing; and in
  * production, with SIGNER_CALLERS unset, no one at all. (Cloud Run verifies the ID token's signature first.) The
  * identity is read only from the token Cloud Run checked: X-Serverless-Authorization when sent, and a request with both
@@ -40,7 +41,12 @@ test('the signing service signs only for the trade service; the API may only han
   assert.ok(passed(await call('/internal/signer/hl/terms', TRADE)));
   // Nobody reads the signing service's terms back (the API keeps the grant's own copy).
   assert.equal((await call('/internal/signer/hl/terms/current', API)).status, 404);
-  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms']) {
+  // Making and shredding agent keys: the trade service only.
+  for (const p of ['/internal/signer/hl/keys', '/internal/signer/hl/keys/shred']) {
+    assert.ok(passed(await call(p, TRADE)));
+    assert.equal((await call(p, API)).status, 403, 'the API never makes or shreds a key');
+  }
+  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms', '/internal/signer/hl/keys', '/internal/signer/hl/keys/shred']) {
     assert.equal((await call(p, 'someone@else.iam.gserviceaccount.com')).status, 403);
     assert.equal((await call(p, null)).status, 403);
   }

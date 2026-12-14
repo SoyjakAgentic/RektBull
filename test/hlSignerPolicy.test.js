@@ -20,10 +20,10 @@ const path = require('path');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
+const { fakeKms, agentKeyFor, RING, WRAP_KEY } = require('./helpers/fakeKms');
 Object.assign(process.env, {
   HL_WEIGHT_PER_MINUTE: '100000', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
-  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING,
+  HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY,
 });
 require('../src/providers/llama').protocols = async () => [];
 const H = require('../public/hl-core.js');
@@ -72,7 +72,8 @@ async function setup(t) {
   agentKeys.setClientForTests(s.kms);
   t.after(() => agentKeys.setClientForTests(null));
   s.agent = await agentKeyFor(acct);
-  s.keyVersion = (await db.query('SELECT key_version FROM hl_agent_keys WHERE address = $1', [s.agent])).rows[0].key_version;
+  s.key = (await db.query('SELECT key_id, key_version, storage, account_id FROM hl_agent_keys WHERE address = $1', [s.agent])).rows[0];
+  assert.equal(s.key.storage, 'envelope', 'kept sealed by the signing service by default');
   return s;
 }
 
@@ -89,7 +90,7 @@ const open = (o = {}) => H.orderWire({ asset: o.asset ?? BTC, isBuy: o.isBuy ?? 
 const close = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', ...o });
 const req = (s, action, o = {}) => {
   const nonce = o.nonce ?? Date.now();
-  return { account: s.wallet, agent: s.agent, key_version: s.keyVersion, action, nonce, expires_after: o.expiresAfter ?? nonce + 30000, purpose: 'test', terms_issued_at: 'termsAt' in o ? o.termsAt : s.termsAt };
+  return { account: s.wallet, agent: s.agent, key_id: s.key.key_id, action, nonce, expires_after: o.expiresAfter ?? nonce + 30000, purpose: 'test', terms_issued_at: 'termsAt' in o ? o.termsAt : s.termsAt };
 };
 const sign = (s, action, o = {}) => policy.sign(req(s, action, o), o.now ? { now: o.now } : undefined);
 const refused = (code, why) => err => {
@@ -197,8 +198,13 @@ test('triggers, leverage, actions and signatures it never signs', { skip: !DB &&
   s.listed = false;
   await assert.rejects(sign(s, H.orderAction([close()])), refused('agent_not_approved'));
   s.listed = true;
-  // A key disabled in KMS signs nothing.
-  for (const v of s.kms.keys.values()) if (v.wallet.address.toLowerCase() === s.agent) v.state = 'DISABLED';
+  // A request naming its key both ways, or neither: nothing.
+  await assert.rejects(policy.sign({ ...req(s, H.orderAction([close()])), key_version: 'projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1' }), refused('bad_request'));
+  await assert.rejects(policy.sign({ ...req(s, H.orderAction([close()])), key_id: undefined }), refused('bad_request'));
+  // Another key's id for this agent: nothing.
+  await assert.rejects(policy.sign({ ...req(s, H.orderAction([close()])), key_id: `hl-agent-${'0'.repeat(32)}` }), refused('agent_key_mismatch'));
+  // A key shredded by the signing service signs nothing.
+  await require('../src/signer/keystore').shred({ venue: 'hyperliquid', key_id: s.key.key_id, account_id: String(s.key.account_id) });
   await assert.rejects(sign(s, H.orderAction([close()])), refused('agent_key_disabled'));
 });
 
