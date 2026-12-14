@@ -75,7 +75,8 @@ const present = r => ({ key_id: r.key_id, venue: r.venue, address: r.address, sh
 /**
  * Makes an agent key for this account (the trade service's request), or gives the address of the one already made
  * under this id for it (a request whose answer was lost). Refused for a shredded id, another account's id, and past
- * HL_AGENT_KEYS_MAX keys made in 24 hours (a trade service asking for keys without end).
+ * HL_AGENT_KEYS_MAX keys made in 24 hours (a trade service asking for keys without end). A key made counts even once
+ * shredded (it keeps its address); an id shredded before it was made (no address) doesn't.
  */
 async function make(req) {
   const { venue, keyId, accountId } = checkRequest(req);
@@ -89,7 +90,7 @@ async function make(req) {
   };
   const had = await existing();
   if (had) return had;
-  const { rows: [made] } = await ledger.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours' AND sealed IS NOT NULL`);
+  const { rows: [made] } = await ledger.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE created_at > now() - interval '24 hours' AND address IS NOT NULL`);
   if (made.n >= env.hlAgentKeysMax) {
     logger.error('signer: agent keys refused, the most a day made', { made: made.n, max: env.hlAgentKeysMax });
     no('The signing service made its most agent keys for a day.', 429, 'keys_full');

@@ -227,10 +227,14 @@ test('the signing service makes at most HL_AGENT_KEYS_MAX keys a day', { skip },
   withEnv(t, { hlAgentKeysMax: 2 });
   const a = await account(s.db);
   const make = n => keystore.make({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
+  const shred = n => keystore.shred({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
+  await shred(5); // shredded before it was made: not a key made
   await make(1);
   await make(2);
   await assert.rejects(make(3), refused('keys_full'));
   assert.equal((await make(1)).key_id, `hl-agent-${'1'.repeat(32)}`, 'one already made is still given back');
+  await shred(1);
+  await assert.rejects(make(3), refused('keys_full'), 'a key made and then shredded still counts for the day');
 });
 
 test('the daily check counts the wrap key\'s Decrypts against the signatures logged', { skip }, async t => {
