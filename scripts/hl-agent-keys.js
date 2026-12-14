@@ -109,6 +109,12 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
   const c = new Client({ connectionString: signerUrl });
   try {
     await c.connect();
+    const yes = flag === '--yes';
+    // Only under the admin panel's Automatic trading stop, read before the keys are: no approval can then claim a lost
+    // key (and be charged for it) between these reads and the ledger's update below (hyperliquid/auto.js grant reads
+    // the stop again with the key claimed).
+    const { rows: [stop] } = await trade.query(`SELECT value FROM admin_settings WHERE key = 'stop:auto_trading'`);
+    if (yes && !stop?.value?.on) throw new Error('Turn on the Automatic trading stop in the admin panel first (and wait a minute), then run this again.');
     const { rows: ended } = await trade.query(`SELECT key_id FROM hl_agent_keys WHERE storage = 'envelope' AND status IN ('ended', 'unused', 'failed')`);
     // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
     const { rows: made } = await trade.query(`SELECT key_id, account_id, status FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
@@ -117,7 +123,6 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
     const { rows: held } = await c.query('SELECT key_id FROM signer.agent_keys WHERE key_id = ANY($1)', [made.map(r => r.key_id)]);
     const have = new Set(held.map(r => r.key_id));
     const lost = made.filter(r => !have.has(r.key_id));
-    const yes = flag === '--yes';
     for (const k of back) log(`${yes ? 'shredding' : 'would shred'}  ${k.address}  ${k.key_id}  account ${k.account_id}`);
     for (const k of lost) log(`${yes ? 'marking shredded' : 'would mark shredded'}  ${k.key_id}  account ${k.account_id}  ${k.status}  (made, but the restore lost it)`);
     if (!yes) { log(`\n${back.length} sealed key(s) the trade service ended are back (of ${ids.length} it ended), and ${lost.length} it made are gone. Run again with --yes to shred them.`); return { back, lost }; }

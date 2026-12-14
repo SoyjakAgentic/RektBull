@@ -49,6 +49,8 @@ async function account(db) {
 const sealedRow = async (s, address) => (await s.ledger.query('SELECT * FROM signer.agent_keys WHERE address = $1', [address])).rows[0];
 const keyRow = async (s, address) => (await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [address])).rows[0];
 const refused = code => err => { assert.equal(err.code, code, err.message); return true; };
+/** The admin panel's Automatic trading stop, which the owner turns on before `reshred`. */
+const stopTrading = () => require('../src/admin/stops').set('auto_trading', true, { wallet: OWNER, reason: 'restoring the signing service' });
 const ledger = require('../src/signer/ledger');
 const openKey = row => ledger.tx(c => keystore.open(row, c)); // opened for one signature, as policy.sign does
 /** Changes env for one test. */
@@ -198,6 +200,7 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   // the key (offered, not yet approved) ended there as unused, so it can't be approved, and `reshred` finds it.
   assert.equal((await keyRow(s, agent)).status, 'unused');
   await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE address = $1`, [agent]); // a restore to before the shred
+  await stopTrading();
   assert.deepEqual((await script.reshred('--yes', { ...dbs, log: () => {} })).back.map(k => k.address), [agent]);
   assert.equal((await sealedRow(s, agent)).sealed, null);
   await assert.rejects(script.shred('0x12', '--yes', dbs), /address/);
@@ -232,6 +235,10 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   const seen = await script.reshred(undefined, { url: DB, signerUrl: DB, log: l => lines.push(l) });
   assert.deepEqual(seen.back.map(k => k.address), [gone]);
   assert.ok((await sealedRow(s, gone)).sealed, 'not without --yes');
+  // Only under the Automatic trading stop: no approval can claim a lost key while it runs.
+  await assert.rejects(script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), /Automatic trading stop/);
+  assert.ok((await sealedRow(s, gone)).sealed, 'nor without the stop');
+  await stopTrading();
   await script.reshred('--yes', { url: DB, signerUrl: DB, log: l => lines.push(l) });
   assert.equal((await sealedRow(s, gone)).sealed, null);
   await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));

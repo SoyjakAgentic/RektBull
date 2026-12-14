@@ -348,7 +348,9 @@ withdraw or transfer. Stopping automatic trading on the Perps page also replaces
 one nobody holds, once the user signs the replacement (`POST /v1/hyperliquid/auto/revoke`); until they do, the page says
 the agent is still approved there. **Restoring the signing service's database** (a backup or a point in time) can bring
 back keys shredded since the point it restores to, and lose keys made since, and the trade service doesn't ask again for
-a key it has recorded ended. So after any restore, before the signing service serves again, the owner runs
+a key it has recorded ended. So after any restore, before the signing service serves again, the owner turns on the
+admin panel's Automatic trading stop (an approval reads it again once it has claimed its key, so none is granted, nor
+charged, for a key the restore lost; `reshred --yes` refuses without it) and runs
 `node scripts/hl-agent-keys.js reshred --yes`, with their own connections to both databases (`DATABASE_URL` and
 `SIGNER_DATABASE_URL`): it shreds again every sealed key the trade service's ledger has ended (the owner's own stops
 included, which `shred` records there too), and marks every key the ledger shows made but the restore lost as shredded,

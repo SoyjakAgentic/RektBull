@@ -217,8 +217,10 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   databases (`DATABASE_URL` and `SIGNER_DATABASE_URL` in the owner's shell): it records the stop in the trade service's
   ledger (the key ended, its grant revoked, its queued orders cancelled), then shreds the key. Either way an agent key
   can only ever trade the account that approved it, never withdraw or transfer.
-- **After restoring the signing service's database** (a backup or a point in time), before it serves again:
-  `node scripts/hl-agent-keys.js reshred` (lists them), then `--yes`, with the same two connections. A restore can bring
+- **After restoring the signing service's database** (a backup or a point in time), before it serves again: turn on
+  the admin panel's **Automatic trading** stop and wait a minute (no approval can then claim a key the restore lost,
+  nor be charged for one; `--yes` refuses without it), then `node scripts/hl-agent-keys.js reshred` (lists them), then
+  `--yes`, with the same two connections, and turn the stop off once the signing service serves again. A restore can bring
   back keys shredded since the point it restores to (the owner's own stops included) and lose keys made since; this
   shreds again every sealed key the trade service has ended, and marks each lost one shredded, so its grant ends on its
   next signature and the account approves a new key.
