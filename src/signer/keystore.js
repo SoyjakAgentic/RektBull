@@ -21,8 +21,7 @@ const { ethers } = require('ethers');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const ledger = require('./ledger');
-const { crc32c, matches } = require('../lib/crc32c');
-const { kmsClient, N } = require('../trade/kmsSigner');
+const { kmsClient, wrapping, N } = require('../trade/kmsSigner'); // KMS is reached only through kmsSigner.js
 
 const VENUES = { hyperliquid: /^hl-agent-[0-9a-f]{32}$/ };
 const WRAP_KEY = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}\/cryptoKeys\/[A-Za-z0-9_-]{1,63}$/;
@@ -63,19 +62,11 @@ function newKey() {
 
 const addressOf = key => ethers.computeAddress(new ethers.SigningKey(`0x${key.toString('hex')}`)).toLowerCase();
 
-/** Seals a key under the wrap key, checked end to end with KMS's CRC32C fields: { sealed, version }. */
+/** Seals a key under the wrap key (checked end to end, trade/kmsSigner.js): { sealed, version }. Refused unless HSM. */
 async function seal(key, bound) {
-  const name = wrapKey();
-  const [res] = await kms().encrypt({
-    name, plaintext: key, additionalAuthenticatedData: bound,
-    plaintextCrc32c: { value: crc32c(key) }, additionalAuthenticatedDataCrc32c: { value: crc32c(bound) },
-  });
-  if (!res?.verifiedPlaintextCrc32c || !res?.verifiedAdditionalAuthenticatedDataCrc32c) throw new Error('KMS didn\'t confirm it received the key intact (CRC32C)');
-  const sealed = Buffer.from(res.ciphertext || []);
-  if (!sealed.length || !matches(res.ciphertextCrc32c, sealed)) throw new Error('KMS\'s sealed key failed its integrity check (ciphertextCrc32c)');
-  if (!String(res.name || '').startsWith(`${name}/cryptoKeyVersions/`)) throw new Error('KMS sealed it with a different key');
-  if (res.protectionLevel !== 'HSM') throw new Error(`the wrap key is ${res.protectionLevel || 'of no known protection level'}, not HSM: nothing was kept`);
-  return { sealed, version: res.name };
+  const { sealed, version, protectionLevel } = await wrapping.seal(kms(), wrapKey(), key, bound);
+  if (protectionLevel !== 'HSM') throw new Error(`the wrap key is ${protectionLevel || 'of no known protection level'}, not HSM: nothing was kept`);
+  return { sealed, version };
 }
 
 /** A key's row as the trade service may see it: never the sealed key. */
@@ -137,21 +128,14 @@ async function live(keyId, agent) {
  */
 async function open(row) {
   const bound = aad(row.venue, row.key_id, row.address);
-  const sealed = Buffer.from(row.sealed);
-  let res;
+  const name = wrapKey() || no('The signing service has no wrap key (KMS_AGENT_WRAP_KEY).', 503, 'agent_key_unavailable');
+  let key;
   try {
-    [res] = await kms().decrypt({
-      name: wrapKey() || no('The signing service has no wrap key (KMS_AGENT_WRAP_KEY).', 503, 'agent_key_unavailable'),
-      ciphertext: sealed, additionalAuthenticatedData: bound,
-      ciphertextCrc32c: { value: crc32c(sealed) }, additionalAuthenticatedDataCrc32c: { value: crc32c(bound) },
-    });
+    key = await wrapping.open(kms(), name, Buffer.from(row.sealed), bound);
   } catch (err) {
-    if (err instanceof KeystoreRefused) throw err;
-    no(`KMS didn't open this grant's agent key (${err.message}), so nothing was signed.`, 503, 'agent_key_unavailable');
+    no(err.integrity ? `${err.message}: nothing was signed.` : `KMS didn't open this grant's agent key (${err.message}), so nothing was signed.`, 503, 'agent_key_unavailable');
   }
-  const key = Buffer.from(res?.plaintext || []);
   try {
-    if (!matches(res?.plaintextCrc32c, key)) no('KMS\'s answer failed its integrity check (plaintextCrc32c): nothing was signed.', 503, 'agent_key_unavailable');
     if (key.length !== 32 || addressOf(key) !== row.address) no('The key KMS opened isn\'t this grant\'s agent.', 503, 'agent_key_mismatch');
     return new ethers.Wallet(`0x${key.toString('hex')}`);
   } finally {

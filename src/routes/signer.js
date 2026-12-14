@@ -1,10 +1,10 @@
 /**
  * The signing service's only routes (SERVICE_ROLE=signer, src/signer/): the trade service asks it to sign a Hyperliquid
  * automatic-trading action and to make and shred the agent keys it keeps, and the API sends it the terms a user just
- * signed. Private: Cloud Run lets only those two
- * services' accounts call it (its invokers) and checks the ID token before a request gets here; this checks the token
- * names the right one too: signing only for SIGNER_CALLERS (the trade service), terms for those or SIGNER_TERMS_CALLERS
- * (the API, which is public-facing, so it can never ask for a signature). Never mounted in the public web service.
+ * signed. Private: Cloud Run lets only those two services' accounts call it (its invokers) and checks the ID token
+ * before a request gets here; this checks the token names the right one too: signing and keys only for SIGNER_CALLERS
+ * (the trade service), terms for those or SIGNER_TERMS_CALLERS (the API, which is public-facing, so it can never ask for
+ * a signature or a key). Never mounted in the public web service.
  */
 const express = require('express');
 const env = require('../config/env');
