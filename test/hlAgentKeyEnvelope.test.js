@@ -195,8 +195,8 @@ test('the owner\'s script shreds one account\'s key at once', { skip }, async t 
   assert.ok(await s.kms.ended(agent));
   await assert.rejects(keystore.live((await keyRow(s, agent)).key_id, agent), refused('agent_key_disabled'));
   // Recorded in the trade service's ledger too, so a restore of the signing service's database alone doesn't undo it:
-  // the key ended there, and `reshred` finds it.
-  assert.equal((await keyRow(s, agent)).status, 'ended');
+  // the key (offered, not yet approved) ended there as unused, so it can't be approved, and `reshred` finds it.
+  assert.equal((await keyRow(s, agent)).status, 'unused');
   await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE address = $1`, [agent]); // a restore to before the shred
   assert.deepEqual((await script.reshred('--yes', { ...dbs, log: () => {} })).back.map(k => k.address), [agent]);
   assert.equal((await sealedRow(s, agent)).sealed, null);
@@ -242,9 +242,13 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   const lostKey = (await keyRow(s, live)).key_id;
   await s.ledger.query('DELETE FROM signer.agent_keys WHERE key_id = $1', [lostKey]);
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_mismatch'));
+  assert.equal((await keyRow(s, live)).status, 'ready', 'offered, not yet approved');
   const r = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
   assert.deepEqual(r.lost.map(k => k.key_id), [lostKey]);
   await assert.rejects(keystore.live(lostKey, live), refused('agent_key_disabled'));
+  // Ended in the trade service's ledger too: an offer no longer claimable, so no approval (nor its fee) for it.
+  assert.equal((await keyRow(s, live)).status, 'unused');
+  assert.equal(await agentKeys.claimable({ id: (await keyRow(s, live)).account_id }, live), false);
   await assert.rejects(keystore.make({ venue: 'hyperliquid', key_id: lostKey, account_id: String((await keyRow(s, live)).account_id) }), err => err.status === 409);
   await assert.rejects(script.reshred('--yes', { url: '', signerUrl: DB }), /DATABASE_URL/);
 });
@@ -300,19 +304,22 @@ test('a shred waits for a signature already opening its key, and nothing opens a
 
 test('the signing service makes at most HL_AGENT_KEYS_MAX keys a day', { skip }, async t => {
   const s = await setup(t);
-  withEnv(t, { hlAgentKeysMax: 2 });
+  withEnv(t, { hlAgentKeysMax: 3 });
   const a = await account(s.db);
   const make = n => keystore.make({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
   const shred = n => keystore.shred({ venue: 'hyperliquid', key_id: `hl-agent-${String(n).repeat(32)}`, account_id: String(a.id) });
-  await shred(5); // shredded before it was made: not a key made
+  await shred(5); // shredded before it was made: an empty row, which counts too
   await make(1);
   await make(2);
-  await assert.rejects(make(3), refused('keys_full'));
+  await assert.rejects(make(3), refused('keys_full'), 'the empty row counted');
   assert.equal((await make(1)).key_id, `hl-agent-${'1'.repeat(32)}`, 'one already made is still given back');
-  await shred(1);
+  await assert.rejects(shred(9), refused('keys_full'), 'nor an empty row for an id never made, past the limit');
+  assert.equal((await s.ledger.query(`SELECT count(*)::int AS n FROM signer.agent_keys WHERE key_id = $1`, [`hl-agent-${'9'.repeat(32)}`])).rows[0].n, 0);
+  assert.equal((await shred(1)).shredded, true, 'a key made is shredded whatever the count');
+  assert.equal((await shred(5)).shredded, true, 'and an empty row again');
   await assert.rejects(make(3), refused('keys_full'), 'a key made and then shredded still counts for the day');
   // Asked for at the same moment: the count and the insert are one at a time, so only the limit's worth are made.
-  withEnv(t, { hlAgentKeysMax: 4 });
+  withEnv(t, { hlAgentKeysMax: 5 });
   const results = await Promise.allSettled([6, 7, 8].map(make));
   assert.equal(results.filter(x => x.status === 'fulfilled').length, 2);
   assert.ok(results.some(x => x.status === 'rejected' && x.reason.code === 'keys_full'));
