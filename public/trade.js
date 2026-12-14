@@ -402,16 +402,11 @@
    * first pump.fun buy, the wallet first signs a small one-time setup (its own volume accounts, paid by the user).
    */
   async function sendSolana(calls) {
-    const send = state.sol.wallet.features['solana:signAndSendTransaction'];
-    if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
     if (calls.setup) {
       say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
-      const setupTx = Uint8Array.from(atob(calls.setup.transaction), c => c.charCodeAt(0));
-      await send.signAndSendTransaction({ account: state.sol.account, chain: RB.SOL_CHAIN, transaction: setupTx, options: { preflightCommitment: 'confirmed' } });
+      await RB.solSend(calls.setup.transaction);
     }
-    const transaction = Uint8Array.from(atob(calls.transaction), c => c.charCodeAt(0));
-    const [out] = await send.signAndSendTransaction({ account: state.sol.account, chain: RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
-    return RB.base58(out.signature);
+    return RB.solSend(calls.transaction);
   }
 
   async function waitFor(hash) {

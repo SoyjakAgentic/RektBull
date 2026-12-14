@@ -152,11 +152,7 @@
   /** Signs and sends a prepared Solana transaction in the connected wallet (Wallet Standard). */
   async function send(solana) {
     if (!state.sol) throw new Error('Connect your Solana wallet first (above).');
-    const feature = state.sol.wallet.features['solana:signAndSendTransaction'];
-    if (!feature) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
-    const transaction = Uint8Array.from(atob(solana.transaction), c => c.charCodeAt(0));
-    const [out] = await feature.signAndSendTransaction({ account: state.sol.account, chain: RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
-    return RB.base58(out.signature);
+    return RB.solSend(solana.transaction);
   }
 
   async function place() {

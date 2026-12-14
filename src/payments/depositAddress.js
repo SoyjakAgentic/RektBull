@@ -36,15 +36,17 @@ function getRoot() {
 
 const addressAt = (index, node = getRoot()) => node.deriveChild(index).address.toLowerCase();
 
-/** The account's deposit address, giving it an index the first time. */
-async function forAccount(accountId) {
+/** The account's deposit address and its index (which the signing guard checks against the xpub), giving it an index the first time. */
+async function forAccountIndexed(accountId) {
   getRoot(); // fail before touching the database if deposits aren't set up
   const { rows } = await db.query(
     `UPDATE accounts SET deposit_index = COALESCE(deposit_index, nextval('deposit_index_seq')) WHERE id = $1 RETURNING deposit_index`,
     [accountId],
   );
   if (!rows.length) throw Object.assign(new Error('account not found'), { status: 404 });
-  return addressAt(rows[0].deposit_index);
+  const index = Number(rows[0].deposit_index);
+  return { address: addressAt(index), index };
 }
+const forAccount = async accountId => (await forAccountIndexed(accountId)).address;
 
-module.exports = { parseXpub, addressAt, forAccount, EVM_PATH };
+module.exports = { parseXpub, addressAt, forAccount, forAccountIndexed, EVM_PATH };

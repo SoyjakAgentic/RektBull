@@ -334,11 +334,7 @@
       say('topup-msg', 'Confirm the transfer in your wallet…');
       let hash;
       if (chain === 'solana') {
-        const send = state.sol.wallet.features['solana:signAndSendTransaction'];
-        if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
-        const transaction = Uint8Array.from(atob(t.pay.transaction), ch => ch.charCodeAt(0));
-        const [out] = await send.signAndSendTransaction({ account: state.sol.account, chain: window.RB.SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
-        hash = window.RB.base58(out.signature);
+        hash = await window.RB.solSend(t.pay.transaction);
       } else {
         await switchChain(t.pay.chain_id);
         const c = t.pay.calls[0];
@@ -407,6 +403,7 @@
   async function sendFromWallet(inv) {
     try {
       await switchChain(CHAIN_IDS[inv.chain]);
+      await window.RBGuard.expectDeposit(inv.send.to, inv.send.index); // checked against the pinned deposit key
       const data = new ethers.Interface(['function transfer(address to, uint256 amount) returns (bool)']).encodeFunctionData('transfer', [inv.send.to, inv.send.amount_raw]);
       const hash = await request('eth_sendTransaction', [{ from: state.address, to: inv.send.token_contract, data }]);
       say('topup-msg', `Sent (${hash.slice(0, 10)}…). Credits appear after the chain confirms it.`, 'ok');

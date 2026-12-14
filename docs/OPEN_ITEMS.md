@@ -9,7 +9,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
 | 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | Built in PR #187 (14 Dec 2026); done once merged |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
-| 5 | The browser signing guard | Code | To build |
+| 5 | The browser signing guard | Code (the guard, the hosting split); owner (the load balancer, the bucket) | Decided 14 Dec 2026: hosting (a), strictness (a). Guard built (part A); hosting split to build (part B) |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
@@ -117,6 +117,22 @@ The guard: every signing path in the browser checks the contract against a pinne
 the exact amount, that the recipient is the user, and typed data only for known contracts; it refuses Permit2,
 unlimited approvals and `setApprovalForAll`. The site's files are served from a deployment separate from the API, so a
 takeover of the API can't replace the guard.
+
+**Decided by the owner, 14 December 2026:**
+
+- **Hosting, option (a):** same domain, split. The load balancer sends `/v1` and the server-rendered pages to Cloud
+  Run, everything else to a Cloud Storage bucket only CI can write, and adds `Content-Security-Policy: sandbox` and
+  `nosniff` to API responses. About $18 a month.
+- **Strictness, option (a):** the general rules (no approvals to unknown spenders, no transfers away from the user, no
+  Permit or Permit2 to unknown spenders, the chain must match) plus pinned contracts, with full decoding of 0x and
+  RektBull's own contracts.
+
+**Part A, the guard, built:** `public/guard.js` at the two signing choke points in `public/common.js` (`RB.request`,
+`RB.solSend`), its pins from `src/pages/guardPins.js`, docs/SIGNING_GUARD.md, `test/signingGuard.test.js`. What it
+can't check is listed in docs/SIGNING_GUARD.md; the next step there is a signing-service attestation of each
+Hyperliquid automatic key. **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
+balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
+from committed configuration with a boot check that the server's settings match, and the deploy runbook).
 
 ## 6. The security thread on PR #182
 

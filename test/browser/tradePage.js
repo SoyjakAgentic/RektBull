@@ -9,6 +9,7 @@
  */
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
+const zeroexCall = require('../helpers/zeroexCall');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
@@ -26,7 +27,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     ? (params.buyToken.toLowerCase() === '0x55d398326f99059ff775485246999027b3197955' // BNB Chain's USDT has 18 decimals
       ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(97n * 10n ** 18n), minBuyAmount: String(96n * 10n ** 18n) }
       : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '97000000', minBuyAmount: '96000000' })
-    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xdeadbeef', value: '0', gas: '200000' } }));
+    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: zeroexCall({ taker: params.taker, sellToken: params.sellToken, sellAmount: params.sellAmount, buyToken: params.buyToken, minBuyAmount: '990000' }), value: '0', gas: '200000' } }));
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
@@ -104,7 +105,9 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     assert.equal(sent[0].to.toLowerCase(), '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913');
     assert.equal(sent[1].to.toLowerCase(), AH);
-    assert.equal(sent[1].data, '0xdeadbeef');
+    const [operator, , , target, inner] = new ethers.Interface(['function exec(address,address,uint256,address,bytes)']).decodeFunctionData('exec', sent[1].data);
+    assert.deepEqual([operator, target], [zeroexCall.SETTLER, zeroexCall.SETTLER].map(ethers.getAddress), '0x\'s transaction, as quoted');
+    assert.ok(inner.length > 10);
     await page.getByText('submitted').first().waitFor();
     const { rows: [first] } = await db.query('SELECT plan FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
     assert.equal(first.plan.one_click, true);

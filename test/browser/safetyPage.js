@@ -70,6 +70,11 @@ Object.assign(process.env, {
   const approvalsSvc = require('../../src/services/approvals');
   const owner0 = { value: null };
   const P2 = approvalsSvc.PERMIT2;
+  // Revokes as the approvals service encodes them (an allowance set to 0; Permit2's lockdown), so the guard sees real calls.
+  const REVOKE = new ethers.Interface(['function approve(address spender, uint256 amount)', 'function lockdown((address token, address spender)[] approvals)']);
+  const REVOKE_A1 = REVOKE.encodeFunctionData('approve', ['0x' + 'dd'.repeat(20), 0n]);
+  const REVOKE_P2 = REVOKE.encodeFunctionData('lockdown', [[['0x' + 'aa'.repeat(20), '0x' + 'e1'.repeat(20)], ['0x' + 'aa'.repeat(20), '0x' + 'e2'.repeat(20)]]]);
+  const REVOKE_K1 = REVOKE.encodeFunctionData('approve', [P2, 0n]);
   const appr = (id, kind, severity, extra) => ({
     id, kind, severity, recommended: severity !== 'low', found_by: ['explorer logs'], last_approved_at: '2025-01-02T00:00:00.000Z',
     token: { address: '0x' + 'aa'.repeat(20), symbol: 'USDC', decimals: 6 }, spender: { address: '0x' + 'dd'.repeat(20), label: null, is_wallet: true },
@@ -86,9 +91,9 @@ Object.assign(process.env, {
       owner: owner0.value, checked_at: new Date().toISOString(),
       chains: [
         { chain: 'base', chain_id: 8453, read: true, approvals: approvalsList, not_checked: [{ check: 'GoPlus approvals', reason: 'GoPlus: timeout' }], revoke_calls: [
-          { chain_id: 8453, to: '0x' + 'aa'.repeat(20), data: '0x095ea7b3' + 'a1', value: '0x0', revokes: ['a1'], label: 'Revoke USDC' },
-          { chain_id: 8453, to: P2, data: '0xcc53287f' + 'p2', value: '0x0', revokes: ['p1', 'p2'], label: 'Revoke 2 Permit2 allowances' },
-          { chain_id: 8453, to: '0x' + 'aa'.repeat(20), data: '0x095ea7b3' + 'k1', value: '0x0', revokes: ['k1'], label: 'Revoke USDC for Permit2' },
+          { chain_id: 8453, to: '0x' + 'aa'.repeat(20), data: REVOKE_A1, value: '0x0', revokes: ['a1'], label: 'Revoke USDC' },
+          { chain_id: 8453, to: P2, data: REVOKE_P2, value: '0x0', revokes: ['p1', 'p2'], label: 'Revoke 2 Permit2 allowances' },
+          { chain_id: 8453, to: '0x' + 'aa'.repeat(20), data: REVOKE_K1, value: '0x0', revokes: ['k1'], label: 'Revoke USDC for Permit2' },
         ] },
         { chain: 'ethereum', chain_id: 1, read: false, reason: 'Neither the explorer nor GoPlus answered', approvals: [], revoke_calls: [], not_checked: [] },
       ],
@@ -328,7 +333,7 @@ Object.assign(process.env, {
     await page.getByRole('button', { name: 'Revoke selected on Base' }).click();
     await page.locator('#revoke-msg-base', { hasText: 'Sent.' }).waitFor();
     const batch = sent.slice(before);
-    assert.deepEqual(batch.map(x => x.data), ['0x095ea7b3a1', '0xcc53287fp2'], 'exactly the chosen revokes, in one batch');
+    assert.deepEqual(batch.map(x => x.data), [REVOKE_A1, REVOKE_P2], 'exactly the chosen revokes, in one batch');
     assert.ok(batch.every(x => x.batch && x.chainId === '0x2105'), 'sent as a batch on Base');
     console.log('✔ approvals: the wallet is asked to sign exactly the chosen revokes, on Base, as one batch');
 
