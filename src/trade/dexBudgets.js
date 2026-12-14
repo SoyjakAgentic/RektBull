@@ -199,55 +199,66 @@ async function ready(chain) {
 /* ── Pools ── */
 
 /**
- * The routes the contract can trade `token` on in `quote`, kept a minute: those its venues' factories have a pool for
- * (poolOf, the contract's own lookup). [{ venue, fee, tickSpacing, native, name, pool, v4Id? }]. Throws (and keeps
- * nothing) when any lookup can't be read: a lookup that failed isn't a pool that isn't there, and with no pool a copy
- * goes through 0x.
+ * The pools the contract can trade `token` on in `quote`, kept a minute, each with its depth as the contract measures
+ * it (src/trade/dexBudgetPools.js): at the venues' usual settings, and every pair DexScreener lists for the coin read
+ * onchain, so a pool at any fee tier or tick spacing counts. { pools: [{ venue, fee, tickSpacing, native, name, pool,
+ * v4Id?, depth }], unread: [why] }. Throws (and keeps nothing) when the contract's lookup can't be read: a lookup that
+ * failed isn't a pool that isn't there.
  */
 async function routesOf(chain, contract, token, quote) {
-  return cached(`dex:budgets:routes:${chain}:${token}:${quote}`, 60, async () => {
-    const all = tx.candidates(chain, quote);
-    const pools = await Promise.all(all.map(r => read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)]).then(a => String(a).toLowerCase())));
-    return all.map((r, i) => ({ ...r, pool: pools[i], ...(params.PARAMS[chain].venues[r.venue - 1].lookup === params.LOOKUP.v4 ? { v4Id: tx.v4PoolId(token, quote, r) } : {}) }))
-      .filter(r => r.pool !== ZERO);
-  });
+  return cached(`dex:budgets:pools:${chain}:${token}:${quote}`, 60, () => require('./dexBudgetPools').listedPools({ chain, provider: provider(chain), contract, token, quote }));
 }
 
 /**
- * Where a copy buys: the route the copied wallet itself swapped in (its transaction's pools), else the one holding the
- * most of the quote asset (v4 pools share one PoolManager, so only the wallet's own counts there). { route, matched } or
- * { none: why }. The contract checks the pool's depth and the price impact on every buy. With no route at all, through
- * 0x (docs/BUDGET_ORDERS.md "Through 0x") when a 0x API key is set: there the checks service checks the depth and the
- * price impact, in the least out it signs.
+ * The pools a copy could buy `token` in, in `quote`: routesOf's, each marked `matched` when the copied wallet itself
+ * swapped there (its transaction's pools), with a hookless v4 pool at a fee and tick spacing the wallet's own swap named
+ * found too. { pools, unread }. Each budget then picks its own (pick).
  */
 const V4_SEARCHES = 4; // at most this many of the swap's v4 pools searched for an unusual tick spacing
-async function routeFor(chain, contract, token, quote, seen = null) {
-  const routes = await routesOf(chain, contract, token, quote);
-  if (seen) {
-    const addrs = new Set(seen.addresses || []); const ids = new Set(seen.v4 || []);
-    const hit = routes.find(r => (r.v4Id ? ids.has(r.v4Id) : addrs.has(r.pool)));
-    if (hit) return { route: hit, matched: true };
+async function poolsFor(chain, contract, token, quote, seen = null) {
+  const found = await routesOf(chain, contract, token, quote);
+  const addrs = new Set(seen?.addresses || []); const ids = new Set(seen?.v4 || []);
+  const pools = found.pools.map(r => ({ ...r, matched: r.v4Id ? ids.has(r.v4Id) : addrs.has(r.pool) }));
+  if (seen && !pools.some(r => r.matched)) {
     // A hookless v4 pool with a fee and tick spacing other than the usual ones: found from the id and fee the wallet's
     // own swap named, then read through the contract's lookup like every other route (it must be initialised).
     for (const id of [...ids].slice(0, V4_SEARCHES)) {
       const r = await tx.v4RouteOf(chain, token, quote, id, (seen.v4Fees || {})[id]);
       if (!r) continue;
       const pool = String(await read(chain, contract, B, 'poolOf', [token, quote, tx.tuple(r)])).toLowerCase(); // unreadable: thrown, never 0x
-      if (pool !== ZERO) return { route: { ...r, pool, v4Id: id }, matched: true };
+      if (pool === ZERO) continue;
+      const depth = await require('./dexBudgetPools').depthOf({ chain, provider: provider(chain), route: r, pool, token: String(token).toLowerCase(), quote: String(quote).toLowerCase() });
+      pools.push({ ...r, pool, v4Id: id, depth: String(depth ?? 0n), matched: true });
+      break;
     }
   }
-  if (!routes.length) {
-    // No venue the contract has holds a pool of it with this quote asset: through 0x (its own route, read at each trade),
-    // where 0x can be asked (an API key set).
-    if (env.zeroExApiKey) return { route: { ...zx.ROUTE, pool: null }, matched: false, zeroEx: true };
-    return { none: `no pool of it with ${quoteBy(chain, quote)?.symbol || 'the budget\'s quote'} on the venues the contract has (and no 0x API key to route it through 0x)` };
-  }
-  const pools = routes.filter(r => !r.v4Id);
-  if (!pools.length) return { none: 'its only pools are Uniswap v4 pools the copied wallet didn\'t use' };
-  const depth = await Promise.all(pools.map(r => read(chain, quote, ERC20, 'balanceOf', [r.pool]).then(BigInt).catch(() => 0n)));
-  let best = 0;
-  depth.forEach((d, i) => { if (d > depth[best]) best = i; });
-  return { route: pools[best], matched: false };
+  return { pools, unread: found.unread };
+}
+
+/**
+ * Where one budget's copy buys: among the pools at least its depth (`minLiquidity`, the contract's own floor), the one
+ * the copied wallet swapped in, else the deepest. { route, matched } or { none: why }. The contract checks the depth and
+ * the price impact on every buy. With no such pool, through 0x (docs/BUDGET_ORDERS.md "Through 0x") when a 0x API key
+ * is set and every pool could be read: there the checks service checks the depth and the price impact, in the least
+ * out it signs, and refuses it while a pool at least the budget's depth is there (the 0x audit, ZX-2 and ZX-3).
+ */
+function pick(chain, quote, found, minLiquidity) {
+  if (found.none) return found;
+  const min = BigInt(minLiquidity || 0);
+  const deep = found.pools.filter(r => BigInt(r.depth) >= min);
+  const hit = deep.find(r => r.matched) || deep[0];
+  if (hit) return { route: hit, matched: !!hit.matched };
+  if (found.unread.length) return { none: `not every pool of it could be read (${found.unread[0]}), so it isn't bought through 0x` };
+  const symbol = quoteBy(chain, quote)?.symbol || 'the budget\'s quote';
+  const where = found.pools.length ? `its pools with ${symbol} on the venues the contract has are thinner than the budget's depth` : `no pool of it with ${symbol} on the venues the contract has`;
+  // Through 0x (its own route, quoted by the checks service at each trade), where 0x can be asked (an API key set).
+  if (env.zeroExApiKey) return { route: { ...zx.ROUTE, pool: null }, matched: false, zeroEx: true, why: where };
+  return { none: `${where} (and no 0x API key to route it through 0x)` };
+}
+
+/** Where a copy in `quote` buys for a budget with depth `minLiquidity`: pick(poolsFor(...)). */
+async function routeFor(chain, contract, token, quote, seen = null, minLiquidity = 0n) {
+  return pick(chain, quote, await poolsFor(chain, contract, token, quote, seen), minLiquidity);
 }
 
 /* ── The contract's own prices ── */
@@ -291,7 +302,8 @@ async function simulateSale(chain, contract, from, data) {
 async function checked(req) {
   try {
     const r = await require('../checks/client').evm(req);
-    return { signature: r.signature, deadline: BigInt(r.deadline) };
+    // Through 0x the checks service's own calldata, which is what it signed (the trade service sends none).
+    return { signature: r.signature, deadline: BigInt(r.deadline), swapData: r.swapData || '0x' };
   } catch (err) {
     return { refused: err.refused ? `the checks service refused it: ${err.message}` : `the checks service couldn't check it: ${err.message}` };
   }
@@ -427,23 +439,16 @@ async function buyInto(b, m, contract, exec) {
   // The contract's own price, simulated with the checks service's signature for a least out no trade can meet; then
   // the checks service checks the coin and prices the trade itself, and signs this exact buy at its least out.
   const route = routeOnly(m.route);
-  // Through 0x: one quote for exactly what the contract trades (the amount less the fee), the coins to the user's hold;
-  // the same calldata is simulated, signed and sent.
-  // Its least out is the budget's price-impact check there (the checks service holds it within max_impact_bps of
-  // DexScreener's price), so it allows half of that for the price moving, leaving half for the trade's own impact.
-  let swapData = '0x';
-  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2)) : env.sniperSlippageBps;
-  if (zx.isZeroEx(route)) {
-    const hold = String(await read(chain, contract, B, 'holdOf', [b.owner])).toLowerCase();
-    const z = await zx.quoteTrade({ chain, contract, side: 'buy', coin: m.token, quote: b.quote, amount: zx.buyToTrade(amount), hold, provider: provider(chain), slippageBps })
-      .catch(err => ({ error: err.message }));
-    if (z.error) return { budget: b.id, skipped: `0x couldn't route it: ${z.error}` };
-    swapData = z.swapData;
-  }
-  const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString(), ...(swapData !== '0x' ? { swapData } : {}) };
+  // Through 0x the checks service asks 0x for the trade itself (the amount less the fee, the coins to the user's hold)
+  // and returns the calldata it signed: the simulation uses that one, and the buy the one signed with its least out
+  // (a fresh quote). Its least out is within the budget's price impact of DexScreener's price and within
+  // CHECKS_ZEROEX_PRICE_GAP_BPS of the checks service's fresh quote, so it allows half of the smaller of those for the
+  // price moving.
+  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2), Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+  const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString() };
   const s0 = await checked({ ...req, simulate: true });
   if (s0.refused) return { budget: b.id, skipped: s0.refused };
-  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, swapData));
+  const sim = await simulateBuy(chain, contract, exec.address, tx.buyData(id, m.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, s0.swapData));
   if (sim.delivered === undefined) return { budget: b.id, skipped: `the contract refuses it: ${sim.error}` };
   if (sim.delivered === 0n || amount * supply > BigInt(ob.maxMcap) * sim.delivered) return { budget: b.id, skipped: 'its market cap is above the budget\'s ceiling' };
   // Not much over what the copied wallet paid (the budget's own setting): a copy that pays far more isn't a copy.
@@ -456,6 +461,7 @@ async function buyInto(b, m, contract, exec) {
   if (minOut <= 0n) minOut = 1n;
   const c = await checked({ ...req, minOut: minOut.toString() });
   if (c.refused) return { budget: b.id, skipped: c.refused };
+  const swapData = c.swapData;
   // A copy's deadline, once everything for this buy is ready: past it, this buy and the rest aren't made.
   if (await pastDeadline(m.notAfter)) return { budget: b.id, skipped: PAST_DEADLINE, late: true };
   // Its position, opened (or reopened) only once the buy is signed and still in time (send() calls this).
@@ -566,10 +572,12 @@ async function fireCopy(id) {
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
   // The pool for each quote asset, found before the sender's lock (every budget's buys and exits wait on it): reading
   // the routes, and finding a v4 pool with an unusual tick spacing, take time nothing else should wait for.
-  const routes = {};
+  const found = {};
   for (const q of new Set(budgets.map(b => b.quote))) {
-    routes[q] = await routeFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+    found[q] = await poolsFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
   }
+  // Each budget's own: the pools at least its depth (ZX-3: a thinner pool doesn't keep it from 0x).
+  const routes = Object.fromEntries(budgets.map(b => [b.id, pick(chain, b.quote, found[b.quote], b.min_liquidity)]));
   if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, cc.checks);
   if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) return skip(SOLD_SINCE, cc.checks);
   const results = await withSender(async () => {
@@ -577,7 +585,7 @@ async function fireCopy(id) {
     for (const b of budgets) {
       // Again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier buys sent.
       if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) { out.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
-      const rt = routes[b.quote];
+      const rt = routes[b.id];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
       out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, copiedTx: sg.tx_hash, notAfter: sg.not_after }, contract, exec).catch(err => {
         logger.error('dex budgets: a buy failed', { budget: b.id, token: sg.token, error: err.message });
@@ -589,7 +597,7 @@ async function fireCopy(id) {
   }) || [{ skipped: 'another sender held the lock: the next pass buys' }];
   const sent = results.filter(x => x.sent).length;
   const used = Object.values(routes).find(x => x.route)?.route;
-  const how = zx.isZeroEx(used || {}) ? ': no venue the contract has holds a pool of it, so through 0x (AllowanceHolder and the Settler 0x\'s registry names)'
+  const how = zx.isZeroEx(used || {}) ? `: ${Object.values(routes).find(x => x.zeroEx)?.why || 'no pool of it on the venues the contract has'}, so through 0x (AllowanceHolder and the Settler 0x's registry names, by the checks service's own quote)`
     : Object.values(routes).some(x => x.matched) ? ', the pool the wallet bought in' : ', the deepest (the wallet bought elsewhere)';
   const checks = [...cc.checks, ...(used ? [{ check: 'pool', ok: true, detail: `${tx.venueName(chain, used)}${how}`, source: `${CHAINS[chain].label} RPC (the venues' factories, through the contract)` }] : [])];
   await db.query(`UPDATE dex_copy_signals SET state = $2, checks = $3, reason = $4 WHERE id = $1`, [id, sent ? 'bought' : 'skipped', JSON.stringify(checks), sent ? null : (results[0]?.skipped || results[0]?.error || 'no budget could buy it')]);
@@ -646,18 +654,12 @@ async function exits(cfg) {
       const exec = await executor(p.chain);
       if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
       const route = routeOnly(p.route);
-      // Through 0x: one quote for exactly these coins, the proceeds to the contract (which pays the owner after the fee).
-      let swapData = '0x';
-      if (zx.isZeroEx(route)) {
-        const z = await zx.quoteTrade({ chain: p.chain, contract: p.contract, side: 'sell', coin: p.token, quote: p.quote, amount, provider: provider(p.chain), slippageBps: env.sniperSlippageBps })
-          .catch(err => ({ error: err.message }));
-        if (z.error) { await later(p, `0x couldn't route a sale: ${z.error}`); continue; }
-        swapData = z.swapData;
-      }
-      const req = { chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner, amount: amount.toString(), ...(swapData !== '0x' ? { swapData } : {}) };
+      // Through 0x the checks service quotes exactly these coins itself (the proceeds to the contract, which pays the owner
+      // after the fee) and returns the calldata it signed.
+      const req = { chain: p.chain, budgetId: onchain.budgetId.toString(), token: p.token, route, side: 'sell', owner: p.owner, amount: amount.toString() };
       const s0 = await checked({ ...req, simulate: true });
       if (s0.refused) { await later(p, `a sale wasn't signed: ${s0.refused}`); continue; }
-      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, swapData));
+      const sim = await simulateSale(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, route, amount, tx.MAX_UINT, s0.deadline, s0.signature, s0.swapData));
       if (sim.delivered === undefined) { await later(p, `a sale is refused by the contract: ${sim.error}`); continue; }
       const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
       const q = quoteBy(p.chain, p.quote);
@@ -666,13 +668,15 @@ async function exits(cfg) {
         await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(sim.delivered, q.decimals))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor, q.decimals))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page.`);
         continue;
       }
-      const slipped = sim.delivered * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+      // Through 0x within half the checks service's gap from its fresh quote; elsewhere the sniper's slippage.
+      const slip = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+      const slipped = sim.delivered * BigInt(10_000 - slip) / 10_000n;
       let minOut = slipped > floor ? slipped : floor;
       if (minOut <= 0n) minOut = 1n;
       const c = await checked({ ...req, minOut: minOut.toString() });
       if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
       await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason, sim.delivered.toString()]);
-      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature, swapData),
+      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature, c.swapData),
         { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, route, amount_in: amount, min_out: minOut, reason: why.reason }));
       if (hash) sold++;
     } catch (err) {
@@ -827,7 +831,7 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
     dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
-    zero_ex: `A coin none of those venues has a pool of in ${symbol} is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A sale is checked only against DexScreener's price (within ${env.checksMaxPriceGapBps / 100}%). Your limits, the ceiling and the floor are still the contract's.`,
+    zero_ex: `A coin none of those venues has a pool of in ${symbol} at least your pool depth is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service got from 0x itself and signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A buy's or a sale's price is checked by the checks service, not the contract: within ${env.checksZeroExGapBps / 100}% of its own 0x quote, moments before, and within ${env.checksMaxPriceGapBps / 100}% of DexScreener's price. Only coins bought through 0x are sold through 0x. Your limits, the ceiling and the floor are still the contract's.`,
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };

@@ -6,8 +6,10 @@
  * out, and the budget's totalUsed or the position's amount), before its deadline, used once. A buy simulated returns what it would deliver at the coin's price; a sale simulated with an impossible
  * minimum reverts with BelowMinimum or BelowFloor. Through 0x (venue 255) the check names the calldata, and what's
  * delivered is what reaches the hold (a buy) or the contract (a sale): calldata paying anyone else delivers nothing; the
- * Settler is what 0x's registry names (`s.settler`). The contract itself is tested in contracts/test/dexBudgets*.test.js;
- * this is only the service's view of it.
+ * Settler is what 0x's registry names (`s.settler`). Each pool answers the reads its depth comes from (a v2 pool's
+ * reserves, a v3 pool's price and liquidity, a v4 pool's state in its PoolManager, at a price of 1), its quote side
+ * `s.pool(...)`'s depth (10^24 unless given). The contract itself is tested in contracts/test/dexBudgets*.test.js; this
+ * is only the service's view of it.
  */
 const { ethers } = require('ethers');
 const tx = require('../../src/trade/dexBudgetTx');
@@ -25,7 +27,11 @@ function standIn(chain = 'base') {
     tokens: new Map(), allowances: new Map(), native: new Map(), supply: 10n ** 24n,
     budgets: new Map(), positions: new Map(), pools: new Map(), // `${token}:${quote}:${venue}:${fee}:${tick}:${native}` -> pool
     buyRate: new Map(), sellRate: new Map(), receipts: new Map(), sent: [], nextId: 7n,
+    poolInfo: new Map(), v4Slots: new Map(), // a pool's { token, quote, depth, v3 }; a v4 pool's state slots -> words
   };
+  const POOL = new ethers.Interface(['function token0() view returns (address)', 'function getReserves() view returns (uint256, uint256)', 'function slot0() view returns (uint160)', 'function liquidity() view returns (uint128)', 'function globalState() view returns (uint160)', 'function factory() view returns (address)', 'function fee() view returns (uint24)', 'function tickSpacing() view returns (int24)']);
+  const MANAGER = new ethers.Interface(['function extsload(bytes32) view returns (bytes32)']);
+  const Q96 = 1n << 96n;
   const revert = (name, args = []) => Object.assign(new Error(`reverted: ${name}`), { data: tx.BUDGETS.encodeErrorResult(name, args) });
   const k = (...a) => a.map(x => String(x).toLowerCase()).join(':');
   const bal = (token, who) => s.tokens.get(token.toLowerCase())?.get(who.toLowerCase()) ?? 0n;
@@ -94,6 +100,27 @@ function standIn(chain = 'base') {
       }
     }
     if (to === params.ZEROEX.registry) return REGISTRY.encodeFunctionResult('ownerOf', [s.settler]);
+    if (p.venues.some(v => v.lookup === params.LOOKUP.v4 && v.factory.toLowerCase() === to)) {
+      const slot = MANAGER.decodeFunctionData('extsload', data)[0].toLowerCase();
+      return MANAGER.encodeFunctionResult('extsload', [ethers.toBeHex(s.v4Slots.get(slot) ?? 0n, 32)]);
+    }
+    if (s.poolInfo.has(to)) {
+      const i = s.poolInfo.get(to);
+      if (s.poolReadFails === to) throw new Error('RPC timeout');
+      const c = POOL.parseTransaction({ data });
+      if (!c) return '0x'; // no such function there (stableSwap: not a Camelot pool)
+      const out = v => POOL.encodeFunctionResult(c.name, v);
+      switch (c.name) {
+        case 'token0': return out([i.quote]);
+        case 'getReserves': return out([i.depth, i.depth]); // token0 the quote: its reserve is the depth, at a price of 1
+        case 'slot0': case 'globalState': return out([Q96]);
+        case 'liquidity': return out([i.depth]);
+        case 'factory': return out([i.factory]);
+        case 'fee': return out([i.fee]);
+        case 'tickSpacing': return out([i.tickSpacing]);
+        default: return '0x';
+      }
+    }
     if (s.tokens.has(to)) {
       const c = tx.ERC20.parseTransaction({ data });
       const out = v => tx.ERC20.encodeFunctionResult(c.name, [v]);
@@ -122,9 +149,20 @@ function standIn(chain = 'base') {
   });
   s.hold = (token, owner, amount) => { const t = token.toLowerCase(); if (!s.tokens.has(t)) s.tokens.set(t, new Map()); s.tokens.get(t).set(owner.toLowerCase(), amount); };
   s.approve = (token, owner, spender, amount) => s.allowances.set(k(token, owner, spender), amount);
-  s.pool = (token, quote, route, pool) => s.pools.set(routeKey(token, quote, tx.tuple(route)), pool);
+  // A pool the contract's lookup finds, `depth` on its quote side (a v4 pool: `pool` is the PoolManager).
+  s.pool = (token, quote, route, pool, depth = 10n ** 24n) => {
+    s.pools.set(routeKey(token, quote, tx.tuple(route)), pool);
+    const v = p.venues[route.venue - 1];
+    if (v.lookup === params.LOOKUP.v4) {
+      const slot = BigInt(ethers.keccak256(ethers.concat([tx.v4PoolId(token, quote, route), ethers.toBeHex(6n, 32)])));
+      s.v4Slots.set(ethers.toBeHex(slot, 32), Q96);
+      s.v4Slots.set(ethers.toBeHex(slot + 3n, 32), depth);
+    } else {
+      s.poolInfo.set(pool.toLowerCase(), { token: token.toLowerCase(), quote: quote.toLowerCase(), depth, factory: v.factory, fee: Number(route.fee || 0), tickSpacing: Number(route.tickSpacing || 0) });
+    }
+  };
   s.setBudget = (id, b) => s.budgets.set(k(id), [b.owner, b.validUntil, b.maxLossBps, b.maxImpactBps, b.maxBuys, b.executor, b.periodSecs, b.checker, b.quote, b.perTradeMax, b.periodMax, b.totalMax, b.totalUsed || 0n, b.minLiquidity, b.maxMcap]);
-  s.setPosition = (owner, token, x) => s.positions.set(k(owner, token), x ? [x.budgetId, x.executor, x.checker, 0n, x.maxLossBps, x.quote, x.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), x.cost, x.amount] : null);
+  s.setPosition = (owner, token, x) => s.positions.set(k(owner, token), x ? [x.budgetId, x.executor, x.checker, x.openedAt ?? BigInt(Math.floor(Date.now() / 1000)), x.maxLossBps, x.quote, x.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), x.cost, x.amount] : null);
   s.land = (hash, events, status = 1, extra = []) => s.receipts.set(hash, {
     status, logs: [...extra, ...events.map(([name, values]) => ({ address: CONTRACT, ...tx.BUDGETS.encodeEventLog(name, values) }))],
   });
