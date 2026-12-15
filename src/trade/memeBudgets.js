@@ -798,15 +798,16 @@ async function confirmTrades() {
       const due = tracked && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
       if (tracked && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
-        // trade lands (above), for 2 hours. After that, one that was never signed is failed; one that was signed could
-        // still land, so its nonce stays held (and the no-op sent again) until the account's mined count is past it.
+        // trade lands (above). After 2 hours, it's failed only once the account's mined count is past its nonce; until
+        // then the no-op is kept, and signed if it still couldn't be (KMS down all that time), so its nonce is never
+        // left a gap that later trades, exits included, wait behind. Failed at once only if there can never be a no-op
+        // (another executor signed it: not this account's nonce).
         if (age < NOOP_GIVE_UP_MS) { if (await noOp(t) === false) await failed('it wasn\'t seen onchain within 30 minutes'); }
-        else if (!t.noop_tx) await failed('it wasn\'t seen onchain within 30 minutes');
         else {
           const used = await provider(t.chain).getTransactionCount(privateSend.signerOf(t.raw_tx), 'latest')
             .then(n => Number(n) > Number(t.nonce), () => undefined); // any error: decides nothing this pass
           if (used === undefined) { down.add(t.chain); continue; }
-          if (!used) await noOp(t);
+          if (!used) { if (await noOp(t) === false) await failed('it wasn\'t seen onchain within 30 minutes'); }
           else {
             // The trade may have landed between the two reads: read again, and leave it to the next pass if it did.
             const again = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(() => undefined);
@@ -845,9 +846,10 @@ async function confirmTrades() {
       } else if (age > NOT_SEEN_MS) {
         // Not seen in 30 minutes. One sent privately may still be held by a relay, and the executor may have signed later
         // trades since, at later nonces: a no-op at its nonce (each pass) rather than a gap they'd wait behind, failed
-        // once that lands (above); after 2 hours, or if there can never be one, failed as it is. One that couldn't be
-        // signed this time (KMS down) keeps the trade for the next pass: failing it would leave its nonce a gap.
-        const n = tracked && age < NOOP_GIVE_UP_MS ? await noOp(t) : false;
+        // once that lands (above); if there can never be one, failed as it is. One that couldn't be signed this time
+        // (KMS down) keeps the trade for the next pass: failing it would leave its nonce a gap. One not followed this
+        // way (recorded, never marked as sent) is failed: nextNonce doesn't count it.
+        const n = tracked ? await noOp(t) : false;
         if (n === false) await failed('it wasn\'t seen onchain within 30 minutes');
       }
       continue;

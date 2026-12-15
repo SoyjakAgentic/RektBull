@@ -712,6 +712,30 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     }
     assert.equal(chain.sent.length, sentBefore, 'nothing sent after 2 hours');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    // After 2 hours with no no-op ever signed (KMS down all that time, or no pass ran): not failed while its nonce is
+    // unused, since later trades (exits included) may already be queued behind it. Kept, with a no-op at its nonce once
+    // one can be signed; failed only once the account's mined count is past it.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = NULL, noop_raw = NULL, noop_due = false, public_retry = false, created_at = now() - interval '121 minutes' WHERE id = $1`, [old.id]);
+    {
+      const base2 = () => chain.provider();
+      const mined = n => budgets._setProvider(name => { const q = Object.create(base2(name)); q.getTransactionCount = async () => n; return q; });
+      const at = Number(ethers.Transaction.from(old.raw_tx).nonce);
+      mined(at);
+      signDown = true;
+      try { await budgets.confirmTrades(); } finally { signDown = false; budgets._setProvider(base2); }
+      let r = (await db.query(`SELECT state, noop_tx, noop_raw, noop_due FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+      assert.ok(r.state === 'sent' && !r.noop_tx && r.noop_due, `KMS down past 2 hours: kept, its nonce held, a no-op still due: ${JSON.stringify(r)}`);
+      mined(at);
+      const mark = chain.sent.length;
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+      r = (await db.query(`SELECT state, noop_tx, noop_raw FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+      assert.ok(r.state === 'sent' && r.noop_tx && chain.sent.slice(mark).some(x => x.raw === r.noop_raw), 'signed and sent once KMS is back');
+      chain.receipts.delete(r.noop_tx); // (the same bytes as the no-op landed above: not this time)
+      mined(at + 1);
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+    }
+    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/, 'failed once its nonce is used');
+    await db.query(`UPDATE dex_budget_trades SET noop_due = false WHERE id = $1`, [old.id]);
     // A no-op is only ever signed by the account that signed the trade: with another executor now, none, failed as it is.
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = NULL, noop_raw = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
     const raw0 = old.raw_tx;
@@ -724,6 +748,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     await budgets.confirmTrades();
     assert.equal(chain.sent.length, sentBefore, 'no no-op from another account');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    // The same past 2 hours with a no-op decided and its nonce unused: failed as it is (that nonce isn't this account's).
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_due = true, created_at = now() - interval '121 minutes' WHERE id = $1`, [old.id]);
+    {
+      const base2 = () => chain.provider();
+      budgets._setProvider(name => { const q = Object.create(base2(name)); q.getTransactionCount = async () => Number(ethers.Transaction.from(old.raw_tx).nonce); return q; });
+      sentBefore = chain.sent.length;
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+    }
+    assert.equal(chain.sent.length, sentBefore, 'no no-op from another account, past 2 hours either');
+    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    await db.query(`UPDATE dex_budget_trades SET noop_due = false WHERE id = $1`, [old.id]);
     // Nor is one held by the stop or its deadline left sent: with no no-op possible, failed.
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, side = 'buy', not_after = now() - interval '1 minute', public_at = NULL, public_retry = false, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id]);
     sentBefore = chain.sent.length;

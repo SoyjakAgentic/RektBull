@@ -137,15 +137,19 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
    no-op lands, the buy is failed and its position read back. A budget trade
-   sent privately that isn't seen in 30 minutes gets the same no-op rather
-   than being failed with its nonce unused (a gap the executor's later trades
-   would wait behind), until 2 hours have passed. The no-op is only ever
+   sent privately (or the usual way) that isn't seen in 30 minutes gets the
+   same no-op rather than being failed with its nonce unused (a gap the
+   executor's later trades would wait behind). The no-op is only ever
    signed by the account that signed the trade: with another executor now,
    there's none, and the trade is failed as before (a buy held by the stop or
    its deadline too, rather than left sent). One that can't be signed
    this time (KMS or the signature log didn't answer) keeps the trade, and the
-   decision (`noop_due`): it's signed and sent at the next pass, within the
-   same 2 hours. A budget trade's nonce comes after every trade of its
+   decision (`noop_due`): it's signed and sent at the next pass. Past 2 hours
+   the rule is the same whether or not a no-op was ever signed: the trade is
+   failed only once the account's mined count is past its nonce, and until
+   then the no-op is signed (if it still couldn't be) and sent, so even KMS
+   down for hours never leaves a gap that later trades already queued behind
+   it wait on. A budget trade's nonce comes after every trade of its
    executor sent privately or the usual way and still out there, whether or
    not the chain's trades go to the relays now (one sent privately before,
    or its no-op, may be out at a nonce the node's own pending count can't
