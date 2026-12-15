@@ -296,3 +296,7 @@ reusing the nonce while a signed transaction may still land isn't safe. Nothing 
 alerts the owner. The fix: after a set time unmined, re-sign the no-op at the same nonce with a higher fee (as the
 payouts' **Speed up** does), within the chain's fee ceiling, record it before it's sent, and alert the owner if it still
 isn't mined.
+
+The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
+by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
+both; until then, the alert above should also say how many trades are held this way.

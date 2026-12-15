@@ -739,6 +739,19 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       finally { pending = free + 1; budgets._setProvider(name => { const q = Object.create(plainProvider(name)); q.getTransactionCount = async () => pending; return q; }); }
       assert.equal(chain.sent.length, sentNow + 2, `sent: ${JSON.stringify(r2)}`);
       assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), free, 'at the nonce the node counts as free');
+      assert.ok((await db.query(`SELECT public_at FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`)).rows[0].public_at, 'marked as sent the usual way before it was');
+      await db.query(`UPDATE meme_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
+      await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
+      // One sent the usual way that the node holds behind a gap (queued, so not in its pending count): its nonce is
+      // kept, and the next trade comes after it.
+      const queued = pending + 5;
+      await db.query(
+        `INSERT INTO meme_budget_trades (budget_id, chain, side, token, venue, amount_in, min_out, reason, tx_hash, state, sent_via, nonce, raw_tx, public_at, error)
+         SELECT budget_id, chain, side, token, venue, amount_in, min_out, reason, '0x' || repeat('5c', 32), 'sent', 'public', $2, raw_tx, now(), 'test: out of the way' FROM meme_budget_trades WHERE id = $1`, [old.id, queued]);
+      const r3 = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'ec'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.equal(chain.sent.length, sentNow + 3, `sent: ${JSON.stringify(r3)}`);
+      assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), queued + 1, 'after the one the node holds behind a gap');
+      pending = queued + 2;
       await db.query(`UPDATE meme_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM meme_budget_trades)`);
       await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
     }

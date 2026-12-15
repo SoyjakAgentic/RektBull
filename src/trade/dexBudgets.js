@@ -342,10 +342,11 @@ async function nextNonce(chain, address, p) {
   // Only this account's own (privateSend.signedBy): a previous executor's still followed would put this one's next
   // above a gap nothing fills.
   const { rows } = await db.query(
-    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND sent_via = 'private' AND nonce IS NOT NULL
-       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND sent_via = 'private' AND nonce IS NOT NULL`, [chain]);
-  // Only those sent privately (and their no-ops): the node's own pending count sees one sent the usual way, and one
-  // recorded but never broadcast (the sender stopped) leaves its nonce free for the next.
+    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND (sent_via = 'private' OR public_at IS NOT NULL) AND nonce IS NOT NULL
+       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND (sent_via = 'private' OR public_at IS NOT NULL) AND nonce IS NOT NULL`, [chain]);
+  // Those sent privately (and their no-ops) and those sent the usual way (public_at, set just before the send): the
+  // node's pending count misses one held behind a gap (queued, not yet executable). One recorded but never broadcast
+  // (its sender stopped first) leaves its nonce free for the next.
   return Math.max(pending, ...rows.filter(r => privateSend.signedBy(r.raw_tx, address)).map(r => Number(r.nonce) + 1));
 }
 
@@ -412,6 +413,9 @@ async function send(chain, contract, exec, data, record) {
     // Marked due a retry until the outcome is recorded, as confirmTrades does, so one cut short is sent again. Not sent
     // at all if confirmTrades has meanwhile decided a no-op in its place (it may be out): that decision stands.
     if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = true WHERE tx_hash = $1 AND state = 'sent' AND noop_tx IS NULL AND NOT noop_due`, [hash])).rowCount) return hash;
+  } else {
+    // Marked as sent the usual way just before it is, so nextNonce keeps its nonce while the node holds it behind a gap.
+    await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1`, [hash]);
   }
   const done = () => (relays.length ? db.query('UPDATE dex_budget_trades SET public_retry = false WHERE tx_hash = $1', [hash]) : null);
   // The send's own error only: what's recorded after it is written outside, so a failed write can't be taken for a refusal.
