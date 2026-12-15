@@ -150,9 +150,17 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    not the chain's trades go to the relays now (one sent privately before,
    or its no-op, may be out at a nonce the node's own pending count can't
    see, and so may one sent the usual way that the node holds behind such a
-   gap, queued and not counted). A trade sent the usual way gets `public_at`
-   just before it's broadcast; one recorded but never broadcast (its sender
-   stopped first) leaves its nonce to the next. A no-op
+   gap, queued and not counted). A trade sent only the usual way (no relays
+   for its chain) gets `public_at` and `public_retry` just before it's
+   broadcast, and `public_retry` is cleared once the outcome is recorded. The
+   confirmation pass follows it as it does one sent privately: if the send
+   was cut short (the worker stopped first, or the RPC couldn't be reached),
+   it's sent again (the same signed bytes) while under 30 minutes old, or,
+   for a buy past its deadline or under the stop, a no-op is put at its nonce
+   instead; one not seen in 30 minutes gets a no-op at its nonce rather than
+   being failed with that nonce perhaps still held. So its nonce is never
+   left a gap that later trades and exits wait behind. One recorded but never
+   marked (its sender stopped before that) leaves its nonce to the next. A no-op
    that lands fails its trade even if the position can't be read back that
    pass (it's read again later). It counts only
    its own trades still out there: one a previous executor signed holds that

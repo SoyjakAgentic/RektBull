@@ -414,10 +414,12 @@ async function send(chain, contract, exec, data, record) {
     // at all if confirmTrades has meanwhile decided a no-op in its place (it may be out): that decision stands.
     if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = true WHERE tx_hash = $1 AND state = 'sent' AND noop_tx IS NULL AND NOT noop_due`, [hash])).rowCount) return hash;
   } else {
-    // Marked as sent the usual way just before it is, so nextNonce keeps its nonce while the node holds it behind a gap.
-    await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE tx_hash = $1`, [hash]);
+    // Marked as sent the usual way just before it is, so nextNonce keeps its nonce while the node holds it behind a gap,
+    // and due a retry until the outcome is recorded, so one cut short (the worker stopped before the send) is sent by
+    // confirmTrades rather than left a gap that later trades wait behind.
+    await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = true WHERE tx_hash = $1`, [hash]);
   }
-  const done = () => (relays.length ? db.query('UPDATE dex_budget_trades SET public_retry = false WHERE tx_hash = $1', [hash]) : null);
+  const done = () => db.query('UPDATE dex_budget_trades SET public_retry = false WHERE tx_hash = $1', [hash]);
   // The send's own error only: what's recorded after it is written outside, so a failed write can't be taken for a refusal.
   let err = null;
   try { await p.broadcastTransaction(raw); } catch (e) { err = e; }
@@ -426,9 +428,9 @@ async function send(chain, contract, exec, data, record) {
   // Not failed when it's already out: the node has it, or its nonce is used (most likely by this very transaction).
   // It stays sent, so the confirmation worker follows it and nextNonce keeps its nonce.
   if (alreadyOut(err)) { await done(); logger.warn('dex budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
-  // Sent privately first, and the RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry
-  // still set), and sent the usual way again by confirmTrades while it's under 30 minutes old.
-  if (relays.length && privateSend.unreachable(err)) { logger.warn('dex budgets: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) }); return hash; }
+  // The RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry still set), and sent the
+  // usual way again by confirmTrades while it's under 30 minutes old.
+  if (privateSend.unreachable(err)) { logger.warn('dex budgets: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) }); return hash; }
   // Refused, after a relay that didn't answer plainly: that relay may still hold it, so its nonce may still be used. Kept
   // as sent, with a no-op decided in its place (noop_due), which confirmTrades signs and sends at its next pass.
   if (unsure) {
@@ -798,8 +800,10 @@ async function confirmTrades() {
       // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
       // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
       // have been sent the usual way, which its sender reads before marking a buy not sent.
-      const due = t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
-      if (t.sent_via === 'private' && t.raw_tx && (t.noop_tx || t.noop_due)) {
+      // Followed this way: sent privately, or sent the usual way (public_at, marked before that send).
+      const tracked = t.raw_tx && (t.sent_via === 'private' || !!t.public_at);
+      const due = tracked && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
+      if (tracked && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
         // trade lands (above), for 2 hours. After that, one that was never signed is failed; one that was signed could
         // still land, so its nonce stays held (and the no-op sent again) until the account's mined count is past it.
@@ -850,7 +854,7 @@ async function confirmTrades() {
         // trades since, at later nonces: a no-op at its nonce (each pass) rather than a gap they'd wait behind, failed
         // once that lands (above); after 2 hours, or if there can never be one, failed as it is. One that couldn't be
         // signed this time (KMS down) keeps the trade for the next pass: failing it would leave its nonce a gap.
-        const n = t.sent_via === 'private' && t.raw_tx && age < NOOP_GIVE_UP_MS ? await noOp(t) : false;
+        const n = tracked && age < NOOP_GIVE_UP_MS ? await noOp(t) : false;
         if (n === false) await failed('it wasn\'t seen onchain within 30 minutes');
       }
       continue;

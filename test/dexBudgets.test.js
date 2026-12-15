@@ -798,7 +798,10 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const r2 = await budgets.fireCopy(await signal('0x' + 'eb'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
       assert.equal(chain.sent.length, sentNow + 2, `sent: ${JSON.stringify(r2)}`);
       assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), free, 'at the nonce the node counts as free');
-      assert.ok((await db.query(`SELECT public_at FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`)).rows[0].public_at, 'marked as sent the usual way before it was');
+      {
+        const m = (await db.query(`SELECT public_at, public_retry FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`)).rows[0];
+        assert.ok(m.public_at && !m.public_retry, 'marked as sent the usual way before it was, and its outcome recorded after');
+      }
       await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
       await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
       // One sent the usual way that the node holds behind a gap (queued, so not in its pending count): its nonce is
@@ -810,7 +813,39 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const r3 = await budgets.fireCopy(await signal('0x' + 'ec'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
       assert.equal(chain.sent.length, sentNow + 3, `sent: ${JSON.stringify(r3)}`);
       assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), queued + 1, 'after the one the node holds behind a gap');
+      const r3id = (await db.query(`SELECT max(id) AS id FROM dex_budget_trades`)).rows[0].id;
       await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+      await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
+      // One sent the usual way whose send was cut short (the RPC unreachable, or the worker stopped after marking it):
+      // kept, due a retry, and sent by the confirmation pass; past its deadline, a buy gets a no-op at its nonce instead.
+      chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+      let r4;
+      try { r4 = await budgets.fireCopy(await signal('0x' + 'ed'.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      const cut = (await db.query(`SELECT * FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`)).rows[0];
+      assert.ok(cut.state === 'sent' && cut.sent_via === 'public' && cut.public_at && cut.public_retry, `kept, due a retry: ${JSON.stringify(r4)}`);
+      await db.query(`UPDATE dex_budget_trades SET created_at = now() - interval '1 minute' WHERE id = $1`, [cut.id]);
+      let mark = chain.sent.length;
+      await budgets.confirmTrades();
+      assert.ok(chain.sent.slice(mark).some(x => x.raw === cut.raw_tx), 'sent by the confirmation pass');
+      assert.equal((await db.query(`SELECT public_retry FROM dex_budget_trades WHERE id = $1`, [cut.id])).rows[0].public_retry, false, 'and its outcome recorded');
+      await db.query(`UPDATE dex_budget_trades SET public_retry = true, not_after = now() - interval '1 second' WHERE id = $1`, [cut.id]);
+      mark = chain.sent.length;
+      await budgets.confirmTrades();
+      let nr = (await db.query(`SELECT state, noop_tx, noop_raw FROM dex_budget_trades WHERE id = $1`, [cut.id])).rows[0];
+      assert.ok(!chain.sent.slice(mark).some(x => x.raw === cut.raw_tx), 'the buy isn\'t sent past its deadline');
+      assert.ok(nr.state === 'sent' && nr.noop_tx && chain.sent.slice(mark).some(x => x.raw === nr.noop_raw), 'a no-op at its nonce in its place');
+      {
+        const n = ethers.Transaction.from(nr.noop_raw), o = ethers.Transaction.from(cut.raw_tx);
+        assert.ok(n.to.toLowerCase() === o.from.toLowerCase() && n.value === 0n && n.data === '0x' && n.nonce === o.nonce, 'a transfer to itself at the trade\'s nonce');
+      }
+      await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = $1`, [cut.id]);
+      // One sent the usual way and not seen in 30 minutes may be held behind a gap: a no-op at its nonce, not failed.
+      await db.query(
+        `INSERT INTO dex_budget_trades (budget_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, state, sent_via, nonce, raw_tx, public_at, created_at, error)
+         SELECT budget_id, chain, side, token, route, amount_in, min_out, reason, '0x' || repeat('5d', 32), 'sent', 'public', nonce, raw_tx, now(), now() - interval '31 minutes', 'test: out of the way' FROM dex_budget_trades WHERE id = $1`, [r3id]);
+      await budgets.confirmTrades();
+      nr = (await db.query(`SELECT state, noop_tx FROM dex_budget_trades WHERE tx_hash = $1`, ['0x' + '5d'.repeat(32)])).rows[0];
+      assert.ok(nr.state === 'sent' && nr.noop_tx, `kept, with a no-op at its nonce: ${JSON.stringify(nr)}`);
       await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
     }
   } finally {
