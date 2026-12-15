@@ -17,7 +17,8 @@ signing request goes through one of two choke points in `common.js`:
   use `RB.request`, so none of them reaches the wallet without the guard. It reads the wallet's chain once, checks
   against it (0x's registry is read on that network), and a transaction without a `chainId` is sent naming that chain,
   so the wallet refuses it if the network changed meanwhile; a network change while the guard reads (the wallet's
-  `chainChanged` event, or its chain read again afterwards) voids the check, and nothing is signed. The whole check has
+  `chainChanged` event, or its chain read again after a registry read; a check that read nothing through the wallet
+  doesn't wait on it twice) voids the check, and nothing is signed. The whole check has
   a 20-second deadline (each registry read its own 10): a wallet that stops answering stops it, refused, never a page
   left waiting. Steps sent one at a time (a wallet without batches, or a
   trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run

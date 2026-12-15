@@ -64,7 +64,7 @@
   async function check(method, params = []) {
     const p = state.provider;
     // A network change while the guard reads (0x's registry, through the wallet) voids the check: the wallet's own event,
-    // and its chain read again afterwards, so the answers and the request are for the chain the guard checked.
+    // and, after a registry read, its chain read again, so the answers and the request are for the chain the guard checked.
     let moved = false;
     const onMove = () => { moved = true; };
     if (typeof p.on === 'function') p.on('chainChanged', onMove);
@@ -74,8 +74,12 @@
       return await Promise.race([
         (async () => {
           const chainId = await p.request({ method: 'eth_chainId' });
-          await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
-          const after = await p.request({ method: 'eth_chainId' });
+          let read = false;
+          await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => { read = true; return p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }); } });
+          // The chain is read again only when the guard read through the wallet (0x's registry): those answers depend on
+          // it. Otherwise the request is bound to the chain read above (a transaction names it), and a second read would
+          // only be one more wait on the wallet before a step goes out.
+          const after = read ? await p.request({ method: 'eth_chainId' }) : chainId;
           if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
             throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
           }

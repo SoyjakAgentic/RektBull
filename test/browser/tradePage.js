@@ -54,8 +54,14 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     let chainId = '0x1';
     const known = new Set(['0x1', '0x2105', '0xa4b1', '0x14a34']); // BNB Chain isn't, until it's added
     window.__added = [];
+    // Each guard check (between its chainChanged listener going on and off): how often it read the chain and the registry.
+    window.__checks = [];
     const provider = {
+      on: ev => { if (ev === 'chainChanged') window.__check = { reads: 0, calls: 0 }; },
+      removeListener: ev => { if (ev === 'chainChanged' && window.__check) { window.__checks.push(window.__check); window.__check = null; } },
       request: async ({ method, params }) => {
+        if (window.__check && method === 'eth_chainId') window.__check.reads++;
+        if (window.__check && method === 'eth_call') window.__check.calls++;
         if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [addr];
         if (method === 'eth_chainId') return window.__hangChainAfterCall && window.__callSeen ? new Promise(() => {}) : chainId; // a wallet that stops answering
         if (method === 'eth_call') window.__callSeen = true;
@@ -216,6 +222,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.deepEqual(sent.slice(6).map(t => [t.maxPriorityFeePerGas, t.maxFeePerGas]), [['0x3b9aca00', '0x2cb417800'], ['0x3b9aca00', '0x2cb417800']], 'both steps carry the fee');
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain; the whole trade is checked before the first');
+    // The wallet's chain is read again only after a registry read: a check that read nothing through the wallet (an
+    // approval) waits on it once, not twice, before its step goes out.
+    const checks = await page.evaluate(() => window.__checks);
+    assert.ok(checks.some(c => c.calls === 0) && checks.some(c => c.calls > 0 && c.reads === 2), 'both kinds of check ran');
+    assert.ok(checks.filter(c => c.calls === 0).every(c => c.reads === 1), 'no second chain read without a registry read');
+    console.log('✔ the chain is read again only after a registry read');
 
     // A step after the trade's own one that stops (here 0x's registry names another Settler by the time the swap out of
     // VIRTUAL is checked, after a curve sale) doesn't drop the trade: it's submitted, and the page says what wasn't sent.
