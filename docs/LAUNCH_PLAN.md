@@ -398,10 +398,14 @@ By hand (you, with a real wallet and small amounts):
 - `/v1/admin/provider-usage`: provider calls against the free-plan limits, and Anthropic spend against report income.
 - The budget alert.
 
-**Rolling back:** Cloud Run keeps every revision. Send traffic back to the
-last good one (`gcloud run services update-traffic rektbull-api --to-revisions=REV=100`),
-then fix forward in a PR. Migrations only ever add (CLAUDE.md), so the older
-revision still works against the newer database.
+**Rolling back:** run the build again at the last good commit (Cloud Build,
+the trigger's **Run** with that commit, or `gcloud builds submit` from a checkout
+of it), then fix forward in a PR. That puts back the API and the pages that go
+with it together (DEPLOY.md, "Hosting"). Don't only send Cloud Run's traffic
+back to an older revision: the bucket would keep the newer build's pages, whose
+scripts and guard pins (a changed `SIWE_DOMAIN`, a fee wallet) may not match the
+older API. Migrations only ever add (CLAUDE.md), so the older build still works
+against the newer database.
 
 ## 6. After launch: extension, Snap and the MCP Registry
 
