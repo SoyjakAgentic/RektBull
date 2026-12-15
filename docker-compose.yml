@@ -27,6 +27,9 @@ services:
       - path: .env
         required: false
     environment:
+      # Not production: the app builds the site from these local settings and serves it itself. Production runs only
+      # from CI's build, whose settings every service must match (docs/DEPLOY.md, "Hosting").
+      NODE_ENV: development
       DATABASE_URL: postgres://postgres:rektbull@db:5432/postgres
       SERVICE_ROLE: all
       PORT: "8080"
