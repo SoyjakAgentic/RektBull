@@ -290,7 +290,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     // A relay that times out may hold it: kept as sent (its nonce kept), not marked failed, but not sent publicly past
     // its deadline either (confirmTrades puts a no-op at its nonce after the grace period).
     pending++;
-    const last = async () => (await db.query(`SELECT id, state, error FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+    const last = async () => (await db.query(`SELECT id, state, error, noop_due FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
     relayAt = soon(); relayAsked = 0;
     privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); });
     const sentBeforeTimeout = chain.sent.length;
@@ -339,9 +339,10 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       assert.match(t5.error, /every private relay refused it, and RektBull's emergency stop is on/);
       await db.query(`UPDATE meme_budget_trades SET error = 'test: out of the way' WHERE id = $1`, [t5.id]);
     }
-    // The public send errs after the relays: kept as sent when the node already has it or its nonce is used; any other
-    // error fails it, even after a relay timed out (so an exit isn't held for 30 minutes behind a nonce nothing holds).
-    const publicErr = async (relay, error, state, what, hh) => {
+    // The public send errs after the relays: kept as sent when the node already has it or its nonce is used. Any other
+    // error fails it when every relay plainly refused it (so an exit isn't held for 30 minutes behind a nonce nothing
+    // holds); after a relay that didn't answer plainly (it may hold it), it's kept as sent with a no-op decided in its place.
+    const publicErr = async (relay, error, state, what, hh, noopDue = false) => {
       pending++;
     relayAt = soon(); relayAsked = 0;
       privateSend._setTransport(relay);
@@ -352,6 +353,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
       assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
       assert.equal((await last()).state, state, what);
+      assert.equal((await last()).noop_due, noopDue, `${what}: a no-op decided in its place only when a relay may hold it`);
       await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way: the next is the same buy)
     };
     const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
@@ -359,7 +361,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
     await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
     await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
-    await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
+    await publicErr(timesOut, 'insufficient funds for gas', 'sent', 'refused after a relay timed out: the relay may hold it', 'e5', true);
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
     // The usual way can't be reached after the relays refused it: a relay or the node may have it. Kept as sent and due
     // a retry (confirmTrades sends it again while it's under 30 minutes old), not failed.
@@ -384,6 +386,32 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'e7'.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
       assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
       assert.equal((await last()).state, 'sent', 'not failed while a no-op at its nonce is out');
+      await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way)
+    }
+    // confirmTrades decided a no-op in its place while the relays were asked (noop_due): not sent the usual way after
+    // them, since that no-op may be out at its nonce.
+    {
+      pending++; relayAsked = 0;
+      privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE meme_budget_trades SET noop_due = true WHERE id = (SELECT max(id) FROM meme_budget_trades)`); return { error: { message: 'refused' } }; });
+      const sentNow = chain.sent.length;
+      const r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'e8'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.equal(chain.sent.length, sentNow, 'not sent the usual way once a no-op is decided in its place');
+      const t8 = (await db.query(`SELECT state, public_at, noop_due FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+      assert.ok(t8.state === 'sent' && !t8.public_at && t8.noop_due, `left to confirmTrades and its no-op: ${JSON.stringify(t8)}`);
+      await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way)
+    }
+    // Sent the usual way, and the database write after it fails: not taken for the node's refusal, so not failed.
+    {
+      pending++; relayAsked = 0;
+      privateSend._setTransport(refuses);
+      const q0 = db.query;
+      db.query = function (sql, ...rest) { if (/SET public_retry = false WHERE tx_hash/.test(sql)) { db.query = q0; return Promise.reject(new Error('the database went away')); } return q0.call(this, sql, ...rest); };
+      const sentNow = chain.sent.length;
+      try { await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'e9'.repeat(32), { notAfter: Date.now() / 1000 + 60 })).catch(() => null); } finally { db.query = q0; }
+      assert.ok(relayAsked);
+      assert.equal(chain.sent.length, sentNow + 1, 'sent the usual way');
+      assert.equal((await last()).state, 'sent', 'sent: a failed write after it doesn\'t fail it');
       await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way)
     }
     // confirmTrades sends a privately sent trade the usual way after the grace period: an RPC that can't be reached
@@ -495,6 +523,32 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       isNoOp(chain.sent.at(-1).raw, 'the no-op at the next pass, not the refused trade sent again');
     }
     await db.query(`UPDATE meme_budget_trades SET noop_tx = NULL, noop_raw = NULL, noop_due = false, public_retry = true WHERE id = $1`, [old.id]);
+    // Refused the usual way, and the pass is cut short while it records the no-op in its place: still due a retry (its
+    // retry mark is cleared only after the outcome is recorded), not taken as sent with nothing in its place.
+    {
+      const rpc5 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc5.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
+      rpc5.destroy();
+      const q0 = db.query;
+      db.query = function (sql, ...rest) { if (/SET noop_tx = \$2/.test(sql)) return Promise.reject(new Error('the worker stopped')); return q0.call(this, sql, ...rest); };
+      try { await budgets.confirmTrades().catch(() => null); } finally { db.query = q0; delete chain.broadcastError; }
+      const k = (await db.query(`SELECT state, noop_tx, public_retry FROM meme_budget_trades WHERE id = $1`, [old.id])).rows[0];
+      assert.ok(k.state === 'sent' && !k.noop_tx && k.public_retry, `cut short: due a retry at the next pass (${JSON.stringify(k)})`);
+    }
+    await db.query(`UPDATE meme_budget_trades SET noop_tx = NULL, noop_raw = NULL, noop_due = false, public_retry = true WHERE id = $1`, [old.id]);
+    // A receipt read that errs in any way (not only an unreachable RPC) decides nothing: not taken for "not landed", so
+    // one past 30 minutes isn't settled (a no-op in its place) on an error.
+    await db.query(`UPDATE meme_budget_trades SET created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    {
+      const sentNow = chain.sent.length;
+      const counted = name => { const q = Object.create(plainProvider(name)); q.getTransactionCount = async () => pending; return q; };
+      budgets._setProvider(name => { const q = Object.create(counted(name)); q.getTransactionReceipt = async () => { throw new Error('invalid JSON-RPC response'); }; return q; });
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(counted); }
+      assert.equal(chain.sent.length, sentNow, 'nothing sent on a receipt that couldn\'t be read');
+      const k = (await db.query(`SELECT state, noop_tx, noop_due FROM meme_budget_trades WHERE id = $1`, [old.id])).rows[0];
+      assert.ok(k.state === 'sent' && !k.noop_tx && !k.noop_due, `nothing decided (${JSON.stringify(k)})`);
+    }
+    await db.query(`UPDATE meme_budget_trades SET created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id]);
     // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
     // receipts can't be read, its others wait for the next pass.
     await db.query(
@@ -558,6 +612,20 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       mined(at);
       try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
       assert.equal((await row()).state, 'sent', 'its no-op could still land: kept, its nonce held');
+      // The count is past its nonce, but the trade itself landed between the two reads: not failed (the next pass
+      // reads its receipt).
+      {
+        let reads = 0;
+        budgets._setProvider(name => {
+          const q = Object.create(base2(name));
+          q.getTransactionCount = async () => at + 1;
+          q.getTransactionReceipt = async h => (h === unseen ? (reads++ ? { status: 1, logs: [] } : null) : base2(name).getTransactionReceipt(h));
+          return q;
+        });
+        try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+        assert.equal(reads, 2, 'read again before failing it');
+        assert.equal((await row()).state, 'sent', 'landed between the reads: not failed');
+      }
       mined(at + 1);
       sentBefore = chain.sent.length;
       try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }

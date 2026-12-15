@@ -445,6 +445,65 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
     f = await newest();
     assert.ok(f.state === 'sent' && f.public_at && f.public_retry, `kept, due a retry: ${JSON.stringify(f)}`);
     await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
+    // Refused the usual way with the node's "already known" only in the error's inner reply (as ethers reports it): the
+    // node has it, so it's kept as sent, not failed.
+    const knownErr = () => Object.assign(new Error('could not coalesce error'), { shortMessage: 'could not coalesce error', info: { error: { code: -32000, message: 'already known' } } });
+    chain.onBroadcast = () => { throw knownErr(); };
+    await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);
+    try { await orders.tick(); } finally { chain.onBroadcast = null; }
+    f = await newest();
+    assert.ok(f.state === 'sent' && f.public_at && !f.public_retry, `already known: kept as sent (${JSON.stringify(f)})`);
+    await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
+    // Sent the usual way, and the database write after it fails: not taken for the node's refusal, so not failed.
+    {
+      const q0 = db.query;
+      db.query = function (sql, ...rest) { if (/SET public_retry = false WHERE tx_hash/.test(sql)) { db.query = q0; return Promise.reject(new Error('the database went away')); } return q0.call(this, sql, ...rest); };
+      await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);
+      sentNow = chain.sent.length;
+      try { await orders.tick().catch(() => null); } finally { db.query = q0; }
+      assert.equal(chain.sent.length, sentNow + 1, 'sent the usual way');
+      f = await newest();
+      assert.equal(f.state, 'sent', 'sent: a failed write after it doesn\'t fail it');
+      await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
+    }
+    // confirmFills, sending a private fill the usual way after the grace period:
+    relayAnswer = () => ({ jsonrpc: '2.0', id: 1, result: '0x' });
+    await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);
+    await orders.tick();
+    f = await newest();
+    assert.ok(f.state === 'sent' && !f.public_at, 'a fill the relays took');
+    const due = () => db.query(`UPDATE meme_order_fills SET state = 'sent', error = NULL, public_at = NULL, public_retry = false, created_at = now() - interval '20 seconds' WHERE id = $1`, [f.id]);
+    // "already known" only in the inner reply: kept as sent.
+    await due();
+    chain.onBroadcast = () => { throw knownErr(); };
+    try { await orders._confirmFills(); } finally { chain.onBroadcast = null; }
+    let g = await newest();
+    assert.ok(g.state === 'sent' && g.public_at && !g.public_retry, `already known: kept as sent (${JSON.stringify(g)})`);
+    // Sent, and the database write after it fails: not failed.
+    await due();
+    {
+      const q0 = db.query;
+      db.query = function (sql, ...rest) { if (/SET public_retry = false WHERE id/.test(sql)) { db.query = q0; return Promise.reject(new Error('the database went away')); } return q0.call(this, sql, ...rest); };
+      try { await orders._confirmFills().catch(() => null); } finally { db.query = q0; }
+    }
+    assert.equal((await newest()).state, 'sent', 'sent: a failed write after it doesn\'t fail it');
+    // Refused, and the pass cut short while recording that: still due a retry (the mark is cleared only after the outcome
+    // is recorded), not taken as sent.
+    await due();
+    chain.onBroadcast = () => { throw new Error('insufficient funds for gas * price + value'); };
+    {
+      const q0 = db.query;
+      db.query = function (sql, ...rest) { if (/SET state = 'failed', error = \$2 WHERE id = \$1/.test(sql)) return Promise.reject(new Error('the worker stopped')); return q0.call(this, sql, ...rest); };
+      try { await orders._confirmFills().catch(() => null); } finally { db.query = q0; chain.onBroadcast = null; }
+    }
+    g = await newest();
+    assert.ok(g.state === 'sent' && g.public_at && g.public_retry, `cut short: due a retry at the next pass (${JSON.stringify(g)})`);
+    // A receipt read that errs in any way decides nothing: one past 30 minutes isn't failed on an error.
+    await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = false, created_at = now() - interval '31 minutes' WHERE id = $1`, [f.id]);
+    orders._setProvider(name => { const q = Object.create(chain.provider(orders.CHAINS[name].chainId)); q.getTransactionReceipt = async () => { throw new Error('invalid JSON-RPC response'); }; return q; });
+    try { await orders._confirmFills(); } finally { orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId)); }
+    assert.equal((await newest()).state, 'sent', 'not failed on a receipt that couldn\'t be read');
+    await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
   }
   assert.ok([...require('../src/providers/usage')._counts.keys()].some(k => k.startsWith('private-send:rpc.48.club|')), 'every relay call counted');
 

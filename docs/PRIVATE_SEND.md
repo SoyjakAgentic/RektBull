@@ -78,7 +78,15 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    fill: failed if every relay plainly refused it, kept otherwise. If the
    usual way can't be reached here, the trade or fill stays tracked and due
    a retry (`public_retry`), as in the confirmation pass. A trade the usual
-   way refuses is never failed while a no-op is out at its nonce.
+   way refuses is never failed while a no-op is out at its nonce. A budget
+   trade the usual way refuses here after a relay that didn't answer plainly
+   isn't failed either (that relay may hold it): a no-op is decided in its
+   place (`noop_due`), signed and sent by the confirmation pass. Nor is a
+   budget trade sent the usual way here once the confirmation pass has
+   decided a no-op in its place meanwhile. "Already known" and "nonce too
+   low" count wherever the node's reply puts them (ethers often reports it
+   inside the error), and only the send's own error counts as a refusal: a
+   database write after a send that worked never fails the trade.
 4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds),** the same
    signed transaction is sent the usual way as well. It has the same hash and
    nonce, so it still lands once at most. The trade service runs every 15
@@ -98,8 +106,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    its receipt, the node's own reply or the 30-minute limit settles it
    (`unreachable` in `src/trade/privateSend.js`; the same for Meme Budgets'
    and DEX Budgets' trades). Past 30 minutes it's never sent again. A
-   receipt that can't be read (the RPC unreachable) settles nothing that
-   pass: not landed, not unseen, and that chain's other trades wait for the
+   receipt that can't be read (the RPC unreachable, or any other error in
+   its place) settles nothing that pass: not landed, not unseen, and that chain's other trades wait for the
    next pass. Each pass reads up to 100 trades per chain, so a chain that
    can't be reached holds up no other. Each send the usual way, the first
    or a retry, is a new send (the relays may never have taken it), so
@@ -109,9 +117,10 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    sent the usual way past its own deadline (`not_after`, the same one its
    sender keeps to), nor a fill that an earlier fill's refusal has just
    failed in the same pass. An attempt is claimed with `public_retry` set,
-   cleared only once its outcome is recorded, so one cut short (the worker
-   stopped mid-send) is tried again at the next pass rather than taken as
-   sent. A budget buy held that way gets a no-op in its place: a 0-value
+   cleared only once its outcome is recorded (a refusal's too: the failure,
+   or the no-op in its place), so one cut short (the worker stopped
+   mid-send, or mid-way through recording a refusal) is tried again at the
+   next pass rather than taken as sent. A budget buy held that way gets a no-op in its place: a 0-value
    transfer from the executor to itself, at the buy's nonce, with a higher
    fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
    pass while the buy is under 30 minutes old. A budget trade the usual way
@@ -120,7 +129,9 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    trades may already be signed above its nonce. Once there's a no-op, it's
    sent again at each pass until it or the trade lands, for up to 2 hours,
    and after that until the account's mined count is past its nonce: a
-   signed no-op can still land, so its nonce stays held. A relay may still hold the
+   signed no-op can still land, so its nonce stays held. Even then, the
+   trade's receipt is read once more before it's failed, in case the trade
+   itself landed between the two reads. A relay may still hold the
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
    no-op lands, the buy is failed and its position read back. A budget trade
