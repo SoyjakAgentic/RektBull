@@ -11,3 +11,6 @@ rektbull-extension.zip
 __pycache__/
 contracts/deployments/*-fork*.json
 contracts/deployments/*-source.json
+
+# The site build (scripts/build-site.js): made by CI, never committed.
+dist/

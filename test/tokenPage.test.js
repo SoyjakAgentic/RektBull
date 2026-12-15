@@ -181,7 +181,7 @@ test('the token page', async t => {
     const base = `http://127.0.0.1:${server.address().port}`;
     const html = await (await fetch(`${base}/token?chain=base&token=${TOKEN}`)).text();
     assert.match(html, /<meta name="robots" content="noindex">/);
-    assert.match(html, /<script src="\/token.js">/);
+    assert.match(html, /<script src="\/b\/[a-z0-9]+\/token\.js">/);
     assert.match(html, /aria-current="page">Launches/, 'the menu marks Launches');
     const bad = await fetch(`${base}/v1/tokens/solana/${TOKEN}/page`);
     assert.equal(bad.status, 400);

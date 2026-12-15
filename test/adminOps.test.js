@@ -139,10 +139,15 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   assert.match((await call('PUT', '/v1/admin/banner', { text: 'Claim here', link: 'https://evil.example', reason: 'test' })).body.message, /page on RektBull/);
   assert.match((await call('PUT', '/v1/admin/banner', { text: 'x', until: '2001-01-01', reason: 'test' })).body.message, /next 31 days/);
   await call('PUT', '/v1/admin/banner', { text: 'Maintenance <b>tonight</b> 22:00 UTC', level: 'warn', link: '/about', reason: 'db upgrade' });
-  const home = await (await fetch(base + '/privacy')).text();
-  assert.match(home, /<div class="site-banner warn" role="status"><div class="wrap">Maintenance &lt;b&gt;tonight&lt;\/b&gt; 22:00 UTC <a href="\/about">More<\/a><\/div><\/div>/, 'plain text, escaped');
+  // The built pages show it from /v1/site, as text (public/common.js); the server-rendered ones get it as escaped HTML.
+  assert.deepEqual((await call('GET', '/v1/site')).body.banner, { text: 'Maintenance <b>tonight</b> 22:00 UTC', level: 'warn', link: '/about' });
+  assert.match(await (await fetch(base + '/privacy')).text(), /<div data-banner><\/div>/);
+  const digest = await (await fetch(base + '/agents/wallet-checkup')).text();
+  assert.match(digest, /<div class="site-banner warn" role="status"><div class="wrap">Maintenance &lt;b&gt;tonight&lt;\/b&gt; 22:00 UTC <a href="\/about">More<\/a><\/div><\/div>/, 'plain text, escaped');
+  assert.match((await call('PUT', '/v1/admin/banner', { text: 'x', link: '//evil.example', reason: 'test' })).body.message, /page on RektBull/, 'never another host');
   await call('PUT', '/v1/admin/banner', { text: '', reason: 'done' });
-  const after = await (await fetch(base + '/privacy')).text();
+  assert.equal((await call('GET', '/v1/site')).body.banner, null);
+  const after = await (await fetch(base + '/agents/wallet-checkup')).text();
   assert.ok(!after.includes('site-banner') && !after.includes('<!--#banner-->'));
 
   /* ── tools: the airdrop list, switched with a log row ── */

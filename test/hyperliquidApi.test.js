@@ -183,7 +183,8 @@ test('the page and the open routes', async t => {
   const html = await (await fetch(`${base}/perps`)).text();
   for (const s of ['<title>Hyperliquid Perps From Your Own Account | RektBull</title>', '/hl-core.js', '/perps.js', 'never picks a market or a side', 'It can\'t withdraw or transfer', 'never sent to RektBull']) assert.ok(html.includes(s), s);
   assert.match(html, /<a href="\/trade" aria-current="page">/, 'Perps sits under Trade in the menu');
-  assert.match(await (await fetch(`${base}/hl-core.js`)).text(), /HLCore/);
+  // Scripts are served under the build's name (src/pages/site.js), the one the page names.
+  assert.match(await (await fetch(base + html.match(/src="(\/b\/[a-z0-9]+\/hl-core\.js)"/)[1])).text(), /HLCore/);
   assert.match(await (await fetch(`${base}/trade`)).text(), /href="\/perps"/);
 
   const cfg = await get('/v1/hyperliquid/config');

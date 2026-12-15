@@ -20,6 +20,9 @@ const jobs = require('./admin/jobs');
 
 async function main() {
   const role = env.serviceRole;
+  // Production: refuse to start unless this service's public settings are the ones the site and its signing guard were
+  // built from (deploy/public-settings.json; src/pages/site.js).
+  require('./pages/site').checkSettings(env);
   // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema:
   // it never changes the main schema.
   if (env.databaseUrl && role !== 'signer') await migrate();

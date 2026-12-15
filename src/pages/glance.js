@@ -1,8 +1,8 @@
 /**
- * "At a glance": a few facts, rendered on the server into a data page, each
- * with its source and the time it was read. The pages' tables load by script,
- * which many crawlers (most AI ones among them) never run; this block gives
- * them, and anyone skimming, the page's key numbers in plain text.
+ * "At a glance": a few facts for a data page, each with its source and the
+ * time it was read: GET /v1/glance?page=/research, shown by the page's script
+ * (public/common.js) as text. The page's tables give the detail; this block
+ * gives anyone skimming the page's key numbers in plain words.
  *
  * The facts come from the same cached services the page's own API calls use.
  * Each block is kept 5 minutes; a source that is slow (over 1.5 seconds) or
@@ -15,7 +15,6 @@ const RETRY = 30 * 1000;
 const WAIT = 1500;
 const memo = new Map();
 
-const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const usd = v => {
   if (v === null || v === undefined || Number.isNaN(v)) return 'not recorded';
   const a = Math.abs(v);
@@ -70,35 +69,29 @@ const FACTS = {
   },
 };
 
-function render(items, at) {
-  const when = `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })}, ${at.toISOString().slice(11, 16)}`;
-  return `<section class="card glance" aria-labelledby="glance-h">
-      <h2 id="glance-h">At a glance</h2>
-      <ul>
-        ${items.map(i => `<li>${i.href ? `<a href="${esc(i.href)}">${esc(i.text)}</a>` : esc(i.text)} <span class="source">${esc(i.source)}</span></li>`).join('\n        ')}
-      </ul>
-      <p class="source">As of ${esc(when)} UTC. Facts from the sources named; none is advice.</p>
-    </section>`;
-}
+/** "19 October 2026, 14:05": when the facts were read (UTC). */
+const asOf = at => `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })}, ${at.toISOString().slice(11, 16)}`;
 
 const within = (p, ms) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms).unref())]);
 
-/** The block for a page ('' if it has none, or none could be read). */
-async function glance(route, now = Date.now()) {
+/** A page's facts: { items: [{ text, source, href? }], at, as_of }, or null (it has none, or none could be read). */
+async function facts(route, now = Date.now()) {
   const fn = FACTS[route];
-  if (!fn) return '';
+  if (!fn) return null;
   const hit = memo.get(route);
-  if (hit && now < hit.until) return hit.html;
+  if (hit && now < hit.until) return hit.value;
   try {
-    const items = (await within(fn(), WAIT)).filter(i => i && i.text);
-    const html = items.length ? render(items, new Date(now)) : '';
-    memo.set(route, { html, until: now + TTL });
-    return html;
+    const items = (await within(fn(), WAIT)).filter(i => i && i.text)
+      .map(i => ({ text: String(i.text), source: String(i.source || ''), ...(typeof i.href === 'string' && /^\/[a-z0-9/_#?=&.-]*$/i.test(i.href) ? { href: i.href } : {}) }));
+    const at = new Date(now);
+    const value = items.length ? { items, at: at.toISOString(), as_of: asOf(at) } : null;
+    memo.set(route, { value, until: now + TTL });
+    return value;
   } catch (err) {
     logger.warn('at a glance: facts not read', { route, error: err.message });
-    memo.set(route, { html: hit?.html || '', until: now + RETRY });
-    return hit?.html || '';
+    memo.set(route, { value: hit?.value || null, until: now + RETRY });
+    return hit?.value || null;
   }
 }
 
-module.exports = { glance, FACTS, clear: () => memo.clear() };
+module.exports = { facts, FACTS, clear: () => memo.clear() };

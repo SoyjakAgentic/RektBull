@@ -285,11 +285,15 @@
     return out;
   }
 
+  // Called by the page's start-up and on each sign-in (the wallet reconnecting on load counts): once per sign-in, so a
+  // load that lands after the start-up's doesn't read everything again.
   RB.onSignedIn(afterSignIn);
+  let loaded = null;
   async function afterSignIn() {
     if (!pm.config || !RB.signedIn()) return;
-    await loadWallet();
-    await loadPositions();
+    if (loaded && loaded.token === RB.state.token) return loaded.done;
+    loaded = { token: RB.state.token, done: (async () => { await loadWallet(); await loadPositions(); })() };
+    return loaded.done;
   }
 
   async function init() {

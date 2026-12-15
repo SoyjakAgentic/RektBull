@@ -1,14 +1,14 @@
 /**
  * RektBull's front door on Cloudflare (docs/ADMIN.md, "Cloudflare in front").
  *
- * A Cloudflare Worker on rektbull.com/* that forwards every request to the Cloud Run service's own address
- * (ORIGIN_URL, its run.app URL). Cloudflare's free plan can't point a proxied domain at run.app by itself (changing
- * the Host header is an Enterprise feature), and Cloud Run's own domain mapping is a Preview Google doesn't
- * recommend for production; a Worker can.
+ * A Cloudflare Worker on rektbull.com/* that forwards every request to Google's load balancer (ORIGIN_URL,
+ * https://origin.rektbull.com; docs/DEPLOY.md, "Hosting"), which sends the pages to the site's bucket and /v1 to the
+ * Cloud Run service. Cloudflare's free plan can't point a proxied domain at another host name by itself (changing the
+ * Host header is an Enterprise feature); a Worker can.
  *
  * It adds four headers, and drops any copy a visitor sent, so RektBull can trust them:
  *   X-Origin-Secret   ORIGIN_SECRET (a Worker secret): without it, RektBull refuses the request (middleware/origin.js),
- *                     so nobody can reach run.app directly with a forged country
+ *                     so nobody can reach the load balancer directly with a forged country
  *   X-Client-IP       the visitor's address (CLIENT_IP_HEADER): per-address limits count the visitor, not Cloudflare
  *   X-Client-Country  Cloudflare's country for the visitor (GEO_COUNTRY_HEADER): the Perps and Predictions region blocks
  *   X-Client-Region   its region code, e.g. ON (GEO_SUBDIVISION_HEADER): blocks such as Ontario
@@ -29,7 +29,7 @@ export default {
 
     const headers = new Headers(request.headers);
     for (const h of OURS) headers.delete(h);
-    headers.delete('host'); // the run.app host, from the URL
+    headers.delete('host'); // the load balancer's host, from the URL
     headers.set('x-origin-secret', env.ORIGIN_SECRET);
     const ip = request.headers.get('cf-connecting-ip');
     if (ip) headers.set('x-client-ip', ip);

@@ -562,6 +562,10 @@ footer.site .not-advice { margin: 18px 0 0; font-size: 13px; color: var(--muted)
 /* The admin panel (/admin): its tables scroll inside the card on a phone, instead of widening the page. */
 #panel { display: grid; gap: 18px; min-width: 0; }
 #panel[hidden] { display: none; }
+/* A part a page's script shows or hides (src/pages/site.js, slots): no box of its own, so layouts are as if it weren't there. */
+.slot:not([hidden]) { display: contents; }
+/* The server-rendered pages run no script (docs/DEPLOY.md, "Hosting"): no wallet button there. */
+body.static .bar .acct, body.static #tab-account { display: none; }
 /* The site banner (admin panel): one short notice under the header. */
 .site-banner { background: var(--soft); border-bottom: 1px solid var(--line); font-size: 14px; }
 .site-banner .wrap { padding-top: 8px; padding-bottom: 8px; }

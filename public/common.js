@@ -406,8 +406,49 @@
     }
   }
 
+  /* What the built page doesn't hold, because it changes after a deploy (src/pages/siteState.js, GET /v1/site): the
+   * admin's banner, paused or hidden services and agents, a hidden desk's notice, today's prices; and a data page's
+   * "At a glance" facts (GET /v1/glance). Put in as text: nothing from the API becomes markup. Until it answers (or if
+   * it doesn't), the page shows what it was built with. */
+  const inside = href => typeof href === 'string' && /^\/(?!\/)[a-z0-9/_#?=&.-]*$/i.test(href);
+  async function applySite() {
+    const glance = document.querySelector('[data-glance]');
+    if (glance) {
+      fetch('/v1/glance?page=' + encodeURIComponent(location.pathname)).then(r => (r.ok ? r.json() : null)).then(d => {
+        const f = d && d.facts;
+        if (!f || !Array.isArray(f.items) || !f.items.length) return;
+        glance.replaceChildren(el('section', { class: 'card glance', 'aria-labelledby': 'glance-h' },
+          el('h2', { id: 'glance-h' }, 'At a glance'),
+          el('ul', null, f.items.map(i => el('li', null, inside(i.href) ? el('a', { href: i.href }, i.text) : i.text, ' ', el('span', { class: 'source' }, i.source)))),
+          el('p', { class: 'source' }, `As of ${f.as_of} UTC. Facts from the sources named; none is advice.`)));
+      }).catch(() => {});
+    }
+    if (!document.querySelector('[data-banner], [data-svc], [data-agent], [data-agent-links], [data-fill]')) return;
+    let s;
+    try { const r = await fetch('/v1/site'); if (!r.ok) return; s = await r.json(); } catch { return; }
+    for (const n of document.querySelectorAll('[data-svc]')) { const v = s.services && s.services[n.dataset.svc]; if (v) n.hidden = v === 'hidden'; }
+    for (const n of document.querySelectorAll('[data-agent]')) { const v = s.agents && s.agents[n.dataset.agent]; if (v) n.hidden = v !== 'active'; }
+    for (const n of document.querySelectorAll('[data-fill]')) { const v = s.fills && s.fills[n.dataset.fill]; if (typeof v === 'string') n.textContent = v; }
+    const links = document.querySelector('[data-agent-links]');
+    if (links && Array.isArray(s.agent_links)) links.replaceChildren(...s.agent_links.flatMap((a, i) => [...(i ? [' · '] : []), el('a', { href: '/agents/' + encodeURIComponent(a.slug) }, a.name)]));
+    const slot = document.querySelector('[data-banner]');
+    if (!slot) return;
+    const parts = [];
+    const here = s.pages && s.pages[location.pathname];
+    if (here && here.notice) parts.push(el('p', { class: 'notice wrap', role: 'note', 'data-service-notice': '' }, here.notice));
+    if (here && here.noindex) {
+      const canonical = document.querySelector('link[rel="canonical"]');
+      if (canonical) canonical.remove();
+      if (!document.querySelector('meta[name="robots"]')) document.head.append(el('meta', { name: 'robots', content: 'noindex' }));
+    }
+    const b = s.banner;
+    if (b && b.text) parts.push(el('div', { class: 'site-banner' + (b.level === 'warn' ? ' warn' : ''), role: 'status' }, el('div', { class: 'wrap' }, b.text, inside(b.link) ? [' ', el('a', { href: b.link }, 'More')] : [])));
+    slot.replaceChildren(...parts);
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     keepReferral();
+    applySite();
     const btn = $('signin');
     if (btn) btn.addEventListener('click', () => signIn());
     const head = $('hdr-connect');

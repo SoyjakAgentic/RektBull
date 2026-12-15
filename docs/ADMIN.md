@@ -193,14 +193,13 @@ Each change needs a reason and is logged (`regions:<venue>`).
 
 ## Cloudflare in front
 
-RektBull can sit behind Cloudflare's free plan instead of Google's load
-balancer (about $20 a month, $30–35 with Cloud Armor). Cloudflare adds DDoS
-protection, caching of the static files, DNS, and each visitor's country.
+RektBull sits behind Cloudflare's free plan, in front of Google's load
+balancer (docs/DEPLOY.md, "Hosting"). Cloudflare adds DDoS protection, caching
+of the static files, DNS, and each visitor's country.
 
-**How it reaches Cloud Run.** Cloudflare's free plan can't point a proxied
-domain at the service's `run.app` address by itself (changing the Host header
-is an Enterprise feature), and Cloud Run's own domain mapping is a Preview
-Google doesn't recommend for production. So a small Cloudflare Worker,
+**How it reaches the load balancer.** Cloudflare's free plan can't point a
+proxied domain at another host name by itself (changing the Host header is an
+Enterprise feature). So a small Cloudflare Worker,
 `deploy/cloudflare/worker.js`, forwards each request. Workers are free up to
 100,000 requests a day, then $5 a month for 10 million.
 
@@ -229,8 +228,8 @@ and the page checks back (`src/payments/backgroundRuns.js`).
    secret `rektbull-origin-secret` and give it to `rektbull-api` as
    `ORIGIN_SECRET` (`--update-secrets=ORIGIN_SECRET=rektbull-origin-secret:latest`).
 3. Deploy the Worker (`npx wrangler deploy deploy/cloudflare/worker.js --name rektbull-front`
-   or paste it in the dashboard), with the variable `ORIGIN_URL` = the
-   `rektbull-api` service's `https://…run.app` address, and the secret
+   or paste it in the dashboard), with the variable `ORIGIN_URL` =
+   `https://origin.rektbull.com`, the load balancer (docs/DEPLOY.md, "Hosting"), and the secret
    `ORIGIN_SECRET` (`npx wrangler secret put ORIGIN_SECRET --name rektbull-front`),
    the same value as step 2.
 4. Route `rektbull.com/*` and `www.rektbull.com/*` to the Worker, with proxied
@@ -241,15 +240,15 @@ and the page checks back (`src/payments/backgroundRuns.js`).
    and `PUBLIC_URL=https://rektbull.com` (x402 payment links use it, since the
    request's own host is the `run.app` address).
 6. Check: the admin panel's region card shows your own country and no warning;
-   the `run.app` address on its own answers "Open RektBull at its own address."
+   `https://origin.rektbull.com/v1/site` on its own answers "Open RektBull at its own address."
    (403); the Telegram webhook and NOWPayments notifications still arrive (they
    come through `rektbull.com`).
 
 Cloudflare sees the traffic it forwards, so it's listed on the privacy page as
 a provider.
 
-To move to Google's load balancer later: point the domain at it, set Cloud
-Run's ingress to internal and load balancing, switch the two `GEO_…` headers to
+To drop Cloudflare later: give the load balancer a certificate for
+`rektbull.com` and point the domain at it, switch the two `GEO_…` headers to
 Google's (above), and unset `ORIGIN_SECRET` and `CLIENT_IP_HEADER`. No code
 changes.
 

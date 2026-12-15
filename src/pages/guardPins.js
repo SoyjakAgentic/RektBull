@@ -4,9 +4,10 @@
  *
  * The guard is there for the day RektBull's API is taken over: it checks what the API prepared before the wallet
  * shows it, against this list. So the list can't come from the API. Here it's built from the same constants the
- * server's own builders use (and the address settings), as `window.RB_PINS = {…}`; the app serves it at
- * /guard-pins.js only outside production. In production the static pages come from a bucket only CI writes, and CI
- * builds this file from the committed, owner-reviewed configuration (docs/SIGNING_GUARD.md, "Hosting").
+ * server's own builders use (and the address settings), as `window.RB_PINS = {…}`, served with the rest of a build at
+ * /b/<build>/guard-pins.js (src/pages/site.js). CI builds it from the committed, owner-reviewed configuration
+ * (deploy/public-settings.json) into a bucket only CI writes; outside production the app builds it from its own
+ * settings (docs/SIGNING_GUARD.md, "Hosting").
  *
  *   evm[chainId].contracts  { address: { name, kind } }: contracts a call may go to; `kind` names the guard's own
  *                           rule for that contract's functions (public/guard.js KINDS).

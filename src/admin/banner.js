@@ -1,7 +1,8 @@
 /**
  * A short notice on every page, set in the admin panel (maintenance, an
- * incident). Plain text only, and its link can only point inside RektBull,
- * so a hijacked admin session can't use it to send visitors elsewhere.
+ * incident). Plain text only, and its link can only point inside RektBull (a
+ * path, never //host), so a hijacked admin session can't use it to send
+ * visitors elsewhere.
  */
 const settings = require('./settings');
 
@@ -17,7 +18,7 @@ function check(input = {}) {
   const level = input.level || 'info';
   if (!LEVELS.includes(level)) throw Object.assign(new Error(`level must be ${LEVELS.join(' or ')}.`), { status: 400 });
   const link = input.link ? String(input.link).trim() : null;
-  if (link && !/^\/[a-z0-9/_#?=&.-]*$/i.test(link)) throw Object.assign(new Error('The link must be a page on RektBull, starting with / (for example /about).'), { status: 400 });
+  if (link && !/^\/(?!\/)[a-z0-9/_#?=&.-]*$/i.test(link)) throw Object.assign(new Error('The link must be a page on RektBull, starting with / (for example /about).'), { status: 400 });
   let until = null;
   if (input.until) {
     const t = new Date(input.until);

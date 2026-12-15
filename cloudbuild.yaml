@@ -1,5 +1,5 @@
 # Builds one image and deploys it as Cloud Run services:
-#   rektbull-api     SERVICE_ROLE=web     (scales with traffic; serves rektbull.com and /v1; no KMS access)
+#   rektbull-api     SERVICE_ROLE=web     (scales with traffic; serves /v1 and the server-rendered pages; no KMS access)
 #   rektbull-worker  SERVICE_ROLE=worker  (one always-on instance: deposit watcher, risk monitor,
 #                                          alert delivery, data retention, the AI digest and picks,
 #                                          and paid runs that take minutes: the contract audit)
@@ -15,9 +15,15 @@
 #                                          sign with the Hyperliquid agent keys; only rektbull-trade may call it;
 #                                          docs/DEPLOY.md). Deployed with rektbull-trade (_DEPLOY_TRADE=true).
 #
+# And the site (docs/DEPLOY.md, "Hosting"): built here from the repository and deploy/public-settings.json, into the
+# bucket _SITE_BUCKET, which only this build's service account may write. Its own files (b/$SHORT_SHA/) go first, then
+# the services (each told BUILD_ID, and each refusing to start unless its public settings are the committed ones),
+# then a check that the load balancer adds the headers the site was built for, and the pages last: a page is never
+# uploaded before the files it names. Old builds' files stay, so a page already open keeps working.
+#
 # Secrets come from Secret Manager (every one named here must exist; docs/LAUNCH_PLAN.md).
 # Other settings are set on each service once and kept: --update-env-vars only sets
-# SERVICE_ROLE, where --set-env-vars would wipe them on every deploy.
+# SERVICE_ROLE and BUILD_ID, where --set-env-vars would wipe them on every deploy.
 substitutions:
   _REGION: us-central1
   _REPO: rektbull
@@ -25,7 +31,23 @@ substitutions:
   # The trade service's fixed outbound address (docs/DEPLOY.md): its VPC and subnet, routed through Cloud NAT. Empty: none.
   _TRADE_NETWORK: ''
   _TRADE_SUBNET: ''
+  # The site's bucket (docs/DEPLOY.md, "Hosting").
+  _SITE_BUCKET: rektbull-site
 steps:
+  # The site: built from the repository and the committed public settings, never from a running service.
+  - name: node:22
+    entrypoint: bash
+    args: ['-c', 'npm ci --omit=dev --ignore-scripts && node scripts/build-site.js --build $SHORT_SHA --out dist/site']
+  # Its own files first, under the build's name; kept for good.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        gcloud storage cp -r dist/site/assets/b gs://${_SITE_BUCKET}/ --cache-control='public, max-age=31536000, immutable' --gzip-local=js,css
+        gcloud storage cp -r 'dist/site/files/*' gs://${_SITE_BUCKET}/ --cache-control='public, max-age=600'
+        gcloud storage cp dist/site/worker/sw.js gs://${_SITE_BUCKET}/sw.js --cache-control='no-cache' --content-type='application/javascript; charset=utf-8'
   - name: gcr.io/cloud-builders/docker
     args: ['build', '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA', '.']
   - name: gcr.io/cloud-builders/docker
@@ -39,9 +61,11 @@ steps:
       - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA
       - --region=${_REGION}
       - --allow-unauthenticated
+      # Only through the load balancer, which sandboxes what it answers (docs/DEPLOY.md, "Hosting").
+      - --ingress=internal-and-cloud-load-balancing
       - --timeout=600
       - --service-account=rektbull-api@$PROJECT_ID.iam.gserviceaccount.com
-      - --update-env-vars=SERVICE_ROLE=web
+      - --update-env-vars=SERVICE_ROLE=web,BUILD_ID=$SHORT_SHA
       - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,ZEROEX_API_KEY=rektbull-zeroex-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=rektbull-telegram-webhook-secret:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
@@ -56,7 +80,7 @@ steps:
       - --max-instances=1
       - --no-cpu-throttling
       - --service-account=rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com
-      - --update-env-vars=SERVICE_ROLE=worker
+      - --update-env-vars=SERVICE_ROLE=worker,BUILD_ID=$SHORT_SHA
       - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
@@ -74,7 +98,7 @@ steps:
           --max-instances=1 \
           --no-cpu-throttling \
           --service-account=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
-          --update-env-vars=SERVICE_ROLE=trade \
+          --update-env-vars=SERVICE_ROLE=trade,BUILD_ID=$SHORT_SHA \
           --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
@@ -88,7 +112,7 @@ steps:
           --no-allow-unauthenticated \
           --max-instances=2 \
           --service-account=rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com \
-          --update-env-vars=SERVICE_ROLE=checks \
+          --update-env-vars=SERVICE_ROLE=checks,BUILD_ID=$SHORT_SHA \
           --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ZEROEX_API_KEY=rektbull-zeroex-api-key:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
@@ -102,7 +126,29 @@ steps:
           --no-allow-unauthenticated \
           --max-instances=2 \
           --service-account=rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com \
-          --update-env-vars=SERVICE_ROLE=signer \
+          --update-env-vars=SERVICE_ROLE=signer,BUILD_ID=$SHORT_SHA \
           --set-secrets=DATABASE_URL=rektbull-signer-database-url:latest,SIGNER_DATABASE_URL=rektbull-signer-database-url:latest
+  # The load balancer must add the headers the site was built for (the pages' policy, the API's sandbox) before any
+  # page of this build goes up.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        mkdir -p dist/lb
+        for b in rektbull-site-assets rektbull-site-pages rektbull-site-tg; do gcloud compute backend-buckets describe $$b --format=json > dist/lb/$$b.json; done
+        gcloud compute backend-services describe rektbull-api --global --format=json > dist/lb/rektbull-api.json
+  - name: node:22
+    entrypoint: node
+    args: ['scripts/build-site.js', '--check-lb', 'dist/lb']
+  # The pages last: each names only this build's files, which are already there.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        gcloud storage cp 'dist/site/pages/*' gs://${_SITE_BUCKET}/ --cache-control='no-cache' --content-type='text/html; charset=utf-8'
 images:
   - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA'

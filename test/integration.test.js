@@ -100,10 +100,11 @@ test('RektBull end to end', { skip: !DB && 'set TEST_DATABASE_URL to run' }, asy
     assert.match(html, /<footer class="site">/);
     assert.ok(!html.includes('<!--#'), `${page}: every placeholder is filled`);
   }
-  const font = await fetch(base + '/fonts/bricolage.woff2');
+  const prefix = (await (await fetch(base + '/')).text()).match(/href="(\/b\/[a-z0-9]+)\/site\.css"/)[1];
+  const font = await fetch(`${base}${prefix}/fonts/bricolage.woff2`);
   assert.equal(font.status, 200);
   assert.match(font.headers.get('cache-control'), /immutable/);
-  assert.equal((await fetch(base + '/fonts/nope.woff2')).status, 404);
+  assert.equal((await fetch(`${base}${prefix}/fonts/nope.woff2`)).status, 404);
   assert.ok((await call('GET', '/v1/tokens/chains')).body.chains.includes('base'));
 
   // ── Sign in with a wallet ──

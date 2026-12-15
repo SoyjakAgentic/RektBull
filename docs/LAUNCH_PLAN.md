@@ -325,16 +325,19 @@ gcloud run services update rektbull-api --region=us-central1 \
 8. Set the other settings (section 4) on both services. Run the trigger again
    so the services restart with them.
 9. Check the worker log says `worker started: deposit watcher and risk
-   monitor`, and the API log has no startup errors. Open the `run.app` URL.
+   monitor`, and the API log has no startup errors (a service whose public
+   settings differ from `deploy/public-settings.json` refuses to start and says
+   which). The site's bucket and load balancer come first (DEPLOY.md, "Hosting").
 
 **C. Domain and email (you add the records; Claude gives them and checks)**
 
-10. Map `rektbull.com` to `rektbull-api` (Cloud Run domain mapping; Google
-    gives the A/AAAA records). The website, the API (`/v1`), the extension and
-    the Snap all use `rektbull.com`. Redirect `www.rektbull.com` and
-    `rektbull.app` to it.
-11. If a load balancer is put in front later, re-check client IPs (the app
-    trusts one proxy hop; a wrong count breaks per-IP free-use limits).
+10. `rektbull.com` goes through Cloudflare's Worker to the load balancer
+    (ADMIN.md, "Cloudflare in front"; DEPLOY.md, "Hosting"). The website, the
+    API (`/v1`), the extension and the Snap all use `rektbull.com`. Redirect
+    `www.rektbull.com` and `rektbull.app` to it.
+11. Client IPs come from Cloudflare's header (`CLIENT_IP_HEADER`, with the
+    origin lock on), so the proxy hops in between don't matter; check the
+    per-IP free-use limits count your own address.
 12. Email: verify `rektbull.com` in Resend (SPF and DKIM records), then add
     DMARC at `p=quarantine`. Until Resend is set up, publish `v=spf1 -all`
     and DMARC `p=reject` so nobody can send as rektbull.com.
