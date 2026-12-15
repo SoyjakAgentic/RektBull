@@ -21,10 +21,9 @@ signing request goes through one of two choke points in `common.js`:
   a 20-second deadline (each registry read its own 10): a wallet that stops answering stops it, refused, never a page
   left waiting. Steps sent one at a time (a wallet without batches, or a
   trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run
-  before the first is sent. The Trade desk reports a trade to the trade service as soon as its own step is sent, the
-  steps after it when the run ends (retried; accepted until a minute before the wait ends, each then with 10 minutes
-  to be mined), so a page left mid-run still has its trade settled. The trade waits for them at most 10 minutes, and a
-  later trade of the same wallet and token waits behind it, so a sale is never accounted before the buy it sold.
+  before the first is sent. A run is reported to the trade service when it ends (a step after the trade's own that
+  stops ends it, the trade still reported); a page closed while the wallet is still asked about a later step leaves the
+  trade unreported (docs/OPEN_ITEMS.md item 5).
 - **One build:** the guard (`/guard.js`), its pins (`/guard-pins.js`, never cached) and every page script are served
   with `Cache-Control: no-cache` (checked with the server on each load), so a browser can't pair a new guard with old
   pins or an old page script that skips `RB.check`. Part B's hosting split serves them under one build's names.

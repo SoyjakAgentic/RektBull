@@ -135,9 +135,14 @@ four.meme sale whose conversion out of VIRTUAL or BNB didn't go out) is submitte
 approval, the unsent conversion), but the proposal keeps only the first hash of each step; and a run that stops before
 the trade (an approval mined, then the swap refused) cancels the proposal with no hash on it, though the page names the
 approval. Keep every transaction a run sent on the proposal, cancelled or not, shown in history with any approval still
-to clear, and a "finish the conversion" action that swaps only the unsent leg. (Done: the trade is reported as soon as
-its own step is sent, `steps_open`, and the rest when the run ends, so a page left mid-run still has its trade settled;
-the guard's checks have deadlines, so a wallet that stops answering can't hold a run.) **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
+to clear, and a "finish the conversion" action that swaps only the unsent leg. Report the trade as soon as its own step
+is sent, so a page closed while the wallet is still asked about a later step (a conversion, a four.meme fee) still has
+it settled; today the run is reported when it ends. Tried in PR #190 and taken back out, because doing it safely needs:
+the trade's position recorded from its own receipt without waiting for the later steps; the later steps' fees
+reconciled on their own (a fee step reported after the trade is confirmed, even much later, verified and counted once,
+its Points credited then); the early report and the rest each with a request deadline and retries; and the page keeping
+any hash not yet acknowledged and sending it again. (The guard's own checks already have deadlines, so a wallet that
+stops answering can't hold a run.) **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
 from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
 its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:

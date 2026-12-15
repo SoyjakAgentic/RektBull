@@ -322,9 +322,7 @@
     latestTrade = null; // a newer trade: an older one's settlement no longer writes over the message
     $('go').disabled = true;
     let t = null, txHash = null;
-    // This trade's own record of what it sent (sendCalls). report: the trade, sent as soon as its own step is (with steps
-    // after it still to come), so leaving the page mid-run still has it settled; the rest follows when the run ends.
-    const run = { steps: null, sent: [], stopped: null, reported: false, tried: false, report: null };
+    const run = { steps: null, sent: [], stopped: null }; // this trade's own record of what it sent (sendCalls)
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
@@ -333,22 +331,9 @@
       if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
-        run.report = hash => api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: hash, click_to_prompt_ms: toPrompt, step_hashes: { ...run.steps }, steps_open: true });
         txHash = await sendCalls(t.calls, t.fees, run);
       }
-      // The rest of a run reported early: tried a few times (the trade waits for them a few minutes, then settles on what
-      // it has). An early report whose answer was lost was recorded all the same: its 409 sends the rest the same way.
-      const rest = async () => {
-        for (let i = 0; ; i++) {
-          try { return await api('POST', `/v1/trading/proposals/${t.id}/steps`, { step_hashes: run.steps }); }
-          catch (err) { if (i >= 2 || (err.status >= 400 && err.status < 500)) return null; await new Promise(r => setTimeout(r, 2000 * (i + 1))); }
-        }
-      };
-      if (run.reported) await rest();
-      else {
-        await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) })
-          .catch(err => { if (run.tried && err.status === 409) return rest(); throw err; });
-      }
+      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
       const note = run.stopped ? stoppedNote(run) : '';
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
@@ -427,11 +412,7 @@
         hash = last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
         run.sent.push({ step: c.step, hash, after: !!confirm });
         if (c.step && !run.steps[c.step]) run.steps[c.step] = hash;
-        if (c.step === (bundle.confirm_step || 'swap')) {
-          confirm = hash;
-          // Steps still to come: the trade is reported now, not when they're done (a page left mid-run keeps it).
-          if (i < bundle.calls.length - 1 && run.report) { run.tried = true; try { await run.report(hash); run.reported = true; } catch { /* reported when the run ends */ } }
-        }
+        if (c.step === (bundle.confirm_step || 'swap')) confirm = hash;
         if (i < bundle.calls.length - 1) await waitFor(hash);
       } catch (err) {
         // After the trade's own step (a curve sale before its conversion out of VIRTUAL), a step that stops is no

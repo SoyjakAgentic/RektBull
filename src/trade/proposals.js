@@ -227,58 +227,34 @@ async function approve(account, id) {
   return { ...present(rows[0]), ...(exitOrders.length ? { exit_orders: exitOrders } : {}) };
 }
 
-const isHash = h => /^0x[0-9a-fA-F]{64}$/.test(String(h || ''));
-/** { step: hash } for this proposal's own steps, each a transaction hash (lowercased), or a 400. */
-function stepsOf(row, stepHashes) {
-  const known = new Set((row.calls?.calls || []).map(c => c.step));
-  const entries = stepHashes && typeof stepHashes === 'object' ? Object.entries(stepHashes) : [];
-  if (!entries.length || entries.length > known.size || entries.some(([step, h]) => !known.has(step) || !isHash(h))) {
-    throw Object.assign(new Error('step_hashes must name this trade\'s steps, each with a transaction hash'), { status: 400 });
-  }
-  return Object.fromEntries(entries.map(([step, h]) => [step, h.toLowerCase()]));
-}
-
 /**
  * The user's wallet sent the trade. clickToPromptMs, from the page: how long from
  * the click until the wallet was asked to sign (kept on one-click trades). stepHashes, on EVM when the wallet sent the
- * calls one by one: each step's own transaction ({ step: hash }), where the trade service looks for the fee. stepsOpen:
- * reported as soon as the trade's own step was sent, with steps after it still to come (steps() below): the trade
- * service waits for them a few minutes (trade/positions.js), so a page left mid-run still has its trade settled.
+ * calls one by one: each step's own transaction ({ step: hash }), where the trade service looks for the fee.
  */
-async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes = null, stepsOpen = false) {
+async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes = null) {
   const row = await load(account, id);
+  const isHash = h => /^0x[0-9a-fA-F]{64}$/.test(String(h || ''));
   const ok = row.chain === 'solana' ? solana.isSignature(txHash) : isHash(txHash);
   if (!ok) throw Object.assign(new Error(row.chain === 'solana' ? 'tx_hash must be the transaction\'s signature' : 'tx_hash must be a transaction hash'), { status: 400 });
-  const steps = stepHashes && row.chain !== 'solana' ? stepsOf(row, stepHashes) : null;
-  const open = stepsOpen === true && !!steps;
+  let steps = null;
+  if (stepHashes && row.chain !== 'solana') {
+    const known = new Set((row.calls?.calls || []).map(c => c.step));
+    const entries = typeof stepHashes === 'object' ? Object.entries(stepHashes) : [];
+    if (!entries.length || entries.length > known.size || entries.some(([step, h]) => !known.has(step) || !isHash(h))) {
+      throw Object.assign(new Error('step_hashes must name this trade\'s steps, each with a transaction hash'), { status: 400 });
+    }
+    steps = Object.fromEntries(entries.map(([step, h]) => [step, h.toLowerCase()]));
+  }
   const ms = Number(clickToPromptMs);
   const timed = clickToPromptMs !== null && clickToPromptMs !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
   const { rows } = await db.query(
-    `UPDATE trade_proposals SET status = 'submitted', tx_hash = $3, submitted_at = now(), step_hashes = $5, steps_open = $6,
+    `UPDATE trade_proposals SET status = 'submitted', tx_hash = $3, submitted_at = now(), step_hashes = $5,
        plan = CASE WHEN $4::int IS NULL OR plan->'timing' IS NULL THEN plan ELSE jsonb_set(plan, '{timing,click_to_prompt_ms}', to_jsonb($4::int)) END
      WHERE id = $1 AND account_id = $2 AND status = 'approved' RETURNING *`,
-    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed, steps ? JSON.stringify(steps) : null, open],
+    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed, steps ? JSON.stringify(steps) : null],
   );
   if (!rows.length) throw Object.assign(new Error('only an approved proposal can be marked as sent'), { status: 409 });
-  return present(rows[0]);
-}
-
-/**
- * The rest of a one-by-one run reported early (submitted with stepsOpen): the steps sent after the trade's own, once
- * the run ends. Only adds steps (a step already reported keeps its hash) and closes the wait. Refused a minute before the
- * trade service stops waiting (STEP_WAIT_MINUTES), so a step it accepts is never one a settlement already under way
- * missed; each step accepted then has STEP_WAIT_MINUTES from now to be mined (steps_at).
- */
-async function steps(account, id, stepHashes) {
-  const row = await load(account, id);
-  const add = stepsOf(row, stepHashes);
-  const { rows } = await db.query(
-    `UPDATE trade_proposals SET step_hashes = $3::jsonb || COALESCE(step_hashes, '{}'::jsonb), steps_open = false, steps_at = now()
-     WHERE id = $1 AND account_id = $2 AND status = 'submitted' AND steps_open AND submitted_at > now() - make_interval(mins => $4)
-     RETURNING *`,
-    [id, account.id, JSON.stringify(add), require('./positions').STEP_WAIT_MINUTES - 1],
-  );
-  if (!rows.length) throw Object.assign(new Error('only a sent trade still waiting for its steps can take more'), { status: 409 });
   return present(rows[0]);
 }
 
@@ -298,4 +274,4 @@ async function list(account) {
 
 const get = async (account, id) => present(await load(account, id));
 
-module.exports = { preview, trade, propose, approve, submitted, steps, cancel, list, get, PREVIEW_MAX_AGE_MS };
+module.exports = { preview, trade, propose, approve, submitted, cancel, list, get, PREVIEW_MAX_AGE_MS };
