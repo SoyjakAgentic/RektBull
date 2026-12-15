@@ -129,7 +129,21 @@ async function sendJito(wire) {
   }
 }
 
+/**
+ * Whether a send failed only because the chain's RPC couldn't be reached (no reply, a timeout, a server error), not
+ * because the node refused the transaction. Such a failure says nothing about the transaction (a privately sent one may
+ * have landed), so it's tried again, never failed. A reply from the node (a JSON-RPC error) is a refusal.
+ */
+const UNREACHABLE_CODES = new Set(['NETWORK_ERROR', 'TIMEOUT', 'SERVER_ERROR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNABORTED']);
+const UNREACHABLE = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed/i;
+function unreachable(err) {
+  if (!err) return false;
+  if (err.error?.code !== undefined || err.info?.error?.code !== undefined) return false; // the node replied
+  if (UNREACHABLE_CODES.has(err.code) || UNREACHABLE_CODES.has(err.cause?.code)) return true;
+  return [err.shortMessage, err.message, err.cause?.message].some(m => typeof m === 'string' && UNREACHABLE.test(m));
+}
+
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP,
+  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
 };

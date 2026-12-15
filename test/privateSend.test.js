@@ -20,6 +20,18 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
     "const e = require('./src/config/env'); process.stdout.write(JSON.stringify([e.memePrivateSend, e.solanaJitoUrl]))"],
   { cwd: require('path').join(__dirname, '..'), env: { PATH: process.env.PATH, NODE_ENV: 'development', ...extra } }));
   assert.deepEqual(defaults({}), [{}, '']);
+  // An RPC that can't be reached isn't a refusal; the node's own reply is (ethers makes both).
+  const { ethers } = require('ethers');
+  const rpc = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+  const replied = message => rpc.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message } });
+  assert.equal(ps.unreachable(replied('insufficient funds for gas * price + value')), false, 'a refusal');
+  assert.equal(ps.unreachable(replied('already known')), false);
+  assert.equal(ps.unreachable(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' })), true);
+  assert.equal(ps.unreachable(ethers.makeError('request timeout', 'TIMEOUT')), true);
+  assert.equal(ps.unreachable(ethers.makeError('bad response (503)', 'SERVER_ERROR')), true);
+  assert.equal(ps.unreachable(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })), true);
+  assert.equal(ps.unreachable(new Error('insufficient funds for gas')), false, 'a bare error is a refusal');
+  rpc.destroy();
   assert.equal(defaults({ NODE_ENV: 'production' })[0].bsc.length, 2);
   assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] }, '']);
   assert.equal(defaults({ KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION: 'projects/p/k/1' })[0].bsc.length, 2, 'the budgets\' executor key too (Meme and DEX Budgets)');

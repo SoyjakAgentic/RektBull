@@ -151,7 +151,9 @@ builds are never deleted), checks the load balancer adds the headers below (`--c
 `BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
 build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
 pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy
-leaves the previous API and pages, which match).
+leaves the previous API and pages, which match). One build at a time: two that overlap could each finish and still
+leave one commit's API with the other's pages. The trigger runs on pushes to `main`; don't start a build by hand (a
+rollback included) while one is running, and if two did overlap, run the latest commit's build again once both end.
 
 **The boot check.** In production every service refuses to start unless the pins its own settings give, its
 `PUBLIC_URL` and its `INDEXNOW_KEY` (whose proof file CI publishes) are the ones the committed public settings give

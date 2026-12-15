@@ -387,6 +387,26 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
     await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
+    // confirmTrades sends a privately sent trade the usual way after the grace period: an RPC that can't be reached
+    // keeps it sent (the relay may have landed it), to be tried again; the node's refusal fails it; 30 minutes unseen too.
+    const { rows: [old] } = await db.query(`SELECT * FROM dex_budget_trades WHERE raw_tx IS NOT NULL ORDER BY id DESC LIMIT 1`);
+    const unseen = '0x' + 'ab'.repeat(32);
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
+    const row = async () => (await db.query(`SELECT state, public_at, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    assert.deepEqual([(await row()).state, (await row()).public_at], ['sent', null], 'kept, to be sent the usual way again');
+    const rpc2 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+    chain.broadcastError = rpc2.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
+    rpc2.destroy();
+    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    assert.equal((await row()).state, 'failed', 'the node refused it');
+    assert.match((await row()).error, /the usual way refused it: insufficient funds/);
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', public_at = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/, 'an outage doesn\'t hold it past 30 minutes');
+    await db.query(`UPDATE dex_budget_trades SET tx_hash = $2, created_at = $3, sent_via = $4, public_at = $5, error = 'test: out of the way' WHERE id = $1`, [old.id, old.tx_hash, old.created_at, old.sent_via, old.public_at]);
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });

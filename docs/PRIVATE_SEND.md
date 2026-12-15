@@ -77,6 +77,12 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    the same pass. A later fill that still landed somehow can't harm anyone:
    the router never fills more than the order signed, and its read-back
    records what was filled.
+   If the chain's RPC can't be reached at all (no reply, a timeout, a server
+   error), that isn't a refusal: it says nothing about the transaction, which
+   the relay may have landed. It stays sent, and is sent the usual way again
+   at the next pass, until its receipt, the node's own reply or the 30-minute
+   limit settles it (`unreachable` in `src/trade/privateSend.js`; the same
+   for Meme Budgets' and DEX Budgets' trades).
 
 **Solana:**
 1. **Tip.** The fill gets one more instruction: a SOL transfer from the

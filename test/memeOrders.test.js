@@ -337,6 +337,13 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(chain.sent[2].raw, high.raw_tx, 'the same transaction, so the same hash and nonce');
   pf = await fillsOf();
   assert.ok(pf[1].public_at && !pf[0].public_at);
+  // The usual way can't be reached for the earlier one: that says nothing about it, nor about the later one. Both stay
+  // sent, and it's sent the usual way again at the next pass.
+  chain.onBroadcast = raw => { if (raw === low.raw_tx) throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); };
+  await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
+  await orders.tick();
+  pf = await fillsOf();
+  assert.deepEqual(pf.map(f => [f.state, !!f.public_at]), [['sent', false], ['sent', true]], 'an RPC that can\'t be reached fails nothing');
   // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
   chain.onBroadcast = raw => { if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);

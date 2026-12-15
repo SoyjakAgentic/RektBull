@@ -955,8 +955,8 @@ async function confirmFills() {
     const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(() => null);
     if (!receipt) {
       const age = Date.now() - new Date(f.created_at).getTime();
-      if (f.sent_via === 'private' && !f.public_at && f.raw_tx && age > privateSend.graceMs()) await sendPublicly(f, failed);
-      else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
+      if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
+      else if (f.sent_via === 'private' && !f.public_at && f.raw_tx && age > privateSend.graceMs()) await sendPublicly(f, failed);
       continue;
     }
     if (receipt.status !== 1) { await failed('it reverted onchain'); continue; }
@@ -999,6 +999,13 @@ async function sendPublicly(f, failed) {
   } catch (err) {
     const m = err.shortMessage || err.message || String(err);
     if (/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) return; // it's out there, or it landed
+    // The RPC couldn't be reached: that says nothing about the fill (the relay may have landed it), nor about the fills
+    // after it. Kept as sent, and sent the usual way again at the next pass, until a receipt, the node's own reply or
+    // 30 minutes settle it.
+    if (privateSend.unreachable(err)) {
+      await db.query(`UPDATE meme_order_fills SET public_at = NULL WHERE id = $1 AND state = 'sent'`, [f.id]);
+      return logger.warn('meme orders: the usual way couldn\'t be reached for a private fill; trying again', { order: f.order_id, tx: f.tx_hash, error: m });
+    }
     await failed(`it didn't land privately and the usual way refused it: ${m}`);
     const { rows: later } = await db.query(
       `UPDATE meme_order_fills f SET state = 'failed', error = $3
