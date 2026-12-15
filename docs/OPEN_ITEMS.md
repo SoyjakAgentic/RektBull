@@ -142,7 +142,12 @@ the trade's position recorded from its own receipt without waiting for the later
 reconciled on their own (a fee step reported after the trade is confirmed, even much later, verified and counted once,
 its Points credited then); the early report and the rest each with a request deadline and retries; and the page keeping
 any hash not yet acknowledged and sending it again. (The guard's own checks already have deadlines, so a wallet that
-stops answering can't hold a run.) **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
+stops answering can't hold a run.) Recording the trade's position from its own receipt also fixes a gap already on
+main, early report or not: `sentFor` (`src/trade/positions.js`) waits for every reported step to be mined, so a later
+sale of the same coin can settle first, find no position to reduce, and the buy then records a holding that was sold.
+And a four.meme buy paid in BNB whose fee transfer didn't go out (refused in the wallet, or its check ran out of time)
+is recorded without the fee; a fee-only step to send it afterwards belongs with the fee reconciliation above.
+**Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
 from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
 its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
