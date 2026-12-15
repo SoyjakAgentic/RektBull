@@ -153,6 +153,8 @@ function unreachable(err) {
 async function noOpFor(rawTx, exec, p, label) {
   const { ethers } = require('ethers');
   const orig = ethers.Transaction.from(rawTx);
+  // Only the account that signed the trade can use its nonce: never another (a changed executor) in its place.
+  if (orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw new Error(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
   const fee = await p.getFeeData().catch(() => ({}));
   const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
   const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };

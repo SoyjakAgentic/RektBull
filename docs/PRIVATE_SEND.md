@@ -98,7 +98,12 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    pass while the buy is under 30 minutes old. A relay may still hold the
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
-   no-op lands, the buy is failed and its position read back. `public_at` is set at the first attempt the
+   no-op lands, the buy is failed and its position read back. A budget trade
+   sent privately that isn't seen in 30 minutes gets the same no-op rather
+   than being failed with its nonce unused (a gap the executor's later trades
+   would wait behind), until 2 hours have passed. The no-op is only ever
+   signed by the account that signed the trade: with another executor now,
+   there's none, and the trade is failed as before. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
    out there: a copy's sender that finds every relay refused it past its
    deadline marks it not sent only while `public_at` is empty.

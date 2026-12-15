@@ -95,6 +95,7 @@ const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
 const STOP_MARGIN_PCT = 5;
 const NOT_SEEN_MS = 30 * 60_000;
+const NOOP_GIVE_UP_MS = 2 * 60 * 60_000; // a privately sent trade not seen: a no-op at its nonce until then
 const MIN_BUY_USD = 1;
 const SOL_DEFAULTS = { buy_sol: 0.1, day_sol: 0.5, total_sol: 1 };
 const DEFAULTS = { buys_per_day: 5, days: 7, max_loss_pct: 50, take_profit_x: 2, max_hold_hours: 24, max_impact_pct: 5, min_pool_usd: 20_000, max_slip_pct: 10 };
@@ -700,22 +701,28 @@ async function exits(cfg) {
 /* ── Confirming and reconciling ── */
 
 /**
- * A buy that mustn't be sent again (the stop, its deadline) but that a relay may still hold: a no-op at its nonce
- * (privateSend.noOpFor), signed once and recorded before it's sent, then sent the usual way at each pass while the buy
- * is under 30 minutes old (the RPC may be down). Whichever of the two lands uses the nonce, so the executor's later
- * trades aren't held behind it. It moves nothing.
+ * A privately sent trade that mustn't be sent again (a buy under the stop or past its deadline), or that wasn't seen in
+ * 30 minutes, but that a relay may still hold: a no-op at its nonce (privateSend.noOpFor), signed once and recorded
+ * before it's sent, then sent the usual way at each pass (the RPC may be down). Whichever of the two lands uses the
+ * nonce, so the executor's later trades aren't held behind it. It moves nothing. False if there can't be one (the
+ * trade was signed by another executor account).
  */
 async function noOp(t) {
   const p = provider(t.chain);
   let raw = t.noop_raw;
   if (!raw) {
-    const n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}`);
-    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return;
+    let n;
+    try { n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}`); } catch (err) {
+      logger.warn('budgets: no no-op for a held trade', { tx: t.tx_hash, error: err.message });
+      return false;
+    }
+    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
     raw = n.raw;
   }
   await p.broadcastTransaction(raw).catch(err => {
-    if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held buy\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
+    if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held trade\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
   });
+  return true;
 }
 
 async function confirmTrades() {
@@ -742,7 +749,7 @@ async function confirmTrades() {
         const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(err => (privateSend.unreachable(err) ? undefined : null));
         if (nr === undefined) { down.add(t.chain); continue; }
         if (nr) {
-          await failed('not sent again (RektBull\'s emergency stop, or the copy\'s deadline had passed): a no-op used its place');
+          await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');
           if (t.position_id) await syncPosition(t.position_id);
           continue;
         }
@@ -767,7 +774,12 @@ async function confirmTrades() {
           }
           await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
-      } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
+      } else if (age > NOT_SEEN_MS) {
+        // Not seen in 30 minutes. One sent privately may still be held by a relay, and the executor may have signed later
+        // trades since, at later nonces: a no-op at its nonce (each pass) rather than a gap they'd wait behind, failed
+        // once that lands (above); after 2 hours, or if there can't be one, failed as it is.
+        if (!(t.sent_via === 'private' && t.raw_tx && age < NOOP_GIVE_UP_MS && await noOp(t))) await failed('it wasn\'t seen onchain within 30 minutes');
+      }
       continue;
     }
     if (receipt.status !== 1) { await failed('it reverted onchain'); if (t.position_id) await syncPosition(t.position_id); continue; }

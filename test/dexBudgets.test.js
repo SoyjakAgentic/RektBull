@@ -472,12 +472,37 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
     assert.equal((await row()).state, 'failed', 'the node refused it');
     assert.match((await row()).error, /the usual way refused it: insufficient funds/);
-    // Due a retry but past 30 minutes: not sent again (it may be out there); the 30-minute check settles it.
+    // Due a retry but past 30 minutes: not sent again (it may be out there). Its nonce isn't left a gap that the
+    // executor's later trades would wait behind: a no-op at it, and failed once that lands.
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_at = now(), public_retry = true, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    const sentBefore = chain.sent.length;
+    let sentBefore = chain.sent.length;
     await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore, 'no retry past 30 minutes');
+    assert.equal(chain.sent.length, sentBefore + 1, 'one transaction past 30 minutes');
+    isNoOp(chain.sent.at(-1).raw, 'no retry past 30 minutes: a no-op at its nonce');
+    assert.equal((await row()).state, 'sent', 'kept until the no-op lands');
+    chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
+    await budgets.confirmTrades();
+    assert.match((await row()).error, /a no-op used its place/);
+    // After 2 hours with nothing landed, failed as it is.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = '0x' || repeat('cd', 32), created_at = now() - interval '121 minutes' WHERE id = $1`, [old.id]);
+    sentBefore = chain.sent.length;
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore, 'nothing sent after 2 hours');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    // A no-op is only ever signed by the account that signed the trade: with another executor now, none, failed as it is.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = NULL, noop_raw = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    const raw0 = old.raw_tx;
+    {
+      const o = ethers.Transaction.from(raw0);
+      old.raw_tx = await ethers.Wallet.createRandom().signTransaction({ to: o.to, data: o.data, value: o.value, nonce: o.nonce, chainId: o.chainId, gasLimit: o.gasLimit, maxFeePerGas: o.maxFeePerGas, maxPriorityFeePerGas: o.maxPriorityFeePerGas, type: 2 });
+    }
+    await db.query(`UPDATE dex_budget_trades SET raw_tx = $2 WHERE id = $1`, [old.id, old.raw_tx]);
+    sentBefore = chain.sent.length;
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore, 'no no-op from another account');
+    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    old.raw_tx = raw0;
+    await db.query(`UPDATE dex_budget_trades SET raw_tx = $2, noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id, raw0]);
     // A receipt that can't be read decides nothing: kept as sent, even past 30 minutes.
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_retry = false WHERE id = $1`, [old.id]);
     const base = () => chain.provider();
@@ -490,9 +515,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
     tr = await row();
     assert.ok(tr.state === 'sent' && tr.public_at && !tr.public_retry, 'however late the pass, one attempt the usual way first, and no retry after it');
+    sentBefore = chain.sent.length;
     await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore, 'not sent again past 30 minutes');
-    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/, 'an outage doesn\'t hold it past 30 minutes');
+    assert.equal(chain.sent.length, sentBefore + 1);
+    isNoOp(chain.sent.at(-1).raw, 'not sent again past 30 minutes: a no-op at its nonce');
+    assert.equal((await row()).state, 'sent', 'an outage doesn\'t fail it while its nonce may be unused');
     await db.query(`UPDATE dex_budget_trades SET tx_hash = $2, created_at = $3, sent_via = $4, public_at = $5, error = 'test: out of the way' WHERE id = $1`, [old.id, old.tx_hash, old.created_at, old.sent_via, old.public_at]);
   } finally {
     env.memePrivateSend = {};
