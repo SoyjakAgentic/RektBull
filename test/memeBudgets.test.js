@@ -359,6 +359,15 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       await stops.set('auto_trading', false, admin);
       await db.query(`UPDATE meme_budget_trades SET side = $2, public_retry = true WHERE id = $1`, [old.id, old.side]);
     }
+    // Nor is a copy buy sent again past its own deadline, as its sender keeps to.
+    await db.query(`UPDATE meme_budget_trades SET side = 'buy', not_after = now() - interval '1 minute' WHERE id = $1`, [old.id]);
+    {
+      const sentAtDeadline = chain.sent.length;
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentAtDeadline, 'no copy buy sent again past its deadline');
+      assert.ok((await row()).public_retry);
+    }
+    await db.query(`UPDATE meme_budget_trades SET side = $2, not_after = NULL WHERE id = $1`, [old.id, old.side]);
     // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
     // receipts can't be read, its others wait for the next pass.
     await db.query(

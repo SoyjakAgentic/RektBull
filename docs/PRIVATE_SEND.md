@@ -89,7 +89,10 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    next pass. Each pass reads up to 100 trades per chain, so a chain that
    can't be reached holds up no other. A retry is a new send, so RektBull's
    emergency stop (`auto_trading`) holds it: no buy and no order fill is sent
-   again while it's on (a budget's sale is, like every exit). `public_at` is set at the first attempt the
+   again while it's on (a budget's sale is, like every exit). Nor is a copy
+   buy sent again past its own deadline (`not_after`, the same one its sender
+   keeps to), nor a fill that an earlier fill's refusal has just failed in the
+   same pass. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
    out there: a copy's sender that finds every relay refused it past its
    deadline marks it not sent only while `public_at` is empty.

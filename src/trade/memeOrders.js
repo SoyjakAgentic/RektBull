@@ -1003,7 +1003,8 @@ async function confirmFills() {
  * that chain, whose nonces come after it: they're marked failed too, and every one is filled again at the next pass.
  */
 async function sendPublicly(f, failed, age) {
-  await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = false WHERE id = $1`, [f.id]);
+  // Claimed only while still sent and due its send: a fill an earlier refusal in this same pass has just failed isn't.
+  if (!(await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [f.id])).rowCount) return;
   try {
     await provider(f.chain).broadcastTransaction(f.raw_tx);
     logger.warn('meme orders: a private fill hadn\'t landed; sent the usual way too', { order: f.order_id, tx: f.tx_hash, relays: f.relays });

@@ -375,9 +375,9 @@ async function send(chain, contract, exec, data, record) {
   const recorded = await db.tx(async c => {
     positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
     await c.query(
-      `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+      `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via, not_after)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz)`,
+      [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public', record.notAfter ?? null]);
     if (record.notAfter != null && (await c.query('SELECT clock_timestamp() > $1::timestamptz AS late', [record.notAfter])).rows[0].late) throw late;
     return true;
   }).catch(err => { if (err === late) return false; throw err; });
@@ -704,8 +704,10 @@ async function confirmTrades() {
   const { rows } = await db.query(
     `SELECT * FROM (SELECT t.*, b.contract, b.owner, b.account_id, b.quote, row_number() OVER (PARTITION BY t.chain ORDER BY t.id) AS chain_rank
        FROM dex_budget_trades t JOIN dex_budgets b ON b.id = t.budget_id WHERE t.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
-  // RektBull's emergency stop: no buy is sent the usual way again (a retry is a new send); sales, like every exit, are.
+  // A retry the usual way is a new send: no buy is sent again under RektBull's emergency stop, nor a copy past its own
+  // deadline (not_after, as its sender keeps to); sales, like every exit, are.
   const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
+  const mayRetry = t => t.side !== 'buy' || !(stopped || (t.not_after && Date.now() > new Date(t.not_after).getTime()));
   const down = new Set();
   for (const t of rows) {
     if (down.has(t.chain)) continue;
@@ -719,7 +721,7 @@ async function confirmTrades() {
       // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
       // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
       // have been sent the usual way, which its sender reads before marking a buy not sent.
-      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && !(stopped && t.side === 'buy')))) {
+      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && mayRetry(t)))) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
         if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {

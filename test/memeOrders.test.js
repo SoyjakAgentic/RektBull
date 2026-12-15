@@ -356,9 +356,13 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
     assert.ok((await fillsOf()).find(f => f.order_id === low.order_id).public_retry, 'still due its retry once the stop is off');
   }
   // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
-  chain.onBroadcast = raw => { if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
+  // The later one is due a retry too: once the earlier one's refusal fails it in this same pass, it isn't sent again.
+  let staleSent = 0;
+  chain.onBroadcast = raw => { if (raw === high.raw_tx) staleSent++; if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
+  await db.query(`UPDATE meme_order_fills SET public_retry = true WHERE order_id = $1 AND state = 'sent'`, [high.order_id]);
   await orders.tick();
+  assert.equal(staleSent, 0, 'a fill failed earlier in the pass isn\'t sent again');
   chain.onBroadcast = null;
   pf = await fillsOf();
   const gone = pf.filter(f => f.state === 'failed');
