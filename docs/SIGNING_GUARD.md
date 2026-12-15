@@ -56,7 +56,8 @@ checker, and the fee wallets and treasuries).
 - `typed`: what EIP-712 messages may name. `solana`: programs, fee wallets, the order program's executor and checker.
 
 CI builds the pins with the pages, from the committed, reviewed public settings (`deploy/public-settings.json`), never
-from a running service, and the API serves no page and no script. Every service refuses to start in production if its
+from a running service, and the API serves no page and no script. The services read the same file in production (the
+image carries it), and every service refuses to start in production if its
 own settings would pin anything else (`src/pages/site.js`, `checkSettings`): what it prepared would be refused by the
 pages' guard. (Anywhere but production, the app builds the same site from its own settings and serves it.)
 

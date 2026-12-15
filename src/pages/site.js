@@ -216,11 +216,7 @@ function withSettings(vars, fn) {
 }
 
 /** The committed public settings (deploy/public-settings.json): name → value, its notes left out. */
-const SETTINGS_FILE = path.join(__dirname, '..', '..', 'deploy', 'public-settings.json');
-function committed(file = SETTINGS_FILE) {
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  return Object.fromEntries(Object.entries(raw).filter(([k, v]) => /^[A-Z][A-Z0-9_]*$/.test(k) && v !== '').map(([k, v]) => [k, String(v)]));
-}
+const { FILE: SETTINGS_FILE, read: committed } = require('../config/publicSettings');
 
 /** Where two values differ, as paths ('evm.8453.contracts', 'signIn.domain'): for the boot check's message. */
 function differences(a, b, at = '') {

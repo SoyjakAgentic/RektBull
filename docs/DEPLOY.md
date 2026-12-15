@@ -146,8 +146,8 @@ a script that runs. The signing guard (`public/guard.js`) and its pins are in th
 repository and `deploy/public-settings.json`.
 
 **How a deploy goes** (`cloudbuild.yaml`): CI builds the site (`node scripts/build-site.js --build $SHORT_SHA`), uploads
-the build's own files under `/b/<commit>/` (kept for good: an open page keeps working, and old builds are never
-deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
+the build's own files under `/b/<commit>/` (kept for good: an open page keeps working through a deploy that changes no pinned setting, and old
+builds are never deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
 `BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
 build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
 pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy
@@ -155,9 +155,12 @@ leaves the previous API and pages, which match).
 
 **The boot check.** In production every service refuses to start unless the pins its own settings give, its
 `PUBLIC_URL` and its `INDEXNOW_KEY` (whose proof file CI publishes) are the ones the committed public settings give
-(`src/pages/site.js`, `checkSettings`; the log names what differs). To change a pinned setting (a fee wallet, a contract's address, `SIWE_DOMAIN`), change it in
-`deploy/public-settings.json` and on the services together, and deploy. It also needs `BUILD_ID`, which Cloud Build
-sets. Such a change meets the guard of any page already open in a browser, which keeps the old pins until it's
+(`src/pages/site.js`, `checkSettings`; the log names what differs). The image carries that file, and in production
+each service takes from it every one of these settings it doesn't set itself (`src/config/publicSettings.js`, before
+the service reads its config), so don't set them on the services. To change one (a fee wallet, a contract's address,
+`SIWE_DOMAIN`, `INDEXNOW_KEY`), change it in `deploy/public-settings.json` and deploy: the new image and its settings
+go live together, on one revision. A service that sets one itself must set the committed value. The check also needs
+`BUILD_ID`, which Cloud Build sets. Such a change meets the guard of any page already open in a browser, which keeps the old pins until it's
 reloaded (pages are never cached, so a reload fixes it); and if the page upload fails after the API went live, the
 pages on the bucket are the old build's until the build is run again, so rerun it.
 

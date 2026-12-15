@@ -9,6 +9,9 @@
  *            user's signed terms and the market rules (src/signer/)
  *   all    - all of them (local development)
  */
+// Production: the pinned public settings the service doesn't set itself come from the committed file the image carries
+// (deploy/public-settings.json), so changing one is a commit and a deploy; the boot check below refuses any other value.
+if (process.env.NODE_ENV === 'production') require('./config/publicSettings').fill(process.env);
 const env = require('./config/env');
 const logger = require('./config/logger');
 const { migrate } = require('./config/migrate');

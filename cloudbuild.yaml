@@ -17,13 +17,15 @@
 #
 # And the site (docs/DEPLOY.md, "Hosting"): built here from the repository and deploy/public-settings.json, into the
 # bucket _SITE_BUCKET, which only this build's service account may write. Its own files (b/$SHORT_SHA/) go first, then
-# the services (each told BUILD_ID, and each refusing to start unless its public settings are the committed ones),
-# then a check that the load balancer adds the headers the site was built for, and the pages last: a page is never
-# uploaded before the files it names. Old builds' files stay, so a page already open keeps working.
+# a check that the load balancer adds the headers the site was built for, then rektbull-api, the pages straight after
+# it, and the other services (each told BUILD_ID, and each refusing to start unless its public settings are the
+# committed ones, which the image carries and reads in production): a page is never uploaded before the files it names.
+# Old builds' files stay, so a page already open keeps working while no pinned setting changes.
 #
 # Secrets come from Secret Manager (every one named here must exist; docs/LAUNCH_PLAN.md).
 # Other settings are set on each service once and kept: --update-env-vars only sets
-# SERVICE_ROLE and BUILD_ID, where --set-env-vars would wipe them on every deploy.
+# SERVICE_ROLE and BUILD_ID, where --set-env-vars would wipe them on every deploy. The public ones
+# (deploy/public-settings.json) aren't set on the services at all: each new image carries them.
 substitutions:
   _REGION: us-central1
   _REPO: rektbull

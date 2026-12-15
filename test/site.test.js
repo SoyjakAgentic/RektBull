@@ -131,6 +131,11 @@ test('the boot check: production starts only with the committed pins and a build
   const as = (over = {}, buildId = 'abc1234') => ({ ...site.withSettings({ ...vars, ...over }, e => e), buildId });
   assert.equal(site.checkSettings({ ...env, nodeEnv: 'test' }), undefined, 'only in production');
   assert.doesNotThrow(() => site.checkSettings(as()));
+  // The image carries the committed file, and production fills from it what the service doesn't set (src/server.js).
+  const ps = require('../src/config/publicSettings');
+  assert.deepEqual(ps.fill({ SIWE_DOMAIN: 'x.example', OTHER: '1' }), { ...vars, SIWE_DOMAIN: 'x.example', OTHER: '1' }, 'fills what is unset, never changes what is set');
+  assert.equal(ps.fill({ PUBLIC_URL: '' }).PUBLIC_URL, vars.PUBLIC_URL, 'empty counts as unset');
+  assert.doesNotThrow(() => site.checkSettings({ ...site.withSettings(ps.fill({}), e => e), buildId: 'abc1234' }), 'a service that sets none of them starts');
   assert.throws(() => site.checkSettings(as({}, '')), /BUILD_ID/);
   assert.throws(() => site.checkSettings(as({ SWAP_FEE_WALLET_EVM: '0x' + '11'.repeat(20) })), /deploy\/public-settings\.json[\s\S]*pins\.feeWallets\.swap/);
   assert.throws(() => site.checkSettings(as({ SIWE_DOMAIN: 'other.example' })), /pins\.signIn\.domain/);
