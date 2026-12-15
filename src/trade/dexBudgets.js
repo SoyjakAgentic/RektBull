@@ -706,22 +706,22 @@ async function confirmTrades() {
     const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(() => null);
     if (!receipt) {
       const age = Date.now() - new Date(t.created_at).getTime();
-      if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
-      else if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
+      if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
         // Claimed only while still sent and not yet broadcast: a buy its sender has just marked not sent isn't.
         if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
           if (alreadyOut(err)) return;
           // The RPC couldn't be reached: that says nothing about the trade (the relay may have landed it). Kept as sent,
-          // and sent the usual way again at the next pass, until a receipt, the node's own reply or 30 minutes settle it.
+          // and sent the usual way again at the next pass while it's under 30 minutes old; after that, the 30-minute check
+          // settles it as before (always after one attempt to send it the usual way, however late the pass).
           if (privateSend.unreachable(err)) {
-            await db.query(`UPDATE dex_budget_trades SET public_at = NULL WHERE id = $1 AND state = 'sent'`, [t.id]);
+            if (age < NOT_SEEN_MS) await db.query(`UPDATE dex_budget_trades SET public_at = NULL WHERE id = $1 AND state = 'sent'`, [t.id]);
             return logger.warn('budgets: the usual way couldn\'t be reached for a privately sent trade; trying again', { tx: t.tx_hash, error: m });
           }
           await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
-      }
+      } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
     }
     if (receipt.status !== 1) { await failed('it reverted onchain'); if (t.position_id) await syncPosition(t.position_id); continue; }

@@ -126,6 +126,14 @@ test('"At a glance": facts from /v1/glance with their sources, shown by the page
   const t0 = Date.now();
   assert.equal(await facts('/discover'), null);
   assert.ok(Date.now() - t0 < 3000, `answered without waiting (${Date.now() - t0} ms)`);
+
+  // Many requests at once for a cold block share one read of its sources (the route is public and not rate limited).
+  glance.clear();
+  let reads = 0;
+  stand.dapps = async () => { reads++; await new Promise(r => setTimeout(r, 50)); return { total: 2, dapps: [] }; };
+  const all = await Promise.all(Array.from({ length: 20 }, () => facts('/discover')));
+  assert.equal(reads, 1, 'one read for 20 requests');
+  assert.ok(all.every(f => f && f.items.length === 2));
 });
 
 test('robots.txt, the sitemap, the icons and the preview image', async () => {

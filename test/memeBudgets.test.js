@@ -347,7 +347,11 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.match((await row()).error, /the usual way refused it: insufficient funds/);
     await db.query(`UPDATE meme_budget_trades SET state = 'sent', public_at = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
     chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+    const sentBefore = chain.sent.length;
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    assert.ok((await row()).state === 'sent' && (await row()).public_at, 'however late the pass, one attempt the usual way first');
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore, 'not sent again past 30 minutes');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/, 'an outage doesn\'t hold it past 30 minutes');
     await db.query(`UPDATE meme_budget_trades SET tx_hash = $2, created_at = $3, sent_via = $4, public_at = $5, error = 'test: out of the way' WHERE id = $1`, [old.id, old.tx_hash, old.created_at, old.sent_via, old.public_at]);
   } finally {

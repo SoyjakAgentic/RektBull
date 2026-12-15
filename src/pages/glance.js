@@ -74,12 +74,21 @@ const asOf = at => `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'l
 
 const within = (p, ms) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms).unref())]);
 
+const inFlight = new Map();
+
 /** A page's facts: { items: [{ text, source, href? }], at, as_of }, or null (it has none, or none could be read). */
 async function facts(route, now = Date.now()) {
   const fn = FACTS[route];
   if (!fn) return null;
   const hit = memo.get(route);
   if (hit && now < hit.until) return hit.value;
+  // One read per page at a time: concurrent requests for a block that's cold or expired share it (the route is public
+  // and outside the rate limit, so they mustn't each start the page's reads; a slow one is then held off by RETRY).
+  if (!inFlight.has(route)) inFlight.set(route, refresh(route, fn, hit, now).finally(() => inFlight.delete(route)));
+  return inFlight.get(route);
+}
+
+async function refresh(route, fn, hit, now) {
   try {
     const items = (await within(fn(), WAIT)).filter(i => i && i.text)
       .map(i => ({ text: String(i.text), source: String(i.source || ''), ...(typeof i.href === 'string' && /^\/[a-z0-9/_#?=&.-]*$/i.test(i.href) ? { href: i.href } : {}) }));
@@ -94,4 +103,4 @@ async function facts(route, now = Date.now()) {
   }
 }
 
-module.exports = { facts, FACTS, clear: () => memo.clear() };
+module.exports = { facts, FACTS, clear: () => { memo.clear(); inFlight.clear(); } };
