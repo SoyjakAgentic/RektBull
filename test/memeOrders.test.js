@@ -354,9 +354,29 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
     try { await orders.tick(); } finally { await stops.set('auto_trading', false, admin); chain.onBroadcast = hold; }
     assert.equal(retried, 0, 'not sent again under the stop');
     assert.ok((await fillsOf()).find(f => f.order_id === low.order_id).public_retry, 'still due its retry once the stop is off');
+    // Read at each retry, not once a pass: a stop that comes on while the pass waits on a receipt holds it too.
+    retried = 0;
+    chain.onBroadcast = raw => { if (raw === low.raw_tx) retried++; return hold(raw); };
+    orders._setProvider(name => {
+      const p = chain.provider(orders.CHAINS[name].chainId), q = Object.create(p);
+      q.getTransactionReceipt = async h => { await stops.set('auto_trading', true, admin); return p.getTransactionReceipt(h); };
+      return q;
+    });
+    try { await orders._confirmFills(); } finally {
+      orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId));
+      await stops.set('auto_trading', false, admin); chain.onBroadcast = hold;
+    }
+    assert.equal(retried, 0, 'not sent again once the stop came on during the pass');
+    assert.ok((await fillsOf()).find(f => f.order_id === low.order_id).public_retry, 'still due its retry');
   }
   // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
   // The later one is due a retry too: once the earlier one's refusal fails it in this same pass, it isn't sent again.
+  // Another account's fill (an executor before or after a change of key) at a later nonce has a nonce sequence of its
+  // own: the refusal fails none of it, and it doesn't count for this executor's next nonce.
+  const theirs = await ethers.Wallet.createRandom().signTransaction({ to: ROUTER_BSC, value: 0n, nonce: 40, chainId: 56, gasLimit: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, type: 2 });
+  const { rows: [other] } = await db.query(
+    `INSERT INTO meme_order_fills (order_id, tx_hash, amount_in, nonce, raw_tx, sent_via) VALUES ($1, $2, 1, 40, $3, 'public') RETURNING id`,
+    [low.order_id, ethers.keccak256(theirs), theirs]);
   let staleSent = 0;
   chain.onBroadcast = raw => { if (raw === high.raw_tx) staleSent++; if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
@@ -369,8 +389,10 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.deepEqual(gone.map(f => [f.order_id, Number(f.nonce)]), [[low.order_id, 5], [high.order_id, 6]]);
   assert.match(gone[0].error, /didn't land privately and the usual way refused it: insufficient funds/);
   assert.match(gone[1].error, /an earlier fill from RektBull's executor didn't go through/);
-  assert.deepEqual(pf.filter(f => f.state === 'sent').map(f => [f.order_id, Number(f.nonce), f.sent_via]), [[high.order_id, 5, 'private']],
-    'the later one is filled again at once, its nonce counted again from the chain');
+  assert.equal((await db.query(`SELECT state FROM meme_order_fills WHERE id = $1`, [other.id])).rows[0].state, 'sent', 'another account\'s fill isn\'t failed by this one\'s refusal');
+  await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [other.id]);
+  assert.deepEqual(pf.filter(f => f.state === 'sent' && f.raw_tx !== theirs).map(f => [f.order_id, Number(f.nonce), f.sent_via]), [[high.order_id, 5, 'private']],
+    'the later one is filled again at once, its nonce counted again from the chain (not past the other account\'s 40)');
   // Both privacy RPCs refuse: the usual way at once, never held.
   relayAnswer = () => ({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'rejected' } });
   await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);

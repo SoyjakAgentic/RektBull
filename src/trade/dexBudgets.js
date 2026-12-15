@@ -738,8 +738,8 @@ async function confirmTrades() {
   // A retry the usual way is a new send: no buy is sent again under RektBull's emergency stop, nor a copy past its own
   // deadline (not_after, as its sender keeps to); sales, like every exit, are. Such a buy gets a no-op at its nonce
   // instead (noOp below), so it doesn't hold up the executor's later trades, exits included.
-  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
-  const mayRetry = t => t.side !== 'buy' || !(stopped || (t.not_after && Date.now() > new Date(t.not_after).getTime()));
+  // Read at each retry, not once per pass: the stop may come on while a pass waits on the chain's receipts.
+  const mayRetry = async t => t.side !== 'buy' || !((t.not_after && Date.now() > new Date(t.not_after).getTime()) || await require('../admin/stops').isStopped('auto_trading'));
   const down = new Set();
   for (const t of rows) {
     if (down.has(t.chain)) continue;
@@ -763,8 +763,12 @@ async function confirmTrades() {
       // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
       // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
       // have been sent the usual way, which its sender reads before marking a buy not sent.
-      if (t.sent_via === 'private' && t.raw_tx && t.public_at && t.public_retry && age < NOT_SEEN_MS && (t.noop_tx || !mayRetry(t))) await noOp(t);
-      else if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && mayRetry(t)))) {
+      const due = t.sent_via === 'private' && t.raw_tx && t.public_at && t.public_retry && age < NOT_SEEN_MS;
+      if (t.sent_via === 'private' && t.raw_tx && t.noop_tx) {
+        // A no-op is out in its place: sent again each pass until it or the trade lands (above), for 2 hours.
+        if (age < NOOP_GIVE_UP_MS) await noOp(t); else await failed('it wasn\'t seen onchain within 30 minutes');
+      } else if (due && !(await mayRetry(t))) await noOp(t);
+      else if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || due)) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
         if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
@@ -777,7 +781,10 @@ async function confirmTrades() {
             if (age < NOT_SEEN_MS) await db.query(`UPDATE dex_budget_trades SET public_retry = true WHERE id = $1 AND state = 'sent'`, [t.id]);
             return logger.warn('budgets: the usual way couldn\'t be reached for a privately sent trade; trying again', { tx: t.tx_hash, error: m });
           }
-          await failed(`it didn't land privately and the usual way refused it: ${m}`);
+          // Refused: it can't land from here, but a relay may still hold it, and the executor's later trades (exits
+          // included) may already be signed above its nonce. A no-op at its nonce in its place, failed once that lands;
+          // failed now only if there can never be one.
+          if (await noOp(t) === false) await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
       } else if (age > NOT_SEEN_MS) {
         // Not seen in 30 minutes. One sent privately may still be held by a relay, and the executor may have signed later

@@ -948,8 +948,9 @@ async function confirmFills() {
     `SELECT * FROM (SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount,
             row_number() OVER (PARTITION BY o.chain ORDER BY f.id) AS chain_rank
        FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
-  // RektBull's emergency stop holds every fill, so no fill is sent the usual way again while it's on (a retry is a new send).
-  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
+  // RektBull's emergency stop holds every fill, so no fill is sent the usual way again while it's on (a retry is a new
+  // send). Read at each retry, not once per pass: the stop may come on while a pass waits on the chain's receipts.
+  const stopped = () => require('../admin/stops').isStopped('auto_trading');
   const down = new Set();
   for (const f of rows) {
     if (down.has(f.chain)) continue;
@@ -966,7 +967,7 @@ async function confirmFills() {
       const age = Date.now() - new Date(f.created_at).getTime();
       // Sent the usual way once after the grace period, and again only after an attempt that couldn't reach the RPC,
       // while it's under 30 minutes old. public_at is never cleared.
-      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS && !stopped))) await sendPublicly(f, failed, age);
+      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS && !(await stopped())))) await sendPublicly(f, failed, age);
       else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
     }
@@ -1019,10 +1020,14 @@ async function sendPublicly(f, failed, age) {
       return logger.warn('meme orders: the usual way couldn\'t be reached for a private fill; trying again', { order: f.order_id, tx: f.tx_hash, error: m });
     }
     await failed(`it didn't land privately and the usual way refused it: ${m}`);
+    // Only the same account's: another executor's fills (one before or after a change of key) have nonces of their own.
+    const signer = privateSend.signerOf(f.raw_tx);
+    const { rows: after } = await db.query(
+      `SELECT f.id, f.raw_tx FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE o.chain = $1 AND f.state = 'sent' AND f.nonce > $2`,
+      [f.chain, f.nonce]);
     const { rows: later } = await db.query(
-      `UPDATE meme_order_fills f SET state = 'failed', error = $3
-         FROM meme_orders o WHERE f.order_id = o.id AND o.chain = $1 AND f.state = 'sent' AND f.nonce > $2 RETURNING f.order_id`,
-      [f.chain, f.nonce, 'an earlier fill from RektBull\'s executor didn\'t go through, so this one couldn\'t land: it\'s sent again']);
+      `UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = ANY($1::bigint[]) AND state = 'sent' RETURNING order_id`,
+      [after.filter(r => privateSend.signedBy(r.raw_tx, signer)).map(r => r.id), 'an earlier fill from RektBull\'s executor didn\'t go through, so this one couldn\'t land: it\'s sent again']);
     if (later.length) await db.query(`UPDATE meme_orders SET next_attempt_at = now(), updated_at = now() WHERE id = ANY($1::bigint[])`, [later.map(r => r.order_id)]);
   }
 }
@@ -1033,9 +1038,11 @@ async function sendPublicly(f, failed, age) {
  */
 async function nextNonce(chain, address, p) {
   const pending = Number(await p.getTransactionCount(address, 'pending'));
-  const { rows: [r] } = await db.query(
-    `SELECT max(f.nonce) AS n FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE o.chain = $1 AND f.state = 'sent' AND f.nonce IS NOT NULL`, [chain]);
-  return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
+  // Only this account's own (privateSend.signedBy): a previous executor's fill still followed holds that account's
+  // nonce, so counting it would put this one's next fill above a gap nothing fills.
+  const { rows } = await db.query(
+    `SELECT f.nonce, f.raw_tx FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE o.chain = $1 AND f.state = 'sent' AND f.nonce IS NOT NULL`, [chain]);
+  return Math.max(pending, ...rows.filter(r => privateSend.signedBy(r.raw_tx, address)).map(r => Number(r.nonce) + 1));
 }
 
 /**

@@ -156,8 +156,13 @@ function unreachable(err) {
  * A trade whose transaction is missing or can't be read counts as its own: the safe side is a nonce skipped, not reused.
  */
 function signedBy(rawTx, address) {
-  if (!rawTx) return true;
+  if (!rawTx || !address) return true;
   try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase() === String(address).toLowerCase(); } catch { return true; }
+}
+
+/** The account that signed a recorded transaction, lowercased, or null if it can't be read. */
+function signerOf(rawTx) {
+  try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase(); } catch { return null; }
 }
 
 async function noOpFor(rawTx, exec, p, label) {
@@ -182,6 +187,6 @@ async function noOpFor(rawTx, exec, p, label) {
 }
 
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy,
+  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
 };

@@ -56,7 +56,9 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
 **BNB Chain:**
 1. **Nonce.** The executor's nonce is the higher of two numbers:
    - the chain's own count;
-   - one past the last fill still out there.
+   - one past the last fill still out there that this account signed (one a
+     previous executor signed, still followed after a change of key, holds
+     that account's nonce, not this one's).
 
    The chain's public RPC can't see transactions it was never sent, so the
    service counts them itself. Each nonce is recorded with its fill
@@ -74,7 +76,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    low", which mean it's out there or it landed), it can't land. Nor can the
    executor's later fills on that chain, whose nonces come after it. They are
    all marked failed with the reason and filled again, with fresh nonces, in
-   the same pass. A later fill that still landed somehow can't harm anyone:
+   the same pass (only the same account's: another executor's fills have
+   nonces of their own). A later fill that still landed somehow can't harm anyone:
    the router never fills more than the order signed, and its read-back
    records what was filled.
    If the chain's RPC can't be reached at all (no reply, a timeout, a server
@@ -88,14 +91,19 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    pass: not landed, not unseen, and that chain's other trades wait for the
    next pass. Each pass reads up to 100 trades per chain, so a chain that
    can't be reached holds up no other. A retry is a new send, so RektBull's
-   emergency stop (`auto_trading`) holds it: no buy and no order fill is sent
+   emergency stop (`auto_trading`), read at each retry rather than once a
+   pass, holds it: no buy and no order fill is sent
    again while it's on (a budget's sale is, like every exit). Nor is a copy
    buy sent again past its own deadline (`not_after`, the same one its sender
    keeps to), nor a fill that an earlier fill's refusal has just failed in the
    same pass. A budget buy held that way gets a no-op in its place: a 0-value
    transfer from the executor to itself, at the buy's nonce, with a higher
    fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
-   pass while the buy is under 30 minutes old. A relay may still hold the
+   pass while the buy is under 30 minutes old. A budget trade the usual way
+   refuses (a first send or a retry) gets the same no-op rather than being
+   failed at once: a relay may still hold it, and the executor's later
+   trades may already be signed above its nonce. Once there's a no-op, it's
+   sent again at each pass until it or the trade lands, for up to 2 hours. A relay may still hold the
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
    no-op lands, the buy is failed and its position read back. A budget trade
