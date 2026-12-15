@@ -120,9 +120,12 @@ Jito's tip accounts and tip floor are cached (`lib/cache`).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
 
-Unset, production (`NODE_ENV=production`, as the Dockerfile sets it) uses the
-defaults above. Anywhere else uses none, so tests and development never reach
-these services.
+Unset, they're on wherever real fills can be sent: production
+(`NODE_ENV=production`, as the Dockerfile sets it), or a KMS executor key for
+that chain (`KMS_MEME_EXECUTOR_KEY_VERSION` for BNB Chain,
+`KMS_SOLANA_EXECUTOR_KEY_VERSION` for Solana), as a local Docker Compose run
+with real fills would have. Anywhere else uses none, so tests and development
+never reach these services.
 
 None of these is a secret. No key is needed for the defaults.
 

@@ -193,15 +193,18 @@ const env = {
   memeStreamWsBsc: (process.env.MEME_STREAM_WS_BSC || '').trim(),
   // Private submission of the order services' fills (src/trade/privateSend.js, docs/PRIVATE_SEND.md). MEME_PRIVATE_SEND
   // is JSON, chain to privacy RPC URLs ({"bsc":["https://…"]}, '{}' for none); SOLANA_JITO_URL is Jito's block engine
-  // ('off' for none). Unset, production uses the defaults below and anywhere else uses none.
+  // ('off' for none). Unset, they're on wherever real fills can be sent (production, or a KMS executor key for that
+  // chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain development).
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
-    return process.env.NODE_ENV === 'production' ? { bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] } : {};
+    const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION);
+    return live ? { bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] } : {};
   })(),
   solanaJitoUrl: (() => {
     const v = (process.env.SOLANA_JITO_URL || '').trim();
     if (v === 'off') return '';
-    return v || (process.env.NODE_ENV === 'production' ? 'https://mainnet.block-engine.jito.wtf' : '');
+    const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_SOLANA_EXECUTOR_KEY_VERSION);
+    return v || (live ? 'https://mainnet.block-engine.jito.wtf' : '');
   })(),
   solanaJitoTipMaxLamports: int(process.env.SOLANA_JITO_TIP_MAX_LAMPORTS, 200_000),
   // A privately sent fill not seen onchain after this is sent the usual way too (the same signed transaction).

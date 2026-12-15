@@ -157,7 +157,9 @@ leaves the previous API and pages, which match).
 `PUBLIC_URL` and its `INDEXNOW_KEY` (whose proof file CI publishes) are the ones the committed public settings give
 (`src/pages/site.js`, `checkSettings`; the log names what differs). To change a pinned setting (a fee wallet, a contract's address, `SIWE_DOMAIN`), change it in
 `deploy/public-settings.json` and on the services together, and deploy. It also needs `BUILD_ID`, which Cloud Build
-sets.
+sets. Such a change meets the guard of any page already open in a browser, which keeps the old pins until it's
+reloaded (pages are never cached, so a reload fixes it); and if the page upload fails after the API went live, the
+pages on the bucket are the old build's until the build is run again, so rerun it.
 
 **Setting it up (once).** `rektbull-site` is the bucket, `origin.rektbull.com` the load balancer's own name (Cloudflare
 forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.

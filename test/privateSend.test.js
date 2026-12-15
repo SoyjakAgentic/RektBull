@@ -15,6 +15,15 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
   // Off unless set, outside production; only https relays count.
   assert.deepEqual(saved.memePrivateSend, {});
   assert.equal(saved.solanaJitoUrl, '');
+  // On by default wherever real fills can be sent: production, or that chain's KMS executor key (a local Compose run).
+  const defaults = extra => JSON.parse(require('child_process').execFileSync(process.execPath, ['-e',
+    "const e = require('./src/config/env'); process.stdout.write(JSON.stringify([e.memePrivateSend, e.solanaJitoUrl]))"],
+  { cwd: require('path').join(__dirname, '..'), env: { PATH: process.env.PATH, NODE_ENV: 'development', ...extra } }));
+  assert.deepEqual(defaults({}), [{}, '']);
+  assert.equal(defaults({ NODE_ENV: 'production' })[0].bsc.length, 2);
+  assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] }, '']);
+  assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, 'https://mainnet.block-engine.jito.wtf']);
+  assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1', SOLANA_JITO_URL: 'off', MEME_PRIVATE_SEND: '{}' }), [{}, '']);
   env.memePrivateSend = { bsc: ['https://rpc.48.club', 'http://insecure.example', 'https://bsc.blockrazor.xyz/fullprivacy'] };
   assert.deepEqual(ps.relays('bsc'), ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy']);
   assert.deepEqual(ps.relays('base'), []);
