@@ -392,7 +392,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     // keeps it sent (the relay may have landed it), to be tried again; the node's refusal fails it; 30 minutes unseen too.
     const { rows: [old] } = await db.query(`SELECT * FROM dex_budget_trades WHERE raw_tx IS NOT NULL ORDER BY id DESC LIMIT 1`);
     const unseen = '0x' + 'ab'.repeat(32);
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, not_after = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
     const row = async () => (await db.query(`SELECT state, public_at, public_retry, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
     chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
@@ -455,6 +455,48 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       assert.match((await row()).error, /a no-op used its place/);
     }
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, side = $2, not_after = NULL, noop_tx = NULL, noop_raw = NULL, public_retry = true WHERE id = $1`, [old.id, old.side]);
+    // The first send the usual way is a new send too (the relays may never have taken the trade): a buy isn't sent the
+    // usual way at all under the stop, nor a copy buy past its deadline. A no-op at its nonce instead.
+    for (const [what, set, stopOn] of [['under the stop', 'not_after = NULL', true], ['past its deadline', `not_after = now() - interval '1 minute'`, false]]) {
+      await db.query(`UPDATE dex_budget_trades SET side = 'buy', ${set}, public_at = NULL, public_retry = false WHERE id = $1`, [old.id]);
+      if (stopOn) await stops.set('auto_trading', true, admin);
+      const sentNow = chain.sent.length;
+      try { await budgets.confirmTrades(); } finally { if (stopOn) await stops.set('auto_trading', false, admin); }
+      assert.equal(chain.sent.length, sentNow + 1, what);
+      isNoOp(chain.sent.at(-1).raw, `never sent the usual way, ${what}: not the buy, a no-op in its place`);
+      assert.equal((await row()).public_at, null, 'not marked as maybe sent the usual way');
+      await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL, not_after = NULL WHERE id = $1`, [old.id]);
+    }
+    // Claimed, the attempt stays due a retry until its outcome is recorded: one cut short (the worker stopped mid-send)
+    // is tried again at the next pass, not taken as sent.
+    await db.query(`UPDATE dex_budget_trades SET side = $2, public_at = NULL, public_retry = false WHERE id = $1`, [old.id, old.side]);
+    {
+      let during;
+      const sentNow = chain.sent.length;
+      budgets._setProvider(name => { const p = (() => chain.provider())(name), q = Object.create(p); q.broadcastTransaction = async raw => { during = await row(); return p.broadcastTransaction(raw); }; return q; });
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(() => chain.provider()); }
+      assert.ok(during && during.public_at && during.public_retry === true, 'while it\'s being sent: due a retry, should the worker stop here');
+      assert.equal(chain.sent.length, sentNow + 1);
+      assert.equal(chain.sent.at(-1).raw, old.raw_tx, 'the trade itself, the first time');
+      assert.equal((await row()).public_retry, false, 'sent: no retry');
+    }
+    // Refused the usual way while the executor's key can't sign (KMS down): the no-op decided in its place is kept
+    // (noop_due), and signed and sent at the next pass.
+    await db.query(`UPDATE dex_budget_trades SET public_at = NULL, public_retry = false WHERE id = $1`, [old.id]);
+    {
+      const rpc3 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc3.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
+      rpc3.destroy();
+      signDown = true;
+      try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; signDown = false; }
+      const k = (await db.query(`SELECT state, noop_tx, noop_due, public_retry FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+      assert.ok(k.state === 'sent' && !k.noop_tx && k.noop_due && !k.public_retry, `refused, no no-op signed yet: kept, the no-op due (${JSON.stringify(k)})`);
+      const sentNow = chain.sent.length;
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentNow + 1);
+      isNoOp(chain.sent.at(-1).raw, 'the no-op at the next pass, not the refused trade sent again');
+    }
+    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL, noop_due = false, public_retry = true WHERE id = $1`, [old.id]);
     // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
     // receipts can't be read, its others wait for the next pass.
     await db.query(
@@ -537,10 +579,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(chain.sent.length, sentBefore, 'nothing signed while KMS is down');
     tr = await row();
     assert.ok(tr.state === 'sent' && !tr.noop_tx, 'kept for the next pass, not failed');
+    assert.equal((await db.query(`SELECT noop_due FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0].noop_due, true, 'the no-op kept as decided');
     await budgets.confirmTrades();
     assert.equal(chain.sent.length, sentBefore + 1);
     isNoOp(chain.sent.at(-1).raw, 'the no-op once the key can sign');
-    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
+    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL, noop_due = false WHERE id = $1`, [old.id]);
     // A trade a previous executor signed (still followed after a change of key) holds that account's nonce, not this
     // one's: never counted for this one's next trade, which would wait above a gap nothing fills. Its own still count.
     {

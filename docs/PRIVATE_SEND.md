@@ -90,13 +90,17 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    receipt that can't be read (the RPC unreachable) settles nothing that
    pass: not landed, not unseen, and that chain's other trades wait for the
    next pass. Each pass reads up to 100 trades per chain, so a chain that
-   can't be reached holds up no other. A retry is a new send, so RektBull's
-   emergency stop (`auto_trading`), read at each retry rather than once a
-   pass, holds it: no buy and no order fill is sent
-   again while it's on (a budget's sale is, like every exit). Nor is a copy
-   buy sent again past its own deadline (`not_after`, the same one its sender
-   keeps to), nor a fill that an earlier fill's refusal has just failed in the
-   same pass. A budget buy held that way gets a no-op in its place: a 0-value
+   can't be reached holds up no other. Each send the usual way, the first
+   or a retry, is a new send (the relays may never have taken it), so
+   RektBull's emergency stop (`auto_trading`), read at each send rather than
+   once a pass, holds it: no buy and no order fill is sent the usual way
+   while it's on (a budget's sale is, like every exit). Nor is a copy buy
+   sent the usual way past its own deadline (`not_after`, the same one its
+   sender keeps to), nor a fill that an earlier fill's refusal has just
+   failed in the same pass. An attempt is claimed with `public_retry` set,
+   cleared only once its outcome is recorded, so one cut short (the worker
+   stopped mid-send) is tried again at the next pass rather than taken as
+   sent. A budget buy held that way gets a no-op in its place: a 0-value
    transfer from the executor to itself, at the buy's nonce, with a higher
    fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
    pass while the buy is under 30 minutes old. A budget trade the usual way
@@ -112,8 +116,9 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    would wait behind), until 2 hours have passed. The no-op is only ever
    signed by the account that signed the trade: with another executor now,
    there's none, and the trade is failed as before. One that can't be signed
-   this time (KMS or the signature log didn't answer) keeps the trade for the
-   next pass, within the same 2 hours. A budget executor's nonce counts only
+   this time (KMS or the signature log didn't answer) keeps the trade, and the
+   decision (`noop_due`): it's signed and sent at the next pass, within the
+   same 2 hours. A budget executor's nonce counts only
    its own trades still out there: one a previous executor signed holds that
    account's nonce, not this one's. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be

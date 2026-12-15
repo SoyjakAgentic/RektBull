@@ -332,7 +332,26 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   // Not landed after the grace period (the later one, nonce 6): the same signed transaction the usual way.
   const [low, high] = pf; // nonces 5 and 6
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [high.order_id]);
-  await orders.tick();
+  // RektBull's emergency stop holds every fill: under it, not even the first send the usual way (a new send: the relays
+  // may never have taken it).
+  {
+    const stops = require('../src/admin/stops'), admin = { wallet: 'admin', reason: 'test' };
+    await stops.set('auto_trading', true, admin);
+    try { await orders._confirmFills(); } finally { await stops.set('auto_trading', false, admin); }
+    assert.equal(chain.sent.length, 2, 'not sent the usual way under the stop');
+    assert.ok(!(await fillsOf()).find(f => f.order_id === high.order_id).public_at, 'nor marked as maybe sent');
+  }
+  // Claimed, the attempt stays due a retry until its outcome is recorded: one cut short (the worker stopped mid-send)
+  // is tried again at the next pass, not taken as sent.
+  let during;
+  orders._setProvider(name => {
+    const p = chain.provider(orders.CHAINS[name].chainId), q = Object.create(p);
+    q.broadcastTransaction = async raw => { if (raw === high.raw_tx) during = (await fillsOf()).find(f => f.order_id === high.order_id); return p.broadcastTransaction(raw); };
+    return q;
+  });
+  try { await orders.tick(); } finally { orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId)); }
+  assert.ok(during && during.public_at && during.public_retry === true, 'while it\'s being sent: due a retry, should the worker stop here');
+  assert.equal((await fillsOf()).find(f => f.order_id === high.order_id).public_retry, false, 'sent: no retry');
   assert.equal(chain.sent.length, 3);
   assert.equal(chain.sent[2].raw, high.raw_tx, 'the same transaction, so the same hash and nonce');
   pf = await fillsOf();
