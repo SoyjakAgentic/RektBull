@@ -129,7 +129,59 @@ async function sendJito(wire) {
   }
 }
 
+/**
+ * Whether a send failed only because the chain's RPC couldn't be reached (no reply, a timeout, a server error), not
+ * because the node refused the transaction. Such a failure says nothing about the transaction (a privately sent one may
+ * have landed), so it's tried again, never failed. A reply from the node (a JSON-RPC error) is a refusal.
+ */
+const UNREACHABLE_CODES = new Set(['NETWORK_ERROR', 'TIMEOUT', 'SERVER_ERROR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNABORTED']);
+const UNREACHABLE = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed/i;
+function unreachable(err) {
+  if (!err) return false;
+  if (err.error?.code !== undefined || err.info?.error?.code !== undefined) return false; // the node replied
+  if (UNREACHABLE_CODES.has(err.code) || UNREACHABLE_CODES.has(err.cause?.code)) return true;
+  return [err.shortMessage, err.message, err.cause?.message].some(m => typeof m === 'string' && UNREACHABLE.test(m));
+}
+
+/**
+ * A no-op in a signed trade's place: a 0-value transfer from the executor to itself, at the trade's nonce, with a fee
+ * at least 30% higher (and at least the chain's own now), so only one of the two can land. Used where the trade mustn't
+ * be sent again but a relay may still hold it: the nonce is used either way, so the executor's later transactions (its
+ * exits) aren't held behind it. It moves nothing. Signed (and its signature logged) here; the caller records it, then
+ * broadcasts it. Returns { raw, hash }.
+ */
+/**
+ * Whether a recorded trade's signed transaction is the account's own (an executor counts only its own trades' nonces:
+ * one a previous executor signed, still followed after a change of key, holds that account's nonce, not this one's).
+ * A trade whose transaction is missing or can't be read counts as its own: the safe side is a nonce skipped, not reused.
+ */
+function signedBy(rawTx, address) {
+  if (!rawTx) return true;
+  try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase() === String(address).toLowerCase(); } catch { return true; }
+}
+
+async function noOpFor(rawTx, exec, p, label) {
+  const { ethers } = require('ethers');
+  // Either of these is final (err.noNoOp): there can never be a no-op for this trade. Anything after (the fee read is
+  // caught; the signature log, the signer) may work at the next try.
+  const never = m => Object.assign(new Error(m), { noNoOp: true });
+  let orig;
+  try { orig = ethers.Transaction.from(rawTx); } catch (err) { throw never(`the trade's signed transaction can't be read: ${err.message}`); }
+  // Only the account that signed the trade can use its nonce: never another (a changed executor) in its place.
+  if (!orig.from || orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw never(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
+  const fee = await p.getFeeData().catch(() => ({}));
+  const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
+  const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };
+  if (orig.type === 2) {
+    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(orig.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(orig.maxFeePerGas, fee.maxFeePerGas) });
+    if (t.maxFeePerGas < t.maxPriorityFeePerGas) t.maxFeePerGas = t.maxPriorityFeePerGas;
+  } else Object.assign(t, { type: 0, gasPrice: up(orig.gasPrice, fee.gasPrice) });
+  await require('./signers').logSignature(exec.address, ethers.Transaction.from(t).unsignedHash, label);
+  const raw = await exec.signer.signTransaction(t);
+  return { raw, hash: ethers.keccak256(raw) };
+}
+
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP,
+  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
 };

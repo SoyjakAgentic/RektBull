@@ -95,6 +95,7 @@ const BUYS_PER_SIGNAL = 200;
 const EXITS_PER_TICK = 20;
 const STOP_MARGIN_PCT = 5;
 const NOT_SEEN_MS = 30 * 60_000;
+const NOOP_GIVE_UP_MS = 2 * 60 * 60_000; // a privately sent trade not seen: a no-op at its nonce until then
 const MIN_BUY_USD = 1;
 const SOL_DEFAULTS = { buy_sol: 0.1, day_sol: 0.5, total_sol: 1 };
 const DEFAULTS = { buys_per_day: 5, days: 7, max_loss_pct: 50, take_profit_x: 2, max_hold_hours: 24, max_impact_pct: 5, min_pool_usd: 20_000, max_slip_pct: 10 };
@@ -338,10 +339,12 @@ async function withSender(fn) {
 /** The next nonce: the chain's pending count, or past what either budget service has sent and not yet seen land. */
 async function nextNonce(chain, address, p) {
   const pending = Number(await p.getTransactionCount(address, 'pending'));
-  const { rows: [r] } = await db.query(
-    `SELECT max(n) AS n FROM (SELECT max(nonce) AS n FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
-       UNION ALL SELECT max(nonce) FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL) s`, [chain]);
-  return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
+  // Only this account's own (privateSend.signedBy): a previous executor's still followed would put this one's next
+  // above a gap nothing fills.
+  const { rows } = await db.query(
+    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+  return Math.max(pending, ...rows.filter(r => privateSend.signedBy(r.raw_tx, address)).map(r => Number(r.nonce) + 1));
 }
 
 /**
@@ -375,9 +378,9 @@ async function send(chain, contract, exec, data, record) {
   const recorded = await db.tx(async c => {
     positionId = record.openPosition ? await record.openPosition(c) : (record.position_id || null);
     await c.query(
-      `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public']);
+      `INSERT INTO dex_budget_trades (budget_id, position_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, nonce, raw_tx, sent_via, not_after)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz)`,
+      [record.budget_id, positionId, chain, record.side, record.token, JSON.stringify(record.route), record.amount_in.toString(), record.min_out.toString(), record.reason || null, hash, Number(t.nonce), raw, relays.length ? 'private' : 'public', record.notAfter ?? null]);
     if (record.notAfter != null && (await c.query('SELECT clock_timestamp() > $1::timestamptz AS late', [record.notAfter])).rows[0].late) throw late;
     return true;
   }).catch(err => { if (err === late) return false; throw err; });
@@ -699,21 +702,91 @@ async function exits(cfg) {
 
 /* ── Confirming and reconciling ── */
 
+/**
+ * A privately sent trade that mustn't be sent again (a buy under the stop or past its deadline), or that wasn't seen in
+ * 30 minutes, but that a relay may still hold: a no-op at its nonce (privateSend.noOpFor), signed once and recorded
+ * before it's sent, then sent the usual way at each pass (the RPC may be down). Whichever of the two lands uses the
+ * nonce, so the executor's later trades aren't held behind it. It moves nothing. False if there can never be one (the
+ * trade was signed by another executor account); null if it couldn't be signed this time (KMS or the signature log
+ * didn't answer), so the caller keeps the trade and tries again at the next pass.
+ */
+async function noOp(t) {
+  const p = provider(t.chain);
+  let raw = t.noop_raw;
+  if (!raw) {
+    let n;
+    try { n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}`); } catch (err) {
+      if (err.noNoOp) { logger.warn('budgets: no no-op for a held trade', { tx: t.tx_hash, error: err.message }); return false; }
+      // KMS, the executor's address or the signature log didn't answer this time: tried again at the next pass.
+      logger.warn('budgets: a no-op for a held trade couldn\'t be signed; trying again', { tx: t.tx_hash, error: err.message });
+      return null;
+    }
+    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
+    raw = n.raw;
+  }
+  await p.broadcastTransaction(raw).catch(err => {
+    if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held trade\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
+  });
+  return true;
+}
+
 async function confirmTrades() {
-  const { rows } = await db.query(`SELECT t.*, b.contract, b.owner, b.account_id, b.quote FROM dex_budget_trades t JOIN dex_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
+  // Up to 100 per chain, so a chain whose RPC can't be reached (its trades kept as sent) never holds up another's.
+  const { rows } = await db.query(
+    `SELECT * FROM (SELECT t.*, b.contract, b.owner, b.account_id, b.quote, row_number() OVER (PARTITION BY t.chain ORDER BY t.id) AS chain_rank
+       FROM dex_budget_trades t JOIN dex_budgets b ON b.id = t.budget_id WHERE t.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
+  // A retry the usual way is a new send: no buy is sent again under RektBull's emergency stop, nor a copy past its own
+  // deadline (not_after, as its sender keeps to); sales, like every exit, are. Such a buy gets a no-op at its nonce
+  // instead (noOp below), so it doesn't hold up the executor's later trades, exits included.
+  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
+  const mayRetry = t => t.side !== 'buy' || !(stopped || (t.not_after && Date.now() > new Date(t.not_after).getTime()));
+  const down = new Set();
   for (const t of rows) {
+    if (down.has(t.chain)) continue;
     const failed = error => db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, String(error).slice(0, 500)]);
-    const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(() => null);
+    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen; nor do
+    // the chain's other trades, which wait for the next pass.
+    const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
+    if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
+      // The no-op sent at its nonce in its place has landed: it can't.
+      if (t.noop_tx) {
+        const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(err => (privateSend.unreachable(err) ? undefined : null));
+        if (nr === undefined) { down.add(t.chain); continue; }
+        if (nr) {
+          await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');
+          if (t.position_id) await syncPosition(t.position_id);
+          continue;
+        }
+      }
       const age = Date.now() - new Date(t.created_at).getTime();
-      if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
-        // Claimed only while still sent and not yet broadcast: a buy its sender has just marked not sent isn't.
-        if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
+      // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
+      // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
+      // have been sent the usual way, which its sender reads before marking a buy not sent.
+      if (t.sent_via === 'private' && t.raw_tx && t.public_at && t.public_retry && age < NOT_SEEN_MS && (t.noop_tx || !mayRetry(t))) await noOp(t);
+      else if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && mayRetry(t)))) {
+        // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
+        if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
-          if (!alreadyOut(err)) await failed(`it didn't land privately and the usual way refused it: ${m}`);
+          if (alreadyOut(err)) return;
+          // The RPC couldn't be reached: that says nothing about the trade (the relay may have landed it). Kept as sent,
+          // and sent the usual way again at the next pass while it's under 30 minutes old; after that, the 30-minute check
+          // settles it as before.
+          if (privateSend.unreachable(err)) {
+            if (age < NOT_SEEN_MS) await db.query(`UPDATE dex_budget_trades SET public_retry = true WHERE id = $1 AND state = 'sent'`, [t.id]);
+            return logger.warn('budgets: the usual way couldn\'t be reached for a privately sent trade; trying again', { tx: t.tx_hash, error: m });
+          }
+          await failed(`it didn't land privately and the usual way refused it: ${m}`);
         });
-      } else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
+      } else if (age > NOT_SEEN_MS) {
+        // Not seen in 30 minutes. One sent privately may still be held by a relay, and the executor may have signed later
+        // trades since, at later nonces: a no-op at its nonce (each pass) rather than a gap they'd wait behind, failed
+        // once that lands (above); after 2 hours, or if there can never be one, failed as it is. One that couldn't be
+        // signed this time (KMS down) keeps the trade for the next pass: failing it would leave its nonce a gap.
+        const n = t.sent_via === 'private' && t.raw_tx && age < NOOP_GIVE_UP_MS ? await noOp(t) : false;
+        if (n === false) await failed('it wasn\'t seen onchain within 30 minutes');
+      }
       continue;
     }
     if (receipt.status !== 1) { await failed('it reverted onchain'); if (t.position_id) await syncPosition(t.position_id); continue; }

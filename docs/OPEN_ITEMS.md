@@ -274,3 +274,14 @@ path that makes a grant, permission, key or order take the same lock (or refuse 
 The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
+
+## 12. Meme order fills failed by a refusal that a node still holds
+
+Found by CodeRabbit on PR #191 (review 6346775760). When the usual way refuses a meme order fill
+(`sendPublicly` in `src/trade/memeOrders.js`), every later fill from the executor on that chain is marked failed and
+filled again with fresh nonces. A later fill the chain's node already holds can still land once the gap is filled,
+while its row is failed and outside the receipt scan. The router never fills more than the order signed, and its
+read-back records the order's filled amount. But that fill's delivery, its notification and its Points credit aren't
+recorded. This was possible before the private-send recovery work. Its public retry (after an RPC that couldn't be
+reached) makes it a little more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and
+record any that landed.

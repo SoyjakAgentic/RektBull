@@ -324,7 +324,7 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(relayed[0].raw, relayed[1].raw, 'the same signed transaction to each: only one can land');
   const nonces = [relayed[0], relayed[2]].map(r => ethers.Transaction.from(r.raw).nonce);
   assert.deepEqual(nonces, [5, 6], 'the second fill\'s nonce comes after the first, which the chain\'s RPC can\'t see');
-  const fillsOf = async () => (await db.query(`SELECT f.order_id, f.state, f.sent_via, f.relays, f.nonce, f.public_at, f.raw_tx, f.error FROM meme_order_fills f WHERE f.order_id = ANY($1::bigint[]) ORDER BY f.state DESC, f.nonce, f.id`, [buys])).rows;
+  const fillsOf = async () => (await db.query(`SELECT f.order_id, f.state, f.sent_via, f.relays, f.nonce, f.public_at, f.public_retry, f.raw_tx, f.error FROM meme_order_fills f WHERE f.order_id = ANY($1::bigint[]) ORDER BY f.state DESC, f.nonce, f.id`, [buys])).rows;
   let pf = await fillsOf();
   assert.deepEqual(pf.map(f => [f.state, f.sent_via, f.relays, Number(f.nonce)]), [['sent', 'private', ['48 Club', 'BlockRazor'], 5], ['sent', 'private', ['48 Club', 'BlockRazor'], 6]]);
   await orders.tick();
@@ -337,10 +337,32 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(chain.sent[2].raw, high.raw_tx, 'the same transaction, so the same hash and nonce');
   pf = await fillsOf();
   assert.ok(pf[1].public_at && !pf[0].public_at);
-  // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
-  chain.onBroadcast = raw => { if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
+  // The usual way can't be reached for the earlier one: that says nothing about it, nor about the later one. Both stay
+  // sent, and it's sent the usual way again at the next pass.
+  chain.onBroadcast = raw => { if (raw === low.raw_tx) throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
   await orders.tick();
+  pf = await fillsOf();
+  assert.deepEqual(pf.map(f => [f.state, !!f.public_at, f.public_retry]), [['sent', true, true], ['sent', true, false]], 'an RPC that can\'t be reached fails nothing; the earlier one stays marked as maybe sent, due a retry');
+  // RektBull's emergency stop holds every fill: one due a retry isn't sent again while it's on.
+  {
+    const stops = require('../src/admin/stops'), admin = { wallet: 'admin', reason: 'test' };
+    const hold = chain.onBroadcast;
+    let retried = 0;
+    chain.onBroadcast = raw => { if (raw === low.raw_tx) retried++; return hold(raw); };
+    await stops.set('auto_trading', true, admin);
+    try { await orders.tick(); } finally { await stops.set('auto_trading', false, admin); chain.onBroadcast = hold; }
+    assert.equal(retried, 0, 'not sent again under the stop');
+    assert.ok((await fillsOf()).find(f => f.order_id === low.order_id).public_retry, 'still due its retry once the stop is off');
+  }
+  // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
+  // The later one is due a retry too: once the earlier one's refusal fails it in this same pass, it isn't sent again.
+  let staleSent = 0;
+  chain.onBroadcast = raw => { if (raw === high.raw_tx) staleSent++; if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
+  await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
+  await db.query(`UPDATE meme_order_fills SET public_retry = true WHERE order_id = $1 AND state = 'sent'`, [high.order_id]);
+  await orders.tick();
+  assert.equal(staleSent, 0, 'a fill failed earlier in the pass isn\'t sent again');
   chain.onBroadcast = null;
   pf = await fillsOf();
   const gone = pf.filter(f => f.state === 'failed');

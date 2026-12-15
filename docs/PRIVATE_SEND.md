@@ -77,6 +77,40 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    the same pass. A later fill that still landed somehow can't harm anyone:
    the router never fills more than the order signed, and its read-back
    records what was filled.
+   If the chain's RPC can't be reached at all (no reply, a timeout, a server
+   error), that isn't a refusal: it says nothing about the transaction, which
+   the relay may have landed. It stays sent, and is sent the usual way again
+   at the next pass (`public_retry`) while it's under 30 minutes old, until
+   its receipt, the node's own reply or the 30-minute limit settles it
+   (`unreachable` in `src/trade/privateSend.js`; the same for Meme Budgets'
+   and DEX Budgets' trades). Past 30 minutes it's never sent again. A
+   receipt that can't be read (the RPC unreachable) settles nothing that
+   pass: not landed, not unseen, and that chain's other trades wait for the
+   next pass. Each pass reads up to 100 trades per chain, so a chain that
+   can't be reached holds up no other. A retry is a new send, so RektBull's
+   emergency stop (`auto_trading`) holds it: no buy and no order fill is sent
+   again while it's on (a budget's sale is, like every exit). Nor is a copy
+   buy sent again past its own deadline (`not_after`, the same one its sender
+   keeps to), nor a fill that an earlier fill's refusal has just failed in the
+   same pass. A budget buy held that way gets a no-op in its place: a 0-value
+   transfer from the executor to itself, at the buy's nonce, with a higher
+   fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
+   pass while the buy is under 30 minutes old. A relay may still hold the
+   buy, and only one of the two can land. Either way the nonce is used, so the
+   executor's later trades, exits included, aren't held behind it. Once the
+   no-op lands, the buy is failed and its position read back. A budget trade
+   sent privately that isn't seen in 30 minutes gets the same no-op rather
+   than being failed with its nonce unused (a gap the executor's later trades
+   would wait behind), until 2 hours have passed. The no-op is only ever
+   signed by the account that signed the trade: with another executor now,
+   there's none, and the trade is failed as before. One that can't be signed
+   this time (KMS or the signature log didn't answer) keeps the trade for the
+   next pass, within the same 2 hours. A budget executor's nonce counts only
+   its own trades still out there: one a previous executor signed holds that
+   account's nonce, not this one's. `public_at` is set at the first attempt the
+   usual way and never cleared, so it always means the transaction may be
+   out there: a copy's sender that finds every relay refused it past its
+   deadline marks it not sent only while `public_at` is empty.
 
 **Solana:**
 1. **Tip.** The fill gets one more instruction: a SOL transfer from the
@@ -120,9 +154,17 @@ Jito's tip accounts and tip floor are cached (`lib/cache`).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
 
-Unset, production (`NODE_ENV=production`, as the Dockerfile sets it) uses the
-defaults above. Anywhere else uses none, so tests and development never reach
-these services.
+Unset, they're on wherever real fills can be sent: production
+(`NODE_ENV=production`, as the Dockerfile sets it), or a KMS executor key for
+that chain (`KMS_MEME_EXECUTOR_KEY_VERSION` for BNB Chain,
+`KMS_SOLANA_EXECUTOR_KEY_VERSION` for Solana), as a local Docker Compose run
+with real fills would have (the budgets' executor key,
+`KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION`, counts for BNB Chain too). Anywhere
+else uses none, so tests and development never reach these services. Anyone
+running real fills outside production who wants them sent the ordinary way
+sets `MEME_PRIVATE_SEND` to `{}` and `SOLANA_JITO_URL` to `off`: otherwise the
+signed fills go to 48 Club and BlockRazor (BNB Chain) or to Jito, with a tip
+of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 
 None of these is a secret. No key is needed for the defaults.
 
