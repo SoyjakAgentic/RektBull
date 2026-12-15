@@ -197,7 +197,9 @@ and the products themselves.
 1. **Search Console:** verify `rektbull.com` with a DNS TXT record (one more record next to SPF and the MCP Registry's), then submit `https://rektbull.com/sitemap.xml`. High impact, under an hour.
 2. **Bing Webmaster Tools:** import from Search Console. Bing also feeds some AI assistants' search. 15 minutes.
 3. **Test a shared link** on X and Telegram to confirm the preview shows the image.
-4. **Set `INDEXNOW_KEY`** (`openssl rand -hex 16`), and `SAME_AS` once the official profiles exist.
+4. **Set `INDEXNOW_KEY`** (`openssl rand -hex 16`), and `SAME_AS` once the official profiles exist: in
+   `deploy/public-settings.json` (CI publishes the key's proof file with the pages) and the same on the services, which
+   won't start with another (docs/DEPLOY.md, "Hosting").
 5. **Check the pages with Google's Rich Results Test** (the home page, a desk page, a digest page) and the Schema Markup Validator. Claude can run the checks and read the results with you.
 
 **This quarter (Claude builds, in this order):**

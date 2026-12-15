@@ -124,7 +124,12 @@ function slots(html, { defaults }) {
 function page(file, current, route, { base, e, defaults, prefix }) {
   const seo = require('./seo');
   let html = fs.readFileSync(path.join(PUB, file), 'utf8');
-  if (current) html = shell(html.replace('<!--#meta-->', seo.head(route, base)).replace('</main>', `${seo.faqSection(route)}</main>`), current);
+  // A desk hidden by default (its service's default_state) is out of search as built, with no script needed; one the
+  // admin hides later gets the same from /v1/site in the browser (src/pages/siteState.js).
+  const services = require('../admin/services');
+  const hiddenDesk = services.PAGE_OF[route] && services.SERVICES[services.PAGE_OF[route]].default_state === 'hidden';
+  const head = () => (hiddenDesk ? seo.head(route, base).replace(/<link rel="canonical"[^>]*>/, '<meta name="robots" content="noindex">') : seo.head(route, base));
+  if (current) html = shell(html.replace('<!--#meta-->', head()).replace('</main>', `${seo.faqSection(route)}</main>`), current);
   html = seo.withFaqData(html).replaceAll('{{OPERATOR}}', esc(e.operatorName)).replaceAll('{{CONTACT}}', esc(e.privacyContact));
   html = slots(html, { defaults });
   html = html.replace(/(<meta charset="utf-8">)/, `$1\n  ${metaCsp(route === '/tg' ? TG_CSP : PAGE_CSP)}`);
@@ -234,8 +239,10 @@ function checkSettings(e, vars = committed()) {
   if (e.nodeEnv !== 'production') return;
   if (!/^[a-z0-9]{6,40}$/.test(e.buildId || '')) throw new Error('BUILD_ID is not set to the site build (CI sets it to the commit; docs/DEPLOY.md, "Hosting")');
   const pins = require('./guardPins');
-  const ours = { pins: pins.build(e), publicUrl: e.publicUrl };
-  const theirs = withSettings(vars, c => ({ pins: pins.build(c), publicUrl: c.publicUrl }));
+  // The IndexNow key too: CI publishes its proof file from the committed settings, so a ping with another would fail.
+  const keyOf = require('../services/indexnow').keyOf;
+  const ours = { pins: pins.build(e), publicUrl: e.publicUrl, indexNowKey: keyOf(e) };
+  const theirs = withSettings(vars, c => ({ pins: pins.build(c), publicUrl: c.publicUrl, indexNowKey: keyOf(c) }));
   const diff = differences(ours, theirs);
   if (diff.length) {
     throw new Error(`this service's settings don't match the committed public settings (deploy/public-settings.json), which the site and its signing guard were built from: ${diff.slice(0, 12).join(', ')}${diff.length > 12 ? ` and ${diff.length - 12} more` : ''}. Set the same values, or change the file and deploy again (docs/DEPLOY.md, "Hosting").`);

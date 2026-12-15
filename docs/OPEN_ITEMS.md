@@ -275,3 +275,11 @@ path that makes a grant, permission, key or order take the same lock (or refuse 
 The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
+
+## 11. The contracts tests read live price feeds
+
+Found on PR #191's CI (a run on commit 5e8503d; it passed on the next commit). `contracts/test/routerDeploy.test.js` checks
+the deploy script (`scripts/lib/routerDeploy.js`) on a fork of Base at its latest block. Base's cbBTC/USD feed
+updates every 20 minutes, and the script refuses a feed older than 30 minutes. A slow update made the test fail with
+no code change. The fix: pin the fork to a fixed block (one setting per chain) so the tests read the same feeds every
+run. The deploy script's own age check stays as it is: a real deploy should refuse a stale feed.

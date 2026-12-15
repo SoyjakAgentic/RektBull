@@ -44,9 +44,9 @@ function summary(d) {
 
 const sponsoredBox = s => `<aside class="sponsored" aria-label="Sponsored">
         <p class="sp-label">${esc(s.label)} · ${esc(s.sponsor)}</p>
-        <p class="sp-head"><a href="${esc(s.url)}" rel="sponsored noopener" target="_blank">${esc(s.headline)}</a></p>
+        <p class="sp-head"><a href="${esc(s.url)}" rel="sponsored noopener">${esc(s.headline)}</a></p>
         <p>${esc(s.body)}</p>
-        <p class="sp-foot"><a href="${esc(s.url)}" rel="sponsored noopener" target="_blank">${esc(s.site)}</a> · ${esc(s.disclosure)}</p>
+        <p class="sp-foot"><a href="${esc(s.url)}" rel="sponsored noopener">${esc(s.site)}</a> · ${esc(s.disclosure)}</p>
       </aside>`;
 
 function factList(d) {

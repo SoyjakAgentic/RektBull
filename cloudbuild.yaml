@@ -48,6 +48,20 @@ steps:
         gcloud storage cp -r dist/site/assets/b gs://${_SITE_BUCKET}/ --cache-control='public, max-age=31536000, immutable' --gzip-local=js,css
         gcloud storage cp -r 'dist/site/files/*' gs://${_SITE_BUCKET}/ --cache-control='public, max-age=600'
         gcloud storage cp dist/site/worker/sw.js gs://${_SITE_BUCKET}/sw.js --cache-control='no-cache' --content-type='application/javascript; charset=utf-8'
+  # The load balancer must add the headers the site was built for (the pages' policy, the API's sandbox): checked
+  # before anything of this build goes live, so a failed check leaves the previous API and pages, which match.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        mkdir -p dist/lb
+        for b in rektbull-site-assets rektbull-site-pages rektbull-site-tg; do gcloud compute backend-buckets describe $$b --format=json > dist/lb/$$b.json; done
+        gcloud compute backend-services describe rektbull-api --global --format=json > dist/lb/rektbull-api.json
+  - name: node:22
+    entrypoint: node
+    args: ['scripts/build-site.js', '--check-lb', 'dist/lb']
   - name: gcr.io/cloud-builders/docker
     args: ['build', '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA', '.']
   - name: gcr.io/cloud-builders/docker
@@ -67,6 +81,16 @@ steps:
       - --service-account=rektbull-api@$PROJECT_ID.iam.gserviceaccount.com
       - --update-env-vars=SERVICE_ROLE=web,BUILD_ID=$SHORT_SHA
       - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,ZEROEX_API_KEY=rektbull-zeroex-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=rektbull-telegram-webhook-secret:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
+  # The pages right after the API they work with (its guard pins are this build's), with nothing that can fail in
+  # between; each names only this build's files, already up. The other services after.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        gcloud storage cp 'dist/site/pages/*' gs://${_SITE_BUCKET}/ --cache-control='no-cache' --content-type='text/html; charset=utf-8'
+
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
     args:
@@ -128,27 +152,5 @@ steps:
           --service-account=rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com \
           --update-env-vars=SERVICE_ROLE=signer,BUILD_ID=$SHORT_SHA \
           --set-secrets=DATABASE_URL=rektbull-signer-database-url:latest,SIGNER_DATABASE_URL=rektbull-signer-database-url:latest
-  # The load balancer must add the headers the site was built for (the pages' policy, the API's sandbox) before any
-  # page of this build goes up.
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
-    entrypoint: bash
-    args:
-      - -c
-      - |
-        set -e
-        mkdir -p dist/lb
-        for b in rektbull-site-assets rektbull-site-pages rektbull-site-tg; do gcloud compute backend-buckets describe $$b --format=json > dist/lb/$$b.json; done
-        gcloud compute backend-services describe rektbull-api --global --format=json > dist/lb/rektbull-api.json
-  - name: node:22
-    entrypoint: node
-    args: ['scripts/build-site.js', '--check-lb', 'dist/lb']
-  # The pages last: each names only this build's files, which are already there.
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
-    entrypoint: bash
-    args:
-      - -c
-      - |
-        set -e
-        gcloud storage cp 'dist/site/pages/*' gs://${_SITE_BUCKET}/ --cache-control='no-cache' --content-type='text/html; charset=utf-8'
 images:
   - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA'

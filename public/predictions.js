@@ -161,7 +161,8 @@
       $('w-approvals').replaceChildren(...(w.approvals || []).map(a => el('li', {}, `${a.approved ? '✓' : '·'} ${a.token} to ${a.to}: ${a.what}`)));
       $('w-deploy').hidden = !(w.can_prepare_setup && w.wallet_type === 'deposit' && w.deployed === false);
       $('w-approve').hidden = !(w.can_prepare_setup && w.deployed && missing.length);
-    } catch (err) { $('wallet-card').hidden = false; say('wallet-msg', `Your Polymarket wallet couldn't be read: ${err.message}`, 'bad'); }
+      return true;
+    } catch (err) { $('wallet-card').hidden = false; say('wallet-msg', `Your Polymarket wallet couldn't be read: ${err.message}`, 'bad'); return false; }
   }
 
   async function deploy() {
@@ -286,14 +287,19 @@
   }
 
   // Called by the page's start-up and on each sign-in (the wallet reconnecting on load counts): once per sign-in, so a
-  // load that lands after the start-up's doesn't read everything again.
+  // load that lands after the start-up's doesn't read everything again. A load that failed is tried again next time.
   RB.onSignedIn(afterSignIn);
   let loaded = null;
   async function afterSignIn() {
     if (!pm.config || !RB.signedIn()) return;
     if (loaded && loaded.token === RB.state.token) return loaded.done;
-    loaded = { token: RB.state.token, done: (async () => { await loadWallet(); await loadPositions(); })() };
-    return loaded.done;
+    const mine = { token: RB.state.token };
+    mine.done = (async () => {
+      if (!(await loadWallet())) { if (loaded === mine) loaded = null; return; }
+      await loadPositions();
+    })();
+    loaded = mine;
+    return mine.done;
   }
 
   async function init() {

@@ -86,6 +86,17 @@ test('the slots: what changes after a deploy is left for the page\'s script, wit
   assert.ok(!head.includes('data-fill'));
   assert.match(text(built.files.get('research')), /<div data-glance><\/div>/);
   assert.match(text(built.files.get('agents')), /<span data-agent-links><a href="\/agents\/wallet-checkup">Wallet Checkup<\/a> · /);
+  // A desk hidden by default is built out of the index: no canonical link, noindex (a pause is the page script's).
+  assert.match(text(built.files.get('perps')), /<link rel="canonical"/);
+  const services = require('../src/admin/services');
+  const perps = services.SERVICES[services.PAGE_OF['/perps']];
+  const kept = perps.default_state;
+  perps.default_state = 'hidden';
+  try {
+    const hidden = text(site.build({ e: env, id: 'abc1234' }).files.get('perps'));
+    assert.match(hidden, /<meta name="robots" content="noindex">/);
+    assert.ok(!/rel="canonical"/.test(hidden));
+  } finally { perps.default_state = kept; }
 });
 
 test('the committed public settings: the build reads only them, and puts every setting back afterwards', () => {
@@ -124,6 +135,8 @@ test('the boot check: production starts only with the committed pins and a build
   assert.throws(() => site.checkSettings(as({ SWAP_FEE_WALLET_EVM: '0x' + '11'.repeat(20) })), /deploy\/public-settings\.json[\s\S]*pins\.feeWallets\.swap/);
   assert.throws(() => site.checkSettings(as({ SIWE_DOMAIN: 'other.example' })), /pins\.signIn\.domain/);
   assert.throws(() => site.checkSettings(as({ PUBLIC_URL: 'https://other.example' })), /publicUrl/);
+  // The IndexNow key: its proof file is published from the committed settings, so a ping with another would fail.
+  assert.throws(() => site.checkSettings(as({ INDEXNOW_KEY: 'a'.repeat(32) })), /indexNowKey/);
   // A setting the pins read straight from the environment (the automatic-trading networks) counts too.
   process.env.AUTO_TRADING_NETWORKS = '{}';
   try { assert.throws(() => site.checkSettings(as()), /pins\.(evm|typed)/); } finally { delete process.env.AUTO_TRADING_NETWORKS; }

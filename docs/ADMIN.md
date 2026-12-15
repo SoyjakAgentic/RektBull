@@ -68,7 +68,10 @@ Each service is in one of three states:
   - **Desk pages** (Trade, Perps, Predictions) drop out of the sitemap and
     `llms.txt` and are marked `noindex`. They still open by their link and say
     they're paused, so anyone holding a position can still sell, close or
-    redeem there.
+    redeem there. The pages are built once by CI, so the `noindex` and the notice
+    are put in by the page's own script from `/v1/site` (search engines that run
+    scripts, such as Google, read them); for a desk hidden for good, change its
+    default in the code so the next build carries it.
   - **Only where there's something to hide:** the panel offers "Pause and
     hide" only for services that have something on the site.
   - **How:** pages mark what belongs to a service (`<!--svc:id-->…<!--/svc:id-->`

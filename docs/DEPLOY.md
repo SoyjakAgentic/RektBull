@@ -147,13 +147,15 @@ repository and `deploy/public-settings.json`.
 
 **How a deploy goes** (`cloudbuild.yaml`): CI builds the site (`node scripts/build-site.js --build $SHORT_SHA`), uploads
 the build's own files under `/b/<commit>/` (kept for good: an open page keeps working, and old builds are never
-deleted), deploys the services with `BUILD_ID=<commit>`, checks the load balancer adds the headers below
-(`--check-lb`), and uploads the pages last. Each page names only its own build's scripts, so a browser never mixes
-the guard, its pins and the page scripts of two builds.
+deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
+`BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
+build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
+pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy
+leaves the previous API and pages, which match).
 
-**The boot check.** In production every service refuses to start unless the pins and `PUBLIC_URL` its own settings
-give are the ones the committed public settings give (`src/pages/site.js`, `checkSettings`; the log names what
-differs). To change a pinned setting (a fee wallet, a contract's address, `SIWE_DOMAIN`), change it in
+**The boot check.** In production every service refuses to start unless the pins its own settings give, its
+`PUBLIC_URL` and its `INDEXNOW_KEY` (whose proof file CI publishes) are the ones the committed public settings give
+(`src/pages/site.js`, `checkSettings`; the log names what differs). To change a pinned setting (a fee wallet, a contract's address, `SIWE_DOMAIN`), change it in
 `deploy/public-settings.json` and on the services together, and deploy. It also needs `BUILD_ID`, which Cloud Build
 sets.
 
@@ -196,7 +198,7 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
    gcloud compute url-maps add-path-matcher rektbull --global --path-matcher-name=site \
      --new-hosts=origin.rektbull.com --default-backend-bucket=rektbull-site-pages \
      --backend-bucket-path-rules='/b/*=rektbull-site-assets,/tg=rektbull-site-tg' \
-     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/mcp=rektbull-api,/mcp/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api'
+     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/mcp=rektbull-api,/mcp/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
    ```
    (`/research`, `/agents` and the other desks are pages; `/research/<week>`, `/agents/<agent>` and `/dapps` are
    rendered by the API.)
