@@ -27,7 +27,7 @@ test('the build: pages name only their build\'s scripts and stylesheet, run no i
     const html = text(f);
     assert.equal(f.cache, 'no-cache', name);
     assert.match(f.type, /^text\/html/, name);
-    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
       const [, attrs, body] = m;
       if (/type="application\/ld\+json"/.test(attrs)) { JSON.parse(body); continue; }
       assert.equal(body.trim(), '', `${name}: no inline script`);
@@ -130,7 +130,7 @@ test('the server: everything it answers is sandboxed; its own pages run no scrip
   const agent = await fetch(`${base}/agents/wallet-checkup`);
   assert.match(agent.headers.get('content-security-policy'), /^sandbox;/);
   const html = await agent.text();
-  assert.ok(![...html.matchAll(/<script\b([^>]*)>/g)].some(m => !/application\/ld\+json/.test(m[1])), 'no script');
+  assert.ok(![...html.matchAll(/<script\b([^>]*)>/gi)].some(m => !/application\/ld\+json/.test(m[1])), 'no script');
   assert.match(html, /<body class="static">/);
   const home = await (await fetch(`${base}/`)).text();
   const prefix = home.match(/href="(\/b\/[a-z0-9]+)\/site\.css"/)[1];

@@ -15,9 +15,10 @@ function createApp() {
   // Nothing the API answers runs: every response is sandboxed (the load balancer adds the same in production;
   // docs/DEPLOY.md, "Hosting"). The built pages, served from here only outside production, carry their own policy
   // (src/pages/site.js), which lets their own scripts run.
-  app.use(helmet({ contentSecurityPolicy: false }));
   const site = require('./pages/site');
-  app.use((_req, res, next) => { res.set('Content-Security-Policy', site.API_CSP); next(); });
+  // Helmet sets exactly that policy (src/pages/site.js API_CSP, the same one the load balancer sends), none of its own.
+  const apiCsp = Object.fromEntries(site.API_CSP.split(';').map(d => d.trim()).filter(Boolean).map(d => { const [name, ...values] = d.split(/\s+/); return [name, values]; }));
+  app.use(helmet({ contentSecurityPolicy: { useDefaults: false, directives: apiCsp } }));
   app.use(require('compression')()); // gzip: about half the bytes on a first visit
   app.use(express.json({ limit: '100kb' }));
   // The API is rate-limited per IP; pages and their files aren't (one page load makes many requests).
