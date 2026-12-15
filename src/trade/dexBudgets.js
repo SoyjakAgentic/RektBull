@@ -342,8 +342,10 @@ async function nextNonce(chain, address, p) {
   // Only this account's own (privateSend.signedBy): a previous executor's still followed would put this one's next
   // above a gap nothing fills.
   const { rows } = await db.query(
-    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
-       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND sent_via = 'private' AND nonce IS NOT NULL
+       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND sent_via = 'private' AND nonce IS NOT NULL`, [chain]);
+  // Only those sent privately (and their no-ops): the node's own pending count sees one sent the usual way, and one
+  // recorded but never broadcast (the sender stopped) leaves its nonce free for the next.
   return Math.max(pending, ...rows.filter(r => privateSend.signedBy(r.raw_tx, address)).map(r => Number(r.nonce) + 1));
 }
 
@@ -784,7 +786,7 @@ async function confirmTrades() {
         if (nr === undefined) { down.add(t.chain); continue; }
         if (nr) {
           await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');
-          if (t.position_id) await syncPosition(t.position_id);
+          if (t.position_id) await syncPosition(t.position_id).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: t.position_id, error: err.message }));
           continue;
         }
       }

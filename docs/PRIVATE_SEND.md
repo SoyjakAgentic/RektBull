@@ -146,9 +146,13 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    this time (KMS or the signature log didn't answer) keeps the trade, and the
    decision (`noop_due`): it's signed and sent at the next pass, within the
    same 2 hours. A budget trade's nonce comes after every trade of its
-   executor still out there, whether or not the chain's trades go to the
-   relays now (one sent privately before, or its no-op, may be out at a
-   nonce the node's own pending count can't see). It counts only
+   executor sent privately and still out there, whether or not the chain's
+   trades go to the relays now (one sent privately before, or its no-op,
+   may be out at a nonce the node's own pending count can't see). One sent
+   the usual way the node counts itself, and one recorded but never
+   broadcast (its sender stopped) leaves its nonce to the next. A no-op
+   that lands fails its trade even if the position can't be read back that
+   pass (it's read again later). It counts only
    its own trades still out there: one a previous executor signed holds that
    account's nonce, not this one's. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be

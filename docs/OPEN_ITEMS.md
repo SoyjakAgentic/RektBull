@@ -285,3 +285,14 @@ read-back records the order's filled amount. But that fill's delivery, its notif
 recorded. This was possible before the private-send recovery work. Its public retry (after an RPC that couldn't be
 reached) makes it a little more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and
 record any that landed.
+
+## 13. A budget no-op whose fee is too low to be mined
+
+Found by CodeRabbit on PR #192 (review 6351409949). A no-op put at a budget trade's nonce
+(`noOpFor` in `src/trade/privateSend.js`) is signed once, at 30% above the trade's fee, and the same bytes are sent
+again at each pass. If fees rise and neither the trade nor its no-op is mined, the no-op keeps the nonce held after the
+2 hours, and the executor's later trades (exits included) wait behind it until fees come back down. That's on purpose:
+reusing the nonce while a signed transaction may still land isn't safe. Nothing re-prices it, though, and nothing
+alerts the owner. The fix: after a set time unmined, re-sign the no-op at the same nonce with a higher fee (as the
+payouts' **Speed up** does), within the chain's fee ceiling, record it before it's sent, and alert the owner if it still
+isn't mined.

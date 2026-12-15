@@ -529,9 +529,14 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       await budgets.confirmTrades();
       assert.equal(chain.sent.length, sentAtDeadline + 1);
       isNoOp(chain.sent.at(-1).raw, 'no copy buy sent again past its deadline: a no-op in its place');
-      // Once the no-op has landed, the buy can't: failed, and its position read back.
+      // Once the no-op has landed, the buy can't: failed, and its position read back (a read that fails doesn't stop
+      // the pass: the position is read again later).
       chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
-      await budgets.confirmTrades();
+      const { rows: [heldPos] } = await db.query(`SELECT id FROM dex_budget_positions ORDER BY id LIMIT 1`);
+      assert.ok(heldPos, 'a position to read back');
+      await db.query(`UPDATE dex_budget_trades SET position_id = $2 WHERE id = $1`, [old.id, heldPos.id]);
+      budgets._setProvider(name => { const q = Object.create(chain.provider(name)); q.call = async () => { throw new Error('the position couldn\'t be read'); }; return q; });
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(() => chain.provider()); await db.query(`UPDATE dex_budget_trades SET position_id = $2 WHERE id = $1`, [old.id, old.position_id]); }
       assert.equal((await row()).state, 'failed');
       assert.match((await row()).error, /a no-op used its place/);
     }
@@ -782,6 +787,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       const r = await budgets.fireCopy(await signal('0x' + 'ea'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
       assert.equal(chain.sent.length, sentNow + 1, `sent the usual way: ${JSON.stringify(r)}`);
       assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), 61, 'after the private trade still out there');
+      await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+      await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
+      // One recorded to be sent the usual way but never broadcast (its sender stopped): its nonce is left to the next
+      // trade, which the node counts as free, rather than held as a gap.
+      const free = Number(await chain.provider('base').getTransactionCount(executor, 'pending'));
+      await db.query(
+        `INSERT INTO dex_budget_trades (budget_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, state, sent_via, nonce, raw_tx, error)
+         SELECT budget_id, chain, side, token, route, amount_in, min_out, reason, '0x' || repeat('5b', 32), 'sent', 'public', $2, raw_tx, 'test: out of the way' FROM dex_budget_trades WHERE id = $1`, [old.id, free]);
+      const r2 = await budgets.fireCopy(await signal('0x' + 'eb'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.equal(chain.sent.length, sentNow + 2, `sent: ${JSON.stringify(r2)}`);
+      assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), free, 'at the nonce the node counts as free');
       await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
       await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
     }
