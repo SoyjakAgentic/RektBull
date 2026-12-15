@@ -361,6 +361,31 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
     await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
+    // The usual way can't be reached after the relays refused it: a relay or the node may have it. Kept as sent and due
+    // a retry (confirmTrades sends it again while it's under 30 minutes old), not failed.
+    {
+      pending++; relayAsked = 0;
+      privateSend._setTransport(refuses);
+      chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+      let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'e6'.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      const t6 = (await db.query(`SELECT state, public_at, public_retry FROM meme_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+      assert.ok(t6.state === 'sent' && t6.public_at && t6.public_retry, `kept, due a retry: ${JSON.stringify(t6)}`);
+      await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way: the next is the same buy)
+    }
+    // Refused the usual way while a no-op is out at its nonce (confirmTrades put one there meanwhile): not failed, so its
+    // nonce isn't handed to a later trade while that no-op may still land.
+    {
+      pending++; relayAsked = 0;
+      privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE meme_budget_trades SET noop_tx = '0x' || repeat('cf', 32) WHERE id = (SELECT max(id) FROM meme_budget_trades)`); return { error: { message: 'refused' } }; });
+      const rpc4 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
+      chain.broadcastError = rpc4.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
+      rpc4.destroy();
+      let r; try { r = await budgets.fireCopy(await budgets.onFollowedBuy('bsc', FOLLOWED, FOUR, '0x' + 'e7'.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.equal((await last()).state, 'sent', 'not failed while a no-op at its nonce is out');
+      await db.query(`DELETE FROM meme_budget_trades WHERE id = (SELECT max(id) FROM meme_budget_trades)`); // (out of the way)
+    }
     // confirmTrades sends a privately sent trade the usual way after the grace period: an RPC that can't be reached
     // keeps it sent (the relay may have landed it), to be tried again; the node's refusal fails it; 30 minutes unseen too.
     const { rows: [old] } = await db.query(`SELECT * FROM meme_budget_trades WHERE raw_tx IS NOT NULL ORDER BY id DESC LIMIT 1`);
@@ -523,10 +548,20 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
     await budgets.confirmTrades();
     assert.match((await row()).error, /a no-op used its place/);
-    // After 2 hours with nothing landed, failed as it is.
+    // After 2 hours with nothing landed: a no-op that was signed could still land, so while the account's mined count
+    // isn't past the trade's nonce, it stays sent (its nonce held); once it is, failed as it is.
     await db.query(`UPDATE meme_budget_trades SET state = 'sent', error = NULL, noop_tx = '0x' || repeat('cd', 32), created_at = now() - interval '121 minutes' WHERE id = $1`, [old.id]);
-    sentBefore = chain.sent.length;
-    await budgets.confirmTrades();
+    {
+      const base2 = name => { const p = plainProvider(name), q = Object.create(p); q.getTransactionCount = async () => pending; return q; };
+      const mined = n => budgets._setProvider(name => { const q = Object.create(base2(name)); q.getTransactionCount = async () => n; return q; });
+      const at = Number(ethers.Transaction.from(old.raw_tx).nonce);
+      mined(at);
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+      assert.equal((await row()).state, 'sent', 'its no-op could still land: kept, its nonce held');
+      mined(at + 1);
+      sentBefore = chain.sent.length;
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+    }
     assert.equal(chain.sent.length, sentBefore, 'nothing sent after 2 hours');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
     // A no-op is only ever signed by the account that signed the trade: with another executor now, none, failed as it is.
@@ -541,6 +576,13 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     await budgets.confirmTrades();
     assert.equal(chain.sent.length, sentBefore, 'no no-op from another account');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    // Nor is one held by the stop or its deadline left sent: with no no-op possible, failed.
+    await db.query(`UPDATE meme_budget_trades SET state = 'sent', error = NULL, side = 'buy', not_after = now() - interval '1 minute', public_at = NULL, public_retry = false, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id]);
+    sentBefore = chain.sent.length;
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore, 'neither the buy nor a no-op');
+    assert.match((await row()).error, /no no-op can be signed in its place/);
+    await db.query(`UPDATE meme_budget_trades SET side = $2, not_after = NULL, public_at = now() WHERE id = $1`, [old.id, old.side]);
     old.raw_tx = raw0;
     await db.query(`UPDATE meme_budget_trades SET raw_tx = $2, noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id, raw0]);
     // The executor's key can't sign for now (KMS down): not final. Kept as sent, its nonce not left a gap, and the

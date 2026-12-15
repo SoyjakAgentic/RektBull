@@ -421,6 +421,31 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(ethers.Transaction.from(chain.sent[before].raw).nonce, 6);
   const [refused] = (await fillsOf()).filter(f => f.state === 'sent' && f.order_id === low.order_id);
   assert.ok(refused.public_at && refused.relays === null);
+  {
+    const newest = async () => (await db.query(`SELECT id, state, error, public_at, public_retry FROM meme_order_fills WHERE order_id = $1 ORDER BY id DESC LIMIT 1`, [low.order_id])).rows[0];
+    await db.query(`DELETE FROM meme_order_fills WHERE raw_tx = $1`, [refused.raw_tx]); // (out of the way: the next is the same fill)
+    // RektBull's emergency stop comes on while the privacy RPCs are asked: read again after them, so the fill isn't sent
+    // the usual way; every relay refused it, so it's failed.
+    const stops = require('../src/admin/stops'), admin = { wallet: 'admin', reason: 'test' };
+    relayAnswer = async () => { await stops.set('auto_trading', true, admin); return { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'rejected' } }; };
+    await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);
+    let sentNow = chain.sent.length;
+    try { await orders.tick(); } finally { await stops.set('auto_trading', false, admin); }
+    assert.equal(chain.sent.length, sentNow, 'not sent the usual way once the stop came on');
+    let f = await newest();
+    assert.equal(f.state, 'failed');
+    assert.match(f.error || '', /every privacy RPC refused it, and RektBull's emergency stop is on/);
+    await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
+    // The usual way can't be reached after the relays refused it: a relay or the node may have it. Kept as sent and due
+    // a retry (confirmFills sends it again while it's under 30 minutes old), not failed.
+    relayAnswer = () => ({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'rejected' } });
+    chain.onBroadcast = () => { throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); };
+    await db.query(`UPDATE meme_orders SET next_attempt_at = now() WHERE id = $1`, [low.order_id]);
+    try { await orders.tick(); } finally { chain.onBroadcast = null; }
+    f = await newest();
+    assert.ok(f.state === 'sent' && f.public_at && f.public_retry, `kept, due a retry: ${JSON.stringify(f)}`);
+    await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [f.id]);
+  }
   assert.ok([...require('../src/providers/usage')._counts.keys()].some(k => k.startsWith('private-send:rpc.48.club|')), 'every relay call counted');
 
   // 10. A trailing stop on Base (exitRules.trail): it starts 20% under the value now and follows it up, raised only by

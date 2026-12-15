@@ -74,6 +74,11 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    confirmation pass has already sent it or put a no-op at its nonce. If a
    relay didn't answer plainly, it may hold the buy: the buy stays tracked,
    and the confirmation pass puts a no-op at its nonce after the grace period.
+   An order fill is held the same way under the stop, which holds every
+   fill: failed if every relay plainly refused it, kept otherwise. If the
+   usual way can't be reached here, the trade or fill stays tracked and due
+   a retry (`public_retry`), as in the confirmation pass. A trade the usual
+   way refuses is never failed while a no-op is out at its nonce.
 4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds),** the same
    signed transaction is sent the usual way as well. It has the same hash and
    nonce, so it still lands once at most. The trade service runs every 15
@@ -113,7 +118,9 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    refuses (a first send or a retry) gets the same no-op rather than being
    failed at once: a relay may still hold it, and the executor's later
    trades may already be signed above its nonce. Once there's a no-op, it's
-   sent again at each pass until it or the trade lands, for up to 2 hours. A relay may still hold the
+   sent again at each pass until it or the trade lands, for up to 2 hours,
+   and after that until the account's mined count is past its nonce: a
+   signed no-op can still land, so its nonce stays held. A relay may still hold the
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
    no-op lands, the buy is failed and its position read back. A budget trade
@@ -121,7 +128,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    than being failed with its nonce unused (a gap the executor's later trades
    would wait behind), until 2 hours have passed. The no-op is only ever
    signed by the account that signed the trade: with another executor now,
-   there's none, and the trade is failed as before. One that can't be signed
+   there's none, and the trade is failed as before (a buy held by the stop or
+   its deadline too, rather than left sent). One that can't be signed
    this time (KMS or the signature log didn't answer) keeps the trade, and the
    decision (`noop_due`): it's signed and sent at the next pass, within the
    same 2 hours. A budget executor's nonce counts only

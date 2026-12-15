@@ -1201,13 +1201,28 @@ async function attempt(row, cfg, exec) {
       await db.query(`UPDATE meme_order_fills SET relays = $2 WHERE tx_hash = $1`, [hash, sent.accepted]);
       return;
     }
-    // Every privacy RPC refused it: the usual way at once, since an exit must never wait on a relay.
-    await db.query(`UPDATE meme_order_fills SET public_at = now() WHERE tx_hash = $1`, [hash]);
+    // Every privacy RPC refused it: the usual way at once, since an exit must never wait on a relay. Unless RektBull's
+    // emergency stop, which holds every fill, came on while the relays were asked (read again now): then not sent the
+    // usual way. Plainly refused by every relay, it's failed (its nonce is free again: nothing was signed after it, one
+    // sender at a time); a relay that didn't answer plainly may hold it, so it's kept as sent, and confirmFills settles it.
+    if (await require('../admin/stops').isStopped('auto_trading')) {
+      if (!sent.unsure) await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL`, [hash, 'not sent: every privacy RPC refused it, and RektBull\'s emergency stop is on']);
+      return;
+    }
+    // Marked due a retry until the outcome is recorded, as confirmFills does, so one cut short is sent again.
+    await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = true WHERE tx_hash = $1`, [hash]);
   }
+  const done = () => (relays.length ? db.query(`UPDATE meme_order_fills SET public_retry = false WHERE tx_hash = $1`, [hash]) : null);
   try {
     await p.broadcastTransaction(raw);
+    await done();
   } catch (err) {
-    await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${err.shortMessage || err.message}`.slice(0, 500)]);
+    const m = err.shortMessage || err.message || String(err);
+    // Sent privately first, and the RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry
+    // still set), and sent the usual way again by confirmFills while it's under 30 minutes old.
+    if (relays.length && privateSend.unreachable(err)) return logger.warn('meme orders: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) });
+    await done();
+    await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${m}`.slice(0, 500)]);
   }
 }
 

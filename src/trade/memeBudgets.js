@@ -339,16 +339,23 @@ async function send(chain, contract, exec, data, record) {
       if (positionId) await syncPosition(positionId).catch(err => logger.warn('meme budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
       return null;
     }
-    await db.query('UPDATE meme_budget_trades SET public_at = now() WHERE tx_hash = $1', [hash]);
+    // Marked due a retry until the outcome is recorded, as confirmTrades does, so one cut short is sent again.
+    await db.query('UPDATE meme_budget_trades SET public_at = now(), public_retry = true WHERE tx_hash = $1', [hash]);
   }
-  try { await p.broadcastTransaction(raw); } catch (err) {
+  const done = () => (relays.length ? db.query('UPDATE meme_budget_trades SET public_retry = false WHERE tx_hash = $1', [hash]) : null);
+  try { await p.broadcastTransaction(raw); await done(); } catch (err) {
     const m = err.shortMessage || err.message || String(err);
     // Not failed when it's already out: the node has it, or its nonce is used (most likely by this very transaction).
     // It stays sent, so the confirmation worker follows it and nextNonce keeps its nonce. Any other error (even after
     // a relay that didn't answer plainly) fails it as before: keeping it would hold its nonce, and every later trade
     // and exit behind it, for up to 30 minutes on a transaction nothing may hold.
-    if (alreadyOut(err)) { logger.warn('meme budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
-    await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1`, [hash, `not sent: ${m}`.slice(0, 500)]);
+    // Sent privately first, and the RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry
+    // still set), and sent the usual way again by confirmTrades while it's under 30 minutes old.
+    // Never failed while a no-op is out at its nonce (confirmTrades may have put one there meanwhile): it may still land.
+    if (alreadyOut(err)) { await done(); logger.warn('meme budgets: the public send erred, kept as sent', { tx: hash, error: m.slice(0, 200) }); return hash; }
+    if (relays.length && privateSend.unreachable(err)) { logger.warn('meme budgets: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) }); return hash; }
+    await done();
+    await db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND noop_tx IS NULL`, [hash, `not sent: ${m}`.slice(0, 500)]);
   }
   return hash;
 }
@@ -766,9 +773,20 @@ async function confirmTrades() {
       const due = t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
       if (t.sent_via === 'private' && t.raw_tx && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
-        // trade lands (above), for 2 hours.
-        if (age < NOOP_GIVE_UP_MS) { if (await noOp(t) === false) await failed('it wasn\'t seen onchain within 30 minutes'); } else await failed('it wasn\'t seen onchain within 30 minutes');
-      } else if (due && !(await maySend(t))) await noOp(t);
+        // trade lands (above), for 2 hours. After that, one that was never signed is failed; one that was signed could
+        // still land, so its nonce stays held (and the no-op sent again) until the account's mined count is past it.
+        if (age < NOOP_GIVE_UP_MS) { if (await noOp(t) === false) await failed('it wasn\'t seen onchain within 30 minutes'); }
+        else if (!t.noop_tx) await failed('it wasn\'t seen onchain within 30 minutes');
+        else {
+          const used = await provider(t.chain).getTransactionCount(privateSend.signerOf(t.raw_tx), 'latest')
+            .then(n => Number(n) > Number(t.nonce), err => (privateSend.unreachable(err) ? undefined : Promise.reject(err)));
+          if (used === undefined) { down.add(t.chain); continue; }
+          if (used) await failed('it wasn\'t seen onchain within 30 minutes'); else await noOp(t);
+        }
+      } else if (due && !(await maySend(t))) {
+        // Held (the stop, its deadline): a no-op in its place; if there can never be one (another executor signed it), failed.
+        if (await noOp(t) === false) await failed('it wasn\'t sent the usual way (RektBull\'s emergency stop, or its deadline), and no no-op can be signed in its place');
+      }
       else if (due) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent
         // isn't. public_retry stays set until the attempt's outcome is recorded, so one cut short (the worker stopped
