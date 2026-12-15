@@ -952,10 +952,14 @@ async function confirmFills() {
       await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = $1`, [f.id, String(error).slice(0, 500)]);
       await db.query(`UPDATE meme_orders SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1`, [f.order_id, String(error).slice(0, 500), RETRY_MS.failed / 1000]);
     };
-    const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(() => null);
+    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen.
+    const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
+    if (receipt === undefined) continue;
     if (!receipt) {
       const age = Date.now() - new Date(f.created_at).getTime();
-      if (f.sent_via === 'private' && !f.public_at && f.raw_tx && age > privateSend.graceMs()) await sendPublicly(f, failed, age);
+      // Sent the usual way once after the grace period, and again only after an attempt that couldn't reach the RPC,
+      // while it's under 30 minutes old. public_at is never cleared.
+      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS))) await sendPublicly(f, failed, age);
       else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
     }
@@ -992,7 +996,7 @@ async function confirmFills() {
  * that chain, whose nonces come after it: they're marked failed too, and every one is filled again at the next pass.
  */
 async function sendPublicly(f, failed, age) {
-  await db.query(`UPDATE meme_order_fills SET public_at = now() WHERE id = $1`, [f.id]);
+  await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = false WHERE id = $1`, [f.id]);
   try {
     await provider(f.chain).broadcastTransaction(f.raw_tx);
     logger.warn('meme orders: a private fill hadn\'t landed; sent the usual way too', { order: f.order_id, tx: f.tx_hash, relays: f.relays });
@@ -1003,7 +1007,7 @@ async function sendPublicly(f, failed, age) {
     // after it. Kept as sent, and sent the usual way again at the next pass while it's under 30 minutes old; after that,
     // the 30-minute check settles it as before.
     if (privateSend.unreachable(err)) {
-      if (age < NOT_SEEN_MS) await db.query(`UPDATE meme_order_fills SET public_at = NULL WHERE id = $1 AND state = 'sent'`, [f.id]);
+      if (age < NOT_SEEN_MS) await db.query(`UPDATE meme_order_fills SET public_retry = true WHERE id = $1 AND state = 'sent'`, [f.id]);
       return logger.warn('meme orders: the usual way couldn\'t be reached for a private fill; trying again', { order: f.order_id, tx: f.tx_hash, error: m });
     }
     await failed(`it didn't land privately and the usual way refused it: ${m}`);

@@ -80,9 +80,15 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    If the chain's RPC can't be reached at all (no reply, a timeout, a server
    error), that isn't a refusal: it says nothing about the transaction, which
    the relay may have landed. It stays sent, and is sent the usual way again
-   at the next pass, until its receipt, the node's own reply or the 30-minute
-   limit settles it (`unreachable` in `src/trade/privateSend.js`; the same
-   for Meme Budgets' and DEX Budgets' trades).
+   at the next pass (`public_retry`) while it's under 30 minutes old, until
+   its receipt, the node's own reply or the 30-minute limit settles it
+   (`unreachable` in `src/trade/privateSend.js`; the same for Meme Budgets'
+   and DEX Budgets' trades). Past 30 minutes it's never sent again. A
+   receipt that can't be read (the RPC unreachable) settles nothing that
+   pass: not landed, not unseen. `public_at` is set at the first attempt the
+   usual way and never cleared, so it always means the transaction may be
+   out there: a copy's sender that finds every relay refused it past its
+   deadline marks it not sent only while `public_at` is empty.
 
 **Solana:**
 1. **Tip.** The fill gets one more instruction: a SOL transfer from the

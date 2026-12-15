@@ -697,20 +697,25 @@ async function confirmTrades() {
   const { rows } = await db.query(`SELECT t.*, b.contract, b.owner FROM meme_budget_trades t JOIN meme_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
   for (const t of rows) {
     const failed = error => db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, String(error).slice(0, 500)]);
-    const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(() => null);
+    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen.
+    const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
+    if (receipt === undefined) continue;
     if (!receipt) {
       const age = Date.now() - new Date(t.created_at).getTime();
-      if (t.sent_via === 'private' && !t.public_at && t.raw_tx && age > privateSend.graceMs()) {
-        // Claimed only while still sent and not yet broadcast: a buy its sender has just marked not sent isn't.
-        if (!(await db.query(`UPDATE meme_budget_trades SET public_at = now() WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [t.id])).rowCount) continue;
+      // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
+      // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
+      // have been sent the usual way, which its sender reads before marking a buy not sent.
+      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS))) {
+        // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
+        if (!(await db.query(`UPDATE meme_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {
           const m = err.shortMessage || err.message || String(err);
           if (alreadyOut(err)) return;
           // The RPC couldn't be reached: that says nothing about the trade (the relay may have landed it). Kept as sent,
           // and sent the usual way again at the next pass while it's under 30 minutes old; after that, the 30-minute check
-          // settles it as before (always after one attempt to send it the usual way, however late the pass).
+          // settles it as before.
           if (privateSend.unreachable(err)) {
-            if (age < NOT_SEEN_MS) await db.query(`UPDATE meme_budget_trades SET public_at = NULL WHERE id = $1 AND state = 'sent'`, [t.id]);
+            if (age < NOT_SEEN_MS) await db.query(`UPDATE meme_budget_trades SET public_retry = true WHERE id = $1 AND state = 'sent'`, [t.id]);
             return logger.warn('budgets: the usual way couldn\'t be reached for a privately sent trade; trying again', { tx: t.tx_hash, error: m });
           }
           await failed(`it didn't land privately and the usual way refused it: ${m}`);

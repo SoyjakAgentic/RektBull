@@ -392,21 +392,37 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     const { rows: [old] } = await db.query(`SELECT * FROM dex_budget_trades WHERE raw_tx IS NOT NULL ORDER BY id DESC LIMIT 1`);
     const unseen = '0x' + 'ab'.repeat(32);
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
-    const row = async () => (await db.query(`SELECT state, public_at, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+    const row = async () => (await db.query(`SELECT state, public_at, public_retry, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
     chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
-    assert.deepEqual([(await row()).state, (await row()).public_at], ['sent', null], 'kept, to be sent the usual way again');
+    let tr = await row();
+    assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
+    // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
+    assert.equal((await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [old.id])).rowCount, 0);
     const rpc2 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
     chain.broadcastError = rpc2.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
     rpc2.destroy();
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
     assert.equal((await row()).state, 'failed', 'the node refused it');
     assert.match((await row()).error, /the usual way refused it: insufficient funds/);
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', public_at = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
+    // Due a retry but past 30 minutes: not sent again (it may be out there); the 30-minute check settles it.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_at = now(), public_retry = true, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
     const sentBefore = chain.sent.length;
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore, 'no retry past 30 minutes');
+    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
+    // A receipt that can't be read decides nothing: kept as sent, even past 30 minutes.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_retry = false WHERE id = $1`, [old.id]);
+    const base = () => chain.provider();
+    budgets._setProvider(name => { const q = Object.create(base(name)); q.getTransactionReceipt = async () => { throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); }; return q; });
+    try { await budgets.confirmTrades(); } finally { budgets._setProvider(base); }
+    assert.equal((await row()).state, 'sent', 'an unreadable receipt isn\'t "not seen"');
+    // Never sent the usual way, and the pass is late: one attempt first, however late.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', public_at = NULL, public_retry = false, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
     try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
-    assert.ok((await row()).state === 'sent' && (await row()).public_at, 'however late the pass, one attempt the usual way first');
+    tr = await row();
+    assert.ok(tr.state === 'sent' && tr.public_at && !tr.public_retry, 'however late the pass, one attempt the usual way first, and no retry after it');
     await budgets.confirmTrades();
     assert.equal(chain.sent.length, sentBefore, 'not sent again past 30 minutes');
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/, 'an outage doesn\'t hold it past 30 minutes');

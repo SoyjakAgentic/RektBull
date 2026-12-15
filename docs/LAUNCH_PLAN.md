@@ -405,7 +405,9 @@ with it together (DEPLOY.md, "Hosting"). Don't only send Cloud Run's traffic
 back to an older revision: the bucket would keep the newer build's pages, whose
 scripts and guard pins (a changed `SIWE_DOMAIN`, a fee wallet) may not match the
 older API. Migrations only ever add (CLAUDE.md), so the older build still works
-against the newer database.
+against the newer database. The last good commit is always one with this
+hosting (the first deployment is this build, CLAUDE.md "Pre-launch"), so a
+rollback never crosses back to an API that served its own pages.
 
 ## 6. After launch: extension, Snap and the MCP Registry
 

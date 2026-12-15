@@ -324,7 +324,7 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(relayed[0].raw, relayed[1].raw, 'the same signed transaction to each: only one can land');
   const nonces = [relayed[0], relayed[2]].map(r => ethers.Transaction.from(r.raw).nonce);
   assert.deepEqual(nonces, [5, 6], 'the second fill\'s nonce comes after the first, which the chain\'s RPC can\'t see');
-  const fillsOf = async () => (await db.query(`SELECT f.order_id, f.state, f.sent_via, f.relays, f.nonce, f.public_at, f.raw_tx, f.error FROM meme_order_fills f WHERE f.order_id = ANY($1::bigint[]) ORDER BY f.state DESC, f.nonce, f.id`, [buys])).rows;
+  const fillsOf = async () => (await db.query(`SELECT f.order_id, f.state, f.sent_via, f.relays, f.nonce, f.public_at, f.public_retry, f.raw_tx, f.error FROM meme_order_fills f WHERE f.order_id = ANY($1::bigint[]) ORDER BY f.state DESC, f.nonce, f.id`, [buys])).rows;
   let pf = await fillsOf();
   assert.deepEqual(pf.map(f => [f.state, f.sent_via, f.relays, Number(f.nonce)]), [['sent', 'private', ['48 Club', 'BlockRazor'], 5], ['sent', 'private', ['48 Club', 'BlockRazor'], 6]]);
   await orders.tick();
@@ -343,7 +343,7 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
   await orders.tick();
   pf = await fillsOf();
-  assert.deepEqual(pf.map(f => [f.state, !!f.public_at]), [['sent', false], ['sent', true]], 'an RPC that can\'t be reached fails nothing');
+  assert.deepEqual(pf.map(f => [f.state, !!f.public_at, f.public_retry]), [['sent', true, true], ['sent', true, false]], 'an RPC that can\'t be reached fails nothing; the earlier one stays marked as maybe sent, due a retry');
   // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
   chain.onBroadcast = raw => { if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);
