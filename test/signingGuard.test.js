@@ -168,6 +168,10 @@ test('0x: the AllowanceHolder call must pay the user through the Settler it lend
   await send(g, tx(AH, swap()), registry({ now: addr('78'), before: settler })); // a quote made just before 0x moved on
   await refused(send(g, tx(AH, swap()), registry({ now: addr('78'), before: addr('79') })), /registry doesn't name/);
   await refused(send(g, tx(AH, swap()), async () => { throw new Error('offline'); }), /couldn't confirm/);
+  // A read the wallet never answers is a registry that couldn't be read: refused within the deadline, not left waiting.
+  const quick = createGuard({ pins: PINS, ethers, location, readDeadlineMs: 20 });
+  await refused(send(quick, tx(AH, swap()), () => new Promise(() => {})), /couldn't confirm/);
+  await send(quick, tx(AH, swap()), (to, data) => { const r = registry(); return data.startsWith(REG.getFunction('prev').selector) ? new Promise(() => {}) : r(to, data); });
   await refused(g.evm('eth_sendTransaction', [tx(AH, swap())], { address: USER, chainId: 8453 }), /couldn't confirm/);
   await refused(send(g, tx(AH, swap({ recipient: EVIL }))), /pays 0x6666/);
   await refused(send(g, tx(AH, swap({ target: EVIL }))), /another/);

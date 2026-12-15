@@ -172,7 +172,7 @@
     return x2 === 0n || powmod(x2, (P25519 - 1n) / 2n) === 1n;
   }
 
-  function createGuard({ pins, location, ethers: given = null, loadEthers = null }) {
+  function createGuard({ pins, location, ethers: given = null, loadEthers = null, readDeadlineMs = 10000 }) {
     const registered = { agents: new Set(), wallets: new Set(), deposits: new Set() };
     let E = given;
     async function eth() {
@@ -529,11 +529,17 @@
       const z = pins.zeroex || {};
       if (!z.registry || typeof ctx.call !== 'function') no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');
       // The registry's own signatures: ownerOf(uint256) (ERC-721), prev(Feature), Feature being a uint128.
+      // Each read has a deadline: one the wallet never answers is a registry that couldn't be read (refused), never a
+      // page left waiting, so a run stopped there after the trade's own step still reports the trade.
       const read = async sig => {
+        let timer;
         try {
-          const out = await ctx.call(z.registry, E.concat([E.id(sig).slice(0, 10), E.zeroPadValue(E.toBeHex(z.feature), 32)]));
+          const out = await Promise.race([
+            ctx.call(z.registry, E.concat([E.id(sig).slice(0, 10), E.zeroPadValue(E.toBeHex(z.feature), 32)])),
+            new Promise(res => { timer = setTimeout(() => res(null), readDeadlineMs); }),
+          ]);
           return out && out.length >= 66 ? lower(E.getAddress('0x' + out.slice(-40))) : null;
-        } catch { return null; }
+        } catch { return null; } finally { clearTimeout(timer); }
       };
       const named = new Set((await Promise.all([read('ownerOf(uint256)'), read('prev(uint128)')])).filter(Boolean));
       if (!named.size) no('it couldn\'t confirm, through your wallet\'s network, that the 0x swap goes to 0x\'s own Settler');

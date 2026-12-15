@@ -68,6 +68,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
         // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
         if (method === 'eth_call' && window.__moveOnCall) { window.__moveOnCall = false; chainId = '0xa4b1'; } // the user switches network mid-check
+        if (method === 'eth_call' && window.__hangAt && window.__n >= window.__hangAt) return new Promise(() => {}); // a read the wallet never answers
         if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler || (window.__flipAt && window.__n >= window.__flipAt) ? '77'.repeat(20) : '5e'.repeat(19) + '01');
         if (method === 'eth_sendTransaction') { window.__n = (window.__n || 0) + 1; return window.__sent(params[0]); }
         if (method === 'eth_getTransactionReceipt') return { status: window.__failHash === params[0] ? '0x0' : '0x1' };
@@ -253,12 +254,23 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(sent.length, 14, 'the approval, the trade and the next approval; nothing after the failed one');
     assert.equal(submitted.tx_hash, '0x' + String(13).padStart(64, '0'));
     await page.evaluate(() => { window.__failHash = null; });
+    // A registry read the wallet never answers, after the trade's own step, stops the run at its deadline: the trade is
+    // still submitted, never left waiting with the page.
+    await page.evaluate(() => { window.__hangAt = window.__n + 3; });
+    await page.fill('#amount', '23');
+    await page.locator('#plan', { hasText: 'Buy $23.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent: .*couldn't confirm/ }).waitFor({ timeout: 30000 });
+    assert.equal(sent.length, 17, 'the approval, the trade and the next approval; not the swap left unchecked');
+    assert.equal(submitted.tx_hash, '0x' + String(16).padStart(64, '0'), 'the trade is submitted');
+    assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
+    await page.evaluate(() => { window.__hangAt = 0; });
     await page.unroute('**/v1/trading/trades');
     await page.unroute('**/v1/trading/proposals/*/submitted');
     await page.unroute('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de');
     console.log('✔ a step after the trade\'s own that stops doesn\'t drop the trade: it\'s submitted, and the page says what wasn\'t sent');
 
-    sent.splice(2, 12); // the rest of this test counts from the first trade
+    sent.splice(2, 15); // the rest of this test counts from the first trade
 
     await page.fill('#l-day', '25000');
     assert.equal(await page.isVisible('#confirm-wrap'), true, 'above the defaults asks for confirmation');

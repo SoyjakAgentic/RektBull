@@ -67,7 +67,7 @@ serves it.
 
 | Kind | Contract | Checked |
 |------|----------|---------|
-| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`), never the API; the Settler's `execute` pays the user and asks for more than nothing |
+| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`, each read within 10 seconds or refused), never the API; the Settler's `execute` pays the user and asks for more than nothing |
 | `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
 | `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
