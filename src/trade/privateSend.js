@@ -150,11 +150,25 @@ function unreachable(err) {
  * exits) aren't held behind it. It moves nothing. Signed (and its signature logged) here; the caller records it, then
  * broadcasts it. Returns { raw, hash }.
  */
+/**
+ * Whether a recorded trade's signed transaction is the account's own (an executor counts only its own trades' nonces:
+ * one a previous executor signed, still followed after a change of key, holds that account's nonce, not this one's).
+ * A trade whose transaction is missing or can't be read counts as its own: the safe side is a nonce skipped, not reused.
+ */
+function signedBy(rawTx, address) {
+  if (!rawTx) return true;
+  try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase() === String(address).toLowerCase(); } catch { return true; }
+}
+
 async function noOpFor(rawTx, exec, p, label) {
   const { ethers } = require('ethers');
-  const orig = ethers.Transaction.from(rawTx);
+  // Either of these is final (err.noNoOp): there can never be a no-op for this trade. Anything after (the fee read is
+  // caught; the signature log, the signer) may work at the next try.
+  const never = m => Object.assign(new Error(m), { noNoOp: true });
+  let orig;
+  try { orig = ethers.Transaction.from(rawTx); } catch (err) { throw never(`the trade's signed transaction can't be read: ${err.message}`); }
   // Only the account that signed the trade can use its nonce: never another (a changed executor) in its place.
-  if (orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw new Error(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
+  if (!orig.from || orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw never(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
   const fee = await p.getFeeData().catch(() => ({}));
   const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
   const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };
@@ -168,6 +182,6 @@ async function noOpFor(rawTx, exec, p, label) {
 }
 
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor,
+  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
 };

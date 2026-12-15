@@ -339,10 +339,12 @@ async function withSender(fn) {
 /** The next nonce: the chain's pending count, or past what either budget service has sent and not yet seen land. */
 async function nextNonce(chain, address, p) {
   const pending = Number(await p.getTransactionCount(address, 'pending'));
-  const { rows: [r] } = await db.query(
-    `SELECT max(n) AS n FROM (SELECT max(nonce) AS n FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
-       UNION ALL SELECT max(nonce) FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL) s`, [chain]);
-  return Math.max(pending, r.n === null ? 0 : Number(r.n) + 1);
+  // Only this account's own (privateSend.signedBy): a previous executor's still followed would put this one's next
+  // above a gap nothing fills.
+  const { rows } = await db.query(
+    `SELECT nonce, raw_tx FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+       UNION ALL SELECT nonce, raw_tx FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+  return Math.max(pending, ...rows.filter(r => privateSend.signedBy(r.raw_tx, address)).map(r => Number(r.nonce) + 1));
 }
 
 /**
@@ -704,8 +706,9 @@ async function exits(cfg) {
  * A privately sent trade that mustn't be sent again (a buy under the stop or past its deadline), or that wasn't seen in
  * 30 minutes, but that a relay may still hold: a no-op at its nonce (privateSend.noOpFor), signed once and recorded
  * before it's sent, then sent the usual way at each pass (the RPC may be down). Whichever of the two lands uses the
- * nonce, so the executor's later trades aren't held behind it. It moves nothing. False if there can't be one (the
- * trade was signed by another executor account).
+ * nonce, so the executor's later trades aren't held behind it. It moves nothing. False if there can never be one (the
+ * trade was signed by another executor account); null if it couldn't be signed this time (KMS or the signature log
+ * didn't answer), so the caller keeps the trade and tries again at the next pass.
  */
 async function noOp(t) {
   const p = provider(t.chain);
@@ -713,8 +716,10 @@ async function noOp(t) {
   if (!raw) {
     let n;
     try { n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}`); } catch (err) {
-      logger.warn('budgets: no no-op for a held trade', { tx: t.tx_hash, error: err.message });
-      return false;
+      if (err.noNoOp) { logger.warn('budgets: no no-op for a held trade', { tx: t.tx_hash, error: err.message }); return false; }
+      // KMS, the executor's address or the signature log didn't answer this time: tried again at the next pass.
+      logger.warn('budgets: a no-op for a held trade couldn\'t be signed; trying again', { tx: t.tx_hash, error: err.message });
+      return null;
     }
     if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
     raw = n.raw;
@@ -777,8 +782,10 @@ async function confirmTrades() {
       } else if (age > NOT_SEEN_MS) {
         // Not seen in 30 minutes. One sent privately may still be held by a relay, and the executor may have signed later
         // trades since, at later nonces: a no-op at its nonce (each pass) rather than a gap they'd wait behind, failed
-        // once that lands (above); after 2 hours, or if there can't be one, failed as it is.
-        if (!(t.sent_via === 'private' && t.raw_tx && age < NOOP_GIVE_UP_MS && await noOp(t))) await failed('it wasn\'t seen onchain within 30 minutes');
+        // once that lands (above); after 2 hours, or if there can never be one, failed as it is. One that couldn't be
+        // signed this time (KMS down) keeps the trade for the next pass: failing it would leave its nonce a gap.
+        const n = t.sent_via === 'private' && t.raw_tx && age < NOOP_GIVE_UP_MS ? await noOp(t) : false;
+        if (n === false) await failed('it wasn\'t seen onchain within 30 minutes');
       }
       continue;
     }

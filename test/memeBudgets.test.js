@@ -61,6 +61,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   const chain = standIn();
   budgets._setProvider(name => chain.provider({ bsc: 56, base: 8453 }[name]));
   let nonce = 0;
+  let signDown = false; // the executor's key can't sign (KMS down)
   let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
   let populateWaits = 0, signed = 0;
   // A deadline a few seconds off, and a wait that ends just past it: the checks before a slow step have time, and the
@@ -75,7 +76,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
         if (ms > 0) { populateWaits++; await new Promise(r => setTimeout(r, ms)); }
         return { to: c.to, data: c.data, value: 0n, chainId: { bsc: 56, base: 8453 }[name], nonce: c.nonce ?? nonce++, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 };
       },
-      signTransaction: t2 => (signed++, exec.signTransaction(t2)),
+      signTransaction: t2 => { if (signDown) throw new Error('KMS: deadline exceeded'); signed++; return exec.signTransaction(t2); },
     },
   }));
   chain.native.set(executor, E18);
@@ -446,6 +447,19 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
     old.raw_tx = raw0;
     await db.query(`UPDATE meme_budget_trades SET raw_tx = $2, noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id, raw0]);
+    // The executor's key can't sign for now (KMS down): not final. Kept as sent, its nonce not left a gap, and the
+    // no-op signed and sent at the next pass once it can.
+    await db.query(`UPDATE meme_budget_trades SET state = 'sent', error = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    sentBefore = chain.sent.length;
+    signDown = true;
+    try { await budgets.confirmTrades(); } finally { signDown = false; }
+    assert.equal(chain.sent.length, sentBefore, 'nothing signed while KMS is down');
+    tr = await row();
+    assert.ok(tr.state === 'sent' && !tr.noop_tx, 'kept for the next pass, not failed');
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore + 1);
+    isNoOp(chain.sent.at(-1).raw, 'the no-op once the key can sign');
+    await db.query(`UPDATE meme_budget_trades SET noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
     // A receipt that can't be read decides nothing: kept as sent, even past 30 minutes.
     await db.query(`UPDATE meme_budget_trades SET state = 'sent', error = NULL, public_retry = false WHERE id = $1`, [old.id]);
     const base = plainProvider;

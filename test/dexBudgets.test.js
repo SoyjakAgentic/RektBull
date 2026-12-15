@@ -127,6 +127,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
+  let signDown = false; // the executor's key can't sign (KMS down)
   let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
   let populateWaits = 0, signed = 0;
   // A deadline a few seconds off, and a wait that ends just past it: the checks before a slow step have time, and the
@@ -141,7 +142,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
         if (ms > 0) { populateWaits++; await new Promise(r => setTimeout(r, ms)); }
         return { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 };
       },
-      signTransaction: t2 => (signed++, exec.signTransaction(t2)),
+      signTransaction: t2 => { if (signDown) throw new Error('KMS: deadline exceeded'); signed++; return exec.signTransaction(t2); },
     },
   }));
   chain.native.set(executor, E18);
@@ -503,6 +504,30 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
     old.raw_tx = raw0;
     await db.query(`UPDATE dex_budget_trades SET raw_tx = $2, noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id, raw0]);
+    // The executor's key can't sign for now (KMS down): not final. Kept as sent, its nonce not left a gap, and the
+    // no-op signed and sent at the next pass once it can.
+    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
+    sentBefore = chain.sent.length;
+    signDown = true;
+    try { await budgets.confirmTrades(); } finally { signDown = false; }
+    assert.equal(chain.sent.length, sentBefore, 'nothing signed while KMS is down');
+    tr = await row();
+    assert.ok(tr.state === 'sent' && !tr.noop_tx, 'kept for the next pass, not failed');
+    await budgets.confirmTrades();
+    assert.equal(chain.sent.length, sentBefore + 1);
+    isNoOp(chain.sent.at(-1).raw, 'the no-op once the key can sign');
+    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
+    // A trade a previous executor signed (still followed after a change of key) holds that account's nonce, not this
+    // one's: never counted for this one's next trade, which would wait above a gap nothing fills. Its own still count.
+    {
+      const theirs = await ethers.Wallet.createRandom().signTransaction({ to: executor, value: 0n, nonce: 900, chainId: 8453, gasLimit: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, type: 2 });
+      const q = { getTransactionCount: async () => 5 };
+      await db.query(`UPDATE dex_budget_trades SET nonce = 900, raw_tx = $2 WHERE id = $1`, [old.id, theirs]);
+      assert.ok(await budgets.nextNonce(old.chain, executor, q) < 900, 'another account\'s nonce not counted');
+      await db.query(`UPDATE dex_budget_trades SET raw_tx = $2 WHERE id = $1`, [old.id, raw0]);
+      assert.equal(await budgets.nextNonce(old.chain, executor, q), 901, 'its own counted');
+      await db.query(`UPDATE dex_budget_trades SET nonce = $2 WHERE id = $1`, [old.id, old.nonce]);
+    }
     // A receipt that can't be read decides nothing: kept as sent, even past 30 minutes.
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_retry = false WHERE id = $1`, [old.id]);
     const base = () => chain.provider();
