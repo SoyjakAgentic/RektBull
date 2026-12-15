@@ -92,7 +92,13 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    again while it's on (a budget's sale is, like every exit). Nor is a copy
    buy sent again past its own deadline (`not_after`, the same one its sender
    keeps to), nor a fill that an earlier fill's refusal has just failed in the
-   same pass. `public_at` is set at the first attempt the
+   same pass. A budget buy held that way gets a no-op in its place: a 0-value
+   transfer from the executor to itself, at the buy's nonce, with a higher
+   fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
+   pass while the buy is under 30 minutes old. A relay may still hold the
+   buy, and only one of the two can land. Either way the nonce is used, so the
+   executor's later trades, exits included, aren't held behind it. Once the
+   no-op lands, the buy is failed and its position read back. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
    out there: a copy's sender that finds every relay refused it past its
    deadline marks it not sent only while `public_at` is empty.

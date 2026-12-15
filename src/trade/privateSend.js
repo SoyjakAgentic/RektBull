@@ -143,7 +143,29 @@ function unreachable(err) {
   return [err.shortMessage, err.message, err.cause?.message].some(m => typeof m === 'string' && UNREACHABLE.test(m));
 }
 
+/**
+ * A no-op in a signed trade's place: a 0-value transfer from the executor to itself, at the trade's nonce, with a fee
+ * at least 30% higher (and at least the chain's own now), so only one of the two can land. Used where the trade mustn't
+ * be sent again but a relay may still hold it: the nonce is used either way, so the executor's later transactions (its
+ * exits) aren't held behind it. It moves nothing. Signed (and its signature logged) here; the caller records it, then
+ * broadcasts it. Returns { raw, hash }.
+ */
+async function noOpFor(rawTx, exec, p, label) {
+  const { ethers } = require('ethers');
+  const orig = ethers.Transaction.from(rawTx);
+  const fee = await p.getFeeData().catch(() => ({}));
+  const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
+  const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };
+  if (orig.type === 2) {
+    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(orig.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(orig.maxFeePerGas, fee.maxFeePerGas) });
+    if (t.maxFeePerGas < t.maxPriorityFeePerGas) t.maxFeePerGas = t.maxPriorityFeePerGas;
+  } else Object.assign(t, { type: 0, gasPrice: up(orig.gasPrice, fee.gasPrice) });
+  await require('./signers').logSignature(exec.address, ethers.Transaction.from(t).unsignedHash, label);
+  const raw = await exec.signer.signTransaction(t);
+  return { raw, hash: ethers.keccak256(raw) };
+}
+
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable,
+  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
 };

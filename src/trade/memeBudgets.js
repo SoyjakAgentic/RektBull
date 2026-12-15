@@ -693,13 +693,33 @@ async function exits(cfg) {
 /* ── Confirming and reconciling ── */
 
 /** Sent buys and sales confirmed from their receipts (the contract's events); positions read back from the contract. */
+/**
+ * A buy that mustn't be sent again (the stop, its deadline) but that a relay may still hold: a no-op at its nonce
+ * (privateSend.noOpFor), signed once and recorded before it's sent, then sent the usual way at each pass while the buy
+ * is under 30 minutes old (the RPC may be down). Whichever of the two lands uses the nonce, so the executor's later
+ * trades aren't held behind it. It moves nothing.
+ */
+async function noOp(t) {
+  const p = provider(t.chain);
+  let raw = t.noop_raw;
+  if (!raw) {
+    const n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `meme_budget:noop:${t.id}`);
+    if (!(await db.query(`UPDATE meme_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return;
+    raw = n.raw;
+  }
+  await p.broadcastTransaction(raw).catch(err => {
+    if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held buy\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
+  });
+}
+
 async function confirmTrades() {
   // Up to 100 per chain, so a chain whose RPC can't be reached (its trades kept as sent) never holds up another's.
   const { rows } = await db.query(
     `SELECT * FROM (SELECT t.*, b.contract, b.owner, row_number() OVER (PARTITION BY t.chain ORDER BY t.id) AS chain_rank
        FROM meme_budget_trades t JOIN meme_budgets b ON b.id = t.budget_id WHERE t.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
   // A retry the usual way is a new send: no buy is sent again under RektBull's emergency stop, nor a copy past its own
-  // deadline (not_after, as its sender keeps to); sales, like every exit, are.
+  // deadline (not_after, as its sender keeps to); sales, like every exit, are. Such a buy gets a no-op at its nonce
+  // instead (noOp below), so it doesn't hold up the executor's later trades, exits included.
   const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
   const mayRetry = t => t.side !== 'buy' || !(stopped || (t.not_after && Date.now() > new Date(t.not_after).getTime()));
   const down = new Set();
@@ -711,11 +731,22 @@ async function confirmTrades() {
     const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
     if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
+      // The no-op sent at its nonce in its place has landed: it can't.
+      if (t.noop_tx) {
+        const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(err => (privateSend.unreachable(err) ? undefined : null));
+        if (nr === undefined) { down.add(t.chain); continue; }
+        if (nr) {
+          await failed('not sent again (RektBull\'s emergency stop, or the copy\'s deadline had passed): a no-op used its place');
+          if (t.position_id) await syncPosition(t.position_id);
+          continue;
+        }
+      }
       const age = Date.now() - new Date(t.created_at).getTime();
       // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
       // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
       // have been sent the usual way, which its sender reads before marking a buy not sent.
-      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && mayRetry(t)))) {
+      if (t.sent_via === 'private' && t.raw_tx && t.public_at && t.public_retry && age < NOT_SEEN_MS && (t.noop_tx || !mayRetry(t))) await noOp(t);
+      else if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && mayRetry(t)))) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
         if (!(await db.query(`UPDATE meme_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {

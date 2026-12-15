@@ -342,18 +342,31 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
     // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
     assert.equal((await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [old.id])).rowCount, 0);
-    // RektBull's emergency stop: a buy due a retry isn't sent again while it's on (a retry is a new send); a sale is, like every exit.
+    // RektBull's emergency stop: a buy due a retry isn't sent again while it's on (a retry is a new send); a sale is, like
+    // every exit. In the buy's place, a no-op at its nonce (a relay may still hold the buy), so later trades aren't held.
+    const isNoOp = (raw, msg) => {
+      const n = ethers.Transaction.from(raw), o = ethers.Transaction.from(old.raw_tx);
+      assert.ok(n.to.toLowerCase() === executor && n.value === 0n && n.data === '0x' && n.nonce === o.nonce && n.maxFeePerGas > o.maxFeePerGas && n.maxPriorityFeePerGas > o.maxPriorityFeePerGas, msg);
+    };
+    const noopOf = async () => (await db.query(`SELECT noop_tx, noop_raw FROM meme_budget_trades WHERE id = $1`, [old.id])).rows[0];
     const stops = require('../src/admin/stops'), admin = { wallet: '0x' + 'ad'.repeat(20), reason: 'test' };
     await stops.set('auto_trading', true, admin);
     try {
       await db.query(`UPDATE meme_budget_trades SET side = 'buy' WHERE id = $1`, [old.id]);
       const sentAtStop = chain.sent.length;
       await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtStop, 'no buy sent again under the stop');
-      assert.ok((await row()).public_retry, 'still due its retry once the stop is off');
-      await db.query(`UPDATE meme_budget_trades SET side = 'sell' WHERE id = $1`, [old.id]);
+      assert.equal(chain.sent.length, sentAtStop + 1, 'one transaction sent under the stop');
+      assert.notEqual(chain.sent[sentAtStop].raw, old.raw_tx, 'not the buy');
+      isNoOp(chain.sent[sentAtStop].raw, 'a no-op at the buy\'s nonce, with a higher fee');
+      const n1 = await noopOf();
+      assert.equal(n1.noop_tx, ethers.keccak256(chain.sent[sentAtStop].raw), 'recorded before it\'s sent');
       await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtStop + 1, 'a sale is sent again under the stop');
+      assert.equal(chain.sent.at(-1).raw, n1.noop_raw, 'the same no-op sent again at the next pass, never the buy');
+      await db.query(`UPDATE meme_budget_trades SET side = 'sell', noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
+      const sentAtSale = chain.sent.length;
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentAtSale + 1, 'a sale is sent again under the stop');
+      assert.equal(chain.sent.at(-1).raw, old.raw_tx, 'the sale itself');
       assert.equal((await row()).public_retry, false);
     } finally {
       await stops.set('auto_trading', false, admin);
@@ -364,10 +377,15 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     {
       const sentAtDeadline = chain.sent.length;
       await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtDeadline, 'no copy buy sent again past its deadline');
-      assert.ok((await row()).public_retry);
+      assert.equal(chain.sent.length, sentAtDeadline + 1);
+      isNoOp(chain.sent.at(-1).raw, 'no copy buy sent again past its deadline: a no-op in its place');
+      // Once the no-op has landed, the buy can't: failed, and its position read back.
+      chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
+      await budgets.confirmTrades();
+      assert.equal((await row()).state, 'failed');
+      assert.match((await row()).error, /a no-op used its place/);
     }
-    await db.query(`UPDATE meme_budget_trades SET side = $2, not_after = NULL WHERE id = $1`, [old.id, old.side]);
+    await db.query(`UPDATE meme_budget_trades SET state = 'sent', error = NULL, side = $2, not_after = NULL, noop_tx = NULL, noop_raw = NULL, public_retry = true WHERE id = $1`, [old.id, old.side]);
     // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
     // receipts can't be read, its others wait for the next pass.
     await db.query(
