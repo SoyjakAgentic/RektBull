@@ -18,6 +18,20 @@ const guardPins = require('../src/pages/guardPins');
 
 const text = f => f.body.toString('utf8');
 
+/** Every <script …>…</script…> in a page as [attributes, body], found by position rather than by a pattern (which an
+ *  unusual end tag could slip past): each "<script" opening is visited, and its body runs to the next "</script". */
+function scriptTags(html) {
+  const lower = html.toLowerCase();
+  const out = [];
+  for (let at = lower.indexOf('<script'); at !== -1; at = lower.indexOf('<script', at + 1)) {
+    const open = lower.indexOf('>', at);
+    const close = lower.indexOf('</script', open);
+    assert.ok(open !== -1 && close !== -1, 'every script tag is closed');
+    out.push([html.slice(at + 7, open), html.slice(open + 1, close)]);
+  }
+  return out;
+}
+
 test('the build: pages name only their build\'s scripts and stylesheet, run no inline script, and leave no placeholder', () => {
   const built = site.build({ e: env, id: 'abc1234' });
   assert.equal(built.prefix, '/b/abc1234');
@@ -27,11 +41,7 @@ test('the build: pages name only their build\'s scripts and stylesheet, run no i
     const html = text(f);
     assert.equal(f.cache, 'no-cache', name);
     assert.match(f.type, /^text\/html/, name);
-    // Every script tag is looked at: one this pattern doesn't match (an odd end tag, say) fails the count.
-    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
-    assert.equal(scripts.length, (html.match(/<script\b/gi) || []).length, `${name}: every script tag is checked`);
-    for (const m of scripts) {
-      const [, attrs, body] = m;
+    for (const [attrs, body] of scriptTags(html)) {
       if (/type="application\/ld\+json"/.test(attrs)) { JSON.parse(body); continue; }
       assert.equal(body.trim(), '', `${name}: no inline script`);
       const src = attrs.match(/src="([^"]+)"/)[1];
@@ -133,7 +143,7 @@ test('the server: everything it answers is sandboxed; its own pages run no scrip
   const agent = await fetch(`${base}/agents/wallet-checkup`);
   assert.match(agent.headers.get('content-security-policy'), /^sandbox;/);
   const html = await agent.text();
-  assert.ok(![...html.matchAll(/<script\b([^>]*)>/gi)].some(m => !/application\/ld\+json/.test(m[1])), 'no script');
+  assert.ok(scriptTags(html).every(([attrs]) => /application\/ld\+json/.test(attrs)), 'no script');
   assert.match(html, /<body class="static">/);
   const home = await (await fetch(`${base}/`)).text();
   const prefix = home.match(/href="(\/b\/[a-z0-9]+)\/site\.css"/)[1];
