@@ -943,30 +943,19 @@ async function triggers() {
 
 /** The fills sent earlier: confirmed from the router's Filled event, or failed. */
 async function confirmFills() {
-  // Up to 100 per chain, so a chain whose RPC can't be reached (its fills kept as sent) never holds up another's.
   const { rows } = await db.query(
-    `SELECT * FROM (SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount,
-            row_number() OVER (PARTITION BY o.chain ORDER BY f.id) AS chain_rank
-       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
-  // RektBull's emergency stop holds every fill, so no fill is sent the usual way again while it's on (a retry is a new send).
-  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
-  const down = new Set();
+    `SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount
+       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent' ORDER BY f.id LIMIT 100`);
   for (const f of rows) {
-    if (down.has(f.chain)) continue;
     const c = CHAINS[f.chain];
     const failed = async error => {
       await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = $1`, [f.id, String(error).slice(0, 500)]);
       await db.query(`UPDATE meme_orders SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1`, [f.order_id, String(error).slice(0, 500), RETRY_MS.failed / 1000]);
     };
-    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen; nor do
-    // the chain's other fills, which wait for the next pass.
-    const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
-    if (receipt === undefined) { down.add(f.chain); continue; }
+    const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(() => null);
     if (!receipt) {
       const age = Date.now() - new Date(f.created_at).getTime();
-      // Sent the usual way once after the grace period, and again only after an attempt that couldn't reach the RPC,
-      // while it's under 30 minutes old. public_at is never cleared.
-      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS && !stopped))) await sendPublicly(f, failed, age);
+      if (f.sent_via === 'private' && !f.public_at && f.raw_tx && age > privateSend.graceMs()) await sendPublicly(f, failed);
       else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
     }
@@ -1002,22 +991,14 @@ async function confirmFills() {
  * once) sent the usual way. If the chain's RPC refuses it, it can't land, and nor can the executor's later fills on
  * that chain, whose nonces come after it: they're marked failed too, and every one is filled again at the next pass.
  */
-async function sendPublicly(f, failed, age) {
-  // Claimed only while still sent and due its send: a fill an earlier refusal in this same pass has just failed isn't.
-  if (!(await db.query(`UPDATE meme_order_fills SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [f.id])).rowCount) return;
+async function sendPublicly(f, failed) {
+  await db.query(`UPDATE meme_order_fills SET public_at = now() WHERE id = $1`, [f.id]);
   try {
     await provider(f.chain).broadcastTransaction(f.raw_tx);
     logger.warn('meme orders: a private fill hadn\'t landed; sent the usual way too', { order: f.order_id, tx: f.tx_hash, relays: f.relays });
   } catch (err) {
     const m = err.shortMessage || err.message || String(err);
     if (/already known|known transaction|nonce too low|nonce has already been used/i.test(m)) return; // it's out there, or it landed
-    // The RPC couldn't be reached: that says nothing about the fill (the relay may have landed it), nor about the fills
-    // after it. Kept as sent, and sent the usual way again at the next pass while it's under 30 minutes old; after that,
-    // the 30-minute check settles it as before.
-    if (privateSend.unreachable(err)) {
-      if (age < NOT_SEEN_MS) await db.query(`UPDATE meme_order_fills SET public_retry = true WHERE id = $1 AND state = 'sent'`, [f.id]);
-      return logger.warn('meme orders: the usual way couldn\'t be reached for a private fill; trying again', { order: f.order_id, tx: f.tx_hash, error: m });
-    }
     await failed(`it didn't land privately and the usual way refused it: ${m}`);
     const { rows: later } = await db.query(
       `UPDATE meme_order_fills f SET state = 'failed', error = $3

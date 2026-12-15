@@ -283,13 +283,3 @@ the deploy script (`scripts/lib/routerDeploy.js`) on a fork of Base at its lates
 updates every 20 minutes, and the script refuses a feed older than 30 minutes. A slow update made the test fail with
 no code change. The fix: pin the fork to a fixed block (one setting per chain) so the tests read the same feeds every
 run. The deploy script's own age check stays as it is: a real deploy should refuse a stale feed.
-
-## 12. Meme order fills failed by a refusal that a node still holds
-
-Found by CodeRabbit on PR #191 (review 6346775760). When the usual way refuses a meme order fill
-(`sendPublicly` in `src/trade/memeOrders.js`), every later fill from the executor on that chain is marked failed and
-filled again with fresh nonces. A later fill the chain's node already holds can still land once the gap is filled,
-while its row is failed and outside the receipt scan. The router never fills more than the order signed, and its
-read-back records the order's filled amount. But that fill's delivery, its notification and its Points credit aren't
-recorded. This was possible before PR #191. Its public retry (after an RPC that couldn't be reached) makes it a little
-more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and record any that landed.

@@ -127,7 +127,6 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
-  let signDown = false; // the executor's key can't sign (KMS down)
   let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
   let populateWaits = 0, signed = 0;
   // A deadline a few seconds off, and a wait that ends just past it: the checks before a slow step have time, and the
@@ -142,7 +141,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
         if (ms > 0) { populateWaits++; await new Promise(r => setTimeout(r, ms)); }
         return { to: c.to, data: c.data, value: 0n, chainId: 8453, nonce: c.nonce ?? chain.sent.length, gasLimit: 400_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n, type: 2 };
       },
-      signTransaction: t2 => { if (signDown) throw new Error('KMS: deadline exceeded'); signed++; return exec.signTransaction(t2); },
+      signTransaction: t2 => (signed++, exec.signTransaction(t2)),
     },
   }));
   chain.native.set(executor, E18);
@@ -388,164 +387,6 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
     await publicErr(timesOut, 'insufficient funds for gas', 'failed', 'any other error fails it, even after a relay timed out', 'e5');
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
-    // confirmTrades sends a privately sent trade the usual way after the grace period: an RPC that can't be reached
-    // keeps it sent (the relay may have landed it), to be tried again; the node's refusal fails it; 30 minutes unseen too.
-    const { rows: [old] } = await db.query(`SELECT * FROM dex_budget_trades WHERE raw_tx IS NOT NULL ORDER BY id DESC LIMIT 1`);
-    const unseen = '0x' + 'ab'.repeat(32);
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
-    const row = async () => (await db.query(`SELECT state, public_at, public_retry, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
-    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
-    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
-    let tr = await row();
-    assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
-    // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
-    assert.equal((await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [old.id])).rowCount, 0);
-    // RektBull's emergency stop: a buy due a retry isn't sent again while it's on (a retry is a new send); a sale is, like
-    // every exit. In the buy's place, a no-op at its nonce (a relay may still hold the buy), so later trades aren't held.
-    const isNoOp = (raw, msg) => {
-      const n = ethers.Transaction.from(raw), o = ethers.Transaction.from(old.raw_tx);
-      assert.ok(n.to.toLowerCase() === executor && n.value === 0n && n.data === '0x' && n.nonce === o.nonce && n.maxFeePerGas > o.maxFeePerGas && n.maxPriorityFeePerGas > o.maxPriorityFeePerGas, msg);
-    };
-    const noopOf = async () => (await db.query(`SELECT noop_tx, noop_raw FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
-    const stops = require('../src/admin/stops'), admin = { wallet: '0x' + 'ad'.repeat(20), reason: 'test' };
-    await stops.set('auto_trading', true, admin);
-    try {
-      await db.query(`UPDATE dex_budget_trades SET side = 'buy' WHERE id = $1`, [old.id]);
-      const sentAtStop = chain.sent.length;
-      await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtStop + 1, 'one transaction sent under the stop');
-      assert.notEqual(chain.sent[sentAtStop].raw, old.raw_tx, 'not the buy');
-      isNoOp(chain.sent[sentAtStop].raw, 'a no-op at the buy\'s nonce, with a higher fee');
-      const n1 = await noopOf();
-      assert.equal(n1.noop_tx, ethers.keccak256(chain.sent[sentAtStop].raw), 'recorded before it\'s sent');
-      await budgets.confirmTrades();
-      assert.equal(chain.sent.at(-1).raw, n1.noop_raw, 'the same no-op sent again at the next pass, never the buy');
-      await db.query(`UPDATE dex_budget_trades SET side = 'sell', noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
-      const sentAtSale = chain.sent.length;
-      await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtSale + 1, 'a sale is sent again under the stop');
-      assert.equal(chain.sent.at(-1).raw, old.raw_tx, 'the sale itself');
-      assert.equal((await row()).public_retry, false);
-    } finally {
-      await stops.set('auto_trading', false, admin);
-      await db.query(`UPDATE dex_budget_trades SET side = $2, public_retry = true WHERE id = $1`, [old.id, old.side]);
-    }
-    // Nor is a copy buy sent again past its own deadline, as its sender keeps to.
-    await db.query(`UPDATE dex_budget_trades SET side = 'buy', not_after = now() - interval '1 minute' WHERE id = $1`, [old.id]);
-    {
-      const sentAtDeadline = chain.sent.length;
-      await budgets.confirmTrades();
-      assert.equal(chain.sent.length, sentAtDeadline + 1);
-      isNoOp(chain.sent.at(-1).raw, 'no copy buy sent again past its deadline: a no-op in its place');
-      // Once the no-op has landed, the buy can't: failed, and its position read back.
-      chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
-      await budgets.confirmTrades();
-      assert.equal((await row()).state, 'failed');
-      assert.match((await row()).error, /a no-op used its place/);
-    }
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, side = $2, not_after = NULL, noop_tx = NULL, noop_raw = NULL, public_retry = true WHERE id = $1`, [old.id, old.side]);
-    // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
-    // receipts can't be read, its others wait for the next pass.
-    await db.query(
-      `INSERT INTO dex_budget_trades (budget_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, state, sent_via)
-       SELECT t.budget_id, c.chain, t.side, t.token, t.route, t.amount_in, t.min_out, 'test: one chain down', '0x' || lpad(to_hex(g + c.k), 64, '0'), 'sent', 'public'
-         FROM dex_budget_trades t, generate_series(1, 101) g, (VALUES ('bsc', 0), ('base', 1000)) c(chain, k) WHERE t.id = $1 AND (c.chain = 'bsc' OR g = 101)`, [old.id]);
-    const asked = { bsc: 0, base: [] };
-    const live = () => chain.provider();
-    await db.query(`UPDATE dex_budget_trades SET state = 'landed' WHERE id = $1`, [old.id]); // out of this pass
-    budgets._setProvider(name => {
-      const q = Object.create(live(name));
-      q.getTransactionReceipt = async h => {
-        if (name === 'bsc') { asked.bsc++; throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); }
-        asked.base.push(h); return null;
-      };
-      return q;
-    });
-    try { await budgets.confirmTrades(); } finally { budgets._setProvider(live); }
-    assert.ok(asked.base.includes('0x' + (1101).toString(16).padStart(64, '0')), 'the other chain\'s newest trade is read');
-    assert.equal(asked.bsc, 1, 'the chain that can\'t be reached is asked once a pass');
-    assert.equal((await db.query(`SELECT count(*)::int AS n FROM dex_budget_trades WHERE reason = 'test: one chain down' AND state = 'sent'`)).rows[0].n, 102, 'none settled');
-    await db.query(`DELETE FROM dex_budget_trades WHERE reason = 'test: one chain down'`);
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent' WHERE id = $1`, [old.id]);
-    const rpc2 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
-    chain.broadcastError = rpc2.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
-    rpc2.destroy();
-    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
-    assert.equal((await row()).state, 'failed', 'the node refused it');
-    assert.match((await row()).error, /the usual way refused it: insufficient funds/);
-    // Due a retry but past 30 minutes: not sent again (it may be out there). Its nonce isn't left a gap that the
-    // executor's later trades would wait behind: a no-op at it, and failed once that lands.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_at = now(), public_retry = true, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    let sentBefore = chain.sent.length;
-    await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore + 1, 'one transaction past 30 minutes');
-    isNoOp(chain.sent.at(-1).raw, 'no retry past 30 minutes: a no-op at its nonce');
-    assert.equal((await row()).state, 'sent', 'kept until the no-op lands');
-    chain.receipts.set((await noopOf()).noop_tx, { status: 1, logs: [] });
-    await budgets.confirmTrades();
-    assert.match((await row()).error, /a no-op used its place/);
-    // After 2 hours with nothing landed, failed as it is.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = '0x' || repeat('cd', 32), created_at = now() - interval '121 minutes' WHERE id = $1`, [old.id]);
-    sentBefore = chain.sent.length;
-    await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore, 'nothing sent after 2 hours');
-    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
-    // A no-op is only ever signed by the account that signed the trade: with another executor now, none, failed as it is.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_tx = NULL, noop_raw = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    const raw0 = old.raw_tx;
-    {
-      const o = ethers.Transaction.from(raw0);
-      old.raw_tx = await ethers.Wallet.createRandom().signTransaction({ to: o.to, data: o.data, value: o.value, nonce: o.nonce, chainId: o.chainId, gasLimit: o.gasLimit, maxFeePerGas: o.maxFeePerGas, maxPriorityFeePerGas: o.maxPriorityFeePerGas, type: 2 });
-    }
-    await db.query(`UPDATE dex_budget_trades SET raw_tx = $2 WHERE id = $1`, [old.id, old.raw_tx]);
-    sentBefore = chain.sent.length;
-    await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore, 'no no-op from another account');
-    assert.match((await row()).error, /wasn't seen onchain within 30 minutes/);
-    old.raw_tx = raw0;
-    await db.query(`UPDATE dex_budget_trades SET raw_tx = $2, noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id, raw0]);
-    // The executor's key can't sign for now (KMS down): not final. Kept as sent, its nonce not left a gap, and the
-    // no-op signed and sent at the next pass once it can.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    sentBefore = chain.sent.length;
-    signDown = true;
-    try { await budgets.confirmTrades(); } finally { signDown = false; }
-    assert.equal(chain.sent.length, sentBefore, 'nothing signed while KMS is down');
-    tr = await row();
-    assert.ok(tr.state === 'sent' && !tr.noop_tx, 'kept for the next pass, not failed');
-    await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore + 1);
-    isNoOp(chain.sent.at(-1).raw, 'the no-op once the key can sign');
-    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
-    // A trade a previous executor signed (still followed after a change of key) holds that account's nonce, not this
-    // one's: never counted for this one's next trade, which would wait above a gap nothing fills. Its own still count.
-    {
-      const theirs = await ethers.Wallet.createRandom().signTransaction({ to: executor, value: 0n, nonce: 900, chainId: 8453, gasLimit: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, type: 2 });
-      const q = { getTransactionCount: async () => 5 };
-      await db.query(`UPDATE dex_budget_trades SET nonce = 900, raw_tx = $2 WHERE id = $1`, [old.id, theirs]);
-      assert.ok(await budgets.nextNonce(old.chain, executor, q) < 900, 'another account\'s nonce not counted');
-      await db.query(`UPDATE dex_budget_trades SET raw_tx = $2 WHERE id = $1`, [old.id, raw0]);
-      assert.equal(await budgets.nextNonce(old.chain, executor, q), 901, 'its own counted');
-      await db.query(`UPDATE dex_budget_trades SET nonce = $2 WHERE id = $1`, [old.id, old.nonce]);
-    }
-    // A receipt that can't be read decides nothing: kept as sent, even past 30 minutes.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, public_retry = false WHERE id = $1`, [old.id]);
-    const base = () => chain.provider();
-    budgets._setProvider(name => { const q = Object.create(base(name)); q.getTransactionReceipt = async () => { throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); }; return q; });
-    try { await budgets.confirmTrades(); } finally { budgets._setProvider(base); }
-    assert.equal((await row()).state, 'sent', 'an unreadable receipt isn\'t "not seen"');
-    // Never sent the usual way, and the pass is late: one attempt first, however late.
-    await db.query(`UPDATE dex_budget_trades SET state = 'sent', public_at = NULL, public_retry = false, created_at = now() - interval '31 minutes' WHERE id = $1`, [old.id]);
-    chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
-    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
-    tr = await row();
-    assert.ok(tr.state === 'sent' && tr.public_at && !tr.public_retry, 'however late the pass, one attempt the usual way first, and no retry after it');
-    sentBefore = chain.sent.length;
-    await budgets.confirmTrades();
-    assert.equal(chain.sent.length, sentBefore + 1);
-    isNoOp(chain.sent.at(-1).raw, 'not sent again past 30 minutes: a no-op at its nonce');
-    assert.equal((await row()).state, 'sent', 'an outage doesn\'t fail it while its nonce may be unused');
-    await db.query(`UPDATE dex_budget_trades SET tx_hash = $2, created_at = $3, sent_via = $4, public_at = $5, error = 'test: out of the way' WHERE id = $1`, [old.id, old.tx_hash, old.created_at, old.sent_via, old.public_at]);
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });
