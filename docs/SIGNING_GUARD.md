@@ -25,8 +25,11 @@ signing request goes through one of two choke points in `common.js`:
   stops ends it, the trade still reported); a page closed while the wallet is still asked about a later step leaves the
   trade unreported (docs/OPEN_ITEMS.md item 5).
 - **One build:** the guard (`/guard.js`), its pins (`/guard-pins.js`, never cached) and every page script are served
-  with `Cache-Control: no-cache` (checked with the server on each load), so a browser can't pair a new guard with old
-  pins or an old page script that skips `RB.check`. Part B's hosting split serves them under one build's names.
+  with `Cache-Control: no-cache` (checked with the server on each load), so a browser doesn't reuse an old script it
+  cached. That narrows a mix of builds but doesn't rule it out: each is its own request, so a page loading while a
+  deploy switches over can get some from each, and an open page keeps what it loaded until it's reloaded. Part B's
+  hosting split serves them under one build's names, which does rule it out; until then a deploy moves all traffic to
+  the new revision at once (no traffic split).
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
   then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
 

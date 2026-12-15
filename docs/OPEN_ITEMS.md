@@ -146,8 +146,10 @@ stops answering can't hold a run.) **Part B, to build:** the hosting split (page
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
 from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
 its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
-serve them under one build's names (or with no caching), so a browser can't hold a new guard with old pins or an old page
-script, or the other way round.
+serve them under one build's names, so a browser can't hold a new guard with old pins or an old page script, or the
+other way round. (The `no-cache` headers on scripts, in place now, only stop reuse of an old cached copy: separate
+requests can still cross a deploy's switchover, so until the build's names are in place a deploy moves all traffic at
+once.)
 
 ## 6. The security thread on PR #182
 
