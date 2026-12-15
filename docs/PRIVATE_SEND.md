@@ -68,6 +68,12 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    every privacy RPC at once. The relays that took it are recorded (`relays`).
    It's one signed transaction, so only one copy can land.
 3. **If every relay refuses,** it's sent the usual way at once (`public_at`).
+   A budget buy isn't: not under RektBull's emergency stop (read again after
+   the wait on the relays), nor a copy buy past its deadline. If every relay
+   plainly refused it, it's marked failed (its nonce free again), unless the
+   confirmation pass has already sent it or put a no-op at its nonce. If a
+   relay didn't answer plainly, it may hold the buy: the buy stays tracked,
+   and the confirmation pass puts a no-op at its nonce after the grace period.
 4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds),** the same
    signed transaction is sent the usual way as well. It has the same hash and
    nonce, so it still lands once at most. The trade service runs every 15
@@ -123,7 +129,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    account's nonce, not this one's. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
    out there: a copy's sender that finds every relay refused it past its
-   deadline marks it not sent only while `public_at` is empty.
+   deadline marks it not sent only while `public_at` is empty and no no-op is
+   out at its nonce (`noop_tx`): that no-op may still land.
 
 **Solana:**
 1. **Tip.** The fill gets one more instruction: a SOL transfer from the

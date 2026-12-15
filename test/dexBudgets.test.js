@@ -347,8 +347,8 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(t.state, 'failed');
     assert.match(t.error, /every private relay refused it, and its deadline had passed/);
     await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
-    // A relay that times out may hold it: past its deadline all the same, it's sent as before and stays tracked (its
-    // nonce kept), not marked failed.
+    // A relay that times out may hold it: kept as sent (its nonce kept), not marked failed, but not sent publicly past
+    // its deadline either (confirmTrades puts a no-op at its nonce after the grace period).
     const last = async () => (await db.query(`SELECT id, state, error FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
     relayAt = soon(); relayAsked = 0;
     privateSend._setTransport(async () => { relayAsked++; await untilPast(relayAt); throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); });
@@ -356,9 +356,9 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     const r2 = await budgets.fireCopy(await signal('0x' + 'b7'.repeat(32), { notAfter: relayAt }));
     assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r2)}`);
     assert.ok(!r2.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r2)}`);
-    assert.equal(chain.sent.length, sentBeforeTimeout + 1, 'sent publicly, as before');
+    assert.equal(chain.sent.length, sentBeforeTimeout, 'not sent publicly past its deadline');
     assert.equal((await last()).state, 'sent', 'still tracked');
-    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: none was sent, so the next is signed at the same nonce)
     // confirmTrades sends it publicly while the relays are still refusing it: it stays sent.
     relayAt = soon(); relayAsked = 0;
     privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = (SELECT max(id) FROM dex_budget_trades)`); await untilPast(relayAt); return { error: { message: 'refused' } }; });
@@ -366,7 +366,35 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r3)}`);
     assert.ok(!r3.results?.[0]?.skipped, `already sent publicly: ${JSON.stringify(r3)}`);
     assert.equal((await last()).state, 'sent', 'not marked failed once sent publicly');
-    await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+    await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: none was sent, so the next is signed at the same nonce)
+    // confirmTrades puts a no-op at its nonce while the relays are still refusing it: not marked failed, so its nonce
+    // isn't handed to a later trade while that no-op may still land.
+    relayAt = soon(); relayAsked = 0;
+    privateSend._setTransport(async () => { relayAsked++; await db.query(`UPDATE dex_budget_trades SET noop_tx = '0x' || repeat('ce', 32) WHERE id = (SELECT max(id) FROM dex_budget_trades)`); await untilPast(relayAt); return { error: { message: 'refused' } }; });
+    {
+      const sentNow = chain.sent.length;
+      const r4 = await budgets.fireCopy(await signal('0x' + 'b9'.repeat(32), { notAfter: relayAt }));
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r4)}`);
+      assert.equal(chain.sent.length, sentNow, 'not sent publicly past its deadline');
+      assert.equal((await last()).state, 'sent', 'not marked failed while a no-op at its nonce is out');
+    }
+    await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way, as above)
+    // RektBull's emergency stop comes on while the relays are being asked: read again after them, so the buy isn't sent
+    // publicly; every relay refused it, so it's marked failed.
+    {
+      const stops = require('../src/admin/stops'), admin = { wallet: '0x' + 'ad'.repeat(20), reason: 'test' };
+      relayAsked = 0;
+      privateSend._setTransport(async () => { relayAsked++; await stops.set('auto_trading', true, admin); return { error: { message: 'refused' } }; });
+      const sentNow = chain.sent.length;
+      let r5;
+      try { r5 = await budgets.fireCopy(await signal('0x' + 'ba'.repeat(32), { notAfter: Date.now() / 1000 + 600 })); } finally { await stops.set('auto_trading', false, admin); }
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r5)}`);
+      assert.equal(chain.sent.length, sentNow, 'not sent publicly under the stop');
+      const t5 = await last();
+      assert.equal(t5.state, 'failed');
+      assert.match(t5.error, /every private relay refused it, and RektBull's emergency stop is on/);
+      await db.query(`DELETE FROM dex_budget_trades WHERE id = $1`, [t5.id]); // (out of the way, as above)
+    }
     // The public send errs after the relays: kept as sent when the node already has it or its nonce is used; any other
     // error fails it, even after a relay timed out (so an exit isn't held for 30 minutes behind a nonce nothing holds).
     const publicErr = async (relay, error, state, what, hh) => {

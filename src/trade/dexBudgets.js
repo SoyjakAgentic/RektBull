@@ -388,13 +388,17 @@ async function send(chain, contract, exec, data, record) {
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
-    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, only while a copy's
-    // deadline still holds. Past it, and only if every relay plainly refused it (one that timed out may hold it, so
-    // then it's sent as before, a late buy still within its least out, and stays tracked with its nonce): not sent,
-    // marked failed (its nonce is free again: nextNonce counts only trades still sent, and none was signed after it
-    // under the lock) and its position read back from the chain. Not if confirmTrades has already sent it publicly.
-    if (!sent.unsure && await pastDeadline(record.notAfter)) {
-      const marked = await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL`, [hash, 'not sent: every private relay refused it, and its deadline had passed']);
+    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, but not a buy under
+    // RektBull's emergency stop (read again now, after the wait on the relays) or past a copy's deadline. Such a buy,
+    // if every relay plainly refused it, is marked failed (its nonce is free again: nextNonce counts only trades still
+    // sent, and none was signed after it under the lock) and its position read back from the chain; not if
+    // confirmTrades has already sent it publicly or put a no-op at its nonce (that no-op may still land). One a relay
+    // didn't answer plainly about may be held there: kept as sent (its nonce kept), not sent publicly, and
+    // confirmTrades puts a no-op at its nonce after the grace period.
+    const held = record.side === 'buy' && ((await pastDeadline(record.notAfter)) ? 'its deadline had passed' : (await require('../admin/stops').isStopped('auto_trading')) ? 'RektBull\'s emergency stop is on' : null);
+    if (held) {
+      if (sent.unsure) return hash;
+      const marked = await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL AND noop_tx IS NULL`, [hash, `not sent: every private relay refused it, and ${held}`]);
       if (!marked.rowCount) return hash;
       if (positionId) await syncPosition(positionId).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
       return null;
