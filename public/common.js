@@ -60,6 +60,7 @@
    * Runs the guard on a request without sending it, and returns the chain it checked it against: one read of the
    * wallet's chain, which the registry reads (`call`) and the request itself are then bound to.
    */
+  const CHECK_DEADLINE_MS = 20000; // above the guard's own 10 seconds per registry read
   async function check(method, params = []) {
     const p = state.provider;
     // A network change while the guard reads (0x's registry, through the wallet) voids the check: the wallet's own event,
@@ -67,15 +68,23 @@
     let moved = false;
     const onMove = () => { moved = true; };
     if (typeof p.on === 'function') p.on('chainChanged', onMove);
+    // The whole check has a deadline: a wallet that never answers a read stops it (nothing signed), never holds the page.
+    let timer;
     try {
-      const chainId = await p.request({ method: 'eth_chainId' });
-      await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
-      const after = await p.request({ method: 'eth_chainId' });
-      if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
-        throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
-      }
-      return chainId;
+      return await Promise.race([
+        (async () => {
+          const chainId = await p.request({ method: 'eth_chainId' });
+          await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
+          const after = await p.request({ method: 'eth_chainId' });
+          if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
+            throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
+          }
+          return chainId;
+        })(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('Your wallet didn\'t answer while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_check_timeout' })), CHECK_DEADLINE_MS); }),
+      ]);
     } finally {
+      clearTimeout(timer);
       if (typeof p.removeListener === 'function') p.removeListener('chainChanged', onMove);
     }
   }

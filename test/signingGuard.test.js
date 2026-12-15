@@ -321,6 +321,8 @@ test('permits and Polymarket: spenders pinned; a Deposit Wallet batch is checked
   await signBatch(batch([swapTo(addr('77'))]), registry);
   await refused(signBatch(batch([swapTo(EVIL)]), registry), /registry doesn't name/);
   await refused(signBatch(batch([swapTo(addr('77'))])), /couldn't confirm/);
+  // The registry is read through the wallet's network: a batch's Settler is confirmed only with the wallet on Polygon.
+  await refused(g.evm('eth_signTypedData_v4', [USER, JSON.stringify(batch([swapTo(addr('77'))]))], { address: USER, chainId: 8453, call: registry }), /on Polygon/);
 
   await refused(sign(g, { domain: { name: 'Mail' }, types: {}, primaryType: 'Mail', message: {} }), /never ask/);
 });

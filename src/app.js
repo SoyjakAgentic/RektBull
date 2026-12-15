@@ -194,8 +194,10 @@ function createApp() {
   // A page that doesn't exist: a page for people, JSON for the API. The templates themselves aren't pages.
   const notFound = render('404.html', '/404', '/404');
   app.get(['/digest.html', '/404.html'], (_req, res) => res.status(404).type('html').send(notFound));
-  // The stylesheet, scripts and images: kept 10 minutes by browsers, so a deploy shows within minutes.
-  app.use(express.static(pub, { index: false, maxAge: '10m' }));
+  // The stylesheet and images: kept 10 minutes by browsers, so a deploy shows within minutes. The scripts are checked
+  // with the server on every load (no-cache, answered 304 while unchanged): the signing guard, its pins (/guard-pins.js,
+  // no-store) and the page scripts that call it always come from the same build (docs/SIGNING_GUARD.md).
+  app.use(express.static(pub, { index: false, maxAge: '10m', setHeaders: (res, file) => { if (file.endsWith('.js')) res.set('Cache-Control', 'no-cache'); } }));
 
   app.use((req, res) => {
     if (req.method === 'GET' && !req.path.startsWith('/v1/') && req.accepts(['json', 'html']) === 'html') return res.status(404).type('html').send(notFound);

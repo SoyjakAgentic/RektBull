@@ -322,7 +322,9 @@
     latestTrade = null; // a newer trade: an older one's settlement no longer writes over the message
     $('go').disabled = true;
     let t = null, txHash = null;
-    const run = { steps: null, sent: [], stopped: null }; // this trade's own record of what it sent (sendCalls)
+    // This trade's own record of what it sent (sendCalls). report: the trade, sent as soon as its own step is (with steps
+    // after it still to come), so leaving the page mid-run still has it settled; the rest follows when the run ends.
+    const run = { steps: null, sent: [], stopped: null, reported: false, report: null };
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
@@ -331,9 +333,11 @@
       if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
+        run.report = hash => api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: hash, click_to_prompt_ms: toPrompt, step_hashes: { ...run.steps }, steps_open: true });
         txHash = await sendCalls(t.calls, t.fees, run);
       }
-      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
+      if (run.reported) await api('POST', `/v1/trading/proposals/${t.id}/steps`, { step_hashes: run.steps }).catch(() => {}); // the trade waits for them a few minutes, then settles on what it has
+      else await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
       const note = run.stopped ? stoppedNote(run) : '';
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
@@ -412,7 +416,11 @@
         hash = last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
         run.sent.push({ step: c.step, hash, after: !!confirm });
         if (c.step && !run.steps[c.step]) run.steps[c.step] = hash;
-        if (c.step === (bundle.confirm_step || 'swap')) confirm = hash;
+        if (c.step === (bundle.confirm_step || 'swap')) {
+          confirm = hash;
+          // Steps still to come: the trade is reported now, not when they're done (a page left mid-run keeps it).
+          if (i < bundle.calls.length - 1 && run.report) { try { await run.report(hash); run.reported = true; } catch { /* reported when the run ends */ } }
+        }
         if (i < bundle.calls.length - 1) await waitFor(hash);
       } catch (err) {
         // After the trade's own step (a curve sale before its conversion out of VIRTUAL), a step that stops is no
@@ -430,7 +438,7 @@
     const x = run.stopped;
     const what = x.hash
       ? `${x.isTrade ? 'It' : `Its next step, ${stepName(x.step)} (${short(x.hash)}),`} was sent, but ${x.message}: check it in your wallet.`
-      : `Its next step, ${stepName(x.step)}, wasn't sent: ${x.message}. What it would have swapped is still in your wallet.`;
+      : `Its next step, ${stepName(x.step)}, wasn't sent: ${x.message.replace(/\.$/, '')}. What it would have swapped is still in your wallet.`;
     // An approval sent after the trade that went through (the one the run stopped at may not have): it lets 0x spend
     // that token until it's used or cleared.
     const approvals = run.sent.filter(s => s.after && s.step === 'approve');

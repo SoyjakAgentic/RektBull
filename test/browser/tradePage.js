@@ -57,7 +57,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     const provider = {
       request: async ({ method, params }) => {
         if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [addr];
-        if (method === 'eth_chainId') return chainId;
+        if (method === 'eth_chainId') return window.__hangChainAfterCall && window.__callSeen ? new Promise(() => {}) : chainId; // a wallet that stops answering
+        if (method === 'eth_call') window.__callSeen = true;
         if (method === 'wallet_switchEthereumChain') {
           if (!known.has(params[0].chainId)) throw Object.assign(new Error('Unrecognized chain ID'), { code: 4902 });
           chainId = params[0].chainId; return null;
@@ -230,6 +231,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
       ] } } }));
     await page.route('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de', r => r.fulfill({ json: { id: '00000000-0000-4000-8000-00000000c0de', status: 'confirmed' } }));
     await page.route('**/v1/trading/proposals/*/submitted', r => { submitted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
+    let stepsPosted = null; // the rest of a run reported early, when it ends
+    await page.route('**/v1/trading/proposals/*/steps', r => { stepsPosted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
     await page.evaluate(() => { window.__flipAt = window.__n + 3; }); // after the approval, the swap and the next approval
     await page.fill('#amount', '21');
     await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
@@ -241,6 +244,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
     assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
     assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
+    assert.equal(submitted.steps_open, true, 'reported as soon as the trade\'s own step was sent, steps still to come');
+    assert.deepEqual(Object.keys(stepsPosted.step_hashes), ['approve', 'swap'], 'the rest, when the run ends');
     await page.evaluate(() => { window.__flipAt = 0; });
     // A step sent after the trade that fails onchain is reported as sent, with its hash: not as unsent.
     await page.evaluate(n => { window.__failHash = '0x' + String(n + 3).padStart(64, '0'); }, sent.length);
@@ -259,12 +264,27 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.evaluate(() => { window.__hangAt = window.__n + 3; });
     await page.fill('#amount', '23');
     await page.locator('#plan', { hasText: 'Buy $23.00' }).waitFor();
+    submitted = null; stepsPosted = null;
     await page.click('#go');
+    // The trade is reported while the read still hangs: a user who leaves now still has it settled.
+    for (let i = 0; i < 50 && !submitted; i++) await page.waitForTimeout(100);
+    assert.equal(submitted?.tx_hash, '0x' + String(16).padStart(64, '0'), 'reported before the steps after it are done');
+    assert.equal(stepsPosted, null);
     await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent: .*couldn't confirm/ }).waitFor({ timeout: 30000 });
     assert.equal(sent.length, 17, 'the approval, the trade and the next approval; not the swap left unchecked');
     assert.equal(submitted.tx_hash, '0x' + String(16).padStart(64, '0'), 'the trade is submitted');
     assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
     await page.evaluate(() => { window.__hangAt = 0; });
+    // A wallet that stops answering the check's last read (its chain, read again after the registry's) stops the run at
+    // the check's own deadline: here the whole trade's check, so nothing is sent.
+    await page.evaluate(() => { window.__hangChainAfterCall = true; window.__callSeen = false; });
+    await page.fill('#amount', '24');
+    await page.locator('#plan', { hasText: 'Buy $24.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /Your wallet didn't answer while RektBull was checking this/ }).waitFor({ timeout: 40000 });
+    assert.equal(sent.length, 17, 'nothing sent');
+    await page.evaluate(() => { window.__hangChainAfterCall = false; });
+    await page.unroute('**/v1/trading/proposals/*/steps');
     await page.unroute('**/v1/trading/trades');
     await page.unroute('**/v1/trading/proposals/*/submitted');
     await page.unroute('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de');

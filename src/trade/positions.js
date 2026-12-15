@@ -276,7 +276,10 @@ async function sentFor(row) {
 
 async function tick() {
   // The trades checked least recently first: however many wait, each is looked at in turn (RR3-A4).
-  const { rows } = await db.query(`SELECT * FROM trade_proposals WHERE status = 'submitted' ORDER BY COALESCE(checked_at, submitted_at) LIMIT 50`);
+  // A trade reported before its later steps (steps_open) waits for them, at most STEP_WAIT_MINUTES.
+  const { rows } = await db.query(
+    `SELECT * FROM trade_proposals WHERE status = 'submitted' AND NOT (steps_open AND submitted_at > now() - make_interval(mins => $1))
+     ORDER BY COALESCE(checked_at, submitted_at) LIMIT 50`, [STEP_WAIT_MINUTES]);
   for (const row of rows) {
     await db.query('UPDATE trade_proposals SET checked_at = now() WHERE id = $1', [row.id]);
     try {

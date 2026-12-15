@@ -17,9 +17,16 @@ signing request goes through one of two choke points in `common.js`:
   use `RB.request`, so none of them reaches the wallet without the guard. It reads the wallet's chain once, checks
   against it (0x's registry is read on that network), and a transaction without a `chainId` is sent naming that chain,
   so the wallet refuses it if the network changed meanwhile; a network change while the guard reads (the wallet's
-  `chainChanged` event, or its chain read again afterwards) voids the check, and nothing is signed. Steps sent one at a time (a wallet without batches, or a
+  `chainChanged` event, or its chain read again afterwards) voids the check, and nothing is signed. The whole check has
+  a 20-second deadline (each registry read its own 10): a wallet that stops answering stops it, refused, never a page
+  left waiting. Steps sent one at a time (a wallet without batches, or a
   trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run
-  before the first is sent.
+  before the first is sent. The Trade desk reports a trade to the trade service as soon as its own step is sent, the
+  steps after it when the run ends (the trade waits for them at most 10 minutes), so a page left mid-run still has its
+  trade settled.
+- **One build:** the guard (`/guard.js`), its pins (`/guard-pins.js`, never cached) and every page script are served
+  with `Cache-Control: no-cache` (checked with the server on each load), so a browser can't pair a new guard with old
+  pins or an old page script that skips `RB.check`. Part B's hosting split serves them under one build's names.
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
   then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
 
@@ -89,7 +96,7 @@ a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module
 | CoW `Order`, `OrderCancellations` | CoW's settlement; the receiver is the user (or none) |
 | RektBull Meme Router `Order` | the pinned router on that chain; the account is the user; the executor is the pinned one |
 | Polymarket `Order`, `TypedDataSign`, `ClobAuth` | Polymarket's exchanges; signed for the user (or their Deposit Wallet); RektBull's builder codes |
-| Deposit Wallet `Batch` | for the wallet it names, and every call in it passes the EVM rules as that wallet |
+| Deposit Wallet `Batch` | for the wallet it names, and every call in it passes the EVM rules as that wallet (on Polygon; a 0x Settler in it is confirmed only with the wallet on Polygon, where the registry is read) |
 | Hyperliquid `ApproveAgent` | a key the page made itself, or an automatic grant's own key (named `rektbull-auto`) |
 | Hyperliquid `ApproveBuilderFee` | RektBull's builder, at most RektBull's highest rate |
 | Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |

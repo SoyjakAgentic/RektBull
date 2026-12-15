@@ -283,6 +283,32 @@ test('trading', async t => {
     assert.equal((await positions.list(account.id))[0].amount_raw, '1000000', 'counted once');
     await assert.rejects(proposals.submitted(account, p4.id, real, null, { nope: real }), /only an approved proposal|step_hashes/);
 
+    // Reported as soon as the trade's own step was sent, with steps still to come (steps_open): the trade waits for them
+    // (here it would fail: the same transaction), then the rest arrives and it settles. Steps only add, never replace.
+    const pOpen = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
+    const stepNames = [...new Set(pOpen.calls.calls.map(c => c.step))];
+    await proposals.submitted(account, pOpen.id, real, null, { swap: real }, true);
+    await positions.tick();
+    assert.equal((await proposals.get(account, pOpen.id)).status, 'submitted', 'waits for the steps after the trade');
+    await assert.rejects(proposals.steps(account, pOpen.id, { nope: real }), /step_hashes/);
+    const laterHash = '0x' + 'ee'.repeat(32);
+    await proposals.steps(account, pOpen.id, Object.fromEntries(stepNames.map(n => [n, laterHash])));
+    const { rows: [kept] } = await db.query('SELECT step_hashes, steps_open FROM trade_proposals WHERE id = $1', [pOpen.id]);
+    assert.equal(kept.step_hashes.swap, real, 'a step already reported keeps its hash');
+    assert.equal(kept.steps_open, false);
+    await assert.rejects(proposals.steps(account, pOpen.id, { swap: laterHash }), /still waiting for its steps/);
+    await positions.tick();
+    assert.equal((await proposals.get(account, pOpen.id)).status, 'submitted', 'now waiting on the reported steps themselves, unmined');
+    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '11 minutes' WHERE id = $1`, [pOpen.id]);
+    await positions.tick();
+    assert.equal((await proposals.get(account, pOpen.id)).status, 'failed', 'settled once the steps are in (an unseen one left out)');
+    // A page that never reports the rest: settled anyway after the wait.
+    const pLeft = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
+    await proposals.submitted(account, pLeft.id, real, null, { swap: real }, true);
+    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '11 minutes' WHERE id = $1`, [pLeft.id]);
+    await positions.tick();
+    assert.equal((await proposals.get(account, pLeft.id)).status, 'failed', 'not left waiting');
+
     // Inside a batch (a smart wallet, sent by a bundler): the trace finds the wallet's own swap call, and only the fee
     // paid inside it counts (here half of it).
     const p5 = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);

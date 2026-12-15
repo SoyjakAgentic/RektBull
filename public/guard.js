@@ -417,6 +417,8 @@
         if (Number(chainId) !== Number(T.polymarket.chainId) || vc !== fieldAddr(m, 'wallet')) no('the wallet batch is for another wallet than the one it names');
         const inner = ctxOf({ ...ctx, chainId: T.polymarket.chainId, users: [...ctx.users, m.wallet] }, ctx.settlers);
         for (const c of m.calls) checkCall(inner, { to: c.target, data: c.data, value: c.value });
+        // Its calls run on Polygon, and a Settler they reach is confirmed through the wallet's network: only on Polygon.
+        if (ctx.settlers.size && Number(ctx.chainId) !== T.polymarket.chainId) no('it couldn\'t confirm the 0x swap\'s Settler on Polygon: switch your wallet to Polygon and try again');
         return;
       }
       if (name === 'ClobAuthDomain') {
