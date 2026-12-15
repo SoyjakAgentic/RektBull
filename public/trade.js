@@ -300,6 +300,8 @@
   $('go').addEventListener('click', () => go());
 
   /** One click: the checked trade straight to the wallet, on a preview under 30 seconds old. */
+  let trading = false; // one trade at a time, from the main button or a preset
+  let latestTrade = null; // the trade whose settlement the message shows (pollUntilDone)
   async function go() {
     const clickAt = performance.now();
     if (!tokenOk()) return say('trade-msg', 'Paste the token\'s address first.', 'bad');
@@ -314,8 +316,13 @@
       if (pv) say('trade-msg', 'Checked again on the current price. Click again to trade.');
       if (pv || !isSell()) return;
     }
+    // Checked and set with no wait in between, so two clicks (the button, a preset) can't both send.
+    if (trading) return say('trade-msg', 'A trade is already on its way to your wallet: finish or reject it there first.', 'bad');
+    trading = true;
+    latestTrade = null; // a newer trade: an older one's settlement no longer writes over the message
     $('go').disabled = true;
     let t = null, txHash = null;
+    const run = { steps: null, sent: [], stopped: null }; // this trade's own record of what it sent (sendCalls)
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
@@ -324,20 +331,26 @@
       if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
-        txHash = await sendCalls(t.calls, t.fees);
+        txHash = await sendCalls(t.calls, t.fees, run);
       }
-      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && sentSteps ? { step_hashes: sentSteps } : {}) });
-      say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.`, 'ok');
+      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
+      const note = run.stopped ? stoppedNote(run) : '';
+      say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
       await loadHistory();
-      pollUntilDone(t.id);
+      latestTrade = t.id;
+      pollUntilDone(t.id, note);
     } catch (err) {
       if (t && !txHash) await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {}); // not sent: nothing is left waiting
+      // Steps sent before the trade's own one (an approval) stay sent: say so, so the user knows to look in the wallet.
+      const before = t && !txHash ? run.sent : [];
+      if (before.length) err.message += ` Already sent before it stopped: ${before.map(x => `${stepName(x.step)} (${short(x.hash)})`).join(', ')}. See your wallet; an approval can be cleared on the Safety page.`;
       if (['preview_stale', 'price_moved'].includes(err.data?.error)) { await previewNow(); say('trade-msg', err.message, 'bad'); }
       else if (err.data?.needs_acknowledgement) showRisks(err.data);
       else say('trade-msg', err.message, 'bad');
       loadHistory();
     } finally {
+      trading = false;
       $('go').disabled = !tradeState.preview && !isSell();
     }
   }
@@ -366,9 +379,12 @@
    * Sends the calls: as one batch where the wallet supports it (EIP-5792), else one by one. Returns the swap's hash.
    * With fees (Fast or Fastest), one by one, each with that fee: a batch leaves the fee to the wallet.
    */
-  let sentSteps = null; // each step's transaction, when sent one by one: where the trade service looks for the fee
-  async function sendCalls(bundle, fees = null) {
-    sentSteps = null;
+  /**
+   * `run` is the caller's own record, filled when sent one by one: `steps` (the first transaction of each step: where
+   * the trade service looks for the fee), `sent` (every transaction, in order) and `stopped` (where a run stopped after
+   * the trade's own step was sent).
+   */
+  async function sendCalls(bundle, fees = null, run = { steps: null, sent: [], stopped: null }) {
     const calls = bundle.calls.map(c => ({ to: c.to, data: c.data, value: c.value }));
     const fee = fees?.max_fee_per_gas ? { maxFeePerGas: fees.max_fee_per_gas, maxPriorityFeePerGas: fees.max_priority_fee_per_gas } : null;
     if (!fee) try {
@@ -386,15 +402,42 @@
       if (!/method|support|4200|-32601|unsupported/i.test(String(err.code) + ' ' + err.message)) throw err;
     }
     // One at a time: each step waits for the one before it (a curve buy spends what the swap before it delivered).
+    // Every step is checked by the guard first, so one it would refuse stops the trade before anything is sent.
+    await RB.check('wallet_sendCalls', [{ version: '2.0.0', chainId: bundle.chainId, from: state.address, calls }]);
     let last = null, confirm = null;
-    sentSteps = {};
+    run.steps = {};
     for (const [i, c] of bundle.calls.entries()) {
-      last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
-      if (c.step && !sentSteps[c.step]) sentSteps[c.step] = last;
-      if (c.step === (bundle.confirm_step || 'swap')) confirm = last;
-      if (i < bundle.calls.length - 1) await waitFor(last);
+      let hash = null;
+      try {
+        hash = last = await req('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value, ...(c.gas ? { gas: c.gas } : {}), ...(fee || {}) }]);
+        run.sent.push({ step: c.step, hash, after: !!confirm });
+        if (c.step && !run.steps[c.step]) run.steps[c.step] = hash;
+        if (c.step === (bundle.confirm_step || 'swap')) confirm = hash;
+        if (i < bundle.calls.length - 1) await waitFor(hash);
+      } catch (err) {
+        // After the trade's own step (a curve sale before its conversion out of VIRTUAL), a step that stops is no
+        // reason to drop the trade: it's recorded as sent, and the page says what happened to each step after it.
+        if (!confirm) throw err;
+        run.stopped = { step: c.step, hash, message: err.message, isTrade: hash === confirm };
+        break;
+      }
     }
     return confirm || last;
+  }
+  const stepName = s => ({ approve: 'an approval', swap: 'the trade', to_virtual: 'the swap into VIRTUAL', from_virtual: 'the swap out of VIRTUAL', to_bnb: 'the swap into BNB', from_bnb: 'the swap out of BNB', fee: 'the fee' })[s] || s || 'a step';
+  /** What the user needs to know when a run stopped after the trade's own step: sent or not, and what's left behind. */
+  function stoppedNote(run) {
+    const x = run.stopped;
+    const what = x.hash
+      ? `${x.isTrade ? 'It' : `Its next step, ${stepName(x.step)} (${short(x.hash)}),`} was sent, but ${x.message}: check it in your wallet.`
+      : `Its next step, ${stepName(x.step)}, wasn't sent: ${x.message.replace(/\.$/, '')}. What it would have swapped is still in your wallet.`;
+    // An approval sent after the trade that went through (the one the run stopped at may not have): it lets 0x spend
+    // that token until it's used or cleared.
+    const approvals = run.sent.filter(s => s.after && s.step === 'approve');
+    const through = approvals.filter(s => s.hash !== x.hash), unsure = approvals.filter(s => s.hash === x.hash);
+    return what
+      + (through.length ? ` An approval sent after the trade (${through.map(s => short(s.hash)).join(', ')}) went through and is still active: clear it on the Safety page if you won't finish the swap.` : '')
+      + (unsure.length ? ` If that approval went through after all, clear it on the Safety page.` : '');
   }
 
   /**
@@ -418,11 +461,14 @@
     throw new Error('a step of this trade is taking too long; check your wallet');
   }
 
-  async function pollUntilDone(id) {
+  /** Follows the trade until the trade service settles it. `note`: what a stopped run left behind, kept in the message. */
+  async function pollUntilDone(id, note = '') {
     for (let i = 0; i < 60; i++) {
       const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
       if (p && ['confirmed', 'failed', 'unverified'].includes(p.status)) {
-        say('trade-msg', p.status === 'confirmed' ? 'Trade confirmed onchain.' : p.status === 'unverified' ? `Sent, but not verified: ${p.error}` : `Trade failed: ${p.error}`, p.status === 'confirmed' ? 'ok' : p.status === 'unverified' ? 'warn' : 'bad');
+        if (id !== latestTrade) return loadHistory(); // a newer trade owns the message; history shows this one
+        const msg = p.status === 'confirmed' ? 'Trade confirmed onchain.' : p.status === 'unverified' ? `Sent, but not verified: ${p.error}` : `Trade failed: ${p.error}`;
+        say('trade-msg', note ? `${msg} ${note}` : msg, p.status === 'failed' ? 'bad' : p.status === 'confirmed' && !note ? 'ok' : 'warn');
         return loadHistory();
       }
       await new Promise(r => setTimeout(r, 5000));

@@ -140,6 +140,8 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   assert.match(llms.body, /\[OpenAPI\]\(https:\/\/rektbull\.test\/v1\/openapi\.json\)/);
   assert.match((await get('/')).body, /<link rel="preload" href="\/fonts\/bricolage\.woff2" as="font" type="font\/woff2" crossorigin>/);
   assert.match((await fetch(`${base}/site.css`)).headers.get('cache-control'), /max-age=600/);
+  // The scripts (the signing guard and the pages that call it) are checked with the server on every load: one build.
+  for (const f of ['/guard.js', '/common.js', '/trade.js']) assert.equal((await fetch(`${base}${f}`)).headers.get('cache-control'), 'no-cache', f);
   const map = await get('/sitemap.xml');
   assert.match(map.type, /application\/xml/);
   const locs = [...map.body.matchAll(/<loc>([^<]*)<\/loc>/g)].map(m => m[1]);

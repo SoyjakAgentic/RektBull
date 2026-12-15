@@ -14,7 +14,23 @@ signing request goes through one of two choke points in `common.js`:
 
 - **EVM:** `RB.request`. For `eth_sendTransaction`, `wallet_sendCalls`, `eth_signTypedData_v4` (and v3, and plain),
   `personal_sign`, `eth_sign` and `eth_signTransaction` it calls `RBGuard.evm()` first. `RB.sendCalls` and every page
-  use `RB.request`, so none of them reaches the wallet without the guard.
+  use `RB.request`, so none of them reaches the wallet without the guard. It reads the wallet's chain once, checks
+  against it (0x's registry is read on that network), and a transaction without a `chainId` is sent naming that chain,
+  so the wallet refuses it if the network changed meanwhile; a network change while the guard reads (the wallet's
+  `chainChanged` event, or its chain read again after a registry read; a check that read nothing through the wallet
+  doesn't wait on it twice) voids the check, and nothing is signed. The whole check has
+  a 20-second deadline (each registry read its own 10): a wallet that stops answering stops it, refused, never a page
+  left waiting. Steps sent one at a time (a wallet without batches, or a
+  trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run
+  before the first is sent. A run is reported to the trade service when it ends (a step after the trade's own that
+  stops ends it, the trade still reported); a page closed while the wallet is still asked about a later step leaves the
+  trade unreported (docs/OPEN_ITEMS.md item 5).
+- **One build:** the guard (`/guard.js`), its pins (`/guard-pins.js`, never cached) and every page script are served
+  with `Cache-Control: no-cache` (checked with the server on each load), so a browser doesn't reuse an old script it
+  cached. That narrows a mix of builds but doesn't rule it out: each is its own request, so a page loading while a
+  deploy switches over can get some from each, and an open page keeps what it loaded until it's reloaded. Part B's
+  hosting split serves them under one build's names, which does rule it out; until then a deploy moves all traffic to
+  the new revision at once (no traffic split).
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
   then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
 
@@ -62,7 +78,7 @@ serves it.
 
 | Kind | Contract | Checked |
 |------|----------|---------|
-| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to; the Settler's `execute` pays the user and asks for more than nothing |
+| `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`, each read within 10 seconds or refused), never the API; the Settler's `execute` pays the user and asks for more than nothing |
 | `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
 | `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
@@ -84,7 +100,7 @@ a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module
 | CoW `Order`, `OrderCancellations` | CoW's settlement; the receiver is the user (or none) |
 | RektBull Meme Router `Order` | the pinned router on that chain; the account is the user; the executor is the pinned one |
 | Polymarket `Order`, `TypedDataSign`, `ClobAuth` | Polymarket's exchanges; signed for the user (or their Deposit Wallet); RektBull's builder codes |
-| Deposit Wallet `Batch` | for the wallet it names, and every call in it passes the EVM rules as that wallet |
+| Deposit Wallet `Batch` | for the wallet it names, and every call in it passes the EVM rules as that wallet (on Polygon; a 0x Settler in it is confirmed only with the wallet on Polygon, where the registry is read) |
 | Hyperliquid `ApproveAgent` | a key the page made itself, or an automatic grant's own key (named `rektbull-auto`) |
 | Hyperliquid `ApproveBuilderFee` | RektBull's builder, at most RektBull's highest rate |
 | Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |
@@ -105,7 +121,9 @@ associated token accounts of the user or a fee wallet; `ApproveChecked` only to 
 `Approve`, `SetAuthority` or burns; `CloseAccount` only back to the user; new accounts only for pinned programs. The
 order program only for `place_order`, `cancel_order`, `place_budget`, `cancel_budget`, `withdraw_position` and
 `close_volume_account`, with the pinned executor and checker; never the executor's instructions. An account in an
-address lookup table can't be read in the browser, so a transfer to one is refused.
+address lookup table can't be read in the browser, so a transfer or approval to one is refused; RektBull's builders
+keep what the guard reads (the fee's recipient, the order program's delegate) out of lookup tables (`compose` in
+`src/trade/solana.js`).
 
 ## Values the page made
 
@@ -116,9 +134,14 @@ deposit address, accepted only once it derives from the pinned xpub at the index
 
 ## What it can't check
 
-- **0x's Settler actions.** The guard checks that the swap pays the user, but not each action inside it. The most a
-  forged action could take is what the user approved to the AllowanceHolder for that one trade (always the exact
-  amount).
+- **0x's Settler actions, and a swap's size and price.** The guard confirms the swap goes through 0x's own Settler and
+  pays the user, but not each action inside it, nor that its amount and minimum are what the user asked for: it has no
+  price of its own. RektBull's builder approves the AllowanceHolder for exactly the trade, but a compromised API could
+  ask for a larger approval (the wallet shows its amount) and then a swap of it at a poor price. The guard checks only
+  where the tokens go first (0x's Settler) and who gets the output (the user, at no less than the named minimum); the
+  Settler's actions decide where the tokens go from there, and an action can pay someone else, so long as the user
+  still gets that minimum. So the most at risk is what the wallet approves to the AllowanceHolder, with only the swap's
+  named minimum sure to come back; never more than that.
 - **Relay's and LI.FI's calldata, and Jupiter's, pump.fun's, PumpSwap's and Relay's Solana instructions:** checked by
   address (they're pinned), not decoded. The server decodes and simulates each quote before the page sees it
   (docs/CROSSCHAIN.md, `src/trade/solana.js`).
@@ -126,6 +149,9 @@ deposit address, accepted only once it derives from the pinned xpub at the index
   from the API. The guard accepts it only under the automatic grant's name; a forged one could trade (never withdraw)
   the account until revoked. A later step: the signing service attests each key with a key of its own, pinned here.
 - **Polymarket orders' maker for a Deposit Wallet:** the wallet's address isn't derived in the browser.
+- **Whose deposit address it is.** A deposit address must derive from the pinned xpub, so the money only ever goes to
+  RektBull's own deposit addresses; but the index comes from the invoice, so a compromised API could name another
+  account's address and that account would be credited. Nothing leaves RektBull; the user would ask support for the credit.
 - **The pages themselves.** If the code that runs the guard were replaced, the guard would be too. That's why the pages
   move to their own bucket (below).
 
@@ -149,3 +175,7 @@ Pin its address in `src/pages/guardPins.js` (from the module the server's builde
 `public/guard.js` (`ABI` and `KINDS`) if its functions need checking, and add a case to `test/signingGuard.test.js`:
 what the server's builder prepares passes, and the same request with a swapped recipient, spender or executor is
 refused. A page flow the guard refuses in the browser tests (`test/browser/`) is a flow the pins don't cover yet.
+
+**Replacing a contract or program that holds users' state** (a new order program, Meme Router or budgets contract):
+keep the old one pinned for its exits (cancelling, revoking, withdrawing) for as long as anything is open on it, or
+users couldn't get out through RektBull's pages. Pre-launch there's nothing to keep; this belongs in that change.

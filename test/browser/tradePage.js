@@ -23,11 +23,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'high', flags: [{ id: 'upgradeable', severity: 'high', title: 'Its code can be replaced (a proxy)', evidence: 'Implementation: 0xabc' }] });
+  const quoted = []; // 0x's transactions, as quoted
   require('../../src/trade/zeroex').setTransport(async (path, params) => (params.sellToken.toLowerCase() === TOKEN
     ? (params.buyToken.toLowerCase() === '0x55d398326f99059ff775485246999027b3197955' // BNB Chain's USDT has 18 decimals
       ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(97n * 10n ** 18n), minBuyAmount: String(96n * 10n ** 18n) }
       : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '97000000', minBuyAmount: '96000000' })
-    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: zeroexCall({ taker: params.taker, sellToken: params.sellToken, sellAmount: params.sellAmount, buyToken: params.buyToken, minBuyAmount: '990000' }), value: '0', gas: '200000' } }));
+    : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '1000000', minBuyAmount: '990000', issues: { allowance: { spender: AH } }, transaction: { to: AH, data: (quoted.push(zeroexCall({ taker: params.taker, sellToken: params.sellToken, sellAmount: params.sellAmount, buyToken: params.buyToken, minBuyAmount: '990000' })), quoted.at(-1)), value: '0', gas: '200000' } }));
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
@@ -53,10 +54,17 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     let chainId = '0x1';
     const known = new Set(['0x1', '0x2105', '0xa4b1', '0x14a34']); // BNB Chain isn't, until it's added
     window.__added = [];
+    // Each guard check (between its chainChanged listener going on and off): how often it read the chain and the registry.
+    window.__checks = [];
     const provider = {
+      on: ev => { if (ev === 'chainChanged') window.__check = { reads: 0, calls: 0 }; },
+      removeListener: ev => { if (ev === 'chainChanged' && window.__check) { window.__checks.push(window.__check); window.__check = null; } },
       request: async ({ method, params }) => {
+        if (window.__check && method === 'eth_chainId') window.__check.reads++;
+        if (window.__check && method === 'eth_call') window.__check.calls++;
         if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [addr];
-        if (method === 'eth_chainId') return chainId;
+        if (method === 'eth_chainId') return window.__hangChainAfterCall && window.__callSeen ? new Promise(() => {}) : chainId; // a wallet that stops answering
+        if (method === 'eth_call') window.__callSeen = true;
         if (method === 'wallet_switchEthereumChain') {
           if (!known.has(params[0].chainId)) throw Object.assign(new Error('Unrecognized chain ID'), { code: 4902 });
           chainId = params[0].chainId; return null;
@@ -65,8 +73,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'personal_sign') return window.__sign(params[0]);
         if (method === 'eth_signTypedData_v4') return '0x' + '00'.repeat(65);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
-        if (method === 'eth_sendTransaction') return window.__sent(params[0]);
-        if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
+        // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
+        if (method === 'eth_call' && window.__moveOnCall) { window.__moveOnCall = false; chainId = '0xa4b1'; } // the user switches network mid-check
+        if (method === 'eth_call' && window.__hangAt && window.__n >= window.__hangAt) return new Promise(() => {}); // a read the wallet never answers
+        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler || (window.__flipAt && window.__n >= window.__flipAt) ? '77'.repeat(20) : '5e'.repeat(19) + '01');
+        if (method === 'eth_sendTransaction') { window.__n = (window.__n || 0) + 1; return window.__sent(params[0]); }
+        if (method === 'eth_getTransactionReceipt') return { status: window.__failHash === params[0] ? '0x0' : '0x1' };
         throw new Error('stand-in wallet: ' + method);
       },
     };
@@ -105,9 +117,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     assert.equal(sent[0].to.toLowerCase(), '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913');
     assert.equal(sent[1].to.toLowerCase(), AH);
-    const [operator, , , target, inner] = new ethers.Interface(['function exec(address,address,uint256,address,bytes)']).decodeFunctionData('exec', sent[1].data);
-    assert.deepEqual([operator, target], [zeroexCall.SETTLER, zeroexCall.SETTLER].map(ethers.getAddress), '0x\'s transaction, as quoted');
-    assert.ok(inner.length > 10);
+    assert.ok(quoted.includes(sent[1].data), '0x\'s transaction, exactly as quoted');
     await page.getByText('submitted').first().waitFor();
     const { rows: [first] } = await db.query('SELECT plan FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
     assert.equal(first.plan.one_click, true);
@@ -193,13 +203,96 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#ack').waitFor(); // the stand-in token check's high risk, confirmed again after the side switch above
     await page.check('#ack');
     await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
+    // Sent one step at a time (as with a fee), the trade is checked whole first: a swap the guard refuses stops it
+    // before the approval goes out.
+    await page.evaluate(() => { window.__otherSettler = true; });
+    await page.click('#go');
+    await page.getByText(/registry doesn't name/).first().waitFor();
+    assert.equal(sent.length, 6, 'not even the approval is sent when the swap would be refused');
+    await page.evaluate(() => { window.__otherSettler = false; });
+    // A network change while the guard reads 0x's registry voids the check: nothing is signed.
+    await page.evaluate(() => { window.__moveOnCall = true; });
+    await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
+    await page.click('#go');
+    await page.getByText(/changed network while RektBull was checking/).first().waitFor();
+    assert.equal(sent.length, 6, 'nothing sent after a network change mid-check');
+    await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
     await page.click('#go');
     await sentNow(8);
     assert.deepEqual(sent.slice(6).map(t => [t.maxPriorityFeePerGas, t.maxFeePerGas]), [['0x3b9aca00', '0x2cb417800'], ['0x3b9aca00', '0x2cb417800']], 'both steps carry the fee');
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
-    console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain');
+    console.log('✔ speed: with Fast saved, both steps of a trade go to the wallet with the fee read from the chain; the whole trade is checked before the first');
+    // The wallet's chain is read again only after a registry read: a check that read nothing through the wallet (an
+    // approval) waits on it once, not twice, before its step goes out.
+    const checks = await page.evaluate(() => window.__checks);
+    assert.ok(checks.some(c => c.calls === 0) && checks.some(c => c.calls > 0 && c.reads === 2), 'both kinds of check ran');
+    assert.ok(checks.filter(c => c.calls === 0).every(c => c.reads === 1), 'no second chain read without a registry read');
+    console.log('✔ the chain is read again only after a registry read');
 
-    sent.splice(2, 6); // the rest of this test counts from the first trade
+    // A step after the trade's own one that stops (here 0x's registry names another Settler by the time the swap out of
+    // VIRTUAL is checked, after a curve sale) doesn't drop the trade: it's submitted, and the page says what wasn't sent.
+    const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    const approve = new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [AH, 5n]);
+    const swap0x = () => zeroexCall({ taker: wallet.address, sellToken: USDC, sellAmount: '5', buyToken: TOKEN, minBuyAmount: '1' });
+    let submitted = null;
+    await page.route('**/v1/trading/trades', r => r.request().method() !== 'POST' ? r.fallback() : r.fulfill({ json: {
+      id: '00000000-0000-4000-8000-00000000c0de', chain: 'base', fees: { max_fee_per_gas: '0x2cb417800', max_priority_fee_per_gas: '0x3b9aca00' },
+      calls: { chainId: '0x2105', confirm_step: 'swap', calls: [
+        { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'swap', to: AH, value: '0x0', data: swap0x() },
+        { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'from_virtual', to: AH, value: '0x0', data: swap0x() },
+      ] } } }));
+    await page.route('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de', r => r.fulfill({ json: { id: '00000000-0000-4000-8000-00000000c0de', status: 'confirmed' } }));
+    await page.route('**/v1/trading/proposals/*/submitted', r => { submitted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
+    await page.evaluate(() => { window.__flipAt = window.__n + 3; }); // after the approval, the swap and the next approval
+    await page.fill('#amount', '21');
+    await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent/ }).waitFor();
+    assert.match(await page.textContent('#trade-msg'), /An approval sent after the trade \(0x0000…0011\) went through and is still active/, 'the approval left behind is named');
+    await page.locator('#trade-msg', { hasText: 'Trade confirmed onchain.' }).waitFor();
+    assert.match(await page.textContent('#trade-msg'), /wasn't sent.*still active/, 'the note stays once the trade is confirmed');
+    assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
+    assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
+    assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
+    await page.evaluate(() => { window.__flipAt = 0; });
+    // A step sent after the trade that fails onchain is reported as sent, with its hash: not as unsent.
+    await page.evaluate(n => { window.__failHash = '0x' + String(n + 3).padStart(64, '0'); }, sent.length);
+    await page.fill('#amount', '22');
+    await page.locator('#plan', { hasText: 'Buy $22.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /next step, an approval \(0x0000…0014\), was sent, but a step of this trade failed onchain/ }).waitFor();
+    const failedMsg = await page.textContent('#trade-msg');
+    assert.match(failedMsg, /If that approval went through after all/);
+    assert.doesNotMatch(failedMsg, /went through and is still active/, 'a failed approval isn\'t called active');
+    assert.equal(sent.length, 14, 'the approval, the trade and the next approval; nothing after the failed one');
+    assert.equal(submitted.tx_hash, '0x' + String(13).padStart(64, '0'));
+    await page.evaluate(() => { window.__failHash = null; });
+    // A registry read the wallet never answers, after the trade's own step, stops the run at its deadline: the trade is
+    // still submitted, never left waiting with the page.
+    await page.evaluate(() => { window.__hangAt = window.__n + 3; });
+    await page.fill('#amount', '23');
+    await page.locator('#plan', { hasText: 'Buy $23.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /next step, the swap out of VIRTUAL, wasn't sent: .*couldn't confirm/ }).waitFor({ timeout: 30000 });
+    assert.equal(sent.length, 17, 'the approval, the trade and the next approval; not the swap left unchecked');
+    assert.equal(submitted.tx_hash, '0x' + String(16).padStart(64, '0'), 'the trade is submitted');
+    assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
+    await page.evaluate(() => { window.__hangAt = 0; });
+    // A wallet that stops answering the check's last read (its chain, read again after the registry's) stops the run at
+    // the check's own deadline: here the whole trade's check, so nothing is sent.
+    await page.evaluate(() => { window.__hangChainAfterCall = true; window.__callSeen = false; });
+    await page.fill('#amount', '24');
+    await page.locator('#plan', { hasText: 'Buy $24.00' }).waitFor();
+    await page.click('#go');
+    await page.locator('#trade-msg', { hasText: /Your wallet didn't answer while RektBull was checking this/ }).waitFor({ timeout: 40000 });
+    assert.equal(sent.length, 17, 'nothing sent');
+    await page.evaluate(() => { window.__hangChainAfterCall = false; });
+    await page.unroute('**/v1/trading/trades');
+    await page.unroute('**/v1/trading/proposals/*/submitted');
+    await page.unroute('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de');
+    console.log('✔ a step after the trade\'s own that stops doesn\'t drop the trade: it\'s submitted, and the page says what wasn\'t sent');
+
+    sent.splice(2, 15); // the rest of this test counts from the first trade
 
     await page.fill('#l-day', '25000');
     assert.equal(await page.isVisible('#confirm-wrap'), true, 'above the defaults asks for confirmation');

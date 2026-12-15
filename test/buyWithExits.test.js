@@ -43,10 +43,22 @@ function orderFromPlace(data, owner) {
   return Buffer.concat([op.DISC.order, Buffer.from(enc.encode(owner)), d.subarray(16, 48), d.subarray(48, 80), d.subarray(80, 112), d.subarray(112, 113), d.subarray(113, 129), Buffer.alloc(8), d.subarray(129, 145), d.subarray(8, 16), Buffer.from([255])]);
 }
 
-function stage(t, { orders = true, volumes = false, curve = true } = {}) {
+const OWN_TABLE = 'RektBu11Tab1e111111111111111111111111111111';
+function stage(t, { orders = true, volumes = false, curve = true, table = false } = {}) {
   const st = { sims: [] };
   const saved = { ...env };
-  Object.assign(env, { solanaOrdersEnabled: orders, solanaOrdersProgramId: PROGRAM, solanaOrdersExecutor: EXECUTOR, solanaOrdersFeeWallet: FEE_WALLET, solanaOrdersLookupTable: '', swapFeeWalletSolana: FEE_WALLET });
+  Object.assign(env, { solanaOrdersEnabled: orders, solanaOrdersProgramId: PROGRAM, solanaOrdersExecutor: EXECUTOR, solanaOrdersFeeWallet: FEE_WALLET, solanaOrdersLookupTable: table ? OWN_TABLE : '', swapFeeWalletSolana: FEE_WALLET });
+  // RektBull's own lookup table (docs/SOLANA_ORDERS.md): the program's delegate, the fee wallet, wrapped SOL, the token programs.
+  if (table) {
+    st.tableReady = op.delegateOf(PROGRAM).then(delegate => {
+      // The user's account for the coin comes after the two that must stay readable: its index must not shift.
+      return op.ataOf(USER, op.P.token2022, PUMP).then(ata => {
+        st.table = [delegate, FEE_WALLET, ata, op.WSOL, op.P.token, op.P.token2022];
+        TABLES[OWN_TABLE] = { owner: 'AddressLookupTab1e1111111111111111111111111', data: [Buffer.concat([Buffer.alloc(56), ...st.table.map(a => Buffer.from(enc.encode(k.address(a))))]).toString('base64'), 'base64'] };
+      });
+    });
+    t.after(() => { delete TABLES[OWN_TABLE]; });
+  }
   jupiter.setTransport(async (p, params) => {
     if (p === '/build') return fixture('buy-pump');
     if (p === '/order') return { outAmount: '9600000' };
@@ -130,6 +142,28 @@ test('a stop-loss in the same transaction as a pump.fun buy: placed for what the
   assert.equal(approve.data.readBigUInt64LE(1), MIN_OUT, 'an approval for exactly those coins');
   // The buy itself is unchanged: the fee transfer still goes, and the orders come after it.
   assert.ok(ixs.findIndex(i => i.program === PROGRAM) > ixs.findIndex(i => i.program === op.P.system && i.data.readUInt32LE(0) === 2));
+});
+
+test('with RektBull\'s lookup table: the delegate and the fee wallet stay readable, and the browser\'s signing guard passes the buy', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const st = stage(t, { volumes: true, table: true });
+  await st.tableReady;
+  const p = await buy({ stop_loss: true, stop_pct: 20, floor_pct: 40 });
+  assert.equal(p.summary.exits.orders.length, 1);
+  const { t: tx } = decode(p.solana.transaction);
+  const m = k.getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+  const delegate = await op.delegateOf(PROGRAM);
+  assert.ok(m.staticAccounts.includes(delegate), 'the approval\'s delegate is a static key');
+  assert.ok(m.staticAccounts.includes(FEE_WALLET), 'the fee\'s recipient is a static key');
+  // What the chain loads from RektBull's table, by index: the user's account for the coin, at its own index (not shifted).
+  const own = (m.addressTableLookups || []).find(l => l.lookupTableAddress === OWN_TABLE);
+  assert.ok(own, 'the table still carries the user\'s account for the coin');
+  const loaded = [...own.writableIndexes, ...own.readonlyIndexes].map(i => st.table[i]);
+  assert.deepEqual(loaded, [st.table[2]], 'the chain loads exactly that account, at its index');
+  // The guard, with the pins the page would get, passes it (it refuses what it can't read).
+  const { createGuard } = require('../public/guard');
+  const pins = JSON.parse(JSON.stringify(require('../src/pages/guardPins').build(env)));
+  const g = createGuard({ pins, ethers: require('ethers'), location: { host: 'rektbull.test', origin: 'https://rektbull.test', pathname: '/trade' } });
+  await g.solana(Uint8Array.from(Buffer.from(p.solana.transaction, 'base64')), { address: USER });
 });
 
 test('too big for one transaction: the largest set that fits, saying what was left out', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

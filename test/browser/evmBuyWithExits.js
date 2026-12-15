@@ -69,6 +69,8 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
         if (method === 'personal_sign') return window.__sign(params[0]);
         if (method === 'eth_signTypedData_v4') return window.__signTyped(params[1]);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
+        // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
+        if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + '5e'.repeat(19) + '01';
         if (method === 'eth_sendTransaction') return window.__sent(params[0]);
         if (method === 'eth_getTransactionReceipt') return { status: '0x1' };
         throw new Error('stand-in wallet: ' + method);

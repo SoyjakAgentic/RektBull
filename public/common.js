@@ -56,9 +56,47 @@
     if (!window.RBGuard) throw Object.assign(new Error('RektBull\'s signing guard didn\'t load, so nothing can be signed on this page. Reload it.'), { code: 'rb_guard' });
     return window.RBGuard;
   }
+  /**
+   * Runs the guard on a request without sending it, and returns the chain it checked it against: one read of the
+   * wallet's chain, which the registry reads (`call`) and the request itself are then bound to.
+   */
+  const CHECK_DEADLINE_MS = 20000; // above the guard's own 10 seconds per registry read
+  async function check(method, params = []) {
+    const p = state.provider;
+    // A network change while the guard reads (0x's registry, through the wallet) voids the check: the wallet's own event,
+    // and, after a registry read, its chain read again, so the answers and the request are for the chain the guard checked.
+    let moved = false;
+    const onMove = () => { moved = true; };
+    if (typeof p.on === 'function') p.on('chainChanged', onMove);
+    // The whole check has a deadline: a wallet that never answers a read stops it (nothing signed), never holds the page.
+    let timer;
+    try {
+      return await Promise.race([
+        (async () => {
+          const chainId = await p.request({ method: 'eth_chainId' });
+          let read = false;
+          await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => { read = true; return p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }); } });
+          // The chain is read again only when the guard read through the wallet (0x's registry): those answers depend on
+          // it. Otherwise the request is bound to the chain read above (a transaction names it), and a second read would
+          // only be one more wait on the wallet before a step goes out.
+          const after = read ? await p.request({ method: 'eth_chainId' }) : chainId;
+          if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
+            throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
+          }
+          return chainId;
+        })(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('Your wallet didn\'t answer while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_check_timeout' })), CHECK_DEADLINE_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (typeof p.removeListener === 'function') p.removeListener('chainChanged', onMove);
+    }
+  }
   async function request(method, params = []) {
     if (guard().SIGNING.has(method)) {
-      await guard().evm(method, params, { address: state.address, chainId: () => state.provider.request({ method: 'eth_chainId' }) });
+      const chainId = await check(method, params);
+      // A transaction names the chain the guard checked, so the wallet refuses it if the network changed meanwhile.
+      if (method === 'eth_sendTransaction' && params[0] && params[0].chainId === undefined) params = [{ ...params[0], chainId }, ...params.slice(1)];
     }
     return state.provider.request({ method, params });
   }
@@ -506,6 +544,8 @@
     } catch (err) {
       if (!unsupported(err)) throw err;
     }
+    // One at a time: every step checked first, so a step the guard would refuse stops the run before anything is sent.
+    await check('wallet_sendCalls', [{ version: '2.0.0', chainId: p.chain_id, from: state.address, calls: p.calls.map(c => ({ to: c.to, data: c.data, value: c.value })) }]);
     const hashes = [];
     for (const c of p.calls) {
       const hash = await request('eth_sendTransaction', [{ from: state.address, to: c.to, data: c.data, value: c.value }]);
@@ -520,7 +560,7 @@
   window.RB = {
     walletApps, isPhone,
     sendCalls, sleep, markdown, toast,
-    state, el, say, api, short, usd, request, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
+    state, el, say, api, short, usd, request, check, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
     connect, signIn, link, SOL_CHAIN, base58, solSend,

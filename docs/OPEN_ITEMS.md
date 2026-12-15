@@ -130,9 +130,34 @@ takeover of the API can't replace the guard.
 **Part A, the guard, built:** `public/guard.js` at the two signing choke points in `public/common.js` (`RB.request`,
 `RB.solSend`), its pins from `src/pages/guardPins.js`, docs/SIGNING_GUARD.md, `test/signingGuard.test.js`. What it
 can't check is listed in docs/SIGNING_GUARD.md; the next step there is a signing-service attestation of each
-Hyperliquid automatic key. **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
+Hyperliquid automatic key. Follow-up on the Trade desk: a one-by-one run that stops after the trade (a Virtuals or
+four.meme sale whose conversion out of VIRTUAL or BNB didn't go out) is submitted and the page says what was left (each
+approval, the unsent conversion), but the proposal keeps only the first hash of each step; and a run that stops before
+the trade (an approval mined, then the swap refused) cancels the proposal with no hash on it, though the page names the
+approval. Keep every transaction a run sent on the proposal, cancelled or not, shown in history with any approval still
+to clear, and a "finish the conversion" action that swaps only the unsent leg. Report the trade as soon as its own step
+is sent, so a page closed while the wallet is still asked about a later step (a conversion, a four.meme fee) still has
+it settled; today the run is reported when it ends. Tried in PR #190 and taken back out, because doing it safely needs:
+the trade's position recorded from its own receipt without waiting for the later steps; the later steps' fees
+reconciled on their own (a fee step reported after the trade is confirmed, even much later, verified and counted once,
+its Points credited then); the early report and the rest each with a request deadline and retries; and the page keeping
+any hash not yet acknowledged and sending it again. (The guard's own checks already have deadlines, so a wallet that
+stops answering can't hold a run.) Recording the trade's position from its own receipt also fixes a gap already on
+main, early report or not: `sentFor` (`src/trade/positions.js`) waits for every reported step to be mined, so a later
+sale of the same coin can settle first, find no position to reduce, and the buy then records a holding that was sold;
+and the other way round, a sale reported late (its page still checking a conversion, or another tab's buy reported
+first) shrinks the cost of a holding bought after it. Settle each account's trades of a coin in the chain's order of
+their own transactions (block, then index), whatever order their reports arrive in.
+And a four.meme buy paid in BNB whose fee transfer didn't go out (refused in the wallet, or its check ran out of time)
+is recorded without the fee; a fee-only step to send it afterwards belongs with the fee reconciliation above.
+**Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
 balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
-from committed configuration with a boot check that the server's settings match, and the deploy runbook).
+from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
+its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
+serve them under one build's names, so a browser can't hold a new guard with old pins or an old page script, or the
+other way round. (The `no-cache` headers on scripts, in place now, only stop reuse of an old cached copy: separate
+requests can still cross a deploy's switchover, so until the build's names are in place a deploy moves all traffic at
+once.)
 
 ## 6. The security thread on PR #182
 

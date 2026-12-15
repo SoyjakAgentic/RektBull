@@ -215,13 +215,18 @@ function transferIx(from, to, lamports) {
  * The unsigned version-0 transaction, base64: our compute budget, Jupiter's
  * setup, swap and cleanup (its own compute budget left out), then the fee.
  */
-function compose({ wallet, b, fee, units, microLamports, extra = [], tables: ownTables = {} }) {
+function compose({ wallet, b, fee, units, microLamports, extra = [], tables: ownTables = {}, shown = [] }) {
   const ixs = [cuLimitIx(units), ...(microLamports > 0 ? [cuPriceIx(microLamports)] : []),
     ...(b.setupInstructions || []).map(toIx), toIx(b.swapInstruction), ...(b.cleanupInstruction ? [toIx(b.cleanupInstruction)] : []), ...(b.otherInstructions || []).map(toIx),
     ...(fee && fee.lamports > 0n ? [transferIx(wallet, fee.wallet, fee.lamports)] : []), ...extra];
   const blockhash = k.getBase58Decoder().decode(Uint8Array.from(b.blockhashWithMetadata.blockhash));
   // Jupiter's lookup tables, and with exits, RektBull's own (the order program's fixed accounts: read from the chain).
-  const tables = Object.fromEntries(Object.entries({ ...(b.addressesByLookupTableAddress || {}), ...ownTables }).map(([t, list]) => [k.address(t), list.map(x => k.address(x))]));
+  // Never through a table: what the browser's signing guard must read (public/guard.js): the fee's recipient, and with
+  // exits the order program's delegate. A table entry is only an index to the guard, which refuses what it can't read.
+  // Each is masked in place by the table's own address (never an account of the transaction), so every other entry keeps
+  // its index: the chain reads the index, not the address.
+  const keep = new Set([fee?.wallet, ...shown].filter(Boolean));
+  const tables = Object.fromEntries(Object.entries({ ...(b.addressesByLookupTableAddress || {}), ...ownTables }).map(([t, list]) => [k.address(t), list.map(x => k.address(keep.has(x) ? t : x))]));
   const msg = k.pipe(
     k.createTransactionMessage({ version: 0 }),
     m => k.setTransactionMessageFeePayer(k.address(wallet), m),
@@ -271,14 +276,14 @@ async function simulate(transaction, addresses) {
 const tokenAmount = acct => (acct?.data?.[0] ? Buffer.from(acct.data[0], 'base64').readBigUInt64LE(64) : 0n);
 
 /** Builds, simulates and sizes the transaction. Returns the composed transaction and what the simulation saw. */
-async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {} }) {
+async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [] }) {
   await checkLookupTables(b);
-  const first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), extra, tables });
+  const first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), extra, tables, shown });
   const sim = await simulate(first.transaction, watch);
   const units = Math.min(CU_MAX, Math.ceil(Math.max(sim.units, 50_000) * CU_HEADROOM));
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
   const microLamports = chosen === null ? jupiterPrice(b) : chosen;
-  const tx = compose({ wallet, b, fee, units, microLamports, extra, tables });
+  const tx = compose({ wallet, b, fee, units, microLamports, extra, tables, shown });
   const priorityLamports = BigInt(Math.ceil(units * microLamports / 1e6));
   return { ...tx, sim, units, microLamports, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
 }
@@ -408,7 +413,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       if (plan?.off) { exitNote = `No exits were added: ${plan.off}`; break; }
       if (!v.volumes && !plan.volumesWanted && tries.indexOf(v) === 1) continue; // nothing to leave out: the same as the try before
       try {
-        built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables });
+        built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown });
         exitPlan = plan;
         if (v.kinds.length < asked.length) exitNote = 'Only the stop-loss fitted in the buy\'s transaction: place the take-profit from Orders on Solana once the buy has landed.';
         break;
