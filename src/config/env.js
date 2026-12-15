@@ -197,7 +197,7 @@ const env = {
   // chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain development).
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
-    const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION);
+    const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION || process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION);
     return live ? { bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] } : {};
   })(),
   solanaJitoUrl: (() => {

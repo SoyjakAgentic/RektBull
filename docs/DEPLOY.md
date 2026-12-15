@@ -184,6 +184,11 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
 2. Three backend buckets on it (each adds its own headers), and the API as a serverless backend:
    ```bash
    for b in assets pages tg; do gcloud compute backend-buckets create rektbull-site-$b --gcs-bucket-name=rektbull-site; done
+   # A serverless NEG can only name a Cloud Run service that exists (Google's docs), and CI checks the load balancer
+   # before its first deploy of rektbull-api, so on a new project start rektbull-api from Google's sample image; the
+   # first CI deploy replaces it (and it answers nothing but the sample page until then, only through the load balancer):
+   gcloud run deploy rektbull-api --image=us-docker.pkg.dev/cloudrun/container/hello --region=us-central1 \
+     --ingress=internal-and-cloud-load-balancing --no-allow-unauthenticated
    gcloud compute network-endpoint-groups create rektbull-api-neg --region=us-central1 \
      --network-endpoint-type=serverless --cloud-run-service=rektbull-api
    gcloud compute backend-services create rektbull-api --global --load-balancing-scheme=EXTERNAL_MANAGED

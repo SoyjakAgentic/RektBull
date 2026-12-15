@@ -320,8 +320,13 @@ gcloud run services update rektbull-api --region=us-central1 \
 
 **B. First deploy**
 
-7. A Cloud Build trigger on pushes to `main`, using `cloudbuild.yaml`, with
-   `_DEPLOY_TRADE=false`. Run it once by hand.
+7. The site's bucket and load balancer first (DEPLOY.md, "Hosting", "Setting it up":
+   it starts `rektbull-api` from Google's sample image, because the load balancer
+   needs it to exist and CI checks the load balancer before it deploys the API). Then
+   a Cloud Build trigger on pushes to `main`, using `cloudbuild.yaml`, with
+   `_DEPLOY_TRADE=false`. Run it once by hand. The public settings come with the
+   image (`deploy/public-settings.json`), so the first revision passes the boot
+   check without any settings on the services.
 8. Set the other settings (section 4) on both services (the public ones,
    such as fee wallets and contract addresses, go in `deploy/public-settings.json`
    instead, which the services read). Run the trigger again
@@ -329,7 +334,7 @@ gcloud run services update rektbull-api --region=us-central1 \
 9. Check the worker log says `worker started: deposit watcher and risk
    monitor`, and the API log has no startup errors (a service whose public
    settings differ from `deploy/public-settings.json` refuses to start and says
-   which). The site's bucket and load balancer come first (DEPLOY.md, "Hosting").
+   which).
 
 **C. Domain and email (you add the records; Claude gives them and checks)**
 

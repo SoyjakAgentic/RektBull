@@ -22,6 +22,7 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
   assert.deepEqual(defaults({}), [{}, '']);
   assert.equal(defaults({ NODE_ENV: 'production' })[0].bsc.length, 2);
   assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] }, '']);
+  assert.equal(defaults({ KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION: 'projects/p/k/1' })[0].bsc.length, 2, 'the budgets\' executor key too (Meme and DEX Budgets)');
   assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, 'https://mainnet.block-engine.jito.wtf']);
   assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1', SOLANA_JITO_URL: 'off', MEME_PRIVATE_SEND: '{}' }), [{}, '']);
   env.memePrivateSend = { bsc: ['https://rpc.48.club', 'http://insecure.example', 'https://bsc.blockrazor.xyz/fullprivacy'] };

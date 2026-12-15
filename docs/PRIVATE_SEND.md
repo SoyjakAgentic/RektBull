@@ -124,8 +124,13 @@ Unset, they're on wherever real fills can be sent: production
 (`NODE_ENV=production`, as the Dockerfile sets it), or a KMS executor key for
 that chain (`KMS_MEME_EXECUTOR_KEY_VERSION` for BNB Chain,
 `KMS_SOLANA_EXECUTOR_KEY_VERSION` for Solana), as a local Docker Compose run
-with real fills would have. Anywhere else uses none, so tests and development
-never reach these services.
+with real fills would have (the budgets' executor key,
+`KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION`, counts for BNB Chain too). Anywhere
+else uses none, so tests and development never reach these services. Anyone
+running real fills outside production who wants them sent the ordinary way
+sets `MEME_PRIVATE_SEND` to `{}` and `SOLANA_JITO_URL` to `off`: otherwise the
+signed fills go to 48 Club and BlockRazor (BNB Chain) or to Jito, with a tip
+of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 
 None of these is a secret. No key is needed for the defaults.
 
