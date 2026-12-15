@@ -67,6 +67,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         if (method === 'eth_signTypedData_v4') return '0x' + '00'.repeat(65);
         if (method === 'wallet_sendCalls') throw Object.assign(new Error('Method not supported'), { code: 4200 });
         // 0x's registry, as the wallet's network answers it: test/helpers/zeroexCall.js's Settler (the guard confirms it).
+        if (method === 'eth_call' && window.__moveOnCall) { window.__moveOnCall = false; chainId = '0xa4b1'; } // the user switches network mid-check
         if (method === 'eth_call' && params[0].to.toLowerCase() === '0x00000000000004533fe15556b1e086bb1a72ceae') return '0x' + '00'.repeat(12) + (window.__otherSettler || (window.__flipAt && window.__n >= window.__flipAt) ? '77'.repeat(20) : '5e'.repeat(19) + '01');
         if (method === 'eth_sendTransaction') { window.__n = (window.__n || 0) + 1; return window.__sent(params[0]); }
         if (method === 'eth_getTransactionReceipt') return { status: window.__failHash === params[0] ? '0x0' : '0x1' };
@@ -201,6 +202,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.getByText(/registry doesn't name/).first().waitFor();
     assert.equal(sent.length, 6, 'not even the approval is sent when the swap would be refused');
     await page.evaluate(() => { window.__otherSettler = false; });
+    // A network change while the guard reads 0x's registry voids the check: nothing is signed.
+    await page.evaluate(() => { window.__moveOnCall = true; });
+    await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
+    await page.click('#go');
+    await page.getByText(/changed network while RektBull was checking/).first().waitFor();
+    assert.equal(sent.length, 6, 'nothing sent after a network change mid-check');
     await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
     await page.click('#go');
     await sentNow(8);

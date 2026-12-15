@@ -61,9 +61,23 @@
    * wallet's chain, which the registry reads (`call`) and the request itself are then bound to.
    */
   async function check(method, params = []) {
-    const chainId = await state.provider.request({ method: 'eth_chainId' });
-    await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => state.provider.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
-    return chainId;
+    const p = state.provider;
+    // A network change while the guard reads (0x's registry, through the wallet) voids the check: the wallet's own event,
+    // and its chain read again afterwards, so the answers and the request are for the chain the guard checked.
+    let moved = false;
+    const onMove = () => { moved = true; };
+    if (typeof p.on === 'function') p.on('chainChanged', onMove);
+    try {
+      const chainId = await p.request({ method: 'eth_chainId' });
+      await guard().evm(method, params, { address: state.address, chainId, call: (to, data) => p.request({ method: 'eth_call', params: [{ to, data }, 'latest'] }) });
+      const after = await p.request({ method: 'eth_chainId' });
+      if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
+        throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
+      }
+      return chainId;
+    } finally {
+      if (typeof p.removeListener === 'function') p.removeListener('chainChanged', onMove);
+    }
   }
   async function request(method, params = []) {
     if (guard().SIGNING.has(method)) {

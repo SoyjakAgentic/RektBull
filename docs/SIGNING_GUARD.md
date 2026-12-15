@@ -16,7 +16,8 @@ signing request goes through one of two choke points in `common.js`:
   `personal_sign`, `eth_sign` and `eth_signTransaction` it calls `RBGuard.evm()` first. `RB.sendCalls` and every page
   use `RB.request`, so none of them reaches the wallet without the guard. It reads the wallet's chain once, checks
   against it (0x's registry is read on that network), and a transaction without a `chainId` is sent naming that chain,
-  so the wallet refuses it if the network changed meanwhile. Steps sent one at a time (a wallet without batches, or a
+  so the wallet refuses it if the network changed meanwhile; a network change while the guard reads (the wallet's
+  `chainChanged` event, or its chain read again afterwards) voids the check, and nothing is signed. Steps sent one at a time (a wallet without batches, or a
   trade with a chosen fee) are all checked together first (`RB.check`), so a step the guard would refuse stops the run
   before the first is sent.
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
