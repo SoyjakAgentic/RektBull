@@ -344,6 +344,17 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   await orders.tick();
   pf = await fillsOf();
   assert.deepEqual(pf.map(f => [f.state, !!f.public_at, f.public_retry]), [['sent', true, true], ['sent', true, false]], 'an RPC that can\'t be reached fails nothing; the earlier one stays marked as maybe sent, due a retry');
+  // RektBull's emergency stop holds every fill: one due a retry isn't sent again while it's on.
+  {
+    const stops = require('../src/admin/stops'), admin = { wallet: 'admin', reason: 'test' };
+    const hold = chain.onBroadcast;
+    let retried = 0;
+    chain.onBroadcast = raw => { if (raw === low.raw_tx) retried++; return hold(raw); };
+    await stops.set('auto_trading', true, admin);
+    try { await orders.tick(); } finally { await stops.set('auto_trading', false, admin); chain.onBroadcast = hold; }
+    assert.equal(retried, 0, 'not sent again under the stop');
+    assert.ok((await fillsOf()).find(f => f.order_id === low.order_id).public_retry, 'still due its retry once the stop is off');
+  }
   // The usual way refuses the earlier one: it can't land, nor can the later, whose nonce comes after it. Both are filled again.
   chain.onBroadcast = raw => { if (raw === low.raw_tx) throw new Error('insufficient funds for gas * price + value'); };
   await db.query(`UPDATE meme_order_fills SET created_at = now() - interval '20 seconds' WHERE order_id = $1`, [low.order_id]);

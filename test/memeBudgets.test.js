@@ -342,6 +342,46 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
     assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
     // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
     assert.equal((await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE id = $1 AND state = 'sent' AND public_at IS NULL`, [old.id])).rowCount, 0);
+    // RektBull's emergency stop: a buy due a retry isn't sent again while it's on (a retry is a new send); a sale is, like every exit.
+    const stops = require('../src/admin/stops'), admin = { wallet: '0x' + 'ad'.repeat(20), reason: 'test' };
+    await stops.set('auto_trading', true, admin);
+    try {
+      await db.query(`UPDATE meme_budget_trades SET side = 'buy' WHERE id = $1`, [old.id]);
+      const sentAtStop = chain.sent.length;
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentAtStop, 'no buy sent again under the stop');
+      assert.ok((await row()).public_retry, 'still due its retry once the stop is off');
+      await db.query(`UPDATE meme_budget_trades SET side = 'sell' WHERE id = $1`, [old.id]);
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentAtStop + 1, 'a sale is sent again under the stop');
+      assert.equal((await row()).public_retry, false);
+    } finally {
+      await stops.set('auto_trading', false, admin);
+      await db.query(`UPDATE meme_budget_trades SET side = $2, public_retry = true WHERE id = $1`, [old.id, old.side]);
+    }
+    // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
+    // receipts can't be read, its others wait for the next pass.
+    await db.query(
+      `INSERT INTO meme_budget_trades (budget_id, chain, side, token, venue, amount_in, min_out, reason, tx_hash, state, sent_via)
+       SELECT t.budget_id, c.chain, t.side, t.token, t.venue, t.amount_in, t.min_out, 'test: one chain down', '0x' || lpad(to_hex(g + c.k), 64, '0'), 'sent', 'public'
+         FROM meme_budget_trades t, generate_series(1, 101) g, (VALUES ('bsc', 0), ('base', 1000)) c(chain, k) WHERE t.id = $1 AND (c.chain = 'bsc' OR g = 101)`, [old.id]);
+    const asked = { bsc: 0, base: [] };
+    const live = plainProvider;
+    await db.query(`UPDATE meme_budget_trades SET state = 'landed' WHERE id = $1`, [old.id]); // out of this pass
+    budgets._setProvider(name => {
+      const q = Object.create(live(name));
+      q.getTransactionReceipt = async h => {
+        if (name === 'bsc') { asked.bsc++; throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }); }
+        asked.base.push(h); return null;
+      };
+      return q;
+    });
+    try { await budgets.confirmTrades(); } finally { budgets._setProvider(live); }
+    assert.ok(asked.base.includes('0x' + (1101).toString(16).padStart(64, '0')), 'the other chain\'s newest trade is read');
+    assert.equal(asked.bsc, 1, 'the chain that can\'t be reached is asked once a pass');
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM meme_budget_trades WHERE reason = 'test: one chain down' AND state = 'sent'`)).rows[0].n, 102, 'none settled');
+    await db.query(`DELETE FROM meme_budget_trades WHERE reason = 'test: one chain down'`);
+    await db.query(`UPDATE meme_budget_trades SET state = 'sent' WHERE id = $1`, [old.id]);
     const rpc2 = new ethers.JsonRpcProvider('http://127.0.0.1:1', 1, { staticNetwork: true });
     chain.broadcastError = rpc2.getRpcError({ method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' }, { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'insufficient funds for gas' } });
     rpc2.destroy();

@@ -943,23 +943,30 @@ async function triggers() {
 
 /** The fills sent earlier: confirmed from the router's Filled event, or failed. */
 async function confirmFills() {
+  // Up to 100 per chain, so a chain whose RPC can't be reached (its fills kept as sent) never holds up another's.
   const { rows } = await db.query(
-    `SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount
-       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent' ORDER BY f.id LIMIT 100`);
+    `SELECT * FROM (SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount,
+            row_number() OVER (PARTITION BY o.chain ORDER BY f.id) AS chain_rank
+       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
+  // RektBull's emergency stop holds every fill, so no fill is sent the usual way again while it's on (a retry is a new send).
+  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
+  const down = new Set();
   for (const f of rows) {
+    if (down.has(f.chain)) continue;
     const c = CHAINS[f.chain];
     const failed = async error => {
       await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = $1`, [f.id, String(error).slice(0, 500)]);
       await db.query(`UPDATE meme_orders SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1`, [f.order_id, String(error).slice(0, 500), RETRY_MS.failed / 1000]);
     };
-    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen.
+    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen; nor do
+    // the chain's other fills, which wait for the next pass.
     const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
-    if (receipt === undefined) continue;
+    if (receipt === undefined) { down.add(f.chain); continue; }
     if (!receipt) {
       const age = Date.now() - new Date(f.created_at).getTime();
       // Sent the usual way once after the grace period, and again only after an attempt that couldn't reach the RPC,
       // while it's under 30 minutes old. public_at is never cleared.
-      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS))) await sendPublicly(f, failed, age);
+      if (f.sent_via === 'private' && f.raw_tx && age > privateSend.graceMs() && (!f.public_at || (f.public_retry && age < NOT_SEEN_MS && !stopped))) await sendPublicly(f, failed, age);
       else if (age > NOT_SEEN_MS) await failed('it wasn\'t seen onchain within 30 minutes');
       continue;
     }

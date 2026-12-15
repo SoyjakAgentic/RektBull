@@ -694,18 +694,26 @@ async function exits(cfg) {
 
 /** Sent buys and sales confirmed from their receipts (the contract's events); positions read back from the contract. */
 async function confirmTrades() {
-  const { rows } = await db.query(`SELECT t.*, b.contract, b.owner FROM meme_budget_trades t JOIN meme_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
+  // Up to 100 per chain, so a chain whose RPC can't be reached (its trades kept as sent) never holds up another's.
+  const { rows } = await db.query(
+    `SELECT * FROM (SELECT t.*, b.contract, b.owner, row_number() OVER (PARTITION BY t.chain ORDER BY t.id) AS chain_rank
+       FROM meme_budget_trades t JOIN meme_budgets b ON b.id = t.budget_id WHERE t.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
+  // RektBull's emergency stop: no buy is sent the usual way again (a retry is a new send); sales, like every exit, are.
+  const stopped = rows.length ? await require('../admin/stops').isStopped('auto_trading') : false;
+  const down = new Set();
   for (const t of rows) {
+    if (down.has(t.chain)) continue;
     const failed = error => db.query(`UPDATE meme_budget_trades SET state = 'failed', error = $2 WHERE id = $1`, [t.id, String(error).slice(0, 500)]);
-    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen.
+    // A receipt that couldn't be read (the RPC unreachable) decides nothing this pass: not landed, not unseen; nor do
+    // the chain's other trades, which wait for the next pass.
     const receipt = await provider(t.chain).getTransactionReceipt(t.tx_hash).catch(err => (privateSend.unreachable(err) ? undefined : null));
-    if (receipt === undefined) continue;
+    if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
       const age = Date.now() - new Date(t.created_at).getTime();
       // Sent the usual way once after the grace period (however late the pass), and again only after an attempt that
       // couldn't reach the RPC, while it's under 30 minutes old. public_at is never cleared: it records that it may
       // have been sent the usual way, which its sender reads before marking a buy not sent.
-      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS))) {
+      if (t.sent_via === 'private' && t.raw_tx && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS && !(stopped && t.side === 'buy')))) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent isn't.
         if (!(await db.query(`UPDATE meme_budget_trades SET public_at = now(), public_retry = false WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
         await provider(t.chain).broadcastTransaction(t.raw_tx).catch(async err => {

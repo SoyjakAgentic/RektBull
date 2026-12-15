@@ -85,7 +85,11 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    (`unreachable` in `src/trade/privateSend.js`; the same for Meme Budgets'
    and DEX Budgets' trades). Past 30 minutes it's never sent again. A
    receipt that can't be read (the RPC unreachable) settles nothing that
-   pass: not landed, not unseen. `public_at` is set at the first attempt the
+   pass: not landed, not unseen, and that chain's other trades wait for the
+   next pass. Each pass reads up to 100 trades per chain, so a chain that
+   can't be reached holds up no other. A retry is a new send, so RektBull's
+   emergency stop (`auto_trading`) holds it: no buy and no order fill is sent
+   again while it's on (a budget's sale is, like every exit). `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
    out there: a copy's sender that finds every relay refused it past its
    deadline marks it not sent only while `public_at` is empty.
