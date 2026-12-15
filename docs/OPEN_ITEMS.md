@@ -144,7 +144,10 @@ its Points credited then); the early report and the rest each with a request dea
 any hash not yet acknowledged and sending it again. (The guard's own checks already have deadlines, so a wallet that
 stops answering can't hold a run.) Recording the trade's position from its own receipt also fixes a gap already on
 main, early report or not: `sentFor` (`src/trade/positions.js`) waits for every reported step to be mined, so a later
-sale of the same coin can settle first, find no position to reduce, and the buy then records a holding that was sold.
+sale of the same coin can settle first, find no position to reduce, and the buy then records a holding that was sold;
+and the other way round, a sale reported late (its page still checking a conversion, or another tab's buy reported
+first) shrinks the cost of a holding bought after it. Settle each account's trades of a coin in the chain's order of
+their own transactions (block, then index), whatever order their reports arrive in.
 And a four.meme buy paid in BNB whose fee transfer didn't go out (refused in the wallet, or its check ran out of time)
 is recorded without the fee; a fee-only step to send it afterwards belongs with the fee reconciliation above.
 **Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
