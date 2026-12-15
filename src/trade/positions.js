@@ -258,7 +258,7 @@ async function sentFor(row) {
     if (!receipt) {
       // The trade's own transaction, or a step that may still land: wait. A step unseen after 10 minutes (a fee
       // transfer the user cancelled) is left out: the trade confirms without it.
-      if (step === null || Date.now() - new Date(row.submitted_at).getTime() < STEP_WAIT_MINUTES * 60 * 1000) return null;
+      if (step === null || Date.now() - new Date(row.steps_at || row.submitted_at).getTime() < STEP_WAIT_MINUTES * 60 * 1000) return null;
       continue;
     }
     const tx = await evmRpc(row.chain, 'eth_getTransactionByHash', [hash]);
@@ -276,9 +276,12 @@ async function sentFor(row) {
 
 async function tick() {
   // The trades checked least recently first: however many wait, each is looked at in turn (RR3-A4).
-  // A trade reported before its later steps (steps_open) waits for them, at most STEP_WAIT_MINUTES.
+  // A trade reported before its later steps (steps_open) waits for them, at most STEP_WAIT_MINUTES; and a later trade of
+  // the same wallet and token waits behind it, so a sale is never accounted before the buy it sold.
   const { rows } = await db.query(
-    `SELECT * FROM trade_proposals WHERE status = 'submitted' AND NOT (steps_open AND submitted_at > now() - make_interval(mins => $1))
+    `SELECT * FROM trade_proposals p WHERE status = 'submitted'
+       AND NOT EXISTS (SELECT 1 FROM trade_proposals e WHERE e.account_id = p.account_id AND e.chain = p.chain AND e.token = p.token
+         AND e.status = 'submitted' AND e.steps_open AND e.submitted_at > now() - make_interval(mins => $1) AND e.submitted_at <= p.submitted_at)
      ORDER BY COALESCE(checked_at, submitted_at) LIMIT 50`, [STEP_WAIT_MINUTES]);
   for (const row of rows) {
     await db.query('UPDATE trade_proposals SET checked_at = now() WHERE id = $1', [row.id]);
@@ -302,4 +305,4 @@ async function list(accountId) {
   return rows.map(r => ({ chain: r.chain, token: r.token, amount_raw: r.amount_raw, cost_usd: Number(r.cost_usd), updated_at: r.updated_at }));
 }
 
-module.exports = { tick, settle, settleSolana, moved, feeProof, feeTx, list, adjust };
+module.exports = { STEP_WAIT_MINUTES, tick, settle, settleSolana, moved, feeProof, feeTx, list, adjust };

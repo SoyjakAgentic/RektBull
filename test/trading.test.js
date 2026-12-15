@@ -284,28 +284,40 @@ test('trading', async t => {
     await assert.rejects(proposals.submitted(account, p4.id, real, null, { nope: real }), /only an approved proposal|step_hashes/);
 
     // Reported as soon as the trade's own step was sent, with steps still to come (steps_open): the trade waits for them
-    // (here it would fail: the same transaction), then the rest arrives and it settles. Steps only add, never replace.
-    const pOpen = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
+    // (here it would fail: the same transaction), and so does a later trade of the same wallet and token (a sale is
+    // never accounted before the buy it sold). Then the rest arrives: steps only add, never replace, and each has its
+    // own wait from then to be mined.
+    const approvedProposal = async () => proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
+    const backdate = (id, col) => db.query(`UPDATE trade_proposals SET ${col} = now() - interval '11 minutes' WHERE id = $1`, [id]);
+    const pOpen = await approvedProposal();
     const stepNames = [...new Set(pOpen.calls.calls.map(c => c.step))];
     await proposals.submitted(account, pOpen.id, real, null, { swap: real }, true);
+    const pLater = await approvedProposal();
+    await proposals.submitted(account, pLater.id, real);
     await positions.tick();
     assert.equal((await proposals.get(account, pOpen.id)).status, 'submitted', 'waits for the steps after the trade');
+    assert.equal((await proposals.get(account, pLater.id)).status, 'submitted', 'a later trade of the same token waits behind it');
     await assert.rejects(proposals.steps(account, pOpen.id, { nope: real }), /step_hashes/);
     const laterHash = '0x' + 'ee'.repeat(32);
     await proposals.steps(account, pOpen.id, Object.fromEntries(stepNames.map(n => [n, laterHash])));
-    const { rows: [kept] } = await db.query('SELECT step_hashes, steps_open FROM trade_proposals WHERE id = $1', [pOpen.id]);
+    const { rows: [kept] } = await db.query('SELECT step_hashes, steps_open, steps_at FROM trade_proposals WHERE id = $1', [pOpen.id]);
     assert.equal(kept.step_hashes.swap, real, 'a step already reported keeps its hash');
     assert.equal(kept.steps_open, false);
+    assert.ok(kept.steps_at);
     await assert.rejects(proposals.steps(account, pOpen.id, { swap: laterHash }), /still waiting for its steps/);
+    await backdate(pOpen.id, 'submitted_at');
     await positions.tick();
-    assert.equal((await proposals.get(account, pOpen.id)).status, 'submitted', 'now waiting on the reported steps themselves, unmined');
-    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '11 minutes' WHERE id = $1`, [pOpen.id]);
+    assert.equal((await proposals.get(account, pLater.id)).status, 'failed', 'no longer held once the rest is in');
+    assert.equal((await proposals.get(account, pOpen.id)).status, 'submitted', 'its unmined step has its own wait, from when it was reported');
+    await backdate(pOpen.id, 'steps_at');
     await positions.tick();
-    assert.equal((await proposals.get(account, pOpen.id)).status, 'failed', 'settled once the steps are in (an unseen one left out)');
-    // A page that never reports the rest: settled anyway after the wait.
-    const pLeft = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true })).id);
+    assert.equal((await proposals.get(account, pOpen.id)).status, 'failed', 'settled (an unseen step left out)');
+    // A page that never reports the rest: settled anyway after the wait, and its steps refused from a minute before.
+    const pLeft = await approvedProposal();
     await proposals.submitted(account, pLeft.id, real, null, { swap: real }, true);
-    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '11 minutes' WHERE id = $1`, [pLeft.id]);
+    await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '9 minutes 30 seconds' WHERE id = $1`, [pLeft.id]);
+    await assert.rejects(proposals.steps(account, pLeft.id, { swap: real }), /still waiting for its steps/, 'too close to the end of the wait');
+    await backdate(pLeft.id, 'submitted_at');
     await positions.tick();
     assert.equal((await proposals.get(account, pLeft.id)).status, 'failed', 'not left waiting');
 

@@ -265,16 +265,18 @@ async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes
 
 /**
  * The rest of a one-by-one run reported early (submitted with stepsOpen): the steps sent after the trade's own, once
- * the run ends. Only adds steps (a step already reported keeps its hash) and closes the wait; refused once the trade
- * service has stopped waiting.
+ * the run ends. Only adds steps (a step already reported keeps its hash) and closes the wait. Refused a minute before the
+ * trade service stops waiting (STEP_WAIT_MINUTES), so a step it accepts is never one a settlement already under way
+ * missed; each step accepted then has STEP_WAIT_MINUTES from now to be mined (steps_at).
  */
 async function steps(account, id, stepHashes) {
   const row = await load(account, id);
   const add = stepsOf(row, stepHashes);
   const { rows } = await db.query(
-    `UPDATE trade_proposals SET step_hashes = $3::jsonb || COALESCE(step_hashes, '{}'::jsonb), steps_open = false
-     WHERE id = $1 AND account_id = $2 AND status = 'submitted' AND steps_open RETURNING *`,
-    [id, account.id, JSON.stringify(add)],
+    `UPDATE trade_proposals SET step_hashes = $3::jsonb || COALESCE(step_hashes, '{}'::jsonb), steps_open = false, steps_at = now()
+     WHERE id = $1 AND account_id = $2 AND status = 'submitted' AND steps_open AND submitted_at > now() - make_interval(mins => $4)
+     RETURNING *`,
+    [id, account.id, JSON.stringify(add), require('./positions').STEP_WAIT_MINUTES - 1],
   );
   if (!rows.length) throw Object.assign(new Error('only a sent trade still waiting for its steps can take more'), { status: 409 });
   return present(rows[0]);

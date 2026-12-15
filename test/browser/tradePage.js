@@ -230,10 +230,18 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
         { step: 'approve', to: USDC, value: '0x0', data: approve }, { step: 'from_virtual', to: AH, value: '0x0', data: swap0x() },
       ] } } }));
     await page.route('**/v1/trading/proposals/00000000-0000-4000-8000-00000000c0de', r => r.fulfill({ json: { id: '00000000-0000-4000-8000-00000000c0de', status: 'confirmed' } }));
-    await page.route('**/v1/trading/proposals/*/submitted', r => { submitted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
+    // loseAnswer: the early report is recorded but its answer lost; the page's next report then meets a 409.
+    let loseAnswer = false, earlyReport = null;
+    await page.route('**/v1/trading/proposals/*/submitted', r => {
+      const body = r.request().postDataJSON();
+      if (loseAnswer && !earlyReport) { earlyReport = body; return r.abort(); }
+      if (loseAnswer) return r.fulfill({ status: 409, json: { error: 'only an approved proposal can be marked as sent' } });
+      submitted = body; return r.fulfill({ json: { ok: true } });
+    });
     let stepsPosted = null; // the rest of a run reported early, when it ends
     await page.route('**/v1/trading/proposals/*/steps', r => { stepsPosted = r.request().postDataJSON(); return r.fulfill({ json: { ok: true } }); });
     await page.evaluate(() => { window.__flipAt = window.__n + 3; }); // after the approval, the swap and the next approval
+    loseAnswer = true;
     await page.fill('#amount', '21');
     await page.locator('#plan', { hasText: 'Buy $21.00' }).waitFor();
     await page.click('#go');
@@ -242,10 +250,11 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#trade-msg', { hasText: 'Trade confirmed onchain.' }).waitFor();
     assert.match(await page.textContent('#trade-msg'), /wasn't sent.*still active/, 'the note stays once the trade is confirmed');
     assert.equal(sent.length, 11, 'the approval, the trade and the next approval; not the refused swap');
-    assert.equal(submitted.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
-    assert.deepEqual(Object.keys(submitted.step_hashes), ['approve', 'swap']);
-    assert.equal(submitted.steps_open, true, 'reported as soon as the trade\'s own step was sent, steps still to come');
-    assert.deepEqual(Object.keys(stepsPosted.step_hashes), ['approve', 'swap'], 'the rest, when the run ends');
+    assert.equal(earlyReport.tx_hash, '0x' + String(10).padStart(64, '0'), 'the trade\'s own step is what\'s submitted');
+    assert.deepEqual(Object.keys(earlyReport.step_hashes), ['approve', 'swap']);
+    assert.equal(earlyReport.steps_open, true, 'reported as soon as the trade\'s own step was sent, steps still to come');
+    assert.deepEqual(Object.keys(stepsPosted.step_hashes), ['approve', 'swap'], 'its answer lost, the rest still goes to the steps it belongs to');
+    loseAnswer = false;
     await page.evaluate(() => { window.__flipAt = 0; });
     // A step sent after the trade that fails onchain is reported as sent, with its hash: not as unsent.
     await page.evaluate(n => { window.__failHash = '0x' + String(n + 3).padStart(64, '0'); }, sent.length);
