@@ -27,7 +27,10 @@ test('the build: pages name only their build\'s scripts and stylesheet, run no i
     const html = text(f);
     assert.equal(f.cache, 'no-cache', name);
     assert.match(f.type, /^text\/html/, name);
-    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    // Every script tag is looked at: one this pattern doesn't match (an odd end tag, say) fails the count.
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
+    assert.equal(scripts.length, (html.match(/<script\b/gi) || []).length, `${name}: every script tag is checked`);
+    for (const m of scripts) {
       const [, attrs, body] = m;
       if (/type="application\/ld\+json"/.test(attrs)) { JSON.parse(body); continue; }
       assert.equal(body.trim(), '', `${name}: no inline script`);
