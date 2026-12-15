@@ -603,6 +603,22 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       assert.ok(k.state === 'sent' && !k.noop_tx && !k.noop_due, `nothing decided (${JSON.stringify(k)})`);
     }
     await db.query(`UPDATE dex_budget_trades SET created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id]);
+    // Its sender decides a no-op in its place after this pass read it (refused after a relay that didn't answer
+    // plainly): the pass doesn't send the trade the usual way over that decision; the no-op follows at the next pass.
+    {
+      const sentNow = chain.sent.length;
+      budgets._setProvider(name => {
+        const p = chain.provider(name), q = Object.create(p);
+        q.getTransactionReceipt = async h => { if (h === unseen) await db.query(`UPDATE dex_budget_trades SET noop_due = true WHERE id = $1`, [old.id]); return p.getTransactionReceipt(h); };
+        return q;
+      });
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(() => chain.provider()); }
+      assert.equal(chain.sent.length, sentNow, 'not sent over a no-op decided meanwhile');
+      await budgets.confirmTrades();
+      assert.equal(chain.sent.length, sentNow + 1);
+      isNoOp(chain.sent.at(-1).raw, 'the no-op at the next pass');
+    }
+    await db.query(`UPDATE dex_budget_trades SET noop_tx = NULL, noop_raw = NULL, noop_due = false, public_retry = true WHERE id = $1`, [old.id]);
     // A chain whose RPC can't be reached holds up no other: up to 100 trades per chain, and once one of a chain's
     // receipts can't be read, its others wait for the next pass.
     await db.query(
@@ -666,6 +682,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       mined(at);
       try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
       assert.equal((await row()).state, 'sent', 'its no-op could still land: kept, its nonce held');
+      // The count can't be read (the node replies with an error): that chain waits for the next pass, and the pass
+      // finishes (the trade service's later steps aren't skipped).
+      budgets._setProvider(name => { const q = Object.create(base2(name)); q.getTransactionCount = async () => { throw Object.assign(new Error('could not coalesce error'), { error: { code: -32603, message: 'internal error' } }); }; return q; });
+      try { await budgets.confirmTrades(); } finally { budgets._setProvider(base2); }
+      assert.equal((await row()).state, 'sent', 'nothing decided on a count that couldn\'t be read');
       // The count is past its nonce, but the trade itself landed between the two reads: not failed (the next pass
       // reads its receipt).
       {
@@ -750,6 +771,20 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     isNoOp(chain.sent.at(-1).raw, 'not sent again past 30 minutes: a no-op at its nonce');
     assert.equal((await row()).state, 'sent', 'an outage doesn\'t fail it while its nonce may be unused');
     await db.query(`UPDATE dex_budget_trades SET tx_hash = $2, created_at = $3, sent_via = $4, public_at = $5, error = 'test: out of the way' WHERE id = $1`, [old.id, old.tx_hash, old.created_at, old.sent_via, old.public_at]);
+    // The relays turned off (the usual way only), with a trade sent privately before still out at a later nonce (or
+    // its no-op): the next trade's nonce still comes after it, though the node's own pending count can't see it.
+    {
+      env.memePrivateSend = {};
+      await db.query(
+        `INSERT INTO dex_budget_trades (budget_id, chain, side, token, route, amount_in, min_out, reason, tx_hash, state, sent_via, nonce, raw_tx, error)
+         SELECT budget_id, chain, side, token, route, amount_in, min_out, reason, '0x' || repeat('5a', 32), 'sent', 'private', 60, raw_tx, 'test: out of the way' FROM dex_budget_trades WHERE id = $1`, [old.id]);
+      const sentNow = chain.sent.length;
+      const r = await budgets.fireCopy(await signal('0x' + 'ea'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.equal(chain.sent.length, sentNow + 1, `sent the usual way: ${JSON.stringify(r)}`);
+      assert.equal(Number(ethers.Transaction.from(chain.sent.at(-1).raw).nonce), 61, 'after the private trade still out there');
+      await db.query(`UPDATE dex_budget_trades SET error = 'test: out of the way' WHERE id = (SELECT max(id) FROM dex_budget_trades)`);
+      await db.query(`UPDATE dex_budget_trades SET state = 'failed' WHERE error = 'test: out of the way'`);
+    }
   } finally {
     env.memePrivateSend = {};
     privateSend._setTransport(async () => { throw new Error('no relay in this test'); });

@@ -355,8 +355,10 @@ async function nextNonce(chain, address, p) {
 async function send(chain, contract, exec, data, record) {
   const p = provider(chain);
   const relays = privateSend.relays(chain);
-  const nonce = relays.length ? await nextNonce(chain, exec.address, p) : undefined;
-  const t = await exec.signer.populateTransaction({ to: contract, data, value: 0n, ...(nonce === undefined ? {} : { nonce }) });
+  // Counted from what's recorded too, whether or not this chain's trades go to the relays now: one sent privately
+  // before (or its no-op) may still be out at a nonce the node's own pending count can't see.
+  const nonce = await nextNonce(chain, exec.address, p);
+  const t = await exec.signer.populateTransaction({ to: contract, data, value: 0n, nonce });
   t.gasLimit = (BigInt(t.gasLimit) * 13n) / 10n;
   const fee = await p.getFeeData();
   const gasCost = t.gasLimit * (t.maxFeePerGas ?? t.gasPrice ?? fee.maxFeePerGas ?? fee.gasPrice ?? 0n);
@@ -799,7 +801,7 @@ async function confirmTrades() {
         else if (!t.noop_tx) await failed('it wasn\'t seen onchain within 30 minutes');
         else {
           const used = await provider(t.chain).getTransactionCount(privateSend.signerOf(t.raw_tx), 'latest')
-            .then(n => Number(n) > Number(t.nonce), err => (privateSend.unreachable(err) ? undefined : Promise.reject(err)));
+            .then(n => Number(n) > Number(t.nonce), () => undefined); // any error: decides nothing this pass
           if (used === undefined) { down.add(t.chain); continue; }
           if (!used) await noOp(t);
           else {
@@ -814,9 +816,10 @@ async function confirmTrades() {
       }
       else if (due) {
         // Claimed only while still sent and not yet broadcast (or due a retry): a buy its sender has just marked not sent
-        // isn't. public_retry stays set until the attempt's outcome is recorded, so one cut short (the worker stopped
-        // mid-send) is tried again at the next pass rather than taken as sent.
-        if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = true WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry)`, [t.id])).rowCount) continue;
+        // isn't, nor one with a no-op decided in its place since this pass read it (its sender, refused after a relay
+        // that didn't answer plainly). public_retry stays set until the attempt's outcome is recorded, so one cut short
+        // (the worker stopped mid-send) is tried again at the next pass rather than taken as sent.
+        if (!(await db.query(`UPDATE dex_budget_trades SET public_at = now(), public_retry = true WHERE id = $1 AND state = 'sent' AND (public_at IS NULL OR public_retry) AND noop_tx IS NULL AND NOT noop_due`, [t.id])).rowCount) continue;
         const done = () => db.query(`UPDATE dex_budget_trades SET public_retry = false WHERE id = $1`, [t.id]);
         await provider(t.chain).broadcastTransaction(t.raw_tx).then(done, async err => {
           const m = err.shortMessage || err.message || String(err);

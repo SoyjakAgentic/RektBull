@@ -83,7 +83,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    isn't failed either (that relay may hold it): a no-op is decided in its
    place (`noop_due`), signed and sent by the confirmation pass. Nor is a
    budget trade sent the usual way here once the confirmation pass has
-   decided a no-op in its place meanwhile. "Already known" and "nonce too
+   decided a no-op in its place meanwhile, nor by the confirmation pass
+   once its sender has. "Already known" and "nonce too
    low" count wherever the node's reply puts them (ethers often reports it
    inside the error), and only the send's own error counts as a refusal: a
    database write after a send that worked never fails the trade.
@@ -131,7 +132,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    and after that until the account's mined count is past its nonce: a
    signed no-op can still land, so its nonce stays held. Even then, the
    trade's receipt is read once more before it's failed, in case the trade
-   itself landed between the two reads. A relay may still hold the
+   itself landed between the two reads. A count that can't be read (any
+   error) settles nothing that pass, like a receipt. A relay may still hold the
    buy, and only one of the two can land. Either way the nonce is used, so the
    executor's later trades, exits included, aren't held behind it. Once the
    no-op lands, the buy is failed and its position read back. A budget trade
@@ -143,7 +145,10 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    its deadline too, rather than left sent). One that can't be signed
    this time (KMS or the signature log didn't answer) keeps the trade, and the
    decision (`noop_due`): it's signed and sent at the next pass, within the
-   same 2 hours. A budget executor's nonce counts only
+   same 2 hours. A budget trade's nonce comes after every trade of its
+   executor still out there, whether or not the chain's trades go to the
+   relays now (one sent privately before, or its no-op, may be out at a
+   nonce the node's own pending count can't see). It counts only
    its own trades still out there: one a previous executor signed holds that
    account's nonce, not this one's. `public_at` is set at the first attempt the
    usual way and never cleared, so it always means the transaction may be
