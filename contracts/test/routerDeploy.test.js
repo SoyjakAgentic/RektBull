@@ -12,8 +12,11 @@ import { describe, it, before } from 'node:test';
 import { network, artifacts } from 'hardhat';
 import { loadParams, routerArgs, checkSources, preflight, verifyDeployment, sameCode, autoTradingEntry } from '../scripts/lib/routerDeploy.js';
 
-const { ethers } = await network.create('baseMainnetFork');
-await ethers.provider.send('evm_mine', []); // calls can't run at the fork block itself
+// The copy of Base is made in the Base tests' before(), not when this file loads. Hardhat loads every test file at the
+// start of the run, and a copy's clock keeps time with the wall clock while its price feeds stay as they were copied:
+// made at load, the feeds would look as much older as the tests before these took (20 minutes in CI), past their
+// maxAge. The other chains' copies are made in their own before() for the same reason.
+let ethers;
 
 const SAFE_L2 = '0x29fcB43b46531BcA003ddC8FCB67FFE91900C762';
 const SAFE_FACTORY = '0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67';
@@ -38,6 +41,8 @@ describe('Base mainnet deployment', function () {
   let deployer, safe, router, safeModule, art;
 
   before(async function () {
+    ({ ethers } = await network.create('baseMainnetFork'));
+    await ethers.provider.send('evm_mine', []); // calls can't run at the fork block itself
     [deployer] = await ethers.getSigners();
     art = { router: await artifacts.readArtifact('RektBullTradeRouter'), module: await artifacts.readArtifact('RektBullSafeModule') };
     safe = await makeSafe(ethers, deployer);
