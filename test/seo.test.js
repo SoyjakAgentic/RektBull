@@ -3,9 +3,9 @@
  * title and description (unique, and short enough to show whole), one
  * canonical address, preview tags and image, structured data (who RektBull
  * is, breadcrumbs, and FAQ data matching the questions each page shows),
- * the server-rendered "At a glance" facts (and a page that never waits for
- * them), robots.txt welcoming AI crawlers, the sitemap, llms.txt, the About
- * page, IndexNow, one address per page, and a real 404.
+ * the "At a glance" facts (/v1/glance, never waited on), robots.txt
+ * welcoming AI crawlers, the sitemap, llms.txt, the About page, IndexNow,
+ * one address per page, one build's files, and a real 404.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -100,29 +100,40 @@ test('the About page: who runs it, how the checks work, every source', async () 
   assert.match((await get('/')).body, /<a href="\/about">About and sources<\/a>/, 'linked from every footer');
 });
 
-test('"At a glance": facts rendered on the server with their sources; a slow or failing source never holds a page up', async () => {
+test('"At a glance": facts from /v1/glance with their sources, shown by the page\'s script; a slow or failing source never holds it up', async () => {
+  const facts = async route => JSON.parse((await get(`/v1/glance?page=${route}`)).body).facts;
   glance.clear();
-  const research = (await get('/research')).body;
-  assert.match(research, /<section class="card glance"[\s\S]*In the last 30 days: \$6\.4B lost in 3 recorded hacks \(1 with no amount recorded\); \$500K returned\. <span class="source">DefiLlama hacks<\/span>/);
-  assert.match(research, /The costliest way in over 90 days: Key Leaked via Infrastructure, \$6\.4B across 1 hack\./);
-  assert.match(research, /As of \d{1,2} \w+ \d{4}, \d{2}:\d{2} UTC\./);
-  assert.match((await get('/markets')).body, /Money locked in DeFi: \$85B, down 0\.9% on the week\. <span class="source">DefiLlama TVL<\/span>[\s\S]*1 stablecoin flagged \(off peg by over 0\.5%, or supply down 10% in a week\): USDD\./);
-  assert.match((await get('/agents')).body, /211 x402 services had 5 or more different payers in the last 30 days, from the busiest 500 of 114,274 listed endpoints\./);
-  assert.match((await get('/discover')).body, /Largest dapps by money locked: Aave \(\$30B\), Lido \(\$25B\)\./);
-  assert.ok(!(await get('/safety')).body.includes('glance'), 'only on data pages');
+  const research = await facts('/research');
+  assert.deepEqual(research.items[0], { text: 'In the last 30 days: $6.4B lost in 3 recorded hacks (1 with no amount recorded); $500K returned.', source: 'DefiLlama hacks' });
+  assert.ok(research.items.some(i => i.text === 'The costliest way in over 90 days: Key Leaked via Infrastructure, $6.4B across 1 hack.'));
+  assert.match(research.as_of, /^\d{1,2} \w+ \d{4}, \d{2}:\d{2}$/);
+  const markets = (await facts('/markets')).items.map(i => i.text).join(' | ');
+  assert.match(markets, /Money locked in DeFi: \$85B, down 0\.9% on the week\.[\s\S]*1 stablecoin flagged \(off peg by over 0\.5%, or supply down 10% in a week\): USDD\./);
+  assert.ok((await facts('/agents')).items.some(i => i.text === '211 x402 services had 5 or more different payers in the last 30 days, from the busiest 500 of 114,274 listed endpoints.'));
+  assert.equal((await facts('/discover')).items[0].text, 'Largest dapps by money locked: Aave ($30B), Lido ($25B).');
+  // The built page holds only the slot; a page without facts has neither.
+  assert.match((await get('/research')).body, /<div data-glance><\/div>/);
+  assert.ok(!(await get('/safety')).body.includes('data-glance'), 'only on data pages');
+  assert.equal(await facts('/safety'), null);
+  assert.equal((await get('/v1/glance?page=https://evil.example')).status, 400);
 
   glance.clear();
   stand.overview = async () => { throw new Error('DefiLlama didn\'t answer'); };
-  const failed = (await get('/markets')).body;
-  assert.ok(!failed.includes('class="card glance"') && !failed.includes('<!--#facts-->'), 'no block, and no placeholder left');
+  assert.equal(await facts('/markets'), null, 'no facts when the source failed');
 
   glance.clear();
   stand.dapps = () => new Promise(r => setTimeout(() => r({ total: 1, dapps: [] }), 4000));
   const t0 = Date.now();
-  const slow = await get('/discover');
-  assert.equal(slow.status, 200);
-  assert.ok(Date.now() - t0 < 3000, `served without waiting (${Date.now() - t0} ms)`);
-  assert.ok(!slow.body.includes('class="card glance"'));
+  assert.equal(await facts('/discover'), null);
+  assert.ok(Date.now() - t0 < 3000, `answered without waiting (${Date.now() - t0} ms)`);
+
+  // Many requests at once for a cold block share one read of its sources (the route is public and not rate limited).
+  glance.clear();
+  let reads = 0;
+  stand.dapps = async () => { reads++; await new Promise(r => setTimeout(r, 50)); return { total: 2, dapps: [] }; };
+  const all = await Promise.all(Array.from({ length: 20 }, () => facts('/discover')));
+  assert.equal(reads, 1, 'one read for 20 requests');
+  assert.ok(all.every(f => f && f.items.length === 2));
 });
 
 test('robots.txt, the sitemap, the icons and the preview image', async () => {
@@ -138,10 +149,17 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   for (const route of Object.keys(seo.PAGES)) assert.ok(llms.body.includes(`(https://rektbull.test${route})`), `llms.txt links ${route}`);
   assert.match(llms.body, /\[MCP server\]\(https:\/\/rektbull\.test\/mcp\)/);
   assert.match(llms.body, /\[OpenAPI\]\(https:\/\/rektbull\.test\/v1\/openapi\.json\)/);
-  assert.match((await get('/')).body, /<link rel="preload" href="\/fonts\/bricolage\.woff2" as="font" type="font\/woff2" crossorigin>/);
-  assert.match((await fetch(`${base}/site.css`)).headers.get('cache-control'), /max-age=600/);
-  // The scripts (the signing guard and the pages that call it) are checked with the server on every load: one build.
-  for (const f of ['/guard.js', '/common.js', '/trade.js']) assert.equal((await fetch(`${base}${f}`)).headers.get('cache-control'), 'no-cache', f);
+  // One build's files, under its name (src/pages/site.js): kept for good, since a new build has a new name. The pages
+  // are checked on every load, so a reload gets the new build's pages, which name only the new build's files.
+  const home = await get('/');
+  assert.match(home.body, /<link rel="preload" href="\/b\/[a-z0-9]+\/fonts\/bricolage\.woff2" as="font" type="font\/woff2" crossorigin>/);
+  assert.equal((await fetch(`${base}/`)).headers.get('cache-control'), 'no-cache');
+  const prefix = home.body.match(/href="(\/b\/[a-z0-9]+)\/site\.css"/)[1];
+  for (const f of ['/site.css', '/guard-pins.js', '/guard.js', '/common.js', '/trade.js', '/fonts/bricolage.woff2']) {
+    assert.equal((await fetch(`${base}${prefix}${f}`)).headers.get('cache-control'), 'public, max-age=31536000, immutable', f);
+  }
+  assert.match((await (await fetch(`${base}${prefix}/site.css`)).text()), new RegExp(`url\\(${prefix}/fonts/bricolage\\.woff2\\)`), 'the stylesheet names the same build\'s fonts');
+  for (const f of ['/guard.js', '/common.js', '/site.css', '/guard-pins.js']) assert.equal((await fetch(`${base}${f}`)).status, 404, `${f} only under a build's name`);
   const map = await get('/sitemap.xml');
   assert.match(map.type, /application\/xml/);
   const locs = [...map.body.matchAll(/<loc>([^<]*)<\/loc>/g)].map(m => m[1]);
@@ -152,15 +170,15 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   }
   const og = fs.readFileSync(path.join(__dirname, '..', 'public', 'og.png'));
   assert.deepEqual([og.readUInt32BE(16), og.readUInt32BE(20)], [1200, 630], 'the preview image is 1200 by 630');
-  assert.deepEqual([(await get('/favicon.ico')).status, (await get('/favicon.ico')).location], [301, '/favicon-48.png']);
+  const ico = await get('/favicon.ico');
+  assert.deepEqual([ico.status, ico.type], [200, 'image/png'], 'the 48-pixel icon (browsers take a PNG there)');
 });
 
 test('one address per page, and a real 404', async () => {
-  for (const [file, route] of [['/safety.html', '/safety'], ['/home.html', '/'], ['/privacy.html', '/privacy'], ['/terms.html', '/terms'], ['/agents.html', '/agents']]) {
-    const r = await get(file);
-    assert.deepEqual([r.status, r.location], [301, route], file);
+  // The page files are templates, never served: each page has only its own address.
+  for (const file of ['/safety.html', '/home.html', '/privacy.html', '/terms.html', '/agents.html', '/digest.html', '/404.html', '/index.html', '/tg.html']) {
+    assert.equal((await get(file, { accept: 'text/html' })).status, 404, file);
   }
-  for (const template of ['/digest.html', '/404.html']) assert.equal((await get(template, { accept: 'text/html' })).status, 404, `${template} is a template, not a page`);
   assert.equal((await get('/research/2026-10-26', { accept: 'text/html' })).status, 404, 'no digest pages without a database');
   const page = await get('/no-such-page', { accept: 'text/html' });
   assert.equal(page.status, 404);
@@ -181,10 +199,12 @@ test('IndexNow: the key proves the site, and a published digest is pinged; nothi
   try {
     assert.deepEqual(await indexnow.ping(['/research/2026-10-26']), { sent: false, reason: 'INDEXNOW_KEY is not set' });
     assert.equal((await get('/0123456789abcdef0123456789abcdef.txt')).status, 404);
+    // The key file is built with the pages, from the same settings (src/pages/site.js).
+    const site = require('../src/pages/site');
+    const built = site.build({ e: { ...env, indexNowKey: '0123456789abcdef0123456789abcdef' } }).files;
+    assert.equal(built.get('0123456789abcdef0123456789abcdef.txt').body.toString(), '0123456789abcdef0123456789abcdef');
+    assert.ok(![...site.build({ e: { ...env, indexNowKey: 'bad key!' } }).files.keys()].some(k => k.endsWith('.txt') && k !== 'robots.txt'), 'a malformed key is never published');
     env.indexNowKey = '0123456789abcdef0123456789abcdef';
-    const key = await get('/0123456789abcdef0123456789abcdef.txt');
-    assert.deepEqual([key.status, key.body], [200, '0123456789abcdef0123456789abcdef']);
-    assert.equal((await get('/someone-else.txt')).status, 404);
     assert.equal((await indexnow.ping(['/research/2026-10-26', '/research'])).sent, true);
     assert.deepEqual(sent, [{ url: 'https://api.indexnow.org/indexnow', body: { host: 'rektbull.test', key: '0123456789abcdef0123456789abcdef', keyLocation: 'https://rektbull.test/0123456789abcdef0123456789abcdef.txt', urlList: ['https://rektbull.test/research/2026-10-26', 'https://rektbull.test/research'] } }]);
     env.indexNowKey = 'bad key!';

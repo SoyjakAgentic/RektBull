@@ -125,9 +125,8 @@ it finds the bugs planted in `analyzer/test/vulnerable.json`, and runs
 
 ## Domain: rektbull.com
 
-- Map `rektbull.com` to `rektbull-api` (Cloud Run domain mapping, or a load
-  balancer). The same service serves the website and the API under `/v1`,
-  and the extension and the Snap call `https://rektbull.com`. Redirect
+- `rektbull.com` is Cloudflare's Worker in front of the load balancer below ("Hosting"): the pages from the bucket,
+  the API under `/v1` from `rektbull-api`; the extension and the Snap call `https://rektbull.com`. Redirect
   `www.rektbull.com` to it.
 - Register `rektbull.app` and redirect it to `rektbull.com`.
 - **Email authentication before any alert email goes out:** SPF, DKIM and
@@ -137,6 +136,107 @@ it finds the bugs planted in `analyzer/test/vulnerable.json`, and runs
   one can send as it.
 - Set `SIWE_DOMAIN` and `SIWE_URI` to the website's real domain, or wallets
   will show a mismatch warning on sign-in.
+
+## Hosting: the bucket and the load balancer
+
+The owner's choice of 14 December 2026 (docs/SIGNING_GUARD.md, "Hosting", option a): one domain, split. The pages and
+every script they run come from a Cloud Storage bucket only Cloud Build writes; `/v1` and the few server-rendered pages
+come from `rektbull-api`, and everything the API answers is sandboxed, so even a compromised API can't serve a page or
+a script that runs. The signing guard (`public/guard.js`) and its pins are in the bucket, built by CI from the
+repository and `deploy/public-settings.json`.
+
+**How a deploy goes** (`cloudbuild.yaml`): CI builds the site (`node scripts/build-site.js --build $SHORT_SHA`), uploads
+the build's own files under `/b/<commit>/` (kept for good: an open page keeps working through a deploy that changes no pinned setting, and old
+builds are never deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
+`BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
+build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
+pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy
+leaves the previous API and pages, which match). One build at a time: two that overlap could each finish and still
+leave one commit's API with the other's pages. The trigger runs on pushes to `main`; don't start a build by hand (a
+rollback included) while one is running, and if two did overlap, run the latest commit's build again once both end.
+
+**The boot check.** In production every service refuses to start unless the pins its own settings give, its
+`PUBLIC_URL` and its `INDEXNOW_KEY` (whose proof file CI publishes) are the ones the committed public settings give
+(`src/pages/site.js`, `checkSettings`; the log names what differs). The image carries that file, and in production
+each service takes from it every one of these settings it doesn't set itself (`src/config/publicSettings.js`, before
+the service reads its config), so don't set them on the services. To change one (a fee wallet, a contract's address,
+`SIWE_DOMAIN`, `INDEXNOW_KEY`), change it in `deploy/public-settings.json` and deploy: the new image and its settings
+go live together, on one revision. A service that sets one itself must set the committed value. The check also needs
+`BUILD_ID`, which Cloud Build sets. Such a change meets the guard of any page already open in a browser, which keeps the old pins until it's
+reloaded (pages are never cached, so a reload fixes it); and if the page upload fails after the API went live, the
+pages on the bucket are the old build's until the build is run again, so rerun it.
+
+**Setting it up (once).** `rektbull-site` is the bucket, `origin.rektbull.com` the load balancer's own name (Cloudflare
+forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
+
+1. The bucket, readable by anyone (it's the website) and written only by Cloud Build:
+   ```bash
+   gcloud storage buckets create gs://rektbull-site --location=us-central1 --uniform-bucket-level-access
+   gcloud storage buckets update gs://rektbull-site --web-main-page-suffix=index.html --web-error-page=404.html
+   gcloud storage buckets add-iam-policy-binding gs://rektbull-site --member=allUsers --role=roles/storage.objectViewer
+   gcloud storage buckets add-iam-policy-binding gs://rektbull-site \
+     --member=serviceAccount:$PROJECT_NUMBER@cloudbuild.gserviceaccount.com --role=roles/storage.objectAdmin
+   # Cloud Build reads the load balancer's headers before it uploads the pages:
+   gcloud projects add-iam-policy-binding $PROJECT_ID \
+     --member=serviceAccount:$PROJECT_NUMBER@cloudbuild.gserviceaccount.com --role=roles/compute.viewer
+   ```
+   No other account gets any role on the bucket: never `rektbull-api` or the other services' accounts. Check with
+   `gcloud storage buckets get-iam-policy gs://rektbull-site` (the project's owners can still write it; keep that
+   list short).
+2. Three backend buckets on it (each adds its own headers), and the API as a serverless backend:
+   ```bash
+   for b in assets pages tg; do gcloud compute backend-buckets create rektbull-site-$b --gcs-bucket-name=rektbull-site; done
+   # A serverless NEG can only name a Cloud Run service that exists (Google's docs), and CI checks the load balancer
+   # before its first deploy of rektbull-api, so on a new project start rektbull-api from Google's sample image; the
+   # first CI deploy replaces it (and it answers nothing but the sample page until then, only through the load balancer):
+   gcloud run deploy rektbull-api --image=us-docker.pkg.dev/cloudrun/container/hello --region=us-central1 \
+     --ingress=internal-and-cloud-load-balancing --no-allow-unauthenticated
+   gcloud compute network-endpoint-groups create rektbull-api-neg --region=us-central1 \
+     --network-endpoint-type=serverless --cloud-run-service=rektbull-api
+   gcloud compute backend-services create rektbull-api --global --load-balancing-scheme=EXTERNAL_MANAGED
+   gcloud compute backend-services add-backend rektbull-api --global \
+     --network-endpoint-group=rektbull-api-neg --network-endpoint-group-region=us-central1
+   ```
+3. Their headers: run `node scripts/build-site.js --lb-commands` and run what it prints. It sets the pages' policy
+   (scripts only from the site itself, never inline, nothing may frame them), the Telegram Mini App's (Telegram's
+   script, framed by Telegram's web clients), `Access-Control-Allow-Origin: *` on a build's files (the sandboxed
+   server-rendered pages load the stylesheet and fonts with no origin), and `Content-Security-Policy: sandbox` with
+   `nosniff` on everything from `rektbull-api`. The load balancer replaces a header of the same name the backend
+   sent. Each deploy checks them; run it again whenever `src/pages/site.js` changes them (the deploy says so).
+4. The routes: the API's paths to `rektbull-api`, a build's files and the Mini App to their buckets, everything else
+   to the pages' bucket:
+   ```bash
+   gcloud compute url-maps create rektbull --default-backend-bucket=rektbull-site-pages --global
+   gcloud compute url-maps add-path-matcher rektbull --global --path-matcher-name=site \
+     --new-hosts=origin.rektbull.com --default-backend-bucket=rektbull-site-pages \
+     --backend-bucket-path-rules='/b/*=rektbull-site-assets,/tg=rektbull-site-tg' \
+     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/mcp=rektbull-api,/mcp/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
+   ```
+   (`/research`, `/agents` and the other desks are pages; `/research/<week>`, `/agents/<agent>` and `/dapps` are
+   rendered by the API.)
+5. Its address and certificate: a DNS-only (grey cloud) record for `origin.rektbull.com` in Cloudflare, so Google can
+   issue the certificate:
+   ```bash
+   gcloud compute addresses create rektbull-lb --global
+   gcloud compute addresses describe rektbull-lb --global --format='value(address)'   # the A record for origin.rektbull.com
+   gcloud compute ssl-certificates create rektbull-origin --domains=origin.rektbull.com --global
+   gcloud compute target-https-proxies create rektbull --url-map=rektbull --ssl-certificates=rektbull-origin --global
+   gcloud compute forwarding-rules create rektbull-https --global --load-balancing-scheme=EXTERNAL_MANAGED \
+     --address=rektbull-lb --target-https-proxy=rektbull --ports=443
+   ```
+6. Only the load balancer reaches the API (Cloud Build deploys it this way, too):
+   `gcloud run services update rektbull-api --region=us-central1 --ingress=internal-and-cloud-load-balancing`.
+7. Cloudflare's Worker forwards to the load balancer: `ORIGIN_URL=https://origin.rektbull.com` (docs/ADMIN.md,
+   "Cloudflare in front"). The origin lock still matters: the load balancer's address is public, so `ORIGIN_SECRET`
+   stays set on `rektbull-api`.
+8. Check: `https://rektbull.com/` loads with no console errors; its scripts come from `/b/<commit>/`;
+   `curl -sI https://rektbull.com/trade` shows the pages' policy and `curl -sI https://rektbull.com/v1/site` shows
+   `content-security-policy: sandbox`; `https://rektbull.com/b/<commit>/guard-pins.js` is the build's pins;
+   `https://<rektbull-api>.run.app/v1/site` doesn't answer (ingress); and the deploy log says "the load balancer adds
+   the headers the site was built for".
+
+About $18 a month: the forwarding rule and the bucket's storage and traffic (Cloud Armor, allowing only Cloudflare's
+addresses, is about $11 more and optional).
 
 ## RektBull's own keys in Google Cloud KMS
 

@@ -318,7 +318,7 @@ function page(slug, base) {
       <span class="eyebrow">AI agent · ${esc(c.price)}</span>
       <h1>${esc(c.name)}: <em>${esc(p.lead)}</em></h1>
       <p>${esc(c.does)}</p>
-      <p>${c.action ? `<a class="btn primary" href="${esc(c.action.href)}"${/^https:/.test(c.action.href) ? ' rel="noopener" target="_blank"' : ''}>${esc(c.action.text)}</a>` : `<a class="btn primary" href="/agents#agent-${esc(a.id)}">Switch it on</a> <a class="btn" href="${esc(c.desk.href)}">Open ${esc(c.desk.name)}</a>`}</p>
+      <p>${c.action ? `<a class="btn primary" href="${esc(c.action.href)}"${/^https:/.test(c.action.href) ? ' rel="noopener"' : ''}>${esc(c.action.text)}</a>` : `<a class="btn primary" href="/agents#agent-${esc(a.id)}">Switch it on</a> <a class="btn" href="${esc(c.desk.href)}">Open ${esc(c.desk.name)}</a>`}</p>
       <nav class="jump" aria-label="On this page"><a href="#checks">What it checks</a><a href="#how">How it runs</a><a href="#never">What it never does</a><a href="#questions">Questions</a></nav>
     </div>
   </section>

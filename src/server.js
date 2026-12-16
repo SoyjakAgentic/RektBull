@@ -9,6 +9,9 @@
  *            user's signed terms and the market rules (src/signer/)
  *   all    - all of them (local development)
  */
+// Production: the pinned public settings the service doesn't set itself come from the committed file the image carries
+// (deploy/public-settings.json), so changing one is a commit and a deploy; the boot check below refuses any other value.
+if (process.env.NODE_ENV === 'production') require('./config/publicSettings').fill(process.env);
 const env = require('./config/env');
 const logger = require('./config/logger');
 const { migrate } = require('./config/migrate');
@@ -20,6 +23,9 @@ const jobs = require('./admin/jobs');
 
 async function main() {
   const role = env.serviceRole;
+  // Production: refuse to start unless this service's public settings are the ones the site and its signing guard were
+  // built from (deploy/public-settings.json; src/pages/site.js).
+  require('./pages/site').checkSettings(env);
   // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema:
   // it never changes the main schema.
   if (env.databaseUrl && role !== 'signer') await migrate();

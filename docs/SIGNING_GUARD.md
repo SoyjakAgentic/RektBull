@@ -9,7 +9,8 @@ match is refused, and the page says why. (OPEN_ITEMS item 5; the owner's choices
 
 ## Where it runs
 
-`public/guard.js`, loaded on every page before `public/common.js`, with its pins (`/guard-pins.js`) before it. Every
+`public/guard.js`, loaded on every page before `public/common.js`, with its pins (`guard-pins.js`) before it, all three
+from the same build (`/b/<build>/`, below). Every
 signing request goes through one of two choke points in `common.js`:
 
 - **EVM:** `RB.request`. For `eth_sendTransaction`, `wallet_sendCalls`, `eth_signTypedData_v4` (and v3, and plain),
@@ -25,12 +26,11 @@ signing request goes through one of two choke points in `common.js`:
   before the first is sent. A run is reported to the trade service when it ends (a step after the trade's own that
   stops ends it, the trade still reported); a page closed while the wallet is still asked about a later step leaves the
   trade unreported (docs/OPEN_ITEMS.md item 5).
-- **One build:** the guard (`/guard.js`), its pins (`/guard-pins.js`, never cached) and every page script are served
-  with `Cache-Control: no-cache` (checked with the server on each load), so a browser doesn't reuse an old script it
-  cached. That narrows a mix of builds but doesn't rule it out: each is its own request, so a page loading while a
-  deploy switches over can get some from each, and an open page keeps what it loaded until it's reloaded. Part B's
-  hosting split serves them under one build's names, which does rule it out; until then a deploy moves all traffic to
-  the new revision at once (no traffic split).
+- **One build:** the guard, its pins, the stylesheet and every page script are served under one build's name
+  (`/b/<commit>/guard.js`, `/b/<commit>/guard-pins.js`, …; `src/pages/site.js`), and each page names only its own
+  build's. A build's files never change and are kept for good, and a deploy uploads them before the pages that name
+  them, so a page loading while a deploy goes out gets one build or the other, never a mix, and a page already open
+  keeps working with what it loaded. The pages themselves are checked with the bucket on every load (`no-cache`).
 - **Solana:** `RB.solSend` (a base64 wire transaction as the server prepared it) calls `RBGuard.solana()` and only
   then the wallet's `signAndSendTransaction`. Sign-in and referral messages go through `RBGuard.solanaMessage()`.
 
@@ -55,9 +55,11 @@ checker, and the fee wallets and treasuries).
   to sign another site's sign-in.
 - `typed`: what EIP-712 messages may name. `solana`: programs, fee wallets, the order program's executor and checker.
 
-Until the pages move to the bucket (below), the app serves `/guard-pins.js` itself, built at request time from its
-own settings. After the move, CI builds it from the committed, owner-reviewed configuration and the API no longer
-serves it.
+CI builds the pins with the pages, from the committed, reviewed public settings (`deploy/public-settings.json`), never
+from a running service, and the API serves no page and no script. The services read the same file in production (the
+image carries it), and every service refuses to start in production if its
+own settings would pin anything else (`src/pages/site.js`, `checkSettings`): what it prepared would be refused by the
+pages' guard. (Anywhere but production, the app builds the same site from its own settings and serves it.)
 
 ## The rules
 
@@ -153,7 +155,8 @@ deposit address, accepted only once it derives from the pinned xpub at the index
   RektBull's own deposit addresses; but the index comes from the invoice, so a compromised API could name another
   account's address and that account would be credited. Nothing leaves RektBull; the user would ask support for the credit.
 - **The pages themselves.** If the code that runs the guard were replaced, the guard would be too. That's why the pages
-  move to their own bucket (below).
+  come from their own bucket, which only CI writes (below): a takeover of the API can't replace them. A takeover of CI
+  (or of the repository) could; that's what code review and CI's own access are for.
 
 ## Hosting (owner's choice, 14 December 2026: option a)
 
@@ -161,8 +164,19 @@ Same domain, split. The load balancer sends `/v1` (and the server-rendered pages
 a Cloud Storage bucket only CI can write. Responses from the API get `Content-Security-Policy: sandbox` and
 `X-Content-Type-Options: nosniff` from the load balancer, so even a compromised API can't serve a page or a script that
 runs. The pins are built by CI from committed configuration, and the server checks at boot that its settings match
-them. About $18 a month (the load balancer's forwarding rule and the bucket). Built in the hosting PR (OPEN_ITEMS
-item 5, part B).
+them. About $18 a month (the load balancer's forwarding rule and the bucket). Built (OPEN_ITEMS item 5, part B): the
+runbook is docs/DEPLOY.md, "Hosting".
+
+- **The pages** (`src/pages/site.js`, `scripts/build-site.js`): built once by CI. What changes after a deploy (the
+  admin's banner, paused or hidden services and agents, a hidden desk's notice, today's prices, the "At a glance"
+  facts) comes from `/v1/site` and `/v1/glance` and is put in by `common.js` as text, never as markup.
+- **Their policy:** scripts only from the site itself, never inline, no inline event handlers, `connect-src` only the
+  site and Polymarket's order book and geoblock check, nothing may frame them (the Telegram Mini App: Telegram's
+  script, framed only by Telegram's web clients). In each page as a `<meta>` tag, and as a header from the load
+  balancer, which CI checks before it uploads the pages.
+- **The API:** everything it answers carries `Content-Security-Policy: sandbox` (from the app, and replaced by the load
+  balancer's own), and its few server-rendered pages (the weekly digests, the protocol records, each agent's page)
+  have no script at all. Cloud Run takes traffic only from the load balancer.
 
 ## Strictness (owner's choice, 14 December 2026: option a)
 

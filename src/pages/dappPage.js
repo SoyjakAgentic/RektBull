@@ -102,10 +102,10 @@ function page(d, base, now = Date.now()) {
     ['Category', p.category, 'DefiLlama'],
     ['Chains', chainText || 'not recorded', 'DefiLlama'],
     ['Listed since', p.listed_at ? longDay(new Date(p.listed_at * 1000).toISOString()) : 'not recorded', 'DefiLlama'],
-    ['Audits listed', p.audit_links.length ? p.audit_links.map((a, i) => (safeLink(a) ? `<a href="${esc(a)}" rel="nofollow noopener" target="_blank">Audit ${i + 1}</a>` : '')).filter(Boolean).join(' · ') || plural(p.audit_links.length, 'link') : 'none listed', 'DefiLlama'],
+    ['Audits listed', p.audit_links.length ? p.audit_links.map((a, i) => (safeLink(a) ? `<a href="${esc(a)}" rel="nofollow noopener">Audit ${i + 1}</a>` : '')).filter(Boolean).join(' · ') || plural(p.audit_links.length, 'link') : 'none listed', 'DefiLlama'],
     ['Rank by money locked', `#${p.rank} of the ${d.all.length} protocols with $10M or more`, 'DefiLlama'],
   ];
-  const hackRows = d.hacks.map(h => `<tr><td class="mono small">${esc(h.date || 'not recorded')}</td><td class="num">${esc(usd(h.amount_usd))}</td><td class="small">${esc(h.technique || h.classification || 'not recorded')}</td><td class="num">${h.returned_usd ? esc(usd(h.returned_usd)) : '–'}</td><td class="small">${safeLink(h.source) ? `<a href="${esc(h.source)}" rel="nofollow noopener" target="_blank">Write-up</a>` : 'DefiLlama hacks'}</td></tr>`).join('');
+  const hackRows = d.hacks.map(h => `<tr><td class="mono small">${esc(h.date || 'not recorded')}</td><td class="num">${esc(usd(h.amount_usd))}</td><td class="small">${esc(h.technique || h.classification || 'not recorded')}</td><td class="num">${h.returned_usd ? esc(usd(h.returned_usd)) : '–'}</td><td class="small">${safeLink(h.source) ? `<a href="${esc(h.source)}" rel="nofollow noopener">Write-up</a>` : 'DefiLlama hacks'}</td></tr>`).join('');
   const qs = [
     [`Is ${p.name} safe?`, `No check can say a protocol is safe. What the record shows: ${lines.join(' ')} Audits and years without an incident lower some risks; none removes them, and this page can't see its admin keys or upgradeable contracts.`],
     [`Has ${p.name} been hacked?`, !d.hacksRead ? 'The hack record couldn\'t be read just now; try again shortly.' : d.hacks.length ? `Yes: DefiLlama records ${plural(d.hacks.length, 'hack')}: ${d.hacks.slice(0, 3).map(h => `${h.date || 'date not recorded'}, ${usd(h.amount_usd)} lost${h.technique ? ` (${h.technique})` : ''}`).join('; ')}.` : `DefiLlama's record shows no hack affecting ${p.name}. That is the public record, not a guarantee.`],
@@ -133,7 +133,7 @@ function page(d, base, now = Date.now()) {
       <div class="tablewrap"><table class="rank"><tbody>
         ${facts.map(([k, v, s]) => `<tr><th scope="row">${esc(k)}</th><td>${k === 'Audits listed' ? v : esc(v)}</td><td class="source">${esc(s)}</td></tr>`).join('\n        ')}
       </tbody></table></div>
-      <p class="source">As of ${esc(when)}. ${site ? `Its site: <a href="${esc(site)}" rel="nofollow noopener" target="_blank">${esc(new URL(site).hostname)}</a> (check the address before you connect a wallet). ` : ''}<a href="https://defillama.com/protocol/${esc(p.slug)}" rel="noopener" target="_blank">Its page on DefiLlama</a>.${d.notChecked.length ? ` Not checked: ${esc(d.notChecked.map(n => `${n.check} (${n.reason})`).join('; '))}.` : ''}</p>
+      <p class="source">As of ${esc(when)}. ${site ? `Its site: <a href="${esc(site)}" rel="nofollow noopener">${esc(new URL(site).hostname)}</a> (check the address before you connect a wallet). ` : ''}<a href="https://defillama.com/protocol/${esc(p.slug)}" rel="noopener">Its page on DefiLlama</a>.${d.notChecked.length ? ` Not checked: ${esc(d.notChecked.map(n => `${n.check} (${n.reason})`).join('; '))}.` : ''}</p>
     </section>
 
     <section class="card" id="hacks">

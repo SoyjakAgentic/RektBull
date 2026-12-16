@@ -12,15 +12,25 @@ function createApp() {
   app.set('trust proxy', 1); // behind Cloud Run's load balancer
   // Behind Cloudflare: only requests carrying its secret header, and the visitor's address from it (middleware/origin.js).
   app.use(require('./middleware/origin').originLock);
-  // The Predictions page sends the user's signed orders from the browser straight to Polymarket's order
-  // book, and asks Polymarket's geoblock check first: those two hosts only, on top of helmet's defaults.
-  app.use(helmet({ contentSecurityPolicy: { directives: { connectSrc: ["'self'", 'https://clob.polymarket.com', 'https://polymarket.com'] } } }));
+  // Nothing the API answers runs: every response is sandboxed (the load balancer adds the same in production;
+  // docs/DEPLOY.md, "Hosting"). The built pages, served from here only outside production, carry their own policy
+  // (src/pages/site.js), which lets their own scripts run.
+  const site = require('./pages/site');
+  // Helmet sets exactly that policy (src/pages/site.js API_CSP, the same one the load balancer sends), none of its own.
+  const apiCsp = Object.fromEntries(site.API_CSP.split(';').map(d => d.trim()).filter(Boolean).map(d => { const [name, ...values] = d.split(/\s+/); return [name, values]; }));
+  app.use(helmet({ contentSecurityPolicy: { useDefaults: false, directives: apiCsp } }));
   app.use(require('compression')()); // gzip: about half the bytes on a first visit
   app.use(express.json({ limit: '100kb' }));
   // The API is rate-limited per IP; pages and their files aren't (one page load makes many requests).
-  app.use(rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false, skip: req => !req.path.startsWith('/v1/') && req.path !== '/mcp' }));
-  // What the owners set in the admin panel (prices, agents, switches): read again at most once a minute,
-  // and today's prices put into every page and text file ({{price:...}} in the templates; payments/catalog fill()).
+  app.use(rateLimit({
+    windowMs: 60 * 1000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false,
+    // Every page load reads /v1/site and a data page /v1/glance (in memory, or memoized for minutes), so they're left out
+    // of the limit, like the pages themselves were when the server rendered those bits into them.
+    skip: req => (!req.path.startsWith('/v1/') && req.path !== '/mcp') || req.path === '/v1/site' || req.path === '/v1/glance',
+  }));
+  // What the owners set in the admin panel (prices, agents, switches): read again at most once a minute, and put into
+  // the server-rendered pages and text files as they're sent (today's prices: {{price:...}}, payments/catalog fill()).
+  // The built pages get the same from /v1/site in the browser (src/pages/siteState.js).
   const adminSettings = require('./admin/settings');
   const { fill } = require('./payments/catalog');
   const { stripPage } = require('./admin/agentStates');
@@ -54,62 +64,52 @@ function createApp() {
   app.use(require('./mcp/server').router);
   app.use(routes);
 
-  // The pages and their files (the wallet signs everything; no page holds a key).
-  // Every page shares one header and footer (src/pages), put in when the app starts.
-  const pub = path.join(__dirname, '..', 'public');
-  const fs = require('fs');
-  const partial = name => fs.readFileSync(path.join(__dirname, 'pages', name), 'utf8');
-  const HEADER = partial('header.html');
-  const FOOTER = partial('footer.html');
-  const NOTE = 'An automated check of known patterns, not financial advice or proof of safety.';
-  const seo = require('./pages/seo');
-  const base = require('./config/env').publicUrl;
-  // `route` is the page's own address (its title, canonical and sitemap entry); `current` is what the menu marks.
+  // The pages and their files (the wallet signs everything; no page holds a key): built once (src/pages/site.js). In
+  // production CI builds them into the bucket and the API serves none of them, nor any script; anywhere else the same
+  // build is made here, from this server's own settings, and served from memory.
   const env = require('./config/env');
-  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const shell = (html, current) => html
-    .replace('<!--#header-->', current === '/' ? HEADER.replace('<a class="logo" href="/"', '<a class="logo" href="/" aria-current="page"') : HEADER.replace(`<a href="${current}">`, `<a href="${current}" aria-current="page">`))
-    .replace(/<!--#footer(?::([\s\S]*?))?-->/, (_, note) => FOOTER.replace('{{NOTE}}', (note || NOTE).trim()));
-  // Each page: its <head> (seo.js), its Questions section before </main>, the shared header and footer,
-  // the operator's name and contact where a page names them, and FAQ data read from the finished page.
-  const render = (file, current, route = current) => seo.withFaqData(shell(fs.readFileSync(path.join(pub, file), 'utf8')
-    .replace('<!--#meta-->', seo.head(route, base))
-    .replace('</main>', `${seo.faqSection(route)}</main>`), current)
-    .replaceAll('{{OPERATOR}}', esc(env.operatorName)).replaceAll('{{CONTACT}}', esc(env.privacyContact)));
-  const { glance } = require('./pages/glance');
-  // Pages with an "At a glance" block get it filled at request time (cached; never holds the page up).
-  const send = html => (html.includes('<!--#facts-->')
-    ? async (req, res, next) => { try { res.type('html').send(html.replace('<!--#facts-->', await glance(req.path))); } catch (err) { next(err); } }
-    : (_req, res) => res.type('html').send(html));
-  const PAGES = { '/': 'home.html', '/discover': 'discover.html', '/markets': 'markets.html', '/opportunities': 'opportunities.html', '/portfolio': 'portfolio.html', '/research': 'research.html', '/safety': 'safety.html', '/find': 'find.html', '/trade': 'trade.html', '/perps': 'perps.html', '/aster': 'aster.html', '/gmx': 'gmx.html', '/predictions': 'predictions.html', '/points': 'points.html', '/launches': 'launches.html', '/governance': 'governance.html', '/extension': 'extension.html', '/developers': 'developers.html', '/agents': 'agents.html', '/about': 'about.html', '/privacy': 'privacy.html', '/terms': 'terms.html' };
-  // Find money and Governance sit under Opportunities in the menu; Perps under Trade.
-  const MENU = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
-  for (const [route, file] of Object.entries(PAGES)) {
-    app.get(route, send(render(file, MENU[route] || route, route)));
-  }
-  // One token's page (/token?chain=&token=): opened from Launches, Trade and the home lookup; noindex (most are new meme coins).
-  app.get('/token', send(render('token.html', '/launches', '/token')));
-  // The admin panel: not in the menu or the sitemap, noindex; its API checks the wallet (src/routes/admin.js).
-  app.get('/admin', send(render('admin.html', '/admin', '/admin')));
-  // The Telegram Mini App (telegram/webapp.js): its own page, with Telegram's script, and shown inside Telegram's
-  // web clients (which frame it). Not in the menu or the sitemap; noindex.
-  const tgPage = fs.readFileSync(path.join(pub, 'tg.html'), 'utf8');
-  app.get('/tg', (_req, res) => {
-    res.removeHeader('X-Frame-Options');
-    res.set('Content-Security-Policy', [
-      "default-src 'self'", "base-uri 'self'", "object-src 'none'", "img-src 'self' data:", "font-src 'self'", "style-src 'self' 'unsafe-inline'",
-      "script-src 'self' https://telegram.org", "connect-src 'self'", "form-action 'self'",
-      "frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org",
-    ].join('; '));
-    res.type('html').send(tgPage);
-  });
-  // One address per page: /safety.html and the like go to /safety (the files are templates, not pages).
-  for (const [route, file] of Object.entries(PAGES)) {
-    app.get(`/${file}`, (_req, res) => res.redirect(301, route));
+  const seo = require('./pages/seo');
+  const base = env.publicUrl;
+  // Outside production the settings can change while the server runs (tests do), so the build is made again when what
+  // the boot check compares changes (the pins, the site's address): a new build has a new name, so no browser keeps
+  // the old pins. In production nothing here is built.
+  let built = null;
+  let made = null;
+  const current = () => {
+    const key = JSON.stringify({ pins: require('./pages/guardPins').build(env), publicUrl: env.publicUrl });
+    if (key !== made) { built = site.build({ e: env }); made = key; }
+    return built;
+  };
+  if (env.nodeEnv !== 'production') current();
+  // The server-rendered pages below use the build's stylesheet and fonts: this build's, or in production CI's (BUILD_ID).
+  const ci = `/b/${env.buildId}`;
+  const prefix = () => (built ? current().prefix : ci);
+  if (built) {
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      const built = current();
+      const f = built.files.get(req.path === '/' ? 'index.html' : decodeURIComponent(req.path.slice(1)));
+      if (!f || req.path === '/404.html' || req.path === '/index.html') return next();
+      if (f.kind === 'page') {
+        res.set('Content-Security-Policy', req.path === '/tg' ? site.TG_CSP : site.PAGE_CSP);
+        // The Telegram Mini App is shown inside Telegram's web clients, which frame it (its policy names them).
+        if (req.path === '/tg') res.removeHeader('X-Frame-Options');
+      }
+      res.set({ 'Content-Type': f.type, 'Cache-Control': f.cache });
+      // A build's files are fetched by the server-rendered pages too, whose sandbox gives them no origin (fonts need
+      // CORS for that, and helmet's same-origin resource policy would refuse the stylesheet): they're public anyway.
+      if (f.kind === 'asset') res.set({ 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' });
+      res.end(req.method === 'HEAD' ? undefined : f.body);
+    });
   }
 
+  // The server-rendered pages: plain HTML in the shared shell, with no script (they're sandboxed like everything the
+  // API answers), and the build's stylesheet.
+  const fs = require('fs');
+  const SHELL = fs.readFileSync(path.join(__dirname, 'pages', 'server.html'), 'utf8');
+  const serverPage = (shell, p, current) => site.assetPaths(seo.withFaqData(site.shell(shell.replace('<!--#meta-->', seo.headFor(p.head)).replace('<!--#body-->', p.body), current)), prefix());
+
   // Each published weekly digest at its own address, rendered on the server (src/pages/digestPage.js).
-  const digestShell = fs.readFileSync(path.join(pub, 'digest.html'), 'utf8');
   const published = async () => (env.databaseUrl ? require('./services/research').digests().catch(() => []) : []);
   app.get('/research/:week', async (req, res, next) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(req.params.week) || !env.databaseUrl) return next();
@@ -118,18 +118,17 @@ function createApp() {
       const d = await research.digest(req.params.week).catch(err => { if (err instanceof research.ResearchRefused) return null; throw err; });
       if (!d) return next();
       const p = require('./pages/digestPage').page(d, await published(), base);
-      res.type('html').set('cache-control', 'public, max-age=300').send(seo.withFaqData(shell(digestShell.replace('<!--#meta-->', seo.headFor(p.head)).replace('<!--#body-->', p.body), '/research')));
+      res.type('html').set('cache-control', 'public, max-age=300').send(serverPage(SHELL, p, '/research'));
     } catch (err) { next(err); }
   });
 
   // Protocol records: /dapps and /dapps/<slug>, rendered on the server (src/pages/dappPage.js).
   const dappPage = require('./pages/dappPage');
   const records = async () => dappPage.eligible(await require('./providers/llama').protocols());
-  const recordShell = digestShell.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Facts from DefiLlama and Merkl, each with its source. A record is never proof that a protocol is safe. Not advice.-->');
+  const recordShell = SHELL.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Facts from DefiLlama and Merkl, each with its source. A record is never proof that a protocol is safe. Not advice.-->');
   app.get('/dapps', async (req, res, next) => {
     try {
-      const p = dappPage.index(await records(), base);
-      res.type('html').set('cache-control', 'public, max-age=600').send(seo.withFaqData(shell(recordShell.replace('<!--#meta-->', seo.headFor(p.head)).replace('<!--#body-->', p.body), '/discover')));
+      res.type('html').set('cache-control', 'public, max-age=600').send(serverPage(recordShell, dappPage.index(await records(), base), '/discover'));
     } catch (err) { next(err); }
   });
   app.get('/dapps/:slug', async (req, res, next) => {
@@ -137,22 +136,21 @@ function createApp() {
     try {
       const d = await dappPage.gather(req.params.slug);
       if (!d) return next();
-      const p = dappPage.page(d, base);
-      res.type('html').set('cache-control', 'public, max-age=600').send(seo.withFaqData(shell(recordShell.replace('<!--#meta-->', seo.headFor(p.head)).replace('<!--#body-->', p.body), '/discover')));
+      res.type('html').set('cache-control', 'public, max-age=600').send(serverPage(recordShell, dappPage.page(d, base), '/discover'));
     } catch (err) { next(err); }
   });
 
   // One page per AI agent: /agents/<slug>, rendered on the server (src/pages/agentPage.js).
   const agentPage = require('./pages/agentPage');
-  const agentShell = digestShell.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Agents send what RektBull\'s checks found, each with its source; a clean result is never proof that something is safe. Not advice.-->');
+  const agentShell = SHELL.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Agents send what RektBull\'s checks found, each with its source; a clean result is never proof that something is safe. Not advice.-->');
   app.get('/agents/:slug', (req, res, next) => {
     const p = agentPage.page(req.params.slug, base);
     if (!p) return next();
-    res.type('html').set('cache-control', 'public, max-age=600').send(seo.withFaqData(shell(agentShell.replace('<!--#meta-->', seo.headFor(p.head)).replace('<!--#body-->', p.body), '/agents')));
+    res.type('html').set('cache-control', 'public, max-age=600').send(serverPage(agentShell, p, '/agents'));
   });
 
+  // What changes with what's published: the sitemap and llms.txt (robots.txt is built with the pages).
   const text = (type, maxAge) => (_req, res, body) => res.type(type).set('cache-control', `public, max-age=${maxAge}`).send(body);
-  app.get('/robots.txt', (req, res) => text('text/plain', 3600)(req, res, seo.robots(base)));
   app.get('/sitemap.xml', async (req, res) => {
     const [weeks, dapps] = await Promise.all([published(), records().catch(() => [])]);
     text('application/xml', 3600)(req, res, seo.sitemap(base, [
@@ -163,45 +161,12 @@ function createApp() {
     ]));
   });
   app.get('/llms.txt', async (req, res) => text('text/plain; charset=utf-8', 3600)(req, res, seo.llms(base, await published())));
-  app.get('/favicon.ico', (_req, res) => res.redirect(301, '/favicon-48.png'));
-  // IndexNow's proof that the site is ours (src/services/indexnow.js): the key, at /<key>.txt.
-  app.get('/:file.txt', (req, res, next) => {
-    const key = require('./services/indexnow').key();
-    if (!key || req.params.file !== key) return next();
-    text('text/plain', 86400)(req, res, key);
-  });
-  // The Perps page signs Hyperliquid orders in the browser with ethers (already served) and public/hl-core.js.
-  // The signing guard's pins (public/guard.js, docs/SIGNING_GUARD.md), from the same constants and settings the
-  // server's builders use. Once the pages move to the CI-written bucket (docs/SIGNING_GUARD.md, "Hosting"), CI builds
-  // this file there and the API no longer serves it.
-  app.get('/guard-pins.js', (_req, res) => res.type('application/javascript').set('Cache-Control', 'no-store').send(require('./pages/guardPins').script()));
-  app.get('/vendor/ethers.umd.min.js', (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('ethers')), '..', 'dist', 'ethers.umd.min.js')));
-  // Fonts are served from here, not a font CDN, so no visitor's address goes to a third party.
-  const FONTS = {
-    'bricolage.woff2': ['@fontsource-variable/bricolage-grotesque', 'bricolage-grotesque-latin-wght-normal.woff2'],
-    'plex-sans-400.woff2': ['@fontsource/ibm-plex-sans', 'ibm-plex-sans-latin-400-normal.woff2'],
-    'plex-sans-500.woff2': ['@fontsource/ibm-plex-sans', 'ibm-plex-sans-latin-500-normal.woff2'],
-    'plex-sans-600.woff2': ['@fontsource/ibm-plex-sans', 'ibm-plex-sans-latin-600-normal.woff2'],
-    'plex-mono-400.woff2': ['@fontsource/ibm-plex-mono', 'ibm-plex-mono-latin-400-normal.woff2'],
-    'plex-mono-500.woff2': ['@fontsource/ibm-plex-mono', 'ibm-plex-mono-latin-500-normal.woff2'],
-  };
-  app.get('/fonts/:file', (req, res) => {
-    const f = FONTS[req.params.file];
-    if (!f) return res.status(404).end();
-    res.set('cache-control', 'public, max-age=31536000, immutable');
-    res.sendFile(path.join(path.dirname(require.resolve(`${f[0]}/package.json`)), 'files', f[1]));
-  });
-  // A page that doesn't exist: a page for people, JSON for the API. The templates themselves aren't pages.
-  const notFound = render('404.html', '/404', '/404');
-  app.get(['/digest.html', '/404.html'], (_req, res) => res.status(404).type('html').send(notFound));
-  // The stylesheet and images: kept 10 minutes by browsers, so a deploy shows within minutes. The scripts are checked
-  // with the server on every load (no-cache, answered 304 while unchanged), so the signing guard, its pins
-  // (/guard-pins.js, no-store) and the page scripts that call it aren't mixed with an old cached copy. Only the hosting
-  // split's build names rule out a mix across a deploy (docs/SIGNING_GUARD.md, "One build").
-  app.use(express.static(pub, { index: false, maxAge: '10m', setHeaders: (res, file) => { if (file.endsWith('.js')) res.set('Cache-Control', 'no-cache'); } }));
 
+  // A page that doesn't exist: the built not-found page (the bucket's own, in production), JSON for the API.
   app.use((req, res) => {
-    if (req.method === 'GET' && !req.path.startsWith('/v1/') && req.accepts(['json', 'html']) === 'html') return res.status(404).type('html').send(notFound);
+    if (built && req.method === 'GET' && !req.path.startsWith('/v1/') && req.accepts(['json', 'html']) === 'html') {
+      return res.status(404).set('Content-Security-Policy', site.PAGE_CSP).type('html').send(current().files.get('404.html').body);
+    }
     res.status(404).json({ error: 'not_found' });
   });
   app.use(errorHandler);

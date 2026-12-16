@@ -58,7 +58,7 @@ test('a record page: the answer from the record, the facts with sources, never "
   assert.match(body, /<meta name="description" content="Hacked Vault&#39;s record: \$50M locked, 2 hacks recorded, 1 audit listed\. Every fact with its source; not advice\.">/);
   assert.match(body, /<link rel="canonical" href="https:\/\/rektbull\.test\/dapps\/hacked-vault">/);
   assert.match(body, /Hacked Vault is a Yield protocol on Ethereum, Base, with \$50M locked \(up 3\.7% on the week\), listed on DefiLlama since 1 April 2022 \(4 years\)\. DefiLlama records 2 hacks affecting Hacked Vault, with \$5\.9M lost in all; the most recent was on 12 March 2026\./);
-  assert.match(body, /<a href="https:\/\/postmortem\.example\/hv" rel="nofollow noopener" target="_blank">Write-up<\/a>/, 'a hack\'s source, linked');
+  assert.match(body, /<a href="https:\/\/postmortem\.example\/hv" rel="nofollow noopener">Write-up<\/a>/, 'a hack\'s source, linked');
   assert.ok(!body.includes('javascript:'), 'never a non-https link');
   assert.match(body, /<span class="sig bad"[^>]*>Hacked 2026-03-12: \$862K lost \(Oracle Misconfiguration\), \$862K returned<\/span>/);
   assert.match(body, /Fees in the last 24 hours<\/th><td>not recorded/);
@@ -98,7 +98,7 @@ test('escaping, small and unknown protocols, the index, the sitemap and Discover
   const weird = (await get('/dapps/weird')).body;
   assert.ok(!weird.includes('<script>alert'), 'a protocol\'s name is never read as markup');
   assert.match(weird, /&lt;script&gt;alert\(1\)&lt;\/script&gt; Finance/);
-  assert.match(weird, /<a href="https:\/\/ok\.example\/a" rel="nofollow noopener" target="_blank">Audit 2<\/a>/);
+  assert.match(weird, /<a href="https:\/\/ok\.example\/a" rel="nofollow noopener">Audit 2<\/a>/);
   assert.ok(!weird.includes('javascript:'));
   assert.ok(!weird.includes('Its site:'), 'a site that isn\'t https isn\'t linked');
   for (const slug of ['tiny', 'no-such-protocol', 'Bad%20Slug!']) assert.equal((await get(`/dapps/${slug}`)).status, 404, slug);
