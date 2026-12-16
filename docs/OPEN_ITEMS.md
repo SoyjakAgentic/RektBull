@@ -299,10 +299,11 @@ record any that landed.
 
 Found by CodeRabbit on PR #192 (review 6351409949). A no-op put at a budget trade's nonce
 (`noOpFor` in `src/trade/privateSend.js`) is signed once, at the higher of the network's fee then and 30% above the
-trade's fee, and the same bytes are sent again at each pass. If fees rise and neither the trade nor its no-op is mined, the no-op keeps the nonce held after the
-2 hours, and the executor's later trades (exits included) wait behind it until fees come back down. That's on purpose:
-reusing the nonce while a signed transaction may still land isn't safe. Nothing re-prices it, though, and nothing
-alerts the owner. The fix: after a set time unmined, re-sign the no-op at the same nonce with a higher fee (as the
+trade's fee (only the latter if the network's fee can't be read), and the same bytes are sent again at each pass. If
+fees rise, or the network's fee was already above that, and neither the trade nor its no-op is mined, the no-op keeps
+the nonce held after the 2 hours, and the executor's later trades (exits included) wait behind it until fees come
+back down. That's on purpose: reusing the nonce while a signed transaction may still land isn't safe. Nothing
+re-prices it, though, and nothing alerts the owner. The fix: after a set time unmined, re-sign the no-op at the same nonce with a higher fee (as the
 payouts' **Speed up** does), within the chain's fee ceiling, record it before it's sent, and alert the owner if it still
 isn't mined.
 
