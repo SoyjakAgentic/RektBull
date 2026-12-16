@@ -288,3 +288,30 @@ tests ran (about 20 minutes later in CI) a feed updated 12 minutes before the co
 already were, so it's seconds old when the feeds are read. Pinning a block instead wouldn't work on the free RPCs:
 Ethereum's, Arbitrum's and Robinhood Chain's don't serve old state. The deploy script's own age check stays as it is: a
 real deploy should refuse a stale feed.
+
+## 12. Meme order fills failed by a refusal that a node still holds
+
+Found by CodeRabbit on PR #191 (review 6346775760). When the usual way refuses a meme order fill
+(`sendPublicly` in `src/trade/memeOrders.js`), every later fill from the executor on that chain is marked failed and
+filled again with fresh nonces. A later fill the chain's node already holds can still land once the gap is filled,
+while its row is failed and outside the receipt scan. The router never fills more than the order signed, and its
+read-back records the order's filled amount. But that fill's delivery, its notification and its Points credit aren't
+recorded. This was possible before the private-send recovery work. Its public retry (after an RPC that couldn't be
+reached) makes it a little more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and
+record any that landed.
+
+## 13. A budget no-op whose fee is too low to be mined
+
+Found by CodeRabbit on PR #192 (review 6351409949). A no-op put at a budget trade's nonce
+(`noOpFor` in `src/trade/privateSend.js`) is signed once, at the higher of the network's fee then and 30% above the
+trade's fee (only the latter if the network's fee can't be read), and the same bytes are sent again at each pass. If
+fees rise, or the network's fee was already above that, and neither the trade nor its no-op is mined, the no-op keeps
+the nonce held after the 2 hours, and the executor's later trades (exits included) wait behind it until fees come
+back down. That's on purpose: reusing the nonce while a signed transaction may still land isn't safe. Nothing
+re-prices it, though, and nothing alerts the owner. The fix: after a set time unmined, re-sign the no-op at the same nonce with a higher fee (as the
+payouts' **Speed up** does), within the chain's fee ceiling, record it before it's sent, and alert the owner if it still
+isn't mined.
+
+The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
+by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
+both; until then, the alert above should also say how many trades are held this way.
