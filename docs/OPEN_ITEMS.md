@@ -14,6 +14,14 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
 | 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
+| 10 | Deleting data while a permission is being made | Code | To build |
+| 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
+| 12 | Meme order fills failed by a refusal that a node still holds | Code | To build |
+| 13 | A budget no-op whose fee is too low to be mined | Code | To build |
+| 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
+| 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
+| 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | To do |
+| 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
 
 ## 1. Key storage for the agent keys
 
@@ -315,3 +323,97 @@ isn't mined.
 The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
 by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
 both; until then, the alert above should also say how many trades are held this way.
+
+## 14. Launch prerequisites
+
+From the launch plan written on 16 December 2026 (the owner's request). Launch is phased by switching on what's built,
+each phase behind a gate:
+
+- **Phase 0, before launch:** finish the build queue (items 1, 2, 7 to 10, 12, 13, 15 and 16, and automatic GMX copy
+  trading, item 8), the external audit, the owner's setup (item 4, item 5's hosting, every fee receiver and builder
+  code, contracts deployed from the hardware wallet and verified), the legal review (docs/LAUNCH_PLAN.md section 7), and
+  a closed beta of 20 to 50 invited users with small limits.
+  **Gate:** every audit finding fixed or accepted, the owner checklist done, the beta clean for two weeks.
+- **Phase 1, launch:** everything the user signs, on every venue; automatic trading only on Solana budgets and
+  Hyperliquid, with low limits; invite-only, through referrals. **Gate:** four weeks with no high-severity issue, and
+  the copy delay measured (item 16).
+- **Phase 2:** higher limits; automatic Polymarket, Aster and GMX, one at a time; copies sized as a share of the
+  leader's position, with the user's own take-profit and trailing stop (neither is built). **Gate:** each venue stable
+  for two weeks, and the owner's approval of automatic cross-venue triggers.
+- **Phase 3:** cross-venue triggers (alerts and one-tap trades first), fund-once top-ups through cross-chain swaps to the
+  user's own wallets (never a shared deposit balance), Pro tools sold as prepaid passes (never a monthly pull).
+
+**The external audit** (docs/AUDIT_BRIEF.md): nothing may hold real funds until it's done. It covers the Trade Router's
+H-1 fix, the Safe Module (never audited), the Yield Router's fixes, the Meme Router, the Meme and DEX budgets with the 0x
+route, and the Solana order program (perhaps a separate Solana firm). Owner: book it; code: freeze the commit.
+
+**Owner's decisions:** the launch date and audit firm(s); Phase 1's per-trade and 24-hour limits and the beta's size;
+the circuit breaker's ceilings and the separate project for the signing service (item 15); whether to fund a
+Hyperliquid node (item 16); whether proportional sizing and the user's own exits on copies come before launch or in
+Phase 2.
+
+## 15. Security additions from the launch plan
+
+Beyond item 7's threat review, which these feed into.
+
+Before launch:
+
+- [ ] **The domain locked:** registrar lock, DNSSEC, CAA records naming only Google's certificate authority, hardware 2FA
+      on the registrar account (owner).
+- [ ] **An automatic circuit breaker:** a platform-wide hourly ceiling on automatic openings per venue; crossing it turns
+      the `auto_trading` emergency stop on and alerts the owner. Exits, cancels and revokes stay open (code; the
+      ceilings are admin settings, approved by the owner).
+- [ ] **Only CI-built images run:** Binary Authorization on Cloud Run (owner).
+- [ ] **The signing service in its own Google Cloud project**, with its keys, so a breach of the API's project can't
+      reach them (owner approves; code updates docs/DEPLOY.md).
+- [ ] **Our contracts watched onchain:** the worker reads our contracts' events and our keys' transactions, and alerts
+      the owner on an unknown caller or a trade the trade service didn't send (code).
+- [ ] **An incident runbook,** rehearsed in the beta: who pauses what, how users are told, how keys are rotated (code
+      writes it; owner rehearses).
+
+After launch:
+
+- [ ] A bug bounty, once the audit report is public.
+- [ ] Monitoring for lookalike domains and impersonating bots, with one official links page.
+- [ ] Hyperliquid moved onto HSM keys (item 1; a setting).
+- [ ] A secrets rotation schedule and a quarterly review of IAM roles.
+
+## 16. Speed: how soon a copy follows the leader
+
+Hyperliquid and Polymarket copies (and Aster's copies of Hyperliquid traders) are placed 15 to 30 seconds after the
+leader's trade: each trader is read every `HL_COPY_POLL_MS` or `POLYMARKET_COPY_POLL_MS` (15 seconds), and Hyperliquid's
+WebSocket allows only 10 users per IP. Budgets on Solana, BNB Chain and Base are pushed over WebSocket where
+`RPC_WS_<CHAIN>` is set. The trade service runs every venue in turn in one pass every `TRADE_TICK_MS` (15 seconds), so a
+slow venue holds up the rest.
+
+Before launch:
+
+- [ ] **Each copy's delay measured:** when the leader traded, when we saw it, signed, sent and filled; the median and
+      slowest for the owner, the typical delay on each copy page.
+- [ ] **A loop per venue**, so a slow venue delays only itself.
+- [ ] **Hyperliquid copies read every 5 seconds**, within its request limits, only for traders someone follows.
+- [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream (owner).
+
+After launch:
+
+- [ ] Our own non-validating Hyperliquid node, streaming every fill, for copies within about a second (owner funds it).
+- [ ] The trade and signing services' region chosen by measurement (they run in us-central1 today).
+- [ ] Cloud CDN on the site's bucket.
+- [ ] A Geyser or gRPC Solana feed, if the measured delay shows the WebSocket is the bottleneck.
+
+## 17. Copy trading on Variational
+
+Asked by the owner, 16 December 2026: Variational's Omni, perps on Arbitrum with USDC margin, quoted by one market
+maker (its OLP) rather than an order book. **Not before launch**, from its docs as of 16 December 2026:
+
+- No builder code, integrator fee or UI fee, so RektBull would earn nothing but its referral share (5% of referred
+  users' spread, after $1M of our own volume).
+- Its API keys sign every request and have no documented trade-only scope or agent signer: RektBull would have to hold
+  the user's full key, which CLAUDE.md forbids.
+- Its trading API is in early access, mainnet "rolling out soon", with breaking changes expected.
+- No public data on other traders, so we could only copy Hyperliquid traders onto it, as on Aster.
+
+For it: more than 550 markets (equities, commodities, FX, pre-IPO), no trading fees for users, the same chain and margin
+as GMX, users' margin in their own onchain pool with withdrawals only to their linked wallet, and four audits. **What
+would change the answer:** a trading API on mainnet, a key that can trade but never withdraw, an integrator fee, and
+per-trader data. Owner: ask Variational's team about all four (the address on its API page).
