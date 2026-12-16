@@ -23,6 +23,8 @@
     $('ref-terms').textContent = `Share your link. For ${t.months} months after each friend signs up with it, you get ${t.referrer_cash_pct}% of the trading fees they pay RektBull in cash and ${t.referrer_points_pct}% in RektBull Points, and they get ${t.referee_cash_pct}% back in cash and ${t.referee_points_pct}% in Points. Cash is withdrawable ${t.hold_hours} hours after it's earned, to your own wallet, in ${t.assets.map(a => a.label).join(', ')}.`;
   }
 
+  const FROZEN = 'Withdrawals from this account are paused while it\'s reviewed. Contact support.';
+
   async function load() {
     if (!RB.signedIn()) return;
     data = await api('GET', '/v1/referrals');
@@ -53,7 +55,7 @@
     const firstOpen = d.terms.assets.find(a => a.open);
     $('ref-asset').value = d.terms.assets.some(a => a.id === keep && a.open) ? keep : (firstOpen ? firstOpen.id : d.terms.assets[0].id);
     $('ref-go').disabled = d.frozen || !firstOpen || b.withdrawable <= 0;
-    if (d.frozen) say('ref-msg', 'Withdrawals from this account are paused while it\'s reviewed. Contact support.', 'bad');
+    if (d.frozen) say('ref-msg', FROZEN, 'bad');
     note();
     history(d.withdrawals);
   }
@@ -77,7 +79,8 @@
     if (!window.confirm(`Use "${code.toLowerCase()}" as your code? It can only be chosen once, and links you've already shared stop working.`)) return;
     try { await api('PUT', '/v1/referrals/code', { code }); } catch (err) { say('ref-msg', err.message, 'bad'); return; }
     // The page shows the new link before it says the code is saved, so the two never disagree.
-    try { await load(); say('ref-msg', 'Your code is saved.', 'ok'); } catch (err) { say('ref-msg', `Your code is saved, but the page couldn't refresh (${err.message}). Reload it to see your new link.`, 'bad'); }
+    // A frozen account keeps its notice: why Withdraw is off, and who to contact.
+    try { await load(); say('ref-msg', data.frozen ? `Your code is saved. ${FROZEN}` : 'Your code is saved.', data.frozen ? 'bad' : 'ok'); } catch (err) { say('ref-msg', `Your code is saved, but the page couldn't refresh (${err.message}). Reload it to see your new link.`, 'bad'); }
   }
 
   async function withdraw() {

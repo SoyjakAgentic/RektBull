@@ -111,14 +111,18 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
     // here every time, not only when the refresh happens to be slow.
     const slow = async r => { await new Promise(res => setTimeout(res, 500)); await r.continue(); };
     await page.route('**/v1/referrals', slow);
+    // Frozen for review meanwhile: saving the code must not hide why Withdraw is off.
+    await db.query(`UPDATE referral_codes SET frozen_at = now(), frozen_reason = 'test' WHERE account_id = $1`, [acct.id]);
     await page.fill('#ref-code', 'MyDesk');
     page.once('dialog', d => d.accept());
     await page.click('#ref-code-save');
     await page.locator('#ref-msg', { hasText: 'Your code is saved' }).waitFor();
     assert.match(await page.inputValue('#ref-link'), /\?ref=mydesk$/, 'the new link is shown by the time the page says the code is saved');
+    assert.match(await page.textContent('#ref-msg'), /Withdrawals from this account are paused while it's reviewed\. Contact support\./, 'the freeze notice stays');
+    assert.equal(await page.isDisabled('#ref-go'), true);
     await page.unroute('**/v1/referrals', slow);
     assert.equal(await page.isVisible('#ref-custom'), false);
-    console.log('✔ a chosen code, once');
+    console.log('✔ a chosen code, once, shown before it says saved; a frozen account keeps its notice');
 
     await page.setViewportSize({ width: 375, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'no sideways scroll at phone width');
