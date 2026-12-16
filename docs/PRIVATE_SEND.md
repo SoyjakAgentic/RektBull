@@ -56,7 +56,9 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
 **BNB Chain:**
 1. **Nonce.** The executor's nonce is the higher of two numbers:
    - the chain's own count;
-   - one past the last fill still out there.
+   - one past the last fill still out there that this account signed (one a
+     previous executor signed, still followed after a change of key, holds
+     that account's nonce, not this one's).
 
    The chain's public RPC can't see transactions it was never sent, so the
    service counts them itself. Each nonce is recorded with its fill
@@ -66,6 +68,26 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    every privacy RPC at once. The relays that took it are recorded (`relays`).
    It's one signed transaction, so only one copy can land.
 3. **If every relay refuses,** it's sent the usual way at once (`public_at`).
+   A budget buy isn't: not under RektBull's emergency stop (read again after
+   the wait on the relays), nor a copy buy past its deadline. If every relay
+   plainly refused it, it's marked failed (its nonce free again), unless the
+   confirmation pass has already sent it or put a no-op at its nonce. If a
+   relay didn't answer plainly, it may hold the buy: the buy stays tracked,
+   and the confirmation pass puts a no-op at its nonce after the grace period.
+   An order fill is held the same way under the stop, which holds every
+   fill: failed if every relay plainly refused it, kept otherwise. If the
+   usual way can't be reached here, the trade or fill stays tracked and due
+   a retry (`public_retry`), as in the confirmation pass. A trade the usual
+   way refuses is never failed while a no-op is out at its nonce. A budget
+   trade the usual way refuses here after a relay that didn't answer plainly
+   isn't failed either (that relay may hold it): a no-op is decided in its
+   place (`noop_due`), signed and sent by the confirmation pass. Nor is a
+   budget trade sent the usual way here once the confirmation pass has
+   decided a no-op in its place meanwhile, nor by the confirmation pass
+   once its sender has. "Already known" and "nonce too
+   low" count wherever the node's reply puts them (ethers often reports it
+   inside the error), and only the send's own error counts as a refusal: a
+   database write after a send that worked never fails the trade.
 4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds),** the same
    signed transaction is sent the usual way as well. It has the same hash and
    nonce, so it still lands once at most. The trade service runs every 15
@@ -74,9 +96,83 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    low", which mean it's out there or it landed), it can't land. Nor can the
    executor's later fills on that chain, whose nonces come after it. They are
    all marked failed with the reason and filled again, with fresh nonces, in
-   the same pass. A later fill that still landed somehow can't harm anyone:
+   the same pass (only the same account's: another executor's fills have
+   nonces of their own). A later fill that still landed somehow can't harm anyone:
    the router never fills more than the order signed, and its read-back
    records what was filled.
+   If the chain's RPC can't be reached at all (no reply, a timeout, a server
+   error), that isn't a refusal: it says nothing about the transaction, which
+   the relay may have landed. It stays sent, and is sent the usual way again
+   at the next pass (`public_retry`) while it's under 30 minutes old, until
+   its receipt, the node's own reply or the 30-minute limit settles it
+   (`unreachable` in `src/trade/privateSend.js`; the same for Meme Budgets'
+   and DEX Budgets' trades). Past 30 minutes it's never sent again. A
+   receipt that can't be read (the RPC unreachable, or any other error in
+   its place) settles nothing that pass: not landed, not unseen, and that chain's other trades wait for the
+   next pass. Each pass reads up to 100 trades per chain, so a chain that
+   can't be reached holds up no other. Each send the usual way, the first
+   or a retry, is a new send (the relays may never have taken it), so
+   RektBull's emergency stop (`auto_trading`), read at each send rather than
+   once a pass, holds it: no buy and no order fill is sent the usual way
+   while it's on (a budget's sale is, like every exit). Nor is a copy buy
+   sent the usual way past its own deadline (`not_after`, the same one its
+   sender keeps to), nor a fill that an earlier fill's refusal has just
+   failed in the same pass. An attempt is claimed with `public_retry` set,
+   cleared only once its outcome is recorded (a refusal's too: the failure,
+   or the no-op in its place), so one cut short (the worker stopped
+   mid-send, or mid-way through recording a refusal) is tried again at the
+   next pass rather than taken as sent. A budget buy held that way gets a no-op in its place: a 0-value
+   transfer from the executor to itself, at the buy's nonce, with a higher
+   fee (`noOpFor` in `src/trade/privateSend.js`), sent the usual way at each
+   pass while the buy is under 30 minutes old. A budget trade the usual way
+   refuses (a first send or a retry) gets the same no-op rather than being
+   failed at once: a relay may still hold it, and the executor's later
+   trades may already be signed above its nonce. Once there's a no-op, it's
+   sent again at each pass until it or the trade lands, for up to 2 hours,
+   and after that until the account's mined count is past its nonce: a
+   signed no-op can still land, so its nonce stays held. Even then, the
+   trade's receipt is read once more before it's failed, in case the trade
+   itself landed between the two reads. A count that can't be read (any
+   error) settles nothing that pass, like a receipt. A relay may still hold the
+   buy, and only one of the two can land. Either way the nonce is used, so the
+   executor's later trades, exits included, aren't held behind it. Once the
+   no-op lands, the buy is failed and its position read back. A budget trade
+   sent privately (or the usual way) that isn't seen in 30 minutes gets the
+   same no-op rather than being failed with its nonce unused (a gap the
+   executor's later trades would wait behind). The no-op is only ever
+   signed by the account that signed the trade: with another executor now,
+   there's none, and the trade is failed as before (a buy held by the stop or
+   its deadline too, rather than left sent). One that can't be signed
+   this time (KMS or the signature log didn't answer) keeps the trade, and the
+   decision (`noop_due`): it's signed and sent at the next pass. Past 2 hours
+   the rule is the same whether or not a no-op was ever signed: the trade is
+   failed only once the account's mined count is past its nonce, and until
+   then the no-op is signed (if it still couldn't be) and sent, so even KMS
+   down for hours never leaves a gap that later trades already queued behind
+   it wait on. A budget trade's nonce comes after every trade of its
+   executor sent privately or the usual way and still out there, whether or
+   not the chain's trades go to the relays now (one sent privately before,
+   or its no-op, may be out at a nonce the node's own pending count can't
+   see, and so may one sent the usual way that the node holds behind such a
+   gap, queued and not counted). A trade sent only the usual way (no relays
+   for its chain) gets `public_at` and `public_retry` just before it's
+   broadcast, and `public_retry` is cleared once the outcome is recorded. The
+   confirmation pass follows it as it does one sent privately: if the send
+   was cut short (the worker stopped first, or the RPC couldn't be reached),
+   it's sent again (the same signed bytes) while under 30 minutes old, or,
+   for a buy past its deadline or under the stop, a no-op is put at its nonce
+   instead; one not seen in 30 minutes gets a no-op at its nonce rather than
+   being failed with that nonce perhaps still held. So its nonce is never
+   left a gap that later trades and exits wait behind. One recorded but never
+   marked (its sender stopped before that) leaves its nonce to the next. A no-op
+   that lands fails its trade even if the position can't be read back that
+   pass (it's read again later). It counts only
+   its own trades still out there: one a previous executor signed holds that
+   account's nonce, not this one's. `public_at` is set at the first attempt the
+   usual way and never cleared, so it always means the transaction may be
+   out there: a copy's sender that finds every relay refused it past its
+   deadline marks it not sent only while `public_at` is empty and no no-op is
+   out at its nonce (`noop_tx`): that no-op may still land.
 
 **Solana:**
 1. **Tip.** The fill gets one more instruction: a SOL transfer from the
@@ -120,9 +216,17 @@ Jito's tip accounts and tip floor are cached (`lib/cache`).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
 
-Unset, production (`NODE_ENV=production`, as the Dockerfile sets it) uses the
-defaults above. Anywhere else uses none, so tests and development never reach
-these services.
+Unset, they're on wherever real fills can be sent: production
+(`NODE_ENV=production`, as the Dockerfile sets it), or a KMS executor key for
+that chain (`KMS_MEME_EXECUTOR_KEY_VERSION` for BNB Chain,
+`KMS_SOLANA_EXECUTOR_KEY_VERSION` for Solana), as a local Docker Compose run
+with real fills would have (the budgets' executor key,
+`KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION`, counts for BNB Chain too). Anywhere
+else uses none, so tests and development never reach these services. Anyone
+running real fills outside production who wants them sent the ordinary way
+sets `MEME_PRIVATE_SEND` to `{}` and `SOLANA_JITO_URL` to `off`: otherwise the
+signed fills go to 48 Club and BlockRazor (BNB Chain) or to Jito, with a tip
+of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 
 None of these is a secret. No key is needed for the defaults.
 

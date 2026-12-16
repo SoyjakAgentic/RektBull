@@ -139,7 +139,8 @@ function standIn(chain = 'base') {
     getCode: async a => (a.toLowerCase() === CONTRACT ? '0x6080' : '0x'),
     getBalance: async a => s.native.get(a.toLowerCase()) ?? 0n,
     getFeeData: async () => ({ maxFeePerGas: 1_000_000_000n, gasPrice: 1_000_000_000n }),
-    getTransactionCount: async () => 0,
+    // The account's count: one past the highest nonce it has sent (what a node's pending count sees).
+    getTransactionCount: async a => Math.max(0, ...s.sent.filter(x => x.tx.from?.toLowerCase() === String(a).toLowerCase()).map(x => x.tx.nonce + 1)),
     getTransactionReceipt: async h => s.receipts.get(h) || null,
     broadcastTransaction: async raw => { if (s.broadcastError) throw s.broadcastError; s.sent.push({ raw, tx: ethers.Transaction.from(raw) }); },
     call: async c => answer(c),
