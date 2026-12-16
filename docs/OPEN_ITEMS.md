@@ -278,8 +278,13 @@ and saving a follow's settings, must take the lock too.
 
 ## 11. The contracts tests read live price feeds
 
-Found on PR #191's CI (a run on commit 5e8503d; it passed on the next commit). `contracts/test/routerDeploy.test.js` checks
-the deploy script (`scripts/lib/routerDeploy.js`) on a fork of Base at its latest block. Base's cbBTC/USD feed
-updates every 20 minutes, and the script refuses a feed older than 30 minutes. A slow update made the test fail with
-no code change. The fix: pin the fork to a fixed block (one setting per chain) so the tests read the same feeds every
-run. The deploy script's own age check stays as it is: a real deploy should refuse a stale feed.
+**Done (16 December 2026).** Found on PR #191's CI (a run on commit 5e8503d; it passed on the next commit), and again on
+PR #192's (twice on 601a6e6, on cbBTC/USD and then WETH/USD). `contracts/test/routerDeploy.test.js` checks the deploy
+script (`scripts/lib/routerDeploy.js`) on copies of each chain at its latest block. The cause wasn't a slow feed:
+Hardhat loads every test file at the start of the run, in one process, and the copy of Base was made when that file
+loaded. A copy's clock keeps time with the wall clock while its feeds stay as they were copied, so by the time the Base
+tests ran (about 20 minutes later in CI) a feed updated 12 minutes before the copy looked 32 minutes old, past its
+30-minute `maxAge`. The fix: the copy of Base is made in the Base tests' `before()`, as Ethereum's and Arbitrum's
+already were, so it's seconds old when the feeds are read. Pinning a block instead wouldn't work on the free RPCs:
+Ethereum's, Arbitrum's and Robinhood Chain's don't serve old state. The deploy script's own age check stays as it is: a
+real deploy should refuse a stale feed.
