@@ -75,7 +75,9 @@
     const code = $('ref-code').value.trim();
     if (!code) return;
     if (!window.confirm(`Use "${code.toLowerCase()}" as your code? It can only be chosen once, and links you've already shared stop working.`)) return;
-    try { await api('PUT', '/v1/referrals/code', { code }); say('ref-msg', 'Your code is saved.', 'ok'); await load(); } catch (err) { say('ref-msg', err.message, 'bad'); }
+    try { await api('PUT', '/v1/referrals/code', { code }); } catch (err) { say('ref-msg', err.message, 'bad'); return; }
+    // The page shows the new link before it says the code is saved, so the two never disagree.
+    try { await load(); say('ref-msg', 'Your code is saved.', 'ok'); } catch (err) { say('ref-msg', `Your code is saved, but the page couldn't refresh (${err.message}). Reload it to see your new link.`, 'bad'); }
   }
 
   async function withdraw() {

@@ -107,11 +107,16 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
     console.log('✔ a queued withdrawal, cancelled by its owner: back in the balance');
 
     // Choosing a code, once.
+    // The refresh after saving is held back a little, so a page that said "saved" before showing the new link fails
+    // here every time, not only when the refresh happens to be slow.
+    const slow = async r => { await new Promise(res => setTimeout(res, 500)); await r.continue(); };
+    await page.route('**/v1/referrals', slow);
     await page.fill('#ref-code', 'MyDesk');
     page.once('dialog', d => d.accept());
     await page.click('#ref-code-save');
     await page.locator('#ref-msg', { hasText: 'Your code is saved' }).waitFor();
-    assert.match(await page.inputValue('#ref-link'), /\?ref=mydesk$/);
+    assert.match(await page.inputValue('#ref-link'), /\?ref=mydesk$/, 'the new link is shown by the time the page says the code is saved');
+    await page.unroute('**/v1/referrals', slow);
     assert.equal(await page.isVisible('#ref-custom'), false);
     console.log('✔ a chosen code, once');
 
