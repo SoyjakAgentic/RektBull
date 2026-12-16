@@ -260,7 +260,7 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `SIWE_DOMAIN` | ✔ | | `rektbull.com` |
 | `OPERATOR_NAME`, `PRIVACY_CONTACT` | ✔ | | The person or company responsible; an address someone reads |
 | `ANALYZER_URL` | | ✔ | The contract analyzer's `run.app` address (DEPLOY.md, "The contract analyzer"), on the worker: it runs the audits. Unset, every audit fails and is given back |
-| `INDEXNOW_KEY` | ✔ | | Optional: a random 32-character hex string (`openssl rand -hex 16`). Tells Bing, which feeds ChatGPT's and Copilot's search, when a digest is published |
+| `INDEXNOW_KEY` | ✔ | | Optional: a random 32-character hex string (`openssl rand -hex 16`). Tells Bing, which feeds ChatGPT's and Copilot's search, when a digest is published. Set it in `deploy/public-settings.json` (not on the services): CI publishes its proof file from there, and the services read it from there |
 | `SAME_AS` | ✔ | | Optional: RektBull's official profile URLs, comma-separated (e.g. the X account), once they exist. Ties the brand together for search and AI answers |
 | `OPERATOR_POSTAL_ADDRESS` | ✔ | ✔ | A postal address for the newsletter's footer (a PO box is fine); without it no newsletter is sent |
 | `CRYPTO_DEPOSIT_XPUB`, `PAYMENT_CHAINS` | ✔ | ✔ | Section 4; `ethereum,bsc,base` |
@@ -320,21 +320,31 @@ gcloud run services update rektbull-api --region=us-central1 \
 
 **B. First deploy**
 
-7. A Cloud Build trigger on pushes to `main`, using `cloudbuild.yaml`, with
-   `_DEPLOY_TRADE=false`. Run it once by hand.
-8. Set the other settings (section 4) on both services. Run the trigger again
+7. The site's bucket and load balancer first (DEPLOY.md, "Hosting", "Setting it up":
+   it starts `rektbull-api` from Google's sample image, because the load balancer
+   needs it to exist and CI checks the load balancer before it deploys the API). Then
+   a Cloud Build trigger on pushes to `main`, using `cloudbuild.yaml`, with
+   `_DEPLOY_TRADE=false`. Run it once by hand. The public settings come with the
+   image (`deploy/public-settings.json`), so the first revision passes the boot
+   check without any settings on the services.
+8. Set the other settings (section 4) on both services (the public ones,
+   such as fee wallets and contract addresses, go in `deploy/public-settings.json`
+   instead, which the services read). Run the trigger again
    so the services restart with them.
 9. Check the worker log says `worker started: deposit watcher and risk
-   monitor`, and the API log has no startup errors. Open the `run.app` URL.
+   monitor`, and the API log has no startup errors (a service whose public
+   settings differ from `deploy/public-settings.json` refuses to start and says
+   which).
 
 **C. Domain and email (you add the records; Claude gives them and checks)**
 
-10. Map `rektbull.com` to `rektbull-api` (Cloud Run domain mapping; Google
-    gives the A/AAAA records). The website, the API (`/v1`), the extension and
-    the Snap all use `rektbull.com`. Redirect `www.rektbull.com` and
-    `rektbull.app` to it.
-11. If a load balancer is put in front later, re-check client IPs (the app
-    trusts one proxy hop; a wrong count breaks per-IP free-use limits).
+10. `rektbull.com` goes through Cloudflare's Worker to the load balancer
+    (ADMIN.md, "Cloudflare in front"; DEPLOY.md, "Hosting"). The website, the
+    API (`/v1`), the extension and the Snap all use `rektbull.com`. Redirect
+    `www.rektbull.com` and `rektbull.app` to it.
+11. Client IPs come from Cloudflare's header (`CLIENT_IP_HEADER`, with the
+    origin lock on), so the proxy hops in between don't matter; check the
+    per-IP free-use limits count your own address.
 12. Email: verify `rektbull.com` in Resend (SPF and DKIM records), then add
     DMARC at `p=quarantine`. Until Resend is set up, publish `v=spf1 -all`
     and DMARC `p=reject` so nobody can send as rektbull.com.
@@ -388,10 +398,16 @@ By hand (you, with a real wallet and small amounts):
 - `/v1/admin/provider-usage`: provider calls against the free-plan limits, and Anthropic spend against report income.
 - The budget alert.
 
-**Rolling back:** Cloud Run keeps every revision. Send traffic back to the
-last good one (`gcloud run services update-traffic rektbull-api --to-revisions=REV=100`),
-then fix forward in a PR. Migrations only ever add (CLAUDE.md), so the older
-revision still works against the newer database.
+**Rolling back:** run the build again at the last good commit (Cloud Build,
+the trigger's **Run** with that commit, or `gcloud builds submit` from a checkout
+of it), then fix forward in a PR. That puts back the API and the pages that go
+with it together (DEPLOY.md, "Hosting"). Don't only send Cloud Run's traffic
+back to an older revision: the bucket would keep the newer build's pages, whose
+scripts and guard pins (a changed `SIWE_DOMAIN`, a fee wallet) may not match the
+older API. Migrations only ever add (CLAUDE.md), so the older build still works
+against the newer database. The last good commit is always one with this
+hosting (the first deployment is this build, CLAUDE.md "Pre-launch"), so a
+rollback never crosses back to an API that served its own pages.
 
 ## 6. After launch: extension, Snap and the MCP Registry
 

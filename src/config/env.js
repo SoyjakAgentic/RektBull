@@ -13,6 +13,8 @@ function json(name, fallback) {
 
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
+  // The site's build (CI's commit; src/pages/site.js): the server-rendered pages use its stylesheet. Production only.
+  buildId: (process.env.BUILD_ID || '').trim(),
   port: int(process.env.PORT, 8080),
   serviceRole: process.env.SERVICE_ROLE || 'all', // web | worker | trade | checks | signer | all
   databaseUrl: process.env.DATABASE_URL || '',

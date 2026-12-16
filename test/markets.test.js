@@ -94,6 +94,7 @@ test('API and the site-wide changes: compressed responses; pages that only sign 
     assert.ok(!(await (await fetch(base + p)).text()).includes('ethers.umd.min.js'), `${p} doesn't load ethers`);
   }
   for (const p of ['/safety', '/trade']) assert.ok((await (await fetch(base + p)).text()).includes('ethers.umd.min.js'), `${p} still does (its own code uses it)`);
-  const js = await fetch(base + '/vendor/ethers.umd.min.js', { headers: { 'accept-encoding': 'gzip' } });
+  const ethers = (await (await fetch(base + '/safety')).text()).match(/src="(\/b\/[a-z0-9]+\/vendor\/ethers\.umd\.min\.js)"/)[1];
+  const js = await fetch(base + ethers, { headers: { 'accept-encoding': 'gzip' } });
   assert.equal(js.headers.get('content-encoding'), 'gzip');
 });

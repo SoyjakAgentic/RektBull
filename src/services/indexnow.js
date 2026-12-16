@@ -10,7 +10,8 @@ const logger = require('../config/logger');
 const { track } = require('../providers/usage');
 
 const KEY_RE = /^[A-Za-z0-9-]{8,128}$/;
-const key = () => (KEY_RE.test(env.indexNowKey || '') ? env.indexNowKey : null);
+const keyOf = e => (KEY_RE.test(e.indexNowKey || '') ? e.indexNowKey : null);
+const key = () => keyOf(env);
 
 /** Pings the changed paths (e.g. ['/research/2026-10-26']). Never throws: indexing is a nicety. */
 async function ping(paths) {
@@ -26,4 +27,4 @@ async function ping(paths) {
   }
 }
 
-module.exports = { ping, key };
+module.exports = { ping, key, keyOf };

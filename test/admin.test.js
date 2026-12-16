@@ -79,7 +79,9 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal(require('../src/payments/catalog').SAFETY_PRO.ai_allowance.cents_per_30_days, 300);
   assert.equal((await call('PUT', '/v1/admin/free-points', { per_month: 40, reason: 'launch' })).status, 200);
   assert.equal((await call('GET', '/v1/catalog', null, null)).body.free_points.per_month, 40);
-  assert.match(await page('/safety'), /for 40 free points a month/);
+  // The built page names the figure in a slot its script fills from /v1/site (src/pages/siteState.js).
+  assert.match(await page('/safety'), /for <span data-fill="free_points">\d+<\/span> free points a month/);
+  assert.equal((await call('GET', '/v1/site', null, null)).body.fills.free_points, '40');
   assert.match((await call('PUT', '/v1/admin/free-points', { new_wallet: 50, reason: 'more for new' })).body.message, /new wallet can't get more/);
 
   const back = await call('DELETE', '/v1/admin/prices/contract_audit', { reason: 'offer over' });
@@ -96,7 +98,7 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.ok(!(await call('GET', '/v1/my-agents/catalog', null, null)).body.agents.some(a => a.id === 'token_watch'));
   const tw = await page('/agents/token-watch');
   assert.match(tw, /<meta name="robots" content="noindex">/);
-  assert.ok(!(await page('/agents')).includes('href="/agents/token-watch"'), 'not linked from the agents page');
+  assert.ok(!(await call('GET', '/v1/site', null, null)).body.agent_links.some(a => a.slug === 'token-watch'), 'not linked from the agents page');
   assert.ok(!(await page('/sitemap.xml')).includes('/agents/token-watch'), 'not in the sitemap');
   await db.query(`INSERT INTO agent_settings (account_id, agent, enabled, settings) VALUES ($1, 'token_watch', true, '{"tokens":[{"chain":"base","token":"0x${'cd'.repeat(20)}"}]}')`, [user.id]);
   const mine = await call('GET', '/v1/my-agents', null, issueToken(user));
@@ -121,10 +123,12 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal(refused.status, 503);
   assert.equal(refused.body.error, 'agent_paused');
   assert.equal(await require('../src/payments/credits').balance(user.id), before, 'nothing charged');
-  assert.ok(!(await page('/safety')).includes('id="audit-card"'), 'the Safety page stops offering it');
-  assert.ok(!(await page('/agents')).includes('On request:'));
+  // The Safety and Agents pages stop offering it: its parts are slots the page hides by /v1/site.
+  assert.match(await page('/safety'), /<div class="slot" data-agent="contract_audit">[\s\S]*?id="audit-card"/);
+  assert.match(await page('/agents'), /<div class="slot" data-agent="contract_audit"><p><strong>On request:/);
+  assert.equal((await call('GET', '/v1/site', null, null)).body.agents.contract_audit, 'off');
   await call('PUT', '/v1/admin/agents/contract_audit', { state: 'active', reason: 'back' });
-  assert.ok((await page('/safety')).includes('id="audit-card"'));
+  assert.equal((await call('GET', '/v1/site', null, null)).body.agents.contract_audit, 'active');
   assert.equal((await call('PUT', '/v1/admin/agents/nope', { state: 'off', reason: 'no such' })).status, 404);
 
   /* ── emergency stops ── */

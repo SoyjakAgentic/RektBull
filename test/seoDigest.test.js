@@ -79,7 +79,7 @@ test('digest pages, the sitemap and llms.txt from the published weeks', { skip: 
   assert.match(sitemap, /<loc>https:\/\/rektbull\.test\/research\/2026-10-12<\/loc><lastmod>2026-10-20<\/lastmod>/);
   assert.ok(!/2026-10-26|2026-11-02/.test(sitemap));
   assert.match((await get('/llms.txt')).body, /## Weekly digests\n- \[The week of 2026-10-19\]\(https:\/\/rektbull\.test\/research\/2026-10-19\)\n- \[The week of 2026-10-12\]/);
-  assert.match((await get('/research')).body, /The latest weekly digest covers the week of 19 October 2026/, 'and in the Research page\'s At a glance');
+  assert.ok(JSON.parse((await get('/v1/glance?page=/research')).body).facts.items.some(i => i.text === 'The latest weekly digest covers the week of 19 October 2026.' && i.href === '/research/2026-10-19'), 'and in the Research page\'s At a glance');
 
   // Publishing pings IndexNow (never holding up the answer).
   const axios = require('axios');

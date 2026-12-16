@@ -153,39 +153,43 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
 
   await t.test('hidden: off the menus, tiles, sitemap and llms.txt; the desk page still opens, noindex, with a notice', async () => {
     const page = async p => (await fetch(base + p, { signal: AbortSignal.timeout(15000) })).text();
-    const shown = (html, id) => !new RegExp(`<(div|span) hidden data-service-hidden="${id}">`).test(html);
+    // The built pages hold a service's parts as slots (src/pages/site.js); their script hides them by /v1/site.
+    const site = async () => JSON.parse(await page('/v1/site'));
     await settings.fresh();
     // Paused but not hidden: still shown everywhere.
-    let home = await page('/');
-    assert.ok(shown(home, 'trade'), 'paused alone: the Trade tile and menu link stay');
+    assert.notEqual((await site()).services.trade, 'hidden');
+    assert.match(await page('/'), /<span class="slot" data-svc="trade"><a href="\/trade">Trade<\/a><\/span>/, 'the menu link is a slot');
+    assert.match(await page('/'), /<div class="slot" data-svc="trade"><a class="tile" href="\/trade">/, 'and the Trade tile');
     assert.match(await page('/sitemap.xml'), /\/trade</);
+    assert.deepEqual((await site()).pages, {}, 'no desk notice');
     // Hidden.
     assert.equal((await asAdmin('PUT', '/v1/admin/services/trade', { state: 'hidden', reason: 'hide the desk' })).status, 200);
     await settings.fresh();
-    home = await page('/');
-    assert.ok(!shown(home, 'trade'), 'the Trade tile and menu link are hidden');
-    assert.match(home, /<span hidden data-service-hidden="trade"><a href="\/trade">Trade<\/a><\/span>/, 'the menu link');
+    const hidden = await site();
+    assert.equal(hidden.services.trade, 'hidden', 'the Trade tile and menu link are hidden');
     assert.doesNotMatch(await page('/sitemap.xml'), /\/trade</);
     assert.doesNotMatch(await page('/llms.txt'), /\]\([^)]*\/trade\)/);
-    const desk = await page('/trade');
-    assert.match(desk, /<meta name="robots" content="noindex">/);
-    assert.doesNotMatch(desk, /<link rel="canonical"/);
-    assert.match(desk, /data-service-notice="trade">Trade desk is paused for now\. Still open here: Sells, cancels and revokes\./);
-    assert.ok(!shown(await page('/perps'), 'trade'), 'the Perps page\'s link back to Trade is hidden too');
-    // A hidden check: its button on the Safety page; the token report is hidden by default.
+    // The desk page still opens; its script drops the canonical, adds noindex and shows the notice.
+    assert.deepEqual(hidden.pages['/trade'], { noindex: true, notice: 'Trade desk is paused for now. Still open here: Sells, cancels and revokes.' });
+    assert.match(await page('/trade'), /<div data-banner><\/div>/);
+    assert.match(await page('/perps'), /data-svc="trade"/, 'the Perps page\'s link back to Trade is a slot too');
+    // A hidden check: its button on the Safety page; the token report is hidden by default, so built hidden.
     const safety = await page('/safety');
-    assert.match(safety, /<span hidden data-service-hidden="token_report"><button id="report"/);
+    assert.match(safety, /<span class="slot" data-svc="token_report" hidden><button id="report"/);
     // ...and every other mention of it: the API note, the Research tile, About, Agents, llms.txt.
-    assert.match(safety, /<span hidden data-service-hidden="token_report"> and <code>POST \/v1\/tokens\/report<\/code><\/span>/);
-    for (const p of ['/research', '/about', '/agents']) assert.match(await page(p), /data-service-hidden="token_report"/, p);
+    assert.match(safety, /<span class="slot" data-svc="token_report" hidden> and <code>POST \/v1\/tokens\/report<\/code><\/span>/);
+    for (const p of ['/research', '/about', '/agents']) assert.match(await page(p), /data-svc="token_report" hidden/, p);
+    assert.equal(hidden.services.token_report, 'hidden');
     assert.doesNotMatch(await page('/research'), /<span class="price">\$0\.00/);
     assert.doesNotMatch(await page('/llms.txt'), /full token report/);
     assert.doesNotMatch(await page('/safety'), /"text":"[^"]*full report/, 'the Safety questions don\'t name it');
-    assert.ok(shown(safety, 'token_quick_check'));
+    assert.match(safety, /class="slot" data-svc="token_quick_check">/, "built shown");
+    assert.equal(hidden.services.token_quick_check, 'on');
     // Back on: everything back.
     await asAdmin('PUT', '/v1/admin/services/trade', { state: 'on', reason: 'back' });
     await settings.fresh();
-    assert.ok(shown(await page('/'), 'trade'));
+    assert.equal((await site()).services.trade, 'on');
+    assert.deepEqual((await site()).pages, {});
     assert.match(await page('/sitemap.xml'), /\/trade</);
     assert.match(await page('/trade'), /<link rel="canonical"/);
   });

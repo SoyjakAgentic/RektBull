@@ -9,7 +9,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
 | 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | Built in PR #187 (14 Dec 2026); done once merged |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
-| 5 | The browser signing guard | Code (the guard, the hosting split); owner (the load balancer, the bucket) | Decided 14 Dec 2026: hosting (a), strictness (a). Guard built (part A); hosting split to build (part B) |
+| 5 | The browser signing guard | Code (the guard, the hosting split); owner (the load balancer, the bucket) | Decided 14 Dec 2026: hosting (a), strictness (a). Guard built (part A); hosting split built (part B, in its PR); the owner's part: the bucket and load balancer (docs/DEPLOY.md, "Hosting") |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
@@ -150,14 +150,15 @@ first) shrinks the cost of a holding bought after it. Settle each account's trad
 their own transactions (block, then index), whatever order their reports arrive in.
 And a four.meme buy paid in BNB whose fee transfer didn't go out (refused in the wallet, or its check ran out of time)
 is recorded without the fee; a fee-only step to send it afterwards belongs with the fee reconciliation above.
-**Part B, to build:** the hosting split (pages prerendered into the bucket by CI, the load
-balancer's routes and headers, a strict CSP on the static pages, the glance facts as JSON, `/guard-pins.js` built by CI
-from committed configuration with a boot check that the server's settings match, and the deploy runbook). The guard,
-its pins and every page script (`public/common.js`, `public/trade.js` and the rest) must always come from the same build:
-serve them under one build's names, so a browser can't hold a new guard with old pins or an old page script, or the
-other way round. (The `no-cache` headers on scripts, in place now, only stop reuse of an old cached copy: separate
-requests can still cross a deploy's switchover, so until the build's names are in place a deploy moves all traffic at
-once.)
+**Part B, built (in its PR):** the hosting split. CI prerenders the pages into a bucket only Cloud Build writes
+(`scripts/build-site.js`, `src/pages/site.js`); the guard, its pins, the stylesheet and every page script are served
+under one build's name (`/b/<commit>/…`, kept for good), so a browser can't mix builds; the pins are built from the
+committed `deploy/public-settings.json`, and every service refuses to start in production if its own settings would pin
+anything else. The pages have a strict CSP (scripts only from the site, nothing inline), what changes after a deploy
+comes from `/v1/site` and `/v1/glance` as text, and the API answers everything with `Content-Security-Policy: sandbox`
+and takes traffic only from the load balancer. **Owner's part, at first deployment:** the bucket, the backend buckets,
+the URL map, the headers and the certificate, docs/DEPLOY.md, "Hosting" (steps 1–8); CI checks the headers before it
+uploads the pages.
 
 ## 6. The security thread on PR #182
 
@@ -274,6 +275,14 @@ path that makes a grant, permission, key or order take the same lock (or refuse 
 The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
+
+## 11. The contracts tests read live price feeds
+
+Found on PR #191's CI (a run on commit 5e8503d; it passed on the next commit). `contracts/test/routerDeploy.test.js` checks
+the deploy script (`scripts/lib/routerDeploy.js`) on a fork of Base at its latest block. Base's cbBTC/USD feed
+updates every 20 minutes, and the script refuses a feed older than 30 minutes. A slow update made the test fail with
+no code change. The fix: pin the fork to a fixed block (one setting per chain) so the tests read the same feeds every
+run. The deploy script's own age check stays as it is: a real deploy should refuse a stale feed.
 
 ## 12. Meme order fills failed by a refusal that a node still holds
 

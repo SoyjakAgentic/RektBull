@@ -32,6 +32,20 @@ router.get('/health', async (_req, res) => {
 // ── What's for sale, and how to pay ─────────────────────────────────────────
 router.get('/v1/catalog', (_req, res) => res.json({ products: publicCatalog(), free_points: require('../payments/catalog').FREE_POINTS }));
 
+// What the built pages show that changes after a deploy (src/pages/siteState.js), and a data page's "At a glance" facts
+// (src/pages/glance.js): both read by public/common.js and put in as text.
+router.get('/v1/site', (_req, res) => {
+  // Checked on every load (an unchanged answer is a 304 by its ETag): an admin's pause or banner shows at once.
+  res.set('cache-control', 'no-cache');
+  res.json(require('../pages/siteState').state());
+});
+router.get('/v1/glance', async (req, res) => {
+  const route = String(req.query.page || '');
+  if (!/^\/[a-z-]*$/.test(route)) return res.status(400).json({ error: 'bad_page', message: 'page must be a page\'s address, such as /research.' });
+  res.set('cache-control', 'public, max-age=60');
+  res.json({ page: route, facts: await require('../pages/glance').facts(route) });
+});
+
 // For developers and agents: the API described (the Developers page reads this), and as OpenAPI.
 router.get('/v1/developers', (_req, res) => {
   res.set('cache-control', 'public, max-age=300');
