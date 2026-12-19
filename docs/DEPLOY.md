@@ -30,8 +30,9 @@ Migrations run on start.
    `cloudbuild.yaml` only updates `SERVICE_ROLE`. `RPC_URLS_*` hold API keys
    in their URLs, so restrict those keys in the provider's dashboard. The
    WebSocket URLs (`RPC_WS_<CHAIN>` for the Wallet Tracker, on the worker;
-   `MEME_STREAM_WS_*` for the order triggers, on the trade service) carry the
-   same keys: put them in the environment's secret settings.
+   `MEME_STREAM_WS_*` for the order triggers and `POLYMARKET_COPY_STREAM_WS`
+   (Polygon) for Polymarket copy trading's live feed, on the trade service)
+   carry the same keys: put them in the environment's secret settings.
 6. A Cloud Build trigger on pushes to `main`.
 
 ## Privacy page

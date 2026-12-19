@@ -95,6 +95,22 @@ read from GMX's Reader onchain, through `providers/rpc` on Arbitrum.
 | Traders per account | 10 (`MAX_FOLLOWS` in `gmx/copy.js`, a code change) | | |
 | Open positions read for the board | 20 pages of 1,000 (`RULES.max_pages` in `gmx/rankings.js`) | Over that, the board says it couldn't be read (about 2,000 were open on 7 December 2026) | A code change |
 
+## Polymarket copy trading (`polymarket/copy.js`, `polymarket/copyStream.js`)
+
+Followed traders' trades are read from Polymarket's Data API (free, no key), counted as `polymarket-data`. Its answers
+sit behind a CDN that keeps each URL's answer for 5 minutes (`cache-control: max-age=300`), so a read that must be
+current (each trader's trades, and their positions before a copied sale) carries a query of its own and always reaches
+Polymarket. The live feed listens for followed traders' order fills on Polygon over `POLYMARKET_COPY_STREAM_WS`
+(Chainstack's WebSocket): each pushed log is a billed request, counted under the provider's host in the provider
+usage, and only followed traders' fills are pushed.
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| Traders read in all | 200 (`POLYMARKET_COPY_MAX_LEADERS`) | A new trader can't be followed once 200 are read; traders others already copy still can | Raise it |
+| How often a trader is read on the poll | Every 15 seconds (`POLYMARKET_COPY_POLL_MS`) while the feed is down or hasn't covered them; every 30 seconds (`POLYMARKET_COPY_BACKSTOP_MS`) while it has | With the feed live, a copy goes out once the Data API has the trade, usually 1 to 3 seconds after its block; one the feed missed, at the next backstop read (up to 30 seconds); with it down, 15 to 30 seconds after | Lower them |
+| The feed's reads | 120 a minute in all (`POLYMARKET_COPY_STREAM_READS_PER_MINUTE`), 4 at once; one trader at most every 2 seconds (`POLYMARKET_COPY_STREAM_GAP_MS`); each read is asked again each second, for up to 20 seconds, until the Data API has the trade | Past it, a read waits its turn: a copy a few seconds later | Raise it |
+| Pushed logs a day | 100,000 (`POLYMARKET_COPY_STREAM_DAILY_LOGS`): at most about 3 million of Chainstack's 20 million requests a month | Past it (a followed bot filling all day), the feed closes until the next UTC day and every trader is read on the poll | Raise it, within the plan |
+
 ## Other costs held down
 
 - **Wallet rankings' open positions** are kept in the streaming process's

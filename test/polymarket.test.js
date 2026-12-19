@@ -119,6 +119,20 @@ test('polymarket: market data', async t => {
     assert.match(out.pnl_note, /Polymarket's own figure/);
   });
 
+  await t.test('reads that must be current get past the Data API\'s CDN cache (max-age=300) with a query of their own', async () => {
+    const calls = await standIn([['/v2/positions', () => fx('positions.json')], ['/v2/trades', () => ({ data: [] })]]);
+    const w = '0x' + '00'.repeat(19) + '02';
+    await pm.trades(w, { start: 5 });
+    await pm.trades(w, { start: 5 });
+    await pm.positions(w, { fresh: true });
+    await pm.positions(w);
+    const [t1, t2, fresh, cached] = calls;
+    assert.ok(t1.params._ && t2.params._ && t1.params._ !== t2.params._, 'each trades read is its own URL: never the CDN\'s copy');
+    assert.equal(t1.params.start, 5); assert.equal(t1.params.user, w);
+    assert.ok(fresh.params._, 'a fresh positions read too');
+    assert.equal(cached.params._, undefined, 'a read that may be cached keeps the plain URL');
+  });
+
   await t.test('a failed read says which API failed and why, over HTTP too', async () => {
     await standIn([]);
     await assert.rejects(markets.browse({}), err => err.isPolymarketUnavailable && /Gamma API.*couldn't be read: not found \(HTTP 404\)/.test(err.message));

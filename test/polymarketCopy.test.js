@@ -600,4 +600,64 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const off = await auto.setAiEntries(acct, false);
     assert.equal(off.ai_entries, false);
   });
+
+  await t.test('the live feed: a read until the Data API has the trade, one read of a trader at a time, the backstop pace, the delays', async () => {
+    const stream = require('../src/polymarket/copyStream');
+    const realCovered = stream.coveredSince;
+    t.after(() => { stream.coveredSince = realCovered; });
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = false WHERE id = $1`, [follow.id]);
+
+    // The feed saw the fill before the Data API has it: read again each second until it's there.
+    const late = trade('BUY', 20, 0.5);
+    let reads = 0;
+    const realTrades = pm.trades;
+    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; };
+    try {
+      const t0 = Date.now();
+      assert.equal(await copy.readNow(LEADER, [late.transaction_hash.toUpperCase()]), 1);
+      assert.equal(reads, 3, 'read until the trade was indexed, and no more');
+      assert.ok(Date.now() - t0 >= 1900, 'a second between reads');
+      const { rows: [sig] } = await db.query('SELECT via FROM polymarket_copy_signals WHERE tx_hash = $1', [late.transaction_hash]);
+      assert.equal(sig.via, 'stream');
+
+      // One the Data API never shows: given up on after the time allowed (the poll reads it), not read forever.
+      reads = 0;
+      const t1 = Date.now();
+      assert.equal(await copy.readNow(LEADER, ['0x' + 'ab'.repeat(32)], { forMs: 1200 }), 0);
+      assert.ok(reads >= 2 && reads <= 3 && Date.now() - t1 < 4000);
+
+      // A read of the trader under way: the feed's waits for it and reads after; the poll's skips it.
+      const other = await db.getPool().connect();
+      try {
+        await other.query('SELECT pg_advisory_lock(727044, hashtext($1))', [LEADER]);
+        assert.equal(await copy.watchOne(LEADER), null);
+        reads = 0;
+        assert.equal(await copy.readNow(LEADER, ['0x' + 'cd'.repeat(32)], { forMs: 600 }), 0);
+        assert.equal(reads, 0, 'nothing read while another read of them held the lock');
+      } finally { await other.query('SELECT pg_advisory_unlock(727044, hashtext($1))', [LEADER]); other.release(); }
+    } finally { pm.trades = realTrades; }
+
+    // The poll's pace: every POLYMARKET_COPY_POLL_MS (15 s), or every POLYMARKET_COPY_BACKSTOP_MS (30 s) for a trader read
+    // since the feed went live.
+    const env = require('../src/config/env');
+    const checked = async ago => { await db.query(`UPDATE polymarket_copy_leaders SET checked_at = now() - make_interval(secs => $2) WHERE leader = $1`, [LEADER, ago]); };
+    const readAt = async () => (await db.query('SELECT checked_at FROM polymarket_copy_leaders WHERE leader = $1', [LEADER])).rows[0].checked_at.getTime();
+    const ticks = async (ago, covered) => {
+      await checked(ago);
+      const before = await readAt();
+      stream.coveredSince = async () => covered;
+      await copy.tick();
+      return (await readAt()) !== before;
+    };
+    assert.equal(await ticks(20, null), true, 'the feed down: read every 15 seconds');
+    assert.equal(await ticks(20, Date.now() - 60_000), false, 'the feed live since before their last read: not yet');
+    assert.equal(await ticks(env.polymarketCopyBackstopMs / 1000 + 2, Date.now() - 600_000), true, 'the backstop: read every 30 seconds');
+    assert.equal(await ticks(20, Date.now() - 5_000), true, 'the feed live only since after their last read: the poll\'s pace');
+
+    const d = await copy.delays();
+    assert.deepEqual(d.seen.map(x => x.via).sort(), ['poll', 'stream']);
+    assert.ok(d.seen.every(x => x.signals > 0 && x.p50_s >= 0));
+    assert.equal(typeof d.placed.orders, 'number');
+    assert.match(d.source, /polymarket_copy_signals/);
+  });
 });
