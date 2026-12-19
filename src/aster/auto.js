@@ -738,6 +738,35 @@ async function tick() {
   }
 }
 
+/**
+ * Sends queued orders now, between passes: a copy the trades feed just queued (hyperliquid/copyStream.js). Takes the
+ * sender's lock, waiting up to `waitMs` for a pass that holds it (which may have picked its orders before these were
+ * queued); if the pass keeps it longer, the next pass sends them. Sends nothing under the emergency stop (the pass
+ * cancels what's queued). Resolves to what it did.
+ */
+async function sendNow({ waitMs = 2000 } = {}) {
+  if (!env.asterAutoEnabled) return { skipped: 'off' };
+  const client = await db.getPool().connect();
+  try {
+    let got = false;
+    for (let i = 0; i <= Math.ceil(waitMs / 250) && !got; i++) {
+      ({ rows: [{ ok: got }] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]));
+      if (!got) await new Promise(r => setTimeout(r, 250));
+    }
+    if (!got) return { skipped: 'a pass is sending' };
+    try {
+      if (await stops.isStopped('auto_trading')) return { stopped: true };
+      const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' AND tried_at IS NULL ORDER BY created_at LIMIT 10`);
+      for (const i of rows) await execute(i).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+      return { sent: rows.length };
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
+    }
+  } finally {
+    client.release();
+  }
+}
+
 async function overview(account, { place } = {}) {
   if (place !== undefined) await db.query(`UPDATE aster_auto_grants SET country = $2, seen_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id, place]);
   const [g, { rows }] = await Promise.all([
@@ -761,6 +790,6 @@ async function cancel(account, id) {
 }
 
 module.exports = {
-  MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, overview, cancel,
+  MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, sendNow, overview, cancel,
   positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, limitPx, reconcile, setSignerForTests,
 };

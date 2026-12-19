@@ -346,6 +346,14 @@ const env = {
   hlCopyPollMs: Math.max(5000, int(process.env.HL_COPY_POLL_MS, 15000)),
   hlCopyMaxLeaders: Math.min(200, Math.max(1, int(process.env.HL_COPY_MAX_LEADERS, 30))),
   hlCopyMaxDriftBps: Math.min(1000, Math.max(5, int(process.env.HL_COPY_MAX_DRIFT_BPS, 100))),
+  // The trades feed (src/hyperliquid/copyStream.js): Hyperliquid's public WebSocket pushes every trade, each naming its
+  // buyer and seller, so a followed trader's trade has their positions read at once rather than at the next poll. On
+  // unless HL_COPY_STREAM=false. While it's live, a trader is read on the poll only every HL_COPY_BACKSTOP_MS; the feed's
+  // reads are at most HL_COPY_STREAM_READS_PER_MINUTE in all, and HL_COPY_STREAM_GAP_MS apart for one trader.
+  hlCopyStream: process.env.HL_COPY_STREAM !== 'false',
+  hlCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.HL_COPY_BACKSTOP_MS, 30000))),
+  hlCopyStreamReadsPerMinute: Math.min(300, Math.max(10, int(process.env.HL_COPY_STREAM_READS_PER_MINUTE, 60))),
+  hlCopyStreamGapMs: Math.min(30000, Math.max(1000, int(process.env.HL_COPY_STREAM_GAP_MS, 2000))),
 
   // Claim fees: the share of claimed airdrops and rewards sent to RektBull, in a
   // transfer the user signs next to the claim (receive-only wallet; unset = no fee).

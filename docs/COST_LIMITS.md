@@ -73,13 +73,20 @@ Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how
 ## Hyperliquid copy trading (`hyperliquid/copy.js`)
 
 Hyperliquid's info API is free, limited to 1,200 request weight a minute per
-IP (RektBull keeps `HL_WEIGHT_PER_MINUTE`, 1,000, for itself). Its WebSocket
-allows only 10 users per IP, so followed traders are read over REST.
+IP (RektBull keeps `HL_WEIGHT_PER_MINUTE`, 1,000, for itself). A read of a
+trader is weight 2 for Hyperliquid's own perps, plus 2 for each HIP-3 dex
+copying reads (`HL_AUTO_HIP3_DEXES`: one, `xyz`, so 4). Its public WebSocket is
+free too: the trades feed (`hyperliquid/copyStream.js`) holds one connection
+and one subscription per market (about 250 of the 1,000 allowed per IP), and
+tells RektBull when a followed trader trades, so they're read then. Its
+per-user feeds allow only 10 users per IP, so they aren't used. Pushed messages
+are counted as `hyperliquid-ws` in the provider usage.
 
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
-| Traders watched in all | 30 (`HL_COPY_MAX_LEADERS`): 30 × 4 reads a minute × weight 2 = 240 weight a minute | A new trader can't be followed once 30 are watched; traders others already copy still can | Raise it, or read from a second IP |
-| How often a trader is read | Every 15 seconds (`HL_COPY_POLL_MS`) | Copies are placed about 15 to 30 seconds after the trader's trade | Lower it: the weight grows with it |
+| Traders watched in all | 30 (`HL_COPY_MAX_LEADERS`): with the feed live, 30 × 2 backstop reads a minute × weight 4 = 240 weight a minute, plus the feed's reads (below); with the feed down, 30 × 4 × 4 = 480 | A new trader can't be followed once 30 are watched; traders others already copy still can | Raise it, or read from a second IP |
+| The feed's reads | 60 a minute in all (`HL_COPY_STREAM_READS_PER_MINUTE`): at most 240 weight a minute; one trader at most every 2 seconds (`HL_COPY_STREAM_GAP_MS`) | Past it, a read waits its turn: a copy a few seconds later | Raise it, within the weight left |
+| How often a trader is read on the poll | Every 15 seconds (`HL_COPY_POLL_MS`) while the feed is down or hasn't covered them; every 30 seconds (`HL_COPY_BACKSTOP_MS`) while it has | With the feed live, copies are placed a second or two after the trader's trade; one it missed, by the next backstop read (up to 30 seconds); with it down, 15 to 30 seconds after | Lower them: the weight grows with them |
 | Traders per account | 3 (`MAX_FOLLOWS` in `copy.js`, a code change) | | |
 
 ## GMX traders (`gmx/rankings.js`, `gmx/copy.js`)

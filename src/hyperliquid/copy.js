@@ -31,10 +31,18 @@
  * account, through Aster automatic trading (the owner's exception of 30 November 2026), with the same rules.
  *
  * How the trader is watched: their positions from Hyperliquid's info API
- * (clearinghouseState, weight 2), every HL_COPY_POLL_MS. Hyperliquid's
- * WebSocket allows only 10 users per IP, so it isn't used. A read that fails
- * is never taken as a close. At most HL_COPY_MAX_LEADERS traders are watched
- * (docs/COST_LIMITS.md).
+ * (clearinghouseState, weight 2). Hyperliquid's public trades feed
+ * (copyStream.js) names the buyer and seller of every trade, so a followed
+ * trader's trade has their positions read at once (readNow), and the orders
+ * sent at once, about a second after it. The feed is public: it never tells
+ * Hyperliquid whom RektBull follows (its per-user feeds would, and allow only
+ * 10 users per IP). Each trader is still read on the trade pass: every
+ * HL_COPY_POLL_MS, or every HL_COPY_BACKSTOP_MS while the feed has been live
+ * since the trader's last read, so nothing the feed missed is missed for long.
+ * One read of a trader at a time (a lock per trader). A read that fails is
+ * never taken as a close. At most HL_COPY_MAX_LEADERS traders are watched
+ * (docs/COST_LIMITS.md). How each change was seen, and when the trader's trade
+ * was, is recorded (hl_copy_seen) for the copy delay (delays()).
  */
 const crypto = require('crypto');
 const db = require('../config/db');
@@ -49,6 +57,9 @@ const H = require('../../public/hl-core.js');
 
 const MAX_FOLLOWS = 3; // traders one account may copy at once
 const LOCK_ID = 727003; // one watcher at a time (each lock's number is its own: test/advisoryLocks.test.js)
+const LEADER_LOCK_ID = 727043; // with the trader's address hashed: one read of a trader at a time (the poll's or the feed's)
+const READ_NOW_TRIES = 40; // the feed's read waits for one under way (every 250 ms, up to 10 s), then reads again
+const wait = ms => new Promise(r => setTimeout(r, ms));
 
 class CopyRefused extends Error {
   constructor(message, status = 422, code = 'copy_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }
@@ -74,7 +85,9 @@ function status(venue = 'hyperliquid') {
     fee: a.fee,
     copies: 'A new position the trader opens (or a flip to the other side), at your trade size and up to your leverage cap, with your stop-loss; and its close, when the trader closes.',
     doesnt_copy: 'Adds and partial reductions, positions the trader held before you started, anything in a market where you hold a position copying didn\'t open, and an open once the price has moved past the limit since the trader\'s entry.',
-    delay: `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
+    delay: env.hlCopyStream
+      ? `RektBull sees the trader's trades on Hyperliquid's live trades feed and places the copy about a second or two after, at the price then, never the trader's. Should the feed be down, it reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds instead (a copy then ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after).`
+      : `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
     ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' } : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
     enforced_by_rektbull: venue === 'aster'
       ? `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`
@@ -377,8 +390,11 @@ async function copyClose(f, p) {
   }
 }
 
-/** Reads one trader and copies what changed since the last read. */
-async function watch(leader) {
+/**
+ * Reads one trader and copies what changed since the last read. `via`: what started the read ('stream': the trades
+ * feed saw their trade; 'poll'), and `times`: the feed's time of their first trade in each coin since the last read.
+ */
+async function watch(leader, { via = 'poll', times = null } = {}) {
   // When this read starts, by the database's clock (a follow's created_at is too): see the baselines below.
   const { rows: [r] } = await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1 RETURNING clock_timestamp() AS started`, [leader]);
   const started = r?.started || new Date(0); // no row: nobody follows them yet, so no baseline to drop
@@ -401,6 +417,16 @@ async function watch(leader) {
     const closed = prev.filter(p => !kept.includes(p) && after.get(p.coin)?.side !== p.side);
     const opened = now.filter(p => (!dexOf(p.coin) || covered.has(dexOf(p.coin))) && before.get(p.coin)?.side !== p.side);
     if (closed.length || opened.length) {
+      // How each change was seen, and when the trade was (the feed's time), for the copy's delay.
+      const seen = new Map();
+      for (const [change, list] of [['close', closed], ['open', opened]]) {
+        for (const p of list) {
+          const at = times?.get(p.coin);
+          const { rows: [x] } = await db.query(`INSERT INTO hl_copy_seen (leader, coin, side, change, via, trade_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+            [leader, p.coin, p.side, change, via, at ? new Date(at) : null]).catch(err => { logger.warn('copy: how a change was seen not recorded', { leader, error: err.message }); return { rows: [] }; });
+          if (x) seen.set(`${change} ${p.side} ${p.coin}`, x.id);
+        }
+      }
       const { rows: follows } = await db.query(
         `SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.leader = $1 AND f.status = 'active' ORDER BY f.created_at`, [leader]);
       for (const f of follows) {
@@ -418,7 +444,16 @@ async function watch(leader) {
           await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
         }
       }
-      logger.info('copied a trader', { leader, opened: opened.map(p => p.coin), closed: closed.map(p => p.coin), follows: follows.length });
+      // The copies (and skips) this read made, tied to how their change was seen.
+      const ids = follows.map(f => f.id);
+      for (const [key, id] of seen) {
+        const [change, side, coin] = key.split(' ');
+        const sql = change === 'open'
+          ? `UPDATE hl_copy_trades SET open_seen = $1 WHERE follow_id = ANY($2) AND coin = $3 AND side = $4 AND created_at >= $5 AND open_seen IS NULL`
+          : `UPDATE hl_copy_trades SET close_seen = $1 WHERE follow_id = ANY($2) AND coin = $3 AND side = $4 AND closed_at >= $5 AND close_seen IS NULL`;
+        await db.query(sql, [id, ids, coin, side, started]).catch(err => logger.warn('copy: a copy not tied to how it was seen', { leader, error: err.message }));
+      }
+      logger.info('copied a trader', { leader, via, opened: opened.map(p => p.coin), closed: closed.map(p => p.coin), follows: follows.length });
     }
   }
   // Saved after copying: should this stop partway, the next read sees the same change again, and the one open copy
@@ -437,7 +472,42 @@ async function watch(leader) {
   });
 }
 
-/** One pass: end copies whose automatic trading ended, then read the traders that are due. Run before auto.tick(). */
+/** watch() under the trader's own lock: false (nothing read) while another read of them is under way. */
+async function watchOne(leader, opts) {
+  const client = await db.getPool().connect();
+  try {
+    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok', [LEADER_LOCK_ID, leader]);
+    if (!lock.ok) return false;
+    try {
+      await watch(leader, opts);
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [LEADER_LOCK_ID, leader]);
+    }
+    return true;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * The trades feed saw `leader` trade (copyStream.js): reads them now. A read of them already under way may have started
+ * before the trade, so this waits for it to end and reads again. Resolves to whether it read.
+ */
+async function readNow(leader, times = null) {
+  if (whyOff('hyperliquid') && whyOff('aster')) return false;
+  for (let i = 0; i < READ_NOW_TRIES; i++) {
+    if (await watchOne(leader, { via: 'stream', times })) return true;
+    await wait(250);
+  }
+  logger.warn('copy: the feed\'s read of a trader waited too long (the poll reads them)', { leader });
+  return false;
+}
+
+/**
+ * One pass: end copies whose automatic trading ended, then read the traders that are due: every HL_COPY_POLL_MS, or
+ * every HL_COPY_BACKSTOP_MS for a trader read since the trades feed went live (it reads them as they trade). Run before
+ * auto.tick().
+ */
 async function tick() {
   if (whyOff('hyperliquid') && whyOff('aster')) return;
   const client = await db.getPool().connect();
@@ -451,12 +521,16 @@ async function tick() {
       await db.query(
         `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval on Aster ended.'
          WHERE f.status = 'active' AND f.venue = 'aster' AND NOT EXISTS (SELECT 1 FROM aster_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
+      // Since when the feed has been live (null: it isn't). A trader last read before then isn't covered by it yet.
+      const live = await require('./copyStream').coveredSince().catch(() => null);
       const { rows } = await db.query(
         `SELECT DISTINCT ON (f.leader) f.leader, l.checked_at FROM hl_copy_follows f JOIN hl_copy_leaders l ON l.leader = f.leader
-         WHERE f.status = 'active' AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1))`,
-        [env.hlCopyPollMs / 1000 - 1]);
+         WHERE f.status = 'active' AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
+           OR (l.checked_at < $2::timestamptz AND l.checked_at < now() - make_interval(secs => $3)))`,
+        [(live ? env.hlCopyBackstopMs : env.hlCopyPollMs) / 1000 - 1, live ? new Date(live) : null, env.hlCopyPollMs / 1000 - 1]);
       rows.sort((a, b) => (a.checked_at ? +new Date(a.checked_at) : 0) - (b.checked_at ? +new Date(b.checked_at) : 0));
-      for (const r of rows.slice(0, env.hlCopyMaxLeaders)) await watch(r.leader).catch(err => logger.error('copy watch failed', { leader: r.leader, error: err.message }));
+      // One being read by the feed just now is skipped: that read is newer.
+      for (const r of rows.slice(0, env.hlCopyMaxLeaders)) await watchOne(r.leader).catch(err => logger.error('copy watch failed', { leader: r.leader, error: err.message }));
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
     }
@@ -474,4 +548,35 @@ async function overview(account, { venue = 'hyperliquid' } = {}) {
   return { ...status(v), follows: follows.map(presentFollow), trades: trades.map(presentTrade) };
 }
 
-module.exports = { MAX_FOLLOWS, CopyRefused, status, traderProfile, follow, stop, tick, watch, overview, _positionsOf: positionsOf };
+/**
+ * How long copies took over the last `days` days, by how the trader's change was seen: from the trader's trade (the
+ * feed's time) to RektBull seeing it, and to the copy's order being answered by the exchange. The poll doesn't know
+ * when the trade was, so it has counts only.
+ */
+async function delays(days = 7) {
+  const { rows } = await db.query(
+    `SELECT s.via, count(*)::int AS changes,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM s.seen_at - s.trade_at)) AS seen_p50_s,
+            percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM s.seen_at - s.trade_at)) AS seen_p90_s
+       FROM hl_copy_seen s WHERE s.seen_at > now() - make_interval(days => $1) GROUP BY s.via ORDER BY s.via`, [days]);
+  const { rows: [sent] } = await db.query(
+    `SELECT count(*)::int AS orders,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM x.at - x.trade_at)) AS p50_s,
+            percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM x.at - x.trade_at)) AS p90_s
+       FROM (SELECT s.trade_at, COALESCE(hi.finished_at, ai.finished_at) AS at
+               FROM hl_copy_seen s
+               JOIN hl_copy_trades t ON t.open_seen = s.id OR t.close_seen = s.id
+               LEFT JOIN hl_auto_intents hi ON hi.id = CASE WHEN t.open_seen = s.id THEN t.open_intent ELSE t.close_intent END
+               LEFT JOIN aster_auto_intents ai ON ai.id = CASE WHEN t.open_seen = s.id THEN t.aster_open_intent ELSE t.aster_close_intent END
+              WHERE s.via = 'stream' AND s.trade_at IS NOT NULL AND s.seen_at > now() - make_interval(days => $1)) x
+      WHERE x.at IS NOT NULL`, [days]);
+  const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
+  return {
+    days,
+    seen: rows.map(x => ({ via: x.via, changes: x.changes, p50_s: r(x.seen_p50_s), p90_s: r(x.seen_p90_s) })),
+    placed: { orders: sent?.orders || 0, p50_s: r(sent?.p50_s), p90_s: r(sent?.p90_s) },
+    source: 'hl_copy_seen (the trader\'s trade, timed by Hyperliquid\'s trades feed), hl_auto_intents and aster_auto_intents (when the exchange answered the copy\'s order)',
+  };
+}
+
+module.exports = { MAX_FOLLOWS, CopyRefused, whyOff, status, traderProfile, follow, stop, tick, watch, watchOne, readNow, delays, overview, _positionsOf: positionsOf };

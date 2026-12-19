@@ -116,6 +116,9 @@ async function main() {
     setInterval(() => jobs.run('hl_telegram_cancelled', () => require('./hyperliquid/auto').notifyCancelled()), env.tradeTickMs);
     // Their triggers over WebSocket (trade/memeStream.js): does nothing until its URLs are set and it's switched on in the admin panel.
     require('./trade/memeStream').start();
+    // Copy trading's trades feed (hyperliquid/copyStream.js): a followed Hyperliquid trader's trade is copied in about a
+    // second, not at the next read. Does nothing while copying is off, nobody is followed, or HL_COPY_STREAM is 'false'.
+    require('./hyperliquid/copyStream').start();
     // Polymarket copy trading's live feed (polymarket/copyStream.js): a followed trader's fill on Polygon has them read
     // at once, not at the next poll. Does nothing while copying is off, nobody is followed or POLYMARKET_COPY_STREAM_WS is unset.
     require('./polymarket/copyStream').start();
