@@ -116,6 +116,9 @@ async function main() {
     setInterval(() => jobs.run('hl_telegram_cancelled', () => require('./hyperliquid/auto').notifyCancelled()), env.tradeTickMs);
     // Their triggers over WebSocket (trade/memeStream.js): does nothing until its URLs are set and it's switched on in the admin panel.
     require('./trade/memeStream').start();
+    // Copy trading's trades feed (hyperliquid/copyStream.js): a followed Hyperliquid trader's trade is copied in about a
+    // second, not at the next read. Does nothing while copying is off, nobody is followed, or HL_COPY_STREAM is 'false'.
+    require('./hyperliquid/copyStream').start();
     // The graduation sniper hears each checked coin's migration at once (Postgres NOTIFY from the stream's worker).
     require('./trade/sniper').listen().catch(err => logger.warn('sniper: not listening; the trade tick fires migrations instead', { error: err.message }));
     require('./trade/memeBudgets').listen().catch(err => logger.warn('meme budgets: not listening; the trade tick fires copies instead', { error: err.message }));

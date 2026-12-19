@@ -454,11 +454,49 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   - anything the automatic-trading limits refuse, such as a market that isn't
     deep enough.
 - **How the trader is watched.** Their positions are read from Hyperliquid's
-  info API (`clearinghouseState`, weight 2) every `HL_COPY_POLL_MS`
-  (15 seconds). A copy is placed about 15 to 30 seconds after the trader's
-  trade, at the price then. Hyperliquid's WebSocket isn't used: it allows only
-  10 users per IP (api/rate-limits-and-user-limits). A read that fails is
-  never taken as a close: the follower's stop-loss covers the gap.
+  info API (`clearinghouseState`, weight 2). What starts a read:
+  - **The trades feed** (`hyperliquid/copyStream.js`, on unless
+    `HL_COPY_STREAM=false`). Hyperliquid's public WebSocket pushes every trade
+    in a market, each naming its buyer and seller (`users`). The trade service
+    subscribes to `trades` in every market copying can open (Hyperliquid's own
+    perps that aren't delisted, and the HIP-3 dexes in `HL_AUTO_HIP3_DEXES`,
+    from Hyperliquid's own market list every 5 minutes; at most 900
+    subscriptions of the 1,000 allowed per IP). When a followed trader is one
+    of the two, they're read at once (`copy.readNow`), and the copies' orders
+    are sent at once (`auto.sendNow` on Hyperliquid and on Aster) rather than at
+    the next trade pass: a copy goes out about a second or two after the
+    trader's trade. Tried live on mainnet (19 December 2026): a followed
+    address's trade started its read 0.6 seconds after Hyperliquid's own trade
+    time, 0.3 seconds of it the wait for the rest of a burst of fills. The
+    subscriptions name markets, never traders, so Hyperliquid isn't told whom
+    RektBull follows (its per-user feeds would be, and allow only 10 users per
+    IP). A subscription's first message, a snapshot of recent trades, is
+    skipped, as is any trade over 10 seconds old. Reads are spaced: one trader
+    at most every `HL_COPY_STREAM_GAP_MS` (2 seconds; a burst of fills is one
+    read, 0.3 seconds after the first), and `HL_COPY_STREAM_READS_PER_MINUTE`
+    (60) in all; past that a read waits its turn. One instance streams (a
+    Postgres advisory lock); its state is in the shared cache.
+  - **The poll**, as the backstop: each trader is read on the trade pass every
+    `HL_COPY_POLL_MS` (15 seconds), or every `HL_COPY_BACKSTOP_MS` (30 seconds)
+    once the feed has been live since their last read. The feed is live once
+    every market's subscription is confirmed, and stops being live the moment
+    the connection drops or goes a minute without a message (it's then opened
+    again): every trader is read at the poll's pace until the feed has been
+    live since their next read. A copy found by the poll is placed 15 to 30
+    seconds after the trader's trade.
+
+  One read of a trader at a time (an advisory lock per trader): the feed's read
+  waits for a poll's under way (which may have started before the trade), then
+  reads again. A read that fails is never taken as a close: the follower's
+  stop-loss covers the gap.
+- **The copy delay, measured.** Each change seen in a trader's positions is
+  recorded (`hl_copy_seen`): how it was seen (`stream` or `poll`), when the
+  trader's trade was (the feed's own time), and when RektBull saw it; each copy
+  (or skip) names it (`hl_copy_trades.open_seen`, `close_seen`). The admin
+  panel's Health tab shows, over 7 days, the median and 90th percentile from
+  the trader's trade to the exchange answering the copy's order
+  (`copy.delays()`), and how many changes the poll found rather than the feed
+  (each one the feed missed).
 - **The fees.** Copies are trades RektBull decides (`source = 'agent'`): 0.05%
   to open, 0.10% to close at a profit, nothing at a loss (above, "The fees on
   trades RektBull decides"). Following asks for the 0.10% approval first. The
@@ -818,6 +856,7 @@ the blocks refuse everyone.
 | `HL_WEIGHT_PER_MINUTE` | RektBull's share of Hyperliquid's 1,200 request weight a minute per IP |
 | `HL_COPY_ENABLED` | Copy trading (also needs automatic trading on) |
 | `HL_COPY_POLL_MS`, `HL_COPY_MAX_LEADERS`, `HL_COPY_MAX_DRIFT_BPS` | How often a followed trader is read (15000), how many traders are watched in all (30), how far the price may have moved against the follower since the trader's entry (100 = 1%) |
+| `HL_COPY_STREAM`, `HL_COPY_BACKSTOP_MS`, `HL_COPY_STREAM_READS_PER_MINUTE`, `HL_COPY_STREAM_GAP_MS` | The trades feed (on unless `false`); how often a trader the feed covers is still read (30000); the feed's reads a minute in all (60); the least time between two of its reads of one trader (2000) |
 | `GEO_COUNTRY_HEADER`, `GEO_SUBDIVISION_HEADER` | The load balancer's country and region headers, for region blocks |
 
 ## Before switching automatic trading on

@@ -227,6 +227,57 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // Copying ends with automatic trading.
   const f2 = await call('POST', '/v1/hyperliquid/copy/follows', FOLLOW);
   assert.equal(f2.status, 201, JSON.stringify(f2.body));
+
+  // The trades feed (copyStream.js) saw the trader buy AVAX: they're read at once, the copy is queued, tied to how it was
+  // seen and when the trade was, and sent at once, not at the next pass.
+  await copy.watch(leader); // f2's starting point
+  const tradeAt = Date.now() - 800;
+  held[leader] = [...held[leader], pos('AVAX', 20, 7.18, 2)];
+  // Another read of the trader under way: the feed's waits for it, then reads (that read may have started before the trade).
+  const other = await db.getPool().connect();
+  await other.query('SELECT pg_advisory_lock(727043, hashtext($1))', [leader]);
+  assert.equal(await copy.watchOne(leader), false, 'one read of a trader at a time');
+  const reading = copy.readNow(leader, new Map([['AVAX', tradeAt]]));
+  await new Promise(r => setTimeout(r, 400));
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_copy_seen WHERE coin = 'AVAX'`)).rows[0].n, 0, 'not read while the other read holds the trader');
+  await other.query('SELECT pg_advisory_unlock(727043, hashtext($1))', [leader]);
+  other.release();
+  assert.equal(await reading, true);
+  const { rows: [avax] } = await db.query(`SELECT t.status, t.open_intent, s.via, s.change, s.trade_at FROM hl_copy_trades t JOIN hl_copy_seen s ON s.id = t.open_seen WHERE t.follow_id = $1 AND t.coin = 'AVAX'`, [f2.body.follow.id]);
+  assert.deepEqual([avax.status, avax.via, avax.change, +avax.trade_at], ['open', 'stream', 'open', tradeAt]);
+  n = sent.length;
+  assert.deepEqual(await auto.sendNow(), { sent: 1 });
+  assert.ok(sent.length > n, 'sent at once');
+  assert.equal((await db.query(`SELECT status FROM hl_auto_intents WHERE id = $1`, [avax.open_intent])).rows[0].status, 'done');
+  // The delays: the feed's change, and the order it led to, timed from the trader's trade; the poll's counted.
+  const d = await copy.delays();
+  assert.equal(d.placed.orders, 1); assert.ok(d.placed.p50_s >= 0.8, JSON.stringify(d));
+  assert.equal(d.seen.find(x => x.via === 'stream').changes, 1);
+  assert.ok(d.seen.find(x => x.via === 'poll').changes > 1);
+  // Under the emergency stop, nothing is sent now (the pass cancels what's queued).
+  const stops = require('../src/admin/stops');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+  assert.deepEqual(await auto.sendNow(), { stopped: true });
+  await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+
+  // The poll's pace (copy.tick): while the feed is live, a trader it has covered since their last read is read only at the
+  // backstop's pace; one last read before the feed went live, at the poll's.
+  const cache = require('../src/lib/cache');
+  const STATE = 'hl:copy:stream:state';
+  const feed = since => cache.set(STATE, { written_at: new Date().toISOString(), live: true, live_since: new Date(Date.now() - since).toISOString() }, 40);
+  const readAgo = async ago => {
+    await db.query(`UPDATE hl_copy_leaders SET checked_at = now() - make_interval(secs => $2) WHERE leader = $1`, [leader, ago]);
+    await copy.tick();
+    return Number((await db.query(`SELECT extract(epoch FROM now() - checked_at) AS s FROM hl_copy_leaders WHERE leader = $1`, [leader])).rows[0].s);
+  };
+  await feed(60000);
+  assert.ok(await readAgo(20) > 15, 'covered by the feed: not read 20 s on');
+  assert.ok(await readAgo(40) < 5, 'past the backstop: read');
+  await feed(5000);
+  assert.ok(await readAgo(20) < 5, 'read before the feed went live: read at the poll\'s pace');
+  await cache.set(STATE, { written_at: new Date(Date.now() - 600000).toISOString(), live: true, live_since: new Date(Date.now() - 700000).toISOString() }, 40); // stale: the streaming instance stopped writing
+  assert.ok(await readAgo(20) < 5, 'no feed: the poll\'s pace');
+
   await call('POST', '/v1/hyperliquid/auto/revoke', {});
   await copy.tick();
   const { body: after } = await call('GET', '/v1/hyperliquid/copy');
