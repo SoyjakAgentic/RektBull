@@ -1,0 +1,282 @@
+/**
+ * Copy trading's live feed (docs/POLYMARKET.md, "Copy trading"): Polymarket's exchange contracts on Polygon log an
+ * OrderFilled for every order a trade fills, with the order's owner (its `maker`: the trader's Polymarket wallet,
+ * whether their order rested or crossed) as an indexed topic. The logs naming a followed trader are pushed here over a
+ * WebSocket the moment their block is in, so that trader is read at once (copy.readNow: again each second until
+ * Polymarket's Data API has the trade, usually 1 to 3 seconds) and the copy sent then, rather than at the next poll.
+ *
+ * - One connection to POLYMARKET_COPY_STREAM_WS (the provider's wss:// URL for Polygon, its key in it: a secret), through
+ *   providers/evmStream.js. The filters name the exchanges RektBull's orders are signed for (polymarket/contracts.js),
+ *   OrderFilled, and the followed traders' wallets, 100 to a filter: only their fills are pushed (each one a billed
+ *   request). The provider sees which wallets are followed, as it does for the Wallet Tracker's; Polymarket isn't told.
+ * - Past POLYMARKET_COPY_STREAM_DAILY_LOGS pushed logs in a UTC day (one very busy trader), it closes until the next.
+ * - A log only starts a read: what's copied is what the Data API says, as on the poll (the same signals, deduplicated
+ *   the same way). A log from a block that's undone (`removed`) is ignored.
+ * - The reads are spaced: one trader at most every POLYMARKET_COPY_STREAM_GAP_MS (a trader's fills in one burst are one
+ *   read, DEBOUNCE_MS after the first), POLYMARKET_COPY_STREAM_READS_PER_MINUTE in all, PARALLEL at once.
+ * - The poll stays as the backstop (copy.tick): while the feed is live, a trader it has covered since their last read is
+ *   read every POLYMARKET_COPY_BACKSTOP_MS instead of every POLYMARKET_COPY_POLL_MS. Live: connected, every filter
+ *   subscribed, and the connection answering (evmStream asks the node every 4 minutes); it stops counting the moment it
+ *   drops, goes quiet (QUIET_MS, when it's opened again) or reaches the day's limit, and every trader is read at the
+ *   poll's pace until the feed has been live since their next read.
+ * - Runs in the trade service, on while the URL is set, POLYMARKET_COPY_STREAM isn't 'false' and copying is on. One
+ *   instance streams (a Postgres advisory lock); its state is in the shared cache for the others' polls and the admin panel.
+ */
+const { ethers } = require('ethers');
+const env = require('../config/env');
+const db = require('../config/db');
+const logger = require('../config/logger');
+const cache = require('../lib/cache');
+const evmStream = require('../providers/evmStream');
+const { C } = require('./contracts');
+
+const ORDER_FILLED = ethers.id('OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)');
+const EXCHANGES = [C.exchangeCtf, C.exchangeNegRisk, C.exchangeV2].map(a => a.toLowerCase());
+const LOCK_ID = 727051; // one streamer at a time, held while streaming (each lock's number is its own: test/advisoryLocks.test.js)
+const PER_FILTER = 100;
+const PLAN_MS = 15_000;
+const DEBOUNCE_MS = 300;
+const PARALLEL = 4; // reads at once (each may retry for up to 20 seconds while the Data API catches up)
+const BUSY_RETRY_MS = 250;
+const QUIET_MS = 5.5 * 60_000; // evmStream asks the node every 4 minutes: no answer by then, the connection is opened again
+const STATE_KEY = 'pm:copy:stream:state';
+const STATE_TTL_S = 40;
+const STATE_FRESH_MS = 45_000;
+
+// The URL carries the provider's key, so only wss:// (TLS); plain ws:// only to this machine (a local node, no key on the wire).
+const usable = u => /^wss:\/\/[^\s]+$/.test(u || '') || /^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/[^\s]*)?$/.test(u || '');
+const today = () => new Date().toISOString().slice(0, 10);
+const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
+
+const blank = () => ({
+  timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), lastRead: new Map(),
+  due: new Map(), reads: [], active: 0, pending: new Set(), day: { date: today(), logs: 0 }, overBudget: false,
+  status: { last_error: null }, counts: { logs: 0, removed: 0, triggers: 0, reads: 0, waited: 0 }, plans: Promise.resolve(),
+});
+let st = blank();
+
+const track = p => { st.pending.add(p); p.finally(() => st.pending.delete(p)); return p; };
+const configured = () => env.polymarketCopyStream && usable(env.polymarketCopyStreamWs);
+const on = () => configured() && !require('./copy').whyOff();
+
+/** The subscriptions for the followed traders: OrderFilled on the exchanges, the trader as the order's maker. */
+function filters(leaders = [...st.leaders]) {
+  const out = {};
+  const sorted = [...leaders].sort();
+  for (let i = 0; i < sorted.length; i += PER_FILTER) {
+    out[`fills:${i / PER_FILTER}`] = { address: EXCHANGES, topics: [ORDER_FILLED, null, sorted.slice(i, i + PER_FILTER).map(pad32)] };
+  }
+  return out;
+}
+
+/* ── The connection ── */
+
+/** Live: connected, every filter subscribed, answering, and within the day's logs. */
+function live(now = Date.now()) {
+  if (!st.conn || st.overBudget || !st.expected) return false;
+  const s = st.conn.status();
+  return !!(s.connected && s.subscriptions === st.expected && now - (s.last_message_at || Date.parse(s.since) || 0) < QUIET_MS);
+}
+function markLive() {
+  if (live()) { if (!st.liveSince) { st.liveSince = Date.now(); logger.info('polymarket copy stream: live', { traders: st.leaders.size }); } } else if (st.liveSince) {
+    st.liveSince = null;
+    logger.warn('polymarket copy stream: not live; traders are read at the poll\'s pace until it\'s back');
+  }
+}
+
+function connect() {
+  if (st.conn) return;
+  st.conn = evmStream.connect('polygon', env.polymarketCopyStreamWs, {
+    onLog: (key, log) => onLog(log),
+    onStatus: x => { if (!x.connected) { st.status.last_error = x.last_error || 'the connection closed'; markLive(); } },
+  });
+}
+function disconnect(why) {
+  if (!st.conn) return;
+  if (st.liveSince) logger.warn(`polymarket copy stream: ${why}; traders are read at the poll's pace until it's back`);
+  st.conn.close();
+  st.conn = null; st.liveSince = null; st.expected = 0;
+}
+
+/* ── Fills → reads ── */
+
+function onLog(log) {
+  if (st.day.date !== today()) st.day = { date: today(), logs: 0 };
+  st.day.logs++; st.counts.logs++;
+  if (st.day.logs >= env.polymarketCopyStreamDailyLogs && !st.overBudget) {
+    st.overBudget = true;
+    st.status.last_error = `${st.day.logs} logs today, the day's limit (POLYMARKET_COPY_STREAM_DAILY_LOGS): closed until the next UTC day`;
+    logger.warn('polymarket copy stream: the day\'s logs are spent; closed until the next UTC day', { logs: st.day.logs });
+    disconnect('the day\'s logs are spent');
+  }
+  if (log?.removed) { st.counts.removed++; return; }
+  const t = log?.topics;
+  if (!Array.isArray(t) || String(t[0]).toLowerCase() !== ORDER_FILLED || typeof t[2] !== 'string' || !log.transactionHash) return;
+  if (!EXCHANGES.includes(String(log.address || '').toLowerCase())) return;
+  const leader = `0x${t[2].slice(-40)}`.toLowerCase();
+  if (st.leaders.has(leader)) due(leader, String(log.transactionHash).toLowerCase());
+}
+
+/** A followed trader's order filled: one read of them, after a short wait for the rest of their fills, and spaced. */
+function due(leader, tx) {
+  st.counts.triggers++;
+  const d = st.due.get(leader);
+  if (d) { d.txs.add(tx); return; }
+  const x = { txs: new Set([tx]), timer: null };
+  st.due.set(leader, x);
+  const gap = (st.lastRead.get(leader) || 0) + env.polymarketCopyStreamGapMs - Date.now();
+  x.timer = setTimeout(() => fire(leader), Math.max(DEBOUNCE_MS, gap));
+  x.timer.unref?.();
+}
+
+/** The minute's allowance: ms to wait for a read to be allowed (0: now). */
+function allowance(now = Date.now()) {
+  st.reads = st.reads.filter(t => now - t < 60_000);
+  return st.reads.length < env.polymarketCopyStreamReadsPerMinute ? 0 : st.reads[0] + 60_000 - now;
+}
+
+function fire(leader) {
+  const x = st.due.get(leader);
+  if (!x) return;
+  const waitMs = st.active >= PARALLEL ? BUSY_RETRY_MS : allowance();
+  if (waitMs > 0) {
+    if (st.active < PARALLEL) st.counts.waited++;
+    x.timer = setTimeout(() => fire(leader), waitMs + (st.active >= PARALLEL ? 0 : 50));
+    x.timer.unref?.();
+    return;
+  }
+  st.due.delete(leader);
+  st.reads.push(Date.now());
+  st.lastRead.set(leader, Date.now());
+  st.active++; st.counts.reads++;
+  // The copies are sent as the read records them (copy.js: copyBuy and copySell send at once).
+  track(Promise.resolve().then(() => (st.leading ? require('./copy').readNow(leader, [...x.txs]) : 0))
+    .catch(err => logger.warn('polymarket copy stream: a read failed (the poll reads them)', { leader, error: err.message }))
+    .finally(() => { st.active--; }));
+}
+
+/* ── Leading and planning ── */
+
+async function lead() {
+  if (st.leading) {
+    try { await st.lock.query('SELECT 1'); return true; } catch (err) { logger.warn('polymarket copy stream lost its lock: stopping', { error: err.message }); stopAll(); return false; }
+  }
+  const client = await db.getPool().connect();
+  try {
+    const { rows: [r] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
+    if (!r.ok) { client.release(); return false; }
+  } catch (err) { client.release(err); throw err; }
+  client.on('error', () => stopAll());
+  st.lock = client;
+  st.leading = true;
+  logger.info('polymarket copy stream: leading');
+  return true;
+}
+
+function stopAll() {
+  for (const x of st.due.values()) clearTimeout(x.timer);
+  st.due.clear();
+  disconnect('stopped');
+  st.leading = false;
+  if (st.lock) {
+    const client = st.lock;
+    st.lock = null;
+    client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
+  }
+}
+
+function stateNow() {
+  return {
+    written_at: new Date().toISOString(), on: on(), connected: !!st.conn?.status().connected, live: live(),
+    live_since: st.liveSince ? new Date(st.liveSince).toISOString() : null, traders: st.leaders.size, filters: st.expected,
+    subscribed: st.conn?.status().subscriptions || 0, logs_today: st.day.logs, daily_logs: env.polymarketCopyStreamDailyLogs,
+    over_budget: st.overBudget, last_error: st.status.last_error, reconnects: st.conn?.status().reconnects || 0, counts: { ...st.counts },
+    worker: `${require('os').hostname()}:${process.pid}`,
+  };
+}
+const publish = () => cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
+
+/** One planning pass, one at a time: who leads, which traders, and the connection. */
+function plan() {
+  const p = st.plans.then(planOnce);
+  st.plans = p.catch(() => {});
+  return p;
+}
+async function planOnce() {
+  if (!on() || !env.databaseUrl) { if (st.leading) stopAll(); return { off: true }; }
+  if (!(await lead())) return { standby: true };
+  if (st.overBudget && st.day.date !== today()) { st.overBudget = false; st.day = { date: today(), logs: 0 }; st.status.last_error = null; }
+  const { rows } = await db.query(`SELECT DISTINCT leader FROM polymarket_copy_follows WHERE status = 'active'`);
+  st.leaders = new Set(rows.map(r => String(r.leader).toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)));
+  if (!st.leaders.size || st.overBudget) {
+    // Nobody to copy, or the day's logs spent: no connection at all.
+    disconnect(st.overBudget ? 'the day\'s logs are spent' : 'no trader is followed');
+    await publish();
+    return { traders: st.leaders.size, over_budget: st.overBudget };
+  }
+  if (st.conn) {
+    const s = st.conn.status();
+    if (s.connected && Date.now() - (s.last_message_at || Date.parse(s.since) || 0) >= QUIET_MS) disconnect('the connection went quiet');
+  }
+  connect();
+  const f = filters();
+  st.expected = Object.keys(f).length;
+  await st.conn.sync(f).catch(err => { st.status.last_error = `not subscribed: ${err.message}`; });
+  markLive();
+  await publish();
+  return { traders: st.leaders.size, filters: st.expected, live: live() };
+}
+
+/**
+ * Since when the feed has been live, in ms (null: it isn't): this instance's own word while it streams, else the
+ * streaming instance's state from the shared cache. copy.tick() reads traders covered since then at the backstop's pace.
+ */
+async function coveredSince(now = Date.now()) {
+  if (!on()) return null;
+  if (st.leading) return live(now) ? st.liveSince : null;
+  const x = await cache.get(STATE_KEY).catch(() => null);
+  if (!x || now - Date.parse(x.written_at) > STATE_FRESH_MS || !x.live || !x.live_since) return null;
+  return Date.parse(x.live_since);
+}
+
+/** The trade service's start: plans every 15 seconds (it does nothing while off). */
+function start() {
+  if (st.timer) return;
+  const run = () => plan().catch(err => logger.warn('polymarket copy stream: plan failed', { error: err.message }));
+  st.timer = setInterval(run, PLAN_MS);
+  st.timer.unref?.();
+  run();
+}
+function halt() {
+  clearInterval(st.timer);
+  st.timer = null;
+  stopAll();
+}
+
+/** For the admin panel's health view (the web role reads what the trade service wrote), with the copy delays. */
+async function health(now = Date.now()) {
+  const name = 'Polymarket copy trading: live fills feed (Polygon logs)';
+  const poll = `traders are read every ${env.polymarketCopyPollMs / 1000} seconds`;
+  if (!configured()) {
+    return { name, state: 'off', note: env.polymarketCopyStream ? `POLYMARKET_COPY_STREAM_WS isn't set (the provider's wss:// URL for Polygon, in the environment's secret settings): ${poll}.` : `POLYMARKET_COPY_STREAM is 'false': ${poll}.` };
+  }
+  const delays = await require('./copy').delays().catch(() => null);
+  const placed = delays?.placed?.orders ? ` Over 7 days, ${delays.placed.orders} automatic copy order(s) were placed a median ${delays.placed.p50_s} s (90% within ${delays.placed.p90_s} s) after the trader's trade.` : '';
+  const x = await cache.get(STATE_KEY).catch(() => null);
+  if (!x || now - Date.parse(x.written_at) > 120_000 || !x.on) {
+    return { name, state: x?.on === false ? 'off' : 'not running', delays, note: `No fresh state from the trade service (copy trading may be off): ${poll}.${placed}` };
+  }
+  if (!x.traders) return { name, state: 'idle', delays, worker: x.worker, note: `Nobody is followed, so there's no connection.${placed}` };
+  return {
+    name, state: x.live ? 'live' : 'down', delays, worker: x.worker, traders: x.traders, live_since: x.live_since, events: x.counts?.logs ?? null,
+    logs_today: x.logs_today, last_written_at: x.written_at,
+    note: x.live
+      ? `Live since ${x.live_since}: ${x.traders} trader(s) followed; ${x.logs_today} of ${x.daily_logs} logs today; ${x.counts.reads} read(s) of traders since the service started (${x.counts.waited} waited for the per-minute allowance).${placed}`
+      : `Not live (${x.last_error || 'connecting'}; ${x.subscribed} of ${x.filters} filters subscribed): ${poll} until it's back.${placed}`,
+  };
+}
+
+module.exports = {
+  ORDER_FILLED, EXCHANGES, LOCK_ID, start, halt, plan, health, coveredSince, live, filters, configured,
+  _state: () => st, _reset: () => { halt(); st = blank(); }, _drain: () => Promise.all([...st.pending]), _onLog: onLog,
+};

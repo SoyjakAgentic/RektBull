@@ -1,0 +1,235 @@
+/**
+ * Polymarket copy trading's live feed (polymarket/copyStream.js), against a stand-in Polygon log connection: the filters
+ * it asks for, which logs start a read of a trader, how reads are spaced, when the feed counts as live, the day's limit
+ * on logs, and (with TEST_DATABASE_URL) the planning pass: who leads, and no connection while nobody is followed.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+Object.assign(process.env, {
+  DATABASE_URL: DB || '', POLYMARKET_ENABLED: 'true', POLYMARKET_COPY_ENABLED: 'true', POLYMARKET_COPY_STREAM_WS: 'wss://polygon.example/stand-in-key',
+});
+const env = require('../src/config/env');
+const evmStream = require('../src/providers/evmStream');
+const copy = require('../src/polymarket/copy');
+const stream = require('../src/polymarket/copyStream');
+const { C } = require('../src/polymarket/contracts');
+
+const tick = () => new Promise(r => setImmediate(r));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const L1 = '0x' + '11'.repeat(20);
+const L2 = '0x' + '22'.repeat(20);
+const L3 = '0x' + '33'.repeat(20);
+const OTHER = '0x' + '99'.repeat(20);
+const pad = a => ethers.zeroPadValue(a, 32);
+let txn = 0;
+const fill = (maker, over = {}) => ({
+  address: C.exchangeNegRisk, topics: [stream.ORDER_FILLED, '0x' + 'aa'.repeat(32), pad(maker), pad(OTHER)], data: '0x',
+  transactionHash: `0x${(++txn).toString(16).padStart(64, '0')}`, blockNumber: '0x1', removed: false, ...over,
+});
+
+/** A stand-in connection: what was synced and whether it's closed; status set by the test. */
+function fakeConn(url) {
+  const c = { url, syncs: [], closed: false, s: { connected: true, since: new Date().toISOString(), last_message_at: Date.now(), subscriptions: 0, reconnects: 0 } };
+  c.sync = async f => { c.syncs.push(f); c.s.subscriptions = Object.keys(f).length; };
+  c.close = () => { c.closed = true; c.s.connected = false; };
+  c.status = () => ({ ...c.s });
+  return c;
+}
+
+/** Stand-ins for the connection and the read; what they were asked. */
+function stubs(t, { hold = false } = {}) {
+  const reads = [];
+  const conns = [];
+  const saved = { connect: evmStream.connect, readNow: copy.readNow, whyOff: copy.whyOff, gap: env.polymarketCopyStreamGapMs, cap: env.polymarketCopyStreamReadsPerMinute, day: env.polymarketCopyStreamDailyLogs };
+  evmStream.connect = (chain, url, opts) => { const c = fakeConn(url); c.chain = chain; c.opts = opts; conns.push(c); return c; };
+  let release = () => {};
+  const held = new Promise(r => { release = r; });
+  copy.readNow = async (leader, txs) => { reads.push({ leader, txs: [...txs].sort() }); if (hold) await held; return 1; };
+  copy.whyOff = () => null;
+  t.after(() => {
+    release();
+    Object.assign(evmStream, { connect: saved.connect });
+    Object.assign(copy, { readNow: saved.readNow, whyOff: saved.whyOff });
+    Object.assign(env, { polymarketCopyStreamGapMs: saved.gap, polymarketCopyStreamReadsPerMinute: saved.cap, polymarketCopyStreamDailyLogs: saved.day });
+    stream._reset();
+  });
+  return { reads, conns, release };
+}
+
+/** A leading instance following `leaders`, with its connection made and subscribed (as a plan would). */
+function leading(leaders) {
+  stream._reset();
+  const st = stream._state();
+  Object.assign(st, { leading: true, leaders: new Set(leaders) });
+  st.conn = evmStream.connect('polygon', env.polymarketCopyStreamWs, {});
+  const f = stream.filters();
+  st.expected = Object.keys(f).length;
+  st.conn.sync(f);
+  return st;
+}
+
+test('the filters: OrderFilled on the exchanges RektBull signs for, the followed traders as the maker, 100 to a filter', () => {
+  assert.equal(stream.ORDER_FILLED, ethers.id('OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)'));
+  assert.equal(stream.ORDER_FILLED, '0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee', 'the topic Polymarket\'s exchanges log (seen onchain, 19 December 2026)');
+  assert.deepEqual(stream.EXCHANGES.sort(), [C.exchangeCtf, C.exchangeNegRisk, C.exchangeV2].map(a => a.toLowerCase()).sort());
+  const many = Array.from({ length: 205 }, (_, i) => '0x' + i.toString(16).padStart(40, '0'));
+  const f = stream.filters(many);
+  assert.deepEqual(Object.keys(f), ['fills:0', 'fills:1', 'fills:2']);
+  assert.equal(f['fills:0'].topics[2].length, 100);
+  assert.equal(f['fills:2'].topics[2].length, 5);
+  assert.equal(f['fills:0'].topics[0], stream.ORDER_FILLED);
+  assert.equal(f['fills:0'].topics[1], null, 'any order');
+  assert.equal(f['fills:0'].topics[2][0], pad(many[0]).toLowerCase());
+  assert.deepEqual(f['fills:0'].address, stream.EXCHANGES);
+});
+
+test('the live feed: which logs start a read, one read for a burst of fills, and when it counts as live', async t => {
+  const { reads, conns } = stubs(t);
+  const st = leading([L1, L2]);
+  assert.equal(conns[0].url, 'wss://polygon.example/stand-in-key');
+  assert.equal(conns[0].chain, 'polygon');
+  assert.equal(stream.live(), true);
+
+  // Not a followed trader's fill: another maker, another event, another contract, or a block that was undone.
+  stream._onLog(fill(OTHER));
+  stream._onLog({ ...fill(L1), topics: [ethers.id('Transfer(address,address,uint256)'), pad(L1), pad(OTHER)] });
+  stream._onLog(fill(L1, { address: OTHER }));
+  stream._onLog(fill(L1, { removed: true }));
+  await sleep(400); await stream._drain();
+  assert.deepEqual(reads, []);
+  assert.equal(st.counts.removed, 1);
+
+  // Three of the trader's fills in two transactions, in any letter case: one read with both transactions.
+  const a = fill(L1); const b = fill(L1, { address: C.exchangeCtf.toUpperCase().replace('0X', '0x') });
+  stream._onLog(a); stream._onLog({ ...b, topics: b.topics.map(x => x.toUpperCase().replace('0X', '0x')) }); stream._onLog(fill(L1, { transactionHash: a.transactionHash }));
+  stream._onLog(fill(L2));
+  await sleep(400); await stream._drain();
+  assert.equal(reads.length, 2);
+  const r1 = reads.find(r => r.leader === L1);
+  assert.deepEqual(r1.txs, [a.transactionHash, b.transactionHash].sort());
+  assert.ok(reads.find(r => r.leader === L2));
+  assert.equal(st.counts.logs, 8, 'every pushed log counted (each is billed)');
+
+  // Quiet past 5½ minutes (no answer to the node checks), or not every filter subscribed: not live.
+  conns[0].s.last_message_at = Date.now() - 6 * 60_000;
+  assert.equal(stream.live(), false);
+  conns[0].s.last_message_at = Date.now();
+  conns[0].s.subscriptions = 0;
+  assert.equal(stream.live(), false);
+  conns[0].s.subscriptions = 1;
+  assert.equal(stream.live(), true);
+  // The connection drops: no longer live, and the poll's pace until it's back.
+  st.liveSince = Date.now() - 1000;
+  conns[0].s.connected = false;
+  conns[0].opts.onStatus?.({ connected: false, last_error: 'gone' });
+  assert.equal(stream.live(), false);
+  assert.equal(await stream.coveredSince(), null);
+});
+
+test('the reads are spaced: one trader at most every POLYMARKET_COPY_STREAM_GAP_MS, a cap a minute, and four at once', async t => {
+  const { reads, release } = stubs(t, { hold: true });
+  env.polymarketCopyStreamGapMs = 1000;
+  env.polymarketCopyStreamReadsPerMinute = 5;
+  const many = Array.from({ length: 6 }, (_, i) => '0x' + 'ab'.repeat(19) + (i + 16).toString(16));
+  const st = leading([L1, L2, L3, ...many]);
+  stream._onLog(fill(L1));
+  await sleep(400);
+  assert.equal(reads.length, 1);
+  // The same trader again at once: read only once the gap has passed since their last read.
+  stream._onLog(fill(L1));
+  await sleep(400);
+  assert.equal(reads.length, 1, 'not yet');
+  await sleep(500);
+  assert.equal(reads.length, 2);
+  // Four reads at once at most (each may take a while): the rest wait their turn rather than being dropped.
+  for (const l of [L2, L3, many[0]]) stream._onLog(fill(l));
+  await sleep(400);
+  assert.equal(st.active, 4);
+  assert.equal(reads.length, 4);
+  assert.ok(st.due.has(many[0]), 'still due');
+  release();
+  await sleep(400);
+  assert.equal(reads.length, 5);
+  // The minute's allowance (5) used: the next waits for it.
+  stream._onLog(fill(many[1]));
+  await sleep(400);
+  assert.equal(reads.length, 5);
+  assert.ok(st.counts.waited >= 1);
+  assert.ok(st.due.has(many[1]));
+});
+
+test('past the day\'s limit on logs, the feed closes and the poll reads everyone', async t => {
+  const { conns } = stubs(t);
+  env.polymarketCopyStreamDailyLogs = 3;
+  const st = leading([L1]);
+  stream._onLog(fill(OTHER)); stream._onLog(fill(OTHER));
+  assert.equal(st.overBudget, false);
+  stream._onLog(fill(OTHER));
+  assert.equal(st.overBudget, true);
+  assert.equal(conns[0].closed, true);
+  assert.equal(st.conn, null);
+  assert.equal(stream.live(), false);
+  assert.match(st.status.last_error, /POLYMARKET_COPY_STREAM_DAILY_LOGS/);
+});
+
+test('switched off: no URL, or POLYMARKET_COPY_STREAM=false', async t => {
+  stubs(t);
+  const saved = { ws: env.polymarketCopyStreamWs, on: env.polymarketCopyStream };
+  t.after(() => Object.assign(env, { polymarketCopyStreamWs: saved.ws, polymarketCopyStream: saved.on }));
+  env.polymarketCopyStreamWs = '';
+  assert.deepEqual(await stream.plan(), { off: true });
+  assert.match((await stream.health()).note, /POLYMARKET_COPY_STREAM_WS isn't set/);
+  env.polymarketCopyStreamWs = 'ws://polygon.example/key'; // not TLS, and not this machine: never used
+  assert.equal(stream.configured(), false);
+  env.polymarketCopyStreamWs = saved.ws;
+  env.polymarketCopyStream = false;
+  assert.equal(stream.configured(), false);
+  assert.match((await stream.health()).note, /POLYMARKET_COPY_STREAM is 'false'/);
+});
+
+test('the planning pass: leads, subscribes the followed traders, and holds no connection while nobody is followed', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { conns } = stubs(t);
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  t.after(() => db.getPool().end());
+  stream._reset();
+
+  assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
+  assert.equal(conns.length, 0, 'nobody followed: no connection');
+  assert.equal(stream._state().leading, true);
+
+  const { rows: [a] } = await db.query(`INSERT INTO accounts (wallet) VALUES ($1) RETURNING id`, ['0x' + 'aa'.repeat(20)]);
+  for (const l of [L1, L2]) await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd) VALUES (gen_random_uuid(), $1, $2, 25)`, [a.id, l]);
+  const r = await stream.plan();
+  assert.deepEqual(r, { traders: 2, filters: 1, live: true });
+  assert.equal(conns.length, 1);
+  assert.deepEqual(conns[0].syncs.at(-1)['fills:0'].topics[2], [pad(L1), pad(L2)]);
+  // Its state is shared, for another instance's poll and the admin panel.
+  const h = await stream.health();
+  assert.equal(h.state, 'live');
+  assert.equal(h.traders, 2);
+  const st = stream._state();
+  st.leading = false; // as another instance sees it: from the shared cache
+  assert.equal(await stream.coveredSince(), st.liveSince);
+  st.leading = true;
+
+  // Another instance doesn't lead while this one does.
+  const other = await db.getPool().connect();
+  assert.equal((await other.query('SELECT pg_try_advisory_lock($1) AS ok', [stream.LOCK_ID])).rows[0].ok, false);
+  other.release();
+
+  // A quiet connection is opened again; everyone stops following: it's closed.
+  conns[0].s.last_message_at = Date.now() - 6 * 60_000;
+  await stream.plan();
+  assert.equal(conns[0].closed, true);
+  assert.equal(conns.length, 2);
+  await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped'`);
+  assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
+  assert.equal(conns[1].closed, true);
+  assert.equal(stream.live(), false);
+  await tick();
+});

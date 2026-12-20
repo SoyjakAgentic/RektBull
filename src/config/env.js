@@ -399,6 +399,19 @@ const env = {
   polymarketCopyPollMs: Math.max(5000, int(process.env.POLYMARKET_COPY_POLL_MS, 15000)),
   polymarketCopyMaxLeaders: Math.max(1, int(process.env.POLYMARKET_COPY_MAX_LEADERS, 200)),
   polymarketCopyMaxAgeS: Math.max(30, int(process.env.POLYMARKET_COPY_MAX_AGE_S, 300)),
+  // The live feed (src/polymarket/copyStream.js): Polymarket's exchange contracts' OrderFilled logs on Polygon, pushed
+  // over POLYMARKET_COPY_STREAM_WS (the provider's wss:// URL, its key in it: a secret, in the environment's secret
+  // settings), filtered to the followed traders, so a followed trader's trade is read at once rather than at the next
+  // poll. Off while it's unset or POLYMARKET_COPY_STREAM=false. While it's live, a trader is read on the poll only every
+  // POLYMARKET_COPY_BACKSTOP_MS; the feed reads one trader at most every POLYMARKET_COPY_STREAM_GAP_MS, and
+  // POLYMARKET_COPY_STREAM_READS_PER_MINUTE in all; past POLYMARKET_COPY_STREAM_DAILY_LOGS pushed logs (each one a billed
+  // request) in a UTC day, it closes until the next.
+  polymarketCopyStream: process.env.POLYMARKET_COPY_STREAM !== 'false',
+  polymarketCopyStreamWs: (process.env.POLYMARKET_COPY_STREAM_WS || '').trim(),
+  polymarketCopyStreamDailyLogs: Math.min(1_000_000, Math.max(1000, int(process.env.POLYMARKET_COPY_STREAM_DAILY_LOGS, 100_000))),
+  polymarketCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.POLYMARKET_COPY_BACKSTOP_MS, 30000))),
+  polymarketCopyStreamReadsPerMinute: Math.min(600, Math.max(10, int(process.env.POLYMARKET_COPY_STREAM_READS_PER_MINUTE, 120))),
+  polymarketCopyStreamGapMs: Math.min(30000, Math.max(1000, int(process.env.POLYMARKET_COPY_STREAM_GAP_MS, 2000))),
   // Automatic copies trade only where the trader can't easily set the price (audit B, finding 5): the best bid and ask at
   // most this many cents apart, the market's liquidity at least this, and the fill at most this far past the best price.
   polymarketCopyMaxSpreadCents: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SPREAD_CENTS, 5))),

@@ -258,7 +258,38 @@ whether to follow sales.
 trader's resting orders count too) every `POLYMARKET_COPY_POLL_MS` (15 seconds), at most
 `POLYMARKET_COPY_MAX_LEADERS` (200) traders, from where it left off less two minutes (a trade Polymarket indexes late
 is still caught). One transaction's fills in one outcome and side make one signal (`polymarket_copy_signals`, public
-facts, deleted after 35 days). A failed read is never taken as anything.
+facts, deleted after 35 days). A failed read is never taken as anything. Polymarket's Data API sits behind a CDN that
+keeps each URL's answer for 5 minutes (`cache-control: max-age=300`, seen 19 December 2026; a `Cache-Control: no-cache`
+request header doesn't get past it), so every read of a trader's trades, and of their positions before a copied sale,
+carries a query of its own (`_`) and always reaches Polymarket.
+
+**The live feed** (`polymarket/copyStream.js`). Polymarket's exchange contracts log
+`OrderFilled(bytes32 orderHash, address maker, address taker, uint8 side, uint256 tokenId, …)` for each order a trade
+fills, with the order's owner (`maker`: the trader's Polymarket wallet, whether their order rested or crossed) indexed.
+The trade service subscribes to those logs on Polygon over `POLYMARKET_COPY_STREAM_WS` (`eth_subscribe`, through
+`providers/evmStream.js`), filtered to the exchanges RektBull's orders are signed for (`polymarket/contracts.js`) and
+the followed traders' wallets, 100 to a filter: only their fills are pushed. A log only starts a read
+(`copy.readNow`): the trader's trades are read at once, and again each second until the Data API has the
+transaction (it indexes a trade about 1 to 3 seconds after its block), for up to 20 seconds; what's copied is what the
+Data API says, recorded and deduplicated as on the poll, with `via` = `stream`. A log from a block that's undone is
+ignored. Measured on 19 December 2026: a fill's log arrived 0.1 to 0.7 seconds after its block, 0.4 to 0.8 seconds
+before Polymarket's own real-time site feed showed the same trade.
+- **Why logs, not Polymarket's feed.** Polymarket's real-time feed (RTDS, `ws-live-data.polymarket.com`) also pushes
+  every trade with the trader's wallet, free, but its trades topic isn't in Polymarket's documentation, and RTDS is
+  being moved to PolyBolt, which carries only prices (its comments stream is retired with no replacement). The logs are
+  the exchange's own record, and as fast.
+- **The provider sees which wallets are followed** (as it does the Wallet Tracker's); Polymarket isn't told.
+- **Spacing.** One read of a trader at a time (a Postgres lock per trader, shared with the poll), one trader at most
+  every `POLYMARKET_COPY_STREAM_GAP_MS` (a burst of fills is one read), `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in
+  all, four at once.
+- **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
+  checks every 4 minutes), a trader it has covered since their last read is read every `POLYMARKET_COPY_BACKSTOP_MS`
+  (30 seconds) instead of every 15. Once it drops, goes quiet for 5½ minutes (it's opened again) or reaches
+  `POLYMARKET_COPY_STREAM_DAILY_LOGS` in a UTC day (it closes until the next), every trader is read every 15 seconds
+  until the feed has been live since their next read.
+- One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
+  the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
+  time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.
 
 **Alerts and one-tap copies.** Each signal goes to the user's alert channels (Telegram, email, push), linking to the
 page. There, any signal from the last 24 hours can be copied with a tap: an order the user's own wallet signs and
@@ -387,6 +418,9 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 | `POLYMARKET_SESSION_ADDRESS`, `KMS_POLYMARKET_SESSION_KEY_VERSION` | RektBull's Session Key: its public address, and its KMS key (trade service only) |
 | `POLYMARKET_COPY_ENABLED` | Following traders, their alerts and one-tap copies; automatic copies also need automatic trading |
 | `POLYMARKET_COPY_POLL_MS`, `POLYMARKET_COPY_MAX_LEADERS`, `POLYMARKET_COPY_MAX_AGE_S` | How often each trader is read (15,000), how many at most (200), and how late a trade may be read and still be copied automatically (300 seconds) |
+| `POLYMARKET_COPY_STREAM_WS` | The live feed: the provider's wss:// URL for Polygon (Chainstack's; its key is in it, so it goes in the environment's secret settings). Unset: no feed, each trader read every 15 seconds |
+| `POLYMARKET_COPY_STREAM`, `POLYMARKET_COPY_STREAM_DAILY_LOGS` | `false` switches the feed off with the URL set; pushed logs a UTC day before it closes until the next (100,000) |
+| `POLYMARKET_COPY_BACKSTOP_MS`, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE`, `POLYMARKET_COPY_STREAM_GAP_MS` | While the feed is live, how often each trader is still read (30,000); the feed's reads a minute in all (120); and how often it reads one trader at most (2,000) |
 | `POLYMARKET_COPY_MAX_SPREAD_CENTS`, `POLYMARKET_COPY_MIN_LIQUIDITY_USD`, `POLYMARKET_COPY_MAX_SLIPPAGE_PCT` | Automatic copies only where the best bid and ask are at most this far apart (5¢) and the market has at least this liquidity ($5,000), filling at most this far past the best price (5%) |
 
 ## Tests

@@ -20,7 +20,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 13 | A budget no-op whose fee is too low to be mined | Code | To build |
 | 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
 | 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
-| 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | To do |
+| 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
 
 ## 1. Key storage for the agent keys
@@ -389,9 +389,20 @@ slow venue holds up the rest.
 Before launch:
 
 - [ ] **Each copy's delay measured:** when the leader traded, when we saw it, signed, sent and filled; the median and
-      slowest for the owner, the typical delay on each copy page.
+      slowest for the owner, the typical delay on each copy page. Started: the Health tab shows, over 7 days, the median
+      and 90th percentile from the leader's trade to RektBull seeing it (by how it was seen) and to the automatic copy
+      being placed, for Polymarket (PR #197) and Hyperliquid (PR #196). Still to do: the signed, sent and
+      filled steps, and the typical delay on each copy page.
 - [ ] **A loop per venue**, so a slow venue delays only itself.
-- [ ] **Hyperliquid copies read every 5 seconds**, within its request limits, only for traders someone follows.
+- [x] **Hyperliquid copies read every 5 seconds**, within its request limits, only for traders someone follows.
+      Replaced by the live trades feed (PR #196): Hyperliquid's public per-market trades WebSocket names
+      both sides of each trade, so a followed trader is read the moment they trade, and copies go out about a second
+      or two after; the 15-second read stays as a 30-second backstop.
+- [x] **Polymarket copies from a live feed** (PR #197): the exchanges' `OrderFilled` logs on Polygon, filtered to the
+      followed wallets, start a read the moment the fill's block is in, and the copy goes out once the Data API has the
+      trade, about 1 to 3 seconds after it; the 15-second read stays as a 30-second backstop. Needs
+      `POLYMARKET_COPY_STREAM_WS` (Chainstack's Polygon WebSocket URL, owner). The same PR fixed reads the Data API's
+      CDN could serve up to 5 minutes stale.
 - [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream (owner).
 
 After launch:

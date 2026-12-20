@@ -49,7 +49,16 @@ const reason = err => {
   return said ? `${String(said).slice(0, 200)} (HTTP ${err.response.status})` : err.response ? `HTTP ${err.response.status}` : err.message;
 };
 
-async function read(source, base, path, params) {
+/**
+ * The Data API sits behind a CDN that keeps each URL's answer for up to 5 minutes (cache-control: max-age=300), whatever
+ * the request's own Cache-Control says: asked the same URL again, it answers from that copy, a trader's newest trades
+ * missing. A read that must be fresh (`fresh`) carries a parameter of its own, so the CDN can't answer from a copy.
+ */
+let freshSeq = 0;
+const unique = () => `${Date.now().toString(36)}${(freshSeq = (freshSeq + 1) % 1e6).toString(36)}${crypto.randomBytes(3).toString('hex')}`;
+
+async function read(source, base, path, params, { fresh = false } = {}) {
+  if (fresh) params = { ...params, _: unique() };
   try {
     return await track(`polymarket-${source}`, async () => (await http.get(base + path, { params, timeout: 10000 })).data);
   } catch (err) {
@@ -105,7 +114,7 @@ async function positions(wallet, { pages = 5, fresh = false } = {}) {
   const load = async () => {
     const out = []; let cursor = null;
     for (let i = 0; i < pages; i++) {
-      const page = await read('data', DATA, '/v2/positions', { user: w, ...(cursor ? { cursor } : {}) });
+      const page = await read('data', DATA, '/v2/positions', { user: w, ...(cursor ? { cursor } : {}) }, { fresh });
       out.push(...(page?.data || []));
       cursor = page?.pagination?.next_cursor || null;
       if (!cursor) return { positions: out, complete: true };
@@ -134,14 +143,14 @@ async function positionsByStatus(wallet, { status = 'OPEN', start = 0, pages = 4
 
 /**
  * A wallet's trades from `start` (unix seconds, inclusive), newest first, maker fills included (taker_only=false: a
- * trader's resting orders count too). Fresh, never cached: copy trading reads it. Follows the cursor, re-sending the
+ * trader's resting orders count too). Fresh, never cached (here or by the CDN): copy trading reads it. Follows the cursor, re-sending the
  * same filters (the docs' rule for feeds), up to `pages`.
  */
 async function trades(user, { start, pages = 3, limit = 500 } = {}) {
   const params = { user: String(user).toLowerCase(), taker_only: false, start: Math.max(1, Math.floor(Number(start) || 1)), limit };
   const out = []; let cursor = null;
   for (let i = 0; i < pages; i++) {
-    const page = await read('data', DATA, '/v2/trades', { ...params, ...(cursor ? { cursor } : {}) });
+    const page = await read('data', DATA, '/v2/trades', { ...params, ...(cursor ? { cursor } : {}) }, { fresh: true });
     out.push(...(page?.data || []));
     cursor = page?.pagination?.next_cursor || null;
     if (!cursor) return { trades: out, complete: true };
