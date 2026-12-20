@@ -149,10 +149,29 @@ browser test (`test/browser/gmxPage.js`) check the same orders against stand-ins
 The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALLET_TRACKER.md, "GMX traders"), and
 "Traders you follow" follows any of them, or any address:
 
-- **Reading.** The worker reads each followed trader's positions from GMX's Reader every `GMX_COPY_POLL_MS` (15 s),
-  25 traders to one Multicall3 call. A position (market, collateral, side) that wasn't there at the last read is an
-  open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
-  between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
+- **Reading.** The worker reads each followed trader's positions from GMX's Reader, 25 traders to one Multicall3 call
+  with Arbitrum's block number (ArbSys): the moment GMX logs one of their positions changing (the live feed, below), and
+  every `GMX_COPY_POLL_MS` (15 s), or every `GMX_COPY_BACKSTOP_MS` (60 s) while the feed is live. A position (market,
+  collateral, side) that wasn't there at the last read is an open; one that's gone is a close. The first read is the
+  starting point; adds, partial closes, and a close and reopen between two reads aren't signals. **A read that fails is
+  never taken as a close**: the trader is left unread. **A read from an older block than the last is never compared**
+  (two reads can reach nodes a block apart): it would show a closed position as an open, or the reverse.
+- **The live feed** (`src/gmx/copyStream.js`, built 20 December 2026). GMX's EventEmitter
+  (`0xc8ee91a54287db53897056e12d9819156d3822fb`, whose `roleStore()` is GMX's RoleStore) logs every position change as
+  an `EventLog1` whose topics are the event's name (`PositionIncrease`, `PositionDecrease`) and the trader's account.
+  Over `RPC_WS_ARBITRUM` (the provider's `wss://` URL, a secret; the Wallet Tracker's Arbitrum URL), the worker
+  subscribes to those two events for the followed accounts only, 100 to a filter. A log only starts a read, at the
+  log's block or later (read again every 0.4 s for up to 8 s while the node is behind; then the poll reads it): what's
+  alerted is what GMX's Reader holds, never anything from the log, so a log can't make up a trade. Opens are alerted
+  a few seconds after GMX executes them, instead of 0 to 15 seconds (plus up to 5 for the worker's pass): on a free
+  public Arbitrum node (20 December 2026) logs arrived 3 to 5 seconds after their block's time and a read took 0.1 to
+  0.35 s; the provider's node should be quicker, and the Health tab measures it. Reads are batched (traders due within
+  0.3 s are one read), one at a time, at most `GMX_COPY_STREAM_READS_PER_MINUTE` (120); past
+  `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
+  Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
+  URL. The Health tab shows its state and, over 7 days, how soon the followed traders' opens were seen (median and 90th
+  percentile, by feed and by poll; GMX times an open in whole seconds). Order events (`OrderCreated`, before GMX's keeper
+  runs the order) aren't followed: an order can still be cancelled or fail, and its trader is in another topic.
 - **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
   from before the user followed isn't sent, listed as copyable or copied. A change read while GMX's markets can't be
   read isn't recorded (it would look like an untraded market): it's recorded on the next read. A signal recorded but not yet alerted (the worker stopped between the two)

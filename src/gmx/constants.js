@@ -21,6 +21,7 @@ const ADDRESSES = Object.freeze({
   roleStore: '0x3c3d99fd298f679dbc2cecd132b4ec4d0f5e6e72',
   orderVault: '0x31ef83a530fde1b38ee9a18093a333d8bbbc40d5',
   reader: '0xada708aff0f1d784d28cd8ff4d6d977ff9599e5d',
+  eventEmitter: '0xc8ee91a54287db53897056e12d9819156d3822fb', // logs every order and position event (its roleStore() is GMX's RoleStore above)
   referralStorage: '0xe6fab3f0c7199b0d34d7fbe83394fc0e0d06e99d', // GMX's referral codes (the OrderHandler's referralStorage())
   weth: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', // GMX's wrapped native token (execution fees)
   usdc: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', // native USDC: the only collateral RektBull's page uses

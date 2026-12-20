@@ -98,7 +98,9 @@ read from GMX's Reader onchain, through `providers/rpc` on Arbitrum.
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
 | Traders read in all | 100 (`GMX_COPY_MAX_LEADERS`): one Multicall3 `eth_call` per 25, so 4 calls every 15 seconds, about 23,000 a day | A new trader can't be followed once 100 are read; traders others already follow still can | Raise it: each 25 more is one more call a read |
-| How often a trader is read | Every 15 seconds (`GMX_COPY_POLL_MS`) | An open or close is shown and alerted 15 to 30 seconds after it | Lower it: the calls grow with it |
+| How often a trader is read | The moment GMX logs one of their positions changing, over `RPC_WS_ARBITRUM` (the live feed, docs/GMX.md); every 15 seconds (`GMX_COPY_POLL_MS`) without it, every 60 (`GMX_COPY_BACKSTOP_MS`) with it | Without the feed, an open or close is shown and alerted 0 to 15 seconds after it (plus up to 5 for the worker's pass) | Set `RPC_WS_ARBITRUM` |
+| The live feed's pushed logs a day | 50,000 (`GMX_COPY_STREAM_DAILY_LOGS`): at most about 1.5 million of Chainstack's 20 million requests a month (200 followed traders at 20 orders a day push about 12,000 a day: two events each, open and close) | Past it, the feed closes until the next UTC day and every trader is read on the poll | Raise it, within the plan |
+| The live feed's reads | At most 120 a minute (`GMX_COPY_STREAM_READS_PER_MINUTE`), each one call per 25 traders | Past it, a read waits for the minute's allowance | Raise it |
 | Traders per account | 10 (`MAX_FOLLOWS` in `gmx/copy.js`, a code change) | | |
 | Open positions read for the board | 20 pages of 1,000 (`RULES.max_pages` in `gmx/rankings.js`) | Over that, the board says it couldn't be read (about 2,000 were open on 7 December 2026) | A code change |
 
