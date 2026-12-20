@@ -407,6 +407,10 @@ Before launch:
       trade, about 1 to 3 seconds after it; the 15-second read stays as a 30-second backstop. Needs
       `POLYMARKET_COPY_STREAM_WS` (Chainstack's Polygon WebSocket URL, owner). The same PR fixed reads the Data API's
       CDN could serve up to 5 minutes stale.
+- [x] **Polymarket copies from the onchain fill** (20 December 2026): the `OrderFilled` log itself says the side, the
+      outcome's token and the amounts, so the trade is recorded and copied at once, its market named through Gamma,
+      without waiting the 1 to 3 seconds for the Data API, which then checks each fill (`confirmed_at`; a fill it
+      never shows is named on the Health tab). `POLYMARKET_COPY_FROM_FILLS` = `false` goes back to waiting for it.
 - [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream, and on Polygon for Polymarket's
       copy feed (owner; item 4).
 

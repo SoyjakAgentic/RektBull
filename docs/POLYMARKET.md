@@ -268,20 +268,38 @@ carries a query of its own (`_`) and always reaches Polymarket.
 fills, with the order's owner (`maker`: the trader's Polymarket wallet, whether their order rested or crossed) indexed.
 The trade service subscribes to those logs on Polygon over `POLYMARKET_COPY_STREAM_WS` (`eth_subscribe`, through
 `providers/evmStream.js`), filtered to the exchanges RektBull's orders are signed for (`polymarket/contracts.js`) and
-the followed traders' wallets, 100 to a filter: only their fills are pushed. A log only starts a read
-(`copy.readNow`): the trader's trades are read at once, and again each second until the Data API has the
-transaction (it indexes a trade about 1 to 3 seconds after its block), for up to 20 seconds; what's copied is what the
-Data API says, recorded and deduplicated as on the poll, with `via` = `stream`. A log from a block that's undone is
+the followed traders' wallets, 100 to a filter: only their fills are pushed. A log from a block that's undone is
 ignored. Measured on 19 December 2026: a fill's log arrived 0.1 to 0.7 seconds after its block, 0.4 to 0.8 seconds
 before Polymarket's own real-time site feed showed the same trade.
+- **Copied from the fill** (`copy.readNow`, `fromFills`). The log's data says what filled: the order's `side` (0 a buy:
+  it gave `makerAmountFilled` pUSD for `takerAmountFilled` shares; 1 a sale: shares for pUSD; both 6 decimals) and
+  the outcome's `tokenId`. Every order a match fills logs its own OrderFilled, its owner as `maker` (the taker's order
+  too, with the exchange as its `taker`), so a trader's fills in one transaction, outcome and side, added up, are the
+  trade the Data API records: on 20 December 2026, live fills on Polygon gave the same side, token, shares and price
+  as the Data API for each trader checked, the fee logged apart (`fee`, not taken from the amounts). That trade is
+  recorded at once with `via` = `fill` (deduplicated with the Data API's on the same key: transaction, outcome, side),
+  its market named by its token through Gamma (`markets?clob_token_ids=`, cached an hour; only a market whose own
+  token list holds it), and copied as any signal is. Not before the trader's first read (it sets where copying
+  starts), and not a trade whose market Gamma can't name or whose log can't be read: the Data API's read records those.
+  A fill's time is the block's when the node gives it in the log (`blockTimestamp`), else when the log arrived.
+- **The Data API checks each fill.** The trader is then read from the Data API as before, a second after the fill and
+  again each second until it shows every one of those transactions, for up to 20 seconds (the poll after that). When it
+  shows a trade recorded from its fill, that's the fill's check: `confirmed_at` is set and the Data API's block time
+  kept; a gap between the two (shares off by over 1%, or price by over half a cent) is logged, and a transaction the Data
+  API shows as another outcome or side than its fills did is recorded but never copied a second time (logged too). The copy has already
+  been made from the fill: like every onchain copy, it trusts the provider's node to report the exchanges' logs as
+  they are. A fill the Data API hasn't shown 10 minutes on is counted in the copy delays (`unconfirmed`) and named on
+  the admin panel's Health tab. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
+  copied then. `POLYMARKET_COPY_FROM_FILLS` = `false` copies only what the Data API shows (the log just starts the
+  read).
 - **Why logs, not Polymarket's feed.** Polymarket's real-time feed (RTDS, `ws-live-data.polymarket.com`) also pushes
   every trade with the trader's wallet, free, but its trades topic isn't in Polymarket's documentation, and RTDS is
   being moved to PolyBolt, which carries only prices (its comments stream is retired with no replacement). The logs are
   the exchange's own record, and as fast.
 - **The provider sees which wallets are followed** (as it does the Wallet Tracker's); Polymarket isn't told.
-- **Spacing.** One read of a trader at a time (a Postgres lock per trader, shared with the poll), one trader at most
-  every `POLYMARKET_COPY_STREAM_GAP_MS` (a burst of fills is one read), `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in
-  all, four at once.
+- **Spacing.** One read of a trader at a time (a Postgres lock per trader, shared with the poll), a burst of fills one
+  read (300 ms after the first), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
+  its fills, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in all, four at once.
 - **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
   checks every 4 minutes), a trader it has covered since their last read is read every `POLYMARKET_COPY_BACKSTOP_MS`
   (30 seconds) instead of every 15. Once it drops, goes quiet for 5½ minutes (it's opened again) or reaches

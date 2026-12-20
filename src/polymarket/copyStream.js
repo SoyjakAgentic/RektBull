@@ -2,18 +2,25 @@
  * Copy trading's live feed (docs/POLYMARKET.md, "Copy trading"): Polymarket's exchange contracts on Polygon log an
  * OrderFilled for every order a trade fills, with the order's owner (its `maker`: the trader's Polymarket wallet,
  * whether their order rested or crossed) as an indexed topic. The logs naming a followed trader are pushed here over a
- * WebSocket the moment their block is in, so that trader is read at once (copy.readNow: again each second until
- * Polymarket's Data API has the trade, usually 1 to 3 seconds) and the copy sent then, rather than at the next poll.
+ * WebSocket the moment their block is in. The log itself says what filled (the order's side, the outcome's token, the
+ * pUSD and shares it moved), so the trade is recorded and copied from it at once (copy.readNow, fromFills), the market
+ * named by its token (Gamma), without waiting the 1 to 3 seconds Polymarket's Data API takes to show it; the Data API is
+ * then read as before, as the check of each fill (copy.watch), and for anything a fill couldn't name.
  *
  * - One connection to POLYMARKET_COPY_STREAM_WS (the provider's wss:// URL for Polygon, its key in it: a secret), through
  *   providers/evmStream.js. The filters name the exchanges RektBull's orders are signed for (polymarket/contracts.js),
  *   OrderFilled, and the followed traders' wallets, 100 to a filter: only their fills are pushed (each one a billed
  *   request). The provider sees which wallets are followed, as it does for the Wallet Tracker's; Polymarket isn't told.
  * - Past POLYMARKET_COPY_STREAM_DAILY_LOGS pushed logs in a UTC day (one very busy trader), it closes until the next.
- * - A log only starts a read: what's copied is what the Data API says, as on the poll (the same signals, deduplicated
- *   the same way). A log from a block that's undone (`removed`) is ignored.
- * - The reads are spaced: one trader at most every POLYMARKET_COPY_STREAM_GAP_MS (a trader's fills in one burst are one
- *   read, DEBOUNCE_MS after the first), POLYMARKET_COPY_STREAM_READS_PER_MINUTE in all, PARALLEL at once.
+ * - A fill is the trader's own order's: OrderFilled's maker is the order's owner, and every order a match fills logs its
+ *   own (the taker's too, its taker the exchange), so their fills in a transaction, added up, are the trade the Data API
+ *   records (checked against it, 20 December 2026). The logs come only from the exchanges' own addresses, as the
+ *   provider's node reports them: like every onchain copy, a copy trusts that node. A log from a block that's undone
+ *   (`removed`) is ignored; one that can't be read, or whose market Gamma can't name, leaves that trade to the Data API.
+ *   With POLYMARKET_COPY_FROM_FILLS 'false', only what the Data API shows is copied (the log starts the read).
+ * - The reads are spaced: a trader's fills in one burst are one read, DEBOUNCE_MS after the first; one trader at most
+ *   every POLYMARKET_COPY_STREAM_GAP_MS unless the read copies from its fills; POLYMARKET_COPY_STREAM_READS_PER_MINUTE in
+ *   all, PARALLEL at once.
  * - The poll stays as the backstop (copy.tick): while the feed is live, a trader it has covered since their last read is
  *   read every POLYMARKET_COPY_BACKSTOP_MS instead of every POLYMARKET_COPY_POLL_MS. Live: connected, every filter
  *   subscribed, and the connection answering (evmStream asks the node every 4 minutes); it stops counting the moment it
@@ -31,6 +38,9 @@ const evmStream = require('../providers/evmStream');
 const { C } = require('./contracts');
 
 const ORDER_FILLED = ethers.id('OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)');
+// OrderFilled's data, after its three indexed topics (orderHash, maker, taker).
+const FILL_DATA = ['uint8', 'uint256', 'uint256', 'uint256', 'uint256', 'bytes32', 'bytes32']; // side, tokenId, makerAmountFilled, takerAmountFilled, fee, builder, metadata
+const CODER = ethers.AbiCoder.defaultAbiCoder();
 const EXCHANGES = [C.exchangeCtf, C.exchangeNegRisk, C.exchangeV2].map(a => a.toLowerCase());
 const LOCK_ID = 727051; // one streamer at a time, held while streaming (each lock's number is its own: test/advisoryLocks.test.js)
 const PER_FILTER = 100;
@@ -51,7 +61,7 @@ const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 const blank = () => ({
   timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), lastRead: new Map(),
   due: new Map(), reads: [], active: 0, pending: new Set(), day: { date: today(), logs: 0 }, overBudget: false,
-  status: { last_error: null }, counts: { logs: 0, removed: 0, triggers: 0, reads: 0, waited: 0 }, plans: Promise.resolve(),
+  status: { last_error: null }, counts: { logs: 0, removed: 0, unread: 0, triggers: 0, reads: 0, waited: 0 }, plans: Promise.resolve(),
 });
 let st = blank();
 
@@ -114,17 +124,35 @@ function onLog(log) {
   if (!Array.isArray(t) || String(t[0]).toLowerCase() !== ORDER_FILLED || typeof t[2] !== 'string' || !log.transactionHash) return;
   if (!EXCHANGES.includes(String(log.address || '').toLowerCase())) return;
   const leader = `0x${t[2].slice(-40)}`.toLowerCase();
-  if (st.leaders.has(leader)) due(leader, String(log.transactionHash).toLowerCase());
+  if (!st.leaders.has(leader)) return;
+  const tx = String(log.transactionHash).toLowerCase();
+  due(leader, tx, fillOf(log, tx));
 }
 
-/** A followed trader's order filled: one read of them, after a short wait for the rest of their fills, and spaced. */
-function due(leader, tx) {
+/** What a log says filled (null: it can't be read; the Data API then has the say). */
+function fillOf(log, tx) {
+  try {
+    const [side, token, making, taking] = CODER.decode(FILL_DATA, log.data);
+    const at = log.blockTimestamp ? Number(BigInt(log.blockTimestamp)) : null; // some nodes add the block's time to its logs
+    return {
+      key: `${tx}:${String(log.logIndex ?? log.data)}`, tx, side: Number(side), token: token.toString(), making: making.toString(), taking: taking.toString(),
+      at: at > 1e9 ? at : Math.floor(Date.now() / 1000),
+    };
+  } catch { st.counts.unread++; return null; }
+}
+
+/**
+ * A followed trader's order filled: one read of them, after a short wait for the rest of their fills (a transaction's
+ * logs arrive together), and spaced.
+ */
+function due(leader, tx, fill = null) {
   st.counts.triggers++;
   const d = st.due.get(leader);
-  if (d) { d.txs.add(tx); return; }
-  const x = { txs: new Set([tx]), timer: null };
+  if (d) { d.txs.add(tx); if (fill) d.fills.set(fill.key, fill); return; }
+  const x = { txs: new Set([tx]), fills: new Map(fill ? [[fill.key, fill]] : []), timer: null };
   st.due.set(leader, x);
-  const gap = (st.lastRead.get(leader) || 0) + env.polymarketCopyStreamGapMs - Date.now();
+  // Copied from the fill: only the short wait. Else spaced from the trader's last read (each one reads the Data API).
+  const gap = fill && env.polymarketCopyFromFills ? 0 : (st.lastRead.get(leader) || 0) + env.polymarketCopyStreamGapMs - Date.now();
   x.timer = setTimeout(() => fire(leader), Math.max(DEBOUNCE_MS, gap));
   x.timer.unref?.();
 }
@@ -150,7 +178,7 @@ function fire(leader) {
   st.lastRead.set(leader, Date.now());
   st.active++; st.counts.reads++;
   // The copies are sent as the read records them (copy.js: copyBuy and copySell send at once).
-  track(Promise.resolve().then(() => (st.leading ? require('./copy').readNow(leader, [...x.txs]) : 0))
+  track(Promise.resolve().then(() => (st.leading ? require('./copy').readNow(leader, [...x.txs], { fills: [...x.fills.values()] }) : 0))
     .catch(err => logger.warn('polymarket copy stream: a read failed (the poll reads them)', { leader, error: err.message }))
     .finally(() => { st.active--; }));
 }
@@ -261,7 +289,8 @@ async function health(now = Date.now()) {
     return { name, state: 'off', note: env.polymarketCopyStream ? `POLYMARKET_COPY_STREAM_WS isn't set (the provider's wss:// URL for Polygon, in the environment's secret settings): ${poll}.` : `POLYMARKET_COPY_STREAM is 'false': ${poll}.` };
   }
   const delays = await require('./copy').delays().catch(() => null);
-  const placed = delays?.placed?.orders ? ` Over 7 days, ${delays.placed.orders} automatic copy order(s) were placed a median ${delays.placed.p50_s} s (90% within ${delays.placed.p90_s} s) after the trader's trade.` : '';
+  const placed = (delays?.placed?.orders ? ` Over 7 days, ${delays.placed.orders} automatic copy order(s) were placed a median ${delays.placed.p50_s} s (90% within ${delays.placed.p90_s} s) after the trader's trade.` : '')
+    + (delays?.unconfirmed ? ` ${delays.unconfirmed} trade(s) copied from their fill in 7 days were never shown by the Data API: worth a look (polymarket_copy_signals, via 'fill', confirmed_at empty).` : '');
   const x = await cache.get(STATE_KEY).catch(() => null);
   if (!x || now - Date.parse(x.written_at) > 120_000 || !x.on) {
     return { name, state: x?.on === false ? 'off' : 'not running', delays, note: `No fresh state from the trade service (copy trading may be off): ${poll}.${placed}` };
@@ -277,6 +306,6 @@ async function health(now = Date.now()) {
 }
 
 module.exports = {
-  ORDER_FILLED, EXCHANGES, LOCK_ID, start, halt, plan, health, coveredSince, live, filters, configured,
+  ORDER_FILLED, FILL_DATA, EXCHANGES, LOCK_ID, start, halt, plan, health, coveredSince, live, filters, configured,
   _state: () => st, _reset: () => { halt(); st = blank(); }, _drain: () => Promise.all([...st.pending]), _onLog: onLog,
 };
