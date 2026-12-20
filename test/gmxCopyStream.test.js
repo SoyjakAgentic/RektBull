@@ -1,0 +1,283 @@
+/**
+ * Following GMX traders, live (gmx/copyStream.js), against a stand-in Arbitrum log connection: the filters it asks for,
+ * which logs start a read, how reads are batched and capped, when the feed counts as live, the day's limit on logs, and
+ * (with TEST_DATABASE_URL) the read itself (gmx/copy.readNow: at the log's block or later, never an older state than the
+ * last read) and the planning pass: who leads, and no connection while nobody is followed.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+
+const DB = process.env.TEST_DATABASE_URL;
+const RECEIVER = '0x' + 'b1'.repeat(20);
+Object.assign(process.env, {
+  DATABASE_URL: DB || '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, RPC_WS_ARBITRUM: 'wss://arbitrum.example/stand-in-key', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '',
+});
+for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
+const env = require('../src/config/env');
+const evmStream = require('../src/providers/evmStream');
+const copy = require('../src/gmx/copy');
+const stream = require('../src/gmx/copyStream');
+const realReadNow = copy.readNow;
+const C = require('../src/gmx/constants');
+
+const tick = () => new Promise(r => setImmediate(r));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const L1 = '0x' + '11'.repeat(20);
+const L2 = '0x' + '22'.repeat(20);
+const OTHER = '0x' + '99'.repeat(20);
+const pad = a => ethers.zeroPadValue(a, 32);
+const INCREASE = ethers.id('PositionIncrease');
+const DECREASE = ethers.id('PositionDecrease');
+const event = (account, over = {}) => ({
+  address: C.ADDRESSES.eventEmitter, topics: [stream.EVENT_LOG1, INCREASE, pad(account)], data: '0x',
+  transactionHash: '0x' + 'cd'.repeat(32), blockNumber: '0x3e9', removed: false, ...over,
+});
+
+/** A stand-in connection: what was synced and whether it's closed; status set by the test. */
+function fakeConn(url) {
+  const c = { url, syncs: [], closed: false, s: { connected: true, since: new Date().toISOString(), last_message_at: Date.now(), subscriptions: 0, reconnects: 0 } };
+  c.sync = async f => { c.syncs.push(f); c.s.subscriptions = Object.keys(f).length; };
+  c.close = () => { c.closed = true; c.s.connected = false; };
+  c.status = () => ({ ...c.s });
+  return c;
+}
+
+/** Stand-ins for the connection and the read; what they were asked. */
+function stubs(t, { hold = false } = {}) {
+  const reads = [];
+  const conns = [];
+  const saved = { connect: evmStream.connect, readNow: copy.readNow, whyOff: copy.whyOff, cap: env.gmxCopyStreamReadsPerMinute, day: env.gmxCopyStreamDailyLogs };
+  evmStream.connect = (chain, url, opts) => { const c = fakeConn(url); c.chain = chain; c.opts = opts; conns.push(c); return c; };
+  let release = () => {};
+  const held = new Promise(r => { release = r; });
+  copy.readNow = async due => { reads.push(Object.fromEntries(due)); if (hold) await held; return []; };
+  copy.whyOff = () => null;
+  t.after(() => {
+    release();
+    Object.assign(evmStream, { connect: saved.connect });
+    Object.assign(copy, { readNow: saved.readNow, whyOff: saved.whyOff });
+    Object.assign(env, { gmxCopyStreamReadsPerMinute: saved.cap, gmxCopyStreamDailyLogs: saved.day });
+    stream._reset();
+  });
+  return { reads, conns, release };
+}
+
+/** A leading instance following `leaders`, with its connection made and subscribed (as a plan would). */
+function leading(leaders) {
+  stream._reset();
+  const st = stream._state();
+  Object.assign(st, { leading: true, leaders: new Set(leaders) });
+  st.conn = evmStream.connect('arbitrum', env.gmxCopyStreamWs, {});
+  const f = stream.filters();
+  st.expected = Object.keys(f).length;
+  st.conn.sync(f);
+  return st;
+}
+
+test('the filters: EventLog1 from GMX\'s EventEmitter, a position event, the followed traders\' accounts, 100 to a filter', () => {
+  assert.equal(stream.EVENT_LOG1, '0x137a44067c8961cd7e1d876f4754a5a3a75989b4552f1843fc69c3b372def160', 'the topic GMX\'s EventEmitter logs (seen onchain, 20 December 2026)');
+  assert.equal(stream.EMITTER, '0xc8ee91a54287db53897056e12d9819156d3822fb');
+  assert.deepEqual(stream.EVENTS, [INCREASE, DECREASE]);
+  const many = Array.from({ length: 205 }, (_, i) => '0x' + i.toString(16).padStart(40, '0'));
+  const f = stream.filters(many);
+  assert.deepEqual(Object.keys(f), ['positions:0', 'positions:1', 'positions:2']);
+  assert.equal(f['positions:0'].topics[2].length, 100);
+  assert.equal(f['positions:2'].topics[2].length, 5);
+  assert.deepEqual(f['positions:0'].topics.slice(0, 2), [stream.EVENT_LOG1, [INCREASE, DECREASE]]);
+  assert.equal(f['positions:0'].topics[2][0], pad(many[0]).toLowerCase());
+  assert.equal(f['positions:0'].address, C.ADDRESSES.eventEmitter);
+});
+
+test('the live feed: which logs start a read, one read for a burst, the newest block kept, and when it counts as live', async t => {
+  const { reads, conns } = stubs(t);
+  const st = leading([L1, L2]);
+  assert.equal(conns[0].url, 'wss://arbitrum.example/stand-in-key');
+  assert.equal(conns[0].chain, 'arbitrum');
+  assert.equal(stream.live(), true);
+
+  // Not a followed trader's position: another account, another event, another contract, no block, or a block undone.
+  stream._onLog(event(OTHER));
+  stream._onLog({ ...event(L1), topics: [stream.EVENT_LOG1, ethers.id('OrderCreated'), pad(L1)] });
+  stream._onLog({ ...event(L1), topics: [ethers.id('Transfer(address,address,uint256)'), INCREASE, pad(L1)] });
+  stream._onLog(event(L1, { address: OTHER }));
+  stream._onLog(event(L1, { blockNumber: null }));
+  stream._onLog(event(L1, { removed: true }));
+  await sleep(400); await stream._drain();
+  assert.deepEqual(reads, []);
+  assert.equal(st.counts.removed, 1);
+
+  // Both traders' events in one burst, in any letter case: one read of both, each at the newest block logged for them.
+  const up = e => ({ ...e, address: e.address.toUpperCase().replace('0X', '0x'), topics: e.topics.map(x => x.toUpperCase().replace('0X', '0x')) });
+  stream._onLog(event(L1, { blockNumber: '0x3e9' }));
+  stream._onLog(up(event(L1, { topics: [stream.EVENT_LOG1, DECREASE, pad(L1)], blockNumber: '0x3eb' })));
+  stream._onLog(event(L2, { blockNumber: '0x3ea' }));
+  await sleep(400); await stream._drain();
+  assert.deepEqual(reads, [{ [L1]: 1003, [L2]: 1002 }]);
+  assert.equal(st.counts.logs, 9, 'every pushed log counted (each is billed)');
+
+  // Quiet past 5½ minutes (no answer to the node checks), or not every filter subscribed: not live.
+  conns[0].s.last_message_at = Date.now() - 6 * 60_000;
+  assert.equal(stream.live(), false);
+  conns[0].s.last_message_at = Date.now();
+  conns[0].s.subscriptions = 0;
+  assert.equal(stream.live(), false);
+  conns[0].s.subscriptions = 1;
+  assert.equal(stream.live(), true);
+  // The connection drops: no longer live, and the poll's pace until it's back.
+  st.liveSince = Date.now() - 1000;
+  conns[0].s.connected = false;
+  conns[0].opts.onStatus?.({ connected: false, last_error: 'gone' });
+  assert.equal(stream.live(), false);
+  assert.equal(await stream.coveredSince(), null);
+});
+
+test('the reads: one at a time (what comes due meanwhile is read next), and a cap a minute', async t => {
+  const { reads, release } = stubs(t, { hold: true });
+  env.gmxCopyStreamReadsPerMinute = 2;
+  const st = leading([L1, L2]);
+  stream._onLog(event(L1));
+  await sleep(400);
+  assert.equal(reads.length, 1);
+  assert.equal(st.reading, true);
+  // While that read runs, another trader's event waits for it, then is read: never dropped.
+  stream._onLog(event(L2));
+  await sleep(400);
+  assert.equal(reads.length, 1, 'not yet');
+  release();
+  await sleep(400);
+  assert.deepEqual(reads[1], { [L2]: 1001 });
+  // The minute's allowance (2) used: the next waits for it.
+  stream._onLog(event(L1));
+  await sleep(400);
+  assert.equal(reads.length, 2);
+  assert.ok(st.counts.waited >= 1);
+  assert.ok(st.due.has(L1), 'still due');
+});
+
+test('past the day\'s limit on logs, the feed closes and the poll reads everyone', async t => {
+  const { conns } = stubs(t);
+  env.gmxCopyStreamDailyLogs = 3;
+  const st = leading([L1]);
+  stream._onLog(event(OTHER)); stream._onLog(event(OTHER));
+  assert.equal(st.overBudget, false);
+  stream._onLog(event(OTHER));
+  assert.equal(st.overBudget, true);
+  assert.equal(conns[0].closed, true);
+  assert.equal(st.conn, null);
+  assert.equal(stream.live(), false);
+  assert.match(st.status.last_error, /GMX_COPY_STREAM_DAILY_LOGS/);
+});
+
+test('switched off: no URL, or GMX_COPY_STREAM=false', async t => {
+  stubs(t);
+  const saved = { ws: env.gmxCopyStreamWs, on: env.gmxCopyStream };
+  t.after(() => Object.assign(env, { gmxCopyStreamWs: saved.ws, gmxCopyStream: saved.on }));
+  env.gmxCopyStreamWs = '';
+  assert.deepEqual(await stream.plan(), { off: true });
+  assert.match((await stream.health()).note, /RPC_WS_ARBITRUM isn't set/);
+  env.gmxCopyStreamWs = 'ws://arbitrum.example/key'; // not TLS, and not this machine: never used
+  assert.equal(stream.configured(), false);
+  env.gmxCopyStreamWs = saved.ws;
+  env.gmxCopyStream = false;
+  assert.equal(stream.configured(), false);
+  assert.match((await stream.health()).note, /GMX_COPY_STREAM is 'false'/);
+});
+
+test('the read and the planning pass: at the log\'s block or later, never older than the last read; leading; no connection while nobody is followed', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const U = ethers.Wallet.createRandom().address.toLowerCase();
+  const { chainState, position, BTC_MARKET, e30 } = require('./helpers/gmxChain').install({ U, RECEIVER });
+  const { conns } = stubs(t);
+  copy.readNow = realReadNow; // the real read from here on
+  const fresh = copy;
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  t.after(() => db.getPool().end());
+  stream._reset();
+  const signals = async () => (await db.query('SELECT * FROM gmx_copy_signals ORDER BY id')).rows;
+
+  assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
+  assert.equal(conns.length, 0, 'nobody followed: no connection');
+  assert.equal(stream._state().leading, true);
+
+  const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING *', [U]);
+  await fresh.follow(acct, { leader: L1 });
+  assert.deepEqual(await stream.plan(), { traders: 1, filters: 1, live: true });
+  assert.equal(conns.length, 1);
+  assert.deepEqual(conns[0].syncs.at(-1)['positions:0'].topics[2], [pad(L1)]);
+
+  // The first read (the poll's) is the starting point, at block 1000.
+  chainState.accounts[L1] = [];
+  chainState.block = 1000;
+  await fresh.tick();
+  assert.equal((await db.query('SELECT read_block FROM gmx_copy_leaders')).rows[0].read_block, '1000');
+
+  // The trader opens a BTC short, logged in block 1002. The node answers from block 1001 first (a block behind the one
+  // that pushed the log): read again until it's at 1002, then recorded as seen by the feed.
+  const at = BigInt(Math.floor(Date.now() / 1000));
+  chainState.accounts[L1] = [position({ account: L1, market: BTC_MARKET, isLong: false, sizeUsd: 10000n * e30, tokens: 16666667n, collateral: 1000n * 10n ** 6n, at })];
+  const answers = [1001, 1002];
+  chainState.blocks = () => answers.shift() ?? 1002;
+  chainState.reads.length = 0;
+  stream._onLog(event(L1, { blockNumber: '0x3ea' }));
+  await sleep(1200); await stream._drain();
+  assert.equal(chainState.reads.length, 2, 'read twice: the first answer was a block behind the log');
+  const [open] = await signals();
+  assert.deepEqual([open.kind, open.symbol, open.via], ['open', 'BTC', 'feed']);
+  assert.equal((await db.query('SELECT read_block FROM gmx_copy_leaders')).rows[0].read_block, '1002');
+  const d = await fresh.delays();
+  assert.deepEqual(d.seen.map(x => [x.via, x.signals]), [['feed', 1]]);
+  assert.ok(d.seen[0].p50_s < 5);
+
+  // A poll that reaches a node behind (block 1001, before the open): never compared, so no "close" from an older state.
+  chainState.blocks = null;
+  chainState.block = 1001;
+  chainState.accounts[L1] = [];
+  await db.query('UPDATE gmx_copy_leaders SET checked_at = NULL');
+  await fresh.tick();
+  assert.equal((await signals()).length, 1, 'an older state is never compared');
+  assert.equal((await db.query('SELECT read_block FROM gmx_copy_leaders')).rows[0].read_block, '1002');
+  // At a newer block the close is real: recorded by the poll.
+  chainState.block = 1003;
+  await db.query('UPDATE gmx_copy_leaders SET checked_at = NULL');
+  await fresh.tick();
+  assert.deepEqual((await signals()).map(s => [s.kind, s.via]), [['open', 'feed'], ['close', 'poll']]);
+
+  // A node that never catches up with the log's block: given up after a few seconds, left to the poll.
+  chainState.block = 1003;
+  chainState.reads.length = 0;
+  const started = Date.now();
+  const none = await fresh.readNow(new Map([[L1, 2000]]));
+  assert.deepEqual(none, []);
+  assert.ok(chainState.reads.length > 2 && Date.now() - started < 10_000);
+
+  // While the feed is live, the poll reads a trader checked since then only every GMX_COPY_BACKSTOP_MS.
+  chainState.reads.length = 0;
+  await fresh.tick();
+  assert.equal(chainState.reads.length, 0, 'checked just now by the feed: not due at the backstop\'s pace');
+  // Its state is shared, for another instance's poll and the admin panel.
+  const h = await stream.health();
+  assert.equal(h.state, 'live');
+  assert.equal(h.traders, 1);
+  const st = stream._state();
+  st.leading = false; // as another instance sees it: from the shared cache
+  assert.equal(await stream.coveredSince(), st.liveSince);
+  st.leading = true;
+
+  // Another instance doesn't lead while this one does.
+  const other = await db.getPool().connect();
+  assert.equal((await other.query('SELECT pg_try_advisory_lock($1) AS ok', [stream.LOCK_ID])).rows[0].ok, false);
+  other.release();
+
+  // A quiet connection is opened again; everyone stops following: it's closed.
+  conns[0].s.last_message_at = Date.now() - 6 * 60_000;
+  await stream.plan();
+  assert.equal(conns[0].closed, true);
+  assert.equal(conns.length, 2);
+  await db.query(`UPDATE gmx_copy_follows SET status = 'stopped'`);
+  assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
+  assert.equal(conns[1].closed, true);
+  assert.equal(stream.live(), false);
+  await tick();
+});

@@ -274,6 +274,17 @@ const env = {
   // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
   gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
   gmxCopyMaxLeaders: Math.min(500, Math.max(1, int(process.env.GMX_COPY_MAX_LEADERS, 100))),
+  // The live feed (src/gmx/copyStream.js): GMX's EventEmitter on Arbitrum logs each position change with the trader's
+  // address, pushed over RPC_WS_ARBITRUM (the same secret URL as the Wallet Tracker's, docs/DEPLOY.md), so a followed
+  // trader is read the moment it happens. Off while that's unset or GMX_COPY_STREAM=false. While it's live, a trader is
+  // read on the poll only every GMX_COPY_BACKSTOP_MS; the feed's reads (one call per 25 traders) are at most
+  // GMX_COPY_STREAM_READS_PER_MINUTE; past GMX_COPY_STREAM_DAILY_LOGS pushed logs (each one a billed request) in a UTC
+  // day it closes until the next.
+  gmxCopyStream: process.env.GMX_COPY_STREAM !== 'false',
+  gmxCopyStreamWs: (process.env.RPC_WS_ARBITRUM || '').trim(),
+  gmxCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.GMX_COPY_BACKSTOP_MS, 60000))),
+  gmxCopyStreamDailyLogs: Math.min(1_000_000, Math.max(1000, int(process.env.GMX_COPY_STREAM_DAILY_LOGS, 50_000))),
+  gmxCopyStreamReadsPerMinute: Math.min(600, Math.max(10, int(process.env.GMX_COPY_STREAM_READS_PER_MINUTE, 120))),
   // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
   // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
   // own, and only while GMX records it as that address's; either unset, orders carry none.
