@@ -41,7 +41,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
   Transfers to them), every followed wallet with alerts on, kept equal to the
   list every 15 seconds. One worker instance streams (a database lock).
 - **A pushed Transfer names a transaction.** Its receipt (one request) gives
-  every Transfer in it, so a swap is never read from half its logs. The same
+  every Transfer in it, so a swap is never read from half its logs. A
+  transaction's pushed logs (a block's come at once) are gathered for 250 ms on
+  Base, Arbitrum and BNB Chain, whose blocks come 0.2 to 0.45 seconds apart
+  (measured 20 December 2026), and 750 ms elsewhere, then read together. The same
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
@@ -270,9 +273,21 @@ at once.
 ## Solana (built 23 November 2026, with the Yellowstone stream)
 
 `src/services/solanaTracker.js`.
-- **Only with the stream.** Followed Solana wallets ride the one Yellowstone
-  subscription ([LAUNCHES.md](LAUNCHES.md)) as filters of 200, ahead of Meme
-  Watch's insider wallets, which get the room left. There's no affordable way
+- **Two streams.** Followed Solana wallets have a Yellowstone subscription of
+  their own (`wallets`, filters of 200, up to 20), at "processed" commitment: a
+  trade is seen as soon as the provider's node has executed it, about half a
+  second before "confirmed". They also ride the shared subscription
+  ([LAUNCHES.md](LAUNCHES.md), at "confirmed", which pump.fun's events, the
+  rankings and the sniper need) as filters of 200, ahead of Meme Watch's
+  insider wallets, which get the room left: the backup. A trade both bring is
+  recorded, alerted and copied once (`wallet_trades`' unique key), from the
+  first. A block seen at "processed" is now and then dropped before it's
+  confirmed, and its trades never happen: an alert or copy made from one is
+  the user's own trade all the same, within their copy budget's limits.
+  Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if
+  the provider refuses the second, it's tried again each minute and the shared
+  one carries the wallets meanwhile. The leading worker runs both.
+- **Only with the stream.** There's no affordable way
   to poll Solana wallets, so while the stream isn't set up
   (`YELLOWSTONE_GRPC_URL`), following one is refused, saying why. Followed
   wallets beyond what the stream takes aren't followed, and the health view

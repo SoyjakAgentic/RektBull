@@ -98,6 +98,8 @@ test('wallet stream: filters per 100 wallets, the URLs, the settings', () => {
   assert.equal(f['out:0'].topics[1].length, 100);
   assert.deepEqual(f['in:1'].topics.slice(0, 2), [TRANSFER, null]);
   assert.equal(f['in:1'].topics[2].length, 50);
+  // A transaction's pushed logs are gathered 250 ms on chains with sub-second blocks, 750 ms elsewhere.
+  assert.deepEqual(['base', 'arbitrum', 'bsc', 'ethereum'].map(ws.flushMs), [250, 250, 250, 750]);
   assert.equal(f['out:0'].topics[1][0], pad(T(0x1000)));
 
   const saved = { base: env.memeStreamWsBase, bsc: env.memeStreamWsBsc };

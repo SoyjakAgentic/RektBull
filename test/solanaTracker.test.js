@@ -86,19 +86,26 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   const checked = [];
   wt.checksFor = async (chain, token) => { checked.push([chain, token]); return { verdict: 'ok', bundle: 'ok', reasons: [{ text: 'RektBull\'s token check: ok', source: 'test' }] }; };
 
-  // The stream: pump.fun, then the followed wallet's filter.
-  let opened = null;
+  // The streams: the shared one (pump.fun, then the followed wallet's filter, at "confirmed"), and the followed wallets'
+  // own, at "processed".
+  const opens = [];
   class Client {
     async connect() {}
-    async subscribeWithReconnect(request) { opened = { request, stream: Object.assign(new EventEmitter(), { writes: [], write(r) { this.writes.push(JSON.parse(JSON.stringify(r))); }, end() {} }) }; return opened.stream; }
+    async subscribeWithReconnect(request) { const o = { request: JSON.parse(JSON.stringify(request)), stream: Object.assign(new EventEmitter(), { writes: [], write(r) { this.writes.push(JSON.parse(JSON.stringify(r))); }, end() {} }) }; opens.push(o); return o.stream; }
   }
-  yellowstone._setClient(() => ({ default: Client, CommitmentLevel: { CONFIRMED: 1 } }));
+  yellowstone._setClient(() => ({ default: Client, CommitmentLevel: { PROCESSED: 0, CONFIRMED: 1 } }));
   assert.equal(await ps.start(), true);
   const until = async fn => { for (let i = 0; i < 100 && !(await fn()); i++) await new Promise(r => setTimeout(r, 30)); };
-  await until(() => opened.stream.writes.some(w => w.transactions['follow-0']));
-  const sent = opened.stream.writes.find(w => w.transactions['follow-0']);
-  assert.deepEqual(Object.keys(sent.transactions), ['pumpfun', 'follow-0']);
+  await until(() => opens.length === 2 && opens[0].stream.writes.some(w => w.transactions['follow-0']));
+  const [shared, own] = [opens.find(o => o.request.transactions.pumpfun), opens.find(o => !o.request.transactions.pumpfun)];
+  assert.equal(shared.request.commitment, 1, 'the shared stream at "confirmed"');
+  const sent = shared.stream.writes.find(w => w.transactions['follow-0']);
+  assert.deepEqual(Object.keys(sent.transactions), ['pumpfun', 'follow-0'], 'the shared stream still carries them: the backup');
   assert.deepEqual(sent.transactions['follow-0'].accountInclude, [W]);
+  assert.equal(own.request.commitment, 0, 'their own stream at "processed"');
+  assert.deepEqual(Object.keys(own.request.transactions), ['follow-0']);
+  assert.deepEqual(own.request.transactions['follow-0'].accountInclude, [W]);
+  assert.equal(st.summary().own_stream.commitment, 'processed');
 
   // W buys 1,000 BULL for about 1 SOL.
   const key = a => Uint8Array.from(getAddressEncoder().encode(a));
@@ -107,12 +114,13 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
     signature: new Uint8Array(64).fill(sig), transaction: { message: { header: { numRequiredSignatures: 1 }, accountKeys: [key(W), key(TOKEN)], instructions: [] } },
     meta: { err: undefined, fee: '5000', preBalances: ['5000000000', '0'], postBalances: ['3997955000', '0'], preTokenBalances: [], postTokenBalances: [tb(W, 1000000000)], logMessages: [], innerInstructions: [] },
   } } } });
-  opened.stream.emit('data', buy(9));
-  opened.stream.emit('data', buy(9)); // a reconnect's resend
+  own.stream.emit('data', buy(9)); // seen first at "processed"
+  own.stream.emit('data', buy(9)); // a reconnect's resend
+  shared.stream.emit('data', buy(9)); // then the shared stream has it, at "confirmed"
   await until(async () => (await db.query('SELECT count(*)::int AS n FROM monitor_alerts')).rows[0].n >= 1);
   await st._drain();
   const { rows: trades } = await db.query('SELECT chain, wallet, side, token, symbol, amount::float8, other, usd::float8 FROM wallet_trades');
-  assert.deepEqual(trades.map(x => [x.chain, x.wallet, x.side, x.token, x.symbol, x.amount, x.other.symbol, x.usd]), [['solana', W, 'buy', TOKEN, 'BULL', 1000, 'SOL', 150.31]], 'recorded once');
+  assert.deepEqual(trades.map(x => [x.chain, x.wallet, x.side, x.token, x.symbol, x.amount, x.other.symbol, x.usd]), [['solana', W, 'buy', TOKEN, 'BULL', 1000, 'SOL', 150.31]], 'recorded once, from both streams');
   const { rows: alerts } = await db.query('SELECT kind, severity, title, detail FROM monitor_alerts');
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].title, 'whale bought BULL on Solana');

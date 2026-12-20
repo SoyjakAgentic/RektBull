@@ -63,7 +63,12 @@ const SAVE_RETRY_MAX_MS = 10_000;
 const RECHECK_MS = 5000; // a pass still opening connections this long after it read the setting reads it again
 const LOCK_CHECK_MS = 10_000; // the lock's connection, asked if it's still there: no answer by then counts as gone
 const SAVE_WRITE_MS = 10_000; // a write of the count with no answer by then counts as failed (it may still land: never lowers)
-const FLUSH_MS = 750; // a transaction's pushed Transfers arrive together: one receipt for all of them
+// A transaction's pushed Transfers arrive together (its block's logs come at once): gathered this long, one receipt for
+// all of them. 250 ms where blocks come under a second apart (Base 0.2 s, Arbitrum 0.3 s, BNB Chain 0.45 s, measured
+// 20 December 2026), so a trade there isn't held longer than a block or two; 750 ms elsewhere.
+const FLUSH_MS = { base: 250, arbitrum: 250, bsc: 250 };
+const DEFAULT_FLUSH_MS = 750;
+const flushMs = chain => FLUSH_MS[chain] ?? DEFAULT_FLUSH_MS;
 const RECEIPT_RETRY_MS = 2000; // a node a moment behind the one that pushed: asked once more at once,
 const RETRY_FOR_MS = 120_000; // then again on each plan (every 15 s) for two minutes, besides the backstop
 const WALLETS_PER_FILTER = 100;
@@ -358,7 +363,7 @@ function onLog(chain, log) {
     const txs = [...b.txs];
     b.txs.clear(); b.timer = null;
     track(handle(chain, txs).catch(err => logger.warn('wallet stream: pushed trades not handled (the backstop reads them)', { chain, error: err.message })));
-  }, FLUSH_MS);
+  }, flushMs(chain));
   b.timer.unref?.();
 }
 
@@ -545,5 +550,5 @@ async function health(now = Date.now()) {
 
 module.exports = {
   DEFAULTS, LIMITS, SETTINGS_KEY, get, check, configured, urls, plan, start, halt, health, paces, mark, read, filtersFor,
-  _state: st, _drain: async () => { for (const b of Object.values(st.buffers)) if (b.timer) { await wait(FLUSH_MS + 50); break; } await Promise.all([...st.pending]); }, _stopAll: stopAll,
+  flushMs, _state: st, _drain: async () => { for (const b of Object.values(st.buffers)) if (b.timer) { await wait(DEFAULT_FLUSH_MS + 50); break; } await Promise.all([...st.pending]); }, _stopAll: stopAll,
 };

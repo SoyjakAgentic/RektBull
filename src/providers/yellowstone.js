@@ -60,7 +60,10 @@ function checkFilters(filters) {
  * transaction filters ({ name: { accountInclude, accountRequired? } }, at
  * most 20, each list at most 200 accounts). onTransaction(update.transaction,
  * filterNames) is called for each confirmed, successful transaction that
- * matches, with the names of the filters it matched. updateFilters() changes
+ * matches, with the names of the filters it matched; with control.commitment
+ * 'processed', as soon as the provider's node has executed it, about half a
+ * second sooner, before the cluster has voted on its block (a few such blocks
+ * are dropped: their transactions never happen). updateFilters() changes
  * them on the live connection, and every restart uses the current set.
  * Returns a stop function. Does nothing when unset.
  */
@@ -72,6 +75,12 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
   const status = { connected: false, started_at: Date.now(), last_message_at: null, messages: 0, transactions: 0, reconnects: 0, last_error: null, filters: Object.keys(control.filters).length };
   const entry = { status, stream: null, timer: null, request: null, control };
   streams.set(name, entry);
+  // Unless it was stopped meanwhile: a worker that gave up its lock must never reopen it.
+  function restartLater() {
+    clearInterval(entry.timer);
+    if (streams.get(name) === entry) streams.delete(name);
+    if (!control.stopped) setTimeout(() => { if (!control.stopped && !streams.has(name)) subscribe(name, control.filters, onTransaction, control).catch(e => logger.warn('yellowstone restart failed', { name, error: e.message })); }, 60000).unref();
+  }
   try {
     const lib = loadClient();
     const Client = lib.default || lib.Client;
@@ -79,7 +88,7 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
     const request = {
       accounts: {}, slots: {}, transactionsStatus: {}, blocks: {}, blocksMeta: {}, entry: {}, accountsDataSlice: [],
       transactions: Object.fromEntries(Object.entries(control.filters).map(([k, f]) => [k, asFilter(f)])),
-      commitment: lib.CommitmentLevel ? lib.CommitmentLevel.CONFIRMED : 1,
+      commitment: control.commitment === 'processed' ? (lib.CommitmentLevel?.PROCESSED ?? 0) : (lib.CommitmentLevel?.CONFIRMED ?? 1),
     };
     entry.request = request;
     await track('yellowstone', () => client.connect());
@@ -100,18 +109,16 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
       status.last_error = String(err.message || err).replace(/token=[^&\s]+/gi, 'token=…').slice(0, 300);
       logger.warn('yellowstone stream ended', { name, error: status.last_error });
       // The client already spent its retries: start again in a minute, from scratch.
-      clearInterval(entry.timer);
-      streams.delete(name);
-      // Unless it was stopped meanwhile: a worker that gave up its lock must never reopen it.
-      if (!control.stopped) setTimeout(() => { if (!control.stopped) subscribe(name, control.filters, onTransaction, control).catch(e => logger.warn('yellowstone restart failed', { name, error: e.message })); }, 60000).unref();
+      restartLater();
     });
     let id = 1;
     entry.timer = setInterval(() => { try { stream.write({ ...request, ping: { id: id++ } }); } catch { /* the error handler sees it */ } }, PING_MS);
     entry.timer.unref();
   } catch (err) {
     status.connected = false;
-    status.last_error = String(err.message || err).slice(0, 300);
+    status.last_error = String(err.message || err).replace(/token=[^&\s]+/gi, 'token=…').slice(0, 300);
     logger.warn('yellowstone stream could not open', { name, error: status.last_error });
+    restartLater(); // e.g. the provider refusing a stream over the plan's number: tried again each minute
   }
   // Stops it for good: whichever connection is current (after a restart, not the first), and any restart still to come.
   return () => {

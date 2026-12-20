@@ -302,6 +302,8 @@ async function lead() {
     } catch (err) { logger.warn('stream filters not refreshed', { error: err.message }); }
   };
   watch();
+  // The followed wallets' own stream, at "processed" (solanaTracker.js): seen sooner; this one stays their backup.
+  tracker.startStream().catch(err => logger.warn('solana tracker: its own stream not started', { error: err.message }));
   watcher = setInterval(watch, 60000);
   watcher.unref();
   flusher = setInterval(() => {
@@ -323,7 +325,7 @@ async function start() {
   if (!yellowstone.configured() || leading || standby) return leading;
   return lead();
 }
-function stopStream() { clearInterval(flusher); flusher = null; clearInterval(watcher); watcher = null; clearInterval(ranker); ranker = null; if (stop) stop(); stop = null; }
+function stopStream() { clearInterval(flusher); flusher = null; clearInterval(watcher); watcher = null; clearInterval(ranker); ranker = null; if (stop) stop(); stop = null; require('./solanaTracker').stopStream(); }
 /** Stops streaming and gives the lock back (a standby elsewhere takes over). */
 function halt() {
   clearTimeout(standby); standby = null;

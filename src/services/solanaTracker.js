@@ -26,6 +26,18 @@
  *
  * Following Solana wallets needs the stream (YELLOWSTONE_GRPC_URL): there's no
  * affordable way to poll them. Without it, following one is refused, saying so.
+ *
+ * Their own stream, too ('wallets', startStream): the followed wallets alone, at
+ * "processed" commitment, so a trade is seen as soon as the provider's node has
+ * executed it, about half a second before the shared stream (at "confirmed",
+ * which pump.fun's events, the rankings and the sniper need) has it. The
+ * shared stream still carries them, as the backup: a trade both bring is
+ * recorded, alerted and copied once (wallet_trades' unique key), from whichever
+ * came first. A block seen at "processed" can still be dropped (rarely), and
+ * then its trades never happened: a copy made from one is the user's own trade
+ * all the same, within their copy budget's limits. Chainstack's $49 Yellowstone
+ * tier allows two streams (10 June 2026); should the provider refuse a second,
+ * it's retried each minute and the shared stream carries them meanwhile.
  */
 const db = require('../config/db');
 const logger = require('../config/logger');
@@ -120,17 +132,57 @@ let summary = { wallets: 0, watched: 0, overflow: 0 };
 const window = { at: 0, sent: 0 };
 let chain = Promise.resolve();
 
-/** The followed wallets' filters, at most `room` of 200 each; the set the stream's transactions are read for. */
+/**
+ * The followed wallets' filters, at most `room` of 200 each. The set the streams' transactions are read for is every
+ * wallet either stream carries (their own takes MAX_FILTERS of 200).
+ */
 async function prepare(room) {
   const wallets = await walletsWatched();
   const per = yellowstone.MAX_ACCOUNTS;
   const filters = {};
   for (let i = 0; i < wallets.length && i / per < room; i += per) filters[`${PREFIX}${i / per}`] = { accountInclude: wallets.slice(i, i + per) };
-  const fit = wallets.slice(0, room * per);
+  const fit = wallets.slice(0, Math.max(room, own.control ? yellowstone.MAX_FILTERS : 0) * per);
   watched = new Set(fit);
-  summary = { wallets: wallets.length, watched: fit.length, overflow: wallets.length - fit.length };
+  summary = { wallets: wallets.length, watched: fit.length, overflow: wallets.length - fit.length, own_stream: ownStatus() };
   if (summary.overflow) logger.warn('solana tracker: more followed wallets than the stream takes', { overflow: summary.overflow });
   return { filters, ...summary };
+}
+
+/* ── their own stream, at "processed" ── */
+
+const OWN = 'wallets';
+const OWN_REFRESH_MS = 60_000;
+const own = { control: null, stop: null, timer: null, open: false };
+const ownStatus = () => (own.control ? { commitment: 'processed', ...yellowstone.status(OWN) } : null);
+
+/** Opens their own stream, or changes its filters to the followed wallets now (none: closed until there are). */
+async function refreshOwn() {
+  if (!own.control) return;
+  const { filters } = await prepare(yellowstone.MAX_FILTERS);
+  if (!Object.keys(filters).length) {
+    if (own.open) { own.stop?.(); own.open = false; own.stop = null; own.control = { stopped: false, commitment: 'processed' }; }
+    return;
+  }
+  own.control.filters = filters; // a restart after a failure opens with these
+  if (own.open) { yellowstone.updateFilters(OWN, filters); return; }
+  own.stop = await yellowstone.subscribe(OWN, filters, t => onTransaction(yellowstone.readTransaction(t)), own.control);
+  own.open = true;
+}
+
+/** The stream's leader starts it (pumpStream.js) and stops it with its own. */
+async function startStream() {
+  if (own.control || !yellowstone.configured()) return;
+  own.control = { stopped: false, commitment: 'processed' };
+  const run = () => refreshOwn().catch(err => logger.warn('solana tracker: its own stream not refreshed', { error: err.message }));
+  own.timer = setInterval(run, OWN_REFRESH_MS);
+  own.timer.unref?.();
+  await run();
+}
+function stopStream() {
+  clearInterval(own.timer);
+  if (own.control) own.control.stopped = true;
+  own.stop?.();
+  Object.assign(own, { control: null, stop: null, timer: null, open: false });
 }
 
 /** Records one trade and alerts its followers (within ALERTS_PER_MINUTE). */
@@ -171,4 +223,4 @@ function onTransaction(tx) {
   for (const t of trades) chain = chain.then(() => handle(tx, t)).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
 }
 
-module.exports = { PREFIX, QUOTE, MIN_SOL_LAMPORTS, walletsWatched, tradesIn, prepare, onTransaction, handle, summary: () => summary, _drain: () => chain, _set: w => { watched = new Set(w); } };
+module.exports = { PREFIX, QUOTE, MIN_SOL_LAMPORTS, walletsWatched, tradesIn, prepare, onTransaction, handle, startStream, stopStream, refreshOwn, summary: () => summary, _drain: () => chain, _set: w => { watched = new Set(w); } };
