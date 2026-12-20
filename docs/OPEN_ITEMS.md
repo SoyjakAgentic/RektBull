@@ -109,6 +109,10 @@ Settings only the owner can change. Tick each when done.
 - [ ] `ASTER_AGENT_IP_WHITELIST` set to the trade service's outbound addresses (Aster automatic trading stays off until
       it is).
 - [ ] A small referral payout float, with an alert when it's spent faster than usual.
+- [ ] Both live copy feeds on from launch (the owner's decision, 20 December 2026): `POLYMARKET_COPY_STREAM_WS` set
+      on the trade service to Chainstack's Polygon WebSocket URL (a secret: the environment's secret settings, never
+      the repo; docs/POLYMARKET.md, "The live feed"). Hyperliquid's feed needs no setting. Check: the Health tab shows
+      both copy feeds `live` once someone follows a trader on each.
 
 Code side of the same list:
 
@@ -403,7 +407,8 @@ Before launch:
       trade, about 1 to 3 seconds after it; the 15-second read stays as a 30-second backstop. Needs
       `POLYMARKET_COPY_STREAM_WS` (Chainstack's Polygon WebSocket URL, owner). The same PR fixed reads the Data API's
       CDN could serve up to 5 minutes stale.
-- [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream (owner).
+- [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream, and on Polygon for Polymarket's
+      copy feed (owner; item 4).
 
 After launch:
 
