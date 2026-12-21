@@ -146,8 +146,8 @@ async function refresh(streamName, base, room = yellowstone.MAX_FILTERS - 1) {
   const key = JSON.stringify({ ...base, ...f.filters });
   current = { groups, byWallet: indexOf(groups), key: current.key, summary: { wallets: f.wallets, watched: f.watched, overflow: f.overflow, coins: new Set(groups.map(g => g.mint)).size } };
   if (key !== current.key) {
-    current.key = key;
-    yellowstone.updateFilters(streamName, { ...base, ...f.filters });
+    // Kept as applied only once the stream took it: one still opening or waiting to restart is given it again next time.
+    if (yellowstone.updateFilters(streamName, { ...base, ...f.filters })) current.key = key;
     if (f.overflow) logger.warn('insider watch: more wallets than the stream takes; the rest are left to the 6-hour check', { overflow: f.overflow });
   }
   return current.summary;

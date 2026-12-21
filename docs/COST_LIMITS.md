@@ -27,7 +27,9 @@ a settings change, not a rebuild, unless noted.
   10 June 2026; $149 for 7, $449 for 25): the shared one (pump.fun's events, the
   rankings, the sniper, Meme Watch's insiders, the followed wallets as backup)
   and the followed wallets' own, at "processed". At most 20 filters each
-  (`providers/yellowstone.js`, `MAX_FILTERS`).
+  (`providers/yellowstone.js`, `MAX_FILTERS`). A followed wallet's sale seen
+  at "processed" costs a few `getSignatureStatuses` calls on the Solana RPC
+  (one each half second until it's confirmed, about one to three).
 
 ## BNB Chain and Base (the WebSocket stream, `trade/memeStream.js`, admin panel: Controls, "Order triggers over WebSocket")
 

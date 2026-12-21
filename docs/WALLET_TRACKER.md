@@ -282,11 +282,20 @@ at once.
   insider wallets, which get the room left: the backup. A trade both bring is
   recorded, alerted and copied once (`wallet_trades`' unique key), from the
   first. A block seen at "processed" is now and then dropped before it's
-  confirmed, and its trades never happen: an alert or copy made from one is
-  the user's own trade all the same, within their copy budget's limits.
+  confirmed, and its trades never happen: an alert or a copied buy made from
+  one is the user's own trade all the same, within their copy budget's limits.
+  A **sale** seen at "processed" sells nothing until its block is confirmed:
+  the copies that sell with that wallet (one-tap copies' sell-with-wallet
+  orders, copy budgets' positions) fire once Solana's RPC
+  (`getSignatureStatuses`, every half second for up to 15 seconds) or the
+  shared stream at "confirmed" shows it, whichever is first, and never for a
+  sale that isn't confirmed by then (logged). The health view counts a wallet
+  as watched only on a stream that's live: while their own is down or
+  retrying, only what the shared one has room for (`backup`).
   Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if
   the provider refuses the second, it's tried again each minute and the shared
-  one carries the wallets meanwhile. The leading worker runs both.
+  one carries the wallets meanwhile. The leading worker runs both, and a worker
+  that loses its lock while either is opening closes it as soon as it opens.
 - **Only with the stream.** There's no affordable way
   to poll Solana wallets, so while the stream isn't set up
   (`YELLOWSTONE_GRPC_URL`), following one is refused, saying why. Followed
