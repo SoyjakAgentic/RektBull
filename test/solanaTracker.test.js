@@ -241,6 +241,26 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   const { rows: [kept] } = await db.query('SELECT positions FROM solana_pending_sales WHERE tx = $1', [sigOf(29)]);
   assert.deepEqual(kept.positions.map(x => Number(x.id)), [Number(openBefore.id)], 'only the copy open when it arrived');
   await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(29)]);
+  // The database's clock not read as it arrived: this process's clock then, never a later reading (#206 review).
+  await db.query(`DELETE FROM sol_budget_positions WHERE owner = 'owner-during'`);
+  const realQuery = db.query;
+  let release2;
+  const gate2 = new Promise(r => { release2 = r; });
+  let reading2;
+  const held2 = new Promise(r => { reading2 = r; });
+  db.query = function (sql, ...rest) { return /^SELECT now\(\) AS at$/.test(sql) ? Promise.reject(new Error('read failed')) : realQuery.call(this, sql, ...rest); };
+  cache.get = async k => { if (k === `tracker:sol:sym:${TOKEN}`) { reading2(); await gate2; } return realGet.call(cache, k); };
+  try {
+    own.stream.emit('data', sale(30));
+    await held2;
+    await new Promise(r => setTimeout(r, 20)); // its database clock a little later than the clock it fell back to
+    await position('owner-during');
+    release2();
+    await st._drain();
+  } finally { cache.get = realGet; db.query = realQuery; }
+  const { rows: [kept2] } = await db.query('SELECT positions FROM solana_pending_sales WHERE tx = $1', [sigOf(30)]);
+  assert.deepEqual(kept2.positions.map(x => Number(x.id)), [Number(openBefore.id)], 'only the copy open when it arrived, by this clock');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(30)]);
   await db.query('DELETE FROM sol_budgets WHERE id = $1', [bud.id]);
   // 4: failed after all: nothing either.
   statuses.set(sigOf(24), [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }]);
@@ -255,7 +275,7 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   assert.equal(bounds.at(-1), null, 'seen at "confirmed": the copies open now');
   assert.equal(asked.length, before);
   const { rows: [{ n: sales }] } = await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE side = 'sell'`);
-  assert.equal(sales, 8, 'every sale recorded, once');
+  assert.equal(sales, 9, 'every sale recorded, once');
 });
 
 test('their own stream: one that finishes opening after it was stopped is closed, never kept', async t => {

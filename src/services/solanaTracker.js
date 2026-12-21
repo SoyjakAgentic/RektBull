@@ -349,8 +349,7 @@ async function sold(d, pendingId) {
 /** Records one trade and alerts its followers (within ALERTS_PER_MINUTE). */
 async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   const wt = require('./walletTracker');
-  const keptAt = t.side === 'sell' && processed ? (seenAt || dbNow()) : null;
-  keptAt?.catch(() => {}); // read below (keepAt), after the symbols and price
+  const keptAt = t.side === 'sell' && processed ? (seenAt || arrivedAt()) : null; // read below, after the symbols and price
   const sym = (await symbols([t.token, ...(t.other.token && !QUOTE[t.other.token] ? [t.other.token] : [])]));
   const d = {
     chain: 'solana', wallet: t.wallet, tx: tx.signature, block: tx.slot ? Number(tx.slot) : 0, side: t.side, token: t.token, symbol: sym[t.token] || null,
@@ -364,7 +363,7 @@ async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   // recorded without them (#206 review).
   let pendingId; // undefined: not kept pending (fires at once)
   const rows = d.side === 'sell' && processed
-    ? await keepAt(keptAt).then(at => db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, at); return r; }))
+    ? await keptAt.then(at => db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, at); return r; }))
     : await insert(db);
   if (!rows.length) {
     // Seen already. A sale first seen at "processed", now brought by the shared stream at "confirmed": confirmed.
@@ -389,10 +388,14 @@ async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   return n;
 }
 
-/** The database's clock now (what positions' opened_at is set by), read at once: when a sale seen at "processed" arrived. */
-const dbNow = () => db.query('SELECT now() AS at').then(r => r.rows[0].at);
-/** When it arrived, or, if that couldn't be read, now: a sale is never left unkept for it. */
-const keepAt = at => Promise.resolve(at).catch(() => null).then(v => v || dbNow());
+/**
+ * When a sale seen at "processed" arrived, read at once: the database's clock (what positions' opened_at is set by), or,
+ * if that read fails, this process's clock at the same moment, never a later reading (#206 review).
+ */
+function arrivedAt() {
+  const here = new Date();
+  return db.query('SELECT now() AS at').then(r => r.rows[0].at, () => here);
+}
 
 /** One transaction from a stream (`processed`: their own): the followed wallets' trades in it, handled one at a time, in order. */
 function onTransaction(tx, opts = {}) {
@@ -401,7 +404,7 @@ function onTransaction(tx, opts = {}) {
   // A sale seen at "processed" sells only the copies open when it arrived: the time read now, not after the trades
   // queued ahead of it (#206 review).
   let seenAt = null;
-  if (opts.processed && trades.some(t => t.side === 'sell')) { seenAt = dbNow(); seenAt.catch(() => {}); }
+  if (opts.processed && trades.some(t => t.side === 'sell')) seenAt = arrivedAt();
   for (const t of trades) chain = chain.then(() => handle(tx, t, { ...opts, seenAt })).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
 }
 

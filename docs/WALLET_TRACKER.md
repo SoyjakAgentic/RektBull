@@ -295,7 +295,8 @@ at once.
   up to 256 of them), and drops one that failed or isn't confirmed within 5
   minutes (its block dropped: nothing sells with it, logged). Its exits are
   the copies that were open when the sale arrived (by the database's clock,
-  read as it arrives, before its symbols and price are looked up): a copy
+  read as it arrives, before its symbols and price are looked up, or, if that
+  read fails, the trade service's clock at that moment, never a later one): a copy
   opened after that isn't sold for it, nor a copy budget's position closed and
   reopened under the same row meanwhile (each is kept with its `opened_at`,
   which every buy sets afresh: a buy is made only while the program has no
