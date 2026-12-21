@@ -262,6 +262,14 @@ async function send({ instructions, cfg, exec, record, urgent = true, tables = [
  * 'pumpswap' (pool, poolRead) | 'curve' (curve: pump.fun's, still live), tokenProgram, decimals, mcap, reason,
  * copyWallet? }.
  */
+/**
+ * A position row whose buy can't be in flight: none sent and not read back, and not opened in the last two
+ * minutes (a buy between its row being written and its trade recorded). Only such a row is replaced by a new buy or
+ * deleted as never bought (#206 review).
+ */
+const notInFlight = row => `(${row}.opened_at < now() - interval '2 minutes'
+  AND NOT EXISTS (SELECT 1 FROM sol_budget_trades t WHERE t.position_id = ${row}.id AND t.side = 'buy' AND t.state = 'sent'))`;
+
 async function buyInto(b, m, cfg, exec) {
   const [transit, source] = await Promise.all([op.transitOf(b.program, b.owner), op.ataOf(b.owner, op.P.token, op.WSOL)]);
   const [budgetAcct, srcAcct, posAcct] = await orders.chain.accounts([b.address, source, await op.positionOf(b.program, b.owner, m.mint)]);
@@ -317,17 +325,27 @@ async function buyInto(b, m, cfg, exec) {
   const price = await orders.chain.priority(swap, UNITS.buy).catch(() => privateSend.leastPriorityPrice());
   const args = { program: b.program, executor: exec.address, owner: b.owner, budget: b.address, token: m.mint, tokenProgram: m.tokenProgram, feeWallet: cfg.feeWallet, swap, amountIn: amount, minOut: minOut > 0n ? minOut : 1n, unwrapIn, units: UNITS.buy, microLamports: price };
   const built = check ? await btx.dexBuyInstructions({ ...args, check }) : await btx.buyInstructions(args);
+  // Read again just before its lifetime is replaced (two copy signals for the same coin at once; #206 review): a buy
+  // that landed while this one was being checked is that position, not a withdrawn one.
+  const [posNow] = await orders.chain.accounts([built.position]);
+  if (posNow) return { budget: b.id, skipped: 'the user already holds this coin under a budget' };
   const { rows: [pos] } = await db.query(
     `INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, symbol, address, token_program, decimals, pool, venue, copy_wallet, dex_venue, dex_template) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (owner, mint) DO UPDATE SET pool = EXCLUDED.pool, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, budget_id = EXCLUDED.budget_id,
        dex_venue = EXCLUDED.dex_venue, dex_template = EXCLUDED.dex_template,
-       -- A coin bought again after its last position closed: a fresh position (the program's account was closed too).
-       state = 'open', opened_at = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.opened_at ELSE now() END,
-       cost = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.cost ELSE 0 END,
-       amount = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.amount ELSE 0 END,
-       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
+       -- Only ever a fresh position: a buy is made only while the program has no account for it (above), so even a row
+       -- still open here (its withdrawal not read back yet) is a new lifetime, and a sale decided for the old one never
+       -- matches it (solanaTracker's pending sales; #206 review). Its cost and amount are read back from the chain.
+       state = 'open', opened_at = now(), cost = 0, amount = 0,
+       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL
+     -- Never over a buy still in flight for it (#206 review): one sent and not read back, or a row opened in the last two
+     -- minutes (a buy between this and its record being sent). That position stays as it is, and so does any sale
+     -- decided for it.
+     WHERE sol_budget_positions.state <> 'open' OR ${notInFlight('sol_budget_positions')}
+     RETURNING id`,
     [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
       m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);
+  if (!pos) return { budget: b.id, skipped: 'another buy of this coin for the same wallet is still in flight' };
   const signature = await send({ instructions: built.instructions, cfg, exec, tables: m.template?.tables || [], record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason, check_record: built.used, check_deadline: check?.deadline } });
   return { budget: b.id, sent: true, signature, amount: sol(amount) };
 }
@@ -494,12 +512,21 @@ async function onFollowedBuy(wallet, mint, signature, tx = null) {
 }
 
 /** A followed wallet sold `mint`: the positions that copied its buy sell now (by their exit rule's floor, like every sale). */
-async function copySellSignal(wallet, mint) {
+/**
+ * `only` (a sale that waited for its confirmation, services/solanaTracker.js): the positions open when it was seen, as
+ * [{ id, opened_at }]; a position reopened since under the same row (buyInto) has a later opened_at and isn't sold for
+ * it (#206 review). `q`: the transaction it's part of.
+ */
+async function copySellSignal(wallet, mint, only = null, q = db) {
   if (!env.databaseUrl) return 0;
-  const { rowCount } = await db.query(
-    `UPDATE sol_budget_positions SET sell_requested = $3, next_attempt_at = NULL WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL`,
-    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`]);
-  if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, mint]).catch(() => {});
+  if (only && !only.length) return 0; // none was open when the sale was seen
+  const { rowCount } = await q.query(
+    `UPDATE sol_budget_positions SET sell_requested = $3, next_attempt_at = NULL
+      WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL
+        AND ($4::jsonb IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements($4::jsonb) b
+                                           WHERE (b->>'id')::bigint = sol_budget_positions.id AND (b->>'opened_at')::timestamptz = sol_budget_positions.opened_at))`,
+    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`, only ? JSON.stringify(only) : null]);
+  if (rowCount) await q.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, mint]);
   return rowCount;
 }
 
@@ -649,18 +676,23 @@ async function closeChecks(cfg, execOf) {
 
 /** A position's row from the program's Position account: its coins and cost, or closed (sold out) when it's gone. */
 async function syncPosition(id, soldFor = null) {
-  const { rows: [p] } = await db.query('SELECT * FROM sol_budget_positions WHERE id = $1', [id]);
+  // Its lifetime as the database has it (to the microsecond: a JS date would round it).
+  const { rows: [p] } = await db.query('SELECT *, opened_at::text AS lifetime FROM sol_budget_positions WHERE id = $1', [id]);
   if (!p) return;
   const [acct] = await orders.chain.accounts([p.address]);
   const pos = acct ? op.decodePosition(orders.chain.dataOf(acct)) : null;
   if (pos) {
     await db.query(`UPDATE sol_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
   } else if (p.state === 'open' && BigInt(p.amount) === 0n) {
-    // Never held anything: its buy didn't land.
-    await db.query('DELETE FROM sol_budget_positions WHERE id = $1', [id]);
+    // Never held anything: its buy didn't land. Only the lifetime read here, and never while a buy of it may be in
+    // flight (buyInto's own rule: one sent, or a row opened in the last two minutes, before its buy is recorded), so a
+    // buy that lands later always has its row (#206 review).
+    await db.query(`DELETE FROM sol_budget_positions p WHERE id = $1 AND opened_at = $2::timestamptz AND ${notInFlight('p')}`, [id, p.lifetime]);
   } else if (p.state === 'open') {
-    // Gone: sold out by an exit, else the user withdrew it.
-    await db.query(`UPDATE sol_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1`, [id, soldFor ? 'closed' : 'withdrawn', soldFor]);
+    // Gone: sold out by an exit, else the user withdrew it. Only the lifetime read here: one a new buy opened since
+    // stays open.
+    await db.query(`UPDATE sol_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1 AND opened_at = $4::timestamptz`,
+      [id, soldFor ? 'closed' : 'withdrawn', soldFor, p.lifetime]);
   }
 }
 

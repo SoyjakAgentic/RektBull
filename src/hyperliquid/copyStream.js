@@ -27,6 +27,7 @@ const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
 const cache = require('../lib/cache');
+const coverage = require('../lib/feedCoverage');
 const usage = require('../providers/usage');
 const hl = require('../providers/hyperliquid');
 
@@ -52,7 +53,7 @@ let makeSocket = url => new WebSocket(url);
 
 const blank = () => ({
   timer: null, leading: false, lock: null, ws: null, connected: false, liveSince: null, backoff: 1000, reconnect: null, ping: null,
-  coins: [], coinsAt: 0, subscribed: new Set(), confirmed: new Map(), leaders: new Set(), lastRead: new Map(), due: new Map(),
+  coins: [], coinsAt: 0, subscribed: new Set(), confirmed: new Map(), leaders: new Set(), covered: new Map(), lastRead: new Map(), due: new Map(),
   reads: [], queue: Promise.resolve(), sending: null, sendAgain: false, pending: new Set(), status: { since: null, last_message_at: null, last_error: null, reconnects: 0 },
   counts: { messages: 0, trades: 0, triggers: 0, reads: 0, waited: 0 }, unflushed: 0, flusher: null, plans: Promise.resolve(),
 });
@@ -69,10 +70,15 @@ async function coins() {
   const dexes = env.hlAutoHip3Dexes.filter(d => env.hlHip3Dexes.includes(d));
   let extra = [];
   if (dexes.length) {
-    // A dex whose markets couldn't be read now keeps what was subscribed for it, rather than being dropped.
+    // A dex whose markets couldn't be read now (the whole read, or that dex's own, `unread`) keeps what was subscribed
+    // for it, rather than being dropped; a dex read now gets exactly its markets (#203 review).
     const h = await markets.hip3({ ms: 60_000 }).catch(() => null);
-    extra = h ? h.markets.filter(m => !m.delisted && dexes.includes(String(m.coin).split(':')[0])).map(m => m.coin)
-      : st.coins.filter(c => c.includes(':'));
+    const unread = new Set(h ? h.dexes.filter(d => d.unread).map(d => d.name) : dexes);
+    const dexOf = c => String(c).split(':')[0];
+    extra = [
+      ...(h ? h.markets.filter(m => !m.delisted && dexes.includes(dexOf(m.coin)) && !unread.has(dexOf(m.coin))).map(m => m.coin) : []),
+      ...st.coins.filter(c => c.includes(':') && unread.has(dexOf(c))),
+    ];
   }
   return [...new Set([...main, ...extra])].slice(0, MAX_SUBSCRIPTIONS);
 }
@@ -144,7 +150,7 @@ function open() {
 function closed(why) {
   if (st.liveSince) logger.warn(`hyperliquid copy stream: ${why}; traders are read at the poll's pace until it's back`);
   const ws = st.ws;
-  st.ws = null; st.connected = false; st.liveSince = null;
+  st.ws = null; st.connected = false; st.liveSince = null; st.covered.clear();
   st.subscribed.clear(); st.confirmed.clear();
   try { ws?.close(); } catch { /* closing anyway */ }
 }
@@ -257,7 +263,7 @@ function stopAll() {
 
 function stateNow() {
   return {
-    written_at: new Date().toISOString(), on: on(), connected: st.connected, live: live(), live_since: st.liveSince ? new Date(st.liveSince).toISOString() : null,
+    written_at: new Date().toISOString(), on: on(), connected: st.connected, live: live(), live_since: st.liveSince ? new Date(st.liveSince).toISOString() : null, covered: coverage.toState(st.covered),
     markets: st.coins.length, confirmed: st.confirmed.size, traders: st.leaders.size, ...st.status, counts: { ...st.counts },
     worker: `${require('os').hostname()}:${process.pid}`,
   };
@@ -296,6 +302,7 @@ async function planOnce() {
   // A subscription not confirmed after a pass is asked for again.
   if (st.connected) for (const c of st.coins) if (st.subscribed.has(c) && !st.confirmed.has(c)) sub('subscribe', c);
   markLive();
+  coverage.update(st.covered, st.leaders, live()); // each trader covered from the pass that took them in
   await publish();
   return { traders: st.leaders.size, markets: st.coins.length, live: live() };
 }
@@ -310,6 +317,15 @@ async function coveredSince(now = Date.now()) {
   const x = await cache.get(STATE_KEY).catch(() => null);
   if (!x || now - Date.parse(x.written_at) > STATE_FRESH_MS || !x.live || !x.live_since) return null;
   return Date.parse(x.live_since);
+}
+
+/** Which traders the feed covers, and since when (lib/feedCoverage.js), or null while it isn't live: for copy.tick(). */
+async function covering(now = Date.now()) {
+  if (!on()) return null;
+  if (st.leading) return live(now) ? coverage.view(st.liveSince, [...st.covered]) : null;
+  const x = await cache.get(STATE_KEY).catch(() => null);
+  if (!x || now - Date.parse(x.written_at) > STATE_FRESH_MS || !x.live || !x.live_since) return null;
+  return coverage.fromState(Date.parse(x.live_since), x.covered);
 }
 
 /** The trade service's start: plans every 15 seconds (it does nothing while off). */
@@ -352,7 +368,7 @@ async function health(now = Date.now()) {
 }
 
 module.exports = {
-  URLS, LOCK_ID, start, halt, plan, health, coveredSince, live,
-  _state: () => st, _reset: () => { halt(); st = blank(); }, _drain: () => Promise.all([...st.pending]), _onTrade: onTrade, _open: open,
+  URLS, LOCK_ID, start, halt, plan, health, coveredSince, covering, live,
+  _state: () => st, _reset: () => { halt(); st = blank(); }, _drain: () => Promise.all([...st.pending]), _onTrade: onTrade, _open: open, _coins: () => coins(),
   _setSocket: fn => { makeSocket = fn || (url => new WebSocket(url)); },
 };

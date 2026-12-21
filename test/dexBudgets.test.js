@@ -304,10 +304,21 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
   // Copying switched off while the coin's checks run (the followers are read alongside them): not bought (#205 review).
   const checksService = require('../src/checks/service');
-  const realCoinChecks = checksService.coinChecks;
+  const realCoinChecks = checksService.coinChecks, realQuery = db.query;
+  // Switched off once the followers' budgets have been read, so the recheck before buying is what stops it (switched
+  // off before that read, it would end at "No copy budget follows this wallet", which CI's timing once did).
+  let budgetsRead;
+  db.query = function (sql, ...rest) {
+    const q = realQuery.call(this, sql, ...rest);
+    if (/FROM followed_wallets f JOIN dex_budgets/.test(sql)) budgetsRead = q;
+    return q;
+  };
   checksService.coinChecks = async (...a) => {
-    await db.query('UPDATE followed_wallets SET auto_copy = false WHERE address = $1', [FOLLOWED]);
-    return realCoinChecks.apply(checksService, a);
+    const out = await realCoinChecks.apply(checksService, a);
+    assert.ok(budgetsRead, 'the followers\' budgets are read while the checks run');
+    await budgetsRead;
+    await realQuery.call(db, 'UPDATE followed_wallets SET auto_copy = false WHERE address = $1', [FOLLOWED]);
+    return out;
   };
   try {
     const sentBefore = chain.sent.length;
@@ -317,6 +328,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(chain.sent.length, sentBefore, 'nothing sent');
   } finally {
     checksService.coinChecks = realCoinChecks;
+    db.query = realQuery;
     await db.query('UPDATE followed_wallets SET auto_copy = true WHERE address = $1', [FOLLOWED]);
   }
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });

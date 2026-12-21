@@ -46,8 +46,10 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const readLease = require('../lib/readLease'); // one read of a trader at a time (the poll's or the feed's)
 const services = require('../admin/services');
 const pm = require('../providers/polymarket');
 const auto = require('./auto');
@@ -58,7 +60,6 @@ const builders = require('./builders');
 
 const MAX_FOLLOWS = 10; // traders one account may follow at once
 const LOCK_ID = 727005; // one reader at a time (meme budgets 727004, hyperliquid copy 727003)
-const LEADER_LOCK_ID = 727044; // with the trader's address hashed: one read of a trader at a time (the poll's or the feed's)
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const MIN_COPY_USD = 5;
 const LOOKBACK_S = 120;
@@ -409,8 +410,9 @@ async function finish(id, status, x = {}) {
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
-async function send(row, built, { exit = false } = {}) {
+async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
+  let posting = false; // past the lease's last check: it goes out
   let answer;
   try {
     // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing. If it can't be
@@ -423,7 +425,19 @@ async function send(row, built, { exit = false } = {}) {
     }
     const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
-    answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
+    // The read's lease, once more just before signing, then checked as the order is posted (#206 review): renewed for
+    // LEASE_S, and posted only while most of that is left (lease.held), so no other read can have taken the trader, and
+    // copied their next trade, before this one goes out. Lost or too old, nothing is sent (LeaseLost, see stalledRow).
+    answer = await auto.sendAsSession(built, async hash => {
+      await lease.fence();
+      sent = true;
+      return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+    }, async () => {
+      // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
+      await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
+      lease.held();
+      posting = true;
+    });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
@@ -434,8 +448,9 @@ async function send(row, built, { exit = false } = {}) {
     return await finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
   } catch (err) {
     // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
-    // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash.
-    if (sent) {
+    // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash. Signed and stopped before
+    // posting (the lease), it was never sent.
+    if (sent && !(err instanceof readLease.LeaseLost && !posting)) {
       return finish(row.id, 'unknown', { order_id: answer?.orderID, error: answer
         ? `It was sent, but its result couldn't be recorded (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.`
         : `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
@@ -445,6 +460,17 @@ async function send(row, built, { exit = false } = {}) {
 }
 
 const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
+
+/** Why a copy a stalled read recorded wasn't sent (see stalled()). */
+const STALLED = {
+  BUY: 'Not copied: RektBull\'s read of this trader stalled before copying it and a later read had taken over, so it wasn\'t copied out of order. Nothing was sent.',
+  SELL: 'The trader sold, but RektBull\'s read of them stalled before copying it and a later read had taken over, so it wasn\'t copied out of order: nothing was sold. Sell it on this page if you want out.',
+};
+/** A copy order recorded, then its read's lease lost before it was sent: skipped, saying why, and the read ends. */
+async function stalledRow(row, side, err) {
+  await finish(row.id, 'skipped', { error: STALLED[side] });
+  throw err;
+}
 
 /**
  * A book a trader can set the price of (audit B, finding 5): copies are priced from the trader's own fill, so in a thin
@@ -487,14 +513,17 @@ async function thinRefusal(book, market, f, sess) {
 }
 
 /** The trader bought: a fill-and-kill buy within the user's limits and price limit, or the reason it wasn't. */
-async function copyBuy(f, sess, sig) {
+async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
   if (Number(sig.usd) < Number(f.min_leader_usd)) return null; // smaller than the user's minimum: not a signal for them
   if (await services.isPaused('predictions') || await services.isPaused('predictions_copy')) return skip(f, sess, sig, 'Automatic copies are paused by RektBull for now: nothing was bought.');
   const why = await auto.blockedReason(sess);
   if (why) return skip(f, sess, sig, `Not copied: ${why}.`);
   const limit = Math.min(0.999, Number(sig.price) + Number(f.max_over_cents) / 100);
   // The 24-hour check and the record under the session's lock, with the AI's entries for the same key (audit B, 3).
+  // Fenced (lib/readLease.js): a read whose lease another read has taken since records no order, so it can't send one
+  // after that read's later trades (#206 review). The session's lock first, then the trader's row, as everywhere.
   const got = await auto.withSessionLock(sess.id, async c => {
+    await lease.fence(c);
     const room = Number(sess.max_day_usd) - await auto.usedToday(sess.id, c);
     const amount = floor2(Math.min(Number(f.order_usd), Number(sess.max_order_usd), room));
     if (amount < MIN_COPY_USD) return { full: true };
@@ -516,8 +545,9 @@ async function copyBuy(f, sess, sig) {
     if (Number(built.summary.price) > limit) {
       return finish(row.id, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
     }
-    return await send(row, built);
+    return await send(row, built, { lease });
   } catch (err) {
+    if (err instanceof readLease.LeaseLost) return stalledRow(row, 'BUY', err);
     return refusedOr(row, err);
   }
 }
@@ -545,7 +575,7 @@ async function buyPending(followId, assetId) {
 }
 
 /** The trader sold: sell the same share of what copying bought for them, at no less than their price minus the limit. */
-async function copySell(f, sess, sig) {
+async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
   if (!f.follow_sells) return null;
   const copied = await copiedShares(f.id, sig.token_id);
   if (!(copied >= 0.01)) {
@@ -567,12 +597,21 @@ async function copySell(f, sess, sig) {
   // Polymarket's figures can lag a copy bought moments ago: when they show none, what copying bought is tried (Polymarket
   // refuses a sale of shares the wallet doesn't hold, and the reason is recorded).
   const mine = held >= 0.01 ? Math.min(copied, held) : copied;
-  const fraction = after < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (after + Number(sig.shares)));
-  let shares = floor2(mine * fraction);
-  const row = await record(f, sess, sig, { shares, price_limit: floor });
+  const fraction = left => (left < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (left + Number(sig.shares))));
+  let shares = floor2(mine * fraction(after));
+  const row = await db.tx(async c => { await lease.fence(c); return record(f, sess, sig, { shares, price_limit: floor }, c); }); // fenced, as a buy
   if (!row) return null;
   try {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
+    // What the trader has left, also from Polygon itself: the Data API's positions can lag a sale it hasn't indexed yet
+    // (seen first in its fill), and a sale of all 100 would then read as half (#203 review). The lower of the two is
+    // taken; when Polygon can't be read, the Data API's alone.
+    try {
+      const chain = await require('./wallets').sharesOf(sig.leader, sig.token_id, { positionSystem: market.position_system });
+      if (chain < after) { after = chain; shares = floor2(mine * fraction(after)); }
+    } catch (err) {
+      logger.warn('Polymarket copy: the trader\'s shares couldn\'t be read from Polygon (the Data API\'s figure is used)', { leader: sig.leader, token: sig.token_id, error: err.message });
+    }
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
     let thin;
@@ -587,16 +626,17 @@ async function copySell(f, sess, sig) {
     if (Number(built.summary.price) < floor) {
       return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
-    return await send(row, built, { exit: true });
+    return await send(row, built, { exit: true, lease });
   } catch (err) {
+    if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
   }
 }
 
 /** One signal for one follow: an alert, and an automatic copy when the follow has them. */
-async function onSignal(f, sig) {
+async function onSignal(f, sig, lease = readLease.UNFENCED) {
   await alert(f, sig);
-  return copyOne(f, sig);
+  return copyOne(f, sig, lease);
 }
 
 /** The alert for one signal, if the follow has them (once per signal: deduplicated). */
@@ -616,13 +656,8 @@ async function alert(f, sig) {
 }
 
 /** The automatic copy of one signal, when the follow has them. */
-async function copyOne(f, sig) {
-  const automatic = f.automatic && !autoWhyOff();
-  if (!automatic) return null;
-  // Only what copying would act on: a buy at least the user's minimum; a sale of something copying bought for this trader.
-  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
-    : f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id));
-  if (!relevant) return null;
+async function copyOne(f, sig, lease = readLease.UNFENCED) {
+  if (!(await wouldCopy(f, sig))) return null;
   if (Date.now() / 1000 - Number(sig.traded_at) > env.polymarketCopyMaxAgeS) {
     const late = `Read ${Math.round((Date.now() / 1000 - Number(sig.traded_at)) / 60)} minutes after the trade, too late to copy at the trader's price: nothing was sent.`;
     return skip(f, null, sig, sig.side === 'SELL' ? `${late} Sell it on this page if you want out.` : late);
@@ -632,28 +667,44 @@ async function copyOne(f, sig) {
     await db.query(`UPDATE polymarket_copy_follows SET automatic = false WHERE id = $1`, [f.id]);
     return skip(f, null, sig, 'Your automatic-trading key has ended, so automatic copies are off: copy by hand, or turn automatic trading on again.');
   }
-  return sig.side === 'BUY' ? copyBuy(f, sess, sig) : copySell(f, sess, sig);
+  return sig.side === 'BUY' ? copyBuy(f, sess, sig, lease) : copySell(f, sess, sig, lease);
 }
 
 /** A trade the follow couldn't be read for, just before copying it, with the follow as the pass read it: its alert (as
  *  for any trade), and a failed copy if it would have copied it (a sale: of something copying bought for this trader). */
 async function readFailed(f, sig, err) {
   await alert(f, sig);
-  if (!f.automatic || autoWhyOff()) return null;
-  const relevant = sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
-    : f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id));
-  if (!relevant) return null;
+  if (!(await wouldCopy(f, sig))) return null;
   const why = String(err.message).slice(0, 120);
   return record(f, null, sig, { status: 'failed', error: sig.side === 'SELL'
     ? `The trader sold, but RektBull couldn't read your copy settings just before selling (${why}): nothing was sold. Sell it on this page if you want to.`
     : `Not copied: RektBull couldn't read your copy settings just before copying (${why}). Nothing was sent.` });
 }
 
+/** Whether an automatic copy would act on this signal: a buy at least the user's minimum; a sale of something copying
+ *  bought for this trader. */
+async function wouldCopy(f, sig) {
+  if (!f.automatic || autoWhyOff()) return false;
+  return sig.side === 'BUY' ? Number(sig.usd) >= Number(f.min_leader_usd)
+    : Boolean(f.follow_sells && (await copiedShares(f.id, sig.token_id) >= 0.01 || await buyPending(f.id, sig.token_id)));
+}
+
+/**
+ * A trade this read recorded but stopped before copying, its lease another read's by then (#206 review): only this read
+ * would have copied it (the signal is recorded, so no other read takes it as new), and copying it now could land after
+ * that read's later trades. Its alert, as for any trade, and a skipped copy that says why, if it would have copied it.
+ */
+async function stalled(f, sig) {
+  await alert(f, sig);
+  if (!(await wouldCopy(f, sig))) return null;
+  return record(f, null, sig, { status: 'skipped', error: STALLED[sig.side] });
+}
+
 /**
  * Reads one trader from where it was left (less two minutes), records their new trades, and copies them. `via`: what
  * started the read ('stream': the live feed saw their trade; 'poll').
  */
-async function watch(leader, { via = 'poll' } = {}) {
+async function watch(leader, { via = 'poll', lease = readLease.UNFENCED } = {}) {
   await db.query('UPDATE polymarket_copy_leaders SET checked_at = now() WHERE leader = $1', [leader]);
   const { rows: [l] } = await db.query('SELECT * FROM polymarket_copy_leaders WHERE leader = $1', [leader]);
   if (!l) return 0;
@@ -663,9 +714,14 @@ async function watch(leader, { via = 'poll' } = {}) {
     return 0;
   }
   const groups = groupTrades(read.trades).filter(g => g.traded_at >= Number(l.since) - LOOKBACK_S).reverse(); // oldest first
-  const n = await signals(leader, l, groups, via);
+  const n = await signals(leader, l, groups, via, lease);
   const newest = Math.max(Number(l.since), ...groups.map(g => g.traded_at));
-  await db.query('UPDATE polymarket_copy_leaders SET since = $2, read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
+  // Never moved back, and fenced: a read whose lease lapsed (readLease) and finishes late can't undo a later read's
+  // progress. Its signals and orders are unique per trade and per follow, so it can't copy a trade twice either.
+  await db.tx(async c => {
+    await lease.fence(c);
+    await c.query('UPDATE polymarket_copy_leaders SET since = GREATEST(since, $2), read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
+  });
   return n;
 }
 
@@ -675,18 +731,33 @@ async function watch(leader, { via = 'poll' } = {}) {
  * check: confirmed_at, and the Data API's block time for its traded_at (a fill's is when its log arrived, unless the node
  * gave the block's). A gap between the two is logged; the copy has already been made from the fill.
  */
-async function signals(leader, l, groups, via) {
+async function signals(leader, l, groups, via, lease = readLease.UNFENCED) {
   const fresh = [];
+  let lost = null; // the lease another read's (#206 review): nothing more recorded or copied, and the read ends
   for (const g of groups) {
-    const { rows } = await db.query(
-      `INSERT INTO polymarket_copy_signals (leader, side, token_id, condition_id, slug, event_slug, title, outcome, price, shares, usd, traded_at, tx_hash, via)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (leader, tx_hash, token_id, side) DO NOTHING RETURNING *`,
-      [leader, g.side, g.token_id, g.condition_id, g.slug, g.event_slug, g.title, g.outcome, g.price.toFixed(6), g.shares.toFixed(6), g.usd.toFixed(6), g.traded_at, g.tx_hash, via]);
+    let rows;
+    try {
+      ({ rows } = await db.tx(async c => {
+        await lease.fence(c);
+        return c.query(
+          `INSERT INTO polymarket_copy_signals (leader, side, token_id, condition_id, slug, event_slug, title, outcome, price, shares, usd, traded_at, tx_hash, via)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (leader, tx_hash, token_id, side) DO NOTHING RETURNING *`,
+          [leader, g.side, g.token_id, g.condition_id, g.slug, g.event_slug, g.title, g.outcome, g.price.toFixed(6), g.shares.toFixed(6), g.usd.toFixed(6), g.traded_at, g.tx_hash, via]);
+      }));
+    } catch (err) {
+      if (!(err instanceof readLease.LeaseLost)) throw err;
+      lost = err;
+      break;
+    }
     if (!rows.length) { if (via !== 'fill') await confirm(leader, g); continue; }
-    // A transaction already copied from its fills but shown by the Data API as another outcome or side: recorded, never
-    // copied a second time (it would be the same trade); logged, since the two should agree.
+    // A market already copied from this transaction's fills but shown by the Data API as another outcome or side:
+    // recorded, never copied a second time (it would be the same trade); logged, since the two should agree. Another
+    // market in the same transaction is another trade, copied as usual (#203 review). A trade the Data API names no
+    // market for can't be told apart, so it isn't copied a second time either.
     if (via !== 'fill') {
-      const { rows: [f] } = await db.query(`SELECT id FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = $2 AND via = 'fill' LIMIT 1`, [leader, g.tx_hash]);
+      const { rows: [f] } = await db.query(
+        `SELECT id FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = $2 AND via = 'fill' AND ($3::text IS NULL OR condition_id IS NULL OR condition_id = $3) LIMIT 1`,
+        [leader, g.tx_hash, g.condition_id || null]);
       if (f) {
         logger.warn('Polymarket copy: the Data API shows a trade its fills didn\'t (not copied again)', { leader, tx: g.tx_hash, signal: Number(rows[0].id), fill_signal: Number(f.id), token: g.token_id, side: g.side });
         continue;
@@ -697,25 +768,52 @@ async function signals(leader, l, groups, via) {
   }
   if (fresh.length) {
     const { rows: follows } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active' ORDER BY created_at`, [leader]);
-    for (const sig of fresh) {
-      for (const first of follows) {
-        if (Math.floor(new Date(first.created_at).getTime() / 1000) > Number(sig.traded_at)) continue; // before this user followed (block times are whole seconds)
-        // Each signal with the follow as it is now: a stop or a change saved during the pass applies to the next signal.
-        // A failed read fails this follow's copy of this signal only, as a failed copy does, never the rest of the pass.
-        let f;
-        try {
-          ({ rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]));
-        } catch (err) {
-          logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message });
-          // The signal is already recorded, so no later pass copies it: say so on the page, as a failed copy.
-          await readFailed(first, sig, err).catch(e => logger.error('Polymarket copy failure not recorded', { follow: first.id, signal: sig.id, error: e.message }));
-          continue;
+    const before = (first, sig) => Math.floor(new Date(first.created_at).getTime() / 1000) > Number(sig.traded_at); // before this user followed (block times are whole seconds)
+    const done = new Set();
+    const copyAll = async () => {
+      for (const sig of fresh) {
+        for (const first of follows) {
+          if (before(first, sig)) continue;
+          // Each signal with the follow as it is now: a stop or a change saved during the pass applies to the next signal.
+          // A failed read fails this follow's copy of this signal only, as a failed copy does, never the rest of the pass.
+          let f;
+          try {
+            ({ rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE status = 'active' AND id = $1`, [first.id]));
+          } catch (err) {
+            logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message });
+            // The signal is already recorded, so no later pass copies it: say so on the page, as a failed copy.
+            await readFailed(first, sig, err).catch(e => logger.error('Polymarket copy failure not recorded', { follow: first.id, signal: sig.id, error: e.message }));
+            done.add(`${sig.id}|${first.id}`);
+            continue;
+          }
+          if (f) {
+            await onSignal(f, sig, lease).catch(err => {
+              if (err instanceof readLease.LeaseLost) throw err; // the read ends: see below
+              logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message });
+            });
+          }
+          done.add(`${sig.id}|${first.id}`);
         }
-        if (f) await onSignal(f, sig).catch(err => logger.error('Polymarket copy failed', { follow: first.id, signal: sig.id, error: err.message }));
+      }
+    };
+    if (!lost) {
+      try { await copyAll(); } catch (err) {
+        if (!(err instanceof readLease.LeaseLost)) throw err;
+        lost = err;
       }
     }
-    logger.info('Polymarket trader read', { leader, via, trades: fresh.length, follows: follows.length });
+    // The trades this read recorded but didn't get to copy: told, as skipped (stalled()), never copied late.
+    if (lost) {
+      for (const sig of fresh) {
+        for (const first of follows) {
+          if (before(first, sig) || done.has(`${sig.id}|${first.id}`)) continue;
+          await stalled(first, sig).catch(e => logger.error('Polymarket copy: a stalled read\'s trade not recorded as skipped', { follow: first.id, signal: sig.id, error: e.message }));
+        }
+      }
+    }
+    logger.info('Polymarket trader read', { leader, via, trades: fresh.length, follows: follows.length, ...(lost ? { stalled: true } : {}) });
   }
+  if (lost) throw lost;
   return fresh.length;
 }
 
@@ -759,7 +857,7 @@ function groupFills(fills) {
  * by Gamma (its token). Not before the trader's first read (it sets where copying starts), and not a trade whose market
  * can't be named: the Data API's read records those.
  */
-async function fromFills(leader, fills) {
+async function fromFills(leader, fills, lease = readLease.UNFENCED) {
   const { rows: [l] } = await db.query('SELECT * FROM polymarket_copy_leaders WHERE leader = $1', [leader]);
   if (!l || !l.read_at) return 0;
   const named = [];
@@ -771,27 +869,19 @@ async function fromFills(leader, fills) {
     try { outcomes = JSON.parse(m.outcomes || '[]'); ids = JSON.parse(m.clobTokenIds || '[]').map(String); } catch { /* unnamed outcome */ }
     named.push({ ...g, condition_id: m.conditionId || null, slug: m.slug, event_slug: m.events?.[0]?.slug || null, title: m.question || null, outcome: outcomes[ids.indexOf(g.token_id)] || null });
   }
-  return named.length ? signals(leader, l, named, 'fill') : 0;
+  return named.length ? signals(leader, l, named, 'fill', lease) : 0;
 }
 
-/** fn() under the trader's own lock: null (nothing done) while another read of them is under way. */
+/** fn(lease) under the trader's own lease: null (nothing done) while another read of them is under way; 0 when the lease
+ *  lapsed during it (lease.fence: it stopped, and the read that has the lease now carries on). */
 async function asLeader(leader, fn) {
-  const client = await db.getPool().connect();
-  try {
-    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok', [LEADER_LOCK_ID, leader]);
-    if (!lock.ok) return null;
-    try {
-      return await fn();
-    } finally {
-      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [LEADER_LOCK_ID, leader]);
-    }
-  } finally {
-    client.release();
-  }
+  const r = await readLease.withLease('polymarket_copy_leaders', leader, fn);
+  if (!r.taken) return null;
+  return r.lost ? 0 : r.value;
 }
 
-/** watch() under the trader's own lock: null (nothing read) while another read of them is under way. */
-const watchOne = (leader, opts) => asLeader(leader, () => watch(leader, opts));
+/** watch() under the trader's own lease: null (nothing read) while another read of them is under way. */
+const watchOne = (leader, opts = {}) => asLeader(leader, lease => watch(leader, { ...opts, lease }));
 
 /**
  * The live feed saw `leader`'s orders fill in transactions `txs` (copyStream.js), with what each log says filled
@@ -810,7 +900,7 @@ async function readNow(leader, txs = [], { forMs = READ_NOW_FOR_MS, fills = [] }
   let n = 0;
   if (fills.length && env.polymarketCopyFromFills) {
     for (;;) {
-      const got = await asLeader(leader, () => fromFills(leader, fills));
+      const got = await asLeader(leader, lease => fromFills(leader, fills, lease));
       if (got !== null) { n += got; break; }
       if (Date.now() > until) break;
       await wait(100); // another read of them: then again
@@ -843,15 +933,15 @@ async function tick() {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!lock.ok) return 0;
     try {
-      // Since when the feed has been live (null: it isn't). A trader last read before then isn't covered by it yet.
-      const live = await require('./copyStream').coveredSince().catch(() => null);
+      // The traders the feed covers, each since the pass that subscribed them (null: it isn't live). One read before
+      // then, or not subscribed yet, is read at the poll's pace (lib/feedCoverage.js).
+      const cov = await require('./copyStream').covering().catch(() => null);
       const { rows } = await db.query(
         `SELECT l.leader FROM polymarket_copy_leaders l
          WHERE EXISTS (SELECT 1 FROM polymarket_copy_follows f WHERE f.leader = l.leader AND f.status = 'active')
-           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
-             OR (l.checked_at < $3::timestamptz AND l.checked_at < now() - make_interval(secs => $4)))
-         ORDER BY l.checked_at NULLS FIRST LIMIT $2`,
-        [(live ? env.polymarketCopyBackstopMs : env.polymarketCopyPollMs) / 1000 - 1, env.polymarketCopyMaxLeaders, live ? new Date(live) : null, env.polymarketCopyPollMs / 1000 - 1]);
+           AND ${coverage.dueSql(2)}
+         ORDER BY l.checked_at NULLS FIRST LIMIT $1`,
+        [env.polymarketCopyMaxLeaders, ...coverage.dueParams(cov, env.polymarketCopyBackstopMs, env.polymarketCopyPollMs)]);
       let n = 0;
       // One being read by the feed just now is skipped: that read is newer.
       for (const r of rows) n += await watchOne(r.leader).then(x => x || 0, err => { logger.error('Polymarket copy read failed', { leader: r.leader, error: err.message }); return 0; });
@@ -906,15 +996,24 @@ async function delays(days = 7) {
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p90_s
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
+  // A fill the Data API never showed says only that the trader's trade wasn't corroborated; what was done for followers
+  // is their copy orders' own status, counted apart (#203 review): only an order that was signed (signed_at, set just
+  // before it's posted; its hash is kept before signing, so isn't proof), so may have been sent; not a copy recorded
+  // and never signed, nor one whose signing failed (#206 review). An order the service stopped between signing and
+  // posting counts too: it can't be told apart, so it's counted as maybe sent.
   const { rows: [u] } = await db.query(
-    `SELECT count(*)::int AS n FROM polymarket_copy_signals
-      WHERE via = 'fill' AND confirmed_at IS NULL AND created_at > now() - make_interval(days => $1) AND created_at < now() - interval '10 minutes'`, [days]);
+    `SELECT count(*)::int AS n,
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.signed_at IS NOT NULL
+                                             AND o.status NOT IN ('skipped', 'refused', 'failed')))::int AS sent
+       FROM polymarket_copy_signals s
+      WHERE s.via = 'fill' AND s.confirmed_at IS NULL AND s.created_at > now() - make_interval(days => $1) AND s.created_at < now() - interval '10 minutes'`, [days]);
   const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
   return {
     days,
     seen: rows.map(x => ({ via: x.via, signals: x.signals, p50_s: r(x.p50_s), p90_s: r(x.p90_s) })),
     placed: { orders: o?.orders || 0, p50_s: r(o?.p50_s), p90_s: r(o?.p90_s) },
     unconfirmed: u?.n || 0,
+    unconfirmed_sent: u?.sent || 0,
     note: 'Polymarket times a trade in whole seconds (its block time), so each figure may be up to a second over.',
     source: 'polymarket_copy_signals (the trade\'s block time, from Polymarket\'s Data API) and polymarket_copy_orders (when the automatic copy was placed)',
   };

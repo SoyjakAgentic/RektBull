@@ -42,6 +42,7 @@
  */
 const db = require('../config/db');
 const logger = require('../config/logger');
+const env = require('../config/env');
 const yellowstone = require('../providers/yellowstone');
 const prices = require('../providers/prices');
 const { cached } = require('../lib/cache');
@@ -182,7 +183,7 @@ async function prepare(room) {
 
 const OWN = 'wallets';
 const OWN_REFRESH_MS = 60_000;
-const own = { control: null, stop: null, timer: null, open: false };
+const own = { control: null, stop: null, timer: null, sweep: null, open: false };
 const ownStatus = () => (own.control ? { commitment: 'processed', ...yellowstone.status(OWN) } : null);
 
 /**
@@ -210,6 +211,11 @@ async function refreshOwn() {
 
 /** The stream's leader starts it (pumpStream.js) and stops it with its own. */
 async function startStream() {
+  // The pending sales' sweep, while this instance leads (pending sales of an earlier leader included).
+  if (!own.sweep && env.databaseUrl) {
+    own.sweep = setInterval(() => sweep().catch(err => logger.warn('solana tracker: pending sales not swept', { error: err.message })), SWEEP.everyMs);
+    own.sweep.unref?.();
+  }
   if (own.control || !yellowstone.configured()) return;
   own.control = { stopped: false, commitment: 'processed' };
   const run = () => refreshOwn().catch(err => logger.warn('solana tracker: its own stream not refreshed', { error: err.message }));
@@ -219,6 +225,8 @@ async function startStream() {
 }
 function stopStream() {
   clearInterval(own.timer);
+  clearInterval(own.sweep);
+  own.sweep = null;
   if (own.control) own.control.stopped = true; // an open still under way is closed when it finishes (yellowstone.js)
   own.stop?.();
   Object.assign(own, { control: null, stop: null, timer: null, open: false });
@@ -230,62 +238,139 @@ function stopStream() {
  * A followed wallet's sale fires its copies' exits (walletTracker.copySold: one-tap copies' sell-with-wallet orders, and
  * copy budgets' positions). Those need the sale to have happened, so one first seen at "processed" waits until its
  * block is confirmed: by Solana's RPC (getSignatureStatuses, every half second for up to 15 seconds) or by the shared
- * stream, at "confirmed", bringing the same sale, whichever is first. Not confirmed by then (its block dropped, or the
- * RPC unreachable and the shared stream not carrying the wallet): its exits don't fire, logged.
+ * stream, at "confirmed", bringing the same sale, whichever is first. It's kept in solana_pending_sales, not only in
+ * memory (#203 review): past those 15 seconds, or after a restart, a sweep (every SWEEP.everyMs, while this instance
+ * leads the stream) reads the rest from the RPC, and fires each once it's confirmed, or drops it once it failed or
+ * SWEEP.dropAfterMs have passed without a confirmation (its block dropped): then its exits don't fire, logged. Its exits
+ * are the copies that were open when the sale was seen: one opened since isn't sold for it (nor one closed and reopened
+ * since, which has a later opened_at). The pending row is written in the same transaction as the trade, and marked
+ * fired in the same transaction as the exits it requests, so neither can be recorded without the other (#206 review).
  */
 const CONFIRM = { waitMs: 15_000, everyMs: 500 };
-const unconfirmed = new Map(); // `${tx}:${wallet}:${token}` -> the sale
+const SWEEP = { everyMs: 3000, dropAfterMs: 5 * 60_000 };
+const waiting = new Set(); // pending ids this instance is polling quickly
 const confirming = new Set();
-const saleKey = d => `${d.tx}:${d.wallet}:${d.token}`;
 
-async function saleConfirmed(key) {
-  const d = unconfirmed.get(key);
-  if (!d) return;
-  unconfirmed.delete(key);
-  await require('./walletTracker').copySold(d);
+/**
+ * Fires a pending sale's exits, once (whichever confirmation comes first claims it): the claim and both exits' requests
+ * in one transaction, so a failure leaves it pending for the sweep, never fired with an exit missing.
+ */
+async function fire(id) {
+  return db.tx(async c => {
+    const { rows: [p] } = await c.query(
+      `UPDATE solana_pending_sales SET fired_at = now() WHERE id = $1 AND fired_at IS NULL AND dropped_at IS NULL RETURNING *`, [id]);
+    if (!p) return 0;
+    return require('./walletTracker').copySold(p.sale, { positions: p.positions, orders: p.orders.map(Number) }, c);
+  }).catch(err => {
+    logger.warn('solana tracker: a sale\'s exits not requested (it stays pending, tried again)', { pending: id, error: err.message });
+    return 0;
+  });
+}
+async function drop(id, why) {
+  const { rowCount } = await db.query(`UPDATE solana_pending_sales SET dropped_at = now(), dropped_why = $2 WHERE id = $1 AND fired_at IS NULL AND dropped_at IS NULL`, [id, why]);
+  return rowCount;
 }
 
-async function awaitConfirmed(key, signature) {
+/** A sale brought by the shared stream at "confirmed": one waiting here is confirmed. */
+async function saleConfirmed(d) {
+  const { rows: [p] } = await db.query(`SELECT id FROM solana_pending_sales WHERE tx = $1 AND wallet = $2 AND token = $3`, [d.tx, d.wallet, d.token]);
+  if (p) await fire(p.id);
+}
+
+const statusOf = (signatures, history) => require('../providers/rpc').solanaRpc('getSignatureStatuses', [signatures, { searchTransactionHistory: history }])
+  .then(r => r?.value || []);
+const confirmed = s => s && !s.err && (s.confirmationStatus === 'confirmed' || s.confirmationStatus === 'finalized');
+
+async function awaitConfirmed(id, signature) {
   const until = Date.now() + CONFIRM.waitMs;
-  while (unconfirmed.has(key) && Date.now() < until) {
-    await new Promise(r => setTimeout(r, CONFIRM.everyMs));
-    if (!unconfirmed.has(key)) return;
-    const s = await require('../providers/rpc').solanaRpc('getSignatureStatuses', [[signature], { searchTransactionHistory: false }])
-      .then(r => r?.value?.[0] ?? null).catch(() => undefined);
-    if (s?.err) { unconfirmed.delete(key); return; } // it failed: nothing was sold
-    if (s && (s.confirmationStatus === 'confirmed' || s.confirmationStatus === 'finalized')) return saleConfirmed(key);
-  }
-  if (unconfirmed.delete(key)) logger.warn('solana tracker: a sale seen at "processed" was not confirmed; the copies that sell with it were not sold', { tx: signature });
+  try {
+    while (Date.now() < until) {
+      await new Promise(r => setTimeout(r, CONFIRM.everyMs));
+      const { rows: [p] } = await db.query('SELECT fired_at, dropped_at FROM solana_pending_sales WHERE id = $1', [id]);
+      if (!p || p.fired_at || p.dropped_at) return;
+      const s = await statusOf([signature], false).then(v => v[0] ?? null).catch(() => undefined);
+      if (s?.err) { await drop(id, 'the sale failed: nothing was sold'); return; }
+      if (confirmed(s)) { await fire(id); return; }
+    }
+  } finally { waiting.delete(id); }
+  // Not confirmed yet: the sweep reads it from here.
 }
 
-function sold(d, processed) {
-  if (!processed) return require('./walletTracker').copySold(d);
-  const key = saleKey(d);
-  unconfirmed.set(key, d);
-  const p = awaitConfirmed(key, d.tx).catch(err => logger.warn('solana tracker: a sale\'s confirmation not read', { tx: d.tx, error: err.message }))
-    .finally(() => confirming.delete(p));
-  confirming.add(p);
+/** The pending sales nobody here is polling (past the quick wait, or from before a restart): confirmed, failed or too old. */
+async function sweep() {
+  const { rows } = await db.query(
+    `SELECT id, tx, seen_at FROM solana_pending_sales WHERE fired_at IS NULL AND dropped_at IS NULL ORDER BY seen_at LIMIT 256`);
+  const due = rows.filter(r => !waiting.has(Number(r.id)));
+  if (!due.length) return 0;
+  const statuses = await statusOf(due.map(r => r.tx), true);
+  let n = 0;
+  for (const [i, r] of due.entries()) {
+    const s = statuses[i] ?? null;
+    if (s?.err) { await drop(r.id, 'the sale failed: nothing was sold'); continue; }
+    if (confirmed(s)) { await fire(r.id); n++; continue; }
+    if (Date.now() - new Date(r.seen_at).getTime() > SWEEP.dropAfterMs && await drop(r.id, 'never confirmed (its block dropped): nothing was sold')) {
+      logger.warn('solana tracker: a sale seen at "processed" was not confirmed; the copies that sell with it were not sold', { tx: r.tx });
+    }
+  }
+  return n;
+}
+
+/**
+ * A sale seen at "processed", kept pending in `c` (the trade's own transaction), bound to the copies open now: the
+ * exits it fires once confirmed are these, never one opened meanwhile: only those opened by `seenAt` (the database's
+ * clock when the sale arrived, read before its symbols and price, which take a while; #206 review). Positions with their
+ * opened_at, so one closed and reopened under the same row since isn't one of them. Its id, or null if it was kept already.
+ */
+async function keepPending(c, d, seenAt) {
+  const { rows: [p] } = await c.query(
+    `INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders)
+     SELECT $1, $2, $3, $4,
+            (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'opened_at', opened_at) ORDER BY id), '[]'::jsonb)
+               FROM sol_budget_positions WHERE copy_wallet = $2 AND mint = $3 AND state = 'open' AND sell_requested IS NULL AND opened_at <= $5),
+            (SELECT COALESCE(array_agg(id ORDER BY id), '{}')
+               FROM solana_orders WHERE copy_wallet = $2 AND token = $3 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now() AND created_at <= $5)
+     ON CONFLICT (tx, wallet, token) DO NOTHING RETURNING id`,
+    [d.tx, d.wallet, d.token, JSON.stringify(d), seenAt]);
+  return p ? Number(p.id) : null;
+}
+
+/** A confirmed sale fires its exits at once; a pending one (kept with its trade) is polled for its confirmation here. */
+async function sold(d, pendingId) {
+  if (pendingId === undefined) return require('./walletTracker').copySold(d);
+  if (pendingId === null) return null;
+  const id = pendingId;
+  waiting.add(id);
+  const w = awaitConfirmed(id, d.tx).catch(err => logger.warn('solana tracker: a sale\'s confirmation not read', { tx: d.tx, error: err.message }))
+    .finally(() => confirming.delete(w));
+  confirming.add(w);
   return null;
 }
 
 /** Records one trade and alerts its followers (within ALERTS_PER_MINUTE). */
-async function handle(tx, t, { processed = false } = {}) {
+async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   const wt = require('./walletTracker');
+  const keptAt = t.side === 'sell' && processed ? (seenAt || arrivedAt()) : null; // read below, after the symbols and price
   const sym = (await symbols([t.token, ...(t.other.token && !QUOTE[t.other.token] ? [t.other.token] : [])]));
   const d = {
     chain: 'solana', wallet: t.wallet, tx: tx.signature, block: tx.slot ? Number(tx.slot) : 0, side: t.side, token: t.token, symbol: sym[t.token] || null,
     amount_whole: whole(t.amount_raw, t.decimals), other: { ...t.other, symbol: t.other.symbol || sym[t.other.token] || null }, usd: await worth(t),
   };
-  const { rows } = await db.query(
+  const insert = q => q.query(
     `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token, symbol, amount, other, usd)
      VALUES ('solana', $1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (chain, tx_hash, wallet, token, side) DO NOTHING RETURNING id`,
-    [d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]);
+    [d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]).then(r => r.rows);
+  // A sale seen at "processed": the trade and its pending exits in one transaction, so a retry never finds the trade
+  // recorded without them (#206 review).
+  let pendingId; // undefined: not kept pending (fires at once)
+  const rows = d.side === 'sell' && processed
+    ? await keptAt.then(at => db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, at); return r; }))
+    : await insert(db);
   if (!rows.length) {
     // Seen already. A sale first seen at "processed", now brought by the shared stream at "confirmed": confirmed.
-    if (d.side === 'sell' && !processed) await saleConfirmed(saleKey(d));
+    if (d.side === 'sell' && !processed) await saleConfirmed(d);
     return 0;
   }
-  if (d.side === 'sell') await sold(d, processed); // the copies that sell with this wallet, alerted or not
+  if (d.side === 'sell') await sold(d, pendingId); // the copies that sell with this wallet, alerted or not
   // A buy someone copies automatically (copy budgets, trade/sniper.js): the trade service checks and buys it at once,
   // whatever the alerts' own limit below.
   if (d.side === 'buy') await require('../trade/sniper').onFollowedBuy(d.wallet, d.token, d.tx, tx);
@@ -303,12 +388,25 @@ async function handle(tx, t, { processed = false } = {}) {
   return n;
 }
 
+/**
+ * When a sale seen at "processed" arrived, read at once: the database's clock (what positions' opened_at is set by), or,
+ * if that read fails, this process's clock at the same moment, never a later reading (#206 review).
+ */
+function arrivedAt() {
+  const here = new Date();
+  return db.query('SELECT now() AS at').then(r => r.rows[0].at, () => here);
+}
+
 /** One transaction from a stream (`processed`: their own): the followed wallets' trades in it, handled one at a time, in order. */
 function onTransaction(tx, opts = {}) {
   if (!watched.size) return;
   const trades = tradesIn(tx, watched);
-  for (const t of trades) chain = chain.then(() => handle(tx, t, opts)).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
+  // A sale seen at "processed" sells only the copies open when it arrived: the time read now, not after the trades
+  // queued ahead of it (#206 review).
+  let seenAt = null;
+  if (opts.processed && trades.some(t => t.side === 'sell')) seenAt = arrivedAt();
+  for (const t of trades) chain = chain.then(() => handle(tx, t, { ...opts, seenAt })).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
 }
 
-module.exports = { PREFIX, QUOTE, MIN_SOL_LAMPORTS, walletsWatched, tradesIn, prepare, onTransaction, handle, startStream, stopStream, refreshOwn, summary: summaryNow, CONFIRM, _drain: () => chain.then(() => Promise.all([...confirming])), _set: w => { watched = new Set(w); },
+module.exports = { PREFIX, QUOTE, MIN_SOL_LAMPORTS, walletsWatched, tradesIn, prepare, onTransaction, handle, startStream, stopStream, refreshOwn, summary: summaryNow, CONFIRM, SWEEP, sweep, _drain: () => chain.then(() => Promise.all([...confirming])), _set: w => { watched = new Set(w); },
   _setFollowed: (w, room) => { latest = w; sharedRoom = room; recount(); }, _walletsWatched: fn => { readWallets = fn || walletsWatched; } };
