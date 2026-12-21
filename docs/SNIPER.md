@@ -240,7 +240,8 @@ before signing. Now:
   launchpad buy, it also sends that one coin straight away, so the checks service is checking while the trade service
   checks and reads the pools. The checks service runs its own checks with its own reads, into its own memory. It
   never takes a result from the trade service, so a hint can only make it spend its own hourly runs. A signal's one
-  coin doesn't count against those runs: the signature's own check would read the same sources moments later.
+  coin doesn't count against those runs: the signature's own check would read the same sources moments later. With
+  `COIN_CHECKS_AHEAD_PER_HOUR=0` the checks service takes no hint at all, a signal's neither.
 
 **Nothing is decided ahead of time.** A copy still runs every check itself when it fires, and every source keeps its
 usual cache time: the token scan 6 hours, the market 2 minutes, the bundle check 30 minutes. What changes is that

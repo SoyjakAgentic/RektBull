@@ -579,7 +579,8 @@ quote asset and dollars). There is no owner, admin or upgrade path.
   is the state it was signed for. The checks service signs only for a trade it is asked for now (OP-3).
   Coins may be *checked* ahead of time (docs/SNIPER.md, "Checked ahead of time"): the trade service can tell the checks
   service which coins copies are likely to buy, so its sources are read early. It never signs ahead, and it runs the
-  coin's checks again, on its own reads, for every trade it signs.
+  coin's checks again, on its own reads, for every trade it signs. A copy's followers are read while the coin is
+  checked, and each is read again just before its own buy: one who switched copying off meanwhile isn't bought for.
 - Cancelling a budget doesn't end its positions: they stay sellable (at the floor at worst) until 30 days after the
   budget's end. After a breach the user should end positions or withdraw (`endPosition`, `withdraw`) too (OP-7).
 - Tokens sent to the contract itself stay there: nothing sweeps them (OP-8). Native coin forced in (SELFDESTRUCT) is

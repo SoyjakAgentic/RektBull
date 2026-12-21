@@ -578,6 +578,18 @@ async function copySellSignal(chain, wallet, token) {
   return rowCount;
 }
 
+const NOT_COPYING = 'Its owner stopped copying this wallet automatically, or the budget ended, before the buy.';
+/**
+ * Whether the budget's owner still copies `wallet` automatically and the budget is still open, read just before its
+ * buy: the followers are read while the coin's checks run, and the user may switch copying off meanwhile (#205 review).
+ */
+async function stillCopying(budgetId, wallet) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM dex_budgets b JOIN followed_wallets f ON f.account_id = b.account_id AND f.address = $2 AND f.auto_copy
+      WHERE b.id = $1 AND b.state = 'open' AND b.valid_until > now()`, [budgetId, wallet]);
+  return rows.length > 0;
+}
+
 /** One copy signal: the coin checked, the pool found per quote asset, then bought for every follower's budget. */
 async function fireCopy(id) {
   const cfg = config();
@@ -644,6 +656,7 @@ async function fireCopy(id) {
     for (const b of budgets) {
       // Again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier buys sent.
       if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) { out.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
+      if (!(await stillCopying(b.id, sg.wallet))) { out.push({ budget: b.id, skipped: NOT_COPYING }); continue; }
       const rt = routes[b.id];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
       out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, copiedTx: sg.tx_hash, notAfter: sg.not_after }, contract, exec).catch(err => {

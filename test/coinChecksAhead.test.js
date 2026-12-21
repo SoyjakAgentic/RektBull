@@ -103,7 +103,7 @@ test('the checks service takes a hint only for coins it can check, within its ow
   stub(t, env, 'coinChecksAheadPerHour', 0);
   ahead._reset();
   assert.equal(ahead.accept({ coins: [{ chain: 'base', coin: evm(4) }] }).queued, 0, 'off: no hints taken');
-  assert.equal(ahead.accept({ signal: true, coins: [{ chain: 'base', coin: evm(4) }] }).queued, 1, 'a copy\'s coin still is');
+  assert.equal(ahead.accept({ signal: true, coins: [{ chain: 'base', coin: evm(4) }] }).queued, 0, 'nor a copy\'s coin: off is off (#205 review)');
 });
 
 test('the trade service warms the coins followed wallets bought lately, only where a copy budget is open, and tells the checks service', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

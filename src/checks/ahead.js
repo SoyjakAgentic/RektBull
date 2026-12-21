@@ -137,7 +137,8 @@ function hint(coins, { signal = false } = {}) {
 /**
  * The checks service's side: coins the trade service expects copies of. Checked here in the background, with this
  * service's own reads, within its own COIN_CHECKS_AHEAD_PER_HOUR; a signal's one coin (a copy about to ask this service
- * to sign) doesn't count, since that signature's own check would read the same sources moments later. → { queued }.
+ * to sign) doesn't count, since that signature's own check would read the same sources moments later. Off (0), none is
+ * taken, a signal's neither. → { queued }.
  */
 function accept(body = {}) {
   const list = Array.isArray(body.coins) ? body.coins : [];
@@ -155,7 +156,9 @@ function accept(body = {}) {
   }
   const now = Date.now();
   let todo = coins.filter(c => due(c, now));
-  if (!signal) todo = env.coinChecksAheadPerHour ? todo.slice(0, roomNow(now)) : [];
+  // Off (0) is off for a signal's coin too (#205 review); on, a signal's one coin doesn't count against the hour's runs.
+  if (!env.coinChecksAheadPerHour) todo = [];
+  else if (!signal) todo = todo.slice(0, roomNow(now));
   for (const c of todo) signal ? warmed.set(`${c.chain}:${c.coin}`, now) : mark(c, now);
   if (todo.length) {
     pool(todo, warmOne).then(done => {
