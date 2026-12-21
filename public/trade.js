@@ -337,6 +337,14 @@
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
+      // Your tip changed since the check you saw (a settings change in another tab): show the new one first (#207 review).
+      const tipNow = tipsKey(t.plan?.summary?.tip?.routes), tipSeen = tipsKey(pv?.plan?.summary?.tip?.routes);
+      if (pv && tipNow !== tipSeen) {
+        await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {});
+        t = null;
+        await previewNow();
+        return say('trade-msg', 'Your tip changed since this trade was checked: it\'s shown again above. Click again to trade.', 'warn');
+      }
       say('trade-msg', 'Confirm in your wallet…');
       const toPrompt = Math.round(performance.now() - clickAt);
       if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, toPrompt);
@@ -464,6 +472,30 @@
     return RB.solSend(calls.transaction);
   }
 
+  /*
+   * Your tip as you saved it in this browser (#207 review): the page's own record, never the server's answer, so a tip the
+   * API slips into a trade (a changed amount or route) is refused before your wallet is asked, and the guard checks it too.
+   */
+  const TIP_KEY = 'rb_tip';
+  const routeName = r => ({ jito: 'Jito', sender: 'Helius Sender', both: 'Jito and Helius Sender' }[r] || r);
+  function tipHere() {
+    try {
+      const t = JSON.parse(localStorage.getItem(TIP_KEY) || 'null');
+      return t && Number.isSafeInteger(t.lamports) && ['jito', 'sender', 'both'].includes(t.route) ? t : null;
+    } catch { return null; }
+  }
+  function keepTipHere(tip) { try { localStorage.setItem(TIP_KEY, JSON.stringify(tip)); } catch { /* then tipped trades are refused here */ } }
+  /** The tips a trade carries, by route, for comparing two of them: 'jito:100000+sender:5000', or '' for none. */
+  const tipsKey = tips => (tips || []).map(x => `${x.route}:${x.lamports}`).sort().join('+');
+  /** Why this trade's tips aren't the tip you saved in this browser, or null when they are. */
+  function tipMismatch(tips) {
+    const here = tipHere();
+    const said = tips.map(x => `${Number(x.lamports) / 1e9} SOL to ${routeName(x.route)}`).join(' and ');
+    if (!here || !here.lamports) return `This trade tips ${said}, but no tip is saved in this browser. Save your settings here (Settings: Solana tip) to tip from this browser, or set the tip to 0.`;
+    const ok = tips.every(x => Number(x.lamports) === here.lamports && (here.route === 'both' || x.route === here.route));
+    return ok ? null : `This trade tips ${said}, but the tip saved in this browser is ${here.lamports / 1e9} SOL to ${routeName(here.route)}. Save your settings here to use the new tip.`;
+  }
+
   /**
    * A Solana trade with your tip: the wallet signs it (only), and RektBull sends it to the routes it tips, which marks it
    * sent. If it hasn't landed after the grace period, the same signed transaction goes the usual way too (it lands once).
@@ -474,7 +506,9 @@
       say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
       await RB.solSend(calls.setup.transaction);
     }
-    const signed = await RB.solSign(calls.transaction, { tips: true });
+    const wrong = tipMismatch(calls.private.tips);
+    if (wrong) throw new Error(wrong);
+    const signed = await RB.solSign(calls.transaction, { tips: tipHere() });
     say('trade-msg', 'Signed. Sending it with your tip…');
     // Sending again is safe (the same transaction, which lands once): tried again when the answer was lost or the server
     // couldn't send it just then (#207 review).
@@ -541,6 +575,10 @@
     $('s-buys').value = s.buy_presets_usd.join(', '); $('s-sells').value = s.sell_presets_pct.join(', ');
     $('s-speed').value = s.send_speed || 'standard';
     $('s-tip').value = s.send_tip_lamports ? String(s.send_tip_lamports / 1e9) : '0'; $('s-tip-route').value = s.send_tip_route || 'jito';
+    const here = tipHere();
+    const sameHere = !s.send_tip_lamports || (here && here.lamports === s.send_tip_lamports && here.route === s.send_tip_route);
+    $('s-tip-here').hidden = !!sameHere;
+    if (!sameHere) $('s-tip-here').textContent = `Your tip was set on another device or tab${here ? ` (this browser has ${here.lamports / 1e9} SOL, ${routeName(here.route)})` : ''}. Save settings here to tip ${s.send_tip_lamports / 1e9} SOL (${routeName(s.send_tip_route)}) from this browser; until then, Solana trades with a tip are refused here before your wallet is asked.`;
     tradeState.presets = { buy: s.buy_presets_usd, sell: s.sell_presets_pct };
     showPresets();
     applyCopy();
@@ -548,13 +586,15 @@
   const list = v => String(v).split(/[\s,]+/).filter(Boolean).map(Number);
   $('s-save').addEventListener('click', async () => {
     try {
+      const tip = { lamports: Math.round(Number($('s-tip').value || 0) * 1e9), route: $('s-tip-route').value };
       await api('PUT', '/v1/trading/settings', {
         max_trade_usd: Number($('s-max').value), max_tax_bps: Math.round(Number($('s-tax').value) * 100),
         max_round_trip_loss_pct: Number($('s-loss').value), slippage_bps: Math.round(Number($('s-slip').value) * 100),
         stop_loss_pct: Number($('s-stop').value), take_profit_pct: Number($('s-tp').value), auto_exit: $('s-auto').value === 'true',
         buy_presets_usd: list($('s-buys').value), sell_presets_pct: list($('s-sells').value), send_speed: $('s-speed').value,
-        send_tip_lamports: Math.round(Number($('s-tip').value || 0) * 1e9), send_tip_route: $('s-tip-route').value,
+        send_tip_lamports: tip.lamports, send_tip_route: tip.route,
       });
+      keepTipHere(tip); // what you typed here, not what the server answers: the tip your wallet may be asked to sign
       say('settings-msg', 'Saved.', 'ok');
       await loadSettings();
       changed({ keepAck: true }); // the limits a preview checked against may have changed

@@ -657,8 +657,11 @@
       const tokenDest = new Set();
       for (const prog of [TOKEN, TOKEN22]) for (const mint of mints) for (const ow of owners) { const a = ataOf(ow, prog, mint); if (a) tokenDest.add(a); }
       const solDest = new Set([user, ...S.payees, ataOf(user, TOKEN, WSOL)]);
-      // Your tip's accounts, by route: only on the Trade desk's trade with your tip (c.tips), never another page's.
-      const tipRoute = new Map(c.tips && S.tips ? Object.entries(S.tips.routes || {}).flatMap(([route, accts]) => accts.map(a => [a, route])) : []);
+      // Your tip's accounts, by route: only on the Trade desk's trade with your tip (c.tips: the tip you saved in this
+      // browser, { lamports, route }, not the server's word), never another page's; only the route(s) you chose.
+      const chosen = c.tips && S.tips && /^[0-9]+$/.test(String(c.tips.lamports)) && ['jito', 'sender', 'both'].includes(c.tips.route) ? c.tips : null;
+      const tipRoute = new Map(chosen ? Object.entries(S.tips.routes || {}).filter(([route]) => chosen.route === 'both' || chosen.route === route)
+        .flatMap(([route, accts]) => accts.map(a => [a, route])) : []);
       const tipped = new Set();
       const D = S.orderProgram ? {
         allowed: new Set(['place_order', 'cancel_order', 'place_budget', 'cancel_budget', 'withdraw_position', 'close_volume_account'].map(disc)),
@@ -677,6 +680,7 @@
             // Your tip to Jito or Helius Sender: their own fixed tip accounts, never more than the cap, one per route.
             const lamports = d.length >= 12 ? d.slice(4, 12).reduce((t, b, i) => t + BigInt(b) * (1n << BigInt(8 * i)), 0n) : -1n;
             if (lamports < 0n || lamports > BigInt(S.tips.maxLamports)) no(`it tips ${short(acc(1))} more than the ${Number(S.tips.maxLamports) / 1e9} SOL a tip can be`);
+            if (lamports !== BigInt(chosen.lamports)) no(`it tips ${short(acc(1))} ${Number(lamports) / 1e9} SOL, not the ${Number(chosen.lamports) / 1e9} SOL tip you saved`);
             const route = tipRoute.get(acc(1));
             if (tipped.has(route)) no('it tips the same route twice: one tip per route');
             tipped.add(route);

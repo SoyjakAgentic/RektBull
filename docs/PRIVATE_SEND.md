@@ -299,8 +299,16 @@ and through which route; RektBull never tips for them and never takes any of it.
 - **Only with a wallet that signs without sending** (Wallet Standard `solana:signTransaction`: Phantom, Solflare).
   The page then asks the wallet only to sign, after the signing guard checks the transaction (`public/guard.js`: a SOL
   transfer only to those tip accounts, at most 0.01 SOL each, one per route, and only for the Trade desk's trade with
-  your tip (`RB.solSign(…, { tips: true })`): on any other page a tip account is just another wallet, refused). It posts the signed transaction to
+  your tip (`RB.solSign(…, { tips })`): on any other page a tip account is just another wallet, refused). It posts the signed transaction to
   `POST /v1/trading/proposals/:id/send`. A wallet that can only sign and send gets no tip, and the preview says so.
+- **Only the tip you saved in this browser.** When you save your settings on the Trade desk, the page keeps the tip as
+  you typed it (`localStorage` `rb_tip`: amount and route), not as the server answers it. A trade whose tips aren't
+  exactly that amount, on the route(s) you chose, is refused before the wallet is asked, and the trade is cancelled;
+  the guard checks the same (`tips` is that saved tip: each tip transfer must be its amount, to a route it names), so
+  an API that slipped a tip in (another amount, a route you didn't choose) gets no further than the page. A tip set on
+  another device needs saving once in this browser, and the settings say so until it is. And if your tip changed after
+  the check you looked at (a settings change in another tab), the trade isn't sent to the wallet: the new tip is shown
+  in the check, and you click again.
 - **RektBull sends only what it prepared.** `/send` takes the signed transaction only for the account's own approved
   trade with a tip, only if its message is byte for byte the one RektBull checked and simulated
   (`solana.checkSigned`), signed by the trade's wallet (Ed25519, checked). A wallet that changed it (some add their own
@@ -312,7 +320,10 @@ and through which route; RektBull never tips for them and never takes any of it.
   `public`) and `sent_at`. If the sending fails (no route and no node takes it), the answer says so and the trade stays
   sent: the page sends it again (up to 3 tries, then the error), and a repeated send goes to the routes again, the same
   transaction, which lands once. A repeat after a route took it never goes the usual way before the grace period, and
-  its answer gives what's left of it.
+  its answer gives what's left of it. Nor does a repeat that no route takes when nothing recorded the first send's
+  answer (it stopped after a route took it, before writing that down, or it's still on its way): a route may have it,
+  so the repeat answers `via: 'waiting'` with what's left of the grace period from when it was marked sent, and goes the
+  usual way only after it, and only if it hasn't landed. Only a trade's first send goes the usual way at once.
 - **The usual way too, after the grace period.** If it hasn't landed after `PRIVATE_SEND_GRACE_MS`, the page sends the
   same signed transaction once more with `public: true`, and RektBull sends it the usual way (`sent_via` gains
   `+public`). The server checks both itself: before the grace period from `sent_at` it refuses (425), and if the
@@ -369,13 +380,16 @@ None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defa
   cancellable, a repeated send to the same route with the record unchanged (and, within Jito's spacing, not the usual
   way before the grace period), the usual way refused before the grace period and skipped once it has landed, then
   sent once, the usual way at once when Jito refuses, a send no route or node takes kept as sent and sent again, a
-  trade with no tip refused.
+  repeat no route takes after an unrecorded send held for the grace period (then skipped once it has landed, else sent
+  the usual way once), a trade with no tip refused.
 - **`test/signingGuard.test.js`**: on the Trade desk's tipped trade, a tip to a pinned tip account within the cap is let
-  through, one per route; over the cap, two to the same route, or SOL to any other account is refused, and so is a
-  tip on any other page's signature.
+  through, one per route, only at the amount and on the route(s) saved in this browser; over the cap, another amount,
+  a route not chosen, no saved tip, two to the same route, or SOL to any other account is refused, and so is a tip on
+  any other page's signature.
 - **`test/browser/solanaTip.js`** (in Chromium): the tip set in the Trade desk's settings, shown in the preview,
   signed (only signed) by a stand-in wallet with a real test key, checked by the server, sent to Jito, then the usual
-  way after the grace period, recorded as `jito+public`.
+  way after the grace period, recorded as `jito+public`; then the tip changed elsewhere: shown again in the check, and
+  on the next click refused before the wallet is asked, the trade cancelled.
 
 - **`test/memeOrders.test.js`, step 9** (BNB Chain):
   - each fill goes to both privacy RPCs and not the public mempool, with the

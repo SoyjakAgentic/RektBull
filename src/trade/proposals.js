@@ -282,17 +282,23 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
   const privateSend = require('./privateSend');
   const usual = () => rpc.solanaRpc('sendTransaction', [signed, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
   const sentAlready = row.status === 'submitted' && row.tx_hash === signature;
-  if (publicToo) {
-    if (!sentAlready) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
-    if (/(^|\+)public$/.test(row.sent_via || '')) return { signature, via: 'public' };
-    // Only once the routes you tipped have had their grace period, and only if it hasn't landed (#207 review).
-    const wait = new Date(row.sent_at || row.submitted_at).getTime() + privateSend.graceMs() - Date.now();
-    if (wait > 0) throw Object.assign(new Error(`it goes the usual way only once the routes you tipped have had ${privateSend.graceMs()} ms: ${Math.ceil(wait)} ms to go`), { status: 425 });
+  const wentPublic = /(^|\+)public$/.test(row.sent_via || '');
+  // What's left of the grace period the routes you tipped have, from when it was first sent (#207 review).
+  const graceLeft = () => new Date(row.sent_at || row.submitted_at).getTime() + privateSend.graceMs() - Date.now();
+  // The usual way after the grace period, only if it hasn't landed: false when it has (#207 review).
+  const usualLate = async () => {
     const seen = await rpc.solanaRpc('getSignatureStatuses', [[signature], { searchTransactionHistory: false }]);
-    if (seen?.value?.[0]) return { signature, via: 'landed' };
+    if (seen?.value?.[0]) return false;
     await usual();
     await db.query(`UPDATE trade_proposals SET sent_via = COALESCE(sent_via, '') || '+public' WHERE id = $1 AND COALESCE(sent_via, '') !~ '(^|\\+)public$'`, [id]);
-    return { signature, via: 'public' };
+    return true;
+  };
+  if (publicToo) {
+    if (!sentAlready) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
+    if (wentPublic) return { signature, via: 'public' };
+    const wait = graceLeft();
+    if (wait > 0) throw Object.assign(new Error(`it goes the usual way only once the routes you tipped have had ${privateSend.graceMs()} ms: ${Math.ceil(wait)} ms to go`), { status: 425 });
+    return (await usualLate()) ? { signature, via: 'public' } : { signature, via: 'landed' };
   }
   if (!sentAlready) {
     if (row.status !== 'approved') throw Object.assign(new Error(`this trade is ${row.status}`), { status: 409 });
@@ -302,18 +308,26 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
     await submitted(account, id, signature, clickToPromptMs);
   }
   // Sent again after a route already took it: not the usual way now (that waits for the grace period).
-  const took = sentAlready && row.sent_via && !/(^|\+)public$/.test(row.sent_via) ? row.sent_via : null;
-  let accepted;
+  const took = sentAlready && row.sent_via && !wentPublic ? row.sent_via : null;
+  let accepted, late = null;
   try {
     ({ accepted } = await privateSend.sendSolana(signed, row.calls.private.tips));
-    if (!accepted.length && !took) await usual();
+    if (!accepted.length && !took) {
+      if (!sentAlready || wentPublic) await usual(); // no route took it on its first send: the usual way at once
+      // Sent before, by a request whose answer (or record) was lost: a route may have taken it then, so the usual way
+      // only once the grace period is over, and only if it hasn't landed (#207 review).
+      else late = graceLeft() > 0 ? 'waiting' : (await usualLate()) ? 'public' : 'landed';
+    }
   } catch (err) {
     throw Object.assign(new Error(`Your signed trade couldn't be sent just now (${err.message}). It's kept as sent: sending it again sends the same transaction, and if it isn't seen onchain within 30 minutes it's marked failed.`), { status: 503 });
   }
+  // Nothing recorded as having taken it, and not the usual way yet: the page sends it the usual way after the grace.
+  if (late === 'waiting') return { signature, via: 'waiting', grace_ms: Math.max(1, graceLeft()) };
+  if (late === 'landed') return { signature, via: 'landed', grace_ms: null };
   const via = accepted.length ? accepted.join('+') : took || 'public';
   const { rows: [after] } = await db.query('UPDATE trade_proposals SET sent_via = COALESCE(sent_via, $2), sent_at = COALESCE(sent_at, now()) WHERE id = $1 RETURNING sent_at', [id, via]);
-  const graceLeft = Math.max(1, new Date(after.sent_at).getTime() + privateSend.graceMs() - Date.now());
-  return { signature, via, grace_ms: via === 'public' ? null : graceLeft };
+  const left = Math.max(1, new Date(after.sent_at).getTime() + privateSend.graceMs() - Date.now());
+  return { signature, via, grace_ms: via === 'public' ? null : left };
 }
 
 async function cancel(account, id) {

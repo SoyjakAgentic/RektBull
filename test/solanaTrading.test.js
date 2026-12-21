@@ -542,6 +542,26 @@ test('through the API: a trade with your tip, signed by the wallet, sent by Rekt
   privateSend._resetSpacing();
   const retried = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
   assert.deepEqual([retried.status, retried.body.via], [200, 'jito']);
+  // A route took it but the request stopped before recording that (or another request is still sending it): sent again
+  // and refused, it waits for the grace period, then goes the usual way only if it hasn't landed (#207 review).
+  await db.query('UPDATE trade_proposals SET sent_via = NULL, sent_at = NULL WHERE id = $1', [third.body.id]);
+  jitoAnswer = { jsonrpc: '2.0', id: 1, error: { message: 'bundle refused' } };
+  privateSend._resetSpacing();
+  const publicBefore = usual.length;
+  const unrecorded = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([unrecorded.status, unrecorded.body.via, usual.length], [200, 'waiting', publicBefore], 'not the usual way within the grace period');
+  assert.ok(unrecorded.body.grace_ms > 0);
+  await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '1 minute' WHERE id = $1`, [third.body.id]);
+  landed = { slot: 1, confirmationStatus: 'processed', err: null };
+  privateSend._resetSpacing();
+  const landedLate = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([landedLate.body.via, usual.length], ['landed', publicBefore], 'landed: not sent the usual way');
+  landed = null;
+  privateSend._resetSpacing();
+  const late = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([late.body.via, late.body.grace_ms, usual.length], ['public', null, publicBefore + 1], 'after the grace period: the usual way');
+  assert.equal((await db.query('SELECT sent_via FROM trade_proposals WHERE id = $1', [third.body.id])).rows[0].sent_via, '+public');
+  jitoAnswer = { jsonrpc: '2.0', id: 1, result: 'accepted' };
   // A trade without a tip isn't sent by RektBull.
   const plain = await call(token, 'POST', '/v1/trading/trades', { ...trade, sign_only: false });
   assert.equal(plain.body.calls.private, undefined);

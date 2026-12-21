@@ -150,8 +150,20 @@ const PUMP = '3QkTHofooopp7XkBDqjRDC2k1mbkG1d1QTdU8NDRpump';
     const { rows: [row] } = await db.query('SELECT status, tx_hash, wallet, sent_via FROM trade_proposals');
     assert.deepEqual([row.status, row.wallet, row.sent_via], ['submitted', USER, 'jito+public']);
     assert.equal(row.tx_hash, base58.encode(Buffer.from(usual[0], 'base64').subarray(1, 65)));
+
+    // The tip changed elsewhere (another device; or an API that slips one in): shown again first, then refused before the
+    // wallet is asked, since it isn't the tip saved in this browser (#207 review).
+    await db.query('UPDATE trade_settings SET send_tip_lamports = 200000');
+    await page.click('#go');
+    await page.waitForFunction(() => /tip changed since|Click again/.test(document.getElementById('trade-msg').textContent));
+    await page.waitForFunction(() => /Your tip: 0\.0002 SOL/.test(document.getElementById('plan').textContent));
+    await page.click('#go');
+    await page.waitForFunction(() => /saved in this browser is 0\.0001 SOL to Jito/.test(document.getElementById('trade-msg').textContent));
+    assert.equal(asked.length, 1, 'the wallet wasn\'t asked to sign the changed tip');
+    const { rows: [last] } = await db.query('SELECT status FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
+    assert.equal(last.status, 'cancelled', 'not signed: nothing left waiting');
     assert.deepEqual(errors, []);
-    console.log('ok: a Solana buy with the user\'s tip, set in the page, signed in the wallet, sent to Jito, then the usual way');
+    console.log('ok: a Solana buy with the user\'s tip, set in the page, signed in the wallet, sent to Jito, then the usual way; a tip changed elsewhere is refused before the wallet');
   } finally {
     await browser.close();
     app.close();
