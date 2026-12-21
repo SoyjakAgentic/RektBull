@@ -184,11 +184,19 @@ function stopAll() {
   st.flushTimer = null;
   st.due.clear();
   disconnect('stopped');
+  const counted = st.restored && st.day.logs ? { date: st.day.date, logs: st.day.logs } : null;
   st.leading = false;
   st.restored = false;
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
+    // The day's count saved before the lead is given up, so the next leader reads all of it (#206 review): on the lock's
+    // own connection, queued ahead of the unlock (not the pool's, which a shutdown may be closing). Only what a process
+    // that stops without getting here counted since its last pass is lost: at most one pass's logs.
+    if (counted) {
+      cache.raiseCount(usageKey(counted.date), 'logs', counted.logs, USAGE_TTL_S, client)
+        .catch(err => logger.warn('copy stream: the day\'s log count not saved on stopping (the last pass\'s is kept)', { error: err.message }));
+    }
     client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
   }
 }

@@ -628,6 +628,63 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(off.ai_entries, false);
   });
 
+  await t.test('a read whose lease another read took records and copies nothing more, and says so for what it had recorded (#206 review)', async () => {
+    const { LeaseLost } = require('../src/lib/readLease');
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = true, follow_sells = true, thin_books = false WHERE id = $1`, [follow.id]);
+    await db.query(`UPDATE polymarket_sessions SET status = 'ended'`);
+    sess = await newSession({ max_day_usd: 1000 });
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // room in the day's limit
+    liquidity = 20000;
+    answer = () => ({ status: 'matched', making: 30e6, taking: 60e6 });
+    // A lease that's another read's from the moment trade `x` is recorded (or at once).
+    const lapsing = x => ({ fence: async (q = db) => {
+      if (!x || (await q.query('SELECT 1 FROM polymarket_copy_signals WHERE tx_hash = $1', [x.transaction_hash])).rows.length) throw new LeaseLost('the read lease lapsed');
+    } });
+    const sinceNow = async () => Number((await db.query('SELECT since FROM polymarket_copy_leaders WHERE leader = $1', [LEADER])).rows[0].since);
+    const signalOf = async tx => (await db.query('SELECT id FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0];
+    const ordersOf = async id => (await db.query('SELECT * FROM polymarket_copy_orders WHERE signal_id = $1', [id])).rows;
+
+    // Lost before it recorded anything: nothing recorded, sent or moved on; the read that has the lease copies it.
+    const a = trade('BUY', 100, 0.5);
+    leaderTrades = [a, ...leaderTrades];
+    const since = await sinceNow();
+    const n = sent.length;
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(null) }), LeaseLost);
+    assert.equal(await signalOf(a.transaction_hash), undefined, 'not recorded');
+    assert.equal(sent.length, n);
+    assert.equal(await sinceNow(), since, 'where reading starts is unmoved');
+    assert.equal(await copy.watch(LEADER), 1);
+    assert.equal(sent.length, n + 1, 'copied by the next read');
+
+    // Lost after it recorded two trades, before it copied them: neither sent, now or later (a later read's trades may be
+    // copied already), and each told as skipped.
+    const b = trade('BUY', 100, 0.5, 1); const c = trade('BUY', 100, 0.5);
+    leaderTrades = [c, b, ...leaderTrades];
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(c) }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing sent');
+    for (const x of [b, c]) {
+      const sig = await signalOf(x.transaction_hash);
+      assert.ok(sig, 'recorded while the lease was its own');
+      const rows = await ordersOf(sig.id);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, 'skipped');
+      assert.match(rows[0].error, /^Not copied: RektBull's read of this trader stalled before copying it and a later read had taken over, so it wasn't copied out of order\. Nothing was sent\.$/);
+    }
+    assert.equal(await copy.watch(LEADER), 0, 'not new to the next read');
+    assert.equal(sent.length, n + 1, 'and never copied late');
+
+    // Lost as it was about to record a sale's order: nothing sold.
+    positions.set(WALLET.toLowerCase(), 60);
+    const d = trade('SELL', 100, 0.5);
+    leaderTrades = [d, ...leaderTrades];
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(d) }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing sold');
+    const sale = await ordersOf((await signalOf(d.transaction_hash)).id);
+    assert.equal(sale.length, 1); assert.equal(sale[0].status, 'skipped'); assert.match(sale[0].error, /^The trader sold, but RektBull's read of them stalled/);
+    positions.delete(WALLET.toLowerCase());
+    await db.query(`UPDATE polymarket_copy_follows SET automatic = false WHERE id = $1`, [follow.id]);
+  });
+
   await t.test('the live feed: a read until the Data API has the trade, one read of a trader at a time, the backstop pace, the delays', async () => {
     const stream = require('../src/polymarket/copyStream');
     const realCovering = stream.covering;

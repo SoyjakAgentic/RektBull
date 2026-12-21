@@ -282,6 +282,11 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   assert.equal(stream._state().day.logs, 0);
   await stream.plan();
   assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
+  // Logs counted after the last pass are saved as the lead is given up, not lost to the next leader (#206 review).
+  stream._state().day.logs = 9;
+  await relead();
+  await stream.plan();
+  assert.equal(stream._state().day.logs, 9, 'what it counted since its last pass, saved on stopping');
   await relead();
   await cache.set(`pm:copy:stream:logs:${day}`, { logs: env.polymarketCopyStreamDailyLogs }, 60);
   cache._memSet(`pm:copy:stream:logs:${day}`, { logs: 7 }, 60); // the database's count, not this process's memory (#206 review)

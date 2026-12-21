@@ -290,8 +290,9 @@ before Polymarket's own real-time site feed showed the same trade.
   too); another market traded in the same transaction is another trade, copied as usual. The copy has already
   been made from the fill: like every onchain copy, it trusts the provider's node to report the exchanges' logs as
   they are. A fill the Data API hasn't shown 10 minutes on is counted in the copy delays (`unconfirmed`) and named on
-  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`: signed and sent, so with the
-  order's hash; one recorded and never sent isn't counted): the
+  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`: signed, so with the
+  order's hash, kept just before it's posted, and so maybe sent, including one the service stopped before posting; one
+  recorded and never signed isn't counted): the
   first is about the trader's trade, the second about what was done for followers. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
   copied then. `POLYMARKET_COPY_FROM_FILLS` = `false` copies only what the Data API shows (the log just starts the
   read).
@@ -302,8 +303,11 @@ before Polymarket's own real-time site feed showed the same trade.
 - **The provider sees which wallets are followed** (as it does the Wallet Tracker's); Polymarket isn't told.
 - **Spacing.** One read of a trader at a time (a lease on the trader's row, shared with the poll, `lib/readLease.js`; it
   lapses after 60 seconds if its holder stops, and keeps no database connection while the read runs), a burst of fills one
-  read (300 ms after the first; a read that finishes after its lease lapsed never moves the trader's read point back,
-  and each trade is copied once whatever reads it), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
+  read (300 ms after the first; each trade is copied once whatever reads it). A read whose lease lapsed while it ran (a
+  paused process) and is now another read's writes nothing more (#206 review): each trade it records, each copy order it
+  records before sending, and its read point are written only while the lease is still its own (`lease.fence`), so it
+  can't copy a trade after a later read has copied the trader's next one. A trade it recorded but hadn't copied yet is
+  never copied late: the copy is recorded as skipped, saying why (the next read doesn't take it as new), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
   its fills, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in all, four at once.
 - **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
   checks every 4 minutes), a trader it has covered since their last read (from the pass that subscribed them, `lib/feedCoverage.js`) is read every `POLYMARKET_COPY_BACKSTOP_MS`
@@ -312,7 +316,8 @@ before Polymarket's own real-time site feed showed the same trade.
   until the feed has been live since their next read. The day's count is kept in the shared cache, and an instance that
   takes over the feed (a restart, or another instance) starts from it, read from the database itself, so the allowance
   isn't spent twice in a day. The count is only ever raised there, and a count that can't be read opens nothing until it
-  is.
+  is. It's saved with each planning pass and again as an instance gives up the feed, before its lock (#206 review); an
+  instance that stops without that (a crash) loses only what it counted since its last pass.
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.

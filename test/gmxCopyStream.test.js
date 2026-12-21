@@ -299,6 +299,11 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   assert.equal(stream._state().day.logs, 0);
   await stream.plan();
   assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
+  // Logs counted after the last pass are saved as the lead is given up, not lost to the next leader (#206 review).
+  stream._state().day.logs = 9;
+  await relead();
+  await stream.plan();
+  assert.equal(stream._state().day.logs, 9, 'what it counted since its last pass, saved on stopping');
   await relead();
   await cache.set(`gmx:copy:stream:logs:${day}`, { logs: env.gmxCopyStreamDailyLogs }, 60);
   // Read from the database itself, not this process's memory (another leader may have counted more since; #206 review).

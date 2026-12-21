@@ -172,7 +172,9 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
   The day's count is kept in the shared cache, and an instance that takes over the feed (a restart, or another
   instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day. The count is
-  only ever raised there, and a count that can't be read opens nothing until it is.
+  only ever raised there, and a count that can't be read opens nothing until it is. It's saved with each planning pass
+  and again as an instance gives up the feed, before its lock (#206 review); an instance that stops without that (a
+  crash) loses only what it counted since its last pass.
   Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
   URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
   its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th

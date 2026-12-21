@@ -210,11 +210,19 @@ function stopAll() {
   for (const x of st.due.values()) clearTimeout(x.timer);
   st.due.clear();
   disconnect('stopped');
+  const counted = st.restored && st.day.logs ? { date: st.day.date, logs: st.day.logs } : null;
   st.leading = false;
   st.restored = false;
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
+    // The day's count saved before the lead is given up, so the next leader reads all of it (#206 review): on the lock's
+    // own connection, queued ahead of the unlock (not the pool's, which a shutdown may be closing). Only what a process
+    // that stops without getting here counted since its last pass is lost: at most one pass's logs.
+    if (counted) {
+      cache.raiseCount(usageKey(counted.date), 'logs', counted.logs, USAGE_TTL_S, client)
+        .catch(err => logger.warn('copy stream: the day\'s log count not saved on stopping (the last pass\'s is kept)', { error: err.message }));
+    }
     client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
   }
 }
@@ -324,7 +332,7 @@ async function health(now = Date.now()) {
   const poll = `traders are read every ${env.polymarketCopyPollMs / 1000} seconds`;
   const delays = await require('./copy').delays().catch(() => null);
   const placed = (delays?.placed?.orders ? ` Over 7 days, ${delays.placed.orders} automatic copy order(s) were placed a median ${delays.placed.p50_s} s (90% within ${delays.placed.p90_s} s) after the trader's trade.` : '')
-    + (delays?.unconfirmed ? ` ${delays.unconfirmed} trade(s) recorded from their fill in 7 days were never shown by the Data API, so the trader's trade wasn't corroborated: worth a look (polymarket_copy_signals, via 'fill', confirmed_at empty). Copy orders were sent for ${delays.unconfirmed_sent} of them (polymarket_copy_orders, by signal_id).` : '');
+    + (delays?.unconfirmed ? ` ${delays.unconfirmed} trade(s) recorded from their fill in 7 days were never shown by the Data API, so the trader's trade wasn't corroborated: worth a look (polymarket_copy_signals, via 'fill', confirmed_at empty). Copy orders were signed, and so may have been sent, for ${delays.unconfirmed_sent} of them (polymarket_copy_orders, by signal_id).` : '');
   const x = await cache.get(STATE_KEY).catch(() => null);
   // The streaming service's own state first: the web service, which shows this, has no feed URL of its own (a secret
   // kept on the service that streams), so its settings can't say whether the feed is on (#203 review).

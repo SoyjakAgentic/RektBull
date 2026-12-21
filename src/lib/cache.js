@@ -69,11 +69,11 @@ async function readCount(key, field) {
 }
 
 /** Raises a shared count to n, never lowers it: a process that counted less can't overwrite one that counted more. */
-async function raiseCount(key, field, n, ttlSeconds) {
+async function raiseCount(key, field, n, ttlSeconds, q = db) {
   const now = Math.max(n, Number(memGet(key)?.[field]) || 0);
   memSet(key, { [field]: now }, ttlSeconds);
   if (!dbEnabled()) return;
-  await db.query(
+  await q.query(
     `INSERT INTO cache (key, value, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))
      ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
        value = CASE WHEN COALESCE((cache.value->>$4)::numeric, 0) >= $5 THEN cache.value ELSE EXCLUDED.value END`,
