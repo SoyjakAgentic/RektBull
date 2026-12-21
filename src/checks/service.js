@@ -59,7 +59,10 @@ async function recordOrRefuse(d) {
 async function coinChecks(chain, coin) {
   if (chain === 'solana') return require('../trade/sniper').checkCoin(coin);
   const checks = [];
-  const risk = await require('../services/dueDiligence').quickCheck({ chain, token: coin }).catch(err => ({ incomplete: err.message }));
+  // Both reads start at once; they're judged in order, and the first that fails is the reason.
+  const riskP = require('../services/dueDiligence').quickCheck({ chain, token: coin }).catch(err => ({ incomplete: err.message }));
+  const launchP = require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
+  const risk = await riskP;
   if (risk.incomplete) {
     checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' });
     return { passed: false, checks, reason: `The token check couldn't run (${risk.incomplete}).` };
@@ -67,7 +70,7 @@ async function coinChecks(chain, coin) {
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
   checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
   if (bad.length) return { passed: false, checks, reason: `The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.` };
-  const launch = await require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
+  const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') return { passed: false, checks, reason: launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.` };
   return { passed: true, checks, reason: null };

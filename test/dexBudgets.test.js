@@ -302,6 +302,23 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(chain.sent.length, sentBefore2, 'not sent');
   } finally { slowPopulate = 0; }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  // Copying switched off while the coin's checks run (the followers are read alongside them): not bought (#205 review).
+  const checksService = require('../src/checks/service');
+  const realCoinChecks = checksService.coinChecks;
+  checksService.coinChecks = async (...a) => {
+    await db.query('UPDATE followed_wallets SET auto_copy = false WHERE address = $1', [FOLLOWED]);
+    return realCoinChecks.apply(checksService, a);
+  };
+  try {
+    const sentBefore = chain.sent.length;
+    const off = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'f3'.repeat(32), usd: 300, amount_whole: 100 });
+    const r = await budgets.fireCopy(off);
+    assert.match(r.results?.[0]?.skipped || '', /stopped copying this wallet automatically/, JSON.stringify(r));
+    assert.equal(chain.sent.length, sentBefore, 'nothing sent');
+  } finally {
+    checksService.coinChecks = realCoinChecks;
+    await db.query('UPDATE followed_wallets SET auto_copy = true WHERE address = $1', [FOLLOWED]);
+  }
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
   assert.equal(chain.sent.length, sent, 'nothing sent');
