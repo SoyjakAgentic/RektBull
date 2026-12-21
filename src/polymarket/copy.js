@@ -410,7 +410,7 @@ async function finish(id, status, x = {}) {
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
-async function send(row, built, { exit = false } = {}) {
+async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
   let answer;
   try {
@@ -424,6 +424,9 @@ async function send(row, built, { exit = false } = {}) {
     }
     const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
+    // The read's lease, once more just before signing (#206 review): renewed for LEASE_S, so no other read takes the
+    // trader, and copies their next trade, before this one is posted; lost, nothing is sent (LeaseLost, see stalledRow).
+    await lease.fence();
     answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
@@ -446,6 +449,17 @@ async function send(row, built, { exit = false } = {}) {
 }
 
 const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
+
+/** Why a copy a stalled read recorded wasn't sent (see stalled()). */
+const STALLED = {
+  BUY: 'Not copied: RektBull\'s read of this trader stalled before copying it and a later read had taken over, so it wasn\'t copied out of order. Nothing was sent.',
+  SELL: 'The trader sold, but RektBull\'s read of them stalled before copying it and a later read had taken over, so it wasn\'t copied out of order: nothing was sold. Sell it on this page if you want out.',
+};
+/** A copy order recorded, then its read's lease lost before it was sent: skipped, saying why, and the read ends. */
+async function stalledRow(row, side, err) {
+  await finish(row.id, 'skipped', { error: STALLED[side] });
+  throw err;
+}
 
 /**
  * A book a trader can set the price of (audit B, finding 5): copies are priced from the trader's own fill, so in a thin
@@ -520,8 +534,9 @@ async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
     if (Number(built.summary.price) > limit) {
       return finish(row.id, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
     }
-    return await send(row, built);
+    return await send(row, built, { lease });
   } catch (err) {
+    if (err instanceof readLease.LeaseLost) return stalledRow(row, 'BUY', err);
     return refusedOr(row, err);
   }
 }
@@ -600,8 +615,9 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     if (Number(built.summary.price) < floor) {
       return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
-    return await send(row, built, { exit: true });
+    return await send(row, built, { exit: true, lease });
   } catch (err) {
+    if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
   }
 }
@@ -670,9 +686,7 @@ async function wouldCopy(f, sig) {
 async function stalled(f, sig) {
   await alert(f, sig);
   if (!(await wouldCopy(f, sig))) return null;
-  return record(f, null, sig, { status: 'skipped', error: sig.side === 'SELL'
-    ? 'The trader sold, but RektBull\'s read of them stalled before copying it and a later read had taken over, so it wasn\'t copied out of order: nothing was sold. Sell it on this page if you want out.'
-    : 'Not copied: RektBull\'s read of this trader stalled before copying it and a later read had taken over, so it wasn\'t copied out of order. Nothing was sent.' });
+  return record(f, null, sig, { status: 'skipped', error: STALLED[sig.side] });
 }
 
 /**

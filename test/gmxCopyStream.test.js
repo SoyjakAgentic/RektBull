@@ -304,6 +304,23 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   await relead();
   await stream.plan();
   assert.equal(stream._state().day.logs, 9, 'what it counted since its last pass, saved on stopping');
+  // Logs counted and not saved (the count's writes failing) stay under 1% of the day's limit (at least 50): past it, the
+  // feed closes until a pass saves the count (#206 review).
+  const unsavedMax = Math.max(50, Math.floor(env.gmxCopyStreamDailyLogs / 100));
+  await db.query(`UPDATE gmx_copy_follows SET status = 'active'`);
+  const raise = cache.raiseCount;
+  cache.raiseCount = async () => { throw new Error('the database is busy'); };
+  stream._state().day.logs += unsavedMax;
+  assert.deepEqual(await stream.plan(), { usage_unsaved: true });
+  assert.equal(stream._state().conn, null, 'closed while the count is unsaved');
+  cache.raiseCount = raise;
+  await stream.plan();
+  assert.ok(stream._state().conn, 'opened once it is saved');
+  assert.equal(stream._state().day.saved, stream._state().day.logs);
+  stream._state().day.logs += unsavedMax - 1;
+  stream._onLog({});
+  assert.equal(stream._state().conn, null, 'and closed again the moment too much is unsaved');
+  await db.query(`UPDATE gmx_copy_follows SET status = 'stopped'`);
   await relead();
   await cache.set(`gmx:copy:stream:logs:${day}`, { logs: env.gmxCopyStreamDailyLogs }, 60);
   // Read from the database itself, not this process's memory (another leader may have counted more since; #206 review).

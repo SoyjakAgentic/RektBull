@@ -212,12 +212,18 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   // Bought again while the program has no account for it, though the row is still open (a withdrawal not read back
   // yet): a fresh position, so a sale decided for the old one never matches it (#206 review).
   await db.query(`UPDATE sol_budget_positions SET opened_at = now() - interval '1 hour' WHERE id = $1`, [pos.id]);
-  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`); // (this test's chain signs the same transaction again)
+  // The first buy set aside meanwhile (this test's chain may sign the same transaction again, in the same second), and
+  // put back after: the rest of the test follows it, not this one.
+  await db.query(`CREATE TABLE first_buys AS SELECT * FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
   const s3 = await sniper.onFollowedBuy(leader, coin, 'sig-dex-3', leaderTx);
   const r3 = await sniper.fireCopy(s3);
   assert.equal(r3.sent, 1, JSON.stringify(r3));
   const { rows: [again] } = await db.query(`SELECT id, state, extract(epoch FROM now() - opened_at) AS age FROM sol_budget_positions WHERE id = $1`, [pos.id]);
   assert.deepEqual([again.state, Number(again.age) < 60], ['open', true], 'a new opened_at: a new lifetime');
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`INSERT INTO sol_budget_trades SELECT * FROM first_buys`);
+  await db.query(`DROP TABLE first_buys`);
 
   // 5. It lands; then the wallet sells: the copy sells through the same pool, its swap turned around, with the checker's
   //    signature of that sale.

@@ -673,6 +673,19 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(await copy.watch(LEADER), 0, 'not new to the next read');
     assert.equal(sent.length, n + 1, 'and never copied late');
 
+    // Lost after its order was recorded, just before it's signed: nothing sent, and the order skipped, saying why.
+    const e = trade('BUY', 100, 0.5);
+    leaderTrades = [e, ...leaderTrades];
+    const onOrder = { fence: async (q = db) => {
+      const { rows } = await q.query('SELECT 1 FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id WHERE s.tx_hash = $1', [e.transaction_hash]);
+      if (rows.length) throw new LeaseLost('the read lease lapsed');
+    } };
+    await assert.rejects(copy.watch(LEADER, { lease: onOrder }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing signed or sent');
+    const held = await ordersOf((await signalOf(e.transaction_hash)).id);
+    assert.equal(held.length, 1); assert.equal(held[0].status, 'skipped'); assert.match(held[0].error, /stalled before copying it/);
+    assert.equal(held[0].order_hash, null);
+
     // Lost as it was about to record a sale's order: nothing sold.
     positions.set(WALLET.toLowerCase(), 60);
     const d = trade('SELL', 100, 0.5);
