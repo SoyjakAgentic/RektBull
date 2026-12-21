@@ -110,13 +110,20 @@ async function onEvent(e) {
 async function checkCoin(mint) {
   const checks = [];
   const fail = reason => ({ passed: false, checks, reason });
-  const risk = await require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint }).catch(err => ({ incomplete: err.message }));
+  // Every read starts at once (docs/SNIPER.md, "Checked ahead of time"); they're judged in the same order as ever, and
+  // the first that fails is the reason.
+  const riskP = require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint }).catch(err => ({ incomplete: err.message }));
+  const launchP = require('../services/launches').forTrade({ chain: 'solana', token: mint })
+    .catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
+  const flagsP = require('../services/solanaLaunches').mintFlags([mint]).catch(err => ({ [mint]: { not_checked: err.message } }));
+  const symbolP = require('../checks/ahead').symbolOf('solana', mint);
+  const risk = await riskP;
   if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
   checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
   if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
 
-  const launch = await require('../services/launches').forTrade({ chain: 'solana', token: mint });
+  const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') {
     return fail(launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.`);
@@ -127,12 +134,11 @@ async function checkCoin(mint) {
     const r = await require('../services/launchSafety').check({ chain: 'solana', token: mint }).catch(() => null);
     groups = (r?.groups || []).map(g => ({ funder: g.funder, wallets: g.wallets.map(w => ({ address: w.address })), holds_pct: g.holds_pct }));
   }
-  const flags = (await require('../services/solanaLaunches').mintFlags([mint]))[mint];
+  const flags = (await flagsP)[mint];
   const mintBad = flags?.not_checked ? `couldn't be read (${flags.not_checked})` : (flags?.flags || []).filter(f => f.level !== 'ok').map(f => f.text).join('; ');
   checks.push({ check: 'mint', ok: !mintBad, detail: mintBad || 'no mint or freeze authority left', source: 'Solana RPC (the mint)' });
   if (mintBad) return fail(`Its mint ${mintBad.startsWith('couldn') ? mintBad : `has an authority: ${mintBad}`}.`);
-  const symbol = (await require('../providers/dexscreener').pairs('solana', [mint]).catch(() => ({})))[mint]?.symbol || null;
-  return { passed: true, checks, reason: null, groups, symbol };
+  return { passed: true, checks, reason: null, groups, symbol: await symbolP };
 }
 
 /** Pending candidates checked, at most SNIPER_MAX_CHECKS_PER_HOUR (the checks use free data plans). */
@@ -514,10 +520,15 @@ async function fireCopy(id) {
   if (Date.now() - new Date(sg.created_at).getTime() > COPY_MAX_AGE_S * 1000) return skip(`It was over ${COPY_MAX_AGE_S} seconds old: a late copy isn't a copy.`);
   if (await require('../admin/stops').isStopped('auto_trading')) return skip('Automatic trading is stopped (RektBull\'s emergency stop).');
   if (await require('../admin/services').isPaused('sniper')) return skip('Automatic buys are paused by RektBull.');
-  const r = await checkCoin(sg.mint);
+  // A copy in a DEX pool or launchpad is signed by the checks service too: it starts its own checks of the coin now,
+  // while these run (checks/ahead.js).
+  if (sg.template) require('../checks/ahead').hint([{ chain: 'solana', coin: sg.mint }], { signal: true });
+  const checked = checkCoin(sg.mint);
+  const mintP = orders.chain.accounts([sg.mint]).catch(() => [null]); // read meanwhile: the mint (nothing priced)
+  const r = await checked;
   if (!r.passed) return skip(r.reason, r.checks);
   // Where it trades now: pump.fun's curve, else the pool it graduated to.
-  const [mintAcct] = await orders.chain.accounts([sg.mint]);
+  const [mintAcct] = await mintP;
   if (!mintAcct || !op.TOKEN_PROGRAMS.has(mintAcct.owner)) return skip('Its mint couldn\'t be read.', r.checks);
   const md = orders.chain.dataOf(mintAcct);
   const supply = md.readBigUInt64LE(36);

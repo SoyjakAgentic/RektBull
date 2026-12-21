@@ -389,19 +389,23 @@ async function send(chain, contract, exec, data, record) {
 async function checkCoin(chain, token, check) {
   const checks = [];
   const fail = reason => ({ passed: false, checks, reason });
-  const market = await marketOf(chain, token, check);
+  // Every read starts at once (docs/SNIPER.md, "Checked ahead of time"); they're judged in the same order as ever.
+  const marketP = marketOf(chain, token, check);
+  const riskP = require('../services/dueDiligence').quickCheck({ chain, token }).catch(err => ({ incomplete: err.message }));
+  const launchP = require('../services/launches').forTrade({ chain, token }).catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
+  const symbolP = require('../checks/ahead').symbolOf(chain, token, () => read(chain, token, ERC20, 'symbol'));
+  const market = await marketP;
   checks.push({ check: 'launchpad', ok: !market.none, detail: market.none || `${market.pad.name}'s coin, on ${tx.VENUE_NAMES[market.venue]}, in ${market.quote.symbol}`, source: market.pad?.source || 'the launchpads\' contracts onchain' });
   if (market.none) return fail(`Budgets can't buy it: ${market.none}.`);
-  const risk = await require('../services/dueDiligence').quickCheck({ chain, token }).catch(err => ({ incomplete: err.message }));
+  const risk = await riskP;
   if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
   checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
   if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
-  const launch = await require('../services/launches').forTrade({ chain, token });
+  const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') return fail(launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.`);
-  const symbol = await read(chain, token, ERC20, 'symbol').catch(() => null);
-  return { passed: true, checks, reason: null, market, symbol };
+  return { passed: true, checks, reason: null, market, symbol: await symbolP };
 }
 
 /* ── Buying ── */

@@ -35,6 +35,8 @@ function router() {
   r.use(caller);
   r.post('/internal/checks/solana', answer(service.checkSolana));
   r.post('/internal/checks/evm', answer(service.checkEvm));
+  // Coins the trade service expects copies of: checked here ahead of time, with this service's own reads (checks/ahead.js).
+  r.post('/internal/checks/ahead', answer(async b => require('../checks/ahead').accept(b)));
   return r;
 }
 
