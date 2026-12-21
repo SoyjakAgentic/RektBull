@@ -222,30 +222,36 @@ async function fire(mint) {
   return { sent: results.filter(x => x.sent).length, results };
 }
 
-/** Sends one transaction the executor signs (through Jito when it's on, with its tip in it), recorded before it's sent. */
-async function send({ instructions, cfg, exec, record, urgent = false, tables = [] }) {
+/**
+ * Sends one transaction the executor signs, recorded (with the signed transaction) before it's sent: through Jito and
+ * Helius Sender while they're on (privateSend.js), with their tips in it, else the usual way. Copies, snipes and exits
+ * are races, so Jito's tip is its 75th percentile; a take-profit's is the median.
+ */
+async function send({ instructions, cfg, exec, record, urgent = true, tables = [] }) {
   // RektBull's own lookup table, and on a DEX pool the copied swap's (its venue's accounts wouldn't fit otherwise).
   const own = {};
   for (const t of [cfg.lookupTable, ...tables].filter(Boolean)) Object.assign(own, await orders.chain.ownTable(t));
-  const tip = privateSend.jitoOn() ? await orders.chain.jitoTip({ kind: urgent ? 'stop_loss' : 'snipe' }) : null;
-  const make = async withTip => {
+  const tips = await privateSend.solanaTips(urgent);
+  const make = async withThese => {
     const bh = await orders.chain.latestBlockhash();
-    const ixs = withTip ? [...instructions, op.transfer({ from: exec.address, to: tip.account, lamports: tip.lamports })] : instructions;
-    const tables = withTip ? Object.fromEntries(Object.entries(own).map(([t, list]) => [t, list.filter(a => a !== tip.account)])) : own;
-    return { ...bh, ...otx.compile({ payer: exec.address, instructions: ixs, ...bh, tables }), tipped: withTip };
+    const t = orders.chain.addTips(instructions, own, withThese, exec.address);
+    return { ...bh, ...otx.compile({ payer: exec.address, instructions: t.instructions, ...bh, tables: t.tables }), tips: withThese };
   };
-  let ready = await make(!!tip);
-  if (ready.tipped && ready.bytes > otx.MAX_TX_BYTES) ready = await make(false);
+  const ready = await orders.chain.withTips(make, tips);
   if (ready.bytes > otx.MAX_TX_BYTES) throw new Error(`the transaction is ${ready.bytes} bytes, over Solana's ${otx.MAX_TX_BYTES} (set SOLANA_ORDERS_LOOKUP_TABLE)`);
   const signature = await exec.sign(ready.messageBytes, `solana_budget:${record.side}:${record.budget_id}`);
   const sigText = b58encode(signature);
   const wire = otx.withSignature(ready.tx, exec.address, signature);
-  await db.query(`INSERT INTO sol_budget_trades (budget_id, position_id, side, mint, amount_in, min_out, reason, signature, last_valid_block_height, sent_via, check_record, check_deadline)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12))`,
-    [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, ready.tipped ? 'jito' : 'public',
-      record.check_record || null, record.check_deadline ?? null]);
-  if (ready.tipped && (await privateSend.sendJito(wire)).ok) return sigText;
-  try { await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]); } catch (err) {
+  await db.query(`INSERT INTO sol_budget_trades (budget_id, position_id, side, mint, amount_in, min_out, reason, signature, last_valid_block_height, sent_via, check_record, check_deadline, raw_tx, tip)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12), $13, $14)`,
+    [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, privateSend.viaOf(ready.tips),
+      record.check_record || null, record.check_deadline ?? null, wire, ready.tips.length ? ready.tips.reduce((a, t) => a + t.lamports, 0) : null]);
+  try {
+    // A buy is held by the emergency stop and the sniper's pause, read again just before the usual way; a sale never is
+    // (exits run under them). Held after a relay may have had it: left to be confirmed, never sent the usual way.
+    await orders.chain.sendSigned(wire, ready.tips, () => db.query(`UPDATE sol_budget_trades SET public_at = now() WHERE signature = $1`, [sigText]),
+      record.side === 'buy' ? buyHeld : null, orders.chain.forfeitOf('sol_budget_trades', sigText));
+  } catch (err) {
     await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
   }
   return sigText;
@@ -308,7 +314,7 @@ async function buyInto(b, m, cfg, exec) {
     minOut = ps.quoteBuy(m.poolRead, spend) * slip / 10_000n;
     swap = await ps.buySwap({ pool: m.pool, state: m.poolRead.state, trader: transit, baseProgram: m.tokenProgram, spend, minBase: minOut > 0n ? minOut : 1n });
   }
-  const price = await orders.chain.priority(swap, UNITS.buy).catch(() => 0);
+  const price = await orders.chain.priority(swap, UNITS.buy).catch(() => privateSend.leastPriorityPrice());
   const args = { program: b.program, executor: exec.address, owner: b.owner, budget: b.address, token: m.mint, tokenProgram: m.tokenProgram, feeWallet: cfg.feeWallet, swap, amountIn: amount, minOut: minOut > 0n ? minOut : 1n, unwrapIn, units: UNITS.buy, microLamports: price };
   const built = check ? await btx.dexBuyInstructions({ ...args, check }) : await btx.buyInstructions(args);
   const { rows: [pos] } = await db.query(
@@ -395,7 +401,7 @@ async function exits(cfg, execOf) {
       const swap = market.venue === 'curve'
         ? await pc.sellSwap({ mint: p.mint, tokenProgram: p.token_program, trader: transit, amount, minSol: minQuote })
         : await ps.sellSwap({ pool: market.pool, state: market.poolRead.state, trader: transit, baseProgram: p.token_program, amount, minQuote });
-      const price = await orders.chain.priority(swap, UNITS.sell).catch(() => 0);
+      const price = await orders.chain.priority(swap, UNITS.sell).catch(() => privateSend.leastPriorityPrice());
       const posAcct = await orders.chain.accounts([p.address]).then(([a]) => (a ? op.decodePosition(orders.chain.dataOf(a)) : null));
       if (!posAcct) continue; // withdrawn or sold: reconcile settles it
       const built = await btx.sellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: posAcct.amount < amount ? posAcct.amount : amount, minOut, wrappedOut: market.venue !== 'curve', units: UNITS.sell, microLamports: price });
@@ -434,7 +440,7 @@ async function sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why 
   } catch (err) {
     return later(err.refused ? `RektBull's checks service refused the sale: ${err.message}` : `RektBull's checks service: ${err.message}`);
   }
-  const price = await orders.chain.priority(swap, UNITS.sell).catch(() => 0);
+  const price = await orders.chain.priority(swap, UNITS.sell).catch(() => privateSend.leastPriorityPrice());
   const built = await btx.dexSellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: sellAmount, minOut, units: UNITS.sell, microLamports: price, check });
   await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
   await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', tables: template.tables || [], record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: sellAmount, min_out: minOut, reason: why.reason, check_record: built.used, check_deadline: check.deadline } });
@@ -555,16 +561,39 @@ async function fireCopy(id) {
 
 /* ── Confirming and reconciling (the trade service) ── */
 
+/** What holds a buy not yet sent the usual way: the emergency stop for automatic trading, or the sniper's pause. */
+async function buyHeld() {
+  if (await orders.chain.autoStopped()) return 'the emergency stop for automatic trading';
+  if (await require('../admin/services').isPaused('sniper')) return 'the sniper\'s pause';
+  return false;
+}
+
+/**
+ * Whether a sale's position has closed, or been opened again (buyInto reopens the same row with a new opened_at), since
+ * the sale was decided: its exit was decided for that position, so it's never sent the usual way for another.
+ */
+async function saleStale(t) {
+  if (!t.position_id) return false;
+  const { rows: [p] } = await db.query('SELECT state, opened_at FROM sol_budget_positions WHERE id = $1', [t.position_id]);
+  if (!p || p.state !== 'open') return 'its position has closed';
+  return new Date(p.opened_at) > new Date(t.created_at) ? 'its position was opened again since' : false;
+}
+
 /** Sent buys and sales confirmed from the chain; the positions read back from the program's own accounts. */
 async function confirmTrades() {
   const { rows } = await db.query(`SELECT t.*, b.program, b.address AS budget_address, b.owner FROM sol_budget_trades t JOIN sol_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
   if (!rows.length) return;
   const st = await rpc.solanaRpc('getSignatureStatuses', [rows.map(t => t.signature), { searchTransactionHistory: false }]);
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
+  const resends = [];
   for (const [i, t] of rows.entries()) {
     const s = st?.value?.[i];
     if (!s) {
       if (height !== null && t.last_valid_block_height && height > Number(t.last_valid_block_height)) await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = 'expired: it never landed' WHERE id = $1`, [t.id]);
+      // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
+      // A buy never while the emergency stop or the sniper's pause is on (read just before each); a sale under them too (exits
+      // run under them), but only for the position it was decided for. All at once, after the pass (resendAll).
+      else resends.push(() => orders.chain.resendPublic(t, 'sol_budget_trades', t.side === 'buy' ? buyHeld : () => saleStale(t), 'sniper: a budget trade'));
       continue;
     }
     if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') continue;
@@ -575,6 +604,7 @@ async function confirmTrades() {
     await db.query(`UPDATE sol_budget_trades SET state = 'landed', result = $2 WHERE id = $1`, [t.id, ev ? JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? v.toString() : v)) : null]);
     if (t.position_id) await syncPosition(t.position_id, t.side === 'sell' ? t.reason : null);
   }
+  await orders.chain.resendAll(resends);
 }
 
 /** How many used-signature records one transaction closes (close_check: two accounts each, the executor paying). */

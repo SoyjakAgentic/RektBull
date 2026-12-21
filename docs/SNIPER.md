@@ -54,7 +54,7 @@ graduations. `recent()` and the Launches page show each candidate's checks with 
    - then `budget_buy` straight on PumpSwap (`buy_exact_quote_in_v2`, pumpSwap.js), at least the pool's price less
      `SNIPER_SLIPPAGE_BPS` (15%).
 
-   The executor signs it, and it goes through Jito when that's on, with its tip in the same transaction. The coins go
+   The executor signs it, and it goes through Jito and Helius Sender when they're on, with their tips in the same transaction (docs/PRIVATE_SEND.md). The coins go
    to the user's hold. The program checks every limit again.
 4. **Exits**, on every tick, never blocked by a pause or the emergency stop. Each open position is valued from its
    pool and sold all at once (`budget_sell`, `sell_v2`) when:

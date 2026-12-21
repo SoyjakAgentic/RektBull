@@ -3,6 +3,8 @@
  * See .env.example for what each one means.
  */
 const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+// Jito's mainnet block engines (docs.jito.wtf/lowlatencytxnsend, read 21 December 2026), nearest us-central1 first.
+const JITO_REGIONS = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'];
 const int = (v, d) => (v === undefined || v === '' ? d : Number.parseInt(v, 10));
 
 function json(name, fallback) {
@@ -198,9 +200,11 @@ const env = {
   memeStreamWsBase: (process.env.MEME_STREAM_WS_BASE || '').trim(),
   memeStreamWsBsc: (process.env.MEME_STREAM_WS_BSC || '').trim(),
   // Private submission of the order services' fills (src/trade/privateSend.js, docs/PRIVATE_SEND.md). MEME_PRIVATE_SEND
-  // is JSON, chain to privacy RPC URLs ({"bsc":["https://…"]}, '{}' for none); SOLANA_JITO_URL is Jito's block engine
-  // ('off' for none). Unset, they're on wherever real fills can be sent (production, or a KMS executor key for that
-  // chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain development).
+  // is JSON, chain to privacy RPC URLs ({"bsc":["https://…"]}, '{}' for none); SOLANA_JITO_URL is Jito's block engines,
+  // comma-separated ('off' for none; Jito allows one send a second from an address in each region, so several regions
+  // take a burst of fills without waiting). Unset, they're on wherever real fills can be sent (production, or a KMS
+  // executor key for that chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain
+  // development). The regions are listed nearest the trade service (us-central1) first.
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION || process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION);
@@ -210,9 +214,14 @@ const env = {
     const v = (process.env.SOLANA_JITO_URL || '').trim();
     if (v === 'off') return '';
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_SOLANA_EXECUTOR_KEY_VERSION);
-    return v || (live ? 'https://mainnet.block-engine.jito.wtf' : '');
+    return v || (live ? JITO_REGIONS.map(r => `https://${r}.mainnet.block-engine.jito.wtf`).join(',') : '');
   })(),
   solanaJitoTipMaxLamports: int(process.env.SOLANA_JITO_TIP_MAX_LAMPORTS, 200_000),
+  // Helius Sender's staked route for the same fills, at the same time (privateSend.js): its URL with the key in it, so
+  // a secret (the environment's secret settings, never the repo or chat). Off until set. Its tip, in lamports (at least
+  // Sender's minimum of 5,000 on that route), is paid by the executor only when the fill lands.
+  heliusSenderUrl: (process.env.HELIUS_SENDER_URL || '').trim(),
+  solanaSenderTipLamports: int(process.env.SOLANA_SENDER_TIP_LAMPORTS, 5000),
   // A privately sent fill not seen onchain after this is sent the usual way too (the same signed transaction).
   privateSendGraceMs: int(process.env.PRIVATE_SEND_GRACE_MS, 12_000),
   // KMS only: these orders run on mainnets, so there is no stand-in key (tests inject a signer).

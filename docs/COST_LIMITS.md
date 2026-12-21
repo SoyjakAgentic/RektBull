@@ -141,8 +141,12 @@ usage, and only followed traders' fills are pushed.
 - **Wallet rankings' open positions** are kept in the streaming process's
   memory: at most 400,000 a chain, the least recent dropped first. A restart
   starts them afresh. (`MAX_POSITIONS`)
-- **Jito tips** on Solana order fills: at most 0.0002 SOL a fill
-  (`SOLANA_JITO_TIP_MAX_LAMPORTS`), paid by RektBull. docs/PRIVATE_SEND.md
+- **Jito and Helius Sender tips** on Solana fills and budget trades: Jito's at
+  most 0.0002 SOL a transaction (`SOLANA_JITO_TIP_MAX_LAMPORTS`), Sender's
+  5,000 lamports (`SOLANA_SENDER_TIP_LAMPORTS`, only while `HELIUS_SENDER_URL` is
+  set), paid by RektBull only on transactions that land: about 0.00001 SOL a
+  trade together, roughly 0.3 SOL a month at 1,000 trades a day.
+  docs/PRIVATE_SEND.md
 - **Private submission relays** on BNB Chain: free ones only (48 Club,
   BlockRazor full privacy). docs/PRIVATE_SEND.md
 - **The trade pass** polls every 15 seconds (`TRADE_TICK_MS`), with
