@@ -370,6 +370,33 @@ test('the read and the planning pass: at the log\'s block or later, never older 
     await stream.plan();
     assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });
     assert.ok(stream._state().conn, 'opened once it is added');
+    // A process held up past midnight runs that timer late (#206 review): with no block for the new day, it closes then.
+    stream._state().next = null;
+    stream._onLog({}); // closed in the last minute with no block for the next day, as above
+    Date.now = () => Date.parse(`${day}T23:58:59.950Z`);
+    await stream.plan();
+    assert.ok(stream._state().conn && stream._state().next, 'open again just before the last minute');
+    const saved = { day: { ...stream._state().day }, next: stream._state().next };
+    // Held up until two days on (any day after the timer's will do; the next day's own count is left as it is).
+    const later = n => new Date(Date.parse(day) + n * 86_400_000).toISOString().slice(0, 10);
+    stream._state().next = null;
+    Date.now = () => Date.parse(`${later(2)}T00:00:30Z`);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(stream._state().conn, null, 'closed by its timer run late, past midnight, with no block for the new day');
+    assert.match(stream._state().status.last_error, /held up past midnight/);
+    // And a log handled first, the new day's with no block for it, closes the feed and is saved to the shared count at once.
+    await stream.plan();
+    assert.ok(stream._state().conn, 'open on the new day\'s own block');
+    stream._state().next = null;
+    Date.now = () => Date.parse(`${later(3)}T00:00:10Z`);
+    stream._onLog({});
+    assert.equal(stream._state().conn, null, 'closed on the new day\'s first log, with no block for it');
+    await stream._state().reserving;
+    assert.equal(await cache.readCount(`gmx:copy:stream:logs:${later(3)}`, 'logs'), 1, 'that log saved at once');
+    Object.assign(stream._state(), saved);
+    Date.now = realNow;
+    await stream.plan();
+    assert.ok(stream._state().conn, 'and open again on today\'s block');
   } finally { Date.now = realNow; cache.raiseCount = raise; }
   const [today, next] = [stream._state().day, stream._state().next];
   Object.assign(stream._state(), { day: { date: '2000-01-01', logs: 5, reserved: 9 }, next: { date: day, reserved: block } });

@@ -179,7 +179,9 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
   lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too, and in its
   last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
-  minute, so a slow pass or a quiet minute never leaves it open).
+  minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
+  again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
+  shared count at once).
   Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
   URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
   its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th

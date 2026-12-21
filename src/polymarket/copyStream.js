@@ -77,7 +77,7 @@ const STATE_FRESH_MS = 45_000;
 
 // The URL carries the provider's key, so only wss:// (TLS); plain ws:// only to this machine (a local node, no key on the wire).
 const usable = u => /^wss:\/\/[^\s]+$/.test(u || '') || /^ws:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/[^\s]*)?$/.test(u || '');
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date(Date.now()).toISOString().slice(0, 10); // the same clock as msLeftToday()
 const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 
 const blank = () => ({
@@ -119,25 +119,33 @@ function markLive() {
 /**
  * The day's last minute, on a timer of its own while the feed is open: with no block added for the next day by then,
  * the feed closes before midnight (#206 review). A log or a pass is no clock for it: a pass can be slow, and no log may
- * come in that minute, and the first one after midnight would then be counted with no block for it. A timer that falls
- * due while the process was held up runs before the messages that came in meanwhile (timers come first in each turn of
- * the event loop).
+ * come in that minute, and the first one after midnight would then be counted with no block for it. A process held up
+ * past midnight (#206 review) runs this timer late, after the day it was for: then, with no block for the new day, it
+ * closes the feed too. Messages that came in while it was held up may be handled first: the first of them, counted with
+ * no block for the new day, closes the feed in onLog, and what was counted is saved to the shared count at once.
  */
 function armLastMinute() {
   clearTimeout(st.lastMinute);
   let ms = msLeftToday() - LAST_MINUTE_MS;
   if (ms <= 0) ms += 86_400_000; // in the last minute now: planOnce and onLog see to it, and this is for the next day
+  const day = new Date(Date.now() + ms).toISOString().slice(0, 10); // the day whose last minute this is
   st.lastMinute = setTimeout(() => {
     st.lastMinute = null;
     if (!st.conn) return;
     if (unreadyForTomorrow()) closeForMidnight();
+    else if (today() !== day && !blockToday()) closeForMidnight(true); // run late, past midnight, with no block for today
     else armLastMinute();
   }, ms + 1);
   st.lastMinute.unref?.();
 }
-function closeForMidnight() {
-  st.status.last_error = 'the next day\'s log count couldn\'t be saved ahead: closed until midnight passes and it is';
-  logger.warn('polymarket copy stream: the next day\'s log count couldn\'t be kept ahead; closed over midnight');
+/** A block for today in the shared count: the next day's, added before midnight, or today's own, not used up. */
+const blockToday = () => st.next?.date === today() || (st.day.date === today() && left() > 0);
+function closeForMidnight(late = false) {
+  st.status.last_error = late
+    ? 'held up past midnight with no block of the new day\'s logs saved: closed until a pass saves one'
+    : 'the next day\'s log count couldn\'t be saved ahead: closed until midnight passes and it is';
+  logger.warn(late ? 'polymarket copy stream: held up past midnight with no block saved for the new day; closed until one is'
+    : 'polymarket copy stream: the next day\'s log count couldn\'t be kept ahead; closed over midnight');
   disconnect('the next day\'s log count isn\'t being saved');
 }
 
@@ -169,6 +177,7 @@ function onLog(log) {
     st.status.last_error = `the day's log count couldn't be kept ahead of the logs (${st.day.logs} counted): closed until it is`;
     logger.warn('polymarket copy stream: the day\'s log count couldn\'t be kept ahead; closed until it is', { logs: st.day.logs });
     disconnect('the day\'s log count isn\'t being saved');
+    reserve(0); // what was counted past the block, saved now, not at the next pass (#206 review)
   } else if (left() < RESERVE() / 2) reserve();
   if (st.day.logs >= env.polymarketCopyStreamDailyLogs && !st.overBudget) {
     st.overBudget = true;
