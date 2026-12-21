@@ -12,8 +12,9 @@
  * more.
  *
  * A write that can't go in a transaction (an order posted to an exchange) checks `lease.held()` just before it's sent:
- * it throws LeaseLost unless the last fence started under LEASE_S - POST_MARGIN_S ago, measured on this process's own
- * clock from before the fence's query was sent. The lease then has at least POST_MARGIN_S left in the database, so no
+ * it throws LeaseLost unless the last fence started under LEASE_S - POST_MARGIN_S ago, from before the fence's query was
+ * sent, by both this process's monotonic clock (which a clock change can't move) and the wall clock (which keeps
+ * counting while the machine is suspended, when the monotonic one stops), whichever says longer. The lease then has at least POST_MARGIN_S left in the database, so no
  * other read can have taken it when the write goes out (#206 review).
  */
 const crypto = require('crypto');
@@ -46,10 +47,10 @@ async function withLease(table, leader, fn) {
     if (row) return { taken: false };
     return { taken: true, value: await fn(UNFENCED) };
   }
-  let fencedAt = null; // performance.now() as the last fence that held was sent
+  let fencedAt = null; // [performance.now(), Date.now()] as the last fence that held was sent
   const lease = {
     async fence(c = db) {
-      const at = performance.now();
+      const at = [performance.now(), Date.now()];
       const { rows: mine } = await c.query(
         `UPDATE ${table} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3 AND reading_until > now() RETURNING 1`,
         [leader, LEASE_S, me]);
@@ -57,7 +58,8 @@ async function withLease(table, leader, fn) {
       fencedAt = at;
     },
     held() {
-      if (fencedAt === null || performance.now() - fencedAt >= (LEASE_S - POST_MARGIN_S) * 1000) {
+      const since = fencedAt && Math.max(performance.now() - fencedAt[0], Date.now() - fencedAt[1]);
+      if (fencedAt === null || since >= (LEASE_S - POST_MARGIN_S) * 1000) {
         throw new LeaseLost(`the read lease on ${leader} was last confirmed too long ago to send`);
       }
     },

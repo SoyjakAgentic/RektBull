@@ -63,6 +63,11 @@ const USAGE_TTL_S = 2 * 86400;
 const RESERVE = () => Math.max(50, Math.floor(env.polymarketCopyStreamDailyLogs / 100));
 const left = () => st.day.reserved - st.day.logs;
 const NEXT_DAY_MS = 10 * 60_000;
+// In a day's last minute the feed is open only with the next day's first block added, so no log after midnight is ever
+// counted with no block for it (#206 review).
+const LAST_MINUTE_MS = 60_000;
+const msLeftToday = () => 86_400_000 - (Date.now() % 86_400_000);
+const unreadyForTomorrow = () => msLeftToday() <= LAST_MINUTE_MS && !st.next;
 function newDay() {
   const reserved = st.next?.date === today() ? st.next.reserved : 0;
   st.next = null; // now the day's own block
@@ -130,7 +135,11 @@ function disconnect(why) {
 function onLog(log) {
   if (st.day.date !== today()) st.day = newDay();
   st.day.logs++; st.counts.logs++;
-  if (left() <= 0 && st.conn) {
+  if (unreadyForTomorrow() && st.conn) {
+    st.status.last_error = 'the next day\'s log count couldn\'t be saved ahead: closed until midnight passes and it is';
+    logger.warn('copy stream: the next day\'s log count couldn\'t be kept ahead; closed over midnight');
+    disconnect('the next day\'s log count isn\'t being saved');
+  } else if (left() <= 0 && st.conn) {
     // The block added to the shared count is used up and another couldn't be added: closed until a pass adds one.
     st.status.last_error = `the day's log count couldn't be kept ahead of the logs (${st.day.logs} counted): closed until it is`;
     logger.warn('polymarket copy stream: the day\'s log count couldn\'t be kept ahead; closed until it is', { logs: st.day.logs });
@@ -322,6 +331,7 @@ async function planOnce() {
     try { await restoreUsage(); } catch (err) { st.status.last_error = `the day's log count couldn't be read: ${err.message}`; await publish(); return { usage_unread: true }; }
   }
   if (st.overBudget && st.day.date !== today()) { st.overBudget = false; st.day = newDay(); st.status.last_error = null; }
+  if (st.day.date !== today()) st.day = newDay(); // a new day's block is the new day's (reserve() saves the day it's for)
   const { rows } = await db.query(`SELECT DISTINCT leader FROM polymarket_copy_follows WHERE status = 'active'`);
   st.leaders = new Set(rows.map(r => String(r.leader).toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)));
   if (!st.leaders.size || st.overBudget) {
@@ -331,13 +341,13 @@ async function planOnce() {
     return { traders: st.leaders.size, over_budget: st.overBudget };
   }
   // Not opened before a block of logs is added to the shared count ahead of them (#206 review).
-  if (left() < RESERVE() / 2) {
+  if (left() < RESERVE() / 2 || unreadyForTomorrow()) {
     await reserve();
-    if (left() <= 0) {
+    if (left() <= 0 || unreadyForTomorrow()) {
       disconnect('the day\'s log count isn\'t being saved');
       return { usage_unsaved: true };
     }
-    if (st.status.last_error?.startsWith('the day\'s log count')) st.status.last_error = null;
+    if (/^the (next )?day's log count/.test(st.status.last_error || '')) st.status.last_error = null;
   }
   if (st.conn) {
     const s = st.conn.status();

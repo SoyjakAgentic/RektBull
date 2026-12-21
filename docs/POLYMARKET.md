@@ -307,7 +307,8 @@ before Polymarket's own real-time site feed showed the same trade.
   paused process) and is now another read's writes nothing more (#206 review): each trade it records, each copy order it
   records before sending, and its read point are written only while the lease is still its own (`lease.fence`), and
   the lease is checked again, and renewed for its 60 seconds, just before each copy is signed, and the order is posted
-  only if that check started under 45 seconds before (`lease.held`, on the process's own clock), so with at least 15
+  only if that check started under 45 seconds before (`lease.held`, by both the process's monotonic clock and the wall
+  clock, which keeps counting while the machine is suspended), so with at least 15
   seconds of the lease left no other read can have taken the trader: it can't copy a trade after a later read has
   copied the trader's next one, even if it paused between signing and posting (a copy recorded but not sent is
   skipped, saying why). A trade it recorded but hadn't copied yet is
@@ -324,7 +325,8 @@ before Polymarket's own real-time site feed showed the same trade.
   left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
   so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
-  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too.
+  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too, and in its
+  last minute the feed is open only once that block is (closed over midnight otherwise).
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.

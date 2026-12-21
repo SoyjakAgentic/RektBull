@@ -64,7 +64,8 @@ function leading(leaders) {
   stream._reset();
   const st = stream._state();
   Object.assign(st, { leading: true, leaders: new Set(leaders) });
-  st.day.reserved = Number.MAX_SAFE_INTEGER; // as if a block of the day's logs were added ahead (planOnce)
+  st.day.reserved = Number.MAX_SAFE_INTEGER; // as if a block of the day's logs were added ahead (planOnce),
+  st.next = { date: '9999-12-31', reserved: 0 }; // and the next day's
   st.conn = evmStream.connect('polygon', env.polymarketCopyStreamWs, {});
   const f = stream.filters();
   st.expected = Object.keys(f).length;
@@ -330,6 +331,20 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   try { await stream.plan(); } finally { Date.now = realNow; }
   assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });
   assert.equal(await cache.readCount(`pm:copy:stream:logs:${tomorrow}`, 'logs'), block);
+  // In the day's last minute the feed is open only with the next day's block: with none (its write failing), it closes
+  // over midnight, so no log after it is counted with no block for it.
+  stream._state().next = null;
+  cache.raiseCount = failing;
+  Date.now = () => Date.parse(`${day}T23:59:30Z`);
+  try {
+    stream._onLog({});
+    assert.equal(stream._state().conn, null, 'closed in the last minute with no block for the next day');
+    assert.deepEqual(await stream.plan(), { usage_unsaved: true }, 'and not opened again without it');
+    cache.raiseCount = raise;
+    await stream.plan();
+    assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });
+    assert.ok(stream._state().conn, 'opened once it is added');
+  } finally { Date.now = realNow; cache.raiseCount = raise; }
   const [today, next] = [stream._state().day, stream._state().next];
   Object.assign(stream._state(), { day: { date: '2000-01-01', logs: 5, reserved: 9 }, next: { date: day, reserved: block } });
   stream._onLog({});

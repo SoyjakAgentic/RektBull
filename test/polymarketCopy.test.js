@@ -705,6 +705,19 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.ok(frozen[0].order_hash, 'its hash kept as it was signed');
     assert.equal(await copy.watch(LEADER), 0, 'not copied late by the next read');
     assert.equal(sent.length, n + 1);
+    // The same with the machine suspended while it signed: its monotonic clock stops, the wall clock doesn't.
+    const h = trade('BUY', 100, 0.5);
+    leaderTrades = [h, ...leaderTrades];
+    const realDate = Date.now;
+    let slept = 0;
+    Date.now = () => realDate() + slept;
+    sessionKey.signTypedData = async function (...args) { slept = (LEASE_S - POST_MARGIN_S) * 1000; return realSign.apply(this, args); };
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends: by the wall clock its lease is too old to send on');
+    } finally { Date.now = realDate; sessionKey.signTypedData = realSign; }
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const slept_ = await ordersOf((await signalOf(h.transaction_hash)).id);
+    assert.equal(slept_.length, 1); assert.equal(slept_[0].status, 'skipped');
 
     // Lost as it was about to record a sale's order: nothing sold.
     positions.set(WALLET.toLowerCase(), 60);
