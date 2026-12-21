@@ -87,6 +87,19 @@ async function market(slug) {
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
+/**
+ * The open market an outcome's token belongs to (Gamma's clob_token_ids), or null: copy trading names a trade it saw
+ * onchain by it (polymarket/copy.js, fromFills). Only a market whose own token list holds the token counts (Gamma answers
+ * an unknown id with other markets). Cached an hour: a market's tokens, name and outcomes don't change.
+ */
+async function marketByToken(tokenId) {
+  const id = String(tokenId || '');
+  if (!/^\d{1,80}$/.test(id)) return null;
+  const rows = await cached(key('market-token', id), 3600, () => read('gamma', GAMMA, '/markets', { clob_token_ids: id }));
+  const ids = m => { try { return JSON.parse(m.clobTokenIds || '[]').map(String); } catch { return []; } };
+  return (Array.isArray(rows) ? rows : []).find(m => ids(m).includes(id)) || null;
+}
+
 /** Gamma's search over events (GET /public-search). */
 async function search(q, { limit = 20 } = {}) {
   const params = { q, limit_per_type: limit, events_status: 'active' };
@@ -218,6 +231,6 @@ async function relayer(method, path, { params, body } = {}) {
 
 module.exports = {
   GAMMA, CLOB, DATA, RELAYER, SOURCES, http, PolymarketUnavailable,
-  events, event, market, search, book, builderTrades, positions, positionsByStatus, trades, leaderboard, standing, resolution,
+  events, event, market, marketByToken, search, book, builderTrades, positions, positionsByStatus, trades, leaderboard, standing, resolution,
   relayer, builderHeaders, builderConfigured, deployed, walletNonce,
 };

@@ -413,6 +413,10 @@ Before launch:
       once, so an open or close is alerted a few seconds after GMX executes it (3 to 5 s on a free public node) instead of 0 to
       20 seconds;
       the 15-second read stays as a 60-second backstop. Needs `RPC_WS_ARBITRUM` (the Wallet Tracker's, owner).
+- [x] **Polymarket copies from the onchain fill** (20 December 2026): the `OrderFilled` log itself says the side, the
+      outcome's token and the amounts, so the trade is recorded and copied at once, its market named through Gamma,
+      without waiting the 1 to 3 seconds for the Data API, which then checks each fill (`confirmed_at`; a fill it
+      never shows is named on the Health tab). `POLYMARKET_COPY_FROM_FILLS` = `false` goes back to waiting for it.
 - [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream, on Arbitrum for the wallet stream and GMX's
       feed, and on Polygon for Polymarket's copy feed (owner; item 4).
 

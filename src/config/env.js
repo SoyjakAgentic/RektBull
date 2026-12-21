@@ -419,6 +419,7 @@ const env = {
   // request) in a UTC day, it closes until the next.
   polymarketCopyStream: process.env.POLYMARKET_COPY_STREAM !== 'false',
   polymarketCopyStreamWs: (process.env.POLYMARKET_COPY_STREAM_WS || '').trim(),
+  polymarketCopyFromFills: process.env.POLYMARKET_COPY_FROM_FILLS !== 'false',
   polymarketCopyStreamDailyLogs: Math.min(1_000_000, Math.max(1000, int(process.env.POLYMARKET_COPY_STREAM_DAILY_LOGS, 100_000))),
   polymarketCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.POLYMARKET_COPY_BACKSTOP_MS, 30000))),
   polymarketCopyStreamReadsPerMinute: Math.min(600, Math.max(10, int(process.env.POLYMARKET_COPY_STREAM_READS_PER_MINUTE, 120))),

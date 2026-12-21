@@ -33,10 +33,12 @@
  * (each read goes back two minutes, so a trade Polymarket indexes late is still
  * caught, and the signal's key keeps it from being counted twice).
  *
- * What starts a read: the live feed (copyStream.js) hears a followed trader's
- * order fill onchain, from Polymarket's exchange contracts' logs on Polygon, so
- * the trader is read at once (readNow), again each second until the Data API has
- * indexed the trade (about 1 to 3 seconds), and the copy sent then. Each trader
+ * The live feed (copyStream.js) hears a followed trader's order fill onchain,
+ * from Polymarket's exchange contracts' logs on Polygon. The log says what filled,
+ * so the trade is recorded and copied from it at once (readNow, fromFills: `via`
+ * 'fill'), the market named by its token, and the Data API, read just after (it
+ * shows a trade about 1 to 3 seconds after its block), checks it (confirmed_at);
+ * a trade a fill couldn't name is copied once the Data API shows it. Each trader
  * is still read on the trade pass: every POLYMARKET_COPY_POLL_MS, or every
  * POLYMARKET_COPY_BACKSTOP_MS while the feed has been live since their last read.
  * One read of a trader at a time (a lock per trader). Each signal records how it
@@ -109,7 +111,9 @@ function status() {
     enabled: !off, why_off: off, automatic_enabled: !aoff, automatic_why_off: aoff, max_follows: MAX_FOLLOWS,
     poll_seconds: env.polymarketCopyPollMs / 1000, max_age_seconds: env.polymarketCopyMaxAgeS, min_copy_usd: MIN_COPY_USD,
     how: require('./copyStream').configured()
-      ? `RektBull sees each trader's orders fill on Polygon as they happen, and reads the trade from Polymarket's Data API once it has it, usually 1 to 3 seconds later. A copy is placed then, at the price then, never the trader's. Should that feed be down, RektBull reads each trader every ${env.polymarketCopyPollMs / 1000} seconds instead.`
+      ? (env.polymarketCopyFromFills
+        ? `RektBull sees each trader's orders fill on Polygon as they happen, and copies from the fill itself, usually a second or two after the trader's trade. A copy is placed then, at the price then, never the trader's. Should that feed be down, RektBull reads each trader every ${env.polymarketCopyPollMs / 1000} seconds instead.`
+        : `RektBull sees each trader's orders fill on Polygon as they happen, and reads the trade from Polymarket's Data API once it has it, usually 1 to 3 seconds later. A copy is placed then, at the price then, never the trader's. Should that feed be down, RektBull reads each trader every ${env.polymarketCopyPollMs / 1000} seconds instead.`)
       : `RektBull reads each trader's trades from Polymarket's Data API every ${env.polymarketCopyPollMs / 1000} seconds. A copy is placed after that, at the price then, never the trader's.`,
     one_tap: `A one-tap copy is an order your own wallet signs, like any other on this page, carrying RektBull's builder fee of ${builders.feeText(builders.main())}, and it never pays more than the trader's price plus your limit.`,
     automatic: 'Automatic copies use your automatic-trading key (the Session Key) and its limits: your per-order and 24-hour limits and stop date apply to every copied buy, together with the AI\'s entries if you take them. A buy is fill-and-kill at no more than the trader\'s price plus your limit. If you follow sales, a sale is fill-and-kill at no less than the trader\'s price minus your limit, of what copying bought for that trader only, in the same share as the trader sold of theirs. The money from a sale stays in your Polymarket wallet.',
@@ -659,14 +663,37 @@ async function watch(leader, { via = 'poll' } = {}) {
     return 0;
   }
   const groups = groupTrades(read.trades).filter(g => g.traded_at >= Number(l.since) - LOOKBACK_S).reverse(); // oldest first
+  const n = await signals(leader, l, groups, via);
+  const newest = Math.max(Number(l.since), ...groups.map(g => g.traded_at));
+  await db.query('UPDATE polymarket_copy_leaders SET since = $2, read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
+  return n;
+}
+
+/**
+ * Records a trader's trades (`groups`, oldest first) as signals and copies the new ones for each follow, returning how
+ * many were new. A trade already recorded from its fill (`via` 'fill') and now read from the Data API is that fill's
+ * check: confirmed_at, and the Data API's block time for its traded_at (a fill's is when its log arrived, unless the node
+ * gave the block's). A gap between the two is logged; the copy has already been made from the fill.
+ */
+async function signals(leader, l, groups, via) {
   const fresh = [];
   for (const g of groups) {
     const { rows } = await db.query(
       `INSERT INTO polymarket_copy_signals (leader, side, token_id, condition_id, slug, event_slug, title, outcome, price, shares, usd, traded_at, tx_hash, via)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (leader, tx_hash, token_id, side) DO NOTHING RETURNING *`,
       [leader, g.side, g.token_id, g.condition_id, g.slug, g.event_slug, g.title, g.outcome, g.price.toFixed(6), g.shares.toFixed(6), g.usd.toFixed(6), g.traded_at, g.tx_hash, via]);
+    if (!rows.length) { if (via !== 'fill') await confirm(leader, g); continue; }
+    // A transaction already copied from its fills but shown by the Data API as another outcome or side: recorded, never
+    // copied a second time (it would be the same trade); logged, since the two should agree.
+    if (via !== 'fill') {
+      const { rows: [f] } = await db.query(`SELECT id FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = $2 AND via = 'fill' LIMIT 1`, [leader, g.tx_hash]);
+      if (f) {
+        logger.warn('Polymarket copy: the Data API shows a trade its fills didn\'t (not copied again)', { leader, tx: g.tx_hash, signal: Number(rows[0].id), fill_signal: Number(f.id), token: g.token_id, side: g.side });
+        continue;
+      }
+    }
     // Only what happened after the first follow: the first read's window reaches two minutes back.
-    if (rows.length && g.traded_at >= Number(l.since) - (l.read_at ? LOOKBACK_S : 0)) fresh.push(rows[0]);
+    if (g.traded_at >= Number(l.since) - (l.read_at ? LOOKBACK_S : 0)) fresh.push(rows[0]);
   }
   if (fresh.length) {
     const { rows: follows } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE leader = $1 AND status = 'active' ORDER BY created_at`, [leader]);
@@ -689,19 +716,72 @@ async function watch(leader, { via = 'poll' } = {}) {
     }
     logger.info('Polymarket trader read', { leader, via, trades: fresh.length, follows: follows.length });
   }
-  const newest = Math.max(Number(l.since), ...groups.map(g => g.traded_at));
-  await db.query('UPDATE polymarket_copy_leaders SET since = $2, read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
   return fresh.length;
 }
 
-/** watch() under the trader's own lock: null (nothing read) while another read of them is under way. */
-async function watchOne(leader, opts) {
+/** The Data API's word on a trade first recorded from its fill (see signals()). */
+async function confirm(leader, g) {
+  const { rows: [s] } = await db.query(
+    `UPDATE polymarket_copy_signals SET confirmed_at = now(), traded_at = LEAST(traded_at, $5)
+      WHERE leader = $1 AND tx_hash = $2 AND token_id = $3 AND side = $4 AND via = 'fill' AND confirmed_at IS NULL RETURNING id, shares, price`,
+    [leader, g.tx_hash, g.token_id, g.side, g.traded_at]);
+  if (s && (Math.abs(Number(s.shares) - g.shares) > Math.max(0.01, g.shares * 0.01) || Math.abs(Number(s.price) - g.price) > 0.005)) {
+    logger.warn('Polymarket copy: a fill and the Data API disagree on a trade', {
+      leader, signal: Number(s.id), tx: g.tx_hash, fill: { shares: Number(s.shares), price: Number(s.price) }, data_api: { shares: g.shares, price: g.price },
+    });
+  }
+}
+
+/**
+ * The live feed's fills as trades (copyStream.js, fillOf): one per transaction, outcome and side, the fills added up.
+ * Side 0 is a buy (the order gave pUSD, makerAmountFilled, for shares, takerAmountFilled), 1 a sale (shares for pUSD);
+ * both in 6 decimals. Price: pUSD per share, which must be between 0 and 1.
+ */
+function groupFills(fills) {
+  const by = new Map(); const seen = new Set();
+  for (const f of fills || []) {
+    if (!f || seen.has(f.key) || ![0, 1].includes(f.side) || !/^\d{1,80}$/.test(String(f.token)) || !/^0x[0-9a-f]{64}$/.test(lower(f.tx))) continue;
+    seen.add(f.key);
+    const making = Number(f.making) / 1e6; const taking = Number(f.taking) / 1e6;
+    const side = f.side === 0 ? 'BUY' : 'SELL';
+    const shares = side === 'BUY' ? taking : making; const usd = side === 'BUY' ? making : taking;
+    if (!(shares > 0) || !(usd > 0)) continue;
+    const k = `${lower(f.tx)}|${f.token}|${side}`;
+    const g = by.get(k) || { side, token_id: String(f.token), tx_hash: lower(f.tx), traded_at: 0, shares: 0, usd: 0 };
+    g.shares += shares; g.usd += usd; g.traded_at = Math.max(g.traded_at, Number(f.at) || 0);
+    by.set(k, g);
+  }
+  return [...by.values()].map(g => ({ ...g, price: g.usd / g.shares })).filter(g => g.price > 0 && g.price < 1).sort((a, b) => a.traded_at - b.traded_at);
+}
+
+/**
+ * Records and copies a trader's trades straight from the live feed's fills (readNow), the market each outcome is in named
+ * by Gamma (its token). Not before the trader's first read (it sets where copying starts), and not a trade whose market
+ * can't be named: the Data API's read records those.
+ */
+async function fromFills(leader, fills) {
+  const { rows: [l] } = await db.query('SELECT * FROM polymarket_copy_leaders WHERE leader = $1', [leader]);
+  if (!l || !l.read_at) return 0;
+  const named = [];
+  for (const g of groupFills(fills)) {
+    let m;
+    try { m = await pm.marketByToken(g.token_id); } catch (err) { logger.warn('Polymarket copy: a fill\'s market couldn\'t be named (the Data API read records it)', { leader, token: g.token_id, error: err.message }); continue; }
+    if (!m?.slug) continue;
+    let outcomes = []; let ids = [];
+    try { outcomes = JSON.parse(m.outcomes || '[]'); ids = JSON.parse(m.clobTokenIds || '[]').map(String); } catch { /* unnamed outcome */ }
+    named.push({ ...g, condition_id: m.conditionId || null, slug: m.slug, event_slug: m.events?.[0]?.slug || null, title: m.question || null, outcome: outcomes[ids.indexOf(g.token_id)] || null });
+  }
+  return named.length ? signals(leader, l, named, 'fill') : 0;
+}
+
+/** fn() under the trader's own lock: null (nothing done) while another read of them is under way. */
+async function asLeader(leader, fn) {
   const client = await db.getPool().connect();
   try {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok', [LEADER_LOCK_ID, leader]);
     if (!lock.ok) return null;
     try {
-      return await watch(leader, opts);
+      return await fn();
     } finally {
       await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [LEADER_LOCK_ID, leader]);
     }
@@ -710,23 +790,42 @@ async function watchOne(leader, opts) {
   }
 }
 
+/** watch() under the trader's own lock: null (nothing read) while another read of them is under way. */
+const watchOne = (leader, opts) => asLeader(leader, () => watch(leader, opts));
+
 /**
- * The live feed saw `leader`'s orders fill in transactions `txs` (copyStream.js): reads them now, and again each second
- * until the Data API has every one of those trades (it indexes them about 1 to 3 seconds after their block), up to
- * READ_NOW_FOR_MS; past that, the poll reads them. A read of them under way may have started before the trade: this
- * waits for it to end and reads again. Resolves to the signals recorded meanwhile.
+ * The live feed saw `leader`'s orders fill in transactions `txs` (copyStream.js), with what each log says filled
+ * (`fills`): records and copies those trades from the fills at once (fromFills, unless POLYMARKET_COPY_FROM_FILLS is
+ * 'false'), then reads the trader from the Data API, again each second until it has every one of those trades (it shows
+ * them about 1 to 3 seconds after their block; for a fill, that's its check), up to READ_NOW_FOR_MS; past that, the poll
+ * reads them. A read of them under way may have started before the trade: this waits for it to end and goes again.
+ * Resolves to the signals recorded meanwhile.
  */
 const READ_NOW_FOR_MS = 20_000;
-async function readNow(leader, txs = [], { forMs = READ_NOW_FOR_MS } = {}) {
+const FILL_CHECK_AFTER_MS = 1000; // the Data API shows a trade about 1 to 3 seconds after its block
+async function readNow(leader, txs = [], { forMs = READ_NOW_FOR_MS, fills = [] } = {}) {
   if (whyOff() || !env.databaseUrl) return 0;
   const want = [...new Set(txs.map(lower))];
   const until = Date.now() + forMs;
   let n = 0;
+  if (fills.length && env.polymarketCopyFromFills) {
+    for (;;) {
+      const got = await asLeader(leader, () => fromFills(leader, fills));
+      if (got !== null) { n += got; break; }
+      if (Date.now() > until) break;
+      await wait(100); // another read of them: then again
+    }
+    if (n) await wait(FILL_CHECK_AFTER_MS);
+  }
   for (;;) {
     const got = await watchOne(leader, { via: 'stream' });
     if (got === null) { if (Date.now() > until) break; await wait(250); continue; } // another read of them: then again
     n += got;
-    const { rows } = await db.query('SELECT DISTINCT tx_hash FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = ANY($2)', [leader, want]);
+    // Done once the Data API has shown each transaction (a fill's signal counts once it's confirmed).
+    const { rows } = await db.query(
+      `SELECT DISTINCT tx_hash FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = ANY($2)
+          AND NOT EXISTS (SELECT 1 FROM polymarket_copy_signals u WHERE u.leader = $1 AND u.tx_hash = polymarket_copy_signals.tx_hash AND u.via = 'fill' AND u.confirmed_at IS NULL)`,
+      [leader, want]);
     if (rows.length >= want.length || Date.now() > until) break;
     await wait(1000);
   }
@@ -790,25 +889,32 @@ async function adminSummary() {
 
 /**
  * How long copies took over the last `days` days, by how the trader's trade was found: from the trade (its block time,
- * whole seconds) to the signal being recorded, and to the automatic copy being placed.
+ * whole seconds) to the signal being recorded, and to the automatic copy being placed. A trade recorded from its fill
+ * counts once the Data API has confirmed it (and so given its block time); `unconfirmed`: fills it never showed, 10
+ * minutes on (each one's copy was made from the fill alone: worth a look).
  */
+const timed = `(s.via <> 'fill' OR s.confirmed_at IS NOT NULL)`;
 async function delays(days = 7) {
   const { rows } = await db.query(
     `SELECT s.via, count(*)::int AS signals,
             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM s.created_at) - s.traded_at) AS p50_s,
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM s.created_at) - s.traded_at) AS p90_s
-       FROM polymarket_copy_signals s WHERE s.created_at > now() - make_interval(days => $1) GROUP BY s.via ORDER BY s.via`, [days]);
+       FROM polymarket_copy_signals s WHERE s.created_at > now() - make_interval(days => $1) AND ${timed} GROUP BY s.via ORDER BY s.via`, [days]);
   const { rows: [o] } = await db.query(
     `SELECT count(*)::int AS orders,
             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p50_s,
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p90_s
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
-      WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1)`, [days]);
+      WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
+  const { rows: [u] } = await db.query(
+    `SELECT count(*)::int AS n FROM polymarket_copy_signals
+      WHERE via = 'fill' AND confirmed_at IS NULL AND created_at > now() - make_interval(days => $1) AND created_at < now() - interval '10 minutes'`, [days]);
   const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
   return {
     days,
     seen: rows.map(x => ({ via: x.via, signals: x.signals, p50_s: r(x.p50_s), p90_s: r(x.p90_s) })),
     placed: { orders: o?.orders || 0, p50_s: r(o?.p50_s), p90_s: r(o?.p90_s) },
+    unconfirmed: u?.n || 0,
     note: 'Polymarket times a trade in whole seconds (its block time), so each figure may be up to a second over.',
     source: 'polymarket_copy_signals (the trade\'s block time, from Polymarket\'s Data API) and polymarket_copy_orders (when the automatic copy was placed)',
   };
@@ -816,5 +922,5 @@ async function delays(days = 7) {
 
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
-  groupTrades, leaderFrom, copiedShares, whyOff, autoWhyOff,
+  groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
 };

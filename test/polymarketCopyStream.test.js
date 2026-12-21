@@ -129,6 +129,41 @@ test('the live feed: which logs start a read, one read for a burst of fills, and
   assert.equal(await stream.coveredSince(), null);
 });
 
+test('a fill\'s log says what filled: passed to the read, and the read not held back by the gap', async t => {
+  const { reads } = stubs(t);
+  const got = [];
+  copy.readNow = async (leader, txs, opts) => { got.push({ leader, txs, fills: opts?.fills || [] }); reads.push(leader); return 1; };
+  env.polymarketCopyStreamGapMs = 5000;
+  const st = leading([L1]);
+  const data = ethers.AbiCoder.defaultAbiCoder().encode(stream.FILL_DATA, [0, 12345n, 30_000_000n, 60_000_000n, 150_000n, ethers.ZeroHash, ethers.ZeroHash]);
+  const a = fill(L1, { data, logIndex: '0x5', blockTimestamp: '0x6b000000' });
+  stream._onLog(a);
+  stream._onLog(a); // the same log again: one fill
+  await sleep(400); await stream._drain();
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].fills, [{ key: `${a.transactionHash}:0x5`, tx: a.transactionHash, side: 0, token: '12345', making: '30000000', taking: '60000000', at: 0x6b000000 }]);
+  // The trader again at once: copied from the fill, so not spaced by the gap since their last read.
+  stream._onLog(fill(L1, { data, logIndex: '0x1' }));
+  await sleep(400); await stream._drain();
+  assert.equal(got.length, 2, 'read without waiting the 5-second gap');
+  assert.ok(Math.abs(got[1].fills[0].at - Date.now() / 1000) < 5, 'no block time in the log: when it arrived');
+  // A log that can't be read: still a read (the Data API has the say), spaced as before.
+  stream._onLog(fill(L1));
+  await sleep(400); await stream._drain();
+  assert.equal(got.length, 2, 'spaced by the gap');
+  assert.equal(st.counts.unread, 1);
+  env.polymarketCopyFromFills = false;
+  try {
+    stream._reset(); leading([L2]);
+    stream._onLog(fill(L2, { data }));
+    await sleep(400); await stream._drain();
+    assert.equal(got.length, 3);
+    stream._onLog(fill(L2, { data }));
+    await sleep(400); await stream._drain();
+    assert.equal(got.length, 3, 'with POLYMARKET_COPY_FROM_FILLS false, every read is spaced');
+  } finally { env.polymarketCopyFromFills = true; }
+});
+
 test('the reads are spaced: one trader at most every POLYMARKET_COPY_STREAM_GAP_MS, a cap a minute, and four at once', async t => {
   const { reads, release } = stubs(t, { hold: true });
   env.polymarketCopyStreamGapMs = 1000;
