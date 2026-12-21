@@ -151,7 +151,9 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
 
 - **Reading.** The worker reads each followed trader's positions from GMX's Reader, 25 traders to one Multicall3 call
   with Arbitrum's block number (ArbSys): the moment GMX logs one of their positions changing (the live feed, below), and
-  every `GMX_COPY_POLL_MS` (15 s), or every `GMX_COPY_BACKSTOP_MS` (60 s) while the feed is live. A position (market,
+  every `GMX_COPY_POLL_MS` (15 s), or every `GMX_COPY_BACKSTOP_MS` (60 s) once the feed has covered them since their
+  last read (each trader from the pass that subscribed them, `lib/feedCoverage.js`). Only a read at the log's block or
+  later counts as a check: one that never reached it doesn't put the backstop off. A position (market,
   collateral, side) that wasn't there at the last read is an open; one that's gone is a close. The first read is the
   starting point; adds, partial closes, and a close and reopen between two reads aren't signals. **A read that fails is
   never taken as a close**: the trader is left unread. **A read from an older block than the last is never compared**
@@ -168,8 +170,11 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   0.35 s; the provider's node should be quicker, and the Health tab measures it. Reads are batched (traders due within
   0.3 s are one read), one at a time, at most `GMX_COPY_STREAM_READS_PER_MINUTE` (120); past
   `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
+  The day's count is kept in the shared cache, and an instance that takes over the feed (a restart, or another
+  instance) starts from it, so the allowance isn't spent twice in a day.
   Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
-  URL. The Health tab shows its state and, over 7 days, how soon the followed traders' opens were seen (median and 90th
+  URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
+  its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th
   percentile, by feed and by poll; GMX times an open in whole seconds). Order events (`OrderCreated`, before GMX's keeper
   runs the order) aren't followed: an order can still be cancelled or fail, and its trader is in another topic.
 - **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open

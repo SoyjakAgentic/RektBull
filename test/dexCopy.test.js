@@ -215,7 +215,10 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   put(pos.address, positionData({ owner: user.address, budget: p.budget.address, executor: exec.address, mint: coin, checker: checker.address, cost: SOL / 10n, amount: 900_000_000_000n }), PROGRAM);
   await db.query(`UPDATE sol_budget_positions SET amount = 900000000000, cost = $2 WHERE id = $1`, [pos.id, String(SOL / 10n)]);
   await db.query(`UPDATE sol_budget_trades SET state = 'landed'`);
-  assert.equal(await sniper.copySellSignal(leader, coin), 1);
+  // A sale that waited for its confirmation sells only the positions open when it was seen (#203 review).
+  assert.equal(await sniper.copySellSignal(leader, coin, []), 0, 'none was open then: nothing');
+  assert.equal(await sniper.copySellSignal(leader, coin, [Number(pos.id) + 1]), 0, 'opened since: not sold');
+  assert.equal(await sniper.copySellSignal(leader, coin, [Number(pos.id)]), 1);
   const before = sent.length;
   await sniper.exits(sniper.config(), () => ex.executor());
   assert.equal(sent.length, before + 1, JSON.stringify((await db.query('SELECT last_error FROM sol_budget_positions')).rows));

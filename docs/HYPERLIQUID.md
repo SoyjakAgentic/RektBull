@@ -460,7 +460,8 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
     in a market, each naming its buyer and seller (`users`). The trade service
     subscribes to `trades` in every market copying can open (Hyperliquid's own
     perps that aren't delisted, and the HIP-3 dexes in `HL_AUTO_HIP3_DEXES`,
-    from Hyperliquid's own market list every 5 minutes; at most 900
+    from Hyperliquid's own market list every 5 minutes; a dex whose list
+    can't be read keeps the markets it had; at most 900
     subscriptions of the 1,000 allowed per IP). When a followed trader is one
     of the two, they're read at once (`copy.readNow`), and the copies' orders
     are sent at once (`auto.sendNow` on Hyperliquid and on Aster) rather than at
@@ -478,14 +479,18 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
     Postgres advisory lock); its state is in the shared cache.
   - **The poll**, as the backstop: each trader is read on the trade pass every
     `HL_COPY_POLL_MS` (15 seconds), or every `HL_COPY_BACKSTOP_MS` (30 seconds)
-    once the feed has been live since their last read. The feed is live once
+    once the feed has covered them since their last read (each trader from
+    the pass that subscribed them, `lib/feedCoverage.js`: one followed since
+    is at the poll's pace until it has). The feed is live once
     every market's subscription is confirmed, and stops being live the moment
     the connection drops or goes a minute without a message (it's then opened
     again): every trader is read at the poll's pace until the feed has been
     live since their next read. A copy found by the poll is placed 15 to 30
     seconds after the trader's trade.
 
-  One read of a trader at a time (an advisory lock per trader): the feed's read
+  One read of a trader at a time (a lease on the trader's row, `lib/readLease.js`,
+  that lapses after 60 seconds if its holder stops; not a lock that would keep a
+  database connection for the whole read): the feed's read
   waits for a poll's under way (which may have started before the trade), then
   reads again. A read that fails is never taken as a close: the follower's
   stop-loss covers the gap.
@@ -495,7 +500,8 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   (or skip) names it (`hl_copy_trades.open_seen`, `close_seen`). The admin
   panel's Health tab shows, over 7 days, the median and 90th percentile from
   the trader's trade to the exchange answering the copy's order
-  (`copy.delays()`), and how many changes the poll found rather than the feed
+  (`copy.delays()`; only orders the exchange answered, done or failed, never
+  one cancelled before it was sent), and how many changes the poll found rather than the feed
   (each one the feed missed).
 - **The fees.** Copies are trades RektBull decides (`source = 'agent'`): 0.05%
   to open, 0.10% to close at a profit, nothing at a loss (above, "The fees on

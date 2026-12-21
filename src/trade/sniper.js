@@ -482,11 +482,13 @@ async function onFollowedBuy(wallet, mint, signature, tx = null) {
 }
 
 /** A followed wallet sold `mint`: the positions that copied its buy sell now (by their exit rule's floor, like every sale). */
-async function copySellSignal(wallet, mint) {
+async function copySellSignal(wallet, mint, ids = null) {
   if (!env.databaseUrl) return 0;
+  if (ids && !ids.length) return 0; // none was open when the sale was seen
   const { rowCount } = await db.query(
-    `UPDATE sol_budget_positions SET sell_requested = $3, next_attempt_at = NULL WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL`,
-    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`]);
+    `UPDATE sol_budget_positions SET sell_requested = $3, next_attempt_at = NULL
+      WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL AND ($4::bigint[] IS NULL OR id = ANY($4))`,
+    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`, ids]);
   if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, mint]).catch(() => {});
   return rowCount;
 }

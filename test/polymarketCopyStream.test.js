@@ -216,7 +216,7 @@ test('switched off: no URL, or POLYMARKET_COPY_STREAM=false', async t => {
   t.after(() => Object.assign(env, { polymarketCopyStreamWs: saved.ws, polymarketCopyStream: saved.on }));
   env.polymarketCopyStreamWs = '';
   assert.deepEqual(await stream.plan(), { off: true });
-  assert.match((await stream.health()).note, /POLYMARKET_COPY_STREAM_WS isn't set/);
+  assert.match((await stream.health()).note, /Off there unless POLYMARKET_COPY_STREAM_WS is set on it/);
   env.polymarketCopyStreamWs = 'ws://polygon.example/key'; // not TLS, and not this machine: never used
   assert.equal(stream.configured(), false);
   env.polymarketCopyStreamWs = saved.ws;
@@ -247,6 +247,10 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   const h = await stream.health();
   assert.equal(h.state, 'live');
   assert.equal(h.traders, 2);
+  // The web service has no feed URL of its own: the admin panel still reads the streaming service's state (#203 review).
+  const url = env.polymarketCopyStreamWs;
+  env.polymarketCopyStreamWs = '';
+  try { assert.equal((await stream.health()).state, 'live'); } finally { env.polymarketCopyStreamWs = url; }
   const st = stream._state();
   st.leading = false; // as another instance sees it: from the shared cache
   assert.equal(await stream.coveredSince(), st.liveSince);
@@ -266,5 +270,26 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
   assert.equal(conns[1].closed, true);
   assert.equal(stream.live(), false);
+
+  // The day's logs outlast a restart or a new leader: it starts from the count the last one wrote, and a spent day stays
+  // spent until the next UTC day (#203 review).
+  const cache = require('../src/lib/cache');
+  const day = new Date().toISOString().slice(0, 10);
+  const relead = async () => { stream._reset(); await new Promise(r => setTimeout(r, 200)); }; // the lock given back
+  stream._state().day.logs = 7;
+  await stream.plan(); // written with the pass's state
+  await relead();
+  assert.equal(stream._state().day.logs, 0);
+  await stream.plan();
+  assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
+  await relead();
+  await cache.set(`pm:copy:stream:logs:${day}`, { logs: env.polymarketCopyStreamDailyLogs }, 60);
+  await db.query(`UPDATE polymarket_copy_follows SET status = 'active'`);
+  const opened = conns.length;
+  assert.equal((await stream.plan()).over_budget, true);
+  assert.equal(conns.length, opened, 'no connection on a spent day');
+  assert.equal(stream._state().conn, null);
+  await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped'`);
+  await cache.set(`pm:copy:stream:logs:${day}`, { logs: 0 }, 1);
   await tick();
 });

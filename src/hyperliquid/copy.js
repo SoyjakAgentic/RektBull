@@ -46,8 +46,10 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const readLease = require('../lib/readLease'); // one read of a trader at a time (the poll's or the feed's)
 const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
 const markets = require('./markets');
@@ -57,7 +59,6 @@ const H = require('../../public/hl-core.js');
 
 const MAX_FOLLOWS = 3; // traders one account may copy at once
 const LOCK_ID = 727003; // one watcher at a time (each lock's number is its own: test/advisoryLocks.test.js)
-const LEADER_LOCK_ID = 727043; // with the trader's address hashed: one read of a trader at a time (the poll's or the feed's)
 const READ_NOW_TRIES = 40; // the feed's read waits for one under way (every 250 ms, up to 10 s), then reads again
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -474,19 +475,7 @@ async function watch(leader, { via = 'poll', times = null } = {}) {
 
 /** watch() under the trader's own lock: false (nothing read) while another read of them is under way. */
 async function watchOne(leader, opts) {
-  const client = await db.getPool().connect();
-  try {
-    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok', [LEADER_LOCK_ID, leader]);
-    if (!lock.ok) return false;
-    try {
-      await watch(leader, opts);
-    } finally {
-      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [LEADER_LOCK_ID, leader]);
-    }
-    return true;
-  } finally {
-    client.release();
-  }
+  return (await readLease.withLease('hl_copy_leaders', leader, () => watch(leader, opts))).taken;
 }
 
 /**
@@ -521,13 +510,13 @@ async function tick() {
       await db.query(
         `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval on Aster ended.'
          WHERE f.status = 'active' AND f.venue = 'aster' AND NOT EXISTS (SELECT 1 FROM aster_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
-      // Since when the feed has been live (null: it isn't). A trader last read before then isn't covered by it yet.
-      const live = await require('./copyStream').coveredSince().catch(() => null);
+      // The traders the feed covers, each since the pass that took them in (null: it isn't live). One read before then,
+      // or not taken in yet, is read at the poll's pace (lib/feedCoverage.js).
+      const cov = await require('./copyStream').covering().catch(() => null);
       const { rows } = await db.query(
         `SELECT DISTINCT ON (f.leader) f.leader, l.checked_at FROM hl_copy_follows f JOIN hl_copy_leaders l ON l.leader = f.leader
-         WHERE f.status = 'active' AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
-           OR (l.checked_at < $2::timestamptz AND l.checked_at < now() - make_interval(secs => $3)))`,
-        [(live ? env.hlCopyBackstopMs : env.hlCopyPollMs) / 1000 - 1, live ? new Date(live) : null, env.hlCopyPollMs / 1000 - 1]);
+         WHERE f.status = 'active' AND ${coverage.dueSql(1)}`,
+        coverage.dueParams(cov, env.hlCopyBackstopMs, env.hlCopyPollMs));
       rows.sort((a, b) => (a.checked_at ? +new Date(a.checked_at) : 0) - (b.checked_at ? +new Date(b.checked_at) : 0));
       // One being read by the feed just now is skipped: that read is newer.
       for (const r of rows.slice(0, env.hlCopyMaxLeaders)) await watchOne(r.leader).catch(err => logger.error('copy watch failed', { leader: r.leader, error: err.message }));
@@ -563,7 +552,11 @@ async function delays(days = 7) {
     `SELECT count(*)::int AS orders,
             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM x.at - x.trade_at)) AS p50_s,
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM x.at - x.trade_at)) AS p90_s
-       FROM (SELECT s.trade_at, COALESCE(hi.finished_at, ai.finished_at) AS at
+       -- Only orders the exchange answered (its answer recorded, done or refused by it): never one cancelled or refused
+       -- here before it was sent, nor one whose answer never came (#203 review).
+       FROM (SELECT s.trade_at,
+                    COALESCE(CASE WHEN hi.result IS NOT NULL AND hi.status IN ('done', 'failed') THEN hi.finished_at END,
+                             CASE WHEN ai.result IS NOT NULL AND ai.status IN ('done', 'failed') THEN ai.finished_at END) AS at
                FROM hl_copy_seen s
                JOIN hl_copy_trades t ON t.open_seen = s.id OR t.close_seen = s.id
                LEFT JOIN hl_auto_intents hi ON hi.id = CASE WHEN t.open_seen = s.id THEN t.open_intent ELSE t.close_intent END

@@ -286,10 +286,12 @@ before Polymarket's own real-time site feed showed the same trade.
   again each second until it shows every one of those transactions, for up to 20 seconds (the poll after that). When it
   shows a trade recorded from its fill, that's the fill's check: `confirmed_at` is set and the Data API's block time
   kept; a gap between the two (shares off by over 1%, or price by over half a cent) is logged, and a transaction the Data
-  API shows as another outcome or side than its fills did is recorded but never copied a second time (logged too). The copy has already
+  API shows as another outcome or side of a market its fills named is recorded but never copied a second time (logged
+  too); another market traded in the same transaction is another trade, copied as usual. The copy has already
   been made from the fill: like every onchain copy, it trusts the provider's node to report the exchanges' logs as
   they are. A fill the Data API hasn't shown 10 minutes on is counted in the copy delays (`unconfirmed`) and named on
-  the admin panel's Health tab. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
+  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`): the
+  first is about the trader's trade, the second about what was done for followers. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
   copied then. `POLYMARKET_COPY_FROM_FILLS` = `false` copies only what the Data API shows (the log just starts the
   read).
 - **Why logs, not Polymarket's feed.** Polymarket's real-time feed (RTDS, `ws-live-data.polymarket.com`) also pushes
@@ -297,14 +299,16 @@ before Polymarket's own real-time site feed showed the same trade.
   being moved to PolyBolt, which carries only prices (its comments stream is retired with no replacement). The logs are
   the exchange's own record, and as fast.
 - **The provider sees which wallets are followed** (as it does the Wallet Tracker's); Polymarket isn't told.
-- **Spacing.** One read of a trader at a time (a Postgres lock per trader, shared with the poll), a burst of fills one
+- **Spacing.** One read of a trader at a time (a lease on the trader's row, shared with the poll, `lib/readLease.js`; it
+  lapses after 60 seconds if its holder stops, and keeps no database connection while the read runs), a burst of fills one
   read (300 ms after the first), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
   its fills, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in all, four at once.
 - **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
-  checks every 4 minutes), a trader it has covered since their last read is read every `POLYMARKET_COPY_BACKSTOP_MS`
+  checks every 4 minutes), a trader it has covered since their last read (from the pass that subscribed them, `lib/feedCoverage.js`) is read every `POLYMARKET_COPY_BACKSTOP_MS`
   (30 seconds) instead of every 15. Once it drops, goes quiet for 5½ minutes (it's opened again) or reaches
   `POLYMARKET_COPY_STREAM_DAILY_LOGS` in a UTC day (it closes until the next), every trader is read every 15 seconds
-  until the feed has been live since their next read.
+  until the feed has been live since their next read. The day's count is kept in the shared cache, and an instance that
+  takes over the feed (a restart, or another instance) starts from it, so the allowance isn't spent twice in a day.
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.
@@ -358,7 +362,9 @@ never waits.
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
   in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
-  what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
+  what would be left is under the market's minimum order). What the trader has left is the lower of Polygon's own
+  figure (`balanceOf` on the contract holding that market's shares, at the latest block) and the Data API's positions,
+  which can lag a sale seen first in its fill; the Data API's alone when Polygon can't be read. Fill-and-kill at no less than the trader's price minus
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
   user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
   in full until it's read back (one left `sending` when the service stopped mid-send is read back too, ten minutes

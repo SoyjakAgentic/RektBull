@@ -46,8 +46,10 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const readLease = require('../lib/readLease'); // one read of a trader at a time (the poll's or the feed's)
 const services = require('../admin/services');
 const pm = require('../providers/polymarket');
 const auto = require('./auto');
@@ -58,7 +60,6 @@ const builders = require('./builders');
 
 const MAX_FOLLOWS = 10; // traders one account may follow at once
 const LOCK_ID = 727005; // one reader at a time (meme budgets 727004, hyperliquid copy 727003)
-const LEADER_LOCK_ID = 727044; // with the trader's address hashed: one read of a trader at a time (the poll's or the feed's)
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const MIN_COPY_USD = 5;
 const LOOKBACK_S = 120;
@@ -567,12 +568,21 @@ async function copySell(f, sess, sig) {
   // Polymarket's figures can lag a copy bought moments ago: when they show none, what copying bought is tried (Polymarket
   // refuses a sale of shares the wallet doesn't hold, and the reason is recorded).
   const mine = held >= 0.01 ? Math.min(copied, held) : copied;
-  const fraction = after < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (after + Number(sig.shares)));
-  let shares = floor2(mine * fraction);
+  const fraction = left => (left < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (left + Number(sig.shares))));
+  let shares = floor2(mine * fraction(after));
   const row = await record(f, sess, sig, { shares, price_limit: floor });
   if (!row) return null;
   try {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
+    // What the trader has left, also from Polygon itself: the Data API's positions can lag a sale it hasn't indexed yet
+    // (seen first in its fill), and a sale of all 100 would then read as half (#203 review). The lower of the two is
+    // taken; when Polygon can't be read, the Data API's alone.
+    try {
+      const chain = await require('./wallets').sharesOf(sig.leader, sig.token_id, { positionSystem: market.position_system });
+      if (chain < after) { after = chain; shares = floor2(mine * fraction(after)); }
+    } catch (err) {
+      logger.warn('Polymarket copy: the trader\'s shares couldn\'t be read from Polygon (the Data API\'s figure is used)', { leader: sig.leader, token: sig.token_id, error: err.message });
+    }
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
     let thin;
@@ -683,10 +693,14 @@ async function signals(leader, l, groups, via) {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (leader, tx_hash, token_id, side) DO NOTHING RETURNING *`,
       [leader, g.side, g.token_id, g.condition_id, g.slug, g.event_slug, g.title, g.outcome, g.price.toFixed(6), g.shares.toFixed(6), g.usd.toFixed(6), g.traded_at, g.tx_hash, via]);
     if (!rows.length) { if (via !== 'fill') await confirm(leader, g); continue; }
-    // A transaction already copied from its fills but shown by the Data API as another outcome or side: recorded, never
-    // copied a second time (it would be the same trade); logged, since the two should agree.
+    // A market already copied from this transaction's fills but shown by the Data API as another outcome or side:
+    // recorded, never copied a second time (it would be the same trade); logged, since the two should agree. Another
+    // market in the same transaction is another trade, copied as usual (#203 review). A trade the Data API names no
+    // market for can't be told apart, so it isn't copied a second time either.
     if (via !== 'fill') {
-      const { rows: [f] } = await db.query(`SELECT id FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = $2 AND via = 'fill' LIMIT 1`, [leader, g.tx_hash]);
+      const { rows: [f] } = await db.query(
+        `SELECT id FROM polymarket_copy_signals WHERE leader = $1 AND tx_hash = $2 AND via = 'fill' AND ($3::text IS NULL OR condition_id IS NULL OR condition_id = $3) LIMIT 1`,
+        [leader, g.tx_hash, g.condition_id || null]);
       if (f) {
         logger.warn('Polymarket copy: the Data API shows a trade its fills didn\'t (not copied again)', { leader, tx: g.tx_hash, signal: Number(rows[0].id), fill_signal: Number(f.id), token: g.token_id, side: g.side });
         continue;
@@ -776,18 +790,8 @@ async function fromFills(leader, fills) {
 
 /** fn() under the trader's own lock: null (nothing done) while another read of them is under way. */
 async function asLeader(leader, fn) {
-  const client = await db.getPool().connect();
-  try {
-    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok', [LEADER_LOCK_ID, leader]);
-    if (!lock.ok) return null;
-    try {
-      return await fn();
-    } finally {
-      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [LEADER_LOCK_ID, leader]);
-    }
-  } finally {
-    client.release();
-  }
+  const r = await readLease.withLease('polymarket_copy_leaders', leader, fn);
+  return r.taken ? r.value : null;
 }
 
 /** watch() under the trader's own lock: null (nothing read) while another read of them is under way. */
@@ -843,15 +847,15 @@ async function tick() {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!lock.ok) return 0;
     try {
-      // Since when the feed has been live (null: it isn't). A trader last read before then isn't covered by it yet.
-      const live = await require('./copyStream').coveredSince().catch(() => null);
+      // The traders the feed covers, each since the pass that subscribed them (null: it isn't live). One read before
+      // then, or not subscribed yet, is read at the poll's pace (lib/feedCoverage.js).
+      const cov = await require('./copyStream').covering().catch(() => null);
       const { rows } = await db.query(
         `SELECT l.leader FROM polymarket_copy_leaders l
          WHERE EXISTS (SELECT 1 FROM polymarket_copy_follows f WHERE f.leader = l.leader AND f.status = 'active')
-           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
-             OR (l.checked_at < $3::timestamptz AND l.checked_at < now() - make_interval(secs => $4)))
-         ORDER BY l.checked_at NULLS FIRST LIMIT $2`,
-        [(live ? env.polymarketCopyBackstopMs : env.polymarketCopyPollMs) / 1000 - 1, env.polymarketCopyMaxLeaders, live ? new Date(live) : null, env.polymarketCopyPollMs / 1000 - 1]);
+           AND ${coverage.dueSql(2)}
+         ORDER BY l.checked_at NULLS FIRST LIMIT $1`,
+        [env.polymarketCopyMaxLeaders, ...coverage.dueParams(cov, env.polymarketCopyBackstopMs, env.polymarketCopyPollMs)]);
       let n = 0;
       // One being read by the feed just now is skipped: that read is newer.
       for (const r of rows) n += await watchOne(r.leader).then(x => x || 0, err => { logger.error('Polymarket copy read failed', { leader: r.leader, error: err.message }); return 0; });
@@ -906,15 +910,20 @@ async function delays(days = 7) {
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p90_s
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
+  // A fill the Data API never showed says only that the trader's trade wasn't corroborated; what was done for followers
+  // is their copy orders' own status, counted apart (#203 review).
   const { rows: [u] } = await db.query(
-    `SELECT count(*)::int AS n FROM polymarket_copy_signals
-      WHERE via = 'fill' AND confirmed_at IS NULL AND created_at > now() - make_interval(days => $1) AND created_at < now() - interval '10 minutes'`, [days]);
+    `SELECT count(*)::int AS n,
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.status NOT IN ('skipped', 'refused', 'failed')))::int AS sent
+       FROM polymarket_copy_signals s
+      WHERE s.via = 'fill' AND s.confirmed_at IS NULL AND s.created_at > now() - make_interval(days => $1) AND s.created_at < now() - interval '10 minutes'`, [days]);
   const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
   return {
     days,
     seen: rows.map(x => ({ via: x.via, signals: x.signals, p50_s: r(x.p50_s), p90_s: r(x.p90_s) })),
     placed: { orders: o?.orders || 0, p50_s: r(o?.p50_s), p90_s: r(o?.p90_s) },
     unconfirmed: u?.n || 0,
+    unconfirmed_sent: u?.sent || 0,
     note: 'Polymarket times a trade in whole seconds (its block time), so each figure may be up to a second over.',
     source: 'polymarket_copy_signals (the trade\'s block time, from Polymarket\'s Data API) and polymarket_copy_orders (when the automatic copy was placed)',
   };

@@ -28,6 +28,7 @@ const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
 const cache = require('../lib/cache');
+const coverage = require('../lib/feedCoverage');
 const evmStream = require('../providers/evmStream');
 const C = require('./constants');
 
@@ -43,6 +44,10 @@ const DEBOUNCE_MS = 300;
 const QUIET_MS = 5.5 * 60_000; // evmStream asks the node every 4 minutes: no answer by then, the connection is opened again
 const STATE_KEY = 'gmx:copy:stream:state';
 const STATE_TTL_S = 40;
+// The day's logs, kept past a restart or a change of leader: each instance starts at zero, so without it a new leader
+// would get the day's whole allowance again (#203 review). Written with each pass's state, read when leading starts.
+const usageKey = date => 'gmx:copy:stream:logs:' + date;
+const USAGE_TTL_S = 2 * 86400;
 const STATE_FRESH_MS = 45_000;
 
 // The URL carries the provider's key, so only wss:// (TLS); plain ws:// only to this machine (a local node, no key on the wire).
@@ -52,7 +57,7 @@ const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 const blockOf = b => (typeof b === 'string' && /^0x[0-9a-f]+$/i.test(b) ? parseInt(b, 16) : Number.isSafeInteger(b) ? b : null);
 
 const blank = () => ({
-  timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(),
+  timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), covered: new Map(),
   due: new Map(), flushTimer: null, reading: false, reads: [], pending: new Set(), day: { date: today(), logs: 0 }, overBudget: false,
   status: { last_error: null }, counts: { logs: 0, removed: 0, triggers: 0, reads: 0, waited: 0, signals: 0 }, plans: Promise.resolve(),
 });
@@ -98,7 +103,7 @@ function disconnect(why) {
   if (!st.conn) return;
   if (st.liveSince) logger.warn(`gmx copy stream: ${why}; traders are read at the poll's pace until it's back`);
   st.conn.close();
-  st.conn = null; st.liveSince = null; st.expected = 0;
+  st.conn = null; st.liveSince = null; st.expected = 0; st.covered.clear();
 }
 
 /* ── Logs → reads ── */
@@ -180,6 +185,7 @@ function stopAll() {
   st.due.clear();
   disconnect('stopped');
   st.leading = false;
+  st.restored = false;
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
@@ -190,13 +196,30 @@ function stopAll() {
 function stateNow() {
   return {
     written_at: new Date().toISOString(), on: on(), connected: !!st.conn?.status().connected, live: live(),
-    live_since: st.liveSince ? new Date(st.liveSince).toISOString() : null, traders: st.leaders.size, filters: st.expected,
+    live_since: st.liveSince ? new Date(st.liveSince).toISOString() : null, covered: coverage.toState(st.covered), traders: st.leaders.size, filters: st.expected,
     subscribed: st.conn?.status().subscriptions || 0, logs_today: st.day.logs, daily_logs: env.gmxCopyStreamDailyLogs,
     over_budget: st.overBudget, last_error: st.status.last_error, reconnects: st.conn?.status().reconnects || 0, counts: { ...st.counts },
     worker: `${require('os').hostname()}:${process.pid}`,
   };
 }
-const publish = () => cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
+const publish = async () => {
+  await cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
+  if (st.restored && st.day.logs) await cache.set(usageKey(st.day.date), { logs: st.day.logs }, USAGE_TTL_S).catch(() => {});
+};
+
+/** On taking the lead: the day's logs the last leader counted, so its allowance isn't spent twice (and a spent one stays so). */
+async function restoreUsage() {
+  const date = today();
+  const x = await cache.get(usageKey(date));
+  if (st.day.date !== date) st.day = { date, logs: 0 };
+  const logs = Number(x?.logs) || 0;
+  if (logs > st.day.logs) st.day.logs = logs;
+  if (st.day.logs >= env.gmxCopyStreamDailyLogs && !st.overBudget) {
+    st.overBudget = true;
+    st.status.last_error = `${st.day.logs} logs today, the day's limit (GMX_COPY_STREAM_DAILY_LOGS): closed until the next UTC day`;
+  }
+  st.restored = true;
+}
 
 /** One planning pass, one at a time: who leads, which traders, and the connection. */
 function plan() {
@@ -207,6 +230,10 @@ function plan() {
 async function planOnce() {
   if (!on() || !env.databaseUrl) { if (st.leading) stopAll(); return { off: true }; }
   if (!(await lead())) return { standby: true };
+  // Not before the day's usage is read: on a failed read, nothing is opened this pass (the next one tries again).
+  if (!st.restored) {
+    try { await restoreUsage(); } catch (err) { st.status.last_error = `the day's log count couldn't be read: ${err.message}`; await publish(); return { usage_unread: true }; }
+  }
   if (st.overBudget && st.day.date !== today()) { st.overBudget = false; st.day = { date: today(), logs: 0 }; st.status.last_error = null; }
   const { rows } = await db.query(`SELECT DISTINCT leader FROM gmx_copy_follows WHERE status = 'active'`);
   st.leaders = new Set(rows.map(r => String(r.leader).toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)));
@@ -225,6 +252,7 @@ async function planOnce() {
   st.expected = Object.keys(f).length;
   await st.conn.sync(f).catch(err => { st.status.last_error = `not subscribed: ${err.message}`; });
   markLive();
+  coverage.update(st.covered, st.leaders, live()); // each trader covered from the pass that subscribed them
   await publish();
   return { traders: st.leaders.size, filters: st.expected, live: live() };
 }
@@ -239,6 +267,15 @@ async function coveredSince(now = Date.now()) {
   const x = await cache.get(STATE_KEY).catch(() => null);
   if (!x || now - Date.parse(x.written_at) > STATE_FRESH_MS || !x.live || !x.live_since) return null;
   return Date.parse(x.live_since);
+}
+
+/** Which traders the feed covers, and since when (lib/feedCoverage.js), or null while it isn't live: for copy.tick(). */
+async function covering(now = Date.now()) {
+  if (!on()) return null;
+  if (st.leading) return live(now) ? coverage.view(st.liveSince, [...st.covered]) : null;
+  const x = await cache.get(STATE_KEY).catch(() => null);
+  if (!x || now - Date.parse(x.written_at) > STATE_FRESH_MS || !x.live || !x.live_since) return null;
+  return coverage.fromState(Date.parse(x.live_since), x.covered);
 }
 
 /** The worker's start: plans every 15 seconds (it does nothing while off). */
@@ -259,14 +296,15 @@ function halt() {
 async function health(now = Date.now()) {
   const name = 'GMX traders followed: live position feed (Arbitrum logs)';
   const poll = `traders are read every ${env.gmxCopyPollMs / 1000} seconds`;
-  if (!configured()) {
-    return { name, state: 'off', note: env.gmxCopyStream ? `RPC_WS_ARBITRUM isn't set (the provider's wss:// URL for Arbitrum, in the environment's secret settings): ${poll}.` : `GMX_COPY_STREAM is 'false': ${poll}.` };
-  }
   const delays = await require('./copy').delays().catch(() => null);
   const feed = delays?.seen?.find(x => x.via === 'feed');
   const seen = feed?.signals ? ` Over 7 days, ${feed.signals} open(s) seen by the feed a median ${feed.p50_s} s (90% within ${feed.p90_s} s) after the trader's open.` : '';
   const x = await cache.get(STATE_KEY).catch(() => null);
+  // The streaming service's own state first: the web service, which shows this, has no feed URL of its own (a secret
+  // kept on the service that streams), so its settings can't say whether the feed is on (#203 review).
   if (!x || now - Date.parse(x.written_at) > 120_000 || !x.on) {
+    if (!env.gmxCopyStream) return { name, state: 'off', delays, note: `GMX_COPY_STREAM is 'false': ${poll}.` };
+    if (!configured() && x?.on !== false) return { name, state: 'not running', delays, note: `No fresh state from the service that streams. Off there unless RPC_WS_ARBITRUM is set on it (the provider's wss:// URL, in the environment's secret settings): ${poll}.` };
     return { name, state: x?.on === false ? 'off' : 'not running', delays, note: `No fresh state from the worker (GMX may be off): ${poll}.${seen}` };
   }
   if (!x.traders) return { name, state: 'idle', delays, worker: x.worker, note: `Nobody is followed, so there's no connection.${seen}` };
@@ -280,6 +318,6 @@ async function health(now = Date.now()) {
 }
 
 module.exports = {
-  EVENT_LOG1, EVENTS, EMITTER, LOCK_ID, start, halt, plan, health, coveredSince, live, filters, configured,
+  EVENT_LOG1, EVENTS, EMITTER, LOCK_ID, start, halt, plan, health, coveredSince, covering, live, filters, configured,
   _state: () => st, _reset: () => { halt(); st = blank(); }, _drain: () => Promise.all([...st.pending]), _onLog: onLog,
 };

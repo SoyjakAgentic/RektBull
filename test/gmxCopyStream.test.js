@@ -175,7 +175,7 @@ test('switched off: no URL, or GMX_COPY_STREAM=false', async t => {
   t.after(() => Object.assign(env, { gmxCopyStreamWs: saved.ws, gmxCopyStream: saved.on }));
   env.gmxCopyStreamWs = '';
   assert.deepEqual(await stream.plan(), { off: true });
-  assert.match((await stream.health()).note, /RPC_WS_ARBITRUM isn't set/);
+  assert.match((await stream.health()).note, /Off there unless RPC_WS_ARBITRUM is set on it/);
   env.gmxCopyStreamWs = 'ws://arbitrum.example/key'; // not TLS, and not this machine: never used
   assert.equal(stream.configured(), false);
   env.gmxCopyStreamWs = saved.ws;
@@ -247,19 +247,27 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   // A node that never catches up with the log's block: given up after a few seconds, left to the poll.
   chainState.block = 1003;
   chainState.reads.length = 0;
+  await db.query(`UPDATE gmx_copy_leaders SET checked_at = now() - interval '1 hour'`);
   const started = Date.now();
   const none = await fresh.readNow(new Map([[L1, 2000]]));
   assert.deepEqual(none, []);
   assert.ok(chainState.reads.length > 2 && Date.now() - started < 10_000);
+  // Reads that never reached the log's block don't count as a check: the poll's backstop isn't put off (#203 review).
+  assert.ok((await db.query(`SELECT checked_at < now() - interval '30 minutes' AS old FROM gmx_copy_leaders`)).rows[0].old, 'not checked by reads of an older block');
+  await db.query('UPDATE gmx_copy_leaders SET checked_at = now()'); // checked just now (the feed's read at its block)
 
   // While the feed is live, the poll reads a trader checked since then only every GMX_COPY_BACKSTOP_MS.
   chainState.reads.length = 0;
   await fresh.tick();
-  assert.equal(chainState.reads.length, 0, 'checked just now by the feed: not due at the backstop\'s pace');
+  assert.equal(chainState.reads.length, 0, 'checked just now: not due at the backstop\'s pace');
   // Its state is shared, for another instance's poll and the admin panel.
   const h = await stream.health();
   assert.equal(h.state, 'live');
   assert.equal(h.traders, 1);
+  // The web service has no feed URL of its own: the admin panel still reads the streaming service's state (#203 review).
+  const url = env.gmxCopyStreamWs;
+  env.gmxCopyStreamWs = '';
+  try { assert.equal((await stream.health()).state, 'live'); } finally { env.gmxCopyStreamWs = url; }
   const st = stream._state();
   st.leading = false; // as another instance sees it: from the shared cache
   assert.equal(await stream.coveredSince(), st.liveSince);
@@ -279,5 +287,26 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   assert.deepEqual(await stream.plan(), { traders: 0, over_budget: false });
   assert.equal(conns[1].closed, true);
   assert.equal(stream.live(), false);
+
+  // The day's logs outlast a restart or a new leader: it starts from the count the last one wrote, and a spent day stays
+  // spent until the next UTC day (#203 review).
+  const cache = require('../src/lib/cache');
+  const day = new Date().toISOString().slice(0, 10);
+  const relead = async () => { stream._reset(); await new Promise(r => setTimeout(r, 200)); }; // the lock given back
+  stream._state().day.logs = 7;
+  await stream.plan(); // written with the pass's state
+  await relead();
+  assert.equal(stream._state().day.logs, 0);
+  await stream.plan();
+  assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
+  await relead();
+  await cache.set(`gmx:copy:stream:logs:${day}`, { logs: env.gmxCopyStreamDailyLogs }, 60);
+  await db.query(`UPDATE gmx_copy_follows SET status = 'active'`);
+  const opened = conns.length;
+  assert.equal((await stream.plan()).over_budget, true);
+  assert.equal(conns.length, opened, 'no connection on a spent day');
+  assert.equal(stream._state().conn, null);
+  await db.query(`UPDATE gmx_copy_follows SET status = 'stopped'`);
+  await cache.set(`gmx:copy:stream:logs:${day}`, { logs: 0 }, 1);
   await tick();
 });

@@ -288,8 +288,14 @@ at once.
   the copies that sell with that wallet (one-tap copies' sell-with-wallet
   orders, copy budgets' positions) fire once Solana's RPC
   (`getSignatureStatuses`, every half second for up to 15 seconds) or the
-  shared stream at "confirmed" shows it, whichever is first, and never for a
-  sale that isn't confirmed by then (logged). The health view counts a wallet
+  shared stream at "confirmed" shows it, whichever is first. The sale is kept
+  in `solana_pending_sales` (not only in memory), so one confirmed after those
+  15 seconds, or after a restart, still fires its exits, once: the leading
+  worker sweeps the rest every 3 seconds (one `getSignatureStatuses` call for
+  up to 256 of them), and drops one that failed or isn't confirmed within 5
+  minutes (its block dropped: nothing sells with it, logged). Its exits are
+  the copies that were open when the sale was seen: a copy opened while it
+  waited isn't sold for it. The health view counts a wallet
   as watched only on a stream that's live: while their own is down or
   retrying, only what the shared one has room for (`backup`).
   Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if

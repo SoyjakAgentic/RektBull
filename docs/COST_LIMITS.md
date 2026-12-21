@@ -29,7 +29,8 @@ a settings change, not a rebuild, unless noted.
   and the followed wallets' own, at "processed". At most 20 filters each
   (`providers/yellowstone.js`, `MAX_FILTERS`). A followed wallet's sale seen
   at "processed" costs a few `getSignatureStatuses` calls on the Solana RPC
-  (one each half second until it's confirmed, about one to three).
+  (one each half second until it's confirmed, about one to three), and while any
+  wait past that, one call every 3 seconds for all of them.
 
 ## BNB Chain and Base (the WebSocket stream, `trade/memeStream.js`, admin panel: Controls, "Order triggers over WebSocket")
 
