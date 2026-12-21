@@ -92,6 +92,22 @@ test('the executor key: KMS Ed25519 checked before use, a dev key only off mainn
   } finally { Object.assign(env, saved); ex._reset(); }
 });
 
+test('tips never through a lookup table: masked in place, so every other entry keeps its index', () => {
+  const T = 'SysvarC1ock11111111111111111111111111111111';
+  const [A, B, TIP, EXEC] = ['So11111111111111111111111111111111111111112', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5', 'SysvarRent111111111111111111111111111111111'];
+  const r = orders.chain.addTips([], { [T]: [A, TIP, B] }, [{ route: 'jito', account: TIP, lamports: 1000 }], EXEC);
+  assert.deepEqual(r.tables[T], [A, T, B], 'B is still at index 2, where the chain has it');
+  assert.equal(r.instructions.length, 1);
+  // Compiled: an instruction's B is read from the table at index 2 (removing the tip would have made it 1: the tip's).
+  const k = require('@solana/kit');
+  const ix = { programAddress: k.address('ComputeBudget111111111111111111111111111111'), accounts: [{ address: k.address(B), role: k.AccountRole.WRITABLE }], data: new Uint8Array([1]) };
+  const t = orders.chain.addTips([ix], { [T]: [A, TIP, B] }, [{ route: 'jito', account: TIP, lamports: 1000 }], EXEC);
+  const c = require('../src/trade/solanaOrderTx').compile({ payer: EXEC, instructions: t.instructions, blockhash: 'GHtXQBsoZHVnNFa9YevAzFr17DJjgHXk3ycTKD5xD3Zi', lastValidBlockHeight: 1, tables: t.tables });
+  const lookups = k.getCompiledTransactionMessageDecoder().decode(c.tx.messageBytes).addressTableLookups;
+  assert.deepEqual(lookups.map(l => [l.lookupTableAddress, [...l.writableIndexes], [...l.readonlyIndexes]]), [[T, [2], []]], 'and the tip account is named in the transaction itself');
+  assert.deepEqual(orders.chain.addTips([], { [T]: [A] }, [], EXEC).tables, { [T]: [A] });
+});
+
 test('an order\'s terms: the trigger, the floor after the 1% fee, and the worst case in plain words', () => {
   const s = { stop_loss_pct: 20, take_profit_pct: 50 };
   const stop = orders.terms('stop_loss', SOL, {}, s);
@@ -294,28 +310,51 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
     async url => (url === 'https://bundles.jito.wtf/api/v1/bundles/tip_floor' ? [{ landed_tips_50th_percentile: 0.00001, landed_tips_75th_percentile: 0.00005 }] : null));
   t.after(() => privateSend._setTransport(async () => { throw new Error('no network in tests'); }));
   env.solanaJitoUrl = 'https://mainnet.block-engine.jito.wtf';
+  // And Helius Sender's staked route at the same time (its key is in the URL, a secret), with its own tip.
+  env.heliusSenderUrl = 'https://beta.helius-rpc.com/fast?api-key=test';
+  env.solanaSenderTipLamports = 5000;
   notLanded = true;
   await db.query('UPDATE solana_orders SET next_attempt_at = now() WHERE id = $1', [p.order.id]);
   await orders.tick();
   assert.equal(sent.length, 0, 'not sent the usual way');
-  const toJito = jito.filter(j => j.body.method === 'sendTransaction');
-  assert.equal(toJito.length, 1);
+  const toJito = jito.filter(j => j.body.method === 'sendTransaction' && j.url.includes('jito'));
+  const toSender = jito.filter(j => j.body.method === 'sendTransaction' && j.url.includes('helius'));
+  assert.deepEqual([toJito.length, toSender.length], [1, 1], 'both routes, at the same time');
   assert.equal(toJito[0].url, 'https://mainnet.block-engine.jito.wtf/api/v1/transactions?bundleOnly=true');
-  const tipIx = decodeTx(toJito[0].body.params[0]).ixs.find(i => i.program === op.P.system);
+  assert.equal(toSender[0].body.params[0], toJito[0].body.params[0], 'the same signed transaction (one signature: it lands once)');
+  assert.match(toSender[0].url, /swqos_only=true/);
+  const tipIxs = decodeTx(toJito[0].body.params[0]).ixs.filter(i => i.program === op.P.system);
+  const tipIx = tipIxs[0];
   assert.ok(tipIx, 'the tip is in the fill itself, so it\'s paid only if the fill lands');
   assert.deepEqual([tipIx.accounts[0], TIPS.includes(tipIx.accounts[1])], [exec.address, true], 'from the executor to one of Jito\'s tip accounts, named in the transaction itself');
   assert.equal(tipIx.data.readBigUInt64LE(4), 50_000n, 'a stop-loss tips what most bundles that landed lately paid (the 75th percentile)');
+  assert.deepEqual([tipIxs.length, tipIxs[1].accounts[0], privateSend.SENDER_TIP_ACCOUNTS.includes(tipIxs[1].accounts[1]), tipIxs[1].data.readBigUInt64LE(4)], [2, exec.address, true, 5000n], 'and Sender\'s tip, from the executor');
+  assert.ok(decodeTx(toJito[0].body.params[0]).ixs.some(i => i.program === op.P.compute && i.data[0] === 3), 'with a compute-unit price (Sender refuses one without)');
   await orders.tick();
   assert.equal(sent.length, 0, 'within the grace period: Jito only');
-  // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once).
+  // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once);
+  // noted only once the RPC took it.
   await db.query(`UPDATE solana_order_fills SET created_at = now() - interval '20 seconds'`);
   await orders.tick();
   assert.equal(sent.length, 1);
   assert.equal(sent[0], toJito[0].body.params[0]);
   const { rows: [jf] } = await db.query('SELECT sent_via, tip, public_at FROM solana_order_fills');
-  assert.deepEqual([jf.sent_via, Number(jf.tip), !!jf.public_at], ['jito', 50_000, true]);
+  assert.deepEqual([jf.sent_via, Number(jf.tip), !!jf.public_at], ['jito+sender', 55_000, true]);
+  // Under the emergency stop (it holds every fill), never the usual way, and not once it's lifted either: a row can't
+  // tell whether a relay ever had it, and what the stop held isn't sent after it (#204 review). It's still confirmed if a
+  // relay had it, until its blockhash expires.
+  await db.query(`INSERT INTO solana_order_fills (order_id, signature, amount_in, quoted_out, route, last_valid_block_height, raw_tx, sent_via, tip, created_at)
+    SELECT order_id, 'HELDSIG', amount_in, quoted_out, route, last_valid_block_height, 'HELDRAW', sent_via, tip, now() - interval '20 seconds' FROM solana_order_fills LIMIT 1`);
+  await require('../src/admin/stops').set('auto_trading', true, { wallet: 'admin', reason: 'test' });
+  await orders.tick();
+  await require('../src/admin/stops').set('auto_trading', false, { wallet: 'admin', reason: 'test' });
+  await orders.tick();
+  const { rows: [heldFill] } = await db.query(`SELECT state, raw_tx, public_at FROM solana_order_fills WHERE signature = 'HELDSIG'`);
+  assert.deepEqual([sent.length, heldFill.state, heldFill.raw_tx, heldFill.public_at], [1, 'sent', null, null], 'held by the stop: kept to be confirmed, never sent the usual way');
+  await db.query(`DELETE FROM solana_order_fills WHERE signature = 'HELDSIG'`);
   notLanded = false;
   env.solanaJitoUrl = '';
+  env.heliusSenderUrl = '';
   const fill = decodeTx(sent[0]);
   assert.deepEqual(Object.keys(fill.t.signatures), [exec.address], 'the executor alone signs');
   assert.ok(crypto.verify(null, Buffer.from(fill.t.messageBytes), crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(k.getAddressEncoder().encode(exec.address))]), format: 'der', type: 'spki' }), Buffer.from(fill.t.signatures[exec.address])));
@@ -429,6 +468,7 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   buyRate = 1.3;
   // Jito refuses it: the usual way at once, never held.
   env.solanaJitoUrl = 'https://mainnet.block-engine.jito.wtf';
+  privateSend._resetSpacing(); // (the last send through Jito was moments ago in this test, not a second)
   jitoAnswer = () => ({ jsonrpc: '2.0', id: 1, error: { code: -32097, message: 'Network congested. Endpoint is globally rate limited.' } });
   await db.query('UPDATE solana_orders SET next_attempt_at = now() WHERE id = $1', [lb.order.id]);
   await orders.tick();

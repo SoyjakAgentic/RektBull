@@ -7,9 +7,14 @@
  *     without broadcasting them (MEME_PRIVATE_SEND; by default 48 Club's and
  *     BlockRazor's "full privacy" mode, both listed as free by BNB Chain's MEV
  *     guide). The same signed transaction goes to each; only one can land.
- *   - Solana: Jito's sendTransaction with bundleOnly=true (SOLANA_JITO_URL), a
- *     single-transaction bundle that runs whole or not at all, with a tip to a
- *     Jito tip account in the same transaction, paid by RektBull's executor.
+ *   - Solana: Jito's sendTransaction with bundleOnly=true (SOLANA_JITO_URL: one
+ *     block engine or several, by region), a single-transaction bundle that runs
+ *     whole or not at all, with a tip to a Jito tip account in the same
+ *     transaction, paid by RektBull's executor. Jito allows one send a second
+ *     from an address in each region, so each send takes the region free
+ *     soonest. And at the same time, when HELIUS_SENDER_URL is set, Helius
+ *     Sender's staked route (swqos_only, mev-protect), with Helius's own tip in
+ *     the same transaction: the same signed transaction, so it lands once.
  *   - Base: none by default. Its sequencer orders transactions and there is no
  *     public mempool to watch.
  *
@@ -21,7 +26,8 @@
  */
 const axios = require('axios');
 const env = require('../config/env');
-const { track } = require('../providers/usage');
+const usage = require('../providers/usage');
+const track = (provider, fn) => usage.track(provider, fn); // read at each call (a test can watch what's counted)
 const { cached } = require('../lib/cache');
 const logger = require('../config/logger');
 
@@ -70,14 +76,17 @@ async function sendEvm(chain, raw) {
 
 /* ── Jito (Solana) ── */
 
-const jitoUrl = () => (env.solanaJitoUrl || '').replace(/\/+$/, '');
+/** Jito's block engines (SOLANA_JITO_URL, comma-separated): one a second from an address in each. */
+const jitoUrls = () => String(env.solanaJitoUrl || '').split(',').map(u => u.trim().replace(/\/+$/, '')).filter(u => /^https:\/\//.test(u));
 const JITO_MIN_TIP = 1000; // lamports: Jito's minimum for a bundle
-let lastJitoSend = 0;
+const JITO_SPACING_MS = 1100; // Jito's limit: one request a second from an address, per region
+const JITO_WAIT_MS = 300; // the longest a send waits for a region to be free; longer, it goes the other ways at once
+const nextFree = new Map(); // block engine → when it may be sent to again
 
 /** Jito's tip accounts (8), from the block engine, kept a day. Never in a lookup table (Jito's rule). */
 async function tipAccounts() {
   return cached('jito:tip_accounts', 86_400, async () => {
-    const data = await track('jito', () => transport(`${jitoUrl()}/api/v1/getTipAccounts`, { jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }, 5000));
+    const data = await track('jito', () => transport(`${jitoUrls()[0]}/api/v1/getTipAccounts`, { jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }, 5000));
     const list = [].concat(data?.result || []).filter(a => typeof a === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a));
     if (!list.length) throw new Error('Jito gave no tip accounts');
     return list;
@@ -86,8 +95,8 @@ async function tipAccounts() {
 
 /**
  * The tip for a fill, in lamports: what bundles that landed lately paid (Jito's tip floor, kept a minute), the 75th
- * percentile for an exit that must land (a stop-loss, a Meme Watch exit), else the 50th; at least Jito's minimum,
- * at most SOLANA_JITO_TIP_MAX_LAMPORTS.
+ * percentile for one that's a race or must land (copies, snipes, stop-losses, Meme Watch exits), else the 50th; at
+ * least Jito's minimum, at most SOLANA_JITO_TIP_MAX_LAMPORTS.
  */
 async function tipLamports(urgent) {
   const max = Math.max(JITO_MIN_TIP, env.solanaJitoTipMaxLamports);
@@ -108,25 +117,148 @@ async function tipLamports(urgent) {
 }
 
 /** Whether Solana fills go through Jito. */
-const jitoOn = () => !!jitoUrl();
+const jitoOn = () => jitoUrls().length > 0;
 
 /**
- * A signed Solana transaction (base64, with its tip in it) to Jito as a single-transaction bundle: { ok, error }.
- * Jito allows one request a second from an address, so sends are spaced.
+ * The block engine a send may use now: the one free soonest, held for it at once (so sends at the same moment take
+ * different regions), or null when none is free within JITO_WAIT_MS. Skip: block engines that just refused.
+ */
+function takeRegion(skip = []) {
+  const now = Date.now();
+  const free = jitoUrls().filter(u => !skip.includes(u)).map(u => ({ u, at: Math.max(now, nextFree.get(u) || 0) })).sort((a, b) => a.at - b.at)[0];
+  if (!free || free.at - now > JITO_WAIT_MS) return null;
+  nextFree.set(free.u, free.at + JITO_SPACING_MS);
+  return free;
+}
+
+/**
+ * A signed Solana transaction (base64, with its tip in it) to Jito as a single-transaction bundle: { ok, error, region }.
+ * Each send takes the block engine free soonest (one a second each, Jito's limit); one that says it's rate limited is
+ * held a second more and the next free one tried, once. None free: { ok: false }, at once, so nothing waits on Jito.
  */
 async function sendJito(wire) {
-  const wait = lastJitoSend + 1100 - Date.now();
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  lastJitoSend = Date.now();
+  const tried = [];
+  let error = 'every Jito block engine was used in the last second';
+  for (let i = 0; i < 2; i++) {
+    const r = takeRegion(tried);
+    if (!r) break;
+    tried.push(r.u);
+    if (r.at > Date.now()) await new Promise(res => setTimeout(res, r.at - Date.now()));
+    try {
+      // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+      await track('jito', async () => {
+        const data = await transport(`${r.u}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000);
+        if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
+      });
+      return { ok: true, region: host(r.u) };
+    } catch (err) {
+      error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+      if (!(err.limited || err.response?.status === 429)) break;
+      nextFree.set(r.u, Date.now() + JITO_SPACING_MS);
+    }
+  }
+  logger.warn('private send: Jito didn\'t take a fill', { error });
+  return { ok: false, error };
+}
+
+/* ── Helius Sender (Solana) ── */
+
+// Helius Sender's tip accounts on mainnet (helius.dev/docs/sending-transactions/sender, read 21 December 2026).
+const SENDER_TIP_ACCOUNTS = Object.freeze([
+  '4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE', 'D2L6yPZ2FmmmTKPgzaMKdhu6EWZcTpLy1Vhx8uvZe7NZ',
+  '9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta', '5VY91ws6B2hMmBFRsXkoAAdsPHBJwRfBht4DXox3xkwn',
+  '2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD', '2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ',
+  'wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF', '3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT',
+  '4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey', '4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or',
+]);
+const SENDER_MIN_TIP = 5000; // lamports: Sender's minimum on its staked-only (swqos_only) route
+
+/** Helius Sender's URL (HELIUS_SENDER_URL, a secret: the key is in it) with its staked-only and MEV Protect routing, or ''. */
+function senderUrl() {
+  const raw = String(env.heliusSenderUrl || '').trim();
+  if (!/^https:\/\//.test(raw)) return '';
   try {
-    const data = await track('jito', () => transport(`${jitoUrl()}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000));
-    if (data?.error) throw new Error(data.error.message || 'refused');
+    const u = new URL(raw);
+    u.searchParams.set('swqos_only', 'true');
+    u.searchParams.set('mev-protect', 'true');
+    return u.toString();
+  } catch { return ''; }
+}
+
+/** Whether Solana fills also go through Helius Sender. */
+const senderOn = () => !!senderUrl();
+
+/** Sender's tip: one of its tip accounts, at random, and SOLANA_SENDER_TIP_LAMPORTS (at least Sender's minimum). */
+function senderTip() {
+  return { account: SENDER_TIP_ACCOUNTS[require('crypto').randomInt(SENDER_TIP_ACCOUNTS.length)], lamports: Math.max(SENDER_MIN_TIP, Number(env.solanaSenderTipLamports) || 0) };
+}
+
+/** The least priority price (micro-lamports a unit) a fill may have: Sender refuses one with no compute-unit price. */
+const leastPriorityPrice = () => (senderOn() ? 1 : 0);
+
+/**
+ * Text from Sender's reply with its URL and key taken out (the key is in HELIUS_SENDER_URL, a secret), before it's
+ * logged or kept: the configured URL, its query values, any URL, and anything written as a key.
+ */
+function scrubSender(text) {
+  let s = String(text);
+  const raw = String(env.heliusSenderUrl || '').trim();
+  if (raw) {
+    s = s.split(raw).join('[Sender URL]');
+    try { for (const v of new URL(raw).searchParams.values()) if (v.length >= 6) s = s.split(v).join('[key]'); } catch { /* not a URL: nothing more to take out */ }
+  }
+  return s.replace(/https?:\/\/\S+/gi, '[URL]').replace(/(api[-_]?key|apikey|token|key)([=:]\s*)[^\s&"',]+/gi, '$1$2[key]');
+}
+
+/** A signed Solana transaction (base64, with Sender's tip in it) to Helius Sender: { ok, error }. Never thrown. */
+async function sendSender(wire) {
+  try {
+    // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+    await track('helius-sender', async () => {
+      const data = await transport(senderUrl(), { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }] }, 5000);
+      if (data?.error) throw new Error(scrubSender(data.error.message || 'refused'));
+    });
     return { ok: true };
   } catch (err) {
-    const error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
-    logger.warn('private send: Jito refused a fill', { error });
+    const error = scrubSender(err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+    logger.warn('private send: Helius Sender didn\'t take a fill', { error });
     return { ok: false, error };
   }
+}
+
+/**
+ * The tips a Solana fill carries, in the fill itself (so they're paid only if it lands), each to an account named in
+ * the transaction, never a lookup table's: [{ route: 'jito' | 'sender', account, lamports }]. Jito's is left out when
+ * its tip accounts can't be read.
+ */
+async function solanaTips(urgent) {
+  const tips = [];
+  if (jitoOn()) {
+    try {
+      const accounts = await tipAccounts();
+      tips.push({ route: 'jito', account: accounts[require('crypto').randomInt(accounts.length)], lamports: await tipLamports(urgent) });
+    } catch (err) {
+      logger.warn('private send: Jito\'s tip accounts not read; not through Jito', { error: err.message });
+    }
+  }
+  if (senderOn()) tips.push({ route: 'sender', ...senderTip() });
+  return tips;
+}
+
+/** What a fill with these tips is recorded as sent through: 'jito', 'sender', 'jito+sender', or 'public' for none. */
+const viaOf = tips => tips.map(t => t.route).sort().join('+') || 'public';
+
+/**
+ * A signed Solana transaction to each route it carries a tip for, at the same time (the same transaction, so it lands
+ * once): { accepted: ['jito', 'sender'] }. None accepted: the caller sends it the usual way at once.
+ */
+async function sendSolana(wire, tips) {
+  const routes = tips.map(t => t.route);
+  const results = await Promise.all([
+    routes.includes('jito') ? sendJito(wire).then(r => r.ok && 'jito') : null,
+    routes.includes('sender') ? sendSender(wire).then(r => r.ok && 'sender') : null,
+  ]);
+  return { accepted: results.filter(Boolean) };
 }
 
 /**
@@ -187,6 +319,8 @@ async function noOpFor(rawTx, exec, p, label) {
 }
 
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
-  _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
+  relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
+  senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
+  _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },
+  _resetSpacing: () => nextFree.clear(),
 };
