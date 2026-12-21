@@ -26,6 +26,7 @@ const JOBS = {
   trade: { every_ms: null, role: 'trade', what: 'Trades, exits and automatic yield moves' },
   hl_telegram_cancelled: { every_ms: null, role: 'trade', what: 'Tells Telegram chats their queued perps order was cancelled' },
   referral_payouts: { every_ms: null, role: 'trade', what: 'Referral cash withdrawals: confirm, then send' },
+  coin_checks_ahead: { every_ms: 15 * 1000, role: 'trade', what: 'Checks the coins followed wallets bought lately, ahead of their copies (COIN_CHECKS_AHEAD_PER_HOUR)' },
 };
 
 const busy = new Set();

@@ -81,7 +81,6 @@ async function raiseCount(key, field, n, ttlSeconds, q = db) {
   );
 }
 
-/** The cached value for key, or fn()'s result, stored for ttlSeconds. */
 /**
  * A count raised ahead of use (raiseCount) set back to what was used, `n`, by the one process that writes it (its lock
  * held): while it's still at most `upTo` (what that process raised it to), else only raised to n if it's below. So it
@@ -99,16 +98,33 @@ async function settleCount(key, field, n, upTo, ttlSeconds, q = db) {
     [key, JSON.stringify({ [field]: n }), ttlSeconds, field, n, upTo],
   );
 }
+// Misses being fetched now, by key: a second caller for the same key waits for the first one's fetch instead of
+// making the same data call again (two copies of one coin, or the trade service's check and the checks service's
+// own in the same process, at once). Each process's own: nothing here is read from another service.
+const inflight = new Map();
+
+/** The cached value for key, or fn()'s result, stored for ttlSeconds. Callers asking at once share one fn() call. */
 async function cached(key, ttlSeconds, fn) {
-  const hit = await get(key);
-  if (hit !== undefined) return hit;
-  const value = await fn();
-  if (value !== undefined) await set(key, value, ttlSeconds);
-  return value;
+  const m = memGet(key);
+  if (m !== undefined) return m;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    const hit = await get(key);
+    if (hit !== undefined) return hit;
+    const value = await fn();
+    if (value !== undefined) await set(key, value, ttlSeconds);
+    return value;
+  })();
+  inflight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    inflight.delete(key);
+  }
 }
 
 async function purgeExpired() {
   if (dbEnabled()) await db.query('DELETE FROM cache WHERE expires_at <= now()');
 }
 
-module.exports = { cached, get, set, readCount, raiseCount, settleCount, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };
+module.exports = { cached, get, set, readCount, raiseCount, settleCount, purgeExpired, _memory: memory, _inflight: inflight, _memGet: memGet, _memSet: memSet };
