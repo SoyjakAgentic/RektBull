@@ -43,6 +43,8 @@ function install({ U, RECEIVER }) {
   });
 
   // Arbitrum: GMX's DataStore (through Multicall3), USDC, ETH balances and GMX's Reader.
+  const ARBSYS = '0x0000000000000000000000000000000000000064';
+  const ARB_SYS = new ethers.Interface(['function arbBlockNumber() view returns (uint256)']);
   const MC = new ethers.Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)']);
   const chainState = {
     uints: {
@@ -56,6 +58,7 @@ function install({ U, RECEIVER }) {
     },
     usdc: 1000n * 10n ** 6n, allowance: 0n, eth: 10n ** 17n, positions: [], orders: [],
     accounts: {}, failAccounts: new Set(), multicallFails: false, // other accounts' positions, read together (followed traders)
+    block: 1000, blocks: null, reads: [], // the Arbitrum block those reads are at, and the accounts each read named
     // GMX's ReferralStorage: code owners, traders' codes, and the tiers as they are live (tier 0: 10% back, half to the trader).
     referral: { owners: {}, traderCodes: {}, referrerTiers: {}, discountShares: {}, tiers: { 0: [1000n, 5000n], 1: [2000n, 5000n], 2: [2500n, 4000n] } },
   };
@@ -69,10 +72,14 @@ function install({ U, RECEIVER }) {
     const { to, data } = params[0];
     if (to === '0xca11bde05977b3631167028862be2a173976ca11') {
       const [list] = MC.decodeFunctionData('aggregate3', data);
-      if (list.length && list[0].target.toLowerCase() === C.ADDRESSES.reader) {
-        // Several accounts' positions at once (gmx/chain.positionsMany): chainState.accounts[account], or a failed read.
+      if (list.length && list[0].target.toLowerCase() === ARBSYS) {
+        // Several accounts' positions at once (gmx/chain.positionsMany), first Arbitrum's block (chainState.block, or
+        // chainState.blocks() to change it per read): chainState.accounts[account], or a failed read.
         if (chainState.multicallFails) throw new Error('the node refused the call');
-        return MC.encodeFunctionResult('aggregate3', [list.map(c => {
+        const block = chainState.blocks ? chainState.blocks() : chainState.block;
+        chainState.reads.push(list.slice(1).map(c => C.READER.parseTransaction({ data: c.callData }).args[1].toLowerCase()));
+        return MC.encodeFunctionResult('aggregate3', [list.map((c, i) => {
+          if (i === 0) return { success: true, returnData: ARB_SYS.encodeFunctionResult('arbBlockNumber', [block]) };
           const d = C.READER.parseTransaction({ data: c.callData });
           const who = d.args[1].toLowerCase();
           if (chainState.failAccounts.has(who)) return { success: false, returnData: '0x' };
