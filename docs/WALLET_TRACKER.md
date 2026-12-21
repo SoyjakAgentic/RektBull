@@ -295,7 +295,11 @@ at once.
   up to 256 of them), and drops one that failed or isn't confirmed within 5
   minutes (its block dropped: nothing sells with it, logged). Its exits are
   the copies that were open when the sale was seen: a copy opened while it
-  waited isn't sold for it. The health view counts a wallet
+  waited isn't sold for it, nor a copy budget's position closed and reopened
+  under the same row meanwhile (each is kept with its `opened_at`). The sale is
+  recorded with its pending row in one transaction, and marked fired in the
+  same transaction as both exits' requests, so a failure leaves it pending for
+  the next sweep, never fired with an exit missing. The health view counts a wallet
   as watched only on a stream that's live: while their own is down or
   retrying, only what the shared one has room for (`backup`).
   Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if

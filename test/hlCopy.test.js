@@ -74,6 +74,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   let builderApproved = 10;
   const fill = { totalSz: '0.0015', avgPx: '65400' };
   hl._reset();
+  let onLeaderRead = null;
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
       sent.push(body);
@@ -83,6 +84,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { status: 'ok', response: { type: 'default' } };
     }
     if (body.type === 'clearinghouseState') {
+      if (body.user === leader && onLeaderRead) await onLeaderRead();
       if (body.user === leader && leaderDown) throw Object.assign(new Error('socket hang up'), { response: { status: 502 } });
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
@@ -258,6 +260,20 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   await db.query(`UPDATE hl_auto_intents SET status = 'done', result = $2 WHERE id = $1`, [avax.open_intent, JSON.stringify(answered.result)]);
   assert.equal(d.seen.find(x => x.via === 'stream').changes, 1);
   assert.ok(d.seen.find(x => x.via === 'poll').changes > 1);
+  // A read whose lease lapsed while it ran (paused past it) and was taken by another read: it queues nothing and saves no
+  // snapshot (lib/readLease.js, fence; #206 review). The next read copies the close.
+  held[leader] = held[leader].filter(p => p.position.coin !== 'AVAX');
+  onLeaderRead = () => db.query(`UPDATE hl_copy_leaders SET reading_until = now() + interval '1 minute', reading_by = gen_random_uuid() WHERE leader = $1`, [leader]);
+  const closesBefore = (await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE side = 'close'`)).rows[0].n;
+  assert.equal(await copy.watchOne(leader), true);
+  onLeaderRead = null;
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE side = 'close'`)).rows[0].n, closesBefore, 'no close queued by a read that lost its lease');
+  assert.equal((await db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'AVAX'`, [f2.body.follow.id])).rows[0].status, 'open');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_copy_leader_positions WHERE leader = $1 AND coin = 'AVAX'`, [leader])).rows[0].n, 1, 'its snapshot not saved');
+  await db.query('UPDATE hl_copy_leaders SET reading_until = NULL, reading_by = NULL WHERE leader = $1', [leader]);
+  assert.equal(await copy.watchOne(leader), true);
+  assert.equal((await db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'AVAX'`, [f2.body.follow.id])).rows[0].status, 'closed', 'copied by the next read');
+  await auto.sendNow();
   // Under the emergency stop, nothing is sent now (the pass cancels what's queued).
   const stops = require('../src/admin/stops');
   await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });

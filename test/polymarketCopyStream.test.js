@@ -284,8 +284,14 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
   await relead();
   await cache.set(`pm:copy:stream:logs:${day}`, { logs: env.polymarketCopyStreamDailyLogs }, 60);
+  cache._memSet(`pm:copy:stream:logs:${day}`, { logs: 7 }, 60); // the database's count, not this process's memory (#206 review)
   await db.query(`UPDATE polymarket_copy_follows SET status = 'active'`);
   const opened = conns.length;
+  const readCount = cache.readCount;
+  cache.readCount = async () => { throw new Error('the database is busy'); };
+  assert.deepEqual(await stream.plan(), { usage_unread: true }, 'a count that can\'t be read is never read as none');
+  assert.equal(conns.length, opened);
+  cache.readCount = readCount;
   assert.equal((await stream.plan()).over_budget, true);
   assert.equal(conns.length, opened, 'no connection on a spent day');
   assert.equal(stream._state().conn, null);

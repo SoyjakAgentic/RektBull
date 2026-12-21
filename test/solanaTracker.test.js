@@ -192,12 +192,30 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   await st.sweep();
   assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(23)], 'a sale that was never confirmed sells nothing');
   // 3c: one an earlier leader was waiting for when it stopped: fired by this one's sweep, with the copies it bound.
-  await db.query(`INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders) VALUES ($1, $2, $3, $4, '{7}', '{8}')`,
-    [sigOf(27), W, TOKEN, JSON.stringify({ chain: 'solana', wallet: W, token: TOKEN, tx: sigOf(27), side: 'sell' })]);
+  const bound = [{ id: 7, opened_at: '2026-12-21T10:00:00.123456+00:00' }];
+  await db.query(`INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders) VALUES ($1, $2, $3, $4, $5, '{8}')`,
+    [sigOf(27), W, TOKEN, JSON.stringify({ chain: 'solana', wallet: W, token: TOKEN, tx: sigOf(27), side: 'sell' }), JSON.stringify(bound)]);
   statuses.set(sigOf(27), [{ confirmationStatus: 'finalized', err: null }]);
+  // Its exits not requested (a database write failed): it stays pending, and the next sweep fires it (#206 review).
+  const real = wt.copySold;
+  wt.copySold = async () => { throw new Error('a write failed'); };
+  await st.sweep();
+  assert.equal((await db.query('SELECT fired_at FROM solana_pending_sales WHERE tx = $1', [sigOf(27)])).rows[0].fired_at, null, 'still pending');
+  wt.copySold = real;
   await st.sweep();
   assert.deepEqual(soldWith.at(-1), sigOf(27));
-  assert.deepEqual(bounds.at(-1), { positions: [7], orders: [8] });
+  assert.deepEqual(bounds.at(-1), { positions: bound, orders: [8] }, 'each position with the opened_at it had then');
+  // The trade and its pending sale are written together: a failure writing the pending one records neither, so the
+  // same sale seen again is kept pending then (#206 review).
+  await db.query('ALTER TABLE solana_pending_sales RENAME TO solana_pending_sales_away');
+  own.stream.emit('data', sale(28));
+  await st._drain();
+  await db.query('ALTER TABLE solana_pending_sales_away RENAME TO solana_pending_sales');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE tx_hash = $1`, [sigOf(28)])).rows[0].n, 0, 'not recorded without its pending exits');
+  own.stream.emit('data', sale(28));
+  await st._drain();
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM solana_pending_sales WHERE tx = $1`, [sigOf(28)])).rows[0].n, 1, 'kept pending the second time');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(28)]);
   soldWith.pop();
   // 4: failed after all: nothing either.
   statuses.set(sigOf(24), [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }]);
@@ -212,7 +230,7 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   assert.equal(bounds.at(-1), null, 'seen at "confirmed": the copies open now');
   assert.equal(asked.length, before);
   const { rows: [{ n: sales }] } = await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE side = 'sell'`);
-  assert.equal(sales, 6, 'every sale recorded, once');
+  assert.equal(sales, 7, 'every sale recorded, once');
 });
 
 test('their own stream: one that finishes opening after it was stopped is closed, never kept', async t => {

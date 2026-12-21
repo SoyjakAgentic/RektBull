@@ -709,10 +709,10 @@ async function memeWatchSignal(mint, reason) {
  * A followed wallet sold a coin (the Wallet Tracker): the open stop-losses placed with copies of its buys fire.
  * They sell at the market, never below their own floor; the trade service fills them on its next pass.
  */
-async function copySellSignal(wallet, mint, reason, ids = null) {
+async function copySellSignal(wallet, mint, reason, ids = null, q = db) {
   if (!env.databaseUrl || !isSolanaAddress(String(wallet || '')) || !isSolanaAddress(String(mint || ''))) return 0;
   if (ids && !ids.length) return 0; // none was open when the sale was seen
-  const { rowCount } = await db.query(
+  const { rowCount } = await q.query(
     `UPDATE solana_orders SET state = 'triggered', triggered_at = now(), trigger_reason = $3, next_attempt_at = now(), updated_at = now()
       WHERE copy_wallet = $1 AND token = $2 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now() AND ($4::bigint[] IS NULL OR id = ANY($4))`,
     [wallet, mint, JSON.stringify({ ...reason, at: new Date().toISOString() }), ids]);

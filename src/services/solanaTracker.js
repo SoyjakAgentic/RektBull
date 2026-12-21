@@ -242,19 +242,29 @@ function stopStream() {
  * memory (#203 review): past those 15 seconds, or after a restart, a sweep (every SWEEP.everyMs, while this instance
  * leads the stream) reads the rest from the RPC, and fires each once it's confirmed, or drops it once it failed or
  * SWEEP.dropAfterMs have passed without a confirmation (its block dropped): then its exits don't fire, logged. Its exits
- * are the copies that were open when the sale was seen: one opened since isn't sold for it.
+ * are the copies that were open when the sale was seen: one opened since isn't sold for it (nor one closed and reopened
+ * since, which has a later opened_at). The pending row is written in the same transaction as the trade, and marked
+ * fired in the same transaction as the exits it requests, so neither can be recorded without the other (#206 review).
  */
 const CONFIRM = { waitMs: 15_000, everyMs: 500 };
 const SWEEP = { everyMs: 3000, dropAfterMs: 5 * 60_000 };
 const waiting = new Set(); // pending ids this instance is polling quickly
 const confirming = new Set();
 
-/** Fires a pending sale's exits, once (whichever confirmation comes first claims it). */
+/**
+ * Fires a pending sale's exits, once (whichever confirmation comes first claims it): the claim and both exits' requests
+ * in one transaction, so a failure leaves it pending for the sweep, never fired with an exit missing.
+ */
 async function fire(id) {
-  const { rows: [p] } = await db.query(
-    `UPDATE solana_pending_sales SET fired_at = now() WHERE id = $1 AND fired_at IS NULL AND dropped_at IS NULL RETURNING *`, [id]);
-  if (!p) return 0;
-  return require('./walletTracker').copySold(p.sale, { positions: p.positions.map(Number), orders: p.orders.map(Number) });
+  return db.tx(async c => {
+    const { rows: [p] } = await c.query(
+      `UPDATE solana_pending_sales SET fired_at = now() WHERE id = $1 AND fired_at IS NULL AND dropped_at IS NULL RETURNING *`, [id]);
+    if (!p) return 0;
+    return require('./walletTracker').copySold(p.sale, { positions: p.positions, orders: p.orders.map(Number) }, c);
+  }).catch(err => {
+    logger.warn('solana tracker: a sale\'s exits not requested (it stays pending, tried again)', { pending: id, error: err.message });
+    return 0;
+  });
 }
 async function drop(id, why) {
   const { rowCount } = await db.query(`UPDATE solana_pending_sales SET dropped_at = now(), dropped_why = $2 WHERE id = $1 AND fired_at IS NULL AND dropped_at IS NULL`, [id, why]);
@@ -305,19 +315,29 @@ async function sweep() {
   return n;
 }
 
-async function sold(d, processed) {
-  if (!processed) return require('./walletTracker').copySold(d);
-  // Bound to the copies open now: the exits it fires once confirmed are these, never one opened meanwhile.
-  const [{ rows: pos }, { rows: ords }] = await Promise.all([
-    db.query(`SELECT id FROM sol_budget_positions WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL`, [d.wallet, d.token]),
-    db.query(`SELECT id FROM solana_orders WHERE copy_wallet = $1 AND token = $2 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now()`, [d.wallet, d.token]),
-  ]);
-  const { rows: [p] } = await db.query(
-    `INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders) VALUES ($1, $2, $3, $4, $5, $6)
+/**
+ * A sale seen at "processed", kept pending in `c` (the trade's own transaction), bound to the copies open now: the
+ * exits it fires once confirmed are these, never one opened meanwhile. Positions with their opened_at, so one closed
+ * and reopened under the same row since isn't one of them. Its id, or null if it was kept already.
+ */
+async function keepPending(c, d) {
+  const { rows: [p] } = await c.query(
+    `INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders)
+     SELECT $1, $2, $3, $4,
+            (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'opened_at', opened_at) ORDER BY id), '[]'::jsonb)
+               FROM sol_budget_positions WHERE copy_wallet = $2 AND mint = $3 AND state = 'open' AND sell_requested IS NULL),
+            (SELECT COALESCE(array_agg(id ORDER BY id), '{}')
+               FROM solana_orders WHERE copy_wallet = $2 AND token = $3 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now())
      ON CONFLICT (tx, wallet, token) DO NOTHING RETURNING id`,
-    [d.tx, d.wallet, d.token, JSON.stringify(d), pos.map(r => r.id), ords.map(r => r.id)]);
-  if (!p) return null;
-  const id = Number(p.id);
+    [d.tx, d.wallet, d.token, JSON.stringify(d)]);
+  return p ? Number(p.id) : null;
+}
+
+/** A confirmed sale fires its exits at once; a pending one (kept with its trade) is polled for its confirmation here. */
+async function sold(d, pendingId) {
+  if (pendingId === undefined) return require('./walletTracker').copySold(d);
+  if (pendingId === null) return null;
+  const id = pendingId;
   waiting.add(id);
   const w = awaitConfirmed(id, d.tx).catch(err => logger.warn('solana tracker: a sale\'s confirmation not read', { tx: d.tx, error: err.message }))
     .finally(() => confirming.delete(w));
@@ -333,16 +353,22 @@ async function handle(tx, t, { processed = false } = {}) {
     chain: 'solana', wallet: t.wallet, tx: tx.signature, block: tx.slot ? Number(tx.slot) : 0, side: t.side, token: t.token, symbol: sym[t.token] || null,
     amount_whole: whole(t.amount_raw, t.decimals), other: { ...t.other, symbol: t.other.symbol || sym[t.other.token] || null }, usd: await worth(t),
   };
-  const { rows } = await db.query(
+  const insert = q => q.query(
     `INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token, symbol, amount, other, usd)
      VALUES ('solana', $1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (chain, tx_hash, wallet, token, side) DO NOTHING RETURNING id`,
-    [d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]);
+    [d.wallet, d.tx, d.block, d.side, d.token, d.symbol, d.amount_whole, JSON.stringify(d.other), d.usd]).then(r => r.rows);
+  // A sale seen at "processed": the trade and its pending exits in one transaction, so a retry never finds the trade
+  // recorded without them (#206 review).
+  let pendingId; // undefined: not kept pending (fires at once)
+  const rows = d.side === 'sell' && processed
+    ? await db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d); return r; })
+    : await insert(db);
   if (!rows.length) {
     // Seen already. A sale first seen at "processed", now brought by the shared stream at "confirmed": confirmed.
     if (d.side === 'sell' && !processed) await saleConfirmed(d);
     return 0;
   }
-  if (d.side === 'sell') await sold(d, processed); // the copies that sell with this wallet, alerted or not
+  if (d.side === 'sell') await sold(d, pendingId); // the copies that sell with this wallet, alerted or not
   // A buy someone copies automatically (copy budgets, trade/sniper.js): the trade service checks and buys it at once,
   // whatever the alerts' own limit below.
   if (d.side === 'buy') await require('../trade/sniper').onFollowedBuy(d.wallet, d.token, d.tx, tx);

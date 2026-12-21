@@ -301,11 +301,23 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   assert.equal(stream._state().day.logs, 7, 'the new leader counts on from the last one');
   await relead();
   await cache.set(`gmx:copy:stream:logs:${day}`, { logs: env.gmxCopyStreamDailyLogs }, 60);
+  // Read from the database itself, not this process's memory (another leader may have counted more since; #206 review).
+  cache._memSet(`gmx:copy:stream:logs:${day}`, { logs: 7 }, 60);
   await db.query(`UPDATE gmx_copy_follows SET status = 'active'`);
   const opened = conns.length;
+  // A count that can't be read is never read as none: no connection until it's read.
+  const readCount = cache.readCount;
+  cache.readCount = async () => { throw new Error('the database is busy'); };
+  assert.deepEqual(await stream.plan(), { usage_unread: true });
+  assert.equal(conns.length, opened, 'no connection while the day\'s count is unread');
+  cache.readCount = readCount;
   assert.equal((await stream.plan()).over_budget, true);
   assert.equal(conns.length, opened, 'no connection on a spent day');
   assert.equal(stream._state().conn, null);
+  // A leader that counted less never lowers the shared count.
+  await cache.raiseCount(`gmx:copy:stream:logs:${day}`, 'logs', 5, 60);
+  cache._memory.delete(`gmx:copy:stream:logs:${day}`);
+  assert.equal(await cache.readCount(`gmx:copy:stream:logs:${day}`, 'logs'), env.gmxCopyStreamDailyLogs);
   await db.query(`UPDATE gmx_copy_follows SET status = 'stopped'`);
   await cache.set(`gmx:copy:stream:logs:${day}`, { logs: 0 }, 1);
   await tick();

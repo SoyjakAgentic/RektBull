@@ -492,7 +492,12 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   that lapses after 60 seconds if its holder stops; not a lock that would keep a
   database connection for the whole read): the feed's read
   waits for a poll's under way (which may have started before the trade), then
-  reads again. A read that fails is never taken as a close: the follower's
+  reads again. A read whose lease lapsed while it ran (its process paused past
+  the 60 seconds) writes nothing more: each copy's order and its record are
+  queued in one transaction that must still hold the lease (and holds the
+  trader's row until it commits), as is the trader's snapshot, so a later read
+  that took the lease never sees a copy queued twice or its snapshot
+  overwritten. A read that fails is never taken as a close: the follower's
   stop-loss covers the gap.
 - **The copy delay, measured.** Each change seen in a trader's positions is
   recorded (`hl_copy_seen`): how it was seen (`stream` or `poll`), when the

@@ -171,7 +171,8 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   0.3 s are one read), one at a time, at most `GMX_COPY_STREAM_READS_PER_MINUTE` (120); past
   `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
   The day's count is kept in the shared cache, and an instance that takes over the feed (a restart, or another
-  instance) starts from it, so the allowance isn't spent twice in a day.
+  instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day. The count is
+  only ever raised there, and a count that can't be read opens nothing until it is.
   Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
   URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
   its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th

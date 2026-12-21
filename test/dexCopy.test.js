@@ -217,8 +217,11 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   await db.query(`UPDATE sol_budget_trades SET state = 'landed'`);
   // A sale that waited for its confirmation sells only the positions open when it was seen (#203 review).
   assert.equal(await sniper.copySellSignal(leader, coin, []), 0, 'none was open then: nothing');
-  assert.equal(await sniper.copySellSignal(leader, coin, [Number(pos.id) + 1]), 0, 'opened since: not sold');
-  assert.equal(await sniper.copySellSignal(leader, coin, [Number(pos.id)]), 1);
+  // Bound as solanaTracker keeps it: each position with its opened_at then (#206 review).
+  const { rows: [{ b }] } = await db.query(`SELECT jsonb_build_object('id', id, 'opened_at', opened_at) AS b FROM sol_budget_positions WHERE id = $1`, [pos.id]);
+  assert.equal(await sniper.copySellSignal(leader, coin, [{ ...b, id: Number(pos.id) + 1 }]), 0, 'opened since: not sold');
+  assert.equal(await sniper.copySellSignal(leader, coin, [{ ...b, opened_at: '2020-01-01T00:00:00+00:00' }]), 0, 'closed and reopened under the same row since: not sold');
+  assert.equal(await sniper.copySellSignal(leader, coin, [b]), 1);
   const before = sent.length;
   await sniper.exits(sniper.config(), () => ex.executor());
   assert.equal(sent.length, before + 1, JSON.stringify((await db.query('SELECT last_error FROM sol_budget_positions')).rows));

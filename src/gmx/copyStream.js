@@ -204,16 +204,16 @@ function stateNow() {
 }
 const publish = async () => {
   await cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
-  if (st.restored && st.day.logs) await cache.set(usageKey(st.day.date), { logs: st.day.logs }, USAGE_TTL_S).catch(() => {});
+  // Raised, never lowered (cache.raiseCount): a leader that counted less can't undo what another counted.
+  if (st.restored && st.day.logs) await cache.raiseCount(usageKey(st.day.date), 'logs', st.day.logs, USAGE_TTL_S).catch(() => {});
 };
 
 /** On taking the lead: the day's logs the last leader counted, so its allowance isn't spent twice (and a spent one stays so). */
 async function restoreUsage() {
   const date = today();
-  const x = await cache.get(usageKey(date));
+  const shared = await cache.readCount(usageKey(date), 'logs'); // from the database itself; a failed read throws (below)
   if (st.day.date !== date) st.day = { date, logs: 0 };
-  const logs = Number(x?.logs) || 0;
-  if (logs > st.day.logs) st.day.logs = logs;
+  if (shared > st.day.logs) st.day.logs = shared;
   if (st.day.logs >= env.gmxCopyStreamDailyLogs && !st.overBudget) {
     st.overBudget = true;
     st.status.last_error = `${st.day.logs} logs today, the day's limit (GMX_COPY_STREAM_DAILY_LOGS): closed until the next UTC day`;

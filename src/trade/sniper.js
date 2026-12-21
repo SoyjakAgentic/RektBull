@@ -482,14 +482,21 @@ async function onFollowedBuy(wallet, mint, signature, tx = null) {
 }
 
 /** A followed wallet sold `mint`: the positions that copied its buy sell now (by their exit rule's floor, like every sale). */
-async function copySellSignal(wallet, mint, ids = null) {
+/**
+ * `only` (a sale that waited for its confirmation, services/solanaTracker.js): the positions open when it was seen, as
+ * [{ id, opened_at }]; a position reopened since under the same row (buyInto) has a later opened_at and isn't sold for
+ * it (#206 review). `q`: the transaction it's part of.
+ */
+async function copySellSignal(wallet, mint, only = null, q = db) {
   if (!env.databaseUrl) return 0;
-  if (ids && !ids.length) return 0; // none was open when the sale was seen
-  const { rowCount } = await db.query(
+  if (only && !only.length) return 0; // none was open when the sale was seen
+  const { rowCount } = await q.query(
     `UPDATE sol_budget_positions SET sell_requested = $3, next_attempt_at = NULL
-      WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL AND ($4::bigint[] IS NULL OR id = ANY($4))`,
-    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`, ids]);
-  if (rowCount) await db.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, mint]).catch(() => {});
+      WHERE copy_wallet = $1 AND mint = $2 AND state = 'open' AND sell_requested IS NULL
+        AND ($4::jsonb IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements($4::jsonb) b
+                                           WHERE (b->>'id')::bigint = sol_budget_positions.id AND (b->>'opened_at')::timestamptz = sol_budget_positions.opened_at))`,
+    [wallet, mint, `the wallet it copied (${short(wallet)}) sold`, only ? JSON.stringify(only) : null]);
+  if (rowCount) await q.query('SELECT pg_notify($1, $2)', [EXIT_CHANNEL, mint]);
   return rowCount;
 }
 

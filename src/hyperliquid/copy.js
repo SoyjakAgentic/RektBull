@@ -50,6 +50,7 @@ const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const readLease = require('../lib/readLease'); // one read of a trader at a time (the poll's or the feed's)
+const { UNFENCED } = readLease;
 const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
 const markets = require('./markets');
@@ -316,16 +317,29 @@ async function stop(account, id, { close = false } = {}) {
 
 /* ── copying ── */
 
-async function record(f, p, status, reason, openIntent = null) {
-  await db.query(
+async function record(f, p, status, reason, openIntent = null, q = db) {
+  await q.query(
     `INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason, open_intent, closed_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $6 = 'open' THEN NULL ELSE now() END)`,
     [crypto.randomUUID(), f.id, p.coin, p.side, p.entry_px, status, reason, openIntent],
   );
 }
 
+/**
+ * The read's lease fenced and the copy recorded in the same transaction as its order (auto.queue's inTx): a read whose
+ * lease lapsed queues nothing (readLease.fence), and a second open for the same copy fails on hl_copy_trades_one_open,
+ * taking its order with it.
+ */
+const fenced = (lease, after) => ({ before: c => lease.fence(c), after });
+
+/** A close recorded with its order: only a copy still open, so two reads can't both close it. */
+async function closedBy(c, t, column, intentId, reason) {
+  const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', ${column} = $2, reason = $3, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, intentId, reason]);
+  if (!rowCount) throw new Error('this copy was closed meanwhile');
+}
+
 /** The trader opened `p`: open the follower's copy, or record why not. */
-async function copyOpen(f, p) {
+async function copyOpen(f, p, lease = UNFENCED) {
   const skip = reason => record(f, p, 'skipped', reason);
   if (await services.isPaused('perps') || await services.isPaused('perps_copy')) return skip('Copy trading is paused by RektBull for now: nothing was opened.');
   let held;
@@ -360,10 +374,10 @@ async function copyOpen(f, p) {
   }
   const lev = Math.max(1, Math.min(p.leverage || 1, f.max_leverage, m.max_leverage || 1));
   try {
-    const intent = await auto.queue({ id: f.account_id, wallet: f.wallet },
+    await auto.queue({ id: f.account_id, wallet: f.wallet },
       { coin: p.coin, side: p.side, size_usd: Number(f.trade_usd), leverage: lev, stop_loss_pct: Number(f.stop_loss_pct), take_profit_pct: f.take_profit_pct === null ? null : Number(f.take_profit_pct) },
-      { source: 'agent', reason: `Copying ${short(f.leader)}: they opened a ${p.side} in ${p.coin}`, followId: f.id });
-    await record(f, p, 'open', null, intent.id);
+      { source: 'agent', reason: `Copying ${short(f.leader)}: they opened a ${p.side} in ${p.coin}`, followId: f.id,
+        inTx: fenced(lease, (c, row) => record(f, p, 'open', null, row.id, c)) });
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
     await skip(err.message);
@@ -371,7 +385,7 @@ async function copyOpen(f, p) {
 }
 
 /** The trader closed `p`: close the follower's copy, if copying opened one. */
-async function copyClose(f, p) {
+async function copyClose(f, p, lease = UNFENCED) {
   const { rows: [t] } = await db.query(
     `SELECT t.*, i.status AS open_status, i.filled_usd FROM hl_copy_trades t LEFT JOIN hl_auto_intents i ON i.id = t.open_intent
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
@@ -381,9 +395,9 @@ async function copyClose(f, p) {
   }
   try {
     // closeOf: the close is sized to what this copy filled, not the whole position (hyperliquid/auto.js, copiedSize).
-    const intent = await auto.queue({ id: f.account_id, wallet: f.wallet }, { coin: p.coin, side: 'close' },
-      { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent });
-    await db.query(`UPDATE hl_copy_trades SET status = 'closed', close_intent = $2, reason = 'Closed when the trader closed.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
+    await auto.queue({ id: f.account_id, wallet: f.wallet }, { coin: p.coin, side: 'close' },
+      { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent,
+        inTx: fenced(lease, (c, row) => closedBy(c, t, 'close_intent', row.id, 'Closed when the trader closed.')) });
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
     // The copy stays open with its stop-loss; the user is told to close it.
@@ -395,7 +409,7 @@ async function copyClose(f, p) {
  * Reads one trader and copies what changed since the last read. `via`: what started the read ('stream': the trades
  * feed saw their trade; 'poll'), and `times`: the feed's time of their first trade in each coin since the last read.
  */
-async function watch(leader, { via = 'poll', times = null } = {}) {
+async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENCED) {
   // When this read starts, by the database's clock (a follow's created_at is too): see the baselines below.
   const { rows: [r] } = await db.query(`UPDATE hl_copy_leaders SET checked_at = now() WHERE leader = $1 RETURNING clock_timestamp() AS started`, [leader]);
   const started = r?.started || new Date(0); // no row: nobody follows them yet, so no baseline to drop
@@ -433,7 +447,9 @@ async function watch(leader, { via = 'poll', times = null } = {}) {
       for (const f of follows) {
         // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
         const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
-        for (const p of closed) await into.copyClose(f, p).catch(err => logger.error('copy close failed', { follow: f.id, coin: p.coin, error: err.message }));
+        // A lapsed lease ends the read (readLease): nothing more is copied or saved.
+        const failed = what => err => { if (err instanceof readLease.LeaseLost) throw err; logger.error(`copy ${what} failed`, { follow: f.id, error: err.message }); };
+        for (const p of closed) await into.copyClose(f, p, lease).catch(failed(`close in ${p.coin}`));
         // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
         // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
         const held = new Set(f.baseline || []);
@@ -442,7 +458,7 @@ async function watch(leader, { via = 'poll', times = null } = {}) {
             await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
             continue;
           }
-          await into.copyOpen(f, p).catch(err => logger.error('copy open failed', { follow: f.id, coin: p.coin, error: err.message }));
+          await into.copyOpen(f, p, lease).catch(failed(`open in ${p.coin}`));
         }
       }
       // The copies (and skips) this read made, tied to how their change was seen.
@@ -460,6 +476,7 @@ async function watch(leader, { via = 'poll', times = null } = {}) {
   // Saved after copying: should this stop partway, the next read sees the same change again, and the one open copy
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
   await db.tx(async c => {
+    await lease.fence(c); // a read whose lease lapsed never overwrites the snapshot another read may have saved
     await saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]);
     // A follow's starting positions are in the snapshot now, held or not, where this read, started after the follow,
     // covered them: they're dropped from its baseline, so a later reopen there is copied. Those on a dex this read couldn't
@@ -475,7 +492,7 @@ async function watch(leader, { via = 'poll', times = null } = {}) {
 
 /** watch() under the trader's own lock: false (nothing read) while another read of them is under way. */
 async function watchOne(leader, opts) {
-  return (await readLease.withLease('hl_copy_leaders', leader, () => watch(leader, opts))).taken;
+  return (await readLease.withLease('hl_copy_leaders', leader, lease => watch(leader, opts, lease))).taken;
 }
 
 /**
@@ -572,4 +589,4 @@ async function delays(days = 7) {
   };
 }
 
-module.exports = { MAX_FOLLOWS, CopyRefused, whyOff, status, traderProfile, follow, stop, tick, watch, watchOne, readNow, delays, overview, _positionsOf: positionsOf };
+module.exports = { MAX_FOLLOWS, CopyRefused, whyOff, status, traderProfile, follow, stop, tick, watch, watchOne, readNow, delays, overview, copyOpen, copyClose, _positionsOf: positionsOf };

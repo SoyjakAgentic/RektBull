@@ -675,7 +675,9 @@ async function watch(leader, { via = 'poll' } = {}) {
   const groups = groupTrades(read.trades).filter(g => g.traded_at >= Number(l.since) - LOOKBACK_S).reverse(); // oldest first
   const n = await signals(leader, l, groups, via);
   const newest = Math.max(Number(l.since), ...groups.map(g => g.traded_at));
-  await db.query('UPDATE polymarket_copy_leaders SET since = $2, read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
+  // Never moved back: a read whose lease lapsed (readLease) and finishes late can't undo a later read's progress. Its
+  // signals and orders are unique per trade and per follow, so it can't copy a trade twice either.
+  await db.query('UPDATE polymarket_copy_leaders SET since = GREATEST(since, $2), read_at = now(), error = NULL WHERE leader = $1', [leader, newest]);
   return n;
 }
 
@@ -911,10 +913,12 @@ async function delays(days = 7) {
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
   // A fill the Data API never showed says only that the trader's trade wasn't corroborated; what was done for followers
-  // is their copy orders' own status, counted apart (#203 review).
+  // is their copy orders' own status, counted apart (#203 review): sent only once the order was signed and sent (it has
+  // its hash), not a copy recorded and never sent (#206 review).
   const { rows: [u] } = await db.query(
     `SELECT count(*)::int AS n,
-            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.status NOT IN ('skipped', 'refused', 'failed')))::int AS sent
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.order_hash IS NOT NULL
+                                             AND o.status NOT IN ('skipped', 'refused', 'failed')))::int AS sent
        FROM polymarket_copy_signals s
       WHERE s.via = 'fill' AND s.confirmed_at IS NULL AND s.created_at > now() - make_interval(days => $1) AND s.created_at < now() - interval '10 minutes'`, [days]);
   const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);

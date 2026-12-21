@@ -57,6 +57,30 @@ async function set(key, value, ttlSeconds) {
   }
 }
 
+/**
+ * A count every process shares (a live feed's logs for the day): read from the database itself, never this process's
+ * memory (another process may have counted more since), and a failed read throws rather than reading as none
+ * (#206 review). Without a database (tests, a local run), this process's memory.
+ */
+async function readCount(key, field) {
+  if (!dbEnabled()) return Number(memGet(key)?.[field]) || 0;
+  const { rows } = await db.query('SELECT value FROM cache WHERE key = $1 AND expires_at > now()', [key]);
+  return Number(rows[0]?.value?.[field]) || 0;
+}
+
+/** Raises a shared count to n, never lowers it: a process that counted less can't overwrite one that counted more. */
+async function raiseCount(key, field, n, ttlSeconds) {
+  const now = Math.max(n, Number(memGet(key)?.[field]) || 0);
+  memSet(key, { [field]: now }, ttlSeconds);
+  if (!dbEnabled()) return;
+  await db.query(
+    `INSERT INTO cache (key, value, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))
+     ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
+       value = CASE WHEN COALESCE((cache.value->>$4)::numeric, 0) >= $5 THEN cache.value ELSE EXCLUDED.value END`,
+    [key, JSON.stringify({ [field]: n }), ttlSeconds, field, n],
+  );
+}
+
 /** The cached value for key, or fn()'s result, stored for ttlSeconds. */
 async function cached(key, ttlSeconds, fn) {
   const hit = await get(key);
@@ -70,4 +94,4 @@ async function purgeExpired() {
   if (dbEnabled()) await db.query('DELETE FROM cache WHERE expires_at <= now()');
 }
 
-module.exports = { cached, get, set, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };
+module.exports = { cached, get, set, readCount, raiseCount, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };
