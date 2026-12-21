@@ -413,6 +413,10 @@ Before launch:
       once, so an open or close is alerted a few seconds after GMX executes it (3 to 5 s on a free public node) instead of 0 to
       20 seconds;
       the 15-second read stays as a 60-second backstop. Needs `RPC_WS_ARBITRUM` (the Wallet Tracker's, owner).
+- [x] **Polymarket copies from the onchain fill** (20 December 2026): the `OrderFilled` log itself says the side, the
+      outcome's token and the amounts, so the trade is recorded and copied at once, its market named through Gamma,
+      without waiting the 1 to 3 seconds for the Data API, which then checks each fill (`confirmed_at`; a fill it
+      never shows is named on the Health tab). `POLYMARKET_COPY_FROM_FILLS` = `false` goes back to waiting for it.
 - [x] **Wallet Tracker sooner** (20 December 2026): pushed EVM logs gathered 250 ms instead of 750 on Base, Arbitrum
       and BNB Chain; followed Solana wallets on a second Yellowstone stream of their own at "processed" (about half a
       second before "confirmed"), the shared stream kept as their backup. Within Chainstack's $49 tier (two streams).

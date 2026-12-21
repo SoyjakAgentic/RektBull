@@ -30,6 +30,25 @@ const settings = require('../src/admin/settings');
 const ASSET = '94559586571241563470235664821564670251180951772614764383113614156422396181162';
 const LEADER = '0x' + '1e'.repeat(20);
 
+test('fills as trades: a transaction\'s fills in one outcome and side added up, each log once, prices between 0 and 1', () => {
+  const tx = `0x${'ab'.repeat(32)}`;
+  const g = copy.groupFills([
+    { key: 'a', tx: tx.toUpperCase().replace('0X', '0x'), side: 0, token: '7', making: '30000000', taking: '60000000', at: 100 },
+    { key: 'b', tx, side: 0, token: '7', making: '20000000', taking: '25000000', at: 101 },
+    { key: 'b', tx, side: 0, token: '7', making: '20000000', taking: '25000000', at: 101 }, // the same log again
+    { key: 'c', tx, side: 1, token: '7', making: '10000000', taking: '7000000', at: 101 }, // a sale: shares for pUSD
+    { key: 'd', tx, side: 2, token: '7', making: '1', taking: '1', at: 101 }, // no such side
+    { key: 'e', tx, side: 0, token: '0x7', making: '1', taking: '2', at: 101 }, // not a token id
+    { key: 'f', tx, side: 0, token: '8', making: '5000000', taking: '4000000', at: 101 }, // $1.25 a share: no such price
+    { key: 'g', tx: '0x12', side: 0, token: '7', making: '1', taking: '2', at: 101 }, // not a transaction
+    null,
+  ]);
+  assert.deepEqual(g.map(x => [x.side, x.token_id, x.tx_hash, Math.round(x.shares * 1e6) / 1e6, Math.round(x.usd * 1e6) / 1e6, Math.round(x.price * 1e6) / 1e6, x.traded_at]), [
+    ['BUY', '7', tx, 85, 50, 0.588235, 101],
+    ['SELL', '7', tx, 10, 7, 0.7, 101],
+  ]);
+});
+
 test('a trader is followed by their wallet, or a polymarket.com profile link with it; a username alone is refused', () => {
   assert.equal(copy.leaderFrom(LEADER.toUpperCase().replace('0X', '0x')), LEADER);
   assert.equal(copy.leaderFrom(`https://polymarket.com/profile/${LEADER}`), LEADER);
@@ -659,5 +678,77 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.ok(d.seen.every(x => x.signals > 0 && x.p50_s >= 0));
     assert.equal(typeof d.placed.orders, 'number');
     assert.match(d.source, /polymarket_copy_signals/);
+  });
+
+  await t.test('copied from the fill: recorded and copied at once, its market named by its token, then checked by the Data API', async () => {
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = true WHERE id = $1`, [follow.id]);
+    const realTrades = pm.trades; const realByToken = pm.marketByToken;
+    const named = [];
+    pm.marketByToken = async id => { named.push(id); return id === ASSET ? { slug: 'alpha', question: 'Will alpha happen?', conditionId: '0xcond', outcomes: '["Yes","No"]', clobTokenIds: JSON.stringify([ASSET, '2']), events: [{ slug: 'alpha-event' }] } : null; };
+    let reads = 0; let shown = [];
+    pm.trades = async () => { reads++; return { trades: [...(reads >= 2 ? shown : []), ...leaderTrades], complete: true }; };
+    t.after(() => { pm.trades = realTrades; pm.marketByToken = realByToken; });
+    const tx = `0x${'f1'.repeat(32)}`;
+    // Two of the trader's fills in one transaction (their order crossed two resting ones), the same log pushed twice.
+    const fills = [
+      { key: `${tx}:1`, tx, side: 0, token: ASSET, making: '60000000', taking: '120000000', at: now() },
+      { key: `${tx}:2`, tx, side: 0, token: ASSET, making: '40000000', taking: '80000000', at: now() },
+      { key: `${tx}:2`, tx, side: 0, token: ASSET, making: '40000000', taking: '80000000', at: now() },
+    ];
+    shown = [{ ...trade('BUY', 200, 0.5, 4), transaction_hash: tx }];
+    const ordersBefore = (await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n;
+    const t0 = Date.now();
+    assert.equal(await copy.readNow(LEADER, [tx], { fills }), 1);
+    const { rows: [sig] } = await db.query('SELECT * FROM polymarket_copy_signals WHERE tx_hash = $1', [tx]);
+    assert.equal(sig.via, 'fill');
+    assert.equal(Number(sig.shares), 200); assert.equal(Number(sig.usd), 100); assert.equal(Number(sig.price), 0.5);
+    assert.equal(sig.slug, 'alpha'); assert.equal(sig.event_slug, 'alpha-event'); assert.equal(sig.outcome, 'Yes'); assert.equal(sig.title, 'Will alpha happen?'); assert.equal(sig.condition_id, '0xcond');
+    assert.deepEqual(named, [ASSET]);
+    // Copied from the fill (an alert, and the automatic copy's row), before the Data API had shown it.
+    const { rows: alerts } = await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'polymarket_copy' AND dedupe_key = $1`, [`pmcopy:${sig.id}`]);
+    assert.equal(alerts.length, 1);
+    const { rows: copied } = await db.query('SELECT * FROM polymarket_copy_orders WHERE signal_id = $1', [sig.id]);
+    assert.equal(copied.length, 1, 'the automatic copy was handled from the fill');
+    assert.ok((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n === ordersBefore + 1);
+    // Then the Data API: read until it showed the trade (the fill's check), which kept its block time; not counted again.
+    assert.equal(reads, 2);
+    assert.ok(Date.now() - t0 >= 1900, 'its first read a second after the fill, then each second');
+    assert.ok(sig.confirmed_at, 'confirmed by the Data API');
+    assert.ok(Number(sig.traded_at) <= now() - 3, 'the Data API\'s block time, earlier than when the log arrived');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0].n, 1);
+
+    // The Data API shows the same transaction as another outcome as well: recorded, not alerted or copied again.
+    const alertsBefore = (await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'polymarket_copy'`)).rows[0].n;
+    leaderTrades = [{ ...trade('BUY', 50, 0.3), transaction_hash: tx, token_id: '2', outcome: 'No' }, ...leaderTrades];
+    assert.equal(await copy.watch(LEADER), 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0].n, 2);
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'polymarket_copy'`)).rows[0].n, alertsBefore);
+    leaderTrades = leaderTrades.slice(1);
+
+    // A fill whose market Gamma can't name: left to the Data API, recorded once it shows it.
+    const tx2 = `0x${'f2'.repeat(32)}`;
+    reads = 0; shown = [{ ...trade('BUY', 10, 0.4), transaction_hash: tx2 }];
+    await copy.readNow(LEADER, [tx2], { fills: [{ key: `${tx2}:1`, tx: tx2, side: 0, token: '2', making: '4000000', taking: '10000000', at: now() }] });
+    assert.equal((await db.query('SELECT via FROM polymarket_copy_signals WHERE tx_hash = $1', [tx2])).rows[0].via, 'stream');
+
+    // Switched off (POLYMARKET_COPY_FROM_FILLS=false): only what the Data API shows.
+    const env = require('../src/config/env');
+    env.polymarketCopyFromFills = false;
+    try {
+      const tx3 = `0x${'f3'.repeat(32)}`;
+      reads = 0; shown = [{ ...trade('SELL', 5, 0.6), transaction_hash: tx3 }];
+      named.length = 0;
+      await copy.readNow(LEADER, [tx3], { fills: [{ key: `${tx3}:1`, tx: tx3, side: 1, token: ASSET, making: '5000000', taking: '3000000', at: now() }] });
+      assert.equal((await db.query('SELECT via FROM polymarket_copy_signals WHERE tx_hash = $1', [tx3])).rows[0].via, 'stream');
+      assert.deepEqual(named, [], 'Gamma not asked');
+    } finally { env.polymarketCopyFromFills = true; }
+
+    // The delays count a fill once it's confirmed; one the Data API never showed, 10 minutes on, is named.
+    await db.query(
+      `INSERT INTO polymarket_copy_signals (leader, side, token_id, price, shares, usd, traded_at, tx_hash, via, created_at)
+       VALUES ($1, 'BUY', $2, 0.5, 10, 5, $3, $4, 'fill', now() - interval '11 minutes')`, [LEADER, ASSET, now() - 660, `0x${'f4'.repeat(32)}`]);
+    const d = await copy.delays();
+    assert.ok(d.seen.find(x => x.via === 'fill')?.signals === 1, 'the confirmed fill only');
+    assert.equal(d.unconfirmed, 1);
   });
 });
