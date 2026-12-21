@@ -309,10 +309,10 @@ async function buyInto(b, m, cfg, exec) {
     `INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, symbol, address, token_program, decimals, pool, venue, copy_wallet, dex_venue, dex_template) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (owner, mint) DO UPDATE SET pool = EXCLUDED.pool, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, budget_id = EXCLUDED.budget_id,
        dex_venue = EXCLUDED.dex_venue, dex_template = EXCLUDED.dex_template,
-       -- A coin bought again after its last position closed: a fresh position (the program's account was closed too).
-       state = 'open', opened_at = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.opened_at ELSE now() END,
-       cost = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.cost ELSE 0 END,
-       amount = CASE WHEN sol_budget_positions.state = 'open' THEN sol_budget_positions.amount ELSE 0 END,
+       -- Only ever a fresh position: a buy is made only while the program has no account for it (above), so even a row
+       -- still open here (its withdrawal not read back yet) is a new lifetime, and a sale decided for the old one never
+       -- matches it (solanaTracker's pending sales; #206 review). Its cost and amount are read back from the chain.
+       state = 'open', opened_at = now(), cost = 0, amount = 0,
        exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
     [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
       m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);

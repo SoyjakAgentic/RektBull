@@ -296,7 +296,9 @@ at once.
   minutes (its block dropped: nothing sells with it, logged). Its exits are
   the copies that were open when the sale was seen: a copy opened while it
   waited isn't sold for it, nor a copy budget's position closed and reopened
-  under the same row meanwhile (each is kept with its `opened_at`). The sale is
+  under the same row meanwhile (each is kept with its `opened_at`, which every
+  buy sets afresh: a buy is made only while the program has no account for the
+  position, even if its row still reads open). The sale is
   recorded with its pending row in one transaction, and marked fired in the
   same transaction as both exits' requests, so a failure leaves it pending for
   the next sweep, never fired with an exit missing. The health view counts a wallet
