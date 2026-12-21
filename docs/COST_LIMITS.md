@@ -52,6 +52,15 @@ a settings change, not a rebuild, unless noted.
 
 Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how-a-trade-is-seen).
 
+## Coin checks ahead of time (`checks/ahead.js`, docs/SNIPER.md "Checked ahead of time")
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| `COIN_CHECKS_AHEAD_PER_HOUR`: coins checked ahead an hour, in each of the trade service and the checks service | 120 | Past it, coins are checked only when a copy needs them: that copy waits 0.5–2 seconds for its checks | Raise the setting. Each run reads DexScreener's market (when its 2-minute copy has expired) and, on Solana, the mint. A new coin also gets a token scan (kept 6 hours) and, while it's young, a bundle check (kept 30 minutes, the heaviest on Solana RPC) |
+| `COIN_CHECKS_AHEAD_WINDOW_MIN`: how long after a followed wallet's buy its coin is kept checked | 30 minutes | A coin a second wallet buys later than that is checked when it's copied | Raise the setting |
+| `COIN_CHECKS_AHEAD_REFRESH_S`: how often such a coin is checked again | 100 seconds | Raised over 120, the market's 2-minute copy can expire before a copy needs it | Lower the setting (at least 30) |
+| Chains checked | Only those with an open automatic copy budget | None: nothing is checked where nothing can be copied | |
+
 ## Not built yet, to keep scope and cost down
 
 - **Wallet rankings on Base.** Virtuals' curve trades are emitted by a

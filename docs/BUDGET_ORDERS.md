@@ -577,6 +577,9 @@ quote asset and dollars). There is no owner, admin or upgrade path.
   `minLiquidity` means less there than in a v2 pool (OP-5).
 - A signature made ahead of time works later only if the budget (or position) hasn't traded since: its sequence number
   is the state it was signed for. The checks service signs only for a trade it is asked for now (OP-3).
+  Coins may be *checked* ahead of time (docs/SNIPER.md, "Checked ahead of time"): the trade service can tell the checks
+  service which coins copies are likely to buy, so its sources are read early. It never signs ahead, and it runs the
+  coin's checks again, on its own reads, for every trade it signs.
 - Cancelling a budget doesn't end its positions: they stay sellable (at the floor at worst) until 30 days after the
   budget's end. After a breach the user should end positions or withdraw (`endPosition`, `withdraw`) too (OP-7).
 - Tokens sent to the contract itself stay there: nothing sweeps them (OP-8). Native coin forced in (SELFDESTRUCT) is

@@ -22,13 +22,13 @@ async function idToken(audience) {
 
 class ChecksUnavailable extends Error {}
 
-async function call(path, body, local) {
+async function call(path, body, local, { timeout = 30_000 } = {}) {
   if (!env.checksServiceUrl) {
     if (env.serviceRole !== 'all') throw new ChecksUnavailable('the checks service isn\'t set up (CHECKS_SERVICE_URL)');
     return local(body).catch(err => { if (err.status === 422) err.refused = true; throw err; });
   }
   try {
-    const r = await axios.post(`${env.checksServiceUrl}${path}`, body, { headers: { authorization: `Bearer ${await idToken(env.checksServiceUrl)}` }, timeout: 30_000 });
+    const r = await axios.post(`${env.checksServiceUrl}${path}`, body, { headers: { authorization: `Bearer ${await idToken(env.checksServiceUrl)}` }, timeout });
     return r.data;
   } catch (err) {
     const msg = err.response?.data?.error;
@@ -41,4 +41,8 @@ async function call(path, body, local) {
 const solana = req => call('/internal/checks/solana', req, b => require('./service').checkSolana(b));
 const evm = req => call('/internal/checks/evm', req, b => require('./service').checkEvm(b));
 
-module.exports = { solana, evm, ChecksUnavailable, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+// Coins to check ahead of time (checks/ahead.js). In one process running every role there's nothing to tell: the
+// trade service's own checks warmed the same caches.
+const ahead = body => call('/internal/checks/ahead', body, async () => ({ queued: 0 }), { timeout: 5000 });
+
+module.exports = { solana, evm, ahead, ChecksUnavailable, _reset: () => { token = { value: null, until: 0, audience: null }; } };

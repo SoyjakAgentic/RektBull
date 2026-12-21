@@ -127,6 +127,12 @@ const env = {
   sniperEnabled: process.env.SNIPER_ENABLED === 'true',
   sniperCheckAtPct: Number(process.env.SNIPER_CHECK_AT_PCT || 85), // a curve this far sold is checked before it graduates
   sniperMaxChecksPerHour: int(process.env.SNIPER_MAX_CHECKS_PER_HOUR, 60), // free data plans: the checks' own limit
+  // Coin checks ahead of time (src/checks/ahead.js, docs/SNIPER.md "Checked ahead of time"): the coins followed wallets
+  // bought in the last COIN_CHECKS_AHEAD_WINDOW_MIN minutes, checked every COIN_CHECKS_AHEAD_REFRESH_S, at most
+  // COIN_CHECKS_AHEAD_PER_HOUR times an hour in each service (the trade service and the checks service). 0: off.
+  coinChecksAheadPerHour: Math.max(0, int(process.env.COIN_CHECKS_AHEAD_PER_HOUR, 120)),
+  coinChecksAheadWindowMin: Math.max(1, int(process.env.COIN_CHECKS_AHEAD_WINDOW_MIN, 30)),
+  coinChecksAheadRefreshS: Math.max(30, int(process.env.COIN_CHECKS_AHEAD_REFRESH_S, 100)),
   sniperFreshMinutes: int(process.env.SNIPER_FRESH_MINUTES, 180), // a check older than this at migration doesn't count
   sniperMinPoolSol: Number(process.env.SNIPER_MIN_POOL_SOL || 20), // the pool's SOL at migration, at least
   sniperInsiderDropPct: Number(process.env.SNIPER_INSIDER_DROP_PCT || 10), // a launch-bundle group holding this much less: skipped
