@@ -51,10 +51,10 @@ const USAGE_TTL_S = 2 * 86400;
 // The shared count is kept ahead of what's counted (#206 review): a block of logs (1% of the day's limit, at least 50) is
 // added to it before they're counted, so a leader that stops without saving leaves a count that already holds all it
 // used, and at most a block more: however often the lead changes, the day's allowance is never exceeded. With no block
-// left the feed closes until one is added. In a day's last minutes, the next day's first block is added too.
+// left the feed closes until one is added. The next day's first block is added too, from the start of each day
+// (#206 review), so a process held up across midnight finds the new day's block already counted.
 const RESERVE = () => Math.max(50, Math.floor(env.gmxCopyStreamDailyLogs / 100));
 const left = () => st.day.reserved - st.day.logs;
-const NEXT_DAY_MS = 10 * 60_000;
 // In a day's last minute the feed is open only with the next day's first block added, so no log after midnight is ever
 // counted with no block for it (#206 review).
 const LAST_MINUTE_MS = 60_000;
@@ -276,7 +276,7 @@ function stateNow() {
 const publish = async () => {
   await cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   // A block added while the feed is open; closed, only what was counted past the last one.
-  if (st.restored && (st.conn ? left() < RESERVE() / 2 || (Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) : left() < 0)) {
+  if (st.restored && (st.conn ? left() < RESERVE() / 2 || !st.next : left() < 0)) {
     await reserve(st.conn ? RESERVE() : 0);
   }
 };
@@ -296,12 +296,12 @@ function reserve(ahead = RESERVE()) {
       await cache.raiseCount(usageKey(date), 'logs', to, USAGE_TTL_S);
       if (st.day.date === date) st.day.reserved = Math.max(st.day.reserved, to);
     }
-    if (ahead && Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) {
-      const next = new Date(Date.now() + NEXT_DAY_MS).toISOString().slice(0, 10);
-      if (next !== date) {
-        await cache.raiseCount(usageKey(next), 'logs', RESERVE(), USAGE_TTL_S);
-        st.next = { date: next, reserved: RESERVE() };
-      }
+    // The next day's first block, as soon as this day's is added (#206 review): not left to the day's last minutes, so
+    // a process held up across midnight finds the new day's block already counted.
+    if (ahead && !st.next) {
+      const next = new Date(Date.parse(date) + 86_400_000).toISOString().slice(0, 10);
+      await cache.raiseCount(usageKey(next), 'logs', RESERVE(), USAGE_TTL_S);
+      st.next = { date: next, reserved: RESERVE() };
     }
   })().catch(err => { st.status.last_error = `the day's log count couldn't be saved: ${err.message}`; })
     .finally(() => { st.reserving = null; });

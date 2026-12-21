@@ -177,8 +177,9 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
   so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
-  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too, and in its
-  last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
+  lock's connection before the lock. The next day's first block is added too, as soon as the day's own is (from the
+  start of each day, not left to its last minutes: a process held up across midnight finds the new day's block already
+  counted), and in the day's last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
   minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
   again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
   shared count at once).
