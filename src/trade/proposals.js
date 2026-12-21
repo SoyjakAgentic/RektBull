@@ -279,22 +279,41 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
   if (row.chain !== 'solana' || !row.calls?.private) throw Object.assign(new Error('only a Solana trade with your tip is sent by RektBull; your wallet sends the others'), { status: 409 });
   const signature = solana.checkSigned(row.calls.transaction, signed, row.wallet);
   const rpc = require('../providers/rpc');
+  const privateSend = require('./privateSend');
   const usual = () => rpc.solanaRpc('sendTransaction', [signed, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+  const sentAlready = row.status === 'submitted' && row.tx_hash === signature;
   if (publicToo) {
-    if (row.status !== 'submitted' || row.tx_hash !== signature) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
-    if (row.sent_via !== 'public') {
-      await usual();
-      await db.query(`UPDATE trade_proposals SET sent_via = sent_via || '+public' WHERE id = $1 AND sent_via NOT LIKE '%public'`, [id]);
-    }
+    if (!sentAlready) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
+    if (/(^|\+)public$/.test(row.sent_via || '')) return { signature, via: 'public' };
+    // Only once the routes you tipped have had their grace period, and only if it hasn't landed (#207 review).
+    const wait = new Date(row.sent_at || row.submitted_at).getTime() + privateSend.graceMs() - Date.now();
+    if (wait > 0) throw Object.assign(new Error(`it goes the usual way only once the routes you tipped have had ${privateSend.graceMs()} ms: ${Math.ceil(wait)} ms to go`), { status: 425 });
+    const seen = await rpc.solanaRpc('getSignatureStatuses', [[signature], { searchTransactionHistory: false }]);
+    if (seen?.value?.[0]) return { signature, via: 'landed' };
+    await usual();
+    await db.query(`UPDATE trade_proposals SET sent_via = COALESCE(sent_via, '') || '+public' WHERE id = $1 AND COALESCE(sent_via, '') !~ '(^|\\+)public$'`, [id]);
     return { signature, via: 'public' };
   }
-  if (row.status !== 'approved') throw Object.assign(new Error(`this trade is ${row.status}`), { status: 409 });
-  const { accepted } = await require('./privateSend').sendSolana(signed, row.calls.private.tips);
-  if (!accepted.length) await usual(); // a refusal from the node is thrown: the trade stays approved, and isn't marked sent
-  const via = accepted.length ? accepted.join('+') : 'public';
-  await submitted(account, id, signature, clickToPromptMs);
-  await db.query('UPDATE trade_proposals SET sent_via = $2, sent_at = now() WHERE id = $1', [id, via]);
-  return { signature, via, grace_ms: accepted.length ? require('./privateSend').graceMs() : null };
+  if (!sentAlready) {
+    if (row.status !== 'approved') throw Object.assign(new Error(`this trade is ${row.status}`), { status: 409 });
+    // Marked sent before it goes anywhere: from here it can't be cancelled, and the confirmation worker follows it (it
+    // fails it if it isn't seen onchain within 30 minutes). A send that's repeated (its answer was lost) sends the same
+    // transaction again, which lands once (#207 review).
+    await submitted(account, id, signature, clickToPromptMs);
+  }
+  // Sent again after a route already took it: not the usual way now (that waits for the grace period).
+  const took = sentAlready && row.sent_via && !/(^|\+)public$/.test(row.sent_via) ? row.sent_via : null;
+  let accepted;
+  try {
+    ({ accepted } = await privateSend.sendSolana(signed, row.calls.private.tips));
+    if (!accepted.length && !took) await usual();
+  } catch (err) {
+    throw Object.assign(new Error(`Your signed trade couldn't be sent just now (${err.message}). It's kept as sent: sending it again sends the same transaction, and if it isn't seen onchain within 30 minutes it's marked failed.`), { status: 503 });
+  }
+  const via = accepted.length ? accepted.join('+') : took || 'public';
+  const { rows: [after] } = await db.query('UPDATE trade_proposals SET sent_via = COALESCE(sent_via, $2), sent_at = COALESCE(sent_at, now()) WHERE id = $1 RETURNING sent_at', [id, via]);
+  const graceLeft = Math.max(1, new Date(after.sent_at).getTime() + privateSend.graceMs() - Date.now());
+  return { signature, via, grace_ms: via === 'public' ? null : graceLeft };
 }
 
 async function cancel(account, id) {

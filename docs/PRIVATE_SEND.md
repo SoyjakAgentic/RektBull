@@ -298,23 +298,34 @@ and through which route; RektBull never tips for them and never takes any of it.
   least 1, as Sender requires.
 - **Only with a wallet that signs without sending** (Wallet Standard `solana:signTransaction`: Phantom, Solflare).
   The page then asks the wallet only to sign, after the signing guard checks the transaction (`public/guard.js`: a SOL
-  transfer only to those tip accounts, at most 0.01 SOL each, at most two). It posts the signed transaction to
+  transfer only to those tip accounts, at most 0.01 SOL each, one per route, and only for the Trade desk's trade with
+  your tip (`RB.solSign(…, { tips: true })`): on any other page a tip account is just another wallet, refused). It posts the signed transaction to
   `POST /v1/trading/proposals/:id/send`. A wallet that can only sign and send gets no tip, and the preview says so.
 - **RektBull sends only what it prepared.** `/send` takes the signed transaction only for the account's own approved
   trade with a tip, only if its message is byte for byte the one RektBull checked and simulated
   (`solana.checkSigned`), signed by the trade's wallet (Ed25519, checked). A wallet that changed it (some add their own
   fees) gets a refusal, and nothing is sent. Then it goes to each route the trade tips (`privateSend.sendSolana`:
-  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if none takes it. The trade is
-  marked sent (`sent_via`: `jito`, `sender`, `jito+sender` or `public`; `sent_at`).
+  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if none takes it.
+- **Marked sent before it goes anywhere.** The trade is marked sent (`submitted`, with its signature) before RektBull
+  sends it, so it can't be cancelled while it goes, and the confirmation worker follows it whatever happens next (it's
+  marked failed if it isn't seen onchain within 30 minutes). Then `sent_via` (`jito`, `sender`, `jito+sender` or
+  `public`) and `sent_at`. If the sending fails (no route and no node takes it), the answer says so and the trade stays
+  sent: the page sends it again (up to 3 tries, then the error), and a repeated send goes to the routes again, the same
+  transaction, which lands once. A repeat after a route took it never goes the usual way before the grace period, and
+  its answer gives what's left of it.
 - **The usual way too, after the grace period.** If it hasn't landed after `PRIVATE_SEND_GRACE_MS`, the page sends the
   same signed transaction once more with `public: true`, and RektBull sends it the usual way (`sent_via` gains
-  `+public`). It's the same signature, so it lands once at most. (The page holds the signed transaction, so a restart
-  of the server loses nothing.)
+  `+public`). The server checks both itself: before the grace period from `sent_at` it refuses (425), and if the
+  signature is already onchain (`getSignatureStatuses`) it doesn't send it (`via: 'landed'`). The page tries again
+  after a failure (up to 6 times, waiting 2 to 16 seconds) while the trade is still sent and not settled. It's the same
+  signature, so it lands once at most. (The page holds the signed transaction, so a restart of the server loses
+  nothing.)
 - **Jito's rate limit is shared.** These sends use the same regions, one request a second each, as the executor's
   fills: a user's send waits at most `JITO_WAIT_MS` for a free region and otherwise goes through Sender or the usual
   way at once.
 - **Too big with the tip:** with exits in the same transaction (Solana's 1,232 bytes), the tip is left out first,
-  saying so, and the exits kept.
+  saying so, and the exits kept, whether it's too big as first built or once its compute unit price is set (which can
+  add the price instruction).
 
 ## Settings
 
@@ -354,10 +365,14 @@ None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defa
   chosen, in the transaction's own keys, with a compute unit price for Sender, shown in SOL and dollars; none for a
   wallet that can only sign and send, none when unset, a route that's off left out saying so, the tip counted in what
   the wallet needs, a sale's tip; a signed transaction sent only if it's exactly the one prepared, signed by the
-  wallet; through the API: the setting's bounds, the trade sent to Jito and marked sent, sent once only, the usual way
-  after the grace period, the usual way at once when Jito refuses, a trade with no tip refused.
-- **`test/signingGuard.test.js`**: a tip to a pinned tip account within the cap is let through; over the cap, a third
-  tip, or SOL to any other account is refused.
+  wallet; through the API: the setting's bounds, the trade marked sent before it goes to Jito and no longer
+  cancellable, a repeated send to the same route with the record unchanged (and, within Jito's spacing, not the usual
+  way before the grace period), the usual way refused before the grace period and skipped once it has landed, then
+  sent once, the usual way at once when Jito refuses, a send no route or node takes kept as sent and sent again, a
+  trade with no tip refused.
+- **`test/signingGuard.test.js`**: on the Trade desk's tipped trade, a tip to a pinned tip account within the cap is let
+  through, one per route; over the cap, two to the same route, or SOL to any other account is refused, and so is a
+  tip on any other page's signature.
 - **`test/browser/solanaTip.js`** (in Chromium): the tip set in the Trade desk's settings, shown in the preview,
   signed (only signed) by a stand-in wallet with a real test key, checked by the server, sent to Jito, then the usual
   way after the grace period, recorded as `jito+public`.

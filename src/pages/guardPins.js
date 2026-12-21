@@ -177,8 +177,8 @@ function build(e = env) {
     checker: e.solanaBudgetsChecker || null,
     payees: [...new Set([e.swapFeeWalletSolana, e.topupTreasurySolana, e.solanaOrdersFeeWallet].filter(Boolean))],
     // The user's own tip on a trade they sign (trade/privateSend.js userTips): only to Jito's and Helius Sender's fixed
-    // tip accounts, each at most the cap, at most one per route.
-    tips: { accounts: [...privateSend.JITO_TIP_ACCOUNTS, ...privateSend.SENDER_TIP_ACCOUNTS], maxLamports: privateSend.USER_TIP_MAX_LAMPORTS, most: 2 },
+    // tip accounts, each at most the cap, at most one per route, and only on a trade the Trade desk signs with your tip.
+    tips: { routes: { jito: privateSend.JITO_TIP_ACCOUNTS, sender: privateSend.SENDER_TIP_ACCOUNTS }, maxLamports: privateSend.USER_TIP_MAX_LAMPORTS },
   };
 
   return {

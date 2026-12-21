@@ -115,11 +115,11 @@
    * Signs a Solana transaction without sending it, after the guard checks it, and returns it signed (base64): the
    * server checks it's the one it prepared, then sends it through the routes it tips (/v1/trading/proposals/:id/send).
    */
-  async function solSign(base64, { sol = state.sol } = {}) {
+  async function solSign(base64, { sol = state.sol, tips = false } = {}) {
     const sign = sol?.wallet?.features?.['solana:signTransaction'];
     if (!sign) throw new Error('This wallet can\'t sign a Solana transaction without sending it.');
     const transaction = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
-    await guard().solana(transaction, { address: sol.address });
+    await guard().solana(transaction, { address: sol.address, tips }); // `tips`: the Trade desk's trade with your tip
     const [out] = await sign.signTransaction({ account: sol.account, chain: SOL_CHAIN, transaction });
     let bin = '';
     for (const b of out.signedTransaction) bin += String.fromCharCode(b);

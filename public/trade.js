@@ -3,6 +3,7 @@
   'use strict';
   const { ethers } = window;
   const $ = id => document.getElementById(id);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const DEFAULT_LIMITS = { trade: 500, day: 10000 };
   const ROUTER_ABI = [
     'function setLimits(uint128 perTradeUsd, uint128 perPeriodUsd, uint32 periodSeconds, uint64 validUntil)',
@@ -473,16 +474,32 @@
       say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
       await RB.solSend(calls.setup.transaction);
     }
-    const signed = await RB.solSign(calls.transaction);
+    const signed = await RB.solSign(calls.transaction, { tips: true });
     say('trade-msg', 'Signed. Sending it with your tip…');
-    const r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, click_to_prompt_ms: toPrompt });
-    if (r.grace_ms) {
-      setTimeout(async () => {
-        const p = await api('GET', `/v1/trading/proposals/${t.id}`).catch(() => null);
-        if (p?.status === 'submitted') await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, public: true }).catch(() => {});
-      }, r.grace_ms);
+    // Sending again is safe (the same transaction, which lands once): tried again when the answer was lost or the server
+    // couldn't send it just then (#207 review).
+    let r;
+    for (let i = 0; ; i++) {
+      try { r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, click_to_prompt_ms: toPrompt }); break; } catch (err) {
+        if (i >= 2 || (err.status && err.status < 500)) throw err;
+        await sleep(1000 * 2 ** i);
+      }
     }
+    if (r.grace_ms) setTimeout(() => sendUsualWay(t.id, signed), r.grace_ms);
     return r.signature;
+  }
+  /** After the grace period, the same signed transaction the usual way too, while it's still sent and not landed. */
+  async function sendUsualWay(id, signed) {
+    for (let i = 0; i < 6; i++) {
+      const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
+      if (p && p.status !== 'submitted') return;
+      if (p) {
+        try { return await api('POST', `/v1/trading/proposals/${id}/send`, { transaction: signed, public: true }); } catch (err) {
+          if (err.status && err.status < 500 && err.status !== 425) return; // refused for good (not merely too early)
+        }
+      }
+      await sleep(Math.min(16000, 2000 * 2 ** i));
+    }
   }
 
   async function waitFor(hash) {

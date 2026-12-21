@@ -657,8 +657,9 @@
       const tokenDest = new Set();
       for (const prog of [TOKEN, TOKEN22]) for (const mint of mints) for (const ow of owners) { const a = ataOf(ow, prog, mint); if (a) tokenDest.add(a); }
       const solDest = new Set([user, ...S.payees, ataOf(user, TOKEN, WSOL)]);
-      const tipTo = new Set((S.tips && S.tips.accounts) || []);
-      let tipsSeen = 0;
+      // Your tip's accounts, by route: only on the Trade desk's trade with your tip (c.tips), never another page's.
+      const tipRoute = new Map(c.tips && S.tips ? Object.entries(S.tips.routes || {}).flatMap(([route, accts]) => accts.map(a => [a, route])) : []);
+      const tipped = new Set();
       const D = S.orderProgram ? {
         allowed: new Set(['place_order', 'cancel_order', 'place_budget', 'cancel_budget', 'withdraw_position', 'close_volume_account'].map(disc)),
         placeOrder: disc('place_order'), placeBudget: disc('place_budget'),
@@ -672,11 +673,13 @@
         const d = ix.data;
         if (program === SYSTEM) {
           const kind = d.length >= 4 ? d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24) : -1;
-          if (kind === 2 && tipTo.has(acc(1))) {
-            // Your tip to Jito or Helius Sender: their own fixed tip accounts, never more than the cap, at most two.
+          if (kind === 2 && tipRoute.has(acc(1))) {
+            // Your tip to Jito or Helius Sender: their own fixed tip accounts, never more than the cap, one per route.
             const lamports = d.length >= 12 ? d.slice(4, 12).reduce((t, b, i) => t + BigInt(b) * (1n << BigInt(8 * i)), 0n) : -1n;
             if (lamports < 0n || lamports > BigInt(S.tips.maxLamports)) no(`it tips ${short(acc(1))} more than the ${Number(S.tips.maxLamports) / 1e9} SOL a tip can be`);
-            if (++tipsSeen > S.tips.most) no('it tips more often than one tip per route');
+            const route = tipRoute.get(acc(1));
+            if (tipped.has(route)) no('it tips the same route twice: one tip per route');
+            tipped.add(route);
             continue;
           }
           if (kind === 2) { const to = acc(1); if (!to || !solDest.has(to)) no(`it sends your SOL to ${short(to || 'an account in a lookup table')}, which is neither your wallet nor one of RektBull's fee wallets`); continue; }

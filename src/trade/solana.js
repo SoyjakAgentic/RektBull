@@ -297,7 +297,15 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
   // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
   const least = tips.some(t => t.route === 'sender') ? 1 : 0;
   const microLamports = Math.max(least, chosen === null ? jupiterPrice(b) : chosen);
-  const tx = compose({ wallet, b, fee, units, microLamports, tables, ...withTips });
+  let tx;
+  try {
+    tx = compose({ wallet, b, fee, units, microLamports, tables, ...withTips });
+  } catch (err) {
+    // The price instruction Sender needs (or a larger price) can tip it over the size: without the tips, as above
+    // (#207 review).
+    if (!(err.tooBig && tips.length)) throw err;
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+  }
   const priorityLamports = BigInt(Math.ceil(units * microLamports / 1e6));
   return { ...tx, sim, units, microLamports, tips, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
 }
