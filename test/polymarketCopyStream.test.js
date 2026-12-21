@@ -324,10 +324,13 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   await stream.plan();
   assert.equal(stream._state().day.logs, ahead, 'the next leader counts the unused block as used');
   assert.equal(stream._state().day.reserved, ahead + block);
-  // In a day's last minutes the next day's first block is added too: the new day's from its first log.
+  // The next day's first block is added too, from the start of each day, not only in its last minutes (#206 review):
+  // the new day's from its first log, even for a process held up across midnight.
   const tomorrow = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
   const realNow = Date.now;
-  Date.now = () => Date.parse(`${day}T23:55:00Z`);
+  stream._state().next = null;
+  await cache.set(`pm:copy:stream:logs:${tomorrow}`, { logs: 0 }, 60);
+  Date.now = () => Date.parse(`${day}T00:00:30Z`);
   try { await stream.plan(); } finally { Date.now = realNow; }
   assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });
   assert.equal(await cache.readCount(`pm:copy:stream:logs:${tomorrow}`, 'logs'), block);
@@ -371,6 +374,7 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
     await stream.plan();
     assert.ok(stream._state().conn, 'open on the new day\'s own block');
     stream._state().next = null;
+    await cache.set(`pm:copy:stream:logs:${later(3)}`, { logs: 0 }, 60); // and none in the shared count either
     Date.now = () => Date.parse(`${later(3)}T00:00:10Z`);
     stream._onLog({});
     assert.equal(stream._state().conn, null, 'closed on the new day\'s first log, with no block for it');
