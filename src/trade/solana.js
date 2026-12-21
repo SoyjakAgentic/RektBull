@@ -50,7 +50,7 @@ const k = require('@solana/kit');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const { cached } = require('../lib/cache');
-const { isSolanaAddress, decode: b58decode } = require('../lib/base58');
+const { isSolanaAddress, decode: b58decode, encode: b58encode } = require('../lib/base58');
 const rpc = require('../providers/rpc');
 const jupiter = require('../providers/jupiter');
 const prices = require('../providers/prices');
@@ -275,17 +275,55 @@ async function simulate(transaction, addresses) {
 /** A token account's amount from its raw data (base64), 0 when it doesn't exist. */
 const tokenAmount = acct => (acct?.data?.[0] ? Buffer.from(acct.data[0], 'base64').readBigUInt64LE(64) : 0n);
 
-/** Builds, simulates and sizes the transaction. Returns the composed transaction and what the simulation saw. */
-async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [] }) {
+/**
+ * Builds, simulates and sizes the transaction. Returns the composed transaction and what the simulation saw.
+ * `tips`: the user's own tips (privateSend.userTips), each a SOL transfer from their wallet to a Jito or Helius Sender
+ * tip account at the end, never through a lookup table (Jito's rule, and the guard must read it). When they make the
+ * transaction too big, it's built without them (`tips` in the result says what went in).
+ */
+async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [], tips = [] }) {
   await checkLookupTables(b);
-  const first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), extra, tables, shown });
+  const withTips = { extra: [...extra, ...tips.map(t => transferIx(wallet, t.account, t.lamports))], shown: [...shown, ...tips.map(t => t.account)] };
+  let first;
+  try {
+    first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), tables, ...withTips });
+  } catch (err) {
+    if (!(err.tooBig && tips.length)) throw err;
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+  }
   const sim = await simulate(first.transaction, watch);
   const units = Math.min(CU_MAX, Math.ceil(Math.max(sim.units, 50_000) * CU_HEADROOM));
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
-  const microLamports = chosen === null ? jupiterPrice(b) : chosen;
-  const tx = compose({ wallet, b, fee, units, microLamports, extra, tables, shown });
+  // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
+  const least = tips.some(t => t.route === 'sender') ? 1 : 0;
+  const microLamports = Math.max(least, chosen === null ? jupiterPrice(b) : chosen);
+  const tx = compose({ wallet, b, fee, units, microLamports, tables, ...withTips });
   const priorityLamports = BigInt(Math.ceil(units * microLamports / 1e6));
-  return { ...tx, sim, units, microLamports, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
+  return { ...tx, sim, units, microLamports, tips, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
+}
+
+/**
+ * The tips a trade the user signs carries, by their settings: only when their wallet can sign without sending
+ * (`signOnly`: the page then sends it to the routes), else none, saying why.
+ */
+function tipsOf(settings, signOnly) {
+  if (!(Number(settings.send_tip_lamports) > 0)) return { tips: [], note: null };
+  if (!signOnly) return { tips: [], note: 'Your wallet can only sign and send a Solana transaction itself, so it goes the usual way, without your tip. A wallet that can sign without sending (Phantom, Solflare) can send it through Jito or Helius Sender.' };
+  return require('./privateSend').userTips(settings);
+}
+/** What the page shows of the tips: each route, in SOL and dollars, and when they're paid. */
+function tipView(asked, built, price) {
+  const tips = built.tips || [];
+  if (!tips.length) {
+    const none = built.tipsLeftOut ? 'With your tip, this trade\'s transaction is over Solana\'s 1,232 bytes, so it goes the usual way, without the tip.' : asked.note;
+    return none ? { none } : null;
+  }
+  const lamports = tips.reduce((t, x) => t + BigInt(x.lamports), 0n);
+  return {
+    routes: tips.map(t => ({ route: t.route, to: t.account, lamports: String(t.lamports), sol: fmtSol(BigInt(t.lamports)) })),
+    lamports: lamports.toString(), sol: fmtSol(lamports), usd: Math.round(lamportsToSol(lamports) * price * 1000) / 1000,
+    note: `${tips.map(t => (t.route === 'jito' ? 'Jito' : 'Helius Sender')).join(' and ')} ${tips.length > 1 ? 'each get' : 'gets'} your tip, a SOL transfer in the trade's own transaction to ${tips.length > 1 ? 'their' : 'its'} own tip account, never to RektBull. It's paid only if the trade lands and succeeds: a failed transaction undoes it.${asked.note ? ` ${asked.note}` : ''}`,
+  };
 }
 
 /* ── The trade ─────────────────────────────────────────────────────────── */
@@ -306,7 +344,7 @@ async function mintProgram(mint) {
  * Every check, a firm route, and the transaction for the wallet to sign.
  * Throws TradeBlocked saying which check failed.
  */
-async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null, snipe = false }) {
+async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null, snipe = false, signOnly = false }) {
   const rules = require('./rules');
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   if (!wallet) throw new TradeBlocked('Link a Solana wallet to your account to trade on Solana.');
@@ -317,6 +355,8 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
   const settings = await rules.settingsFor(accountId);
   const [price, fee, program] = await Promise.all([prices.basePrice(SOL), solanaFee(), mintProgram(token)]);
   const slippageBps = settings.slippage_bps;
+  const tipping = tipsOf(settings, signOnly);
+  const tipLamports = tipping.tips.reduce((t, x) => t + BigInt(x.lamports), 0n);
   const checks = [];
   const tokenAta = await ata(wallet, program, token);
 
@@ -330,7 +370,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     const swapIn = total - feeLamports;
     const [own] = await accounts([wallet]);
     const have = BigInt(own?.lamports || 0);
-    if (have < total + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus about 0.01 SOL for the network fee and new token accounts.`);
+    if (have < total + tipLamports + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus ${tipLamports ? `your ${fmtSol(tipLamports)} SOL tip and ` : ''}about 0.01 SOL for the network fee and new token accounts.`);
 
     const dd = require('../services/dueDiligence');
     const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
@@ -413,7 +453,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       if (plan?.off) { exitNote = `No exits were added: ${plan.off}`; break; }
       if (!v.volumes && !plan.volumesWanted && tries.indexOf(v) === 1) continue; // nothing to leave out: the same as the try before
       try {
-        built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown });
+        built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown, tips: tipping.tips });
         exitPlan = plan;
         if (v.kinds.length < asked.length) exitNote = 'Only the stop-loss fitted in the buy\'s transaction: place the take-profit from Orders on Solana once the buy has landed.';
         break;
@@ -423,7 +463,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     }
     if (!built) {
       if (asked.length && !exitNote) exitNote = 'No exits were added: with them, this buy\'s transaction is over Solana\'s 1,232 bytes. Place them from Orders on Solana once the buy has landed.';
-      built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta] });
+      built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
     }
     routeCheck.detail = `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`;
     const received = tokenAmount(built.sim.accounts[0]) - tokenAmount(pre);
@@ -437,7 +477,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       }
       checks.push({ check: 'exits', ok: true, detail: `${exitPlan.orders.map(o => o.kind_name.toLowerCase()).join(' and ')} placed in the same transaction, for the ${terms.minOut} the buy is sure to bring`, source: 'Solana RPC simulateTransaction' });
     }
-    const plan = planOf({ side, token, wallet, price, usd, total, swapIn, terms, fee, feeLamports, built, checks, b, slippageBps });
+    const plan = planOf({ side, token, wallet, price, usd, total, swapIn, terms, fee, feeLamports, built, checks, b, slippageBps, tipping });
     if (exitPlan) {
       plan.summary.exits = { ...exitPlan.summary, ...(exitNote ? { note: exitNote } : {}), ...(exitPlan.setup ? { setup_sol: exitPlan.setup.sol } : {}) };
       plan.exits = exitPlan.orders;
@@ -460,12 +500,13 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
   checks.push({ check: 'route', ok: true, detail: `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`, source: 'Jupiter Swap API v2' });
   // The fee: a share of the least the sale is sure to bring, paid from it after it, in the same transaction.
   const feeLamports = fee ? terms.minOut * BigInt(fee.bps) / 10000n : 0n;
-  const built = await assemble({ wallet, b, fee: fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null, speed: settings.send_speed, watch: [tokenAta] });
+  const built = await assemble({ wallet, b, fee: fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
   checks.push({ check: 'simulation', ok: true, detail: 'the whole transaction ran in a simulation without an error', source: 'Solana RPC simulateTransaction' });
-  return planOf({ side, token, wallet, price, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction });
+  return planOf({ side, token, wallet, price, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction, tipping });
 }
 
-function planOf({ side, token, wallet, price, usd, total, swapIn, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction }) {
+function planOf({ side, token, wallet, price, usd, total, swapIn, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction, tipping = { tips: [], note: null } }) {
+  const tip = tipView(tipping, built, price);
   const feeUsd = Math.round(lamportsToSol(feeLamports) * price * 100) / 100;
   const feeView = fee && feeLamports > 0n
     ? { pct: fee.bps / 100, asset: 'SOL', amount: fmtSol(feeLamports), usd: feeUsd, raw: feeLamports.toString(), recipient: fee.wallet, taken_by: side === 'buy' ? 'a SOL transfer to RektBull in the same transaction as the buy' : 'a SOL transfer to RektBull from the sale, in the same transaction: a share of the least the sale is sure to bring' }
@@ -487,10 +528,41 @@ function planOf({ side, token, wallet, price, usd, total, swapIn, amount, terms,
       slippage_pct: slippageBps / 100,
       fee: feeView,
       priority_fee: built.priority,
+      ...(tip ? { tip } : {}),
     },
     checks,
-    solana: { transaction: built.transaction, last_valid_block_height: built.lastValidBlockHeight, bytes: built.bytes, compute_units: built.units, route },
+    solana: { transaction: built.transaction, last_valid_block_height: built.lastValidBlockHeight, bytes: built.bytes, compute_units: built.units, route, ...(built.tips?.length ? { tips: built.tips } : {}) },
   };
+}
+
+/* ── A trade the wallet signed and RektBull sends ─────────────────────── */
+
+/** A wire transaction's signatures and message bytes, or null if it isn't one. */
+function splitWire(buf) {
+  let n = 0, shift = 0, o = 0;
+  for (;;) { // compact-u16
+    if (o >= 3 || o >= buf.length) return null;
+    const x = buf[o++]; n |= (x & 0x7f) << shift; shift += 7;
+    if (!(x & 0x80)) break;
+  }
+  if (n < 1 || buf.length < o + 64 * n + 1) return null;
+  return { signatures: Array.from({ length: n }, (_, i) => buf.subarray(o + 64 * i, o + 64 * (i + 1))), message: buf.subarray(o + 64 * n) };
+}
+
+/**
+ * The signature of a transaction the user's wallet signed (base64), checked to be exactly the one RektBull prepared
+ * (`prepared`, base64: the same message bytes, so the same instructions, amounts and blockhash) with a valid
+ * signature from `wallet`, its only signer. Throws a 409 saying why otherwise; nothing is sent then.
+ */
+function checkSigned(prepared, signed, wallet) {
+  const refuse = why => Object.assign(new Error(`The signed transaction wasn't sent: ${why}.`), { status: 409, code: 'not_as_prepared' });
+  const want = splitWire(Buffer.from(String(prepared || ''), 'base64'));
+  const got = typeof signed === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(signed) ? splitWire(Buffer.from(signed, 'base64')) : null;
+  if (!want || !got) throw refuse('it isn\'t a Solana transaction');
+  if (got.signatures.length !== 1 || !got.message.equals(want.message)) throw refuse('your wallet changed it from the one RektBull checked (some wallets add their own fees or instructions). Trade with your tip set to none, or with another wallet');
+  const key = require('crypto').createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(b58decode(wallet))]), format: 'der', type: 'spki' });
+  if (!require('crypto').verify(null, got.message, key, got.signatures[0])) throw refuse('it isn\'t signed by your wallet');
+  return b58encode(got.signatures[0]);
 }
 
 /* ── Confirming a trade the wallet sent ───────────────────────────────── */
@@ -561,4 +633,4 @@ function checkAfterSnipe({ accountId, wallet, token }) {
   })().catch(err => { logger.warn('snipe now: the checks after it failed', { token, error: err.message }); return null; });
 }
 
-module.exports = { checkAfterSnipe, prepare, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };
+module.exports = { checkAfterSnipe, prepare, checkSigned, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };

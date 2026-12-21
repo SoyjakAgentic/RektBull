@@ -161,6 +161,19 @@ async function sendJito(wire) {
   return { ok: false, error };
 }
 
+/**
+ * Jito's 8 tip accounts on mainnet (docs.jito.wtf/lowlatencytxnsend, getTipAccounts' example, read 21 December 2026:
+ * "The tip accounts have remained constant"). A trade the user signs tips only one of these (or Sender's, below), the
+ * same list the browser's signing guard pins (public/guard.js), never one read at the time.
+ */
+const JITO_TIP_ACCOUNTS = Object.freeze([
+  '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5', 'HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe',
+  'Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY', 'ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49',
+  'DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh', 'ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt',
+  'DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL', '3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT',
+]);
+const USER_TIP_MAX_LAMPORTS = 10_000_000; // the most a user can tip a route on a trade: 0.01 SOL (the guard's cap too)
+
 /* ── Helius Sender (Solana) ── */
 
 // Helius Sender's tip accounts on mainnet (helius.dev/docs/sending-transactions/sender, read 21 December 2026).
@@ -245,6 +258,28 @@ async function solanaTips(urgent) {
   return tips;
 }
 
+/**
+ * The tips a trade the user signs carries, from their own settings (trade/rules.js send_tip_lamports, send_tip_route):
+ * { tips: [{ route, account, lamports }], note } for each route asked for that's on here, at the amount they chose,
+ * each to one of the route's own tip accounts at random. A route asked for that's off here is left out, saying so.
+ */
+function userTips({ send_tip_lamports: lamports, send_tip_route: route } = {}) {
+  const tips = [];
+  const off = [];
+  if (!(lamports > 0)) return { tips, note: null };
+  const pick = list => list[require('crypto').randomInt(list.length)];
+  if (route === 'jito' || route === 'both') {
+    if (jitoOn() && lamports >= JITO_MIN_TIP) tips.push({ route: 'jito', account: pick(JITO_TIP_ACCOUNTS), lamports });
+    else off.push('Jito isn\'t set up here (SOLANA_JITO_URL)');
+  }
+  if (route === 'sender' || route === 'both') {
+    if (senderOn() && lamports >= SENDER_MIN_TIP) tips.push({ route: 'sender', account: pick(SENDER_TIP_ACCOUNTS), lamports });
+    else off.push(senderOn() ? `Helius Sender takes at least ${SENDER_MIN_TIP} lamports` : 'Helius Sender isn\'t set up here (HELIUS_SENDER_URL)');
+  }
+  const note = off.length ? `${off.join('; ')}, so ${tips.length ? 'that route was left out' : 'no tip was added and the trade goes the usual way'}.` : null;
+  return { tips, note };
+}
+
 /** What a fill with these tips is recorded as sent through: 'jito', 'sender', 'jito+sender', or 'public' for none. */
 const viaOf = tips => tips.map(t => t.route).sort().join('+') || 'public';
 
@@ -321,6 +356,7 @@ async function noOpFor(rawTx, exec, p, label) {
 module.exports = {
   relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
   senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
+  JITO_TIP_ACCOUNTS, USER_TIP_MAX_LAMPORTS, userTips,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },
   _resetSpacing: () => nextFree.clear(),
 };

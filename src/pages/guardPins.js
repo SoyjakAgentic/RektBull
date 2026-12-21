@@ -28,6 +28,7 @@ const polymarket = require('../polymarket/contracts');
 const yieldVenues = require('../yield/venues');
 const launchpads = require('../services/launchpads');
 const memeRouterParams = require('../trade/memeRouterParams');
+const privateSend = require('../trade/privateSend');
 const networks = require('../trade/networks');
 const solanaOrders = require('../trade/solanaOrderProgram');
 const { ZEROEX: ZEROEX_REGISTRY } = require('../trade/dexBudgetParams'); // 0x's Settler registry (the same on every chain)
@@ -175,6 +176,9 @@ function build(e = env) {
     executor: e.solanaOrdersExecutor || null,
     checker: e.solanaBudgetsChecker || null,
     payees: [...new Set([e.swapFeeWalletSolana, e.topupTreasurySolana, e.solanaOrdersFeeWallet].filter(Boolean))],
+    // The user's own tip on a trade they sign (trade/privateSend.js userTips): only to Jito's and Helius Sender's fixed
+    // tip accounts, each at most the cap, at most one per route.
+    tips: { accounts: [...privateSend.JITO_TIP_ACCOUNTS, ...privateSend.SENDER_TIP_ACCOUNTS], maxLamports: privateSend.USER_TIP_MAX_LAMPORTS, most: 2 },
   };
 
   return {

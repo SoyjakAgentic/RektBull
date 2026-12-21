@@ -61,7 +61,13 @@ async function withEvmExits(p, x) {
 
 /** What the wallet signs: EVM calls (with exits, the router's approval after the swap), or one Solana transaction. */
 const walletCalls = p => {
-  if (p.chain === 'solana') return { chain: 'solana', transaction: p.solana.transaction, last_valid_block_height: p.solana.last_valid_block_height, bytes: p.solana.bytes, ...(p.solana.setup ? { setup: p.solana.setup } : {}) };
+  if (p.chain === 'solana') {
+    return {
+      chain: 'solana', transaction: p.solana.transaction, last_valid_block_height: p.solana.last_valid_block_height, bytes: p.solana.bytes, ...(p.solana.setup ? { setup: p.solana.setup } : {}),
+      // With the user's tip: the wallet signs only, and RektBull sends it to the routes it tips (sendSigned).
+      ...(p.solana.tips?.length ? { private: { tips: p.solana.tips } } : {}),
+    };
+  }
   const calls = evmCalls(p);
   if (p.memeExits?.approve) calls.calls.push(p.memeExits.approve);
   return calls;
@@ -91,6 +97,8 @@ const inputOf = (account, input) => ({
   base: input.base, amountUsd: input.amount_usd, sellFraction: input.sell_fraction, acknowledgeRisks: !!input.acknowledge_risks,
   // "Snipe now" (Solana only): the buy goes before the risk checks, once the user has confirmed it (trade/solana.js).
   snipe: isSolana(input.chain) && input.side === 'buy' && !!input.snipe,
+  // The wallet can sign a Solana transaction without sending it: the user's tip can go in (trade/solana.js tipsOf).
+  signOnly: isSolana(input.chain) && !!input.sign_only,
   // Exits with a buy: on Solana in the same transaction (trade/solana.js); on BNB Chain and Base, Meme Router orders.
   exits: EXIT_CHAINS.has(String(input.chain || '').toLowerCase()) && input.side === 'buy' && input.exits && typeof input.exits === 'object' ? exitsOf(input.exits) : null,
 });
@@ -196,7 +204,7 @@ async function load(account, id, client = db) {
   return rows[0];
 }
 
-async function approve(account, id) {
+async function approve(account, id, input = {}) {
   const row = await load(account, id);
   if (row.status !== 'proposed') throw Object.assign(new Error(`this proposal is ${row.status}`), { status: 409 });
   if (Date.now() - new Date(row.created_at).getTime() > APPROVE_WINDOW_MINUTES * 60 * 1000) {
@@ -212,6 +220,7 @@ async function approve(account, id) {
     p = await prepare({
       accountId: account.id, wallet: row.wallet, chain: row.chain, side: row.side, token: row.token, base: row.base,
       amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: !!row.plan?.acknowledge_risks, exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
+      signOnly: isSolana(row.chain) && !!input?.sign_only,
     });
   } catch (err) {
     if (err.isTradeBlocked) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
@@ -258,6 +267,36 @@ async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes
   return present(rows[0]);
 }
 
+/**
+ * A Solana trade with the user's tip, signed by their wallet (only signed, not sent) and sent by RektBull: privately to
+ * the routes it tips (Jito, Helius Sender: privateSend.sendSolana), and the usual way at once when none takes it. Only
+ * exactly the transaction RektBull prepared, signed by the trade's wallet (solana.checkSigned). Marks the trade sent.
+ * With `public` (after the grace period, when it hasn't landed): the same signed transaction the usual way too, for a
+ * trade already sent; it can only land once (the same signature).
+ */
+async function sendSigned(account, id, signed, { clickToPromptMs = null, public: publicToo = false } = {}) {
+  const row = await load(account, id);
+  if (row.chain !== 'solana' || !row.calls?.private) throw Object.assign(new Error('only a Solana trade with your tip is sent by RektBull; your wallet sends the others'), { status: 409 });
+  const signature = solana.checkSigned(row.calls.transaction, signed, row.wallet);
+  const rpc = require('../providers/rpc');
+  const usual = () => rpc.solanaRpc('sendTransaction', [signed, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+  if (publicToo) {
+    if (row.status !== 'submitted' || row.tx_hash !== signature) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
+    if (row.sent_via !== 'public') {
+      await usual();
+      await db.query(`UPDATE trade_proposals SET sent_via = sent_via || '+public' WHERE id = $1 AND sent_via NOT LIKE '%public'`, [id]);
+    }
+    return { signature, via: 'public' };
+  }
+  if (row.status !== 'approved') throw Object.assign(new Error(`this trade is ${row.status}`), { status: 409 });
+  const { accepted } = await require('./privateSend').sendSolana(signed, row.calls.private.tips);
+  if (!accepted.length) await usual(); // a refusal from the node is thrown: the trade stays approved, and isn't marked sent
+  const via = accepted.length ? accepted.join('+') : 'public';
+  await submitted(account, id, signature, clickToPromptMs);
+  await db.query('UPDATE trade_proposals SET sent_via = $2, sent_at = now() WHERE id = $1', [id, via]);
+  return { signature, via, grace_ms: accepted.length ? require('./privateSend').graceMs() : null };
+}
+
 async function cancel(account, id) {
   const { rows } = await db.query(
     `UPDATE trade_proposals SET status = 'cancelled', finished_at = now() WHERE id = $1 AND account_id = $2 AND status IN ('proposed', 'approved') RETURNING *`,
@@ -274,4 +313,4 @@ async function list(account) {
 
 const get = async (account, id) => present(await load(account, id));
 
-module.exports = { preview, trade, propose, approve, submitted, cancel, list, get, PREVIEW_MAX_AGE_MS };
+module.exports = { preview, trade, propose, approve, submitted, sendSigned, cancel, list, get, PREVIEW_MAX_AGE_MS };

@@ -147,6 +147,8 @@
     ...(isSell() ? { sell_fraction: Number($('fraction').value) / 100 } : { amount_usd: Number($('amount').value) }),
     ...(tradeState.ack ? { acknowledge_risks: true } : {}),
     ...(tradeState.snipe && isSolanaChain() && !isSell() ? { snipe: true } : {}),
+    // The wallet can sign without sending: the server adds the user's tip, and sends it through Jito or Helius Sender.
+    ...(isSolanaChain() && RB.solCanSign() ? { sign_only: true } : {}),
     ...(exitsAsked() ? { exits: { stop_loss: $('x-stop').checked, take_profit: $('x-take').checked, stop_pct: Number($('x-stop-pct').value), take_pct: Number($('x-take-pct').value),
       ...($('x-stop').checked && $('x-trail').checked ? { trail_pct: Number($('x-stop-pct').value) } : {}),
       ...($('x-stop').checked && tradeState.copy && $('x-copy').checked ? { copy_wallet: tradeState.copy.wallet } : {}) } } : {}),
@@ -261,9 +263,17 @@
       el('ul', {}, pv.plan.checks.map(c => el('li', { class: c.ok === false ? 'check-warn' : 'check-ok' }, c.detail))),
       el('p', {}, s.fee ? `RektBull fee: ${s.fee.amount} ${s.fee.asset} (${s.fee.pct}%), ${s.fee.taken_by || 'taken inside the swap'}.` : 'No RektBull fee on this trade.'),
       ...exitsView(s.exits),
+      ...tipView(s.tip),
       el('p', { class: 'muted small', id: 'plan-age' }),
     );
     showAge();
+  }
+  /** Your tip on a Solana trade: to whom, in SOL and dollars, and when it's paid; or why it's left out. */
+  function tipView(t) {
+    if (!t) return [];
+    if (t.none) return [el('p', { class: 'warn small' }, t.none)];
+    const each = t.routes.map(r => `${r.route === 'jito' ? 'Jito' : 'Helius Sender'} ${r.sol} SOL`).join(' + ');
+    return [el('p', {}, `Your tip: ${t.sol} SOL (about $${t.usd}): ${each}. `, el('span', { class: 'small muted' }, t.note))];
   }
   /** The exits placed with the buy: what they are, their worst case, their costs; or why none were added. */
   function exitsView(x) {
@@ -328,12 +338,13 @@
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
       say('trade-msg', 'Confirm in your wallet…');
       const toPrompt = Math.round(performance.now() - clickAt);
-      if (t.chain === 'solana') txHash = await sendSolana(t.calls);
+      if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, toPrompt);
+      else if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
         txHash = await sendCalls(t.calls, t.fees, run);
       }
-      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
+      if (!t.calls.private) await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
       const note = run.stopped ? stoppedNote(run) : '';
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
@@ -452,6 +463,28 @@
     return RB.solSend(calls.transaction);
   }
 
+  /**
+   * A Solana trade with your tip: the wallet signs it (only), and RektBull sends it to the routes it tips, which marks it
+   * sent. If it hasn't landed after the grace period, the same signed transaction goes the usual way too (it lands once).
+   */
+  async function sendTipped(t, toPrompt) {
+    const calls = t.calls;
+    if (calls.setup) {
+      say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
+      await RB.solSend(calls.setup.transaction);
+    }
+    const signed = await RB.solSign(calls.transaction);
+    say('trade-msg', 'Signed. Sending it with your tip…');
+    const r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, click_to_prompt_ms: toPrompt });
+    if (r.grace_ms) {
+      setTimeout(async () => {
+        const p = await api('GET', `/v1/trading/proposals/${t.id}`).catch(() => null);
+        if (p?.status === 'submitted') await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, public: true }).catch(() => {});
+      }, r.grace_ms);
+    }
+    return r.signature;
+  }
+
   async function waitFor(hash) {
     for (let i = 0; i < 120; i++) {
       const r = await req('eth_getTransactionReceipt', [hash]);
@@ -490,6 +523,7 @@
     $('x-stop-pct').value = s.stop_loss_pct; $('x-take-pct').value = s.take_profit_pct; // exits with a Solana buy start from your settings
     $('s-buys').value = s.buy_presets_usd.join(', '); $('s-sells').value = s.sell_presets_pct.join(', ');
     $('s-speed').value = s.send_speed || 'standard';
+    $('s-tip').value = s.send_tip_lamports ? String(s.send_tip_lamports / 1e9) : '0'; $('s-tip-route').value = s.send_tip_route || 'jito';
     tradeState.presets = { buy: s.buy_presets_usd, sell: s.sell_presets_pct };
     showPresets();
     applyCopy();
@@ -502,6 +536,7 @@
         max_round_trip_loss_pct: Number($('s-loss').value), slippage_bps: Math.round(Number($('s-slip').value) * 100),
         stop_loss_pct: Number($('s-stop').value), take_profit_pct: Number($('s-tp').value), auto_exit: $('s-auto').value === 'true',
         buy_presets_usd: list($('s-buys').value), sell_presets_pct: list($('s-sells').value), send_speed: $('s-speed').value,
+        send_tip_lamports: Math.round(Number($('s-tip').value || 0) * 1e9), send_tip_route: $('s-tip-route').value,
       });
       say('settings-msg', 'Saved.', 'ok');
       await loadSettings();

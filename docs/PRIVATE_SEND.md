@@ -4,7 +4,8 @@ Built 25 November 2026. Code: `src/trade/privateSend.js`, used by the order
 services (`src/trade/memeOrders.js` on BNB Chain and Base,
 `src/trade/solanaOrders.js` on Solana) and the budgets (`src/trade/sniper.js`
 on Solana, `memeBudgets.js` and `dexBudgets.js` on EVM chains). Migration 044.
-Solana's regions and Helius Sender: 21 December 2026, migration 095.
+Solana's regions and Helius Sender: 21 December 2026, migration 095. Your own tip on the Trade desk's Solana trades:
+21 December 2026, migration 098 ("Trades you sign", below).
 
 ## Why
 
@@ -281,6 +282,40 @@ while another lands them. What's logged or kept from Sender's reply has its URL 
 `HELIUS_SENDER_URL`).
 Jito's tip accounts and tip floor are cached (`lib/cache`).
 
+## Trades you sign (your tip, on Solana)
+
+On the Trade desk, a Solana trade the user signs can carry a tip of the user's own (settings: *Solana tip for trades
+you sign*, `send_tip_lamports` and `send_tip_route` in `trade_settings`). The user chooses whether to tip, how much,
+and through which route; RektBull never tips for them and never takes any of it.
+
+- **The tip.** Per route, 0 (none, the default) or 1,000 lamports (Jito's minimum) to 10,000,000 (0.01 SOL,
+  `USER_TIP_MAX_LAMPORTS`); Helius Sender takes at least 5,000. Route: Jito, Helius Sender, or both (each paid; the
+  page shows the total). It's a plain SOL transfer from the user's wallet, in the trade's own transaction, to one of the
+  route's fixed tip accounts (`JITO_TIP_ACCOUNTS`, Jito's 8 from docs.jito.wtf/lowlatencytxnsend, read 21 December
+  2026; `SENDER_TIP_ACCOUNTS`), never to RektBull and never through a lookup table. A transaction that fails is undone
+  whole, the tip with it: it's paid only if the trade lands and succeeds (the network fee is paid either way, except
+  through Jito, where a failing trade isn't included at all). With Sender, the transaction's compute unit price is at
+  least 1, as Sender requires.
+- **Only with a wallet that signs without sending** (Wallet Standard `solana:signTransaction`: Phantom, Solflare).
+  The page then asks the wallet only to sign, after the signing guard checks the transaction (`public/guard.js`: a SOL
+  transfer only to those tip accounts, at most 0.01 SOL each, at most two). It posts the signed transaction to
+  `POST /v1/trading/proposals/:id/send`. A wallet that can only sign and send gets no tip, and the preview says so.
+- **RektBull sends only what it prepared.** `/send` takes the signed transaction only for the account's own approved
+  trade with a tip, only if its message is byte for byte the one RektBull checked and simulated
+  (`solana.checkSigned`), signed by the trade's wallet (Ed25519, checked). A wallet that changed it (some add their own
+  fees) gets a refusal, and nothing is sent. Then it goes to each route the trade tips (`privateSend.sendSolana`:
+  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if none takes it. The trade is
+  marked sent (`sent_via`: `jito`, `sender`, `jito+sender` or `public`; `sent_at`).
+- **The usual way too, after the grace period.** If it hasn't landed after `PRIVATE_SEND_GRACE_MS`, the page sends the
+  same signed transaction once more with `public: true`, and RektBull sends it the usual way (`sent_via` gains
+  `+public`). It's the same signature, so it lands once at most. (The page holds the signed transaction, so a restart
+  of the server loses nothing.)
+- **Jito's rate limit is shared.** These sends use the same regions, one request a second each, as the executor's
+  fills: a user's send waits at most `JITO_WAIT_MS` for a free region and otherwise goes through Sender or the usual
+  way at once.
+- **Too big with the tip:** with exits in the same transaction (Solana's 1,232 bytes), the tip is left out first,
+  saying so, and the exits kept.
+
 ## Settings
 
 - **`MEME_PRIVATE_SEND`:** JSON, chain to privacy RPC URLs, e.g.
@@ -314,6 +349,18 @@ of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defaults.
 
 ## Tests
+
+- **`test/solanaTrading.test.js`** (your tip): the transfers to Jito's and Sender's own tip accounts, at the amount
+  chosen, in the transaction's own keys, with a compute unit price for Sender, shown in SOL and dollars; none for a
+  wallet that can only sign and send, none when unset, a route that's off left out saying so, the tip counted in what
+  the wallet needs, a sale's tip; a signed transaction sent only if it's exactly the one prepared, signed by the
+  wallet; through the API: the setting's bounds, the trade sent to Jito and marked sent, sent once only, the usual way
+  after the grace period, the usual way at once when Jito refuses, a trade with no tip refused.
+- **`test/signingGuard.test.js`**: a tip to a pinned tip account within the cap is let through; over the cap, a third
+  tip, or SOL to any other account is refused.
+- **`test/browser/solanaTip.js`** (in Chromium): the tip set in the Trade desk's settings, shown in the preview,
+  signed (only signed) by a stand-in wallet with a real test key, checked by the server, sent to Jito, then the usual
+  way after the grace period, recorded as `jito+public`.
 
 - **`test/memeOrders.test.js`, step 9** (BNB Chain):
   - each fill goes to both privacy RPCs and not the public mempool, with the

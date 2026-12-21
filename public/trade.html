@@ -241,6 +241,9 @@
         <label>Automatic exits: sell if up (%)<input id="s-tp" type="number" min="1" max="10000"></label>
         <label>Automatic exits<select id="s-auto"><option value="true">On</option><option value="false">Off</option></select></label>
         <label>Speed for trades you sign<select id="s-speed"><option value="standard">Standard: my wallet chooses the fee</option><option value="fast">Fast</option><option value="fastest">Fastest</option></select></label>
+        <label>Solana tip for trades you sign (SOL per route, 0 for none, at most 0.01)<input id="s-tip" type="number" min="0" max="0.01" step="0.000001"></label>
+        <label>Tip goes to<select id="s-tip-route"><option value="jito">Jito (a trade that would fail isn't included at all)</option><option value="sender">Helius Sender (at least 0.000005 SOL)</option><option value="both">Both (pays each)</option></select></label>
+        <p class="small muted">Optional. Your tip is a SOL transfer from your wallet, in the trade's own transaction, to Jito's or Helius Sender's own tip account, never to RektBull, so validators include your trade sooner. It's paid only if the trade lands and succeeds. Your wallet then only signs, and RektBull sends exactly what you signed, after checking it's the transaction it prepared. It needs a wallet that can sign without sending (Phantom, Solflare); others send it the usual way, without the tip.</p>
         <label>Buy buttons (USD, up to 4, comma-separated)<input id="s-buys" inputmode="decimal" placeholder="25, 50, 100"></label>
         <label>Sell buttons (% of your holding, up to 4)<input id="s-sells" inputmode="decimal" placeholder="25, 50, 100"></label>
       </div>

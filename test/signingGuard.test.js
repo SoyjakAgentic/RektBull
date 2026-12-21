@@ -382,6 +382,18 @@ test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinne
   await refused(sendSol(g, Uint8Array.from([1, 2, 3])), /can't be read/);
 });
 
+test('Solana: your tip only to Jito\'s and Helius Sender\'s pinned tip accounts, at most 0.01 SOL each, at most two', async () => {
+  const g = guard();
+  const ps = require('../src/trade/privateSend');
+  const [jito, sender] = [ps.JITO_TIP_ACCOUNTS[3], ps.SENDER_TIP_ACCOUNTS[0]];
+  assert.deepEqual(PINS.solana.tips.accounts, [...ps.JITO_TIP_ACCOUNTS, ...ps.SENDER_TIP_ACCOUNTS]);
+  const tip = (to, lamports) => op.transfer({ from: SOL_USER, to, lamports });
+  await sendSol(g, wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n }), tip(jito, 100_000n), tip(sender, 10_000_000n)]));
+  await refused(sendSol(g, wire([tip(jito, 10_000_001n)])), /more than the 0.01 SOL a tip can be/);
+  await refused(sendSol(g, wire([tip(jito, 1000n), tip(sender, 5000n), tip(ps.JITO_TIP_ACCOUNTS[0], 1000n)])), /more often than one tip per route/);
+  await refused(sendSol(g, wire([tip(sol(), 1000n)])), /sends your SOL/);
+});
+
 test('the pins publish the deposit key only once it checks out as public: never an xprv, never junk', () => {
   assert.equal(PINS.xpub, xpubNode.neuter().extendedKey);
   assert.equal(guardPins.build({ ...settings, depositXpub: xpubNode.extendedKey }).xpub, null, 'an xprv is never published');
