@@ -29,3 +29,8 @@ reason = "cross-spawn 7.0.6 (command injection when a batch file's command isn't
 id = "GHSA-c6wh-w8c3-cv3g"
 ignoreUntil = 2027-03-01T00:00:00Z
 reason = "glob 7.2.3 drops an absolute ignore pattern when the root or cwd path contains braces. In snap/ only through Jest 29 (jest-config, jest-runtime, @jest/reporters, test-exclude), a test tool, never in the Snap's bundle; it runs in a checkout whose path has no braces, and nothing here relies on glob's ignore for safety. Fixed only in glob 14.0.6 (4 December 2026): Jest 29 needs glob 7 and Jest 30 uses glob 10, both affected, and an override to 14 would break Jest (glob 9 changed its API). Look again when a Jest release uses a fixed glob. (also CVE-2026-144291)"
+
+[[IgnoredVulns]]
+id = "GHSA-r9w7-75q6-r884"
+ignoreUntil = 2027-03-01T00:00:00Z
+reason = "cron-parser 4.9.0 (a huge crafted cron expression exhausts the heap, published 21 December 2026). In snap/ only through @metamask/snaps-utils and @metamask/snaps-controllers, dev tools (snaps-cli, snaps-jest), never in the Snap's bundle. All they parse is our own manifest's fixed expression (snap.manifest.json, '*/30 * * * *'), never anyone's input; MetaMask parses it again in its own copy when the Snap is installed. The fix is cron-parser 5.10.1, a major version whose API (CronExpressionParser.parse) the MetaMask packages don't use: even their latest (snaps-utils 12.6.6, snaps-controllers 24.0.2) need ^4.5.0, so an override would break them. Look again when they move to cron-parser 5."
