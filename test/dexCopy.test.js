@@ -213,6 +213,19 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   // sale decided for it still matches it. Just opened; then its buy sent and not read back; then landed meanwhile.
   const lifetime = async () => (await db.query('SELECT opened_at FROM sol_budget_positions WHERE id = $1', [pos.id])).rows[0].opened_at.toISOString();
   const first = await lifetime();
+  // Read back before its buy is recorded (the program has no account for it yet): never deleted as never bought, so
+  // the buy that lands has its row (#206 review). Nor once recorded, while it's sent.
+  await db.query(`CREATE TABLE first_buys AS SELECT * FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  await sniper.reconcile();
+  assert.equal(await lifetime(), first, 'kept: just opened');
+  await db.query(`INSERT INTO sol_budget_trades SELECT * FROM first_buys`);
+  await db.query(`DROP TABLE first_buys`);
+  await db.query(`UPDATE sol_budget_positions SET opened_at = now() - interval '1 hour' WHERE id = $1`, [pos.id]);
+  const { rows: [{ k: sentLifetime }] } = await db.query('SELECT opened_at::text AS k FROM sol_budget_positions WHERE id = $1', [pos.id]);
+  await sniper.reconcile();
+  assert.equal((await db.query('SELECT opened_at::text AS k FROM sol_budget_positions WHERE id = $1', [pos.id])).rows[0]?.k, sentLifetime, 'kept: its buy sent');
+  await db.query(`UPDATE sol_budget_positions SET opened_at = $2::timestamptz WHERE id = $1`, [pos.id, first]);
   const r2a = await sniper.fireCopy(await sniper.onFollowedBuy(leader, coin, 'sig-dex-2a', leaderTx));
   assert.equal(r2a.sent, 0, JSON.stringify(r2a));
   assert.match(JSON.stringify(r2a), /still in flight/);

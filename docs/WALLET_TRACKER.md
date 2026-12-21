@@ -304,7 +304,8 @@ at once.
   its row still reads open, and never over a buy of it still in flight, one
   sent and not read back or a row opened in the last two minutes, so two copy
   signals for the same coin at once never give a sold-with position a new
-  `opened_at`). The sale is
+  `opened_at`; the read-back never deletes such a row as never bought either,
+  and closes or deletes only the lifetime it read). The sale is
   recorded with its pending row in one transaction, and marked fired in the
   same transaction as both exits' requests, so a failure leaves it pending for
   the next sweep, never fired with an exit missing. The health view counts a wallet

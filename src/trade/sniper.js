@@ -262,6 +262,14 @@ async function send({ instructions, cfg, exec, record, urgent = true, tables = [
  * 'pumpswap' (pool, poolRead) | 'curve' (curve: pump.fun's, still live), tokenProgram, decimals, mcap, reason,
  * copyWallet? }.
  */
+/**
+ * A position row whose buy can't be in flight: none sent and not read back, and not opened in the last two
+ * minutes (a buy between its row being written and its trade recorded). Only such a row is replaced by a new buy or
+ * deleted as never bought (#206 review).
+ */
+const notInFlight = row => `(${row}.opened_at < now() - interval '2 minutes'
+  AND NOT EXISTS (SELECT 1 FROM sol_budget_trades t WHERE t.position_id = ${row}.id AND t.side = 'buy' AND t.state = 'sent'))`;
+
 async function buyInto(b, m, cfg, exec) {
   const [transit, source] = await Promise.all([op.transitOf(b.program, b.owner), op.ataOf(b.owner, op.P.token, op.WSOL)]);
   const [budgetAcct, srcAcct, posAcct] = await orders.chain.accounts([b.address, source, await op.positionOf(b.program, b.owner, m.mint)]);
@@ -333,9 +341,7 @@ async function buyInto(b, m, cfg, exec) {
      -- Never over a buy still in flight for it (#206 review): one sent and not read back, or a row opened in the last two
      -- minutes (a buy between this and its record being sent). That position stays as it is, and so does any sale
      -- decided for it.
-     WHERE sol_budget_positions.state <> 'open'
-        OR (sol_budget_positions.opened_at < now() - interval '2 minutes'
-            AND NOT EXISTS (SELECT 1 FROM sol_budget_trades t WHERE t.position_id = sol_budget_positions.id AND t.side = 'buy' AND t.state = 'sent'))
+     WHERE sol_budget_positions.state <> 'open' OR ${notInFlight('sol_budget_positions')}
      RETURNING id`,
     [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
       m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);
@@ -670,18 +676,23 @@ async function closeChecks(cfg, execOf) {
 
 /** A position's row from the program's Position account: its coins and cost, or closed (sold out) when it's gone. */
 async function syncPosition(id, soldFor = null) {
-  const { rows: [p] } = await db.query('SELECT * FROM sol_budget_positions WHERE id = $1', [id]);
+  // Its lifetime as the database has it (to the microsecond: a JS date would round it).
+  const { rows: [p] } = await db.query('SELECT *, opened_at::text AS lifetime FROM sol_budget_positions WHERE id = $1', [id]);
   if (!p) return;
   const [acct] = await orders.chain.accounts([p.address]);
   const pos = acct ? op.decodePosition(orders.chain.dataOf(acct)) : null;
   if (pos) {
     await db.query(`UPDATE sol_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
   } else if (p.state === 'open' && BigInt(p.amount) === 0n) {
-    // Never held anything: its buy didn't land.
-    await db.query('DELETE FROM sol_budget_positions WHERE id = $1', [id]);
+    // Never held anything: its buy didn't land. Only the lifetime read here, and never while a buy of it may be in
+    // flight (buyInto's own rule: one sent, or a row opened in the last two minutes, before its buy is recorded), so a
+    // buy that lands later always has its row (#206 review).
+    await db.query(`DELETE FROM sol_budget_positions p WHERE id = $1 AND opened_at = $2::timestamptz AND ${notInFlight('p')}`, [id, p.lifetime]);
   } else if (p.state === 'open') {
-    // Gone: sold out by an exit, else the user withdrew it.
-    await db.query(`UPDATE sol_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1`, [id, soldFor ? 'closed' : 'withdrawn', soldFor]);
+    // Gone: sold out by an exit, else the user withdrew it. Only the lifetime read here: one a new buy opened since
+    // stays open.
+    await db.query(`UPDATE sol_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1 AND opened_at = $4::timestamptz`,
+      [id, soldFor ? 'closed' : 'withdrawn', soldFor, p.lifetime]);
   }
 }
 
