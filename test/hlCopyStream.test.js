@@ -128,7 +128,9 @@ test('the trades feed spaces its reads: one trader at most every HL_COPY_STREAM_
   trade(L1);
   await sleep(400); await stream._drain();
   assert.equal(reads.length, 1, 'not yet');
-  await sleep(500); await stream._drain();
+  // The gap ends 1000 ms after the first read (at about 300 ms, after the debounce): about 1300 ms in. Checked well after
+  // that, at about 1700 ms, so a slow machine's timers don't land the read just after the check.
+  await sleep(900); await stream._drain();
   assert.equal(reads.length, 2);
   // Two more traders: the minute's allowance (2) is used, so the third read waits its turn rather than being dropped.
   trade(L2);
