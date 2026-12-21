@@ -793,6 +793,7 @@ async function confirmFills() {
   if (!rows.length) return;
   const statuses = (await rpc.solanaRpc('getSignatureStatuses', [rows.map(r => r.signature), { searchTransactionHistory: false }]))?.value || [];
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
+  let stopped = null;
   for (const [i, f] of rows.entries()) {
     const s = statuses[i];
     const failed = async (error, retryMs = RETRY_MS.failed) => {
@@ -801,13 +802,9 @@ async function confirmFills() {
     };
     if (!s) {
       if (height !== null && f.last_valid_block_height && Number(height) > Number(f.last_valid_block_height)) await failed('it didn\'t land before its blockhash expired');
-      else if (f.sent_via !== 'public' && !f.public_at && f.raw_tx && Date.now() - new Date(f.created_at).getTime() > privateSend.graceMs()) {
-        // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
-        await db.query(`UPDATE solana_order_fills SET public_at = now() WHERE id = $1`, [f.id]);
-        await rpc.solanaRpc('sendTransaction', [f.raw_tx, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }])
-          .then(() => logger.warn('solana orders: a fill hadn\'t landed privately; sent the usual way too', { order: f.order_id, signature: f.signature, via: f.sent_via }))
-          .catch(err => logger.warn('solana orders: a fill not resent', { order: f.order_id, error: err.message }));
-      }
+      // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way,
+      // never while the emergency stop is on (it holds every fill, as the tick does; read once a pass).
+      else await resendPublic(f, 'solana_order_fills', () => (stopped ??= autoStopped()), 'solana orders: a fill');
       continue;
     }
     if (s.err) {
@@ -879,24 +876,54 @@ async function withTips(make, tips) {
   return ready;
 }
 
-/** A tip transfer from the executor in a fill, and the lookup tables without the tip accounts (Jito's rule). */
+/**
+ * A tip transfer from the executor in a fill, and the lookup tables with the tip accounts never taken from them (Jito's
+ * rule). Each is masked in place by the table's own address (never an account of the transaction), so every other entry
+ * keeps its index: the chain reads the index, not the address (as trade/solana.js does).
+ */
 function addTips(instructions, tables, tips, executor) {
   const accounts = tips.map(t => t.account);
   return {
     instructions: [...instructions, ...tips.map(t => op.transfer({ from: executor, to: t.account, lamports: t.lamports }))],
-    tables: tips.length ? Object.fromEntries(Object.entries(tables).map(([k, list]) => [k, list.filter(a => !accounts.includes(a))])) : tables,
+    tables: tips.length ? Object.fromEntries(Object.entries(tables).map(([k, list]) => [k, list.map(a => (accounts.includes(a) ? k : a))])) : tables,
   };
 }
 
+/** Whether RektBull's emergency stop for automatic trading is on now. */
+const autoStopped = () => require('../admin/stops').isStopped('auto_trading');
+
 /**
  * Sends a recorded transaction the executor signed: privately to each route it tips (privateSend.sendSolana), and the
- * usual way at once when it tips none or none took it (markPublic records that), since nothing waits on a relay.
- * Throws only if the usual way refused it.
+ * usual way at once when it tips none or none took it, since nothing waits on a relay. `markPublic` records that once
+ * the usual way took it (so a send cut short before then is sent again after the grace period). `held()`, when given,
+ * is read just before the usual way: true (the emergency stop, for what it holds) sends nothing more. Throws only if
+ * the usual way refused it or it was held.
  */
-async function sendSigned(wire, tips, markPublic) {
+async function sendSigned(wire, tips, markPublic, held = null) {
   if (tips.length && (await privateSend.sendSolana(wire, tips)).accepted.length) return;
-  if (tips.length) await markPublic();
+  if (held && await held()) throw new Error('RektBull\'s emergency stop for automatic trading is on');
   await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+  // Sent: a failure to note it only means it's sent the usual way once more later (the same signature: it lands once).
+  if (tips.length) await markPublic().catch(err => logger.warn('solana: a send the usual way not noted', { error: err.message }));
+}
+
+/**
+ * The same signed transaction the usual way, once its private routes haven't landed it in the grace period, and only
+ * once the usual way took it is it noted (`public_at`), so an RPC that can't be reached, or a worker stopped first,
+ * leaves it to the next pass until its blockhash expires. Never while `held` (the emergency stop, for what it holds).
+ */
+async function resendPublic(row, table, held, what) {
+  if (row.sent_via === 'public' || row.public_at || !row.raw_tx || Date.now() - new Date(row.created_at).getTime() <= privateSend.graceMs()) return 'not due';
+  if (held && await held()) return 'held';
+  try {
+    await rpc.solanaRpc('sendTransaction', [row.raw_tx, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+  } catch (err) {
+    logger.warn(`${what} not resent; tried again next pass`, { id: row.id, error: err.message });
+    return 'failed';
+  }
+  await db.query(`UPDATE ${table} SET public_at = now() WHERE id = $1`, [row.id]);
+  logger.warn(`${what} hadn't landed privately; sent the usual way too`, { id: row.id, signature: row.signature, via: row.sent_via });
+  return 'sent';
 }
 
 /** One fill of a triggered order. Records what happened; throws only on a bug. */
@@ -1044,7 +1071,8 @@ async function attempt(row, cfg, exec) {
     await db.query(`UPDATE solana_orders SET last_attempt_at = now(), attempts = attempts + 1, next_attempt_at = now() + interval '30 seconds', updated_at = now() WHERE id = $1`, [row.id]);
     try {
       // Privately where it tips, and the usual way at once if none took it, since an exit must never wait on a relay.
-      await sendSigned(wire, ready.tips, () => db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]));
+      // The emergency stop read again just before the usual way (it holds every fill).
+      await sendSigned(wire, ready.tips, () => db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]), autoStopped);
     } catch (err) {
       await db.query(`UPDATE solana_order_fills SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
     }
@@ -1088,5 +1116,5 @@ module.exports = {
   config, ready, programCheck, prepare, confirm, cancel, refresh, list, memeWatchSignal, copySellSignal, tick, terms, worstCase, tokenAccount, exitsForBuy, recordExits, setup,
   _attempt: attempt, _reconcile: reconcile, _triggers: triggers, _confirmFills: confirmFills,
   // Shared with the graduation sniper (trade/sniper.js), which sends budget buys and sales the same way.
-  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, withTips, addTips, sendSigned, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
+  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, withTips, addTips, sendSigned, resendPublic, autoStopped, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
 };

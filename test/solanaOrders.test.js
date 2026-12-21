@@ -92,6 +92,22 @@ test('the executor key: KMS Ed25519 checked before use, a dev key only off mainn
   } finally { Object.assign(env, saved); ex._reset(); }
 });
 
+test('tips never through a lookup table: masked in place, so every other entry keeps its index', () => {
+  const T = 'SysvarC1ock11111111111111111111111111111111';
+  const [A, B, TIP, EXEC] = ['So11111111111111111111111111111111111111112', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5', 'SysvarRent111111111111111111111111111111111'];
+  const r = orders.chain.addTips([], { [T]: [A, TIP, B] }, [{ route: 'jito', account: TIP, lamports: 1000 }], EXEC);
+  assert.deepEqual(r.tables[T], [A, T, B], 'B is still at index 2, where the chain has it');
+  assert.equal(r.instructions.length, 1);
+  // Compiled: an instruction's B is read from the table at index 2 (removing the tip would have made it 1: the tip's).
+  const k = require('@solana/kit');
+  const ix = { programAddress: k.address('ComputeBudget111111111111111111111111111111'), accounts: [{ address: k.address(B), role: k.AccountRole.WRITABLE }], data: new Uint8Array([1]) };
+  const t = orders.chain.addTips([ix], { [T]: [A, TIP, B] }, [{ route: 'jito', account: TIP, lamports: 1000 }], EXEC);
+  const c = require('../src/trade/solanaOrderTx').compile({ payer: EXEC, instructions: t.instructions, blockhash: 'GHtXQBsoZHVnNFa9YevAzFr17DJjgHXk3ycTKD5xD3Zi', lastValidBlockHeight: 1, tables: t.tables });
+  const lookups = k.getCompiledTransactionMessageDecoder().decode(c.tx.messageBytes).addressTableLookups;
+  assert.deepEqual(lookups.map(l => [l.lookupTableAddress, [...l.writableIndexes], [...l.readonlyIndexes]]), [[T, [2], []]], 'and the tip account is named in the transaction itself');
+  assert.deepEqual(orders.chain.addTips([], { [T]: [A] }, [], EXEC).tables, { [T]: [A] });
+});
+
 test('an order\'s terms: the trigger, the floor after the 1% fee, and the worst case in plain words', () => {
   const s = { stop_loss_pct: 20, take_profit_pct: 50 };
   const stop = orders.terms('stop_loss', SOL, {}, s);
@@ -316,8 +332,13 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   assert.ok(decodeTx(toJito[0].body.params[0]).ixs.some(i => i.program === op.P.compute && i.data[0] === 3), 'with a compute-unit price (Sender refuses one without)');
   await orders.tick();
   assert.equal(sent.length, 0, 'within the grace period: Jito only');
-  // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once).
+  // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once);
+  // never while the emergency stop is on (it holds every fill), and noted only once the RPC took it.
   await db.query(`UPDATE solana_order_fills SET created_at = now() - interval '20 seconds'`);
+  await require('../src/admin/stops').set('auto_trading', true, { wallet: 'admin', reason: 'test' });
+  await orders.tick();
+  await require('../src/admin/stops').set('auto_trading', false, { wallet: 'admin', reason: 'test' });
+  assert.deepEqual([sent.length, (await db.query('SELECT public_at FROM solana_order_fills')).rows[0].public_at], [0, null], 'held by the stop');
   await orders.tick();
   assert.equal(sent.length, 1);
   assert.equal(sent[0], toJito[0].body.params[0]);

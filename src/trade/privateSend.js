@@ -26,7 +26,8 @@
  */
 const axios = require('axios');
 const env = require('../config/env');
-const { track } = require('../providers/usage');
+const usage = require('../providers/usage');
+const track = (provider, fn) => usage.track(provider, fn); // read at each call (a test can watch what's counted)
 const { cached } = require('../lib/cache');
 const logger = require('../config/logger');
 
@@ -144,8 +145,11 @@ async function sendJito(wire) {
     tried.push(r.u);
     if (r.at > Date.now()) await new Promise(res => setTimeout(res, r.at - Date.now()));
     try {
-      const data = await track('jito', () => transport(`${r.u}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000));
-      if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
+      // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+      await track('jito', async () => {
+        const data = await transport(`${r.u}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000);
+        if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
+      });
       return { ok: true, region: host(r.u) };
     } catch (err) {
       error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
@@ -192,14 +196,31 @@ function senderTip() {
 /** The least priority price (micro-lamports a unit) a fill may have: Sender refuses one with no compute-unit price. */
 const leastPriorityPrice = () => (senderOn() ? 1 : 0);
 
+/**
+ * Text from Sender's reply with its URL and key taken out (the key is in HELIUS_SENDER_URL, a secret), before it's
+ * logged or kept: the configured URL, its query values, any URL, and anything written as a key.
+ */
+function scrubSender(text) {
+  let s = String(text);
+  const raw = String(env.heliusSenderUrl || '').trim();
+  if (raw) {
+    s = s.split(raw).join('[Sender URL]');
+    try { for (const v of new URL(raw).searchParams.values()) if (v.length >= 6) s = s.split(v).join('[key]'); } catch { /* not a URL: nothing more to take out */ }
+  }
+  return s.replace(/https?:\/\/\S+/gi, '[URL]').replace(/(api[-_]?key|apikey|token|key)([=:]\s*)[^\s&"',]+/gi, '$1$2[key]');
+}
+
 /** A signed Solana transaction (base64, with Sender's tip in it) to Helius Sender: { ok, error }. Never thrown. */
 async function sendSender(wire) {
   try {
-    const data = await track('helius-sender', () => transport(senderUrl(), { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }] }, 5000));
-    if (data?.error) throw new Error(data.error.message || 'refused');
+    // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+    await track('helius-sender', async () => {
+      const data = await transport(senderUrl(), { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }] }, 5000);
+      if (data?.error) throw new Error(scrubSender(data.error.message || 'refused'));
+    });
     return { ok: true };
   } catch (err) {
-    const error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+    const error = scrubSender(err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
     logger.warn('private send: Helius Sender didn\'t take a fill', { error });
     return { ok: false, error };
   }
@@ -299,7 +320,7 @@ async function noOpFor(rawTx, exec, p, label) {
 
 module.exports = {
   relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
-  senderOn, senderTip, sendSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
+  senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },
   _resetSpacing: () => nextFree.clear(),
 };

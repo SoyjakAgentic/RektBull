@@ -241,7 +241,9 @@ async function send({ instructions, cfg, exec, record, urgent = true, tables = [
     [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, privateSend.viaOf(ready.tips),
       record.check_record || null, record.check_deadline ?? null, wire, ready.tips.length ? ready.tips.reduce((a, t) => a + t.lamports, 0) : null]);
   try {
-    await orders.chain.sendSigned(wire, ready.tips, () => db.query(`UPDATE sol_budget_trades SET public_at = now() WHERE signature = $1`, [sigText]));
+    // A buy is held by the emergency stop, read again just before the usual way; a sale never is (exits run under it).
+    await orders.chain.sendSigned(wire, ready.tips, () => db.query(`UPDATE sol_budget_trades SET public_at = now() WHERE signature = $1`, [sigText]),
+      record.side === 'buy' ? orders.chain.autoStopped : null);
   } catch (err) {
     await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
   }
@@ -553,17 +555,14 @@ async function confirmTrades() {
   if (!rows.length) return;
   const st = await rpc.solanaRpc('getSignatureStatuses', [rows.map(t => t.signature), { searchTransactionHistory: false }]);
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
+  let stopped = null;
   for (const [i, t] of rows.entries()) {
     const s = st?.value?.[i];
     if (!s) {
       if (height !== null && t.last_valid_block_height && height > Number(t.last_valid_block_height)) await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = 'expired: it never landed' WHERE id = $1`, [t.id]);
-      else if (t.sent_via !== 'public' && !t.public_at && t.raw_tx && Date.now() - new Date(t.created_at).getTime() > privateSend.graceMs()) {
-        // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
-        await db.query(`UPDATE sol_budget_trades SET public_at = now() WHERE id = $1`, [t.id]);
-        await rpc.solanaRpc('sendTransaction', [t.raw_tx, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }])
-          .then(() => logger.warn('sniper: a budget trade hadn\'t landed privately; sent the usual way too', { trade: t.id, signature: t.signature, via: t.sent_via }))
-          .catch(err => logger.warn('sniper: a budget trade not resent', { trade: t.id, error: err.message }));
-      }
+      // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
+      // A buy never while the emergency stop is on (read once a pass); a sale always (exits run under it).
+      else await orders.chain.resendPublic(t, 'sol_budget_trades', t.side === 'buy' ? () => (stopped ??= orders.chain.autoStopped()) : null, 'sniper: a budget trade');
       continue;
     }
     if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') continue;

@@ -97,6 +97,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   const sent = [];
   const notFound = new Set(); // signatures the chain doesn't have yet
   let landedLogs = [];
+  let rpcDown = false;
   rpc.solanaRpc = async (method, params) => {
     switch (method) {
       case 'getAccountInfo': return { value: params[0] === PROGRAM ? { executable: true, data: { parsed: { info: { programData: 'PD' } } } } : { data: { parsed: { info: { authority: null } } } } };
@@ -110,7 +111,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
         const place = ixs.find(i => i.program === PROGRAM && i.data.subarray(0, 8).equals(op.DISC.placeBudget));
         return { value: { err: null, unitsConsumed: 50_000, logs: [], accounts: place ? [{ data: [budgetFromPlace(place).toString('base64'), 'base64'] }] : [] } };
       }
-      case 'sendTransaction': sent.push(params[0]); return 'ok';
+      case 'sendTransaction': if (rpcDown) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); sent.push(params[0]); return 'ok';
       case 'getSignatureStatuses': return { value: params[0].map(sig => (notFound.has(sig) ? null : { confirmationStatus: 'confirmed', err: null })) };
       case 'getTransaction': return { meta: { err: null, logMessages: landedLogs } };
       default: throw new Error(`unexpected RPC ${method}`);
@@ -223,11 +224,31 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   await sniper.confirmTrades();
   assert.equal(sent.length, sentBefore, 'within the grace period: Jito and Sender only');
   await db.query(`UPDATE sol_budget_trades SET created_at = now() - interval '20 seconds' WHERE signature = 'PRIVATESIG'`);
+  const publicAt = async sig => (await db.query(`SELECT public_at FROM sol_budget_trades WHERE signature = $1`, [sig])).rows[0].public_at;
+  // Never a buy while the emergency stop is on (broadcasting it isn't confirming it); once it's lifted, it is.
+  const stops = require('../src/admin/stops');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
+  await sniper.confirmTrades();
+  assert.deepEqual([sent.length, await publicAt('PRIVATESIG')], [sentBefore, null], 'a buy held by the stop');
+  await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
+  // An RPC that can't be reached: not noted as sent, so the next pass sends it.
+  rpcDown = true;
+  await sniper.confirmTrades();
+  rpcDown = false;
+  assert.equal(await publicAt('PRIVATESIG'), null, 'not noted: the RPC never took it');
   await sniper.confirmTrades();
   await sniper.confirmTrades();
   assert.deepEqual(sent.slice(sentBefore), ['PRIVATERAW'], 'sent the usual way once');
-  assert.ok((await db.query(`SELECT public_at FROM sol_budget_trades WHERE signature = 'PRIVATESIG'`)).rows[0].public_at);
-  await db.query(`DELETE FROM sol_budget_trades WHERE signature = 'PRIVATESIG'`);
+  assert.ok(await publicAt('PRIVATESIG'));
+  // A sale is sent the usual way under the stop all the same (exits run under it).
+  await db.query(`INSERT INTO sol_budget_trades (budget_id, side, mint, amount_in, min_out, signature, last_valid_block_height, sent_via, raw_tx, tip, created_at)
+    VALUES ($1, 'sell', $2, 1, 1, 'PRIVATESELL', 500, 'jito', 'SELLRAW', 10000, now() - interval '20 seconds')`, [p.budget.id, mint]);
+  notFound.add('PRIVATESELL');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
+  await sniper.confirmTrades();
+  await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
+  assert.deepEqual([sent.at(-1), !!(await publicAt('PRIVATESELL'))], ['SELLRAW', true], 'a sale isn\'t held');
+  await db.query(`DELETE FROM sol_budget_trades WHERE signature IN ('PRIVATESIG', 'PRIVATESELL')`);
   notFound.clear();
 
   // 6. The exits can be changed without a signature, never below the onchain rule.

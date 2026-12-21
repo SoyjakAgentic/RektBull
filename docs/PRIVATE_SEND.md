@@ -224,11 +224,22 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    - If the tips would make the transaction bigger than Solana's 1,232 bytes,
      it carries Jito's alone, else Sender's alone, else none (the usual way).
    - If Jito's tip accounts can't be read, it goes without Jito.
-3. **If neither takes it,** it's sent the usual way at once (`public_at`).
+   - A tip account in a lookup table the transaction uses is masked in place
+     (by the table's own address), never removed, so every other account
+     keeps its index in that table: the chain reads the index.
+3. **If neither takes it,** it's sent the usual way at once (`public_at`,
+   noted once the RPC took it). Not a budget buy or an order fill while
+   RektBull's emergency stop (`auto_trading`) is on, read again just before:
+   it's failed as not sent instead. A budget sale is sent all the same (exits
+   run under the stop).
 4. **If it hasn't landed after the grace period,** the same signed transaction
    (same signature, so it lands once at most) is sent the usual way as well.
    The budgets keep their signed transaction for this (`sol_budget_trades.raw_tx`)
-   as order fills do. The blockhash expiry still applies as before.
+   as order fills do. `public_at` is set only once the RPC took it, so a worker
+   stopped first, or an RPC that can't be reached, leaves it to the next pass.
+   Under the emergency stop a budget buy or an order fill isn't sent this way
+   (a sale is); if the stop is lifted before its blockhash expires, it is. The
+   blockhash expiry still applies as before.
 
 **Why both.** Jito reaches only Jito's validators (most of the stake, not all),
 and a bundle waits for the next Jito leader. Sender's staked route reaches the
@@ -250,7 +261,10 @@ at that volume) isn't used.
 never holds an exit. The fallback is the usual way, which is what every fill
 did before this. The user's floor or limit protects them the same either way.
 
-**Every call is counted** (`usage.track`: `private-send:<host>`, `jito` and `helius-sender`).
+**Every call is counted** (`usage.track`: `private-send:<host>`, `jito` and `helius-sender`), and a refusal in
+Jito's or Sender's reply counts as an error there, so the Services screen shows a route that refuses every fill even
+while another lands them. What's logged or kept from Sender's reply has its URL and key taken out (the key is in
+`HELIUS_SENDER_URL`).
 Jito's tip accounts and tip floor are cached (`lib/cache`).
 
 ## Settings

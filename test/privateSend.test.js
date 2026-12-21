@@ -124,6 +124,22 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   assert.deepEqual(toSender[0].body.params, ['AQ==', { encoding: 'base64', skipPreflight: true, maxRetries: 0 }]);
   ps._setTransport(async () => { throw Object.assign(new Error('x'), { response: { status: 429 } }); });
   assert.deepEqual(await ps.sendSender('AQ=='), { ok: false, error: 'HTTP 429' });
+  // A refusal in Sender's reply counts as an error (the Services screen), with its URL and key taken out.
+  const usage = require('../src/providers/usage');
+  const realTrack = usage.track;
+  const counted = [];
+  usage.track = async (provider, fn) => { try { const out = await fn(); counted.push([provider, null]); return out; } catch (err) { counted.push([provider, err.message]); throw err; } };
+  env.heliusSenderUrl = 'https://beta.helius-rpc.com/fast?api-key=secret-key-123';
+  ps._setTransport(async () => ({ error: { message: 'refused at https://beta.helius-rpc.com/fast?api-key=secret-key-123 (key secret-key-123, api-key=other)' } }));
+  const refusal = await ps.sendSender('AQ==');
+  usage.track = realTrack;
+  assert.equal(refusal.ok, false);
+  assert.deepEqual(counted.map(c => c[0]), ['helius-sender']);
+  for (const text of [refusal.error, counted[0][1]]) {
+    assert.ok(text && !/secret-key-123|other|helius-rpc/.test(text), `no key or URL: ${text}`);
+    assert.match(text, /^refused at /);
+  }
+  env.heliusSenderUrl = 'https://beta.helius-rpc.com/fast?api-key=k';
 
   // The tips a fill carries: Jito's (urgent: the 75th percentile) and Sender's, each to an account named in it.
   ps._resetSpacing();

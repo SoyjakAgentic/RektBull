@@ -117,8 +117,10 @@ Settings only the owner can change. Tick each when done.
 - [ ] `HELIUS_SENDER_URL` set on the trade service (a Helius project key, the free plan is enough; a secret:
       the environment's secret settings, never the repo), so Solana fills and budget copies also go through Helius
       Sender's staked route (docs/PRIVATE_SEND.md, built 21 December 2026). Its tips (5,000 lamports a trade, with Jito's
-      about 0.3 SOL a month at 1,000 trades a day) come from the executor's SOL: keep its balance topped up. Check: a
-      landed fill's `sent_via` is `jito+sender`.
+      about 0.3 SOL a month at 1,000 trades a day) come from the executor's SOL: keep its balance topped up. Check:
+      after some fills, the admin panel's Services screen shows `helius-sender` calls and no errors (a refusal in its
+      reply counts as one), and the logs have no "Helius Sender didn't take a fill". `sent_via` (`jito+sender`) only
+      says which tips the fill carried, not which route took it.
 
 Code side of the same list:
 
