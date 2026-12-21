@@ -95,6 +95,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   const g = Buffer.alloc(949); const buyback = addr(); key(buyback).copy(g, ps.BUYBACK_AT);
   put((await ps.fixed()).globalConfig, g, ps.AMM);
   const sent = [];
+  const notFound = new Set(); // signatures the chain doesn't have yet
   let landedLogs = [];
   rpc.solanaRpc = async (method, params) => {
     switch (method) {
@@ -110,7 +111,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
         return { value: { err: null, unitsConsumed: 50_000, logs: [], accounts: place ? [{ data: [budgetFromPlace(place).toString('base64'), 'base64'] }] : [] } };
       }
       case 'sendTransaction': sent.push(params[0]); return 'ok';
-      case 'getSignatureStatuses': return { value: params[0].map(() => ({ confirmationStatus: 'confirmed', err: null })) };
+      case 'getSignatureStatuses': return { value: params[0].map(sig => (notFound.has(sig) ? null : { confirmationStatus: 'confirmed', err: null })) };
       case 'getTransaction': return { meta: { err: null, logMessages: landedLogs } };
       default: throw new Error(`unexpected RPC ${method}`);
     }
@@ -210,6 +211,24 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   const [pos] = (await db.query('SELECT * FROM sol_budget_positions')).rows;
   assert.deepEqual([pos.amount, pos.cost, pos.state], ['190000000000', String(SOL / 10n), 'open']);
   assert.equal((await db.query(`SELECT result->>'delivered' AS d FROM sol_budget_trades WHERE side = 'buy'`)).rows[0].d, '190000000000');
+  // Each trade keeps the transaction the executor signed (the usual way here: Jito and Sender are off in tests).
+  const { rows: [bt] } = await db.query(`SELECT raw_tx, sent_via, tip, public_at FROM sol_budget_trades WHERE side = 'buy'`);
+  assert.deepEqual([sent.includes(bt.raw_tx), bt.sent_via, bt.tip, bt.public_at], [true, 'public', null, null]);
+  // One sent privately that hasn't landed: within the grace period, left alone; after it, the same signed transaction
+  // the usual way, once (the same signature, so it lands once at most).
+  await db.query(`INSERT INTO sol_budget_trades (budget_id, side, mint, amount_in, min_out, signature, last_valid_block_height, sent_via, raw_tx, tip)
+    VALUES ($1, 'buy', $2, 1, 1, 'PRIVATESIG', 500, 'jito+sender', 'PRIVATERAW', 10000)`, [p.budget.id, mint]);
+  notFound.add('PRIVATESIG');
+  const sentBefore = sent.length;
+  await sniper.confirmTrades();
+  assert.equal(sent.length, sentBefore, 'within the grace period: Jito and Sender only');
+  await db.query(`UPDATE sol_budget_trades SET created_at = now() - interval '20 seconds' WHERE signature = 'PRIVATESIG'`);
+  await sniper.confirmTrades();
+  await sniper.confirmTrades();
+  assert.deepEqual(sent.slice(sentBefore), ['PRIVATERAW'], 'sent the usual way once');
+  assert.ok((await db.query(`SELECT public_at FROM sol_budget_trades WHERE signature = 'PRIVATESIG'`)).rows[0].public_at);
+  await db.query(`DELETE FROM sol_budget_trades WHERE signature = 'PRIVATESIG'`);
+  notFound.clear();
 
   // 6. The exits can be changed without a signature, never below the onchain rule.
   await assert.rejects(sniper.setExits(account, p.budget.id, { stop_loss_pct: 60 }), /stop_loss_pct must be between 1 and 50/);

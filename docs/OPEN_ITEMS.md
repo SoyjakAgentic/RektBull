@@ -114,6 +114,11 @@ Settings only the owner can change. Tick each when done.
       the repo; docs/POLYMARKET.md, "The live feed"). Hyperliquid's feed needs no setting. GMX's alerts feed needs
       `RPC_WS_ARBITRUM` on the worker (docs/GMX.md, "The live feed"). Check: the Health tab shows the copy feeds `live`
       once someone follows a trader on each.
+- [ ] `HELIUS_SENDER_URL` set on the trade service (a Helius project key, the free plan is enough; a secret:
+      the environment's secret settings, never the repo), so Solana fills and budget copies also go through Helius
+      Sender's staked route (docs/PRIVATE_SEND.md, built 21 December 2026). Its tips (5,000 lamports a trade, with Jito's
+      about 0.3 SOL a month at 1,000 trades a day) come from the executor's SOL: keep its balance topped up. Check: a
+      landed fill's `sent_via` is `jito+sender`.
 
 Code side of the same list:
 

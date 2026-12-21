@@ -8,7 +8,7 @@ const env = require('../src/config/env');
 const cache = require('../src/lib/cache');
 const ps = require('../src/trade/privateSend');
 
-test('private submission: relays, the Jito tip, spacing and refusals', async t => {
+test('private submission: relays, the Jito tip, regions and refusals, Helius Sender', async t => {
   const saved = { ...env };
   t.after(() => { Object.assign(env, saved); ps._setTransport(async () => { throw new Error('no network in tests'); }, async () => { throw new Error('no network in tests'); }); });
 
@@ -35,7 +35,8 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
   assert.equal(defaults({ NODE_ENV: 'production' })[0].bsc.length, 2);
   assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] }, '']);
   assert.equal(defaults({ KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION: 'projects/p/k/1' })[0].bsc.length, 2, 'the budgets\' executor key too (Meme and DEX Budgets)');
-  assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, 'https://mainnet.block-engine.jito.wtf']);
+  const regions = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'].map(r => `https://${r}.mainnet.block-engine.jito.wtf`);
+  assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, regions.join(',')], 'Jito\'s 8 regions, nearest us-central1 first');
   assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1', SOLANA_JITO_URL: 'off', MEME_PRIVATE_SEND: '{}' }), [{}, '']);
   env.memePrivateSend = { bsc: ['https://rpc.48.club', 'http://insecure.example', 'https://bsc.blockrazor.xyz/fullprivacy'] };
   assert.deepEqual(ps.relays('bsc'), ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy']);
@@ -74,16 +75,77 @@ test('private submission: relays, the Jito tip, spacing and refusals', async t =
   ps._setTransport(async () => ({}), async () => { throw new Error('down'); }); fresh();
   assert.equal(await ps.tipLamports(true), ps.JITO_MIN_TIP, 'unreadable: the minimum');
 
-  // Jito: sends a second apart (its limit is one a second from an address); a refusal is reported, not thrown.
-  env.solanaJitoUrl = 'https://mainnet.block-engine.jito.wtf/';
+  // Jito: one send a second per block engine (its limit is one a second from an address in each region). Sends at the
+  // same moment take different regions; with every region used in the last second, none waits: { ok: false } at once.
+  env.solanaJitoUrl = 'https://ny.mainnet.block-engine.jito.wtf/, https://slc.mainnet.block-engine.jito.wtf, http://insecure.example';
+  assert.deepEqual(ps.jitoUrls(), ['https://ny.mainnet.block-engine.jito.wtf', 'https://slc.mainnet.block-engine.jito.wtf'], 'https only');
   assert.equal(ps.jitoOn(), true);
   const at = [];
-  ps._setTransport(async (url, body) => { at.push({ url, t: Date.now(), body }); return at.length === 1 ? { result: 'sig' } : { error: { message: 'rate limited' } }; });
-  assert.deepEqual(await ps.sendJito('AQ=='), { ok: true });
-  assert.deepEqual(await ps.sendJito('AQ=='), { ok: false, error: 'rate limited' });
-  assert.ok(at[1].t - at[0].t >= 1000, 'spaced a second apart');
-  assert.equal(at[0].url, 'https://mainnet.block-engine.jito.wtf/api/v1/transactions?bundleOnly=true');
+  ps._setTransport(async (url, body) => { at.push({ url, t: Date.now(), body }); return { result: 'sig' }; });
+  const t0 = Date.now();
+  const three = await Promise.all([ps.sendJito('AQ=='), ps.sendJito('Ag=='), ps.sendJito('Aw==')]);
+  assert.deepEqual(three.map(r => r.ok), [true, true, false], 'two regions, two sends; the third isn\'t held a second');
+  assert.deepEqual(three.map(r => r.region), ['ny.mainnet.block-engine.jito.wtf', 'slc.mainnet.block-engine.jito.wtf', undefined]);
+  assert.match(three[2].error, /used in the last second/);
+  assert.ok(Date.now() - t0 < 300, 'nothing waited on Jito');
+  assert.equal(at[0].url, 'https://ny.mainnet.block-engine.jito.wtf/api/v1/transactions?bundleOnly=true');
   assert.deepEqual(at[0].body.params, ['AQ==', { encoding: 'base64' }]);
+  // A region free within 300 ms is waited for; one that says it's rate limited is passed over for the next free one.
+  ps._resetSpacing();
+  env.solanaJitoUrl = 'https://ny.mainnet.block-engine.jito.wtf,https://slc.mainnet.block-engine.jito.wtf';
+  at.length = 0;
+  ps._setTransport(async (url, body) => { at.push({ url, body }); return url.includes('//ny.') ? { error: { message: 'Network congested. Endpoint is globally rate limited.' } } : { result: 'sig' }; });
+  assert.deepEqual(await ps.sendJito('AQ=='), { ok: true, region: 'slc.mainnet.block-engine.jito.wtf' });
+  assert.deepEqual(at.map(a => new URL(a.url).hostname), ['ny.mainnet.block-engine.jito.wtf', 'slc.mainnet.block-engine.jito.wtf']);
+  // Any other refusal isn't tried elsewhere: reported, not thrown.
+  ps._resetSpacing();
+  ps._setTransport(async () => ({ error: { message: 'bundle contains an expired blockhash' } }));
+  assert.deepEqual(await ps.sendJito('AQ=='), { ok: false, error: 'bundle contains an expired blockhash' });
+
+  // Helius Sender: off until HELIUS_SENDER_URL is set (https only); always its staked-only route with MEV Protect.
+  env.heliusSenderUrl = '';
+  assert.equal(ps.senderOn(), false);
+  assert.equal(ps.leastPriorityPrice(), 0);
+  env.heliusSenderUrl = 'http://beta.helius-rpc.com/fast?api-key=k';
+  assert.equal(ps.senderOn(), false, 'never plain http (the key is in the URL)');
+  env.heliusSenderUrl = 'https://beta.helius-rpc.com/fast?api-key=k';
+  assert.equal(ps.senderOn(), true);
+  assert.equal(ps.leastPriorityPrice(), 1, 'Sender refuses a transaction with no compute-unit price');
+  env.solanaSenderTipLamports = 1000;
+  const st = ps.senderTip();
+  assert.ok(ps.SENDER_TIP_ACCOUNTS.includes(st.account));
+  assert.equal(st.lamports, ps.SENDER_MIN_TIP, 'never under Sender\'s minimum on its staked-only route');
+  env.solanaSenderTipLamports = 8000;
+  const toSender = [];
+  ps._setTransport(async (url, body) => { toSender.push({ url, body }); return { result: 'sig' }; });
+  assert.deepEqual(await ps.sendSender('AQ=='), { ok: true });
+  const su = new URL(toSender[0].url);
+  assert.deepEqual([su.hostname, su.searchParams.get('api-key'), su.searchParams.get('swqos_only'), su.searchParams.get('mev-protect')], ['beta.helius-rpc.com', 'k', 'true', 'true']);
+  assert.deepEqual(toSender[0].body.params, ['AQ==', { encoding: 'base64', skipPreflight: true, maxRetries: 0 }]);
+  ps._setTransport(async () => { throw Object.assign(new Error('x'), { response: { status: 429 } }); });
+  assert.deepEqual(await ps.sendSender('AQ=='), { ok: false, error: 'HTTP 429' });
+
+  // The tips a fill carries: Jito's (urgent: the 75th percentile) and Sender's, each to an account named in it.
+  ps._resetSpacing();
+  ps._setTransport(async (url, body) => (body?.method === 'getTipAccounts' ? { result: ['96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5'] } : { result: 'sig' }),
+    async () => [{ landed_tips_50th_percentile: 0.0000016, landed_tips_75th_percentile: 0.0000051 }]);
+  fresh();
+  const tips = await ps.solanaTips(true);
+  assert.deepEqual(tips.map(x => [x.route, x.lamports]), [['jito', 5100], ['sender', 8000]]);
+  assert.equal(tips[0].account, '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5');
+  assert.deepEqual([ps.viaOf(tips), ps.viaOf([tips[1]]), ps.viaOf([])], ['jito+sender', 'sender', 'public']);
+  // Both at once, the same transaction; either taking it is enough.
+  const both = [];
+  ps._setTransport(async (url, body) => { both.push(new URL(url).hostname); return url.includes('helius') ? { error: { message: 'Too many requests' } } : { result: 'sig' }; });
+  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: ['jito'] });
+  assert.deepEqual(both.sort(), ['beta.helius-rpc.com', 'ny.mainnet.block-engine.jito.wtf']);
+  ps._resetSpacing();
+  ps._setTransport(async () => ({ error: { message: 'no' } }));
+  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: [] }, 'none: the caller sends it the usual way');
+  // Jito's tip accounts unreadable: Sender's alone.
+  ps._setTransport(async () => ({ result: [] })); fresh();
+  assert.deepEqual((await ps.solanaTips(false)).map(x => x.route), ['sender']);
+  env.heliusSenderUrl = '';
 
   // Tip accounts: only real-looking addresses; none is an error the order service turns into a plain send.
   ps._setTransport(async () => ({ result: ['not an address'] })); fresh();

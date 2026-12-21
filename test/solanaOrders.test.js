@@ -294,17 +294,26 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
     async url => (url === 'https://bundles.jito.wtf/api/v1/bundles/tip_floor' ? [{ landed_tips_50th_percentile: 0.00001, landed_tips_75th_percentile: 0.00005 }] : null));
   t.after(() => privateSend._setTransport(async () => { throw new Error('no network in tests'); }));
   env.solanaJitoUrl = 'https://mainnet.block-engine.jito.wtf';
+  // And Helius Sender's staked route at the same time (its key is in the URL, a secret), with its own tip.
+  env.heliusSenderUrl = 'https://beta.helius-rpc.com/fast?api-key=test';
+  env.solanaSenderTipLamports = 5000;
   notLanded = true;
   await db.query('UPDATE solana_orders SET next_attempt_at = now() WHERE id = $1', [p.order.id]);
   await orders.tick();
   assert.equal(sent.length, 0, 'not sent the usual way');
-  const toJito = jito.filter(j => j.body.method === 'sendTransaction');
-  assert.equal(toJito.length, 1);
+  const toJito = jito.filter(j => j.body.method === 'sendTransaction' && j.url.includes('jito'));
+  const toSender = jito.filter(j => j.body.method === 'sendTransaction' && j.url.includes('helius'));
+  assert.deepEqual([toJito.length, toSender.length], [1, 1], 'both routes, at the same time');
   assert.equal(toJito[0].url, 'https://mainnet.block-engine.jito.wtf/api/v1/transactions?bundleOnly=true');
-  const tipIx = decodeTx(toJito[0].body.params[0]).ixs.find(i => i.program === op.P.system);
+  assert.equal(toSender[0].body.params[0], toJito[0].body.params[0], 'the same signed transaction (one signature: it lands once)');
+  assert.match(toSender[0].url, /swqos_only=true/);
+  const tipIxs = decodeTx(toJito[0].body.params[0]).ixs.filter(i => i.program === op.P.system);
+  const tipIx = tipIxs[0];
   assert.ok(tipIx, 'the tip is in the fill itself, so it\'s paid only if the fill lands');
   assert.deepEqual([tipIx.accounts[0], TIPS.includes(tipIx.accounts[1])], [exec.address, true], 'from the executor to one of Jito\'s tip accounts, named in the transaction itself');
   assert.equal(tipIx.data.readBigUInt64LE(4), 50_000n, 'a stop-loss tips what most bundles that landed lately paid (the 75th percentile)');
+  assert.deepEqual([tipIxs.length, tipIxs[1].accounts[0], privateSend.SENDER_TIP_ACCOUNTS.includes(tipIxs[1].accounts[1]), tipIxs[1].data.readBigUInt64LE(4)], [2, exec.address, true, 5000n], 'and Sender\'s tip, from the executor');
+  assert.ok(decodeTx(toJito[0].body.params[0]).ixs.some(i => i.program === op.P.compute && i.data[0] === 3), 'with a compute-unit price (Sender refuses one without)');
   await orders.tick();
   assert.equal(sent.length, 0, 'within the grace period: Jito only');
   // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once).
@@ -313,9 +322,10 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   assert.equal(sent.length, 1);
   assert.equal(sent[0], toJito[0].body.params[0]);
   const { rows: [jf] } = await db.query('SELECT sent_via, tip, public_at FROM solana_order_fills');
-  assert.deepEqual([jf.sent_via, Number(jf.tip), !!jf.public_at], ['jito', 50_000, true]);
+  assert.deepEqual([jf.sent_via, Number(jf.tip), !!jf.public_at], ['jito+sender', 55_000, true]);
   notLanded = false;
   env.solanaJitoUrl = '';
+  env.heliusSenderUrl = '';
   const fill = decodeTx(sent[0]);
   assert.deepEqual(Object.keys(fill.t.signatures), [exec.address], 'the executor alone signs');
   assert.ok(crypto.verify(null, Buffer.from(fill.t.messageBytes), crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(k.getAddressEncoder().encode(exec.address))]), format: 'der', type: 'spki' }), Buffer.from(fill.t.signatures[exec.address])));
@@ -429,6 +439,7 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   buyRate = 1.3;
   // Jito refuses it: the usual way at once, never held.
   env.solanaJitoUrl = 'https://mainnet.block-engine.jito.wtf';
+  privateSend._resetSpacing(); // (the last send through Jito was moments ago in this test, not a second)
   jitoAnswer = () => ({ jsonrpc: '2.0', id: 1, error: { code: -32097, message: 'Network congested. Endpoint is globally rate limited.' } });
   await db.query('UPDATE solana_orders SET next_attempt_at = now() WHERE id = $1', [lb.order.id]);
   await orders.tick();

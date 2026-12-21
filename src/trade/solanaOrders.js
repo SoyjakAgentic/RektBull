@@ -801,11 +801,11 @@ async function confirmFills() {
     };
     if (!s) {
       if (height !== null && f.last_valid_block_height && Number(height) > Number(f.last_valid_block_height)) await failed('it didn\'t land before its blockhash expired');
-      else if (f.sent_via === 'jito' && !f.public_at && f.raw_tx && Date.now() - new Date(f.created_at).getTime() > privateSend.graceMs()) {
-        // Not landed through Jito: the same signed transaction (same signature, so it can only land once) the usual way.
+      else if (f.sent_via !== 'public' && !f.public_at && f.raw_tx && Date.now() - new Date(f.created_at).getTime() > privateSend.graceMs()) {
+        // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
         await db.query(`UPDATE solana_order_fills SET public_at = now() WHERE id = $1`, [f.id]);
         await rpc.solanaRpc('sendTransaction', [f.raw_tx, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }])
-          .then(() => logger.warn('solana orders: a fill hadn\'t landed through Jito; sent the usual way too', { order: f.order_id, signature: f.signature }))
+          .then(() => logger.warn('solana orders: a fill hadn\'t landed privately; sent the usual way too', { order: f.order_id, signature: f.signature, via: f.sent_via }))
           .catch(err => logger.warn('solana orders: a fill not resent', { order: f.order_id, error: err.message }));
       }
       continue;
@@ -847,26 +847,56 @@ async function confirmFills() {
 /** Jupiter's swap instruction alone (its setup and cleanup are for a wallet; the executor opens transit's accounts itself). */
 const swapOnly = b => ({ ...b, computeBudgetInstructions: [], setupInstructions: [], cleanupInstruction: null, otherInstructions: [], tipInstruction: null });
 
-/** The executor's priority price (micro-lamports a unit): the 75th percentile of what the swap's accounts paid lately, capped. */
+/**
+ * The executor's priority price (micro-lamports a unit): the 75th percentile of what the swap's accounts paid lately,
+ * capped; at least 1 while Helius Sender is on (it refuses a transaction with no compute-unit price).
+ */
 async function priority(swap, units) {
   const writable = [...new Set(swap.accounts.filter(a => a.isWritable).map(a => a.pubkey))].slice(0, 128);
   const fees = ((await rpc.solanaRpc('getRecentPrioritizationFees', [writable]).catch(() => [])) || []).map(f => Number(f.prioritizationFee)).filter(f => f > 0).sort((a, b) => a - b);
-  if (!fees.length) return 0;
-  return Math.min(fees[Math.floor(fees.length * 0.75)], Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units)));
+  const least = privateSend.leastPriorityPrice();
+  if (!fees.length) return least;
+  return Math.max(least, Math.min(fees[Math.floor(fees.length * 0.75)], Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units))));
 }
 
 /**
- * The Jito tip for a fill: { account, lamports }, or null when Jito's tip accounts can't be read (the fill is then sent
- * the usual way). A stop-loss or a Meme Watch exit tips what most bundles that landed lately paid; others the median.
+ * The tips a fill carries (privateSend.solanaTips): Jito's, and Helius Sender's while it's on. A stop-loss or a Meme
+ * Watch exit (which must land) tips Jito's 75th percentile; others the median.
  */
-async function jitoTip(row) {
-  try {
-    const accounts = await privateSend.tipAccounts();
-    return { account: accounts[crypto.randomInt(accounts.length)], lamports: await privateSend.tipLamports(row.kind === 'stop_loss' || row.kind === 'meme_watch_exit') };
-  } catch (err) {
-    logger.warn('solana orders: Jito\'s tip accounts not read; sending the usual way', { error: err.message });
-    return null;
+const tipsFor = row => privateSend.solanaTips(row.kind === 'stop_loss' || row.kind === 'meme_watch_exit');
+
+/**
+ * A transaction with the tips that fit: all of them, else Jito's alone, else Sender's alone, else none (sent the usual
+ * way). `make(tips)` compiles it.
+ */
+async function withTips(make, tips) {
+  const tries = [tips, ...(tips.length > 1 ? tips.map(t => [t]) : []), []];
+  let ready;
+  for (const t of tries) {
+    ready = await make(t);
+    if (ready.bytes <= otx.MAX_TX_BYTES) return ready;
   }
+  return ready;
+}
+
+/** A tip transfer from the executor in a fill, and the lookup tables without the tip accounts (Jito's rule). */
+function addTips(instructions, tables, tips, executor) {
+  const accounts = tips.map(t => t.account);
+  return {
+    instructions: [...instructions, ...tips.map(t => op.transfer({ from: executor, to: t.account, lamports: t.lamports }))],
+    tables: tips.length ? Object.fromEntries(Object.entries(tables).map(([k, list]) => [k, list.filter(a => !accounts.includes(a))])) : tables,
+  };
+}
+
+/**
+ * Sends a recorded transaction the executor signed: privately to each route it tips (privateSend.sendSolana), and the
+ * usual way at once when it tips none or none took it (markPublic records that), since nothing waits on a relay.
+ * Throws only if the usual way refused it.
+ */
+async function sendSigned(wire, tips, markPublic) {
+  if (tips.length && (await privateSend.sendSolana(wire, tips)).accepted.length) return;
+  if (tips.length) await markPublic();
+  await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
 }
 
 /** One fill of a triggered order. Records what happened; throws only on a bug. */
@@ -974,15 +1004,14 @@ async function attempt(row, cfg, exec) {
         `It fired, but this ${buy ? 'buy' : 'sale'} goes through pump.fun, which needs a volume account for your order address, opened once by your wallet (about ${sol(VOLUME_RENT)} SOL each). Open Orders on Solana on the Trade desk and press "Set up"; the order fills as soon as it's done.`);
     }
     const tables = { ...r.tables, ...own };
-    // Jito (privateSend.js): a tip from the executor to one of Jito's tip accounts, in the fill itself, so it's paid
-    // only if the fill lands. The tip account is never taken from a lookup table (Jito's rule).
-    const tip = privateSend.jitoOn() ? await jitoTip(row) : null;
-    const make = async (units, microLamports, withTip = false) => {
+    // Jito and Helius Sender (privateSend.js): tips from the executor in the fill itself, so they're paid only if the
+    // fill lands. A tip account is never taken from a lookup table (Jito's rule).
+    const tips = await tipsFor(row);
+    const make = async (units, microLamports, withThese = []) => {
       const f = await otx.fillInstructions({ side: buy ? 'buy' : 'sell', program: row.program, executor: exec.address, owner: row.owner, order: row.order_address, token: row.token, tokenProgram: row.token_program, source: row.source, feeWallet: cfg.feeWallet, swap: r.swap, amountIn: amount, units, microLamports, unwrapIn: r.unwrapIn, wrappedOut: r.wrappedOut });
       const bh = await latestBlockhash();
-      const instructions = withTip ? [...f.instructions, op.transfer({ from: exec.address, to: tip.account, lamports: tip.lamports })] : f.instructions;
-      const lookups = withTip ? Object.fromEntries(Object.entries(tables).map(([t, list]) => [t, list.filter(a => a !== tip.account)])) : tables;
-      return { ...bh, ...otx.compile({ payer: exec.address, instructions, ...bh, tables: lookups }), tipped: withTip };
+      const t = addTips(f.instructions, tables, withThese, exec.address);
+      return { ...bh, ...otx.compile({ payer: exec.address, instructions: t.instructions, ...bh, tables: t.tables }), tips: withThese };
     };
     const first = await make(CU_MAX, 0);
     if (first.bytes > otx.MAX_TX_BYTES) {
@@ -1001,26 +1030,21 @@ async function attempt(row, cfg, exec) {
     }
     const units = Math.min(CU_MAX, Math.ceil(Math.max(sim.units, 100_000) * 1.2));
     const price = await priority(r.swap, units);
-    let ready = await make(units, price, !!tip);
-    // A tip that makes the fill too big for one transaction: sent the usual way, without it.
-    if (ready.tipped && ready.bytes > otx.MAX_TX_BYTES) ready = await make(units, price, false);
+    // Tips that make the fill too big for one transaction: fewer, or none (sent the usual way).
+    const ready = await withTips(t => make(units, price, t), tips);
     if (ready.bytes > otx.MAX_TX_BYTES) return later(`the fill is ${ready.bytes} bytes, over Solana's ${otx.MAX_TX_BYTES}`, RETRY_MS.failed);
 
     const signature = await exec.sign(ready.messageBytes, `solana_fill:${row.id}`);
     const sigText = b58encode(signature);
     const wire = otx.withSignature(ready.tx, exec.address, signature);
-    // Recorded before it's sent, so a crash between the two can't lose track of it (one meant for Jito is sent the usual
-    // way once its grace period is over, the same transaction).
+    // Recorded before it's sent, so a crash between the two can't lose track of it (one sent privately is sent the
+    // usual way once its grace period is over, the same transaction).
     await db.query(`INSERT INTO solana_order_fills (order_id, signature, amount_in, quoted_out, route, last_valid_block_height, raw_tx, sent_via, tip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [row.id, sigText, amount.toString(), r.quotedOut.toString(), r.label, ready.lastValidBlockHeight, wire, ready.tipped ? 'jito' : 'public', ready.tipped ? tip.lamports : null]);
+      [row.id, sigText, amount.toString(), r.quotedOut.toString(), r.label, ready.lastValidBlockHeight, wire, privateSend.viaOf(ready.tips), ready.tips.length ? ready.tips.reduce((a, t) => a + t.lamports, 0) : null]);
     await db.query(`UPDATE solana_orders SET last_attempt_at = now(), attempts = attempts + 1, next_attempt_at = now() + interval '30 seconds', updated_at = now() WHERE id = $1`, [row.id]);
-    if (ready.tipped) {
-      if ((await privateSend.sendJito(wire)).ok) return;
-      // Jito refused it: the usual way at once, since an exit must never wait on Jito.
-      await db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]);
-    }
     try {
-      await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+      // Privately where it tips, and the usual way at once if none took it, since an exit must never wait on a relay.
+      await sendSigned(wire, ready.tips, () => db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]));
     } catch (err) {
       await db.query(`UPDATE solana_order_fills SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
     }
@@ -1064,5 +1088,5 @@ module.exports = {
   config, ready, programCheck, prepare, confirm, cancel, refresh, list, memeWatchSignal, copySellSignal, tick, terms, worstCase, tokenAccount, exitsForBuy, recordExits, setup,
   _attempt: attempt, _reconcile: reconcile, _triggers: triggers, _confirmFills: confirmFills,
   // Shared with the graduation sniper (trade/sniper.js), which sends budget buys and sales the same way.
-  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, jitoTip, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
+  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, withTips, addTips, sendSigned, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
 };

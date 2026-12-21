@@ -650,12 +650,14 @@ Rules shared by both chains: `src/trade/exitRules.js`. Migration 045.
 
 ## Private submission (built 25 November 2026)
 
-Fills go to Jito as single-transaction bundles (`bundleOnly=true`), with the
-executor's tip to one of Jito's tip accounts inside the fill. The tip is paid
-only if the fill lands, and is never taken from a lookup table. A stop-loss or
-a Meme Watch exit tips the 75th percentile of what landed lately; others tip
-the median. The tip is at least 1,000 lamports and at most 0.0002 SOL by
-default. A fill Jito refuses, or one that hasn't landed within 12 seconds,
+Fills go to Jito as single-transaction bundles (`bundleOnly=true`), to the
+regional block engine free soonest, and (while `HELIUS_SENDER_URL` is set) to
+Helius Sender's staked route at the same time, with the executor's tips to each
+inside the fill. The tips are paid only if the fill lands, and are never taken
+from a lookup table. A stop-loss or a Meme Watch exit tips Jito's 75th
+percentile of what landed lately; others tip the median; Sender's tip is 5,000
+lamports. Jito's tip is at least 1,000 lamports and at most 0.0002 SOL by
+default. A fill neither takes, or one that hasn't landed within 12 seconds,
 goes the usual way: it's the same signed transaction, so it lands once at
 most. Details, sources and settings: [PRIVATE_SEND.md](PRIVATE_SEND.md).
 

@@ -33,7 +33,9 @@ Migrations run on start.
    the live feed of followed GMX traders;
    `MEME_STREAM_WS_*` for the order triggers and `POLYMARKET_COPY_STREAM_WS`
    (Polygon) for Polymarket copy trading's live feed, on the trade service)
-   carry the same keys: put them in the environment's secret settings.
+   carry the same keys: put them in the environment's secret settings, as
+   `HELIUS_SENDER_URL` (Helius Sender, with the Helius key in it; the trade
+   service, docs/PRIVATE_SEND.md).
 6. A Cloud Build trigger on pushes to `main`.
 
 ## Privacy page
