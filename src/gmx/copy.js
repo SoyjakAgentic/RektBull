@@ -26,6 +26,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const services = require('../admin/services');
@@ -300,15 +301,15 @@ async function tick() {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!lock.ok) return [];
     try {
-      // Since when the feed has been live (null: it isn't). A trader last checked before then isn't covered by it yet.
-      const live = await require('./copyStream').coveredSince().catch(() => null);
+      // The traders the feed covers, each since the pass that subscribed them (null: it isn't live). One checked before
+      // then, or not subscribed yet, is read at the poll's pace (lib/feedCoverage.js).
+      const cov = await require('./copyStream').covering().catch(() => null);
       const { rows } = await db.query(
         `SELECT l.leader FROM gmx_copy_leaders l
          WHERE EXISTS (SELECT 1 FROM gmx_copy_follows f WHERE f.leader = l.leader AND f.status = 'active')
-           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
-             OR (l.checked_at < $3::timestamptz AND l.checked_at < now() - make_interval(secs => $4)))
-         ORDER BY l.checked_at NULLS FIRST LIMIT $2`,
-        [(live ? env.gmxCopyBackstopMs : env.gmxCopyPollMs) / 1000 - 1, env.gmxCopyMaxLeaders, live ? new Date(live) : null, env.gmxCopyPollMs / 1000 - 1]);
+           AND ${coverage.dueSql(2)}
+         ORDER BY l.checked_at NULLS FIRST LIMIT $1`,
+        [env.gmxCopyMaxLeaders, ...coverage.dueParams(cov, env.gmxCopyBackstopMs, env.gmxCopyPollMs)]);
       if (!rows.length) return [];
       const leaders = rows.map(r => r.leader);
       await db.query('UPDATE gmx_copy_leaders SET checked_at = now() WHERE leader = ANY($1)', [leaders]);
@@ -351,10 +352,14 @@ async function readNow(due) {
     const until = Date.now() + FEED_READ_FOR_MS;
     while (left.size) {
       const leaders = [...left.keys()];
-      await db.query('UPDATE gmx_copy_leaders SET checked_at = now() WHERE leader = ANY($1)', [leaders]);
       const read = await chain.positionsMany(leaders);
       const ready = new Map([...read].filter(([l, r]) => r.block >= left.get(l)));
-      if (ready.size) out.push(...await compare(ready, { via: 'feed' }));
+      // Checked only once read at their log's block: a read of an older block (a node behind) never postpones the
+      // poll's backstop, which reads them anyway (#203 review).
+      if (ready.size) {
+        await db.query('UPDATE gmx_copy_leaders SET checked_at = now() WHERE leader = ANY($1)', [[...ready.keys()]]);
+        out.push(...await compare(ready, { via: 'feed' }));
+      }
       left = new Map([...left].filter(([l]) => !ready.has(l)));
       if (!left.size || Date.now() + FEED_RETRY_MS > until) break;
       await sleep(FEED_RETRY_MS);

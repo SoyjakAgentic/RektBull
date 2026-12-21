@@ -209,13 +209,73 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   const { rows: [pos] } = await db.query('SELECT * FROM sol_budget_positions WHERE mint = $1', [coin]);
   assert.deepEqual([pos.venue, pos.dex_venue, pos.pool, pos.copy_wallet], ['dex', 'raydium_amm', fx.pool, leader]);
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM check_decisions WHERE verdict = 'signed'`)).rows[0].n, 1);
+  // Another copy signal for the same coin while that buy is in flight (#206 review): its position isn't replaced, so a
+  // sale decided for it still matches it. Just opened; then its buy sent and not read back; then landed meanwhile.
+  const lifetime = async () => (await db.query('SELECT opened_at FROM sol_budget_positions WHERE id = $1', [pos.id])).rows[0].opened_at.toISOString();
+  const first = await lifetime();
+  // Read back before its buy is recorded (the program has no account for it yet): never deleted as never bought, so
+  // the buy that lands has its row (#206 review). Nor once recorded, while it's sent.
+  await db.query(`CREATE TABLE first_buys AS SELECT * FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  await sniper.reconcile();
+  assert.equal(await lifetime(), first, 'kept: just opened');
+  await db.query(`INSERT INTO sol_budget_trades SELECT * FROM first_buys`);
+  await db.query(`DROP TABLE first_buys`);
+  await db.query(`UPDATE sol_budget_positions SET opened_at = now() - interval '1 hour' WHERE id = $1`, [pos.id]);
+  const { rows: [{ k: sentLifetime }] } = await db.query('SELECT opened_at::text AS k FROM sol_budget_positions WHERE id = $1', [pos.id]);
+  await sniper.reconcile();
+  assert.equal((await db.query('SELECT opened_at::text AS k FROM sol_budget_positions WHERE id = $1', [pos.id])).rows[0]?.k, sentLifetime, 'kept: its buy sent');
+  await db.query(`UPDATE sol_budget_positions SET opened_at = $2::timestamptz WHERE id = $1`, [pos.id, first]);
+  const r2a = await sniper.fireCopy(await sniper.onFollowedBuy(leader, coin, 'sig-dex-2a', leaderTx));
+  assert.equal(r2a.sent, 0, JSON.stringify(r2a));
+  assert.match(JSON.stringify(r2a), /still in flight/);
+  await db.query(`UPDATE sol_budget_positions SET opened_at = now() - interval '1 hour' WHERE id = $1`, [pos.id]);
+  const backdated = await lifetime();
+  const r2b = await sniper.fireCopy(await sniper.onFollowedBuy(leader, coin, 'sig-dex-2b', leaderTx));
+  assert.equal(r2b.sent, 0, JSON.stringify(r2b));
+  assert.match(JSON.stringify(r2b), /still in flight/);
+  assert.equal(await lifetime(), backdated, 'the same lifetime');
+  assert.notEqual(backdated, first);
+  const realAccounts = require('../src/trade/solanaOrders').chain.accounts;
+  let reads = 0;
+  require('../src/trade/solanaOrders').chain.accounts = async addrs => { const got = await realAccounts(addrs); if (addrs.includes(pos.address)) reads++; if (addrs.length === 1 && addrs[0] === pos.address) return [{ landed: true }]; return got; };
+  await db.query(`CREATE TABLE first_buys AS SELECT * FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  let r2c;
+  try { r2c = await sniper.fireCopy(await sniper.onFollowedBuy(leader, coin, 'sig-dex-2c', leaderTx)); } finally { require('../src/trade/solanaOrders').chain.accounts = realAccounts; }
+  await db.query(`INSERT INTO sol_budget_trades SELECT * FROM first_buys`);
+  await db.query(`DROP TABLE first_buys`);
+  assert.equal(r2c.sent, 0, JSON.stringify(r2c));
+  assert.match(JSON.stringify(r2c), /already holds this coin/, 'landed while it was checked: read again before replacing');
+  assert.equal(reads, 2, 'read with the budget, then again just before its row');
+  assert.equal(await lifetime(), backdated, 'the same lifetime');
+  // Bought again while the program has no account for it, though the row is still open (a withdrawal not read back
+  // yet): a fresh position, so a sale decided for the old one never matches it (#206 review).
+  // The first buy set aside meanwhile (this test's chain may sign the same transaction again, in the same second), and
+  // put back after: the rest of the test follows it, not this one.
+  await db.query(`CREATE TABLE first_buys AS SELECT * FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  const s3 = await sniper.onFollowedBuy(leader, coin, 'sig-dex-3', leaderTx);
+  const r3 = await sniper.fireCopy(s3);
+  assert.equal(r3.sent, 1, JSON.stringify(r3));
+  const { rows: [again] } = await db.query(`SELECT id, state, extract(epoch FROM now() - opened_at) AS age FROM sol_budget_positions WHERE id = $1`, [pos.id]);
+  assert.deepEqual([again.state, Number(again.age) < 60], ['open', true], 'a new opened_at: a new lifetime');
+  await db.query(`DELETE FROM sol_budget_trades WHERE side = 'buy'`);
+  await db.query(`INSERT INTO sol_budget_trades SELECT * FROM first_buys`);
+  await db.query(`DROP TABLE first_buys`);
 
   // 5. It lands; then the wallet sells: the copy sells through the same pool, its swap turned around, with the checker's
   //    signature of that sale.
   put(pos.address, positionData({ owner: user.address, budget: p.budget.address, executor: exec.address, mint: coin, checker: checker.address, cost: SOL / 10n, amount: 900_000_000_000n }), PROGRAM);
   await db.query(`UPDATE sol_budget_positions SET amount = 900000000000, cost = $2 WHERE id = $1`, [pos.id, String(SOL / 10n)]);
   await db.query(`UPDATE sol_budget_trades SET state = 'landed'`);
-  assert.equal(await sniper.copySellSignal(leader, coin), 1);
+  // A sale that waited for its confirmation sells only the positions open when it was seen (#203 review).
+  assert.equal(await sniper.copySellSignal(leader, coin, []), 0, 'none was open then: nothing');
+  // Bound as solanaTracker keeps it: each position with its opened_at then (#206 review).
+  const { rows: [{ b }] } = await db.query(`SELECT jsonb_build_object('id', id, 'opened_at', opened_at) AS b FROM sol_budget_positions WHERE id = $1`, [pos.id]);
+  assert.equal(await sniper.copySellSignal(leader, coin, [{ ...b, id: Number(pos.id) + 1 }]), 0, 'opened since: not sold');
+  assert.equal(await sniper.copySellSignal(leader, coin, [{ ...b, opened_at: '2020-01-01T00:00:00+00:00' }]), 0, 'closed and reopened under the same row since: not sold');
+  assert.equal(await sniper.copySellSignal(leader, coin, [b]), 1);
   const before = sent.length;
   await sniper.exits(sniper.config(), () => ex.executor());
   assert.equal(sent.length, before + 1, JSON.stringify((await db.query('SELECT last_error FROM sol_budget_positions')).rows));

@@ -226,6 +226,9 @@ test('the trade records its exits as prepared orders; preview records nothing', 
   await db.query(`UPDATE solana_orders SET state = 'open'`);
   const orders = require('../src/trade/solanaOrders');
   assert.equal(await orders.copySellSignal(USER, PUMP, {}), 0, 'another wallet\'s sale: nothing');
+  // A sale that waited for its confirmation fires only the stop-losses open when it was seen (#203 review).
+  assert.equal(await orders.copySellSignal(COPIED, PUMP, { copy: { wallet: COPIED } }, []), 0, 'none was open then: nothing');
+  assert.equal(await orders.copySellSignal(COPIED, PUMP, { copy: { wallet: COPIED } }, [Number(cp.id) + 1000]), 0, 'opened since: not fired');
   assert.equal(await orders.copySellSignal(COPIED, PUMP, { copy: { wallet: COPIED } }), 1, 'only the copy\'s stop-loss fires');
   const { rows: states } = await db.query(`SELECT copy_wallet, state FROM solana_orders ORDER BY id`);
   assert.deepEqual(states.map(r => r.state), ['open', 'triggered']);
