@@ -92,11 +92,12 @@ async function clobCredentials() {
 const resetCredentials = () => { creds = null; };
 
 /** POST /order with L2 headers: HMAC-SHA256 of timestamp + method + path + body, URL-safe base64. */
-async function postOrder(body) {
+async function postOrder(body, beforePost = () => {}) {
   const c = await clobCredentials();
   const raw = JSON.stringify(body);
   const timestamp = String(Math.floor(Date.now() / 1000));
   const sig = crypto.createHmac('sha256', Buffer.from(c.secret, 'base64')).update(timestamp + 'POST' + '/order' + raw).digest('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  beforePost(); // the last moment the caller can still stop it (copy.js: the read's lease)
   const out = await pm.http.post(`${pm.CLOB}/order`, raw, {
     headers: { 'content-type': 'application/json', POLY_ADDRESS: c.address, POLY_SIGNATURE: sig, POLY_TIMESTAMP: timestamp, POLY_API_KEY: c.key, POLY_PASSPHRASE: c.passphrase },
     timeout: 15000, validateStatus: () => true, transformRequest: [d => d],
@@ -311,7 +312,7 @@ async function exitBlockedReason(sess) {
  * first, to be kept before it's sent: its fills are matched to the account by it (polymarket/fills.js).
  * Returns Polymarket's answer: { success, orderID, status, makingAmount, takingAmount, errorMsg }.
  */
-async function sendAsSession(built, onHash) {
+async function sendAsSession(built, onHash, beforePost) {
   const signer = await sessionSigner();
   const td = built.typed_data;
   const { EIP712Domain, ...types } = td.types;
@@ -319,7 +320,7 @@ async function sendAsSession(built, onHash) {
   const inner = await signer.signTypedData(td.domain, types, td.message);
   const signature = ethers.hexlify(orders.sessionEnvelope(env.polymarketSessionAddress, orders.wrapDepositWalletSignature(td, inner)));
   const c = await clobCredentials();
-  return postOrder({ ...built.body, owner: c.key, order: { ...built.body.order, signature } });
+  return postOrder({ ...built.body, owner: c.key, order: { ...built.body.order, signature } }, beforePost);
 }
 
 /** Can this session trade right now? A reason, or null. */

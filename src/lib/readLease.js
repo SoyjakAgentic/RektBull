@@ -10,6 +10,11 @@
  * still this read's, and takes the trader's row lock until that transaction commits, so no other read can take the
  * lease in between; otherwise it throws LeaseLost, the transaction rolls back, and the read ends having written nothing
  * more.
+ *
+ * A write that can't go in a transaction (an order posted to an exchange) checks `lease.held()` just before it's sent:
+ * it throws LeaseLost unless the last fence started under LEASE_S - POST_MARGIN_S ago, measured on this process's own
+ * clock from before the fence's query was sent. The lease then has at least POST_MARGIN_S left in the database, so no
+ * other read can have taken it when the write goes out (#206 review).
  */
 const crypto = require('crypto');
 const db = require('../config/db');
@@ -17,12 +22,13 @@ const logger = require('../config/logger');
 
 const LEASE_S = 60;
 const RENEW_MS = 20_000;
+const POST_MARGIN_S = 15;
 const TABLES = new Set(['hl_copy_leaders', 'polymarket_copy_leaders']);
 
 class LeaseLost extends Error {}
 
 /** A read with nothing to fence (no row: nobody follows the trader yet). */
-const UNFENCED = { fence: async () => {} };
+const UNFENCED = { fence: async () => {}, held: () => {} };
 
 /**
  * fn(lease) under `leader`'s lease in `table`: { taken: false } while another read of them holds it, else { taken: true,
@@ -40,12 +46,20 @@ async function withLease(table, leader, fn) {
     if (row) return { taken: false };
     return { taken: true, value: await fn(UNFENCED) };
   }
+  let fencedAt = null; // performance.now() as the last fence that held was sent
   const lease = {
     async fence(c = db) {
+      const at = performance.now();
       const { rows: mine } = await c.query(
         `UPDATE ${table} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3 AND reading_until > now() RETURNING 1`,
         [leader, LEASE_S, me]);
       if (!mine.length) throw new LeaseLost(`the read lease on ${leader} lapsed`);
+      fencedAt = at;
+    },
+    held() {
+      if (fencedAt === null || performance.now() - fencedAt >= (LEASE_S - POST_MARGIN_S) * 1000) {
+        throw new LeaseLost(`the read lease on ${leader} was last confirmed too long ago to send`);
+      }
     },
   };
   const renew = setInterval(() => {
@@ -66,4 +80,4 @@ async function withLease(table, leader, fn) {
   }
 }
 
-module.exports = { LEASE_S, LeaseLost, UNFENCED, withLease };
+module.exports = { LEASE_S, POST_MARGIN_S, LeaseLost, UNFENCED, withLease };

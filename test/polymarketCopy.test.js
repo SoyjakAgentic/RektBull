@@ -686,6 +686,26 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(held.length, 1); assert.equal(held[0].status, 'skipped'); assert.match(held[0].error, /stalled before copying it/);
     assert.equal(held[0].order_hash, null);
 
+    // Signed, then a pause (a process frozen past most of the lease) before it's posted: the lease is checked as it's
+    // posted (lease.held), so it isn't sent, though its lease was renewed just before signing (#206 review).
+    const { LEASE_S, POST_MARGIN_S } = require('../src/lib/readLease');
+    const g = trade('BUY', 100, 0.5);
+    leaderTrades = [g, ...leaderTrades];
+    const realNow = performance.now.bind(performance);
+    const realSign = sessionKey.signTypedData;
+    let paused = 0;
+    performance.now = () => realNow() + paused;
+    sessionKey.signTypedData = async function (...args) { paused = (LEASE_S - POST_MARGIN_S) * 1000; return realSign.apply(this, args); };
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends, its lease too old to send on');
+    } finally { performance.now = realNow; sessionKey.signTypedData = realSign; }
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const frozen = await ordersOf((await signalOf(g.transaction_hash)).id);
+    assert.equal(frozen.length, 1); assert.equal(frozen[0].status, 'skipped'); assert.match(frozen[0].error, /stalled before copying it/);
+    assert.ok(frozen[0].order_hash, 'its hash kept as it was signed');
+    assert.equal(await copy.watch(LEADER), 0, 'not copied late by the next read');
+    assert.equal(sent.length, n + 1);
+
     // Lost as it was about to record a sale's order: nothing sold.
     positions.set(WALLET.toLowerCase(), 60);
     const d = trade('SELL', 100, 0.5);

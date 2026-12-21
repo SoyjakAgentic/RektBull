@@ -306,8 +306,11 @@ before Polymarket's own real-time site feed showed the same trade.
   read (300 ms after the first; each trade is copied once whatever reads it). A read whose lease lapsed while it ran (a
   paused process) and is now another read's writes nothing more (#206 review): each trade it records, each copy order it
   records before sending, and its read point are written only while the lease is still its own (`lease.fence`), and
-  the lease is checked again, and renewed for its 60 seconds, just before each copy is signed, so it can't copy a trade
-  after a later read has copied the trader's next one (a copy recorded but not sent is skipped, saying why). A trade it recorded but hadn't copied yet is
+  the lease is checked again, and renewed for its 60 seconds, just before each copy is signed, and the order is posted
+  only if that check started under 45 seconds before (`lease.held`, on the process's own clock), so with at least 15
+  seconds of the lease left no other read can have taken the trader: it can't copy a trade after a later read has
+  copied the trader's next one, even if it paused between signing and posting (a copy recorded but not sent is
+  skipped, saying why). A trade it recorded but hadn't copied yet is
   never copied late: the copy is recorded as skipped, saying why (the next read doesn't take it as new), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
   its fills, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in all, four at once.
 - **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
@@ -315,12 +318,13 @@ before Polymarket's own real-time site feed showed the same trade.
   (30 seconds) instead of every 15. Once it drops, goes quiet for 5½ minutes (it's opened again) or reaches
   `POLYMARKET_COPY_STREAM_DAILY_LOGS` in a UTC day (it closes until the next), every trader is read every 15 seconds
   until the feed has been live since their next read. The day's count is kept in the shared cache, and an instance that
-  takes over the feed (a restart, or another instance) starts from it, read from the database itself, so the allowance
-  isn't spent twice in a day. The count is only ever raised there, and a count that can't be read opens nothing until it
-  is. It's saved with each planning pass and again as an instance gives up the feed, before its lock (#206 review). At
-  most 1% of the day's limit (at least 50 logs) is ever counted and not yet saved: past that (the count's writes
-  failing) the feed closes until a pass saves it, so an instance that stops without saving (a crash) leaves at most
-  that much uncounted.
+  takes over the feed (a restart, or another instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day, and a count that can't be
+  read opens nothing until it is. The shared count is kept ahead of the logs (#206 review): a block of them (1% of the
+  day's limit, at least 50) is added to it before they're counted, the next block once half is used, and with no block
+  left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
+  so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
+  the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
+  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too.
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.

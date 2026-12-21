@@ -82,6 +82,23 @@ async function raiseCount(key, field, n, ttlSeconds, q = db) {
 }
 
 /** The cached value for key, or fn()'s result, stored for ttlSeconds. */
+/**
+ * A count raised ahead of use (raiseCount) set back to what was used, `n`, by the one process that writes it (its lock
+ * held): while it's still at most `upTo` (what that process raised it to), else only raised to n if it's below. So it
+ * gives back what was raised and unused, and never goes below what was used.
+ */
+async function settleCount(key, field, n, upTo, ttlSeconds, q = db) {
+  const mem = Number(memGet(key)?.[field]) || 0;
+  if (mem <= upTo || mem < n) memSet(key, { [field]: n }, ttlSeconds);
+  if (!dbEnabled()) return;
+  await q.query(
+    `INSERT INTO cache (key, value, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))
+     ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
+       value = CASE WHEN COALESCE((cache.value->>$4)::numeric, 0) <= $6 OR COALESCE((cache.value->>$4)::numeric, 0) < $5
+                    THEN EXCLUDED.value ELSE cache.value END`,
+    [key, JSON.stringify({ [field]: n }), ttlSeconds, field, n, upTo],
+  );
+}
 async function cached(key, ttlSeconds, fn) {
   const hit = await get(key);
   if (hit !== undefined) return hit;
@@ -94,4 +111,4 @@ async function purgeExpired() {
   if (dbEnabled()) await db.query('DELETE FROM cache WHERE expires_at <= now()');
 }
 
-module.exports = { cached, get, set, readCount, raiseCount, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };
+module.exports = { cached, get, set, readCount, raiseCount, settleCount, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };

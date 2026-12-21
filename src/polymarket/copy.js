@@ -412,6 +412,7 @@ async function finish(id, status, x = {}) {
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
 async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
+  let posting = false; // past the lease's last check: it goes out
   let answer;
   try {
     // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing. If it can't be
@@ -424,10 +425,14 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {
     }
     const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
-    // The read's lease, once more just before signing (#206 review): renewed for LEASE_S, so no other read takes the
-    // trader, and copies their next trade, before this one is posted; lost, nothing is sent (LeaseLost, see stalledRow).
-    await lease.fence();
-    answer = await auto.sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]); });
+    // The read's lease, once more just before signing, then checked as the order is posted (#206 review): renewed for
+    // LEASE_S, and posted only while most of that is left (lease.held), so no other read can have taken the trader, and
+    // copied their next trade, before this one goes out. Lost or too old, nothing is sent (LeaseLost, see stalledRow).
+    answer = await auto.sendAsSession(built, async hash => {
+      await lease.fence();
+      sent = true;
+      return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+    }, () => { lease.held(); posting = true; });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
@@ -438,8 +443,9 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {
     return await finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
   } catch (err) {
     // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
-    // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash.
-    if (sent) {
+    // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash. Signed and stopped before
+    // posting (the lease), it was never sent.
+    if (sent && !(err instanceof readLease.LeaseLost && !posting)) {
       return finish(row.id, 'unknown', { order_id: answer?.orderID, error: answer
         ? `It was sent, but its result couldn't be recorded (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.`
         : `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });

@@ -64,6 +64,7 @@ function leading(leaders) {
   stream._reset();
   const st = stream._state();
   Object.assign(st, { leading: true, leaders: new Set(leaders) });
+  st.day.reserved = Number.MAX_SAFE_INTEGER; // as if a block of the day's logs were added ahead (planOnce)
   st.conn = evmStream.connect('polygon', env.polymarketCopyStreamWs, {});
   const f = stream.filters();
   st.expected = Object.keys(f).length;
@@ -287,22 +288,61 @@ test('the planning pass: leads, subscribes the followed traders, and holds no co
   await relead();
   await stream.plan();
   assert.equal(stream._state().day.logs, 9, 'what it counted since its last pass, saved on stopping');
-  // Logs counted and not saved (the count's writes failing) stay under 1% of the day's limit (at least 50): past it, the
-  // feed closes until a pass saves the count (#206 review).
-  const unsavedMax = Math.max(50, Math.floor(env.polymarketCopyStreamDailyLogs / 100));
+  // The shared count is kept ahead of the logs (#206 review): a block (1% of the day's limit, at least 50) is added to
+  // it before the block is used, and with none left the feed closes until one is added.
+  const block = Math.max(50, Math.floor(env.polymarketCopyStreamDailyLogs / 100));
+  const shared = () => cache.readCount(`pm:copy:stream:logs:${day}`, 'logs');
   await db.query(`UPDATE polymarket_copy_follows SET status = 'active'`);
   const raise = cache.raiseCount;
-  cache.raiseCount = async () => { throw new Error('the database is busy'); };
-  stream._state().day.logs += unsavedMax;
+  const failing = async () => { throw new Error('the database is busy'); };
+  cache.raiseCount = failing;
+  stream._state().day.logs = stream._state().day.reserved; // the block used up
   assert.deepEqual(await stream.plan(), { usage_unsaved: true });
-  assert.equal(stream._state().conn, null, 'closed while the count is unsaved');
+  assert.equal(stream._state().conn, null, 'not opened without a block');
   cache.raiseCount = raise;
   await stream.plan();
-  assert.ok(stream._state().conn, 'opened once it is saved');
-  assert.equal(stream._state().day.saved, stream._state().day.logs);
-  stream._state().day.logs += unsavedMax - 1;
+  assert.ok(stream._state().conn, 'opened once one is added');
+  assert.equal(stream._state().day.reserved, stream._state().day.logs + block);
+  assert.equal(await shared(), stream._state().day.reserved, 'the shared count is ahead of the logs');
+  stream._state().day.logs = stream._state().day.reserved - Math.ceil(block / 2); // half of it used
   stream._onLog({});
-  assert.equal(stream._state().conn, null, 'and closed again the moment too much is unsaved');
+  await stream._state().reserving;
+  assert.equal(stream._state().day.reserved, stream._state().day.logs + block, 'the next block added as the logs come');
+  assert.ok(stream._state().conn);
+  cache.raiseCount = failing;
+  stream._state().day.logs = stream._state().day.reserved - 1;
+  stream._onLog({});
+  assert.equal(stream._state().conn, null, 'closed the moment the block is used up, none added');
+  await stream._state().reserving;
+  cache.raiseCount = raise;
+  // A leader that stops without giving its block back leaves it counted: the next leader takes it as used, so however
+  // often the lead changes, the day's allowance is never exceeded.
+  const ahead = stream._state().day.reserved;
+  stream._state().restored = false; // stopped as if it died: nothing given back
+  await relead();
+  await stream.plan();
+  assert.equal(stream._state().day.logs, ahead, 'the next leader counts the unused block as used');
+  assert.equal(stream._state().day.reserved, ahead + block);
+  // In a day's last minutes the next day's first block is added too: the new day's from its first log.
+  const tomorrow = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
+  const realNow = Date.now;
+  Date.now = () => Date.parse(`${day}T23:55:00Z`);
+  try { await stream.plan(); } finally { Date.now = realNow; }
+  assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });
+  assert.equal(await cache.readCount(`pm:copy:stream:logs:${tomorrow}`, 'logs'), block);
+  const [today, next] = [stream._state().day, stream._state().next];
+  Object.assign(stream._state(), { day: { date: '2000-01-01', logs: 5, reserved: 9 }, next: { date: day, reserved: block } });
+  stream._onLog({});
+  assert.deepEqual(stream._state().day, { date: day, logs: 1, reserved: block }, 'a new day starts on its own block');
+  assert.equal(stream._state().next, null);
+  assert.ok(stream._state().conn);
+  Object.assign(stream._state(), { day: today, next });
+  // One that stops cleanly gives back the block it didn't use.
+  const used = stream._state().day.logs + 3;
+  stream._state().day.logs = used;
+  await relead();
+  assert.equal(await shared(), used, 'the shared count set back to what was counted');
+  assert.equal(await cache.readCount(`pm:copy:stream:logs:${tomorrow}`, 'logs'), 0, 'and the next day\'s block given back');
   await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped'`);
   await relead();
   await cache.set(`pm:copy:stream:logs:${day}`, { logs: env.polymarketCopyStreamDailyLogs }, 60);

@@ -48,10 +48,18 @@ const STATE_TTL_S = 40;
 // would get the day's whole allowance again (#203 review). Written with each pass's state, read when leading starts.
 const usageKey = date => 'gmx:copy:stream:logs:' + date;
 const USAGE_TTL_S = 2 * 86400;
-// The most logs counted and not yet saved to the shared count (a takeover can miss only those): 1% of the day's limit,
-// at least 50. Past it the feed closes until a pass saves the count.
-const UNSAVED_MAX = () => Math.max(50, Math.floor(env.gmxCopyStreamDailyLogs / 100));
-const unsaved = () => st.day.logs - st.day.saved;
+// The shared count is kept ahead of what's counted (#206 review): a block of logs (1% of the day's limit, at least 50) is
+// added to it before they're counted, so a leader that stops without saving leaves a count that already holds all it
+// used, and at most a block more: however often the lead changes, the day's allowance is never exceeded. With no block
+// left the feed closes until one is added. In a day's last minutes, the next day's first block is added too.
+const RESERVE = () => Math.max(50, Math.floor(env.gmxCopyStreamDailyLogs / 100));
+const left = () => st.day.reserved - st.day.logs;
+const NEXT_DAY_MS = 10 * 60_000;
+function newDay() {
+  const reserved = st.next?.date === today() ? st.next.reserved : 0;
+  st.next = null; // now the day's own block
+  return { date: today(), logs: 0, reserved };
+}
 const STATE_FRESH_MS = 45_000;
 
 // The URL carries the provider's key, so only wss:// (TLS); plain ws:// only to this machine (a local node, no key on the wire).
@@ -62,7 +70,7 @@ const blockOf = b => (typeof b === 'string' && /^0x[0-9a-f]+$/i.test(b) ? parseI
 
 const blank = () => ({
   timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), covered: new Map(),
-  due: new Map(), flushTimer: null, reading: false, reads: [], pending: new Set(), day: { date: today(), logs: 0, saved: 0 }, overBudget: false,
+  due: new Map(), flushTimer: null, reading: false, reads: [], pending: new Set(), day: { date: today(), logs: 0, reserved: 0 }, next: null, reserving: null, overBudget: false,
   status: { last_error: null }, counts: { logs: 0, removed: 0, triggers: 0, reads: 0, waited: 0, signals: 0 }, plans: Promise.resolve(),
 });
 let st = blank();
@@ -113,14 +121,14 @@ function disconnect(why) {
 /* ── Logs → reads ── */
 
 function onLog(log) {
-  if (st.day.date !== today()) st.day = { date: today(), logs: 0, saved: 0 };
+  if (st.day.date !== today()) st.day = newDay();
   st.day.logs++; st.counts.logs++;
-  if (unsaved() >= UNSAVED_MAX() && st.conn) {
-    // Counted but not saved (the shared count's writes are failing): closed until a pass saves it (#206 review).
-    st.status.last_error = `${unsaved()} logs counted but not saved (the day's count couldn't be written): closed until it is`;
-    logger.warn('gmx copy stream: the day\'s log count isn\'t being saved; closed until it is', { unsaved: unsaved() });
+  if (left() <= 0 && st.conn) {
+    // The block added to the shared count is used up and another couldn't be added: closed until a pass adds one.
+    st.status.last_error = `the day's log count couldn't be kept ahead of the logs (${st.day.logs} counted): closed until it is`;
+    logger.warn('gmx copy stream: the day\'s log count couldn\'t be kept ahead; closed until it is', { logs: st.day.logs });
     disconnect('the day\'s log count isn\'t being saved');
-  }
+  } else if (left() < RESERVE() / 2) reserve();
   if (st.day.logs >= env.gmxCopyStreamDailyLogs && !st.overBudget) {
     st.overBudget = true;
     st.status.last_error = `${st.day.logs} logs today, the day's limit (GMX_COPY_STREAM_DAILY_LOGS): closed until the next UTC day`;
@@ -194,18 +202,20 @@ function stopAll() {
   st.flushTimer = null;
   st.due.clear();
   disconnect('stopped');
-  const counted = st.restored && st.day.logs > st.day.saved ? { date: st.day.date, logs: st.day.logs } : null;
+  const settle = st.restored ? { ...st.day, next: st.next } : null;
+  st.next = null;
   st.leading = false;
   st.restored = false;
   if (st.lock) {
     const client = st.lock;
     st.lock = null;
-    // The day's count saved before the lead is given up, so the next leader reads all of it (#206 review): on the lock's
-    // own connection, queued ahead of the unlock (not the pool's, which a shutdown may be closing). Only what a process
-    // that stops without getting here counted since its last pass is lost: at most one pass's logs.
-    if (counted) {
-      cache.raiseCount(usageKey(counted.date), 'logs', counted.logs, USAGE_TTL_S, client)
-        .catch(err => logger.warn('copy stream: the day\'s log count not saved on stopping (the last pass\'s is kept)', { error: err.message }));
+    // The block added ahead and unused is given back before the lead is (#206 review): the shared count set to what was
+    // counted, on the lock's own connection, queued ahead of the unlock (not the pool's, which a shutdown may be closing).
+    // A process that stops without getting here leaves its block counted: the day is at most a block short, never over.
+    if (settle) {
+      const warn = err => logger.warn('copy stream: the day\'s unused log block not given back on stopping (it stays counted)', { error: err.message });
+      cache.settleCount(usageKey(settle.date), 'logs', settle.logs, settle.reserved, USAGE_TTL_S, client).catch(warn);
+      if (settle.next && settle.next.date !== settle.date) cache.settleCount(usageKey(settle.next.date), 'logs', 0, settle.next.reserved, USAGE_TTL_S, client).catch(warn);
     }
     client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
   }
@@ -222,26 +232,49 @@ function stateNow() {
 }
 const publish = async () => {
   await cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
-  // Raised, never lowered (cache.raiseCount): a leader that counted less can't undo what another counted. What's saved
-  // is kept (day.saved): logs counted past it are what a takeover could miss, held under UNSAVED_MAX (#206 review).
-  if (st.restored && st.day.logs > st.day.saved) {
-    const { date, logs } = st.day;
-    try {
-      await cache.raiseCount(usageKey(date), 'logs', logs, USAGE_TTL_S);
-      if (st.day.date === date) st.day.saved = Math.max(st.day.saved, logs);
-    } catch (err) {
-      st.status.last_error = `the day's log count couldn't be saved: ${err.message}`;
-    }
+  // A block added while the feed is open; closed, only what was counted past the last one.
+  if (st.restored && (st.conn ? left() < RESERVE() / 2 || (Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) : left() < 0)) {
+    await reserve(st.conn ? RESERVE() : 0);
   }
 };
+
+/**
+ * The shared count raised to `ahead` logs past what's counted (at most the day's limit), before they're counted (cache
+ * .raiseCount: raised, never lowered, so a leader that counted less can't undo another's). One at a time; a failure is
+ * shown and leaves the block as it was (onLog closes the feed when it's used up).
+ */
+function reserve(ahead = RESERVE()) {
+  if (!st.restored) return Promise.resolve();
+  if (st.reserving) return st.reserving;
+  st.reserving = (async () => {
+    const { date, logs, reserved } = st.day;
+    const to = Math.min(env.gmxCopyStreamDailyLogs, logs + ahead);
+    if (to > reserved) {
+      await cache.raiseCount(usageKey(date), 'logs', to, USAGE_TTL_S);
+      if (st.day.date === date) st.day.reserved = Math.max(st.day.reserved, to);
+    }
+    if (ahead && Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) {
+      const next = new Date(Date.now() + NEXT_DAY_MS).toISOString().slice(0, 10);
+      if (next !== date) {
+        await cache.raiseCount(usageKey(next), 'logs', RESERVE(), USAGE_TTL_S);
+        st.next = { date: next, reserved: RESERVE() };
+      }
+    }
+  })().catch(err => { st.status.last_error = `the day's log count couldn't be saved: ${err.message}`; })
+    .finally(() => { st.reserving = null; });
+  return st.reserving;
+}
 
 /** On taking the lead: the day's logs the last leader counted, so its allowance isn't spent twice (and a spent one stays so). */
 async function restoreUsage() {
   const date = today();
   const shared = await cache.readCount(usageKey(date), 'logs'); // from the database itself; a failed read throws (below)
-  if (st.day.date !== date) st.day = { date, logs: 0, saved: 0 };
+  st.next = null;
+  if (st.day.date !== date) st.day = { date, logs: 0, reserved: 0 };
+  // All the shared count holds is taken as used (a block the last leader added and didn't use included): what this
+  // process adds ahead starts from there.
   if (shared > st.day.logs) st.day.logs = shared;
-  st.day.saved = Math.max(st.day.saved, shared);
+  st.day.reserved = shared;
   if (st.day.logs >= env.gmxCopyStreamDailyLogs && !st.overBudget) {
     st.overBudget = true;
     st.status.last_error = `${st.day.logs} logs today, the day's limit (GMX_COPY_STREAM_DAILY_LOGS): closed until the next UTC day`;
@@ -262,7 +295,7 @@ async function planOnce() {
   if (!st.restored) {
     try { await restoreUsage(); } catch (err) { st.status.last_error = `the day's log count couldn't be read: ${err.message}`; await publish(); return { usage_unread: true }; }
   }
-  if (st.overBudget && st.day.date !== today()) { st.overBudget = false; st.day = { date: today(), logs: 0, saved: 0 }; st.status.last_error = null; }
+  if (st.overBudget && st.day.date !== today()) { st.overBudget = false; st.day = newDay(); st.status.last_error = null; }
   const { rows } = await db.query(`SELECT DISTINCT leader FROM gmx_copy_follows WHERE status = 'active'`);
   st.leaders = new Set(rows.map(r => String(r.leader).toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)));
   if (!st.leaders.size || st.overBudget) {
@@ -271,14 +304,14 @@ async function planOnce() {
     await publish();
     return { traders: st.leaders.size, over_budget: st.overBudget };
   }
-  // Not while too much of the day's count is unsaved: a takeover would miss it (#206 review). Saved first, then opened.
-  if (unsaved() >= UNSAVED_MAX()) {
-    await publish();
-    if (unsaved() >= UNSAVED_MAX()) {
+  // Not opened before a block of logs is added to the shared count ahead of them (#206 review).
+  if (left() < RESERVE() / 2) {
+    await reserve();
+    if (left() <= 0) {
       disconnect('the day\'s log count isn\'t being saved');
       return { usage_unsaved: true };
     }
-    st.status.last_error = null;
+    if (st.status.last_error?.startsWith('the day\'s log count')) st.status.last_error = null;
   }
   if (st.conn) {
     const s = st.conn.status();

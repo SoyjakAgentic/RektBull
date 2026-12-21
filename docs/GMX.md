@@ -171,11 +171,13 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   0.3 s are one read), one at a time, at most `GMX_COPY_STREAM_READS_PER_MINUTE` (120); past
   `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
   The day's count is kept in the shared cache, and an instance that takes over the feed (a restart, or another
-  instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day. The count is
-  only ever raised there, and a count that can't be read opens nothing until it is. It's saved with each planning pass
-  and again as an instance gives up the feed, before its lock (#206 review). At most 1% of the day's limit (at least
-  50 logs) is ever counted and not yet saved: past that (the count's writes failing) the feed closes until a pass saves
-  it, so an instance that stops without saving (a crash) leaves at most that much uncounted.
+  instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day, and a count that can't be
+  read opens nothing until it is. The shared count is kept ahead of the logs (#206 review): a block of them (1% of the
+  day's limit, at least 50) is added to it before they're counted, the next block once half is used, and with no block
+  left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
+  so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
+  the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
+  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too.
   Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
   URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
   its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th
