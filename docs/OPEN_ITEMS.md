@@ -417,6 +417,10 @@ Before launch:
       outcome's token and the amounts, so the trade is recorded and copied at once, its market named through Gamma,
       without waiting the 1 to 3 seconds for the Data API, which then checks each fill (`confirmed_at`; a fill it
       never shows is named on the Health tab). `POLYMARKET_COPY_FROM_FILLS` = `false` goes back to waiting for it.
+- [x] **Wallet Tracker sooner** (20 December 2026): pushed EVM logs gathered 250 ms instead of 750 on Base, Arbitrum
+      and BNB Chain; followed Solana wallets on a second Yellowstone stream of their own at "processed" (about half a
+      second before "confirmed"), the shared stream kept as their backup; a sale seen there sells copies only once it's
+      confirmed. Within Chainstack's $49 tier (two streams).
 - [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream, on Arbitrum for the wallet stream and GMX's
       feed, and on Polygon for Polymarket's copy feed (owner; item 4).
 

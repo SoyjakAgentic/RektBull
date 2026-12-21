@@ -86,19 +86,26 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   const checked = [];
   wt.checksFor = async (chain, token) => { checked.push([chain, token]); return { verdict: 'ok', bundle: 'ok', reasons: [{ text: 'RektBull\'s token check: ok', source: 'test' }] }; };
 
-  // The stream: pump.fun, then the followed wallet's filter.
-  let opened = null;
+  // The streams: the shared one (pump.fun, then the followed wallet's filter, at "confirmed"), and the followed wallets'
+  // own, at "processed".
+  const opens = [];
   class Client {
     async connect() {}
-    async subscribeWithReconnect(request) { opened = { request, stream: Object.assign(new EventEmitter(), { writes: [], write(r) { this.writes.push(JSON.parse(JSON.stringify(r))); }, end() {} }) }; return opened.stream; }
+    async subscribeWithReconnect(request) { const o = { request: JSON.parse(JSON.stringify(request)), stream: Object.assign(new EventEmitter(), { writes: [], write(r) { this.writes.push(JSON.parse(JSON.stringify(r))); }, end() {} }) }; opens.push(o); return o.stream; }
   }
-  yellowstone._setClient(() => ({ default: Client, CommitmentLevel: { CONFIRMED: 1 } }));
+  yellowstone._setClient(() => ({ default: Client, CommitmentLevel: { PROCESSED: 0, CONFIRMED: 1 } }));
   assert.equal(await ps.start(), true);
   const until = async fn => { for (let i = 0; i < 100 && !(await fn()); i++) await new Promise(r => setTimeout(r, 30)); };
-  await until(() => opened.stream.writes.some(w => w.transactions['follow-0']));
-  const sent = opened.stream.writes.find(w => w.transactions['follow-0']);
-  assert.deepEqual(Object.keys(sent.transactions), ['pumpfun', 'follow-0']);
+  await until(() => opens.length === 2 && opens[0].stream.writes.some(w => w.transactions['follow-0']));
+  const [shared, own] = [opens.find(o => o.request.transactions.pumpfun), opens.find(o => !o.request.transactions.pumpfun)];
+  assert.equal(shared.request.commitment, 1, 'the shared stream at "confirmed"');
+  const sent = shared.stream.writes.find(w => w.transactions['follow-0']);
+  assert.deepEqual(Object.keys(sent.transactions), ['pumpfun', 'follow-0'], 'the shared stream still carries them: the backup');
   assert.deepEqual(sent.transactions['follow-0'].accountInclude, [W]);
+  assert.equal(own.request.commitment, 0, 'their own stream at "processed"');
+  assert.deepEqual(Object.keys(own.request.transactions), ['follow-0']);
+  assert.deepEqual(own.request.transactions['follow-0'].accountInclude, [W]);
+  assert.equal(st.summary().own_stream.commitment, 'processed');
 
   // W buys 1,000 BULL for about 1 SOL.
   const key = a => Uint8Array.from(getAddressEncoder().encode(a));
@@ -107,12 +114,13 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
     signature: new Uint8Array(64).fill(sig), transaction: { message: { header: { numRequiredSignatures: 1 }, accountKeys: [key(W), key(TOKEN)], instructions: [] } },
     meta: { err: undefined, fee: '5000', preBalances: ['5000000000', '0'], postBalances: ['3997955000', '0'], preTokenBalances: [], postTokenBalances: [tb(W, 1000000000)], logMessages: [], innerInstructions: [] },
   } } } });
-  opened.stream.emit('data', buy(9));
-  opened.stream.emit('data', buy(9)); // a reconnect's resend
+  own.stream.emit('data', buy(9)); // seen first at "processed"
+  own.stream.emit('data', buy(9)); // a reconnect's resend
+  shared.stream.emit('data', buy(9)); // then the shared stream has it, at "confirmed"
   await until(async () => (await db.query('SELECT count(*)::int AS n FROM monitor_alerts')).rows[0].n >= 1);
   await st._drain();
   const { rows: trades } = await db.query('SELECT chain, wallet, side, token, symbol, amount::float8, other, usd::float8 FROM wallet_trades');
-  assert.deepEqual(trades.map(x => [x.chain, x.wallet, x.side, x.token, x.symbol, x.amount, x.other.symbol, x.usd]), [['solana', W, 'buy', TOKEN, 'BULL', 1000, 'SOL', 150.31]], 'recorded once');
+  assert.deepEqual(trades.map(x => [x.chain, x.wallet, x.side, x.token, x.symbol, x.amount, x.other.symbol, x.usd]), [['solana', W, 'buy', TOKEN, 'BULL', 1000, 'SOL', 150.31]], 'recorded once, from both streams');
   const { rows: alerts } = await db.query('SELECT kind, severity, title, detail FROM monitor_alerts');
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].title, 'whale bought BULL on Solana');
@@ -123,4 +131,86 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   assert.deepEqual(checked, [['solana', TOKEN]], 'the token check runs before the alert');
   const mine = await wt.list(acct);
   assert.deepEqual(mine.trades.map(x => [x.chain_name, x.side, x.symbol]), [['Solana', 'buy', 'BULL']]);
+
+  // How many the streams carry: their own (live now) takes 20 filters of 200; without it, only the shared stream's room.
+  assert.equal(yellowstone.status('wallets').live, true);
+  const many = Array.from({ length: 4100 }, (_, i) => `w${i}`);
+  st._setFollowed(many, 19);
+  assert.deepEqual([st.summary().watched, st.summary().overflow, st.summary().backup], [4000, 100, 3800]);
+  st._setFollowed([W], 18);
+
+  // W's sales. One its own stream sees ("processed") sells the copies that sell with W only once its block is confirmed.
+  const soldWith = [];
+  wt.copySold = async d => { soldWith.push(d.tx); return 0; };
+  const rpc = require('../src/providers/rpc');
+  const origRpc = rpc.solanaRpc;
+  t.after(() => { rpc.solanaRpc = origRpc; });
+  const statuses = new Map(); // signature -> the statuses the RPC gives, one per call (the last repeats)
+  const asked = [];
+  rpc.solanaRpc = async (method, params) => {
+    assert.equal(method, 'getSignatureStatuses');
+    asked.push(params[0][0]);
+    const list = statuses.get(params[0][0]) || [null];
+    return { value: [list.length > 1 ? list.shift() : list[0]] };
+  };
+  Object.assign(st.CONFIRM, { everyMs: 10, waitMs: 400 });
+  const sale = sig => ({ type: 'Update', update: { filters: ['follow-0'], transaction: { slot: '300000003', transaction: {
+    signature: new Uint8Array(64).fill(sig), transaction: { message: { header: { numRequiredSignatures: 1 }, accountKeys: [key(W), key(TOKEN)], instructions: [] } },
+    meta: { err: undefined, fee: '5000', preBalances: ['4000000000', '0'], postBalances: ['4499995000', '0'], preTokenBalances: [tb(W, 1000000000)], postTokenBalances: [tb(W, 500000000)], logMessages: [], innerInstructions: [] },
+  } } } });
+  const sigOf = n => require('@solana/kit').getBase58Decoder().decode(new Uint8Array(64).fill(n));
+  // 1: processed, then confirmed by the RPC: sold with it then, once.
+  statuses.set(sigOf(21), [{ confirmationStatus: 'processed', err: null }, { confirmationStatus: 'confirmed', err: null }]);
+  own.stream.emit('data', sale(21));
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21)]);
+  assert.ok(asked.filter(x => x === sigOf(21)).length >= 2, 'it waited for the confirmation');
+  // 2: the RPC hasn't seen it, but the shared stream brings it at "confirmed": that confirms it, once.
+  own.stream.emit('data', sale(22));
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(soldWith, [sigOf(21)], 'not before it is confirmed');
+  shared.stream.emit('data', sale(22));
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)]);
+  // 3: never confirmed (its block dropped): recorded and alerted, but nothing sells with it.
+  own.stream.emit('data', sale(23));
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)], 'a sale that was never confirmed sells nothing');
+  // 4: failed after all: nothing either.
+  statuses.set(sigOf(24), [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }]);
+  own.stream.emit('data', sale(24));
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)]);
+  // 5: seen first by the shared stream ("confirmed"): sold with it at once, without asking the RPC.
+  const before = asked.length;
+  shared.stream.emit('data', sale(25));
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(25)]);
+  assert.equal(asked.length, before);
+  const { rows: [{ n: sales }] } = await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE side = 'sell'`);
+  assert.equal(sales, 5, 'every sale recorded, once');
+});
+
+test('their own stream: one that finishes opening after it was stopped is closed, never kept', async t => {
+  t.after(() => { st.stopStream(); yellowstone._reset(); Object.assign(env, { yellowstoneGrpcUrl: '', yellowstoneGrpcToken: '' }); });
+  Object.assign(env, { yellowstoneGrpcUrl: 'https://yellowstone.example:443', yellowstoneGrpcToken: 'test-token' });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const opened = [];
+  class Client {
+    async connect() { await gate; }
+    async subscribeWithReconnect() { const s = Object.assign(new EventEmitter(), { ended: false, write() {}, end() { this.ended = true; } }); opened.push(s); return s; }
+  }
+  yellowstone._setClient(() => ({ default: Client, CommitmentLevel: { PROCESSED: 0, CONFIRMED: 1 } }));
+  st._walletsWatched(async () => [W]);
+  t.after(() => st._walletsWatched(null));
+  const starting = st.startStream();
+  await new Promise(r => setTimeout(r, 20)); // opening: connect() is waiting
+  st.stopStream(); // the worker lost its lock meanwhile
+  release();
+  await starting;
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(opened.length, 0, 'never subscribed: it was stopped before connect() finished');
+  assert.equal(yellowstone.status('wallets').why, 'not started (it runs in the worker)');
+  assert.equal(st.summary().own_stream, null);
 });

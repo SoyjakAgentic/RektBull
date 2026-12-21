@@ -23,8 +23,13 @@ a settings change, not a rebuild, unless noted.
   requests a second (BNB Chain and Base RPC and WebSockets). Sized on
   25 November 2026 (docs/MEME_ROUTER.md). Every pushed WebSocket log counts as
   a request.
-- **Chainstack Yellowstone gRPC (Solana):** one subscription, at most 20
-  filters (`providers/yellowstone.js`, `MAX_FILTERS`).
+- **Chainstack Yellowstone gRPC (Solana):** $49 a month for two streams (since
+  10 June 2026; $149 for 7, $449 for 25): the shared one (pump.fun's events, the
+  rankings, the sniper, Meme Watch's insiders, the followed wallets as backup)
+  and the followed wallets' own, at "processed". At most 20 filters each
+  (`providers/yellowstone.js`, `MAX_FILTERS`). A followed wallet's sale seen
+  at "processed" costs a few `getSignatureStatuses` calls on the Solana RPC
+  (one each half second until it's confirmed, about one to three).
 
 ## BNB Chain and Base (the WebSocket stream, `trade/memeStream.js`, admin panel: Controls, "Order triggers over WebSocket")
 
@@ -66,8 +71,9 @@ Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how
 
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
-| Filters on the one subscription | 20 (Chainstack's limit): pump.fun's program, PumpSwap's pools, the Wallet Tracker's wallets, Meme Watch's insiders | Beyond them, insider wallets fall back to the 6-hour check; followed wallets beyond the stream's room aren't followed (the health view counts both) | A second subscription, on the provider's terms |
+| Filters on the shared subscription | 20 (Chainstack's limit): pump.fun's program, PumpSwap's pools, the Wallet Tracker's wallets, Meme Watch's insiders | Beyond them, insider wallets fall back to the 6-hour check; followed wallets beyond the stream's room aren't followed (the health view counts both) | A second subscription, on the provider's terms |
 | Meme Watch insider wallets | 200 a filter, at most 19 filters: 3,800 wallets | As above | As above |
+| Followed wallets' own subscription | 20 filters of 200: 4,000 wallets, at "processed" | Beyond them, a wallet is seen only on the shared one, about half a second later (if it has room) | A third stream ($149 tier) |
 | `max_amm_pools`: PumpSwap pools followed for the wallet rankings | 200, the most recently graduated first | A position on a coin over the cap is dropped (the Health tab counts them) | `RULES.max_amm_pools` in `services/walletRankings.js` (a code change) |
 
 ## Hyperliquid copy trading (`hyperliquid/copy.js`)
