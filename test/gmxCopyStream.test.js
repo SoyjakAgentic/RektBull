@@ -357,6 +357,15 @@ test('the read and the planning pass: at the log\'s block or later, never older 
     stream._onLog({});
     assert.equal(stream._state().conn, null, 'closed in the last minute with no block for the next day');
     assert.deepEqual(await stream.plan(), { usage_unsaved: true }, 'and not opened again without it');
+    // With no log in that minute and no pass either (one held up), its own timer closes it before midnight (#206 review).
+    cache.raiseCount = raise;
+    Date.now = () => Date.parse(`${day}T23:58:59.950Z`);
+    await stream.plan();
+    assert.ok(stream._state().conn && stream._state().next, 'open just before the last minute, with the next day\'s block');
+    stream._state().next = null;
+    Date.now = () => Date.parse(`${day}T23:59:30Z`);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(stream._state().conn, null, 'closed by its own timer, with no log and no pass');
     cache.raiseCount = raise;
     await stream.plan();
     assert.deepEqual(stream._state().next, { date: tomorrow, reserved: block });

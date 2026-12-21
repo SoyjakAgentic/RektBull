@@ -74,7 +74,7 @@ const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 const blockOf = b => (typeof b === 'string' && /^0x[0-9a-f]+$/i.test(b) ? parseInt(b, 16) : Number.isSafeInteger(b) ? b : null);
 
 const blank = () => ({
-  timer: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), covered: new Map(),
+  timer: null, lastMinute: null, leading: false, lock: null, conn: null, liveSince: null, expected: 0, leaders: new Set(), covered: new Map(),
   due: new Map(), flushTimer: null, reading: false, reads: [], pending: new Set(), day: { date: today(), logs: 0, reserved: 0 }, next: null, reserving: null, overBudget: false,
   status: { last_error: null }, counts: { logs: 0, removed: 0, triggers: 0, reads: 0, waited: 0, signals: 0 }, plans: Promise.resolve(),
 });
@@ -109,8 +109,34 @@ function markLive() {
   }
 }
 
+/**
+ * The day's last minute, on a timer of its own while the feed is open: with no block added for the next day by then,
+ * the feed closes before midnight (#206 review). A log or a pass is no clock for it: a pass can be slow, and no log may
+ * come in that minute, and the first one after midnight would then be counted with no block for it. A timer that falls
+ * due while the process was held up runs before the messages that came in meanwhile (timers come first in each turn of
+ * the event loop).
+ */
+function armLastMinute() {
+  clearTimeout(st.lastMinute);
+  let ms = msLeftToday() - LAST_MINUTE_MS;
+  if (ms <= 0) ms += 86_400_000; // in the last minute now: planOnce and onLog see to it, and this is for the next day
+  st.lastMinute = setTimeout(() => {
+    st.lastMinute = null;
+    if (!st.conn) return;
+    if (unreadyForTomorrow()) closeForMidnight();
+    else armLastMinute();
+  }, ms + 1);
+  st.lastMinute.unref?.();
+}
+function closeForMidnight() {
+  st.status.last_error = 'the next day\'s log count couldn\'t be saved ahead: closed until midnight passes and it is';
+  logger.warn('gmx copy stream: the next day\'s log count couldn\'t be kept ahead; closed over midnight');
+  disconnect('the next day\'s log count isn\'t being saved');
+}
+
 function connect() {
   if (st.conn) return;
+  armLastMinute();
   st.conn = evmStream.connect('arbitrum', env.gmxCopyStreamWs, {
     onLog: (key, log) => onLog(log),
     onStatus: x => { if (!x.connected) { st.status.last_error = x.last_error || 'the connection closed'; markLive(); } },
@@ -120,6 +146,7 @@ function disconnect(why) {
   if (!st.conn) return;
   if (st.liveSince) logger.warn(`gmx copy stream: ${why}; traders are read at the poll's pace until it's back`);
   st.conn.close();
+  clearTimeout(st.lastMinute); st.lastMinute = null;
   st.conn = null; st.liveSince = null; st.expected = 0; st.covered.clear();
 }
 
@@ -129,9 +156,7 @@ function onLog(log) {
   if (st.day.date !== today()) st.day = newDay();
   st.day.logs++; st.counts.logs++;
   if (unreadyForTomorrow() && st.conn) {
-    st.status.last_error = 'the next day\'s log count couldn\'t be saved ahead: closed until midnight passes and it is';
-    logger.warn('copy stream: the next day\'s log count couldn\'t be kept ahead; closed over midnight');
-    disconnect('the next day\'s log count isn\'t being saved');
+    closeForMidnight();
   } else if (left() <= 0 && st.conn) {
     // The block added to the shared count is used up and another couldn't be added: closed until a pass adds one.
     st.status.last_error = `the day's log count couldn't be kept ahead of the logs (${st.day.logs} counted): closed until it is`;

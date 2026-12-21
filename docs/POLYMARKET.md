@@ -326,7 +326,8 @@ before Polymarket's own real-time site feed showed the same trade.
   so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
   lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too, and in its
-  last minute the feed is open only once that block is (closed over midnight otherwise).
+  last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
+  minute, so a slow pass or a quiet minute never leaves it open).
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.
