@@ -2,12 +2,14 @@
  * Following GMX traders (docs/WALLET_TRACKER.md, "GMX traders"; docs/GMX.md, "Following traders").
  *
  * A user follows a GMX v2 account on Arbitrum (from RektBull's board of GMX traders, gmx/rankings.js, or any address).
- * RektBull reads each followed trader's positions from GMX's Reader onchain every GMX_COPY_POLL_MS, in the worker
- * (one Multicall3 call per 25 traders). A position is a market, a collateral token and a side:
+ * RektBull reads each followed trader's positions from GMX's Reader onchain, in the worker (one Multicall3 call per 25
+ * traders): the moment GMX logs one of their positions changing (gmx/copyStream.js, the live feed, readNow), and every
+ * GMX_COPY_POLL_MS (every GMX_COPY_BACKSTOP_MS while the feed is live). A position is a market, a collateral token and a side:
  *
  *   - one that wasn't there at the last read is an open; one that's gone is a close. Adds, partial closes and a close
  *     and reopen between two reads aren't signals. What the trader held at the first read is the starting point.
- *   - A read that fails is never taken as anything: the next one covers it.
+ *   - A read that fails is never taken as anything: the next one covers it. A read from an older Arbitrum block than
+ *     the last one (two reads can reach nodes a block apart) is never compared: it's left for the next.
  *
  * Each open or close goes to the follower's alert channels and to the GMX page, where a one-tap copy is an order the
  * user's own wallet signs and sends (gmx/orders.js), exactly as on the page: it pays only the user's wallet, carries
@@ -62,7 +64,7 @@ function status() {
   return {
     enabled: !off, why_off: off, max_follows: MAX_FOLLOWS, poll_seconds: env.gmxCopyPollMs / 1000,
     open_max_age_minutes: OPEN_MAX_AGE_S / 60, close_max_age_hours: CLOSE_MAX_AGE_S / 3600,
-    how: `RektBull reads each trader's positions from GMX's contracts every ${env.gmxCopyPollMs / 1000} seconds. A new position is an open; a position gone is a close. Adds and partial closes aren't copied, nor anything the trader held before you followed them.`,
+    how: `${require('./copyStream').configured() ? 'RektBull reads each trader\'s positions from GMX\'s contracts the moment GMX logs a change to one, usually within a few seconds, and' : 'RektBull reads each trader\'s positions from GMX\'s contracts'} every ${env.gmxCopyPollMs / 1000} seconds${require('./copyStream').configured() ? ' while that feed is down' : ''}. A new position is an open; a position gone is a close. Adds and partial closes aren't copied, nor anything the trader held before you followed them.`,
     one_tap: 'A copy is an order your own wallet signs and sends to GMX, like any other on this page, with RektBull\'s usual GMX fee. It opens the same market and side with your collateral, at the trader\'s leverage up to your cap, with your stop-loss.',
     doesnt_copy: `An open once the price has moved more than your limit against you since the trader's entry (it isn't chased), once the trader has closed it, or after ${OPEN_MAX_AGE_S / 60} minutes; a market RektBull's page doesn't trade (copy it on GMX itself).`,
     never_automatic: 'Nothing is ever copied for you: RektBull holds no key for GMX. Each copy is yours to sign.',
@@ -193,7 +195,7 @@ async function context() {
   return { traded: new Map(traded.map(m => [m.market, m])), prices, names: new Map(all.map(m => [lower(m.marketToken), m.name])) };
 }
 
-async function saveSnapshot(c, leader, positions) {
+async function saveSnapshot(c, leader, positions, block) {
   await c.query('DELETE FROM gmx_copy_leader_positions WHERE leader = $1', [leader]);
   for (const p of positions) {
     await c.query(
@@ -201,7 +203,7 @@ async function saveSnapshot(c, leader, positions) {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [leader, p.market, p.collateral_token, p.is_long, p.size_usd.toString(), p.size_tokens.toString(), p.collateral_amount.toString(), p.increased_at]);
   }
-  await c.query('UPDATE gmx_copy_leaders SET read_at = now(), error = NULL WHERE leader = $1', [leader]);
+  await c.query('UPDATE gmx_copy_leaders SET read_at = now(), read_block = $2, error = NULL WHERE leader = $1', [leader, block]);
 }
 
 /**
@@ -234,16 +236,22 @@ async function alert(signals) {
   }
 }
 
-/** Compares each trader read now with their last read; records and alerts the opens and closes. */
-async function compare(read) {
+/**
+ * Compares each trader read now (Map(leader -> { positions, block }), chain.positionsMany) with their last read; records
+ * and alerts the opens and closes. `via`: how the read came ('feed': the live feed; 'poll'). A read from an older block
+ * than the last is skipped, left as it was.
+ */
+async function compare(read, { via = 'poll' } = {}) {
   const leaders = [...read.keys()];
   if (!leaders.length) return [];
-  const { rows: known } = await db.query('SELECT leader, read_at FROM gmx_copy_leaders WHERE leader = ANY($1)', [leaders]);
+  const { rows: known } = await db.query('SELECT leader, read_at, read_block FROM gmx_copy_leaders WHERE leader = ANY($1)', [leaders]);
   const { rows: before } = await db.query('SELECT * FROM gmx_copy_leader_positions WHERE leader = ANY($1)', [leaders]);
   let ctx = null;
   const fresh = [];
-  for (const { leader, read_at: readAt } of known) {
-    const now = read.get(leader).filter(p => p.size_usd > 0n);
+  for (const { leader, read_at: readAt, read_block: readBlock } of known) {
+    const { positions, block } = read.get(leader);
+    if (readBlock !== null && Number(readBlock) > block) continue; // an older state than the snapshot: never compared
+    const now = positions.filter(p => p.size_usd > 0n);
     if (readAt) {
       const prev = before.filter(p => p.leader === leader);
       const nowKeys = new Set(now.map(posKey));
@@ -262,15 +270,15 @@ async function compare(read) {
       for (const { kind, p } of changes) {
         const d = describe(p, ctx);
         const { rows } = await db.query(
-          `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, name, collateral_token, is_long, size_usd, entry_price, leverage, opened_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (leader, market, collateral_token, is_long, kind, opened_at) DO NOTHING RETURNING *`,
-          [leader, kind, p.market, d.symbol, d.name, p.collateral_token, p.is_long, d.size_usd, d.entry_price === null ? null : d.entry_price.toPrecision(12), d.leverage, Number(p.increased_at)]);
+          `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, name, collateral_token, is_long, size_usd, entry_price, leverage, opened_at, via)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (leader, market, collateral_token, is_long, kind, opened_at) DO NOTHING RETURNING *`,
+          [leader, kind, p.market, d.symbol, d.name, p.collateral_token, p.is_long, d.size_usd, d.entry_price === null ? null : d.entry_price.toPrecision(12), d.leverage, Number(p.increased_at), via]);
         if (rows.length) fresh.push(rows[0]);
       }
     }
     // Saved after the signals: should this stop partway, the next read sees the same change, and the signal's key
     // keeps it from being recorded twice.
-    await db.tx(c => saveSnapshot(c, leader, now));
+    await db.tx(c => saveSnapshot(c, leader, now, block));
   }
   if (fresh.length) logger.info('GMX traders read', { signals: fresh.length });
   // Every signal of these traders not yet alerted, this pass's and any an earlier pass recorded but didn't alert.
@@ -280,7 +288,11 @@ async function compare(read) {
   return fresh;
 }
 
-/** One pass of the worker: the traders due a read, the least recently checked first, in one onchain read per 25. */
+/**
+ * One pass of the worker: the traders due a read, the least recently checked first, in one onchain read per 25: every
+ * GMX_COPY_POLL_MS, or every GMX_COPY_BACKSTOP_MS for a trader checked since the live feed went live (it reads them as
+ * their positions change).
+ */
 async function tick() {
   if (whyOff() || !env.databaseUrl) return [];
   const client = await db.getPool().connect();
@@ -288,12 +300,15 @@ async function tick() {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!lock.ok) return [];
     try {
+      // Since when the feed has been live (null: it isn't). A trader last checked before then isn't covered by it yet.
+      const live = await require('./copyStream').coveredSince().catch(() => null);
       const { rows } = await db.query(
         `SELECT l.leader FROM gmx_copy_leaders l
          WHERE EXISTS (SELECT 1 FROM gmx_copy_follows f WHERE f.leader = l.leader AND f.status = 'active')
-           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1))
+           AND (l.checked_at IS NULL OR l.checked_at < now() - make_interval(secs => $1)
+             OR (l.checked_at < $3::timestamptz AND l.checked_at < now() - make_interval(secs => $4)))
          ORDER BY l.checked_at NULLS FIRST LIMIT $2`,
-        [env.gmxCopyPollMs / 1000 - 1, env.gmxCopyMaxLeaders]);
+        [(live ? env.gmxCopyBackstopMs : env.gmxCopyPollMs) / 1000 - 1, env.gmxCopyMaxLeaders, live ? new Date(live) : null, env.gmxCopyPollMs / 1000 - 1]);
       if (!rows.length) return [];
       const leaders = rows.map(r => r.leader);
       await db.query('UPDATE gmx_copy_leaders SET checked_at = now() WHERE leader = ANY($1)', [leaders]);
@@ -307,6 +322,69 @@ async function tick() {
   } finally {
     client.release();
   }
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms).unref?.());
+
+/**
+ * The live feed's read (gmx/copyStream.js): `due` is Map(leader -> the Arbitrum block GMX logged their position change
+ * in). Waits its turn with the poll (the same lock: one reader at a time, at most LOCK_WAIT_MS), then reads them in one
+ * call per 25. A trader read at an older block than their log (the node a block behind the one that pushed it) is read
+ * again, every FEED_RETRY_MS, for up to FEED_READ_FOR_MS; then left to the poll. Returns the signals recorded.
+ */
+const LOCK_WAIT_MS = 10_000;
+const FEED_RETRY_MS = 400;
+const FEED_READ_FOR_MS = 8000;
+async function readNow(due) {
+  if (whyOff() || !env.databaseUrl || !due.size) return [];
+  const client = await db.getPool().connect();
+  let locked = false;
+  try {
+    await client.query(`SET lock_timeout = '${LOCK_WAIT_MS}ms'`);
+    try { await client.query('SELECT pg_advisory_lock($1)', [LOCK_ID]); locked = true; } catch (err) {
+      logger.warn('GMX copy feed: the poll held the read lock too long; the poll reads them', { error: err.message });
+      return [];
+    } finally { await client.query('RESET lock_timeout').catch(() => {}); }
+    const { rows } = await db.query(`SELECT DISTINCT leader FROM gmx_copy_follows WHERE status = 'active' AND leader = ANY($1)`, [[...due.keys()]]);
+    let left = new Map(rows.map(r => [r.leader, due.get(r.leader)]));
+    const out = [];
+    const until = Date.now() + FEED_READ_FOR_MS;
+    while (left.size) {
+      const leaders = [...left.keys()];
+      await db.query('UPDATE gmx_copy_leaders SET checked_at = now() WHERE leader = ANY($1)', [leaders]);
+      const read = await chain.positionsMany(leaders);
+      const ready = new Map([...read].filter(([l, r]) => r.block >= left.get(l)));
+      if (ready.size) out.push(...await compare(ready, { via: 'feed' }));
+      left = new Map([...left].filter(([l]) => !ready.has(l)));
+      if (!left.size || Date.now() + FEED_RETRY_MS > until) break;
+      await sleep(FEED_RETRY_MS);
+    }
+    if (left.size) logger.warn('GMX copy feed: traders not read at their log\'s block in time; the poll reads them', { traders: left.size });
+    return out;
+  } finally {
+    if (locked) await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {});
+    client.release();
+  }
+}
+
+/**
+ * How long it took to see the followed traders' opens over the last `days` days, by how they were seen: from GMX's time
+ * of the open (its block time, whole seconds) to the signal being recorded (and alerted). Closes carry no time of their
+ * own (the position is gone), so they aren't counted.
+ */
+async function delays(days = 7) {
+  const { rows } = await db.query(
+    `SELECT via, count(*)::int AS signals,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM seen_at) - opened_at) AS p50_s,
+            percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM seen_at) - opened_at) AS p90_s
+       FROM gmx_copy_signals WHERE kind = 'open' AND seen_at > now() - make_interval(days => $1) GROUP BY via ORDER BY via`, [days]);
+  const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
+  return {
+    days,
+    seen: rows.map(x => ({ via: x.via, signals: x.signals, p50_s: r(x.p50_s), p90_s: r(x.p90_s) })),
+    note: 'GMX times an open in whole seconds (its block time), so each figure may be up to a second over.',
+    source: 'gmx_copy_signals (GMX\'s increasedAtTime of the open, read from its Reader, and when RektBull recorded it)',
+  };
 }
 
 /* ── one-tap copies: the user's own wallet signs ── */
@@ -417,5 +495,5 @@ async function overview(account) {
 }
 
 module.exports = {
-  CopyRefused, MAX_FOLLOWS, OPEN_MAX_AGE_S, CLOSE_MAX_AGE_S, status, follow, update, stop, tick, compare, prepare, signalKind, overview, checkSettings, priceText, whyOff,
+  CopyRefused, MAX_FOLLOWS, OPEN_MAX_AGE_S, CLOSE_MAX_AGE_S, LOCK_ID, status, follow, update, stop, tick, compare, readNow, delays, prepare, signalKind, overview, checkSettings, priceText, whyOff,
 };
