@@ -273,6 +273,16 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   await db.query('UPDATE hl_copy_leaders SET reading_until = NULL, reading_by = NULL WHERE leader = $1', [leader]);
   assert.equal(await copy.watchOne(leader), true);
   assert.equal((await db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'AVAX'`, [f2.body.follow.id])).rows[0].status, 'closed', 'copied by the next read');
+  // A read that lost its lease doesn't close a copy without an order either: the copy it found with no position under it
+  // may be one a newer read opened since (copy.closeCopy, #206 review).
+  const { LeaseLost } = require('../src/lib/readLease');
+  const lost = { fence: async () => { throw new LeaseLost('lease lost'); } };
+  const { rows: [dogeCopy] } = await db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status) VALUES (gen_random_uuid(), $1, 'DOGE', 'long', 0.2, 'open') RETURNING id`, [f2.body.follow.id]);
+  const { rows: [f2row] } = await db.query(`SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.id = $1`, [f2.body.follow.id]);
+  await assert.rejects(copy.copyOpen(f2row, { coin: 'DOGE', side: 'long', entry_px: 0.2, leverage: 1 }, lost), LeaseLost);
+  assert.equal((await db.query('SELECT status FROM hl_copy_trades WHERE id = $1', [dogeCopy.id])).rows[0].status, 'open');
+  await copy.closeCopy({ fence: async () => {} }, dogeCopy.id, 'test');
+  assert.equal((await db.query('SELECT status FROM hl_copy_trades WHERE id = $1', [dogeCopy.id])).rows[0].status, 'closed', 'closed under a live lease');
   await auto.sendNow();
   // Under the emergency stop, nothing is sent now (the pass cancels what's queued).
   const stops = require('../src/admin/stops');

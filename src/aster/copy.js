@@ -35,6 +35,14 @@ async function record(f, p, symbol, status, reason, openIntent = null, q = db) {
   );
 }
 
+/** A copy closed without an order, under the read's fence and only while still open (hyperliquid/copy.js, closeCopy). */
+async function closeCopy(lease, id, reason) {
+  await db.tx(async c => {
+    await lease.fence(c);
+    await c.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1 AND status = 'open'`, [id, reason]);
+  });
+}
+
 /** The trader opened `p` on Hyperliquid: open the follower's copy on Aster, or record why not. */
 async function copyOpen(f, p, lease = UNFENCED) {
   const skip = reason => record(f, p, null, 'skipped', reason);
@@ -51,7 +59,7 @@ async function copyOpen(f, p, lease = UNFENCED) {
   }
   const heldSide = held ? (Number(held.positionAmt) > 0 ? 'long' : 'short') : null;
   if (prev && !held) {
-    await db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = 'Closed outside copying (by its stop-loss or take-profit, or by you).', closed_at = now() WHERE id = $1`, [prev.id]);
+    await closeCopy(lease, prev.id, 'Closed outside copying (by its stop-loss or take-profit, or by you).');
   } else if (prev) return skip(`Your earlier copy in ${symbol} is still open, so it wasn't added to.`);
   let flipping = false;
   if (held && heldSide !== p.side) {
@@ -87,7 +95,7 @@ async function copyClose(f, p, lease = UNFENCED) {
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
-    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1`, [t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.']);
+    return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
   }
   try {
     // closeOf: the close is sized to what this copy filled, not the whole position (aster/auto.js, copiedSize).

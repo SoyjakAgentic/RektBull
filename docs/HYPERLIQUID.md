@@ -495,8 +495,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   reads again. A read whose lease lapsed while it ran (its process paused past
   the 60 seconds) writes nothing more: each copy's order and its record are
   queued in one transaction that must still hold the lease (and holds the
-  trader's row until it commits), as is the trader's snapshot, so a later read
-  that took the lease never sees a copy queued twice or its snapshot
+  trader's row until it commits), as are the trader's snapshot and a copy
+  closed without an order (one closed outside copying, or one whose open never
+  filled; only while it's still open), so a later read that took the lease never
+  sees a copy queued twice, a copy it opened marked closed, or its snapshot
   overwritten. A read that fails is never taken as a close: the follower's
   stop-loss covers the gap.
 - **The copy delay, measured.** Each change seen in a trader's positions is
