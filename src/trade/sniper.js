@@ -317,6 +317,10 @@ async function buyInto(b, m, cfg, exec) {
   const price = await orders.chain.priority(swap, UNITS.buy).catch(() => privateSend.leastPriorityPrice());
   const args = { program: b.program, executor: exec.address, owner: b.owner, budget: b.address, token: m.mint, tokenProgram: m.tokenProgram, feeWallet: cfg.feeWallet, swap, amountIn: amount, minOut: minOut > 0n ? minOut : 1n, unwrapIn, units: UNITS.buy, microLamports: price };
   const built = check ? await btx.dexBuyInstructions({ ...args, check }) : await btx.buyInstructions(args);
+  // Read again just before its lifetime is replaced (two copy signals for the same coin at once; #206 review): a buy
+  // that landed while this one was being checked is that position, not a withdrawn one.
+  const [posNow] = await orders.chain.accounts([built.position]);
+  if (posNow) return { budget: b.id, skipped: 'the user already holds this coin under a budget' };
   const { rows: [pos] } = await db.query(
     `INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, symbol, address, token_program, decimals, pool, venue, copy_wallet, dex_venue, dex_template) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (owner, mint) DO UPDATE SET pool = EXCLUDED.pool, venue = EXCLUDED.venue, copy_wallet = EXCLUDED.copy_wallet, budget_id = EXCLUDED.budget_id,
@@ -325,9 +329,17 @@ async function buyInto(b, m, cfg, exec) {
        -- still open here (its withdrawal not read back yet) is a new lifetime, and a sale decided for the old one never
        -- matches it (solanaTracker's pending sales; #206 review). Its cost and amount are read back from the chain.
        state = 'open', opened_at = now(), cost = 0, amount = 0,
-       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL RETURNING id`,
+       exit_reason = NULL, last_error = NULL, closed_at = NULL, sell_requested = NULL
+     -- Never over a buy still in flight for it (#206 review): one sent and not read back, or a row opened in the last two
+     -- minutes (a buy between this and its record being sent). That position stays as it is, and so does any sale
+     -- decided for it.
+     WHERE sol_budget_positions.state <> 'open'
+        OR (sol_budget_positions.opened_at < now() - interval '2 minutes'
+            AND NOT EXISTS (SELECT 1 FROM sol_budget_trades t WHERE t.position_id = sol_budget_positions.id AND t.side = 'buy' AND t.state = 'sent'))
+     RETURNING id`,
     [b.id, b.account_id, b.owner, m.mint, m.symbol, built.position, m.tokenProgram, m.decimals, m.venue === 'curve' ? null : m.pool, m.venue, m.copyWallet || null,
       m.venue === 'dex' ? m.dexVenue : null, m.venue === 'dex' ? JSON.stringify(m.template) : null]);
+  if (!pos) return { budget: b.id, skipped: 'another buy of this coin for the same wallet is still in flight' };
   const signature = await send({ instructions: built.instructions, cfg, exec, tables: m.template?.tables || [], record: { budget_id: b.id, position_id: pos.id, side: 'buy', mint: m.mint, amount_in: amount, min_out: minOut, reason: m.reason, check_record: built.used, check_deadline: check?.deadline } });
   return { budget: b.id, sent: true, signature, amount: sol(amount) };
 }

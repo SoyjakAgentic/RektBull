@@ -317,19 +317,20 @@ async function sweep() {
 
 /**
  * A sale seen at "processed", kept pending in `c` (the trade's own transaction), bound to the copies open now: the
- * exits it fires once confirmed are these, never one opened meanwhile. Positions with their opened_at, so one closed
- * and reopened under the same row since isn't one of them. Its id, or null if it was kept already.
+ * exits it fires once confirmed are these, never one opened meanwhile: only those opened by `seenAt` (the database's
+ * clock when the sale arrived, read before its symbols and price, which take a while; #206 review). Positions with their
+ * opened_at, so one closed and reopened under the same row since isn't one of them. Its id, or null if it was kept already.
  */
-async function keepPending(c, d) {
+async function keepPending(c, d, seenAt) {
   const { rows: [p] } = await c.query(
     `INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders)
      SELECT $1, $2, $3, $4,
             (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'opened_at', opened_at) ORDER BY id), '[]'::jsonb)
-               FROM sol_budget_positions WHERE copy_wallet = $2 AND mint = $3 AND state = 'open' AND sell_requested IS NULL),
+               FROM sol_budget_positions WHERE copy_wallet = $2 AND mint = $3 AND state = 'open' AND sell_requested IS NULL AND opened_at <= $5),
             (SELECT COALESCE(array_agg(id ORDER BY id), '{}')
-               FROM solana_orders WHERE copy_wallet = $2 AND token = $3 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now())
+               FROM solana_orders WHERE copy_wallet = $2 AND token = $3 AND kind = 'stop_loss' AND state = 'open' AND valid_until > now() AND created_at <= $5)
      ON CONFLICT (tx, wallet, token) DO NOTHING RETURNING id`,
-    [d.tx, d.wallet, d.token, JSON.stringify(d)]);
+    [d.tx, d.wallet, d.token, JSON.stringify(d), seenAt]);
   return p ? Number(p.id) : null;
 }
 
@@ -346,8 +347,10 @@ async function sold(d, pendingId) {
 }
 
 /** Records one trade and alerts its followers (within ALERTS_PER_MINUTE). */
-async function handle(tx, t, { processed = false } = {}) {
+async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   const wt = require('./walletTracker');
+  const keptAt = t.side === 'sell' && processed ? (seenAt || dbNow()) : null;
+  keptAt?.catch(() => {}); // read below (keepAt), after the symbols and price
   const sym = (await symbols([t.token, ...(t.other.token && !QUOTE[t.other.token] ? [t.other.token] : [])]));
   const d = {
     chain: 'solana', wallet: t.wallet, tx: tx.signature, block: tx.slot ? Number(tx.slot) : 0, side: t.side, token: t.token, symbol: sym[t.token] || null,
@@ -361,7 +364,7 @@ async function handle(tx, t, { processed = false } = {}) {
   // recorded without them (#206 review).
   let pendingId; // undefined: not kept pending (fires at once)
   const rows = d.side === 'sell' && processed
-    ? await db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d); return r; })
+    ? await keepAt(keptAt).then(at => db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, at); return r; }))
     : await insert(db);
   if (!rows.length) {
     // Seen already. A sale first seen at "processed", now brought by the shared stream at "confirmed": confirmed.
@@ -386,11 +389,20 @@ async function handle(tx, t, { processed = false } = {}) {
   return n;
 }
 
+/** The database's clock now (what positions' opened_at is set by), read at once: when a sale seen at "processed" arrived. */
+const dbNow = () => db.query('SELECT now() AS at').then(r => r.rows[0].at);
+/** When it arrived, or, if that couldn't be read, now: a sale is never left unkept for it. */
+const keepAt = at => Promise.resolve(at).catch(() => null).then(v => v || dbNow());
+
 /** One transaction from a stream (`processed`: their own): the followed wallets' trades in it, handled one at a time, in order. */
 function onTransaction(tx, opts = {}) {
   if (!watched.size) return;
   const trades = tradesIn(tx, watched);
-  for (const t of trades) chain = chain.then(() => handle(tx, t, opts)).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
+  // A sale seen at "processed" sells only the copies open when it arrived: the time read now, not after the trades
+  // queued ahead of it (#206 review).
+  let seenAt = null;
+  if (opts.processed && trades.some(t => t.side === 'sell')) { seenAt = dbNow(); seenAt.catch(() => {}); }
+  for (const t of trades) chain = chain.then(() => handle(tx, t, { ...opts, seenAt })).catch(err => logger.warn('solana tracker: a trade could not be handled', { tx: tx.signature, error: err.message }));
 }
 
 module.exports = { PREFIX, QUOTE, MIN_SOL_LAMPORTS, walletsWatched, tradesIn, prepare, onTransaction, handle, startStream, stopStream, refreshOwn, summary: summaryNow, CONFIRM, SWEEP, sweep, _drain: () => chain.then(() => Promise.all([...confirming])), _set: w => { watched = new Set(w); },

@@ -217,6 +217,31 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM solana_pending_sales WHERE tx = $1`, [sigOf(28)])).rows[0].n, 1, 'kept pending the second time');
   await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(28)]);
   soldWith.pop();
+  // 3d: a copy opened while the sale's symbols and price were read (after it arrived) isn't bound to it; one open before
+  // is (#206 review).
+  const { rows: [bud] } = await db.query(`INSERT INTO sol_budgets (account_id, owner, address, program, nonce, executor, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, state)
+    VALUES ($1, 'owner-a', 'budget-a', 'prog', 1, 'exec', 1, 1, 60, 1, 1, 1, 5000, now() + interval '1 day', 'open') RETURNING id`, [acct]);
+  const position = owner => db.query(`INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, address, token_program, decimals, copy_wallet, venue)
+    VALUES ($1, $2, $3, $4, $3 || '-pos', 'tp', 6, $5, 'pumpswap') RETURNING id, opened_at`, [bud.id, acct, owner, TOKEN, W]).then(r => r.rows[0]);
+  const openBefore = await position('owner-before');
+  const cache = require('../src/lib/cache');
+  const realGet = cache.get;
+  let reading;
+  const held = new Promise(r => { reading = r; });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  cache.get = async k => { if (k === `tracker:sol:sym:${TOKEN}`) { reading(); await gate; } return realGet.call(cache, k); };
+  try {
+    own.stream.emit('data', sale(29));
+    await held;
+    await position('owner-during');
+    release();
+    await st._drain();
+  } finally { cache.get = realGet; }
+  const { rows: [kept] } = await db.query('SELECT positions FROM solana_pending_sales WHERE tx = $1', [sigOf(29)]);
+  assert.deepEqual(kept.positions.map(x => Number(x.id)), [Number(openBefore.id)], 'only the copy open when it arrived');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(29)]);
+  await db.query('DELETE FROM sol_budgets WHERE id = $1', [bud.id]);
   // 4: failed after all: nothing either.
   statuses.set(sigOf(24), [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }]);
   own.stream.emit('data', sale(24));
@@ -230,7 +255,7 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   assert.equal(bounds.at(-1), null, 'seen at "confirmed": the copies open now');
   assert.equal(asked.length, before);
   const { rows: [{ n: sales }] } = await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE side = 'sell'`);
-  assert.equal(sales, 7, 'every sale recorded, once');
+  assert.equal(sales, 8, 'every sale recorded, once');
 });
 
 test('their own stream: one that finishes opening after it was stopped is closed, never kept', async t => {
