@@ -225,12 +225,8 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   assert.equal(sent.length, sentBefore, 'within the grace period: Jito and Sender only');
   await db.query(`UPDATE sol_budget_trades SET created_at = now() - interval '20 seconds' WHERE signature = 'PRIVATESIG'`);
   const publicAt = async sig => (await db.query(`SELECT public_at FROM sol_budget_trades WHERE signature = $1`, [sig])).rows[0].public_at;
-  // Never a buy while the emergency stop is on (broadcasting it isn't confirming it); once it's lifted, it is.
   const stops = require('../src/admin/stops');
-  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
-  await sniper.confirmTrades();
-  assert.deepEqual([sent.length, await publicAt('PRIVATESIG')], [sentBefore, null], 'a buy held by the stop');
-  await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
+  const services = require('../src/admin/services');
   // An RPC that can't be reached: not noted as sent, so the next pass sends it.
   rpcDown = true;
   await sniper.confirmTrades();
@@ -240,15 +236,39 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   await sniper.confirmTrades();
   assert.deepEqual(sent.slice(sentBefore), ['PRIVATERAW'], 'sent the usual way once');
   assert.ok(await publicAt('PRIVATESIG'));
-  // A sale is sent the usual way under the stop all the same (exits run under it).
-  await db.query(`INSERT INTO sol_budget_trades (budget_id, side, mint, amount_in, min_out, signature, last_valid_block_height, sent_via, raw_tx, tip, created_at)
-    VALUES ($1, 'sell', $2, 1, 1, 'PRIVATESELL', 500, 'jito', 'SELLRAW', 10000, now() - interval '20 seconds')`, [p.budget.id, mint]);
-  notFound.add('PRIVATESELL');
+  // Never a buy under the emergency stop or the sniper's pause (broadcasting it isn't confirming it), and not once
+  // they're lifted either: a row can't tell whether a relay ever had it (#204 review). It's still confirmed if one did.
+  const rawOf = async sig => (await db.query(`SELECT state, raw_tx FROM sol_budget_trades WHERE signature = $1`, [sig])).rows[0];
+  const pending = async (sig, side, positionId = null) => {
+    await db.query(`INSERT INTO sol_budget_trades (budget_id, position_id, side, mint, amount_in, min_out, signature, last_valid_block_height, sent_via, raw_tx, tip, created_at)
+      VALUES ($1, $2, $3, $4, 1, 1, $5, 500, 'jito', $6, 10000, now() - interval '20 seconds')`, [p.budget.id, positionId, side, mint, sig, `${sig}-RAW`]);
+    notFound.add(sig);
+  };
+  await pending('STOPPEDBUY', 'buy');
   await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
   await sniper.confirmTrades();
   await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
-  assert.deepEqual([sent.at(-1), !!(await publicAt('PRIVATESELL'))], ['SELLRAW', true], 'a sale isn\'t held');
-  await db.query(`DELETE FROM sol_budget_trades WHERE signature IN ('PRIVATESIG', 'PRIVATESELL')`);
+  await pending('PAUSEDBUY', 'buy');
+  await services.set('sniper', 'paused', { wallet: '0xadmin', reason: 'a test' });
+  await sniper.confirmTrades();
+  await services.set('sniper', 'on', { wallet: '0xadmin', reason: 'a test' });
+  await sniper.confirmTrades();
+  assert.deepEqual(sent.slice(sentBefore), ['PRIVATERAW'], 'neither held buy sent the usual way, during or after');
+  assert.deepEqual([await rawOf('STOPPEDBUY'), await rawOf('PAUSEDBUY')], [{ state: 'sent', raw_tx: null }, { state: 'sent', raw_tx: null }], 'left to be confirmed');
+  // A sale is sent the usual way under the stop all the same (exits run under it), but only for the position it was
+  // decided for: not once that position was opened again since (#204 review).
+  await pending('PRIVATESELL', 'sell', pos.id);
+  await pending('STALESELL', 'sell', pos.id);
+  await db.query(`UPDATE sol_budget_trades SET created_at = now() - interval '2 hours' WHERE signature = 'STALESELL'`);
+  const { rows: [{ opened_at: openedAt }] } = await db.query('SELECT opened_at FROM sol_budget_positions WHERE id = $1', [pos.id]);
+  await db.query(`UPDATE sol_budget_positions SET opened_at = now() - interval '1 hour' WHERE id = $1`, [pos.id]);
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'a test' });
+  await sniper.confirmTrades();
+  await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'a test' });
+  await db.query('UPDATE sol_budget_positions SET opened_at = $2 WHERE id = $1', [pos.id, openedAt]);
+  assert.deepEqual([sent.at(-1), !!(await publicAt('PRIVATESELL'))], ['PRIVATESELL-RAW', true], 'a sale isn\'t held');
+  assert.deepEqual([sent.includes('STALESELL-RAW'), (await rawOf('STALESELL')).raw_tx], [false, null], 'nor sent for a position opened again since');
+  await db.query(`DELETE FROM sol_budget_trades WHERE signature IN ('PRIVATESIG', 'PRIVATESELL', 'STALESELL', 'STOPPEDBUY', 'PAUSEDBUY')`);
   notFound.clear();
 
   // 6. The exits can be changed without a signature, never below the onchain rule.

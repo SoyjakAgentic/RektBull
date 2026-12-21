@@ -333,17 +333,25 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   await orders.tick();
   assert.equal(sent.length, 0, 'within the grace period: Jito only');
   // Not landed after the grace period: the same signed transaction the usual way (the same signature: it lands once);
-  // never while the emergency stop is on (it holds every fill), and noted only once the RPC took it.
+  // noted only once the RPC took it.
   await db.query(`UPDATE solana_order_fills SET created_at = now() - interval '20 seconds'`);
-  await require('../src/admin/stops').set('auto_trading', true, { wallet: 'admin', reason: 'test' });
-  await orders.tick();
-  await require('../src/admin/stops').set('auto_trading', false, { wallet: 'admin', reason: 'test' });
-  assert.deepEqual([sent.length, (await db.query('SELECT public_at FROM solana_order_fills')).rows[0].public_at], [0, null], 'held by the stop');
   await orders.tick();
   assert.equal(sent.length, 1);
   assert.equal(sent[0], toJito[0].body.params[0]);
   const { rows: [jf] } = await db.query('SELECT sent_via, tip, public_at FROM solana_order_fills');
   assert.deepEqual([jf.sent_via, Number(jf.tip), !!jf.public_at], ['jito+sender', 55_000, true]);
+  // Under the emergency stop (it holds every fill), never the usual way, and not once it's lifted either: a row can't
+  // tell whether a relay ever had it, and what the stop held isn't sent after it (#204 review). It's still confirmed if a
+  // relay had it, until its blockhash expires.
+  await db.query(`INSERT INTO solana_order_fills (order_id, signature, amount_in, quoted_out, route, last_valid_block_height, raw_tx, sent_via, tip, created_at)
+    SELECT order_id, 'HELDSIG', amount_in, quoted_out, route, last_valid_block_height, 'HELDRAW', sent_via, tip, now() - interval '20 seconds' FROM solana_order_fills LIMIT 1`);
+  await require('../src/admin/stops').set('auto_trading', true, { wallet: 'admin', reason: 'test' });
+  await orders.tick();
+  await require('../src/admin/stops').set('auto_trading', false, { wallet: 'admin', reason: 'test' });
+  await orders.tick();
+  const { rows: [heldFill] } = await db.query(`SELECT state, raw_tx, public_at FROM solana_order_fills WHERE signature = 'HELDSIG'`);
+  assert.deepEqual([sent.length, heldFill.state, heldFill.raw_tx, heldFill.public_at], [1, 'sent', null, null], 'held by the stop: kept to be confirmed, never sent the usual way');
+  await db.query(`DELETE FROM solana_order_fills WHERE signature = 'HELDSIG'`);
   notLanded = false;
   env.solanaJitoUrl = '';
   env.heliusSenderUrl = '';

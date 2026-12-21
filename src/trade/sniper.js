@@ -241,9 +241,10 @@ async function send({ instructions, cfg, exec, record, urgent = true, tables = [
     [record.budget_id, record.position_id || null, record.side, record.mint, record.amount_in.toString(), record.min_out.toString(), record.reason || null, sigText, ready.lastValidBlockHeight, privateSend.viaOf(ready.tips),
       record.check_record || null, record.check_deadline ?? null, wire, ready.tips.length ? ready.tips.reduce((a, t) => a + t.lamports, 0) : null]);
   try {
-    // A buy is held by the emergency stop, read again just before the usual way; a sale never is (exits run under it).
+    // A buy is held by the emergency stop and the sniper's pause, read again just before the usual way; a sale never is
+    // (exits run under them). Held after a relay may have had it: left to be confirmed, never sent the usual way.
     await orders.chain.sendSigned(wire, ready.tips, () => db.query(`UPDATE sol_budget_trades SET public_at = now() WHERE signature = $1`, [sigText]),
-      record.side === 'buy' ? orders.chain.autoStopped : null);
+      record.side === 'buy' ? buyHeld : null, orders.chain.forfeitOf('sol_budget_trades', sigText));
   } catch (err) {
     await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
   }
@@ -549,20 +550,39 @@ async function fireCopy(id) {
 
 /* ── Confirming and reconciling (the trade service) ── */
 
+/** What holds a buy not yet sent the usual way: the emergency stop for automatic trading, or the sniper's pause. */
+async function buyHeld() {
+  if (await orders.chain.autoStopped()) return 'the emergency stop for automatic trading';
+  if (await require('../admin/services').isPaused('sniper')) return 'the sniper\'s pause';
+  return false;
+}
+
+/**
+ * Whether a sale's position has closed, or been opened again (buyInto reopens the same row with a new opened_at), since
+ * the sale was decided: its exit was decided for that position, so it's never sent the usual way for another.
+ */
+async function saleStale(t) {
+  if (!t.position_id) return false;
+  const { rows: [p] } = await db.query('SELECT state, opened_at FROM sol_budget_positions WHERE id = $1', [t.position_id]);
+  if (!p || p.state !== 'open') return 'its position has closed';
+  return new Date(p.opened_at) > new Date(t.created_at) ? 'its position was opened again since' : false;
+}
+
 /** Sent buys and sales confirmed from the chain; the positions read back from the program's own accounts. */
 async function confirmTrades() {
   const { rows } = await db.query(`SELECT t.*, b.program, b.address AS budget_address, b.owner FROM sol_budget_trades t JOIN sol_budgets b ON b.id = t.budget_id WHERE t.state = 'sent' ORDER BY t.id LIMIT 100`);
   if (!rows.length) return;
   const st = await rpc.solanaRpc('getSignatureStatuses', [rows.map(t => t.signature), { searchTransactionHistory: false }]);
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
-  let stopped = null;
+  const resends = [];
   for (const [i, t] of rows.entries()) {
     const s = st?.value?.[i];
     if (!s) {
       if (height !== null && t.last_valid_block_height && height > Number(t.last_valid_block_height)) await db.query(`UPDATE sol_budget_trades SET state = 'failed', error = 'expired: it never landed' WHERE id = $1`, [t.id]);
       // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way.
-      // A buy never while the emergency stop is on (read once a pass); a sale always (exits run under it).
-      else await orders.chain.resendPublic(t, 'sol_budget_trades', t.side === 'buy' ? () => (stopped ??= orders.chain.autoStopped()) : null, 'sniper: a budget trade');
+      // A buy never while the emergency stop or the sniper's pause is on (read just before each); a sale under them too (exits
+      // run under them), but only for the position it was decided for. All at once, after the pass (resendAll).
+      else resends.push(() => orders.chain.resendPublic(t, 'sol_budget_trades', t.side === 'buy' ? buyHeld : () => saleStale(t), 'sniper: a budget trade'));
       continue;
     }
     if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') continue;
@@ -573,6 +593,7 @@ async function confirmTrades() {
     await db.query(`UPDATE sol_budget_trades SET state = 'landed', result = $2 WHERE id = $1`, [t.id, ev ? JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? v.toString() : v)) : null]);
     if (t.position_id) await syncPosition(t.position_id, t.side === 'sell' ? t.reason : null);
   }
+  await orders.chain.resendAll(resends);
 }
 
 /** How many used-signature records one transaction closes (close_check: two accounts each, the executor paying). */

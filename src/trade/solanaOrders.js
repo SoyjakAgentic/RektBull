@@ -793,7 +793,7 @@ async function confirmFills() {
   if (!rows.length) return;
   const statuses = (await rpc.solanaRpc('getSignatureStatuses', [rows.map(r => r.signature), { searchTransactionHistory: false }]))?.value || [];
   const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'confirmed' }]).catch(() => null);
-  let stopped = null;
+  const resends = [];
   for (const [i, f] of rows.entries()) {
     const s = statuses[i];
     const failed = async (error, retryMs = RETRY_MS.failed) => {
@@ -803,8 +803,8 @@ async function confirmFills() {
     if (!s) {
       if (height !== null && f.last_valid_block_height && Number(height) > Number(f.last_valid_block_height)) await failed('it didn\'t land before its blockhash expired');
       // Not landed through Jito or Sender: the same signed transaction (same signature, so it lands once) the usual way,
-      // never while the emergency stop is on (it holds every fill, as the tick does; read once a pass).
-      else await resendPublic(f, 'solana_order_fills', () => (stopped ??= autoStopped()), 'solana orders: a fill');
+      // never while the emergency stop is on (it holds every fill, as the tick does; read just before each resend).
+      else resends.push(() => resendPublic(f, 'solana_order_fills', autoStopped, 'solana orders: a fill'));
       continue;
     }
     if (s.err) {
@@ -838,7 +838,7 @@ async function confirmFills() {
       await alert(o, 'high', `fill:${f.signature}`, o.state === 'filled' ? 'sold' : 'sold in part',
         `Sold ${fmt(whole(amount, o.decimals))} ${o.symbol || 'coins'} for ${ev ? sol(ev.delivered) : 'the'} SOL, sent to your wallet${ev ? ` (RektBull's fee: ${sol(ev.fee)} SOL)` : ''}.`, source);
     }
-  }
+  }  await resendAll(resends);
 }
 
 /** Jupiter's swap instruction alone (its setup and cleanup are for a wallet; the executor opens transit's accounts itself). */
@@ -896,25 +896,43 @@ const autoStopped = () => require('../admin/stops').isStopped('auto_trading');
  * Sends a recorded transaction the executor signed: privately to each route it tips (privateSend.sendSolana), and the
  * usual way at once when it tips none or none took it, since nothing waits on a relay. `markPublic` records that once
  * the usual way took it (so a send cut short before then is sent again after the grace period). `held()`, when given,
- * is read just before the usual way: true (the emergency stop, for what it holds) sends nothing more. Throws only if
- * the usual way refused it or it was held.
+ * is read just before the usual way: true (the emergency stop, or a pause, for what it holds) sends nothing more.
+ * Returns 'held' when it was held after a private route was tried: that route may have taken it without saying so (no
+ * answer, a timeout), so it can still land and stays to be confirmed, but `forfeit` has made sure it's never sent the
+ * usual way. Throws only if the usual way refused it, or it was held before any route had it.
  */
-async function sendSigned(wire, tips, markPublic, held = null) {
-  if (tips.length && (await privateSend.sendSolana(wire, tips)).accepted.length) return;
-  if (held && await held()) throw new Error('RektBull\'s emergency stop for automatic trading is on');
+async function sendSigned(wire, tips, markPublic, held = null, forfeit = null) {
+  if (tips.length && (await privateSend.sendSolana(wire, tips)).accepted.length) return 'private';
+  if (held && await held()) {
+    if (!tips.length) throw new Error('RektBull\'s emergency stop for automatic trading, or its pause, is on');
+    await forfeit();
+    return 'held';
+  }
   await rpc.solanaRpc('sendTransaction', [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
   // Sent: a failure to note it only means it's sent the usual way once more later (the same signature: it lands once).
   if (tips.length) await markPublic().catch(err => logger.warn('solana: a send the usual way not noted', { error: err.message }));
+  return 'public';
 }
+
+/** Never sent the usual way from now on (its signed bytes dropped): it lands only if a private route already had it. */
+const forfeitOf = (table, signature) => () => db.query(`UPDATE ${table} SET raw_tx = NULL WHERE signature = $1`, [signature]);
 
 /**
  * The same signed transaction the usual way, once its private routes haven't landed it in the grace period, and only
  * once the usual way took it is it noted (`public_at`), so an RPC that can't be reached, or a worker stopped first,
- * leaves it to the next pass until its blockhash expires. Never while `held` (the emergency stop, for what it holds).
+ * leaves it to the next pass until its blockhash expires. Never once `held` (the emergency stop or a pause, for what it
+ * holds; for a sale, its position closed or opened again since): it's then never sent the usual way at all, even once
+ * that ends, since a row can't tell whether a relay ever had it (one the sender recorded and stopped before sending
+ * looks the same), and a trade the stop held isn't sent once it's lifted. It still lands if a relay had it.
  */
 async function resendPublic(row, table, held, what) {
   if (row.sent_via === 'public' || row.public_at || !row.raw_tx || Date.now() - new Date(row.created_at).getTime() <= privateSend.graceMs()) return 'not due';
-  if (held && await held()) return 'held';
+  const why = held && await held();
+  if (why) {
+    await forfeitOf(table, row.signature)();
+    logger.warn(`${what} hadn't landed privately and won't be sent the usual way`, { id: row.id, signature: row.signature, why: typeof why === 'string' ? why : 'held' });
+    return 'held';
+  }
   try {
     await rpc.solanaRpc('sendTransaction', [row.raw_tx, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
   } catch (err) {
@@ -924,6 +942,21 @@ async function resendPublic(row, table, held, what) {
   await db.query(`UPDATE ${table} SET public_at = now() WHERE id = $1`, [row.id]);
   logger.warn(`${what} hadn't landed privately; sent the usual way too`, { id: row.id, signature: row.signature, via: row.sent_via });
   return 'sent';
+}
+
+/** How long a confirming pass waits on the resends it started, all at once, before it moves on (they finish anyway). */
+const RESEND_WAIT_MS = 3000;
+
+/**
+ * Resends a pass found due, at once and together, so a slow or unreachable RPC never holds up the rest of the pass
+ * (its exits, the trade loop): it waits at most RESEND_WAIT_MS on them. A resend left running notes itself when done;
+ * one cut short is due again next pass (the same signature, so it lands once).
+ */
+async function resendAll(jobs) {
+  if (!jobs.length) return;
+  let timer;
+  await Promise.race([Promise.allSettled(jobs.map(j => j())), new Promise(r => { timer = setTimeout(r, RESEND_WAIT_MS); })]);
+  clearTimeout(timer);
 }
 
 /** One fill of a triggered order. Records what happened; throws only on a bug. */
@@ -1072,7 +1105,8 @@ async function attempt(row, cfg, exec) {
     try {
       // Privately where it tips, and the usual way at once if none took it, since an exit must never wait on a relay.
       // The emergency stop read again just before the usual way (it holds every fill).
-      await sendSigned(wire, ready.tips, () => db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]), autoStopped);
+      // Held after a relay may have had it: left to be confirmed until its blockhash expires, never sent the usual way.
+      await sendSigned(wire, ready.tips, () => db.query(`UPDATE solana_order_fills SET public_at = now() WHERE signature = $1`, [sigText]), autoStopped, forfeitOf('solana_order_fills', sigText));
     } catch (err) {
       await db.query(`UPDATE solana_order_fills SET state = 'failed', error = $2 WHERE signature = $1`, [sigText, `not sent: ${err.message}`.slice(0, 500)]);
     }
@@ -1116,5 +1150,5 @@ module.exports = {
   config, ready, programCheck, prepare, confirm, cancel, refresh, list, memeWatchSignal, copySellSignal, tick, terms, worstCase, tokenAccount, exitsForBuy, recordExits, setup,
   _attempt: attempt, _reconcile: reconcile, _triggers: triggers, _confirmFills: confirmFills,
   // Shared with the graduation sniper (trade/sniper.js), which sends budget buys and sales the same way.
-  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, withTips, addTips, sendSigned, resendPublic, autoStopped, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
+  chain: { accounts, dataOf, mintInfo, latestBlockhash, simulate, why, ownTable, priority, withTips, addTips, sendSigned, resendPublic, resendAll, forfeitOf, autoStopped, CU_MAX, TOKEN_ACCOUNT_RENT, VOLUME_RENT, rentOf },
 };

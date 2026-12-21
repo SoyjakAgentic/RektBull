@@ -228,18 +228,32 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
      (by the table's own address), never removed, so every other account
      keeps its index in that table: the chain reads the index.
 3. **If neither takes it,** it's sent the usual way at once (`public_at`,
-   noted once the RPC took it). Not a budget buy or an order fill while
-   RektBull's emergency stop (`auto_trading`) is on, read again just before:
-   it's failed as not sent instead. A budget sale is sent all the same (exits
-   run under the stop).
+   noted once the RPC took it). Not a budget buy while RektBull's emergency
+   stop (`auto_trading`) or the sniper's pause is on, nor an order fill while
+   the stop is on, read again just before. Then, if a route was tried, it may
+   have taken the transaction without saying so (no answer, a timeout), so
+   it's kept to be confirmed until its blockhash expires, but its signed bytes
+   are dropped (`raw_tx` emptied) and it's never sent the usual way; if none
+   was tried, nothing went out and it's failed as not sent. A budget sale is
+   sent all the same (exits run under them).
 4. **If it hasn't landed after the grace period,** the same signed transaction
    (same signature, so it lands once at most) is sent the usual way as well.
    The budgets keep their signed transaction for this (`sol_budget_trades.raw_tx`)
    as order fills do. `public_at` is set only once the RPC took it, so a worker
    stopped first, or an RPC that can't be reached, leaves it to the next pass.
-   Under the emergency stop a budget buy or an order fill isn't sent this way
-   (a sale is); if the stop is lifted before its blockhash expires, it is. The
-   blockhash expiry still applies as before.
+   A pass sends its resends all at once and waits on them at most 3 seconds,
+   so a slow RPC never holds up the rest of the pass (its exits, the trade
+   loop); one cut short is due again next pass. Not, ever:
+   - a budget buy or an order fill seen under what holds it (above): its bytes
+     are dropped then, so it isn't sent once that's lifted either. A row can't
+     tell whether a relay ever had it (one the sender recorded and stopped
+     before sending looks the same), and what the stop held isn't sent after
+     it. It still lands if a relay had it.
+   - a budget sale whose position has closed, or was opened again (the same
+     row, a later `opened_at`), since the sale was decided: that exit was
+     decided for the position before.
+
+   The blockhash expiry still applies as before.
 
 **Why both.** Jito reaches only Jito's validators (most of the stake, not all),
 and a bundle waits for the next Jito leader. Sender's staked route reaches the
