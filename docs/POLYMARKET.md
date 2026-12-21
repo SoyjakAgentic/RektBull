@@ -290,9 +290,9 @@ before Polymarket's own real-time site feed showed the same trade.
   too); another market traded in the same transaction is another trade, copied as usual. The copy has already
   been made from the fill: like every onchain copy, it trusts the provider's node to report the exchanges' logs as
   they are. A fill the Data API hasn't shown 10 minutes on is counted in the copy delays (`unconfirmed`) and named on
-  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`: signed, so with the
-  order's hash, kept just before it's posted, and so maybe sent, including one the service stopped before posting; one
-  recorded and never signed isn't counted): the
+  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`: signed, its `signed_at`
+  set just before it's posted, and so maybe sent, including one the service stopped before posting; one recorded and
+  never signed, or whose signing failed, isn't counted, though its hash is kept before signing, to read it back): the
   first is about the trader's trade, the second about what was done for followers. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
   copied then. `POLYMARKET_COPY_FROM_FILLS` = `false` copies only what the Data API shows (the log just starts the
   read).

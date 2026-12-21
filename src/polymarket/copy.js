@@ -432,7 +432,12 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {
       await lease.fence();
       sent = true;
       return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
-    }, () => { lease.held(); posting = true; });
+    }, async () => {
+      // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
+      await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
+      lease.held();
+      posting = true;
+    });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
@@ -992,12 +997,13 @@ async function delays(days = 7) {
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
   // A fill the Data API never showed says only that the trader's trade wasn't corroborated; what was done for followers
-  // is their copy orders' own status, counted apart (#203 review): only an order that was signed (it has its hash, kept
-  // just before it's posted), so may have been sent; not a copy recorded and never signed (#206 review). An order the
-  // service stopped between signing and posting counts too: it can't be told apart, so it's counted as maybe sent.
+  // is their copy orders' own status, counted apart (#203 review): only an order that was signed (signed_at, set just
+  // before it's posted; its hash is kept before signing, so isn't proof), so may have been sent; not a copy recorded
+  // and never signed, nor one whose signing failed (#206 review). An order the service stopped between signing and
+  // posting counts too: it can't be told apart, so it's counted as maybe sent.
   const { rows: [u] } = await db.query(
     `SELECT count(*)::int AS n,
-            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.order_hash IS NOT NULL
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM polymarket_copy_orders o WHERE o.signal_id = s.id AND o.signed_at IS NOT NULL
                                              AND o.status NOT IN ('skipped', 'refused', 'failed')))::int AS sent
        FROM polymarket_copy_signals s
       WHERE s.via = 'fill' AND s.confirmed_at IS NULL AND s.created_at > now() - make_interval(days => $1) AND s.created_at < now() - interval '10 minutes'`, [days]);

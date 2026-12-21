@@ -228,6 +228,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o] } = await db.query('SELECT * FROM polymarket_copy_orders');
     assert.equal(o.status, 'filled'); assert.equal(Number(o.filled_usd), 40); assert.equal(Number(o.filled_shares), 76);
     assert.ok(o.order_hash, 'the hash kept before sending');
+    assert.ok(o.signed_at, 'marked signed just before it was posted');
     // Its fills are this account's, by that hash.
     const fills = require('../src/polymarket/fills');
     assert.equal(String(await fills.accountFor({ maker: WALLET.toLowerCase(), takerOrderHash: o.order_hash, tradeType: 'TAKER' })), String(acct.id));
@@ -887,5 +888,13 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.ok(d.seen.find(x => x.via === 'fill')?.signals === 1, 'the confirmed fill only');
     assert.equal(d.unconfirmed, 1);
     assert.equal(d.unconfirmed_sent, 0, 'no copy order was sent for it');
+    // A copy order with its hash kept, but whose signing failed, wasn't sent; one signed may have been (#206 review).
+    const { rows: [sg4] } = await db.query('SELECT id FROM polymarket_copy_signals WHERE tx_hash = $1', [`0x${'f4'.repeat(32)}`]);
+    const { rows: [co4] } = await db.query(
+      `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, signal_id, side, asset_id, status, order_hash, unknown_at)
+       SELECT gen_random_uuid(), account_id, id, $1, 'BUY', $2, 'unknown', $3, now() FROM polymarket_copy_follows WHERE id = $4 RETURNING id`, [sg4.id, ASSET, `0x${'a4'.repeat(32)}`, follow.id]);
+    assert.equal((await copy.delays()).unconfirmed_sent, 0, 'a hash, but never signed: not sent');
+    await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [co4.id]);
+    assert.equal((await copy.delays()).unconfirmed_sent, 1, 'signed: maybe sent');
   });
 });

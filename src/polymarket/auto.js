@@ -92,12 +92,12 @@ async function clobCredentials() {
 const resetCredentials = () => { creds = null; };
 
 /** POST /order with L2 headers: HMAC-SHA256 of timestamp + method + path + body, URL-safe base64. */
-async function postOrder(body, beforePost = () => {}) {
+async function postOrder(body, beforePost = async () => {}) {
   const c = await clobCredentials();
   const raw = JSON.stringify(body);
   const timestamp = String(Math.floor(Date.now() / 1000));
   const sig = crypto.createHmac('sha256', Buffer.from(c.secret, 'base64')).update(timestamp + 'POST' + '/order' + raw).digest('base64').replace(/\+/g, '-').replace(/\//g, '_');
-  beforePost(); // the last moment the caller can still stop it (copy.js: the read's lease)
+  await beforePost(); // the last moment the caller can still stop it (copy.js: the read's lease)
   const out = await pm.http.post(`${pm.CLOB}/order`, raw, {
     headers: { 'content-type': 'application/json', POLY_ADDRESS: c.address, POLY_SIGNATURE: sig, POLY_TIMESTAMP: timestamp, POLY_API_KEY: c.key, POLY_PASSPHRASE: c.passphrase },
     timeout: 15000, validateStatus: () => true, transformRequest: [d => d],
