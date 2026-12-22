@@ -29,6 +29,7 @@ const ADDRESSES = Object.freeze({
 const USDC_DECIMALS = 6;
 const SOURCE = 'GMX v2 on Arbitrum: GMX\'s API (arbitrum-api.gmxinfra.io) and its DataStore and Reader contracts, read onchain';
 
+const CREATE_ORDER_PARAMS = '((address receiver,address cancellationReceiver,address callbackContract,address uiFeeReceiver,address market,address initialCollateralToken,address[] swapPath) addresses,(uint256 sizeDeltaUsd,uint256 initialCollateralDeltaAmount,uint256 triggerPrice,uint256 acceptablePrice,uint256 executionFee,uint256 callbackGasLimit,uint256 minOutputAmount,uint256 validFromTime) numbers,uint8 orderType,uint8 decreasePositionSwapType,bool isLong,bool shouldUnwrapNativeToken,bool autoCancel,bytes32 referralCode,bytes32[] dataList)';
 const CREATE_ORDER = 'function createOrder(((address receiver,address cancellationReceiver,address callbackContract,address uiFeeReceiver,address market,address initialCollateralToken,address[] swapPath) addresses,(uint256 sizeDeltaUsd,uint256 initialCollateralDeltaAmount,uint256 triggerPrice,uint256 acceptablePrice,uint256 executionFee,uint256 callbackGasLimit,uint256 minOutputAmount,uint256 validFromTime) numbers,uint8 orderType,uint8 decreasePositionSwapType,bool isLong,bool shouldUnwrapNativeToken,bool autoCancel,bytes32 referralCode,bytes32[] dataList) params) payable returns (bytes32)';
 const EXCHANGE_ROUTER = new ethers.Interface([
   CREATE_ORDER,
@@ -88,7 +89,7 @@ function toNumber(v, decimals) {
 }
 
 module.exports = {
-  CHAIN, CHAIN_ID, CHAIN_HEX, ADDRESSES, USDC_DECIMALS, SOURCE,
+  CHAIN, CHAIN_ID, CHAIN_HEX, ADDRESSES, USDC_DECIMALS, SOURCE, CREATE_ORDER_PARAMS,
   EXCHANGE_ROUTER, ERC20, DATA_STORE, READER, REFERRAL_STORAGE, ORDER_TYPE, ORDER_TYPE_NAME, SWAP_TYPE,
   KEYS, uiFeeFactorKey, minCollateralFactorKey, PRECISION, toNumber,
 };

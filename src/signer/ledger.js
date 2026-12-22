@@ -142,6 +142,44 @@ async function logSignature(c, { agent, account, digest, kind, action, checks })
     [agent, account, digest, kind, JSON.stringify(action), checks ? JSON.stringify(checks) : null]);
 }
 
+/* ── GMX (signer/gmx.js) ── */
+
+async function gmxTerms(subaccount) {
+  const { rows: [r] } = await query('SELECT * FROM signer.gmx_terms WHERE subaccount = $1', [String(subaccount).toLowerCase()]);
+  return r || null;
+}
+
+/** As storeTerms, for a GMX subaccount key. */
+async function storeGmxTerms({ subaccount, account, terms: t, chainId, signature }) {
+  const { rows } = await query(
+    `INSERT INTO signer.gmx_terms (subaccount, account, terms, chain_id, signature, issued_at) VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (subaccount) DO UPDATE SET terms = EXCLUDED.terms, chain_id = EXCLUDED.chain_id, signature = EXCLUDED.signature,
+       issued_at = EXCLUDED.issued_at, received_at = now()
+     WHERE signer.gmx_terms.issued_at < EXCLUDED.issued_at AND signer.gmx_terms.account = EXCLUDED.account
+     RETURNING *`,
+    [subaccount, account, JSON.stringify(t), chainId, signature, t.issuedAt]);
+  return { stored: rows.length > 0, current: rows[0] || await gmxTerms(subaccount) };
+}
+
+/** As termsStill, for a GMX subaccount key. */
+async function gmxTermsStill(c, subaccount, issuedAt) {
+  const { rows: [r] } = await c.query('SELECT issued_at FROM signer.gmx_terms WHERE subaccount = $1 FOR UPDATE', [String(subaccount).toLowerCase()]);
+  return !!r && Number(r.issued_at) === Number(issuedAt);
+}
+
+/** What this account's automatic GMX opens signed in the last 24 hours add up to, in dollars of size. Under its lock. */
+async function gmxUsedToday(c, account) {
+  const { rows: [r] } = await c.query(
+    `SELECT COALESCE(SUM(size_usd), 0) AS used FROM signer.gmx_opens WHERE account = $1 AND signed_at > now() - interval '24 hours'`, [account]);
+  return Number(r.used);
+}
+
+async function logGmxSignature(c, { subaccount, account, txHash, kind, tx, checks }) {
+  await (c || { query }).query(
+    'INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, checks) VALUES ($1, $2, $3, $4, $5, $6)',
+    [subaccount, account, txHash, kind, JSON.stringify(tx, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)), checks ? JSON.stringify(checks) : null]);
+}
+
 /** Tests: drops the schema, so the next call applies the migrations again. */
 async function resetForTests() {
   await getPool().query('DROP SCHEMA IF EXISTS signer CASCADE');
@@ -149,4 +187,4 @@ async function resetForTests() {
 }
 async function end() { if (pool) await pool.end(); pool = null; ready = null; }
 
-module.exports = { query, tx, migrate, terms, storeTerms, termsStill, usedToday, withAccount, unsettled, settle, logSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };
+module.exports = { query, tx, migrate, terms, storeTerms, termsStill, usedToday, withAccount, unsettled, settle, logSignature, gmxTerms, storeGmxTerms, gmxTermsStill, gmxUsedToday, logGmxSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };
