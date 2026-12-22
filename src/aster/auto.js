@@ -451,14 +451,20 @@ async function tradesSince(symbol, since, wallet, purpose) {
   const WEEK = 7 * 86400000;
   const all = [];
   const end = Date.now();
+  const seen = new Set();
   let from = since;
   for (let reads = 0; reads < 12; reads++) {
     if (from > end) return all;
     const to = Math.max(from + 1, Math.min(from + WEEK, end)); // Aster wants the end after the start
     const got = await call('userTrades', { symbol, startTime: String(from), endTime: String(to), limit: '1000' }, wallet, purpose);
     if (!Array.isArray(got)) throw new Error('your trades couldn\'t be read');
-    all.push(...got);
-    from = got.length >= 1000 ? Math.max(...got.map(t => Number(t.time))) + 1 : to + 1;
+    for (const t of got) { const k = String(t.id ?? `${t.orderId}:${t.time}:${t.qty}`); if (!seen.has(k)) { seen.add(k); all.push(t); } }
+    if (got.length < 1000) { from = to + 1; continue; }
+    // A full read: the next starts at its last millisecond, so trades that share it aren't skipped; those already read
+    // are counted once (#215 review).
+    const last = Math.max(...got.map(t => Number(t.time)));
+    if (!(last > from)) throw new Error('your trades couldn\'t be read in full (a full read all in one millisecond)');
+    from = last;
   }
   throw new Error('you have more trades since the copy opened than RektBull reads at once');
 }
@@ -831,5 +837,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkLimits, activeGrant, grant, revoke, queue, feeFor, execute, tick, sendNow, overview, cancel,
-  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, limitPx, reconcile, setSignerForTests,
+  positionOf, approvedRate, market, marketRefusal, optIns, setOptIns, limitPx, reconcile, setSignerForTests, _tradesSince: tradesSince,
 };
