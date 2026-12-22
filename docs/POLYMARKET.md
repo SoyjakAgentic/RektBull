@@ -325,9 +325,11 @@ before Polymarket's own real-time site feed showed the same trade.
   left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
   so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
-  lock's connection before the lock. The next day's first block is added too, as soon as the day's own is (from the
+  lock's connection before the lock, once any count write still under way has finished (so a block written as it
+  stops is given back too). The next day's first block is added too, as soon as the day's own is (from the
   start of each day, not left to its last minutes: a process held up across midnight finds the new day's block already
-  counted), and in the day's last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
+  counted; a block written as midnight passes is the new day's own, never kept as the next day's), and in the day's
+  last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
   minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
   again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
   shared count at once).

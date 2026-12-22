@@ -415,6 +415,62 @@ test('the read and the planning pass: at the log\'s block or later, never older 
   await relead();
   assert.equal(await shared(), used, 'the shared count set back to what was counted');
   assert.equal(await cache.readCount(`gmx:copy:stream:logs:${tomorrow}`, 'logs'), 0, 'and the next day\'s block given back');
+  // A lead given up while the next day's block is still being written (#209 review): what's given back waits for that
+  // write, so the block is given back too, not left counted against the next day.
+  {
+    await stream.plan();
+    await stream._state().reserving;
+    assert.ok(stream._state().conn);
+    stream._state().next = null;
+    await cache.set(`gmx:copy:stream:logs:${tomorrow}`, { logs: 0 }, 60);
+    let release, writing = false;
+    const gate = new Promise(r => { release = r; });
+    cache.raiseCount = async (key, ...a) => { if (key.endsWith(tomorrow)) { writing = true; await gate; } return raise(key, ...a); };
+    try {
+      stream._state().day.logs = stream._state().day.reserved - 2; // the log leaves one: a block added as the logs come
+      stream._onLog({});
+      for (let i = 0; !writing && i < 200; i++) await new Promise(r => setTimeout(r, 10));
+      assert.ok(writing, 'the next day\'s block being written');
+      const counted = stream._state().day.logs;
+      stream.halt(); // given up mid-write
+      release();
+      await new Promise(r => setTimeout(r, 300));
+      assert.equal(await shared(), counted, 'the day\'s count set back to what was counted');
+      assert.equal(await cache.readCount(`gmx:copy:stream:logs:${tomorrow}`, 'logs'), 0, 'and the next day\'s block, written after the stop, given back');
+    } finally { cache.raiseCount = raise; }
+  }
+  // The day turning while the next day's block is written (#209 review): a block for what's now today is today's own,
+  // never kept as the next day's (which would let the next night's last minute pass with no block for the day after).
+  {
+    await relead();
+    await stream.plan();
+    await stream._state().reserving;
+    const realNow = Date.now;
+    stream._state().next = null;
+    const dayAfter = new Date(Date.parse(tomorrow) + 86_400_000).toISOString().slice(0, 10);
+    cache.raiseCount = async (key, ...a) => {
+      if (key.endsWith(day)) {
+        Date.now = () => Date.parse(`${tomorrow}T00:00:05Z`);
+        stream._state().day = { date: tomorrow, logs: 0, reserved: 0 }; // the new day started meanwhile
+      }
+      return raise(key, ...a);
+    };
+    try {
+      Date.now = () => Date.parse(`${day}T23:58:00Z`);
+      stream._state().day.logs = stream._state().day.reserved - 2;
+      stream._onLog({});
+      await stream._state().reserving;
+      assert.equal(stream._state().next, null, 'not kept as the next day\'s block');
+      assert.deepEqual(stream._state().day, { date: tomorrow, logs: 0, reserved: block }, 'counted as the new day\'s own');
+      cache.raiseCount = raise;
+      await stream.plan();
+      assert.equal(stream._state().next?.date, dayAfter, 'and the day after\'s block added at the next pass');
+    } finally { Date.now = realNow; cache.raiseCount = raise; }
+    await cache.set(`gmx:copy:stream:logs:${tomorrow}`, { logs: 0 }, 60);
+    await cache.set(`gmx:copy:stream:logs:${dayAfter}`, { logs: 0 }, 60);
+    await relead();
+    await cache.set(`gmx:copy:stream:logs:${tomorrow}`, { logs: 0 }, 60);
+  }
   await db.query(`UPDATE gmx_copy_follows SET status = 'stopped'`);
   await relead();
   await cache.set(`gmx:copy:stream:logs:${day}`, { logs: env.gmxCopyStreamDailyLogs }, 60);
