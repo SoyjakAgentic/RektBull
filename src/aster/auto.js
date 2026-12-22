@@ -577,7 +577,7 @@ async function grantRefusal(g, m, intent, c = null) {
  * stopped or a wallet change that lands meanwhile waits for that one opening, and nothing is placed once it has. The
  * refusal, or null and fn's own result: { refused } or { out }.
  */
-const withGrantHeld = (g, m, intent, fn) => db.tx(async c => {
+const withGrantHeld = (g, m, intent, fn) => db.holdTx(async c => { // from the hold pool: see db.holdTx
   const refused = await grantRefusal(g, m, intent, c);
   return refused ? { refused } : { out: await fn() };
 });
@@ -689,8 +689,9 @@ async function execute(row) {
         inFlight = true;
         const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
         const o = await settled(sent, intent, g.wallet, purpose);
-        inFlight = false;
+        // Unresolved: inFlight stays set, so a hold that then fails to end (its COMMIT) still leaves it unknown (#216 review).
         if (!o) return { unknown: `Aster accepted the order but didn't say what filled (${sent?.status || 'no status'}), so no stop-loss or take-profit was placed.`, sent };
+        inFlight = false;
         answered = true;
         results.push(o);
         const got = Number(o?.executedQty || 0); const avg = Number(o?.avgPrice || 0);

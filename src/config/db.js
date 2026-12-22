@@ -2,6 +2,8 @@ const { Pool } = require('pg');
 const env = require('./env');
 
 let pool = null;
+let holdPool = null;
+const HOLD_POOL_MAX = 4;
 
 /**
  * A route that needs the database on a server without one: a plain refusal (503, its message shown as is by
@@ -21,11 +23,32 @@ function getPool() {
   return pool;
 }
 
+/**
+ * A second, small pool, only for the transactions that hold rows while a venue answers (holdTx). What such a
+ * transaction writes meanwhile, it writes through the main pool, so the write is kept even if the hold's own
+ * transaction is lost (an order's hash, kept before it's signed). With one pool, a few holds that each wait for a second
+ * client to write could take every client and wait for each other forever (#216 review); from their own pool, a hold
+ * never waits for another hold to give a client back, only for the main pool. Idle, it doesn't keep the process up.
+ */
+function getHoldPool() {
+  if (!env.databaseUrl) throw new NoDatabaseError();
+  if (!holdPool) holdPool = new Pool({ connectionString: env.databaseUrl, max: HOLD_POOL_MAX, allowExitOnIdle: true });
+  return holdPool;
+}
+
 const query = (text, params) => getPool().query(text, params);
 
 /** Runs fn(client) inside one transaction; rolls back if it throws. */
-async function tx(fn) {
-  const client = await getPool().connect();
+const tx = fn => inTx(getPool(), fn);
+
+/**
+ * tx() on the hold pool (getHoldPool): for a transaction that holds rows (FOR SHARE) while an order is sent and
+ * answered. fn's other reads and writes go through the main pool as usual.
+ */
+const holdTx = fn => inTx(getHoldPool(), fn);
+
+async function inTx(p, fn) {
+  const client = await p.connect();
   try {
     await client.query('BEGIN');
     const out = await fn(client);
@@ -39,4 +62,4 @@ async function tx(fn) {
   }
 }
 
-module.exports = { query, tx, getPool, NoDatabaseError };
+module.exports = { query, tx, holdTx, getPool, getHoldPool, NoDatabaseError };

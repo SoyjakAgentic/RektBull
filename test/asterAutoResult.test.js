@@ -60,6 +60,7 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'GET') {
       if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
+      if (s.queryDown) return { status: 504, data: 'Gateway Timeout' };
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     }
@@ -296,11 +297,11 @@ test('Aster: an order Aster answered but RektBull couldn\'t record is unknown, r
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
   const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
   const tx = s.db.tx;
-  let txs = 0; // the first holds the grant while the order is sent; the next records it
-  s.db.tx = async fn => { if (++txs === 1) return tx(fn); throw new Error('connection terminated'); };
+  let txs = 0; // the grant is held while the order is sent (db.holdTx); this one records it
+  s.db.tx = async () => { ++txs; throw new Error('connection terminated'); };
   try { await auto.tick(); } finally { s.db.tx = tx; }
   let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
-  assert.equal(txs, 2);
+  assert.equal(txs, 1);
   assert.equal(r.status, 'unknown', 'never taken as not sent'); assert.match(r.error, /couldn't be recorded/);
   const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET');
   await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
@@ -308,6 +309,25 @@ test('Aster: an order Aster answered but RektBull couldn\'t record is unknown, r
   ({ rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]));
   assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 90);
   assert.ok(r.result.some(x => x.exit && String(x.orderId) === String(stop.orderId)), 'its stop-loss still known, to cancel when the copy closes');
+});
+
+test('Aster: an opening Aster didn\'t settle stays unknown when the hold then fails to end (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  // Aster's answer says nothing of what filled (it did fill), and the order can't be read back just then.
+  s.answer = 'ack'; s.queryDown = true;
+  const holdTx = s.db.holdTx;
+  let ended = 0; // the hold's transaction runs, then fails as it ends (its COMMIT)
+  s.db.holdTx = fn => holdTx(async c => { const out = await fn(c); ++ended; throw new Error('connection terminated'); });
+  try { await auto.tick(); } finally { s.db.holdTx = holdTx; s.queryDown = false; }
+  assert.equal(ended, 1);
+  let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'unknown', 'it may have filled: never taken as failed'); assert.match(r.error, /No clear answer from Aster \(connection terminated\)/);
+  // Read back later, it's what it filled, counted against the day.
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
+  await auto.reconcile();
+  ({ rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]));
+  assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 90);
 });
 
 test('Aster: a copy\'s close waits, not fails, while Aster can\'t be read', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

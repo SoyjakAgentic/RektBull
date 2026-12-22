@@ -302,9 +302,10 @@ const withSessionLock = (sessionId, fn) => db.tx(async c => {
  * Runs fn(key, follow) with the Session Key's row (and the copy's follow, when there is one) read now and held
  * FOR SHARE until fn returns, that is, until the order is signed, posted and answered (OPEN_ITEMS 9). A stop, a
  * follow stopped, or a wallet change that lands meanwhile waits for that one order (Polymarket's post times out at
- * 15 seconds), and nothing is signed once it has. fn gets the rows as they are now (null when gone).
+ * 15 seconds), and nothing is signed once it has. fn gets the rows as they are now (null when gone). The hold's
+ * client comes from its own pool (db.holdTx), so holds can't take the clients fn's own writes need.
  */
-const withKeyHeld = (sessionId, followId, fn) => db.tx(async c => {
+const withKeyHeld = (sessionId, followId, fn) => db.holdTx(async c => {
   const { rows: [key] } = await c.query('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE', [sessionId]);
   const { rows: [follow] } = followId ? await c.query('SELECT * FROM polymarket_copy_follows WHERE id = $1 FOR SHARE', [followId]) : { rows: [null] };
   return fn(key || null, follow || null);

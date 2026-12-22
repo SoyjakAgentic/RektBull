@@ -459,17 +459,17 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
     // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
     // is told to sell it themselves.
-    const q0 = db.query; const tx0 = db.tx; const before = sent.length;
-    db.tx = fn => tx0(async c => { // the key's last read, in the transaction that holds it while the order is sent
+    const q0 = db.query; const tx0 = db.holdTx; const before = sent.length;
+    db.holdTx = fn => tx0(async c => { // the key's last read, in the transaction that holds it while the order is sent
       const own = Object.prototype.hasOwnProperty.call(c, 'query'); const q = c.query;
       c.query = function (sql, ...a) {
-        if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.tx = tx0; return Promise.reject(new Error('connection lost')); }
+        if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.holdTx = tx0; return Promise.reject(new Error('connection lost')); }
         return q.call(this, sql, ...a);
       };
       try { return await fn(c); } finally { if (own) c.query = q; else delete c.query; }
     });
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
-    try { await copy.watch(LEADER); } finally { db.tx = tx0; }
+    try { await copy.watch(LEADER); } finally { db.holdTx = tx0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);

@@ -279,7 +279,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   meanwhile waits for that one order, at most Polymarket's 15-second post or Aster's order and its exits, and nothing
   is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
   does. Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
-  the hold removed, the stop no longer waits and those tests fail.
+  the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own
+  (`db.holdTx`, at most 4 per service), while its writes (an order's hash, kept before signing) go through the main one:
+  holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). An Aster opening
+  whose outcome Aster didn't settle stays unknown, and is read back, even if its hold then fails as it ends.
 
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
