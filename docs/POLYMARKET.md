@@ -387,8 +387,10 @@ never waits.
   it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
-- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
-  in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
+- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
+  Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since copying first bought
+  it. That's the wallet's own sales from the Data API less copying's own, counted against copying's shares first, so
+  buying it again by hand never makes those shares copying's to sell. It's sold in the same share as the trader sold of their position (all of it when they sold out, or when
   what would be left is under the market's minimum order). What the trader has left is the lower of Polygon's own
   figure (`balanceOf` on the contract holding that market's shares, at the latest block) and the Data API's positions,
   which can lag a sale seen first in its fill; the Data API's alone when Polygon can't be read. Fill-and-kill at no less than the trader's price minus

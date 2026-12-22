@@ -302,6 +302,15 @@ counts only what copying bought in that wallet, even if a follow is later switch
 key. Tested in `test/polymarketCopy.test.js`, which fails without it. The parts of this item that don't need a wallet
 change are still to build.
 
+**Hand sales on Polymarket: built (22 December 2026).** A copied sale's claim is now what copying bought, less what
+the user sold of that outcome by hand since copying first bought it in that Deposit Wallet. Hand sales are the wallet's
+own sales from Polymarket's Data API, less copying's own sales (`copyWindow`, `soldByHand` in `src/polymarket/copy.js`),
+and they count against copying's shares first. So copying never sells the user's own shares, even after they bought the
+outcome again themselves. When nothing is left to claim, the copied sale is skipped and the user is told why. A trades
+read that can't be completed fails the sale with a message, as a failed positions read does. The page's copy terms say
+that selling copied shares by hand ends copying's claim to them. Tested in `test/polymarketCopy.test.js`, which fails
+without the cap.
+
 ## 10. Deleting data while a permission is being made
 
 Found in CodeRabbit's review of PR #185. Deleting an account's data (`deleteMine` in `src/privacy/myData.js`) is refused

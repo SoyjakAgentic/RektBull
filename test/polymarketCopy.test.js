@@ -124,7 +124,8 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
   const positions = new Map(); // wallet -> size of ASSET
   const real = { trades: pm.trades, context: desk.context, positionsFor: markets.positionsFor, book: pm.book, market: pm.market };
   t.after(() => { Object.assign(pm, { trades: real.trades, book: real.book, market: real.market }); desk.context = real.context; markets.positionsFor = real.positionsFor; });
-  pm.trades = async () => ({ trades: leaderTrades, complete: true });
+  const walletTrades = new Map(); // the user's own trades (the Deposit Wallet), by wallet
+  pm.trades = async user => ({ trades: String(user).toLowerCase() === LEADER.toLowerCase() ? leaderTrades : walletTrades.get(String(user).toLowerCase()) || [], complete: true });
   markets.positionsFor = async w => ({ positions: positions.has(w.toLowerCase()) ? [{ asset_id: ASSET, size: positions.get(w.toLowerCase()) }] : [], totals: {} });
   // The trader's shares on Polygon (unread unless a test sets them: the Data API's figure is used then).
   const chainShares = new Map();
@@ -602,6 +603,54 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await db.query(`DELETE FROM polymarket_sessions WHERE id = $1`, [old.id]);
   });
 
+  await t.test('shares copying bought that the user sold by hand stop being copying\'s to sell (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // Earlier tests' copies of this outcome are set aside: this one's trades are the wallet's whole history in it.
+    await db.query(`UPDATE polymarket_copy_orders SET asset_id = asset_id || ':aside' WHERE follow_id = $1 AND asset_id = $2`, [follow.id, ASSET]);
+    // Copying's last buy, of 40, is the newest (this test's clock: its trades are seconds after it, `at(n)`).
+    const { rows: [{ t0 }] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40) RETURNING extract(epoch from created_at)::float AS t0`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const ago = n => Math.ceil(t0) + (10 - n); // ago(9) is the copied buy's own fill, ago(2) the latest
+    // The user then sold those 40 by hand and bought 40 again by hand; they hold 100.
+    const w = WALLET.toLowerCase();
+    walletTrades.set(w, [
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'a2'.repeat(32) },
+      { side: 'SELL', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'a1'.repeat(32) },
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(9), transaction_hash: '0x' + 'a0'.repeat(32) }, // the copied buy itself
+    ]);
+    positions.set(w, 100);
+    positions.set(LEADER, 0);
+    try {
+      const n = sent.length;
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+      assert.equal(sent.length, n, 'none of the user\'s 100 sold');
+      const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(o.status, 'skipped'); assert.match(o.error, /you sold what copying bought for them yourself since/);
+      // Sold 20 by hand: copying's claim is the other 20, and a copied sale of 15 since isn't counted as the user's.
+      walletTrades.set(w, [
+        { side: 'SELL', token_id: ASSET, size: 15, price: 0.5, timestamp: ago(1), transaction_hash: '0x' + 'b3'.repeat(32) },
+        { side: 'BUY', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'b2'.repeat(32) },
+        { side: 'SELL', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'b1'.repeat(32) },
+        { side: 'SELL', token_id: 'another', size: 99, price: 0.5, timestamp: ago(4), transaction_hash: '0x' + 'b0'.repeat(32) },
+      ]);
+      assert.equal(await copy._soldByHand(w, ASSET, t0 * 1000, 15), 20, 'the 35 sold less copying\'s own 15; another outcome not counted');
+      // A trades read that can't finish: nothing sold, the user told.
+      const pmTrades = pm.trades;
+      pm.trades = async user => (String(user).toLowerCase() === w ? Promise.reject(new Error('timeout')) : pmTrades(user));
+      try {
+        leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { pm.trades = pmTrades; }
+      const { rows: [failed] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(failed.status, 'failed'); assert.match(failed.error, /positions or trades couldn't be read from Polymarket \(timeout\)/);
+    } finally {
+      walletTrades.clear();
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+      await db.query(`UPDATE polymarket_copy_orders SET asset_id = $2 WHERE follow_id = $1 AND asset_id = $2 || ':aside'`, [follow.id, ASSET]);
+    }
+  });
+
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
       [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
@@ -765,7 +814,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const late = trade('BUY', 20, 0.5);
     let reads = 0;
     const realTrades = pm.trades;
-    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; };
+    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; }; // only the trader's are read here
     try {
       const t0 = Date.now();
       assert.equal(await copy.readNow(LEADER, [late.transaction_hash.toUpperCase()]), 1);
