@@ -104,7 +104,13 @@ const PUMP = '3QkTHofooopp7XkBDqjRDC2k1mbkG1d1QTdU8NDRpump';
         'standard:connect': { version: '1.0.0', connect: async () => ({ accounts: [account] }) },
         'solana:signMessage': { version: '1.0.0', signMessage: async () => { throw new Error('not in this test'); } },
         'solana:signTransaction': { version: '1.0.0', signTransaction: async input => [{ signedTransaction: Uint8Array.from(await window.rbTestSign(Array.from(input.transaction))) }] },
-        'solana:signAndSendTransaction': { version: '1.0.0', signAndSendTransaction: async () => { window.sentByWallet++; throw new Error('a tipped trade is only signed'); } },
+        // Only a trade without a tip is the wallet's own to send.
+        'solana:signAndSendTransaction': { version: '1.0.0', signAndSendTransaction: async input => {
+          window.sentByWallet++;
+          const signed = Uint8Array.from(await window.rbTestSign(Array.from(input.transaction)));
+          window.walletSent = Array.from(signed);
+          return [{ signature: signed.subarray(1, 65) }];
+        } },
       },
     };
     const register = api => api.register(wallet);
@@ -151,19 +157,46 @@ const PUMP = '3QkTHofooopp7XkBDqjRDC2k1mbkG1d1QTdU8NDRpump';
     assert.deepEqual([row.status, row.wallet, row.sent_via], ['submitted', USER, 'jito+public']);
     assert.equal(row.tx_hash, base58.encode(Buffer.from(usual[0], 'base64').subarray(1, 65)));
 
-    // The tip changed elsewhere (another device; or an API that slips one in): shown again first, then refused before the
-    // wallet is asked, since it isn't the tip saved in this browser (#207 review).
+    // The tip changed elsewhere (another device; or an API that slips one in): shown again first, then, since it isn't the
+    // tip saved in this browser, the page asks before the wallet: declined, nothing is signed or sent (#207 review).
     await db.query('UPDATE trade_settings SET send_tip_lamports = 200000');
     await page.click('#go');
     await page.waitForFunction(() => /tip changed since|Click again/.test(document.getElementById('trade-msg').textContent));
     await page.waitForFunction(() => /Your tip: 0\.0002 SOL/.test(document.getElementById('plan').textContent));
-    await page.click('#go');
-    await page.waitForFunction(() => /saved in this browser is 0\.0001 SOL to Jito/.test(document.getElementById('trade-msg').textContent));
+    const asks = [];
+    let agree = false;
+    page.on('dialog', d => { asks.push(d.message()); return agree ? d.accept() : d.dismiss(); });
+    const sentBefore = await page.evaluate(() => window.sentByWallet);
+    const clickUntil = async re => {
+      // A preview past its 28 seconds is checked again first (one more click).
+      for (let i = 0; i < 3; i++) {
+        await page.click('#go');
+        await page.waitForFunction(r => new RegExp(r).test(document.getElementById('trade-msg').textContent) || /Click again/.test(document.getElementById('trade-msg').textContent), re.source);
+        if (re.test(await page.textContent('#trade-msg'))) return;
+      }
+      throw new Error(`never: ${re}`);
+    };
+    await clickUntil(/saved in this browser is 0\.0001 SOL to Jito/);
+    assert.match(asks.at(-1), /saved in this browser is 0\.0001 SOL to Jito[\s\S]*Send this trade without a tip instead/);
     assert.equal(asked.length, 1, 'the wallet wasn\'t asked to sign the changed tip');
+    assert.equal(await page.evaluate(() => window.sentByWallet), sentBefore, 'nor to send anything');
     const { rows: [last] } = await db.query('SELECT status FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
     assert.equal(last.status, 'cancelled', 'not signed: nothing left waiting');
+    // Agreed: the same trade without a tip, which the wallet sends itself; a trade (a sale too) is never stuck on a tip.
+    agree = true;
+    const jitoBefore = jito.length;
+    await clickUntil(/Sent:/);
+    assert.equal(asked.length, 2, 'signed once more: the wallet\'s own send');
+    assert.equal(await page.evaluate(() => window.sentByWallet), sentBefore + 1, 'the wallet sent it');
+    assert.equal(jito.length, jitoBefore, 'nothing to Jito');
+    const walletSent = Buffer.from(await page.evaluate(() => window.walletSent));
+    const plain = k.getCompiledTransactionMessageDecoder().decode(k.getTransactionDecoder().decode(walletSent).messageBytes);
+    assert.ok(!plain.staticAccounts.some(a => tipTo.has(a) || privateSend.SENDER_TIP_ACCOUNTS.includes(a)), 'no tip in it');
+    const { rows: [untipped] } = await db.query('SELECT status, calls, sent_via FROM trade_proposals ORDER BY created_at DESC LIMIT 1');
+    assert.equal(untipped.status, 'submitted');
+    assert.equal(untipped.calls.private ?? null, null, 'prepared without a tip');
     assert.deepEqual(errors, []);
-    console.log('ok: a Solana buy with the user\'s tip, set in the page, signed in the wallet, sent to Jito, then the usual way; a tip changed elsewhere is refused before the wallet');
+    console.log('ok: a Solana buy with the user\'s tip, set in the page, signed in the wallet, sent to Jito, then the usual way; a tip not saved here is asked about first: declined, refused before the wallet; agreed, sent without a tip');
   } finally {
     await browser.close();
     app.close();

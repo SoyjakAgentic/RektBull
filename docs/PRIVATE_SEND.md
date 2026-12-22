@@ -303,8 +303,11 @@ and through which route; RektBull never tips for them and never takes any of it.
   `POST /v1/trading/proposals/:id/send`. A wallet that can only sign and send gets no tip, and the preview says so.
 - **Only the tip you saved in this browser.** When you save your settings on the Trade desk, the page keeps the tip as
   you typed it (`localStorage` `rb_tip`: amount and route), not as the server answers it. A trade whose tips aren't
-  exactly that amount, on the route(s) you chose, is refused before the wallet is asked, and the trade is cancelled;
-  the guard checks the same (`tips` is that saved tip: each tip transfer must be its amount, to a route it names), so
+  exactly that amount, on the route(s) you chose, isn't sent to the wallet: the trade is cancelled and the page asks
+  whether to send it without a tip instead, the usual way (prepared again without `sign_only`, so the wallet sends it
+  itself), so a trade, a sale included, is never stuck on a tip this browser doesn't know. That's checked before a
+  first buy's exits setup too, so nothing is paid for a trade the page refuses (and again after it, in case the saved
+  tip changed meanwhile). The guard checks the same (`tips` is that saved tip: each tip transfer must be its amount, to a route it names), so
   an API that slipped a tip in (another amount, a route you didn't choose) gets no further than the page. A tip set on
   another device needs saving once in this browser, and the settings say so until it is. And if your tip changed after
   the check you looked at (a settings change in another tab), the trade isn't sent to the wallet: the new tip is shown
@@ -313,7 +316,10 @@ and through which route; RektBull never tips for them and never takes any of it.
   trade with a tip, only if its message is byte for byte the one RektBull checked and simulated
   (`solana.checkSigned`), signed by the trade's wallet (Ed25519, checked). A wallet that changed it (some add their own
   fees) gets a refusal, and nothing is sent. Then it goes to each route the trade tips (`privateSend.sendSolana`:
-  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if none takes it.
+  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if every one refuses it.
+  A route that gives no answer (a timeout, a dropped connection, after the request went out) may have taken it, so it
+  isn't a refusal: the trade waits for the grace period (`via: 'waiting'`) as below, rather than going where everyone
+  can see it. A refusal in the route's reply, an HTTP error, or a connection that never opened is a refusal.
 - **Marked sent before it goes anywhere.** The trade is marked sent (`submitted`, with its signature) before RektBull
   sends it, so it can't be cancelled while it goes, and the confirmation worker follows it whatever happens next (it's
   marked failed if it isn't seen onchain within 30 minutes). Then `sent_via` (`jito`, `sender`, `jito+sender` or
@@ -323,7 +329,8 @@ and through which route; RektBull never tips for them and never takes any of it.
   its answer gives what's left of it. Nor does a repeat that no route takes when nothing recorded the first send's
   answer (it stopped after a route took it, before writing that down, or it's still on its way): a route may have it,
   so the repeat answers `via: 'waiting'` with what's left of the grace period from when it was marked sent, and goes the
-  usual way only after it, and only if it hasn't landed. Only a trade's first send goes the usual way at once.
+  usual way only after it, and only if it hasn't landed. Only a trade's first send, when every route refused it, goes
+  the usual way at once.
 - **The usual way too, after the grace period.** If it hasn't landed after `PRIVATE_SEND_GRACE_MS`, the page sends the
   same signed transaction once more with `public: true`, and RektBull sends it the usual way (`sent_via` gains
   `+public`). The server checks both itself: before the grace period from `sent_at` it refuses (425), and if the
@@ -379,7 +386,8 @@ None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defa
   wallet; through the API: the setting's bounds, the trade marked sent before it goes to Jito and no longer
   cancellable, a repeated send to the same route with the record unchanged (and, within Jito's spacing, not the usual
   way before the grace period), the usual way refused before the grace period and skipped once it has landed, then
-  sent once, the usual way at once when Jito refuses, a send no route or node takes kept as sent and sent again, a
+  sent once, the usual way at once when Jito refuses, not when Jito gives no answer (held for the grace period), a send
+  no route or node takes kept as sent and sent again, a
   repeat no route takes after an unrecorded send held for the grace period (then skipped once it has landed, else sent
   the usual way once), a trade with no tip refused.
 - **`test/signingGuard.test.js`**: on the Trade desk's tipped trade, a tip to a pinned tip account within the cap is let
@@ -389,7 +397,10 @@ None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defa
 - **`test/browser/solanaTip.js`** (in Chromium): the tip set in the Trade desk's settings, shown in the preview,
   signed (only signed) by a stand-in wallet with a real test key, checked by the server, sent to Jito, then the usual
   way after the grace period, recorded as `jito+public`; then the tip changed elsewhere: shown again in the check, and
-  on the next click refused before the wallet is asked, the trade cancelled.
+  on the next click the page asks first: declined, nothing signed or sent and the trade cancelled; agreed, the same
+  trade prepared again without a tip and sent by the wallet itself.
+- **`test/privateSend.test.js`**: a route that gives no answer is reported as maybe holding it (`unsure`); a refusal, an
+  HTTP error, a connection that never opened, or RektBull's own limit is a plain no.
 
 - **`test/memeOrders.test.js`, step 9** (BNB Chain):
   - each fill goes to both privacy RPCs and not the public mempool, with the

@@ -283,8 +283,10 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
   const usual = () => rpc.solanaRpc('sendTransaction', [signed, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
   const sentAlready = row.status === 'submitted' && row.tx_hash === signature;
   const wentPublic = /(^|\+)public$/.test(row.sent_via || '');
-  // What's left of the grace period the routes you tipped have, from when it was first sent (#207 review).
-  const graceLeft = () => new Date(row.sent_at || row.submitted_at).getTime() + privateSend.graceMs() - Date.now();
+  // What's left of the grace period the routes you tipped have, from when it was first sent (#207 review): this request's
+  // own time when it's the first.
+  let firstSend = null;
+  const graceLeft = () => new Date(row.sent_at || row.submitted_at || firstSend).getTime() + privateSend.graceMs() - Date.now();
   // The usual way after the grace period, only if it hasn't landed: false when it has (#207 review).
   const usualLate = async () => {
     const seen = await rpc.solanaRpc('getSignatureStatuses', [[signature], { searchTransactionHistory: false }]);
@@ -306,16 +308,18 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
     // fails it if it isn't seen onchain within 30 minutes). A send that's repeated (its answer was lost) sends the same
     // transaction again, which lands once (#207 review).
     await submitted(account, id, signature, clickToPromptMs);
+    firstSend = new Date();
   }
   // Sent again after a route already took it: not the usual way now (that waits for the grace period).
   const took = sentAlready && row.sent_via && !wentPublic ? row.sent_via : null;
-  let accepted, late = null;
+  let accepted, unsure, late = null;
   try {
-    ({ accepted } = await privateSend.sendSolana(signed, row.calls.private.tips));
+    ({ accepted, unsure } = await privateSend.sendSolana(signed, row.calls.private.tips));
     if (!accepted.length && !took) {
-      if (!sentAlready || wentPublic) await usual(); // no route took it on its first send: the usual way at once
-      // Sent before, by a request whose answer (or record) was lost: a route may have taken it then, so the usual way
-      // only once the grace period is over, and only if it hasn't landed (#207 review).
+      // Every route said no on its first send: the usual way at once.
+      if ((!sentAlready || wentPublic) && !unsure.length) await usual();
+      // A route may hold it anyway: it gave no answer (#207 review), or it was sent before by a request whose answer (or
+      // record) was lost. So the usual way only once the grace period is over, and only if it hasn't landed.
       else late = graceLeft() > 0 ? 'waiting' : (await usualLate()) ? 'public' : 'landed';
     }
   } catch (err) {

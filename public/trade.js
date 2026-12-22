@@ -345,6 +345,17 @@
         await previewNow();
         return say('trade-msg', 'Your tip changed since this trade was checked: it\'s shown again above. Click again to trade.', 'warn');
       }
+      // This browser can't sign the tip this trade carries (none saved here, or another one): asked before the wallet, with
+      // the trade offered without a tip, the usual way, rather than refused (a sale included) (#207 review).
+      const wrongTip = t.calls?.private ? tipMismatch(t.calls.private.tips) : null;
+      if (wrongTip) {
+        await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {});
+        t = null;
+        if (!window.confirm(`${wrongTip}\n\nSend this trade without a tip instead, the usual way (your wallet sends it)?`)) return say('trade-msg', wrongTip, 'bad');
+        const { sign_only: _signOnly, ...untipped } = i;
+        say('trade-msg', 'Checking again without a tip…');
+        t = await api('POST', '/v1/trading/trades', { ...untipped, ...(pv ? { seen: pv.seen } : {}) });
+      }
       say('trade-msg', 'Confirm in your wallet…');
       const toPrompt = Math.round(performance.now() - clickAt);
       if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, toPrompt);
@@ -502,6 +513,10 @@
    */
   async function sendTipped(t, toPrompt) {
     const calls = t.calls;
+    // Checked before the setup too, so nothing is paid for a trade the page would refuse (#207 review), and again after
+    // it: the tip saved here can change in another tab while the wallet asks.
+    const wrongFirst = tipMismatch(calls.private.tips);
+    if (wrongFirst) throw new Error(wrongFirst);
     if (calls.setup) {
       say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
       await RB.solSend(calls.setup.transaction);

@@ -526,8 +526,19 @@ test('through the API: a trade with your tip, signed by the wallet, sent by Rekt
   const r2 = await call(token, 'POST', `/v1/trading/proposals/${second.body.id}/send`, { transaction: signed });
   assert.deepEqual([r2.status, r2.body.via, r2.body.grace_ms, usual.length], [200, 'public', null, 2]);
 
-  // Neither Jito nor the node takes it: kept as sent (it may have gone out), and it can be sent again.
-  jitoAnswer = new Error('connection reset');
+  // Jito gave no answer (a timeout): it may hold the trade, so not the usual way at once, which would show it to
+  // everyone; it waits for the grace period, as a send whose answer was lost does (#207 review).
+  jitoAnswer = Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED' });
+  privateSend._resetSpacing();
+  const quiet = await call(token, 'POST', '/v1/trading/trades', trade);
+  await db.query(`UPDATE trade_proposals SET wallet = $2, calls = jsonb_set(calls, '{transaction}', to_jsonb($3::text)) WHERE id = $1`, [quiet.body.id, me.address, prepared]);
+  const unanswered = await call(token, 'POST', `/v1/trading/proposals/${quiet.body.id}/send`, { transaction: signed });
+  assert.deepEqual([unanswered.status, unanswered.body.via, usual.length], [200, 'waiting', 2], 'not the usual way within the grace period');
+  assert.ok(unanswered.body.grace_ms > 0 && unanswered.body.grace_ms <= privateSend.graceMs());
+  assert.equal((await db.query('SELECT status FROM trade_proposals WHERE id = $1', [quiet.body.id])).rows[0].status, 'submitted');
+
+  // Neither Jito (a refusal) nor the node takes it: kept as sent (it may have gone out), and it can be sent again.
+  jitoAnswer = { jsonrpc: '2.0', id: 1, error: { message: 'bundle refused' } };
   usualFails = true;
   privateSend._resetSpacing();
   const third = await call(token, 'POST', '/v1/trading/trades', trade);

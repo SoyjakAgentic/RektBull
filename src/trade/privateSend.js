@@ -139,27 +139,39 @@ function takeRegion(skip = []) {
 async function sendJito(wire) {
   const tried = [];
   let error = 'every Jito block engine was used in the last second';
+  let unsure = false;
   for (let i = 0; i < 2; i++) {
     const r = takeRegion(tried);
     if (!r) break;
     tried.push(r.u);
     if (r.at > Date.now()) await new Promise(res => setTimeout(res, r.at - Date.now()));
+    const sent = { at: false };
     try {
       // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
       await track('jito', async () => {
+        sent.at = true;
         const data = await transport(`${r.u}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000);
-        if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
+        if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { refused: true, limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
       });
       return { ok: true, region: host(r.u) };
     } catch (err) {
       error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+      unsure = unsure || mayHaveTaken(err, sent.at);
       if (!(err.limited || err.response?.status === 429)) break;
       nextFree.set(r.u, Date.now() + JITO_SPACING_MS);
     }
   }
-  logger.warn('private send: Jito didn\'t take a fill', { error });
-  return { ok: false, error };
+  logger.warn('private send: Jito didn\'t take a fill', { error, unsure });
+  return unsure ? { ok: false, error, unsure } : { ok: false, error };
 }
+
+/**
+ * Whether a route may hold a transaction it didn't say it took: sent, but no reply came (a timeout, a dropped
+ * connection), so it may have taken it and the reply was lost. A refusal in its reply, an HTTP error, or a connection
+ * that never opened (refused, no such host) is a definite no (#207 review).
+ */
+const NEVER_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+const mayHaveTaken = (err, sent) => sent && !err.refused && !err.response && !NEVER_CONNECTED.has(err.code) && !NEVER_CONNECTED.has(err.cause?.code);
 
 /**
  * Jito's 8 tip accounts on mainnet (docs.jito.wtf/lowlatencytxnsend, getTipAccounts' example, read 21 December 2026:
@@ -225,17 +237,20 @@ function scrubSender(text) {
 
 /** A signed Solana transaction (base64, with Sender's tip in it) to Helius Sender: { ok, error }. Never thrown. */
 async function sendSender(wire) {
+  const sent = { at: false };
   try {
     // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
     await track('helius-sender', async () => {
+      sent.at = true;
       const data = await transport(senderUrl(), { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }] }, 5000);
-      if (data?.error) throw new Error(scrubSender(data.error.message || 'refused'));
+      if (data?.error) throw Object.assign(new Error(scrubSender(data.error.message || 'refused')), { refused: true });
     });
     return { ok: true };
   } catch (err) {
     const error = scrubSender(err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
-    logger.warn('private send: Helius Sender didn\'t take a fill', { error });
-    return { ok: false, error };
+    const unsure = mayHaveTaken(err, sent.at);
+    logger.warn('private send: Helius Sender didn\'t take a fill', { error, unsure });
+    return unsure ? { ok: false, error, unsure } : { ok: false, error };
   }
 }
 
@@ -285,15 +300,17 @@ const viaOf = tips => tips.map(t => t.route).sort().join('+') || 'public';
 
 /**
  * A signed Solana transaction to each route it carries a tip for, at the same time (the same transaction, so it lands
- * once): { accepted: ['jito', 'sender'] }. None accepted: the caller sends it the usual way at once.
+ * once): { accepted: ['jito', 'sender'], unsure: [] }. `unsure`: routes that gave no answer, so may hold it anyway. None
+ * accepted and none unsure: the caller may send it the usual way at once.
  */
 async function sendSolana(wire, tips) {
   const routes = tips.map(t => t.route);
   const results = await Promise.all([
-    routes.includes('jito') ? sendJito(wire).then(r => r.ok && 'jito') : null,
-    routes.includes('sender') ? sendSender(wire).then(r => r.ok && 'sender') : null,
+    routes.includes('jito') ? sendJito(wire).then(r => ({ route: 'jito', ...r })) : null,
+    routes.includes('sender') ? sendSender(wire).then(r => ({ route: 'sender', ...r })) : null,
   ]);
-  return { accepted: results.filter(Boolean) };
+  const done = results.filter(Boolean);
+  return { accepted: done.filter(r => r.ok).map(r => r.route), unsure: done.filter(r => r.unsure).map(r => r.route) };
 }
 
 /**
