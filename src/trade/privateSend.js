@@ -356,7 +356,8 @@ function signerOf(rawTx) {
 const NOOP_MAX_FEE_GWEI = { ethereum: 60, arbitrum: 1, base: 2, bsc: 10, robinhood: 1 };
 function noOpCeiling(chain) {
   const v = Number(process.env[`NOOP_MAX_FEE_GWEI_${String(chain).toUpperCase()}`] || NOOP_MAX_FEE_GWEI[chain] || 0);
-  return v > 0 ? BigInt(Math.round(v * 1e9)) : 0n;
+  const wei = v * 1e9; // "Infinity", or so large it overflows: no ceiling (nothing re-priced, the owners told), never a throw
+  return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
 }
 /** A no-op not mined this long after it was signed is re-signed at a higher fee (noOpFor's `over`). */
 const NOOP_REPRICE_MS = 10 * 60_000;
