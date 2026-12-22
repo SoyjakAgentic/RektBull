@@ -179,8 +179,10 @@ test('the reads are spaced: one trader at most every POLYMARKET_COPY_STREAM_GAP_
   stream._onLog(fill(L1));
   await sleep(400);
   assert.equal(reads.length, 1, 'not yet');
-  await sleep(500);
-  assert.equal(reads.length, 2);
+  // Due at the first read plus the gap (about 1,300 ms in): checked well after it, not at the same moment, so a timer
+  // that runs late on a busy machine doesn't fail the test.
+  await sleep(800);
+  assert.equal(reads.length, 2, 'once the gap has passed');
   // Four reads at once at most (each may take a while): the rest wait their turn rather than being dropped.
   for (const l of [L2, L3, many[0]]) stream._onLog(fill(l));
   await sleep(400);
