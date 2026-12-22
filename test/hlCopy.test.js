@@ -74,6 +74,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   let builderApproved = 10;
   const fill = { totalSz: '0.0015', avgPx: '65400' };
   hl._reset();
+  let onLeaderRead = null;
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
       sent.push(body);
@@ -83,6 +84,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { status: 'ok', response: { type: 'default' } };
     }
     if (body.type === 'clearinghouseState') {
+      if (body.user === leader && onLeaderRead) await onLeaderRead();
       if (body.user === leader && leaderDown) throw Object.assign(new Error('socket hang up'), { response: { status: 502 } });
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
@@ -234,14 +236,13 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   const tradeAt = Date.now() - 800;
   held[leader] = [...held[leader], pos('AVAX', 20, 7.18, 2)];
   // Another read of the trader under way: the feed's waits for it, then reads (that read may have started before the trade).
-  const other = await db.getPool().connect();
-  await other.query('SELECT pg_advisory_lock(727043, hashtext($1))', [leader]);
+  // The other read's lease on the trader's row (lib/readLease.js), not a connection kept for the read (#203 review).
+  await db.query(`UPDATE hl_copy_leaders SET reading_until = now() + interval '1 minute', reading_by = gen_random_uuid() WHERE leader = $1`, [leader]);
   assert.equal(await copy.watchOne(leader), false, 'one read of a trader at a time');
   const reading = copy.readNow(leader, new Map([['AVAX', tradeAt]]));
   await new Promise(r => setTimeout(r, 400));
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_copy_seen WHERE coin = 'AVAX'`)).rows[0].n, 0, 'not read while the other read holds the trader');
-  await other.query('SELECT pg_advisory_unlock(727043, hashtext($1))', [leader]);
-  other.release();
+  await db.query('UPDATE hl_copy_leaders SET reading_until = NULL, reading_by = NULL WHERE leader = $1', [leader]);
   assert.equal(await reading, true);
   const { rows: [avax] } = await db.query(`SELECT t.status, t.open_intent, s.via, s.change, s.trade_at FROM hl_copy_trades t JOIN hl_copy_seen s ON s.id = t.open_seen WHERE t.follow_id = $1 AND t.coin = 'AVAX'`, [f2.body.follow.id]);
   assert.deepEqual([avax.status, avax.via, avax.change, +avax.trade_at], ['open', 'stream', 'open', tradeAt]);
@@ -252,8 +253,37 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // The delays: the feed's change, and the order it led to, timed from the trader's trade; the poll's counted.
   const d = await copy.delays();
   assert.equal(d.placed.orders, 1); assert.ok(d.placed.p50_s >= 0.8, JSON.stringify(d));
+  // An order cancelled or refused here, before Hyperliquid answered, isn't an exchange's answer: not counted (#203 review).
+  const { rows: [answered] } = await db.query('SELECT result FROM hl_auto_intents WHERE id = $1', [avax.open_intent]);
+  await db.query(`UPDATE hl_auto_intents SET status = 'cancelled', result = NULL WHERE id = $1`, [avax.open_intent]);
+  assert.equal((await copy.delays()).placed.orders, 0, 'a cancelled copy isn\'t timed');
+  await db.query(`UPDATE hl_auto_intents SET status = 'done', result = $2 WHERE id = $1`, [avax.open_intent, JSON.stringify(answered.result)]);
   assert.equal(d.seen.find(x => x.via === 'stream').changes, 1);
   assert.ok(d.seen.find(x => x.via === 'poll').changes > 1);
+  // A read whose lease lapsed while it ran (paused past it) and was taken by another read: it queues nothing and saves no
+  // snapshot (lib/readLease.js, fence; #206 review). The next read copies the close.
+  held[leader] = held[leader].filter(p => p.position.coin !== 'AVAX');
+  onLeaderRead = () => db.query(`UPDATE hl_copy_leaders SET reading_until = now() + interval '1 minute', reading_by = gen_random_uuid() WHERE leader = $1`, [leader]);
+  const closesBefore = (await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE side = 'close'`)).rows[0].n;
+  assert.equal(await copy.watchOne(leader), true);
+  onLeaderRead = null;
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_auto_intents WHERE side = 'close'`)).rows[0].n, closesBefore, 'no close queued by a read that lost its lease');
+  assert.equal((await db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'AVAX'`, [f2.body.follow.id])).rows[0].status, 'open');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM hl_copy_leader_positions WHERE leader = $1 AND coin = 'AVAX'`, [leader])).rows[0].n, 1, 'its snapshot not saved');
+  await db.query('UPDATE hl_copy_leaders SET reading_until = NULL, reading_by = NULL WHERE leader = $1', [leader]);
+  assert.equal(await copy.watchOne(leader), true);
+  assert.equal((await db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'AVAX'`, [f2.body.follow.id])).rows[0].status, 'closed', 'copied by the next read');
+  // A read that lost its lease doesn't close a copy without an order either: the copy it found with no position under it
+  // may be one a newer read opened since (copy.closeCopy, #206 review).
+  const { LeaseLost } = require('../src/lib/readLease');
+  const lost = { fence: async () => { throw new LeaseLost('lease lost'); } };
+  const { rows: [dogeCopy] } = await db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status) VALUES (gen_random_uuid(), $1, 'DOGE', 'long', 0.2, 'open') RETURNING id`, [f2.body.follow.id]);
+  const { rows: [f2row] } = await db.query(`SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.id = $1`, [f2.body.follow.id]);
+  await assert.rejects(copy.copyOpen(f2row, { coin: 'DOGE', side: 'long', entry_px: 0.2, leverage: 1 }, lost), LeaseLost);
+  assert.equal((await db.query('SELECT status FROM hl_copy_trades WHERE id = $1', [dogeCopy.id])).rows[0].status, 'open');
+  await copy.closeCopy({ fence: async () => {} }, dogeCopy.id, 'test');
+  assert.equal((await db.query('SELECT status FROM hl_copy_trades WHERE id = $1', [dogeCopy.id])).rows[0].status, 'closed', 'closed under a live lease');
+  await auto.sendNow();
   // Under the emergency stop, nothing is sent now (the pass cancels what's queued).
   const stops = require('../src/admin/stops');
   await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
@@ -264,7 +294,9 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   // backstop's pace; one last read before the feed went live, at the poll's.
   const cache = require('../src/lib/cache');
   const STATE = 'hl:copy:stream:state';
-  const feed = since => cache.set(STATE, { written_at: new Date().toISOString(), live: true, live_since: new Date(Date.now() - since).toISOString() }, 40);
+  // The feed's state names each trader it covers, from the pass that took them in (#203 review).
+  const feed = (since, taken = since) => cache.set(STATE, { written_at: new Date().toISOString(), live: true, live_since: new Date(Date.now() - since).toISOString(),
+    covered: taken === null ? {} : { [leader]: new Date(Date.now() - taken).toISOString() } }, 40);
   const readAgo = async ago => {
     await db.query(`UPDATE hl_copy_leaders SET checked_at = now() - make_interval(secs => $2) WHERE leader = $1`, [leader, ago]);
     await copy.tick();
@@ -275,6 +307,10 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   assert.ok(await readAgo(40) < 5, 'past the backstop: read');
   await feed(5000);
   assert.ok(await readAgo(20) < 5, 'read before the feed went live: read at the poll\'s pace');
+  await feed(60000, null);
+  assert.ok(await readAgo(20) < 5, 'live, but not yet taken in by a pass (followed since): the poll\'s pace');
+  await feed(60000, 5000);
+  assert.ok(await readAgo(20) < 5, 'taken in only after their last read: the poll\'s pace');
   await cache.set(STATE, { written_at: new Date(Date.now() - 600000).toISOString(), live: true, live_since: new Date(Date.now() - 700000).toISOString() }, 40); // stale: the streaming instance stopped writing
   assert.ok(await readAgo(20) < 5, 'no feed: the poll\'s pace');
 

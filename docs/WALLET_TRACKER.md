@@ -288,8 +288,27 @@ at once.
   the copies that sell with that wallet (one-tap copies' sell-with-wallet
   orders, copy budgets' positions) fire once Solana's RPC
   (`getSignatureStatuses`, every half second for up to 15 seconds) or the
-  shared stream at "confirmed" shows it, whichever is first, and never for a
-  sale that isn't confirmed by then (logged). The health view counts a wallet
+  shared stream at "confirmed" shows it, whichever is first. The sale is kept
+  in `solana_pending_sales` (not only in memory), so one confirmed after those
+  15 seconds, or after a restart, still fires its exits, once: the leading
+  worker sweeps the rest every 3 seconds (one `getSignatureStatuses` call for
+  up to 256 of them), and drops one that failed or isn't confirmed within 5
+  minutes (its block dropped: nothing sells with it, logged). Its exits are
+  the copies that were open when the sale arrived (by the database's clock,
+  read as it arrives, before its symbols and price are looked up, or, if that
+  read fails, the trade service's clock at that moment, never a later one): a copy
+  opened after that isn't sold for it, nor a copy budget's position closed and
+  reopened under the same row meanwhile (each is kept with its `opened_at`,
+  which every buy sets afresh: a buy is made only while the program has no
+  account for the position, read again just before its row is written, even if
+  its row still reads open, and never over a buy of it still in flight, one
+  sent and not read back or a row opened in the last two minutes, so two copy
+  signals for the same coin at once never give a sold-with position a new
+  `opened_at`; the read-back never deletes such a row as never bought either,
+  and closes or deletes only the lifetime it read). The sale is
+  recorded with its pending row in one transaction, and marked fired in the
+  same transaction as both exits' requests, so a failure leaves it pending for
+  the next sweep, never fired with an exit missing. The health view counts a wallet
   as watched only on a stream that's live: while their own is down or
   retrying, only what the shared one has room for (`backup`).
   Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if

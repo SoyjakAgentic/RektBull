@@ -203,16 +203,23 @@ Object.assign(process.env, {
     console.log('✔ a Hyperliquid trader copied onto Aster, then stopped');
 
     // Stopping automatic trading, with the wallet's removal of RektBull's key.
+    // The removal itself, not the last call: the page reloads its overview at once, and the server's read of the keys
+    // on Aster (GET /fapi/v3/agent) can land before this line on a slow machine (#206's CI).
+    const removals = () => sent.filter(s => s.path === '/fapi/v3/agent' && s.method === 'DELETE');
+    const before = removals().length;
     await page.click('#a-revoke');
     await page.locator('#a-msg', { hasText: 'removed from your Aster account' }).waitFor();
-    assert.equal(sent.at(-1).p.agentAddress, rektbullKey.address.toLowerCase());
+    assert.equal(removals().length, before + 1, 'one removal sent');
+    assert.equal(removals().at(-1).p.agentAddress, rektbullKey.address.toLowerCase());
     console.log('✔ automatic trading stopped, RektBull\'s key removed');
 
     // Ended: revoked by the wallet, and gone from the browser.
     await page.click('#agent-revoke');
     await page.locator('#setup-msg', { hasText: 'ended and removed' }).waitFor();
-    assert.equal(sent.at(-1).path, '/fapi/v3/agent');
-    assert.equal(sent.at(-1).method, 'DELETE');
+    assert.equal(removals().length, before + 2, 'the trading key\'s removal sent too');
+    const ended = removals().at(-1).p.agentAddress;
+    assert.match(String(ended), /^0x[0-9a-f]{40}$/);
+    assert.notEqual(ended, rektbullKey.address.toLowerCase(), 'this time the browser\'s own key');
     assert.equal(await page.evaluate(k => localStorage.getItem(k), stored[0]), null);
     assert.equal(await page.isHidden('#order-card'), true);
     console.log('✔ trading key ended');

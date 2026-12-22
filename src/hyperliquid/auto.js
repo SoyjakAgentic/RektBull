@@ -373,7 +373,7 @@ async function usedToday(accountId, { client = db, except = null, statuses = COU
  * stop_loss_pct?, take_profit_pct? }. Checked now against the grant; checked
  * again against the market just before it's signed.
  */
-async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null, closeOf = null } = {}) {
+async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null, closeOf = null, inTx = null } = {}) {
   const off = whyOff();
   if (off) no(off, 503, 'not_enabled');
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. You can still trade on the Perps page yourself.', 503, 'stopped');
@@ -414,6 +414,8 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   // separate processes, and two checks made side by side would both pass (audit B, finding 3).
   const row = await db.tx(async c => {
     await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ACCOUNT_LOCK_ID, Number(account.id)]);
+    // inTx (copy trading): the read's lease fenced before the insert, and its copy's record after, in this transaction.
+    if (inTx?.before) await inTx.before(c);
     if (side !== 'close') {
       const used = await usedToday(account.id, { client: c });
       if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
@@ -423,6 +425,7 @@ async function queue(account, input, { source = 'user', reason = null, followId 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
       [crypto.randomUUID(), account.id, g.id, coin, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId, notifyChat, side === 'close' ? closeOf : null],
     );
+    if (inTx?.after) await inTx.after(c, rows[0]);
     return rows[0];
   });
   return presentIntent(row);

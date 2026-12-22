@@ -25,7 +25,7 @@ const { CHAIN_ID, C, APPROVALS, WALLET_TYPES } = require('./contracts');
 
 const MAX = ethers.MaxUint256;
 const ERC20 = new ethers.Interface(['function approve(address spender, uint256 amount) returns (bool)', 'function allowance(address owner, address spender) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function transfer(address to, uint256 amount) returns (bool)']);
-const ERC1155 = new ethers.Interface(['function setApprovalForAll(address operator, bool approved)', 'function isApprovedForAll(address account, address operator) view returns (bool)']);
+const ERC1155 = new ethers.Interface(['function setApprovalForAll(address operator, bool approved)', 'function isApprovedForAll(address account, address operator) view returns (bool)', 'function balanceOf(address account, uint256 id) view returns (uint256)']);
 const POSITIONS = new ethers.Interface([
   'function redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)',
   'function redeemPositions(address collateralToken, bytes32 parentCollectionId, bytes32 conditionId, uint256[] indexSets)',
@@ -60,6 +60,16 @@ function depositWalletAddress(signer) {
 }
 
 const call = async (to, data) => rpc.evmRpc('polygon', 'eth_call', [{ to, data }, 'latest']);
+
+/**
+ * How many shares of outcome `assetId` `wallet` holds, read from Polygon (the contract that holds that market's shares:
+ * PositionManager for a "v2" market, else Conditional Tokens; 6 decimals). Read at Polygon's latest block, so it shows
+ * a trade as soon as its block does, unlike the Data API's positions (#203 review).
+ */
+async function sharesOf(wallet, assetId, { positionSystem = 'ctf' } = {}) {
+  const token = positionSystem === 'v2' ? C.positionManager : C.conditionalTokens;
+  return Number(BigInt(await call(token, ERC1155.encodeFunctionData('balanceOf', [wallet, BigInt(String(assetId))])))) / 1e6;
+}
 
 /** Which of the eight trading approvals `wallet` has, read from Polygon, and its pUSD balance. */
 async function approvalStatus(wallet) {
@@ -306,4 +316,4 @@ async function fundCalls(account, input) {
   };
 }
 
-module.exports = { profitShare, depositWalletAddress, approvalStatus, resolve, status, prepare, submit, progress, deploy, fundCalls, batchTypedData, redeemCalls, WalletRefused, BATCH_TYPES, SESSION, SESSION_DAYS_HOURS };
+module.exports = { profitShare, depositWalletAddress, sharesOf, approvalStatus, resolve, status, prepare, submit, progress, deploy, fundCalls, batchTypedData, redeemCalls, WalletRefused, BATCH_TYPES, SESSION, SESSION_DAYS_HOURS };

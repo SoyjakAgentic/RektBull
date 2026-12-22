@@ -141,7 +141,8 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
 
   // W's sales. One its own stream sees ("processed") sells the copies that sell with W only once its block is confirmed.
   const soldWith = [];
-  wt.copySold = async d => { soldWith.push(d.tx); return 0; };
+  const bounds = [];
+  wt.copySold = async (d, only) => { soldWith.push(d.tx); bounds.push(only ?? null); return 0; };
   const rpc = require('../src/providers/rpc');
   const origRpc = rpc.solanaRpc;
   t.after(() => { rpc.solanaRpc = origRpc; });
@@ -149,9 +150,7 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   const asked = [];
   rpc.solanaRpc = async (method, params) => {
     assert.equal(method, 'getSignatureStatuses');
-    asked.push(params[0][0]);
-    const list = statuses.get(params[0][0]) || [null];
-    return { value: [list.length > 1 ? list.shift() : list[0]] };
+    return { value: params[0].map(sig => { asked.push(sig); const list = statuses.get(sig) || [null]; return list.length > 1 ? list.shift() : list[0]; }) };
   };
   Object.assign(st.CONFIRM, { everyMs: 10, waitMs: 400 });
   const sale = sig => ({ type: 'Update', update: { filters: ['follow-0'], transaction: { slot: '300000003', transaction: {
@@ -165,6 +164,7 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   await st._drain();
   assert.deepEqual(soldWith, [sigOf(21)]);
   assert.ok(asked.filter(x => x === sigOf(21)).length >= 2, 'it waited for the confirmation');
+  assert.deepEqual(bounds, [{ positions: [], orders: [] }], 'only the copies open when it was seen (none here)');
   // 2: the RPC hasn't seen it, but the shared stream brings it at "confirmed": that confirms it, once.
   own.stream.emit('data', sale(22));
   await new Promise(r => setTimeout(r, 30));
@@ -172,23 +172,110 @@ test('following Solana wallets: only with the stream; their trades alerted to fo
   shared.stream.emit('data', sale(22));
   await st._drain();
   assert.deepEqual(soldWith, [sigOf(21), sigOf(22)]);
-  // 3: never confirmed (its block dropped): recorded and alerted, but nothing sells with it.
+  // 3: not confirmed within the quick wait: kept (not only in memory), and fired once it is, by the sweep (#203 review).
   own.stream.emit('data', sale(23));
   await st._drain();
-  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)], 'a sale that was never confirmed sells nothing');
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)], 'nothing sold before it is confirmed');
+  statuses.set(sigOf(23), [{ confirmationStatus: 'confirmed', err: null }]);
+  await st.sweep();
+  await st.sweep();
+  shared.stream.emit('data', sale(23)); // and the shared stream brings it later: not again
+  await st._drain();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(23)], 'confirmed late: sold with it, once');
+  // 3b: never confirmed (its block dropped): recorded and alerted, but nothing sells with it.
+  own.stream.emit('data', sale(26));
+  await st._drain();
+  await db.query(`UPDATE solana_pending_sales SET seen_at = now() - interval '10 minutes' WHERE tx = $1`, [sigOf(26)]);
+  await st.sweep();
+  assert.match((await db.query('SELECT dropped_why FROM solana_pending_sales WHERE tx = $1', [sigOf(26)])).rows[0].dropped_why, /never confirmed/);
+  statuses.set(sigOf(26), [{ confirmationStatus: 'confirmed', err: null }]);
+  await st.sweep();
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(23)], 'a sale that was never confirmed sells nothing');
+  // 3c: one an earlier leader was waiting for when it stopped: fired by this one's sweep, with the copies it bound.
+  const bound = [{ id: 7, opened_at: '2026-12-21T10:00:00.123456+00:00' }];
+  await db.query(`INSERT INTO solana_pending_sales (tx, wallet, token, sale, positions, orders) VALUES ($1, $2, $3, $4, $5, '{8}')`,
+    [sigOf(27), W, TOKEN, JSON.stringify({ chain: 'solana', wallet: W, token: TOKEN, tx: sigOf(27), side: 'sell' }), JSON.stringify(bound)]);
+  statuses.set(sigOf(27), [{ confirmationStatus: 'finalized', err: null }]);
+  // Its exits not requested (a database write failed): it stays pending, and the next sweep fires it (#206 review).
+  const real = wt.copySold;
+  wt.copySold = async () => { throw new Error('a write failed'); };
+  await st.sweep();
+  assert.equal((await db.query('SELECT fired_at FROM solana_pending_sales WHERE tx = $1', [sigOf(27)])).rows[0].fired_at, null, 'still pending');
+  wt.copySold = real;
+  await st.sweep();
+  assert.deepEqual(soldWith.at(-1), sigOf(27));
+  assert.deepEqual(bounds.at(-1), { positions: bound, orders: [8] }, 'each position with the opened_at it had then');
+  // The trade and its pending sale are written together: a failure writing the pending one records neither, so the
+  // same sale seen again is kept pending then (#206 review).
+  await db.query('ALTER TABLE solana_pending_sales RENAME TO solana_pending_sales_away');
+  own.stream.emit('data', sale(28));
+  await st._drain();
+  await db.query('ALTER TABLE solana_pending_sales_away RENAME TO solana_pending_sales');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE tx_hash = $1`, [sigOf(28)])).rows[0].n, 0, 'not recorded without its pending exits');
+  own.stream.emit('data', sale(28));
+  await st._drain();
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM solana_pending_sales WHERE tx = $1`, [sigOf(28)])).rows[0].n, 1, 'kept pending the second time');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(28)]);
+  soldWith.pop();
+  // 3d: a copy opened while the sale's symbols and price were read (after it arrived) isn't bound to it; one open before
+  // is (#206 review).
+  const { rows: [bud] } = await db.query(`INSERT INTO sol_budgets (account_id, owner, address, program, nonce, executor, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, state)
+    VALUES ($1, 'owner-a', 'budget-a', 'prog', 1, 'exec', 1, 1, 60, 1, 1, 1, 5000, now() + interval '1 day', 'open') RETURNING id`, [acct]);
+  const position = owner => db.query(`INSERT INTO sol_budget_positions (budget_id, account_id, owner, mint, address, token_program, decimals, copy_wallet, venue)
+    VALUES ($1, $2, $3, $4, $3 || '-pos', 'tp', 6, $5, 'pumpswap') RETURNING id, opened_at`, [bud.id, acct, owner, TOKEN, W]).then(r => r.rows[0]);
+  const openBefore = await position('owner-before');
+  const cache = require('../src/lib/cache');
+  const realGet = cache.get;
+  let reading;
+  const held = new Promise(r => { reading = r; });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  cache.get = async k => { if (k === `tracker:sol:sym:${TOKEN}`) { reading(); await gate; } return realGet.call(cache, k); };
+  try {
+    own.stream.emit('data', sale(29));
+    await held;
+    await position('owner-during');
+    release();
+    await st._drain();
+  } finally { cache.get = realGet; }
+  const { rows: [kept] } = await db.query('SELECT positions FROM solana_pending_sales WHERE tx = $1', [sigOf(29)]);
+  assert.deepEqual(kept.positions.map(x => Number(x.id)), [Number(openBefore.id)], 'only the copy open when it arrived');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(29)]);
+  // The database's clock not read as it arrived: this process's clock then, never a later reading (#206 review).
+  await db.query(`DELETE FROM sol_budget_positions WHERE owner = 'owner-during'`);
+  const realQuery = db.query;
+  let release2;
+  const gate2 = new Promise(r => { release2 = r; });
+  let reading2;
+  const held2 = new Promise(r => { reading2 = r; });
+  db.query = function (sql, ...rest) { return /^SELECT now\(\) AS at$/.test(sql) ? Promise.reject(new Error('read failed')) : realQuery.call(this, sql, ...rest); };
+  cache.get = async k => { if (k === `tracker:sol:sym:${TOKEN}`) { reading2(); await gate2; } return realGet.call(cache, k); };
+  try {
+    own.stream.emit('data', sale(30));
+    await held2;
+    await new Promise(r => setTimeout(r, 20)); // its database clock a little later than the clock it fell back to
+    await position('owner-during');
+    release2();
+    await st._drain();
+  } finally { cache.get = realGet; db.query = realQuery; }
+  const { rows: [kept2] } = await db.query('SELECT positions FROM solana_pending_sales WHERE tx = $1', [sigOf(30)]);
+  assert.deepEqual(kept2.positions.map(x => Number(x.id)), [Number(openBefore.id)], 'only the copy open when it arrived, by this clock');
+  await db.query(`UPDATE solana_pending_sales SET dropped_at = now() WHERE tx = $1`, [sigOf(30)]);
+  await db.query('DELETE FROM sol_budgets WHERE id = $1', [bud.id]);
   // 4: failed after all: nothing either.
   statuses.set(sigOf(24), [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }]);
   own.stream.emit('data', sale(24));
   await st._drain();
-  assert.deepEqual(soldWith, [sigOf(21), sigOf(22)]);
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(23)]);
   // 5: seen first by the shared stream ("confirmed"): sold with it at once, without asking the RPC.
   const before = asked.length;
   shared.stream.emit('data', sale(25));
   await st._drain();
-  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(25)]);
+  assert.deepEqual(soldWith, [sigOf(21), sigOf(22), sigOf(23), sigOf(25)]);
+  assert.equal(bounds.at(-1), null, 'seen at "confirmed": the copies open now');
   assert.equal(asked.length, before);
   const { rows: [{ n: sales }] } = await db.query(`SELECT count(*)::int AS n FROM wallet_trades WHERE side = 'sell'`);
-  assert.equal(sales, 5, 'every sale recorded, once');
+  assert.equal(sales, 9, 'every sale recorded, once');
 });
 
 test('their own stream: one that finishes opening after it was stopped is closed, never kept', async t => {
