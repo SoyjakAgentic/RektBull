@@ -70,6 +70,7 @@ async function setup(t, limits) {
       return ok(o);
     }
     if (path === '/fapi/v3/order' && method === 'POST') {
+      if (s.onPost) { const f = s.onPost; s.onPost = null; await f(p); }
       const orderId = s.sent.length;
       if (p.type !== 'LIMIT') { // a stop-loss or take-profit: it waits
         const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0' };
@@ -128,6 +129,31 @@ test('Aster: what filled counts against the day, and every filled open gets its 
   assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 100, `counted what filled: ${r.filled_usd}`);
   assert.ok(s.sent.some(x => x.method === 'GET' && x.path === '/fapi/v3/order' && x.p.origClientOrderId === i.id), 'read back by its client id');
   assert.ok(stops(s).some(x => x.p.symbol === 'BTCUSDT'), 'its stop-loss placed');
+});
+
+test('Aster: a revoke that lands while an opening is sent waits for it and its stop-loss; nothing opens after (OPEN_ITEMS 9)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  let revoking = null; let doneWhileSending = null;
+  s.onPost = async () => { // the user stops while the opening is on its way
+    revoking = auto.revoke(s.acct);
+    let done = false; revoking.then(() => { done = true; });
+    await new Promise(r => setTimeout(r, 300));
+    doneWhileSending = done;
+  };
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  assert.equal(doneWhileSending, false, 'the revoke waited for the opening');
+  assert.equal((await revoking).revoked, true);
+  const { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'done');
+  assert.equal(limitOrders(s).length, 1); assert.equal(stops(s).length, 1, 'its stop-loss placed before the revoke took effect');
+  // Queued before the revoke, read by a pass that still had the grant on: the grant as it is now opens nothing.
+  const { rows: [late] } = await s.db.query(`INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, source)
+    SELECT gen_random_uuid(), $1, id, 'BTCUSDT', 'long', 100, 3, 'user' FROM aster_auto_grants WHERE account_id = $1 RETURNING *`, [s.acct.id]);
+  await auto.tick();
+  const { rows: [l] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [late.id]);
+  assert.equal(l.status, 'failed'); assert.match(l.error, /grant ended before this was sent/);
+  assert.equal(limitOrders(s).length, 1, 'nothing opened after the revoke');
 });
 
 test('Aster: an order whose answer is lost is unknown, counted in full, then reconciled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -270,9 +296,11 @@ test('Aster: an order Aster answered but RektBull couldn\'t record is unknown, r
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
   const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
   const tx = s.db.tx;
-  s.db.tx = async () => { throw new Error('connection terminated'); };
+  let txs = 0; // the first holds the grant while the order is sent; the next records it
+  s.db.tx = async fn => { if (++txs === 1) return tx(fn); throw new Error('connection terminated'); };
   try { await auto.tick(); } finally { s.db.tx = tx; }
   let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(txs, 2);
   assert.equal(r.status, 'unknown', 'never taken as not sent'); assert.match(r.error, /couldn't be recorded/);
   const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET');
   await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);

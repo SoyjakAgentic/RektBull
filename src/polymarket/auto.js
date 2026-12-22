@@ -298,6 +298,18 @@ const withSessionLock = (sessionId, fn) => db.tx(async c => {
   return fn(c);
 });
 
+/**
+ * Runs fn(key, follow) with the Session Key's row (and the copy's follow, when there is one) read now and held
+ * FOR SHARE until fn returns, that is, until the order is signed, posted and answered (OPEN_ITEMS 9). A stop, a
+ * follow stopped, or a wallet change that lands meanwhile waits for that one order (Polymarket's post times out at
+ * 15 seconds), and nothing is signed once it has. fn gets the rows as they are now (null when gone).
+ */
+const withKeyHeld = (sessionId, followId, fn) => db.tx(async c => {
+  const { rows: [key] } = await c.query('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE', [sessionId]);
+  const { rows: [follow] } = followId ? await c.query('SELECT * FROM polymarket_copy_follows WHERE id = $1 FOR SHARE', [followId]) : { rows: [null] };
+  return fn(key || null, follow || null);
+});
+
 /** Can this session sell to follow a trader's exit? A reason, or null. No region check: selling is never blocked. */
 async function exitBlockedReason(sess) {
   if (sess.status !== 'active') return 'the key isn\'t active';
@@ -373,8 +385,15 @@ async function place(sess, forecast, plan) {
       walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) > plan.priceLimit) return finish('refused', { error: `The price is now ${built.summary.price}, past the forecast's limit of ${plan.priceLimit}: the edge is gone. Nothing was sent.` });
-    // RektBull's key signs the Deposit Wallet's order; its hash is kept before it's sent.
-    const answer = await sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); });
+    // The key as it is now, held until the order is answered: one stopped since the entry was planned, or while it's
+    // priced, signs nothing (OPEN_ITEMS 9). RektBull's key signs the Deposit Wallet's order; its hash is kept first.
+    let blocked = null;
+    const answer = await withKeyHeld(sess.id, null, async key => {
+      blocked = !key ? 'the key is gone' : (key.ai_entries ? await blockedReason(key) : 'you turned the AI\'s entries off');
+      if (blocked) return null;
+      return sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); });
+    });
+    if (blocked) return finish('refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' (a market's matching delay) or 'live': it may still fill, so it counts in full until reconcile() reads it.
     if (!finalAnswer(answer)) return finish('unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking, and counts it at its full amount until then.` });
@@ -448,5 +467,5 @@ function publicConfig() { return { enabled: !whyOff(), session_signer: env.polym
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

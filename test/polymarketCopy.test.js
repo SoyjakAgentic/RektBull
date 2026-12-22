@@ -459,13 +459,17 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
     // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
     // is told to sell it themselves.
-    const q0 = db.query; const before = sent.length;
-    db.query = function (sql, ...a) {
-      if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
-      return q0.call(this, sql, ...a);
-    };
+    const q0 = db.query; const tx0 = db.tx; const before = sent.length;
+    db.tx = fn => tx0(async c => { // the key's last read, in the transaction that holds it while the order is sent
+      const own = Object.prototype.hasOwnProperty.call(c, 'query'); const q = c.query;
+      c.query = function (sql, ...a) {
+        if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.tx = tx0; return Promise.reject(new Error('connection lost')); }
+        return q.call(this, sql, ...a);
+      };
+      try { return await fn(c); } finally { if (own) c.query = q; else delete c.query; }
+    });
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
-    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    try { await copy.watch(LEADER); } finally { db.tx = tx0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
@@ -590,6 +594,39 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
     assert.equal(o.status, 'refused'); assert.match(o.error, /nothing was sold/);
     assert.equal(sent.length, n);
+  });
+
+  await t.test('a stop that lands while a copy is sent waits for that one order, then holds (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const post = pm.http.post;
+    let stopping = null; let doneWhilePosting = null;
+    pm.http.post = async (url, body, opts) => {
+      stopping = copy.stop(acct, follow.id); // the user stops copying while the sale is on its way
+      let done = false; stopping.then(() => { done = true; });
+      await new Promise(r => setTimeout(r, 300));
+      doneWhilePosting = done;
+      return post(url, body, opts);
+    };
+    const n = sent.length;
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { pm.http.post = post; }
+    assert.equal(sent.length, n + 1, 'the sale on its way went out');
+    assert.equal(doneWhilePosting, false, 'the stop waited for it');
+    assert.equal((await stopping).follow.status, 'stopped');
+    // A copy that comes after the stop reads the follow as it is now: nothing is signed.
+    const { rows: [row] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status)
+      VALUES ($1, $2, $3, $4, 'SELL', $5, 'sending') RETURNING *`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const out = await copy._send(row, { summary: { side: 'SELL' } }, { exit: true });
+    assert.equal(out.status, 'refused'); assert.match(out.error, /Not sent: you stopped copying this trader automatically\. Nothing was sent\./);
+    assert.equal(sent.length, n + 1);
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', stop_reason = NULL, stopped_at = NULL WHERE id = $1`, [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
   await t.test('the overview; stopping is never blocked, and an ended key turns automatic copies off', async () => {

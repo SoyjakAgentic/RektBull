@@ -273,9 +273,21 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   the stop; they only protect that position, and the same lock (with the stop cancelling open orders after it) closes
   this too.
 
+  **Built (22 December 2026).** The last read of the key (and the copy's follow) is now held, `FOR SHARE`, until the
+  venue answers: on Polymarket until the order is answered (`withKeyHeld`), on Aster until the opening and its
+  stop-loss and take-profit are placed (`withGrantHeld`). A stop, a follow stopped, or a wallet change that lands
+  meanwhile waits for that one order, at most Polymarket's 15-second post or Aster's order and its exits, and nothing
+  is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
+  does. Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
+  the hold removed, the stop no longer waits and those tests fail.
+
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
   re-read before `sendAsSession`.
+
+  **Built (22 December 2026)**, with the hold above: an AI entry reads the key, and whether it takes the AI's entries,
+  just before signing. One stopped since the entry was planned signs nothing, and the entry says why. Tested in
+  `test/polymarketAuto.test.js`, which fails without the re-read.
 
 - A copied Polymarket sale that fails on a read (the positions, the key, the thin-books choice) isn't tried again: it
   sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next

@@ -406,7 +406,11 @@ never waits.
 withdraw. Which trades are copied, the limits, the stop date and the region are RektBull's trade service's rules,
 not onchain, and the page says so; the most a user can lose is what's in their Polymarket wallet.
 
-**Stopping** a follow is never blocked; what copying bought stays in the wallet. The admin panel's
+**Stopping** a follow is never blocked; what copying bought stays in the wallet. Each order the Session Key signs
+(a copy, or one of the AI's entries) reads the key, and a copy reads its follow too, just before it's signed. Both
+rows are held (`FOR SHARE`, `withKeyHeld` in `src/polymarket/auto.js`) until Polymarket answers. A stop, a follow
+stopped or a wallet change that lands meanwhile waits for that one order (Polymarket's post times out at 15 seconds),
+and nothing is signed after it. The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
 ## Top traders, ranked by RektBull
