@@ -359,21 +359,18 @@ async function gasFor(sub, call) {
  * PositionDecrease events after it, so the sum covers the position as read now. `exclude`: order keys of the account's
  * other copies' closes and stop-losses, whose reductions are theirs. A wait while the indexer is far behind the chain.
  */
-async function reducedSince(wallet, market, isLong, fromBlock, { exclude = [] } = {}) {
+async function reducedSince(wallet, market, isLong, fromBlock, { exclude = [], head } = {}) {
   const q = `query($a: String!, $m: String!, $c: String!, $l: Boolean!, $b: Int!) {
     squidStatus { height }
     positionChanges(limit: 1000, orderBy: block_ASC, where: { account_eq: $a, market_eq: $m, collateralToken_eq: $c, isLong_eq: $l, type_eq: decrease, block_gte: $b }) { id orderKey sizeDeltaUsd block }
   }`;
-  const [r, headHex] = await Promise.all([
-    gmx.squid(q, { a: ethers.getAddress(wallet), m: ethers.getAddress(market), c: ethers.getAddress(C.ADDRESSES.usdc), l: isLong, b: Number(fromBlock) }),
-    rpc.evmRpc(C.CHAIN, 'eth_blockNumber', []),
-  ]);
-  const head = Number(BigInt(headHex));
+  const r = await gmx.squid(q, { a: ethers.getAddress(wallet), m: ethers.getAddress(market), c: ethers.getAddress(C.ADDRESSES.usdc), l: isLong, b: Number(fromBlock) });
   const height = Number(r?.squidStatus?.height);
   if (!(height >= head - INDEXER_LAG_BLOCKS)) return { wait: 'GMX\'s indexer hasn\'t caught up with the chain yet' };
   const list = r.positionChanges || [];
   if (list.length >= 1000) return { wait: 'more decreases of this position than RektBull reads at once' };
-  const changes = list.filter(t => Number(t.block) <= height).map(t => ({ id: `squid:${t.id}`, key: lower(t.orderKey), usd: usd30(BigInt(t.sizeDeltaUsd || 0)) }));
+  // Up to `head` only, the block the position was read at: a decrease after it isn't in that read either.
+  const changes = list.filter(t => Number(t.block) <= Math.min(height, head)).map(t => ({ id: `squid:${t.id}`, key: lower(t.orderKey), usd: usd30(BigInt(t.sizeDeltaUsd || 0)) }));
   // The blocks the indexer hasn't read yet, from GMX's EventEmitter itself.
   const from = Math.max(height + 1, Number(fromBlock));
   if (from <= head) {
@@ -447,13 +444,15 @@ const units30 = d => { const [w, f = ''] = String(d).split('.'); return BigInt(w
  */
 async function leftOfCopy(row, g) {
   const { rows: [open] } = await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [row.close_of]);
-  const pos = (await chain.positions(g.wallet)).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
+  // The position and its reductions are read at one block, so neither can include a decrease the other misses.
+  const head = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', [])));
+  const pos = (await chain.positions(g.wallet, { block: head })).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
   if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open };
   const { rows: others } = await db.query(
     `SELECT order_key, status FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind IN ('close', 'stop') AND close_of <> $4
        AND (order_key IS NOT NULL OR status = 'sent')`, [row.account_id, row.market, row.is_long, open.id]);
   if (others.some(o => !o.order_key)) return { wait: 'another copy\'s order for this position is still being placed' };
-  const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key) });
+  const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key), head });
   if (red.wait) return { wait: red.wait };
   const left = Number(open.filled_usd) - red.usd;
   if (!(left > 0.01)) return { none: 'what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own', open };
@@ -732,7 +731,9 @@ async function tick() {
     const { rows: [l] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
     if (!l.ok) return [];
     try {
-      const { rows: sent } = await db.query(`SELECT * FROM gmx_auto_intents WHERE status = 'sent' ORDER BY sent_at LIMIT 50`);
+      // The least recently read first, so rows still waiting on the chain don't keep newer ones from being read.
+      const { rows: sent } = await db.query(
+        `UPDATE gmx_auto_intents SET read_at = now() WHERE id IN (SELECT id FROM gmx_auto_intents WHERE status = 'sent' ORDER BY read_at NULLS FIRST, sent_at LIMIT 50) RETURNING *`);
       for (const r of sent) out.push(await readBack(r).catch(err => ({ id: r.id, error: err.message })));
       // A row left 'sending' (the service stopped between claiming it and recording what was signed) has nothing to send
       // again: whether a signature was made is in the signing service's log, so it's failed, never signed afresh.

@@ -58,6 +58,7 @@ CREATE TABLE gmx_auto_intents (
   raw              TEXT,                                                   -- the signed transaction, sent again only as is
   order_key        TEXT,
   mined_block      BIGINT,                                                 -- the block its transaction was mined in
+  read_at          TIMESTAMPTZ,                                            -- when the trade service last read it back
   filled_usd       NUMERIC,                                                -- what GMX executed (all of it, or none)
   exec_block       BIGINT,                                                 -- the Arbitrum block GMX executed (or placed) it in
   error            TEXT,

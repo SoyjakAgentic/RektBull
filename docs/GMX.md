@@ -281,7 +281,8 @@ loses none):
   holds one position there, so a later close is of a later position): never more than what the copy opened less
   whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a
   liquidation: each executed decrease's actual size, from GMX's indexer, `positionChanges`, up to the block it has
-  read, and from the EventEmitter's own `PositionDecrease` events after it, so the sum covers the position as read now;
+  read, and from the EventEmitter's own `PositionDecrease` events after it, the position and its decreases both read at
+  one block, so neither has a decrease the other misses (a node that hasn't reached that block is waited for);
   while the indexer is more than 40 blocks behind the chain, it waits), but not the account's other automatic copies'
   closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
   than the position; then the copy's stop-loss is **cancelled** if GMX still holds it. A close keeps trying for 30
@@ -295,7 +296,8 @@ execute a market order in full or cancel it, with its reason). An executed order
 stop-loss, or the cancel of it) are recorded in one transaction. Nothing that can still land is failed: a transaction
 not mined stays in flight (sent again as signed, except an open once its grant has ended or its signal is stale) until
 it's mined or another of the key's transactions takes its nonce, and one mined but not executed stays in flight while
-GMX still holds the order (asked after a day). A row left mid-signing by a restart is failed, never signed afresh.
+GMX still holds the order (asked after a day). Each pass reads back the 50 rows read least recently, so ones still
+waiting on the chain never keep newer ones from being read. A row left mid-signing by a restart is failed, never signed afresh.
 
 **The key retired.** Once an ended grant has nothing in flight (a transaction unmined for 15 minutes doesn't count:
 the sweep, at the key's next nonce, lands after it or takes its place), its key's leftover ETH (less the gas, from

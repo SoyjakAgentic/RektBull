@@ -28,7 +28,7 @@ const { C, rpc, gmxApi, chainState, position, order, ETH_MARKET, e30 } = require
 chainState.uints[C.uiFeeFactorKey(AUTO_FEE)] = 5n * 10n ** 26n;
 
 /* Arbitrum's transaction methods, on top of the helper's reads: what's sent, its receipts and GMX's order events. */
-const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null };
+const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, callTags: [] };
 const reads = rpc.evmRpc;
 rpc.evmRpc = async (chain, method, params) => {
   if (method === 'eth_getTransactionCount') return ethers.toQuantity(node.nonce);
@@ -36,6 +36,7 @@ rpc.evmRpc = async (chain, method, params) => {
   if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
   if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
   if (method === 'eth_blockNumber') return ethers.toQuantity(node.head);
+  if (method === 'eth_call') node.callTags.push(params[1]);
   if (method === 'eth_getLogs') {
     const [from, to] = [params[0].fromBlock, params[0].toBlock].map(b => (b === 'latest' ? Infinity : Number(BigInt(b))));
     return node.logs.filter(l => l.topics[2] === params[0].topics[2] && params[0].topics[1].includes(l.topics[1]) && Number(BigInt(l.blockNumber)) >= from && Number(BigInt(l.blockNumber)) <= to);
@@ -431,6 +432,16 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
   let req = lastSigned();
   assert.equal(req.kind, 'close', JSON.stringify(out));
   assert.equal(req.close.size_usd, '425.000000', '$500 copied less the user\'s $50 and $25: never the other copy\'s $100, never sized on the indexer alone');
+  assert.ok(node.callTags.includes(ethers.toQuantity(node.head)), 'the position read at the block the reductions are counted to');
+  // A decrease the indexer has read past that block isn't in the position read there either: not counted.
+  const { reducedSince } = auto._internals;
+  const [h0, c0] = [squid.height, squid.changes];
+  squid.height = node.head + 5;
+  squid.changes = [{ id: 'later', orderKey: '0x' + 'c5'.repeat(32), sizeDeltaUsd: (30n * e30).toString(), block: node.head + 2 }];
+  assert.deepEqual(await reducedSince(U, ETH_MARKET, true, exec, { head: node.head }), { usd: 0 });
+  squid.changes = [{ ...squid.changes[0], block: node.head }];
+  assert.deepEqual(await reducedSince(U, ETH_MARKET, true, exec, { head: node.head }), { usd: 30 });
+  [squid.height, squid.changes] = [h0, c0];
 
   /* Sent and not mined for a long while, its nonce still free: still in flight, sent again, never failed. */
   const sentBefore = node.sent.length;
@@ -516,6 +527,17 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
   assert.equal(g2.shredded_at, null, 'the key still holds the ETH: kept');
   assert.equal(signer.shredded.length, shred0);
   assert.equal(signer.signed.filter(r => r.kind === 'sweep').length, 2, 'never signed again by itself (one from the first test, one here)');
+
+  /* Many rows still waiting on the chain: a newer one is still read back, not left behind the oldest 50 for good. */
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, raw, sent_at, read_at)
+                  SELECT gen_random_uuid(), $1, $2, $3, true, 'close', 10, 'copy', 'sent', 999999, '0x' || md5(i::text) || md5(i::text), '0x00', now() - interval '1 hour', now()
+                  FROM generate_series(1, 50) i`, [acct.id, prep.grant.id, ETH_MARKET]);
+  const newer = crypto.randomUUID();
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, raw, sent_at)
+                  VALUES ($1, $2, $3, $4, true, 'close', 10, 'copy', 'sent', 999999, $5, '0x00', now())`, [newer, acct.id, prep.grant.id, ETH_MARKET, '0x' + 'ab'.repeat(32)]);
+  await auto.tick();
+  assert.ok((await intent(newer)).read_at, 'read back in the next pass');
+  await db.query(`UPDATE gmx_auto_intents SET status = 'failed', finished_at = now() WHERE status = 'sent' AND nonce = 999999 AND account_id = $1`, [acct.id]);
 
   /* A settings change never puts back what another change turned off meanwhile. */
   await db.query(`UPDATE gmx_copy_follows SET automatic = true WHERE id = $1`, [f.id]);
