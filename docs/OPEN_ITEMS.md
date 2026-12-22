@@ -388,7 +388,10 @@ After launch:
 
 - [ ] A bug bounty, once the audit report is public.
 - [ ] Monitoring for lookalike domains and impersonating bots, with one official links page.
-- [ ] Hyperliquid moved onto HSM keys (item 1; a setting).
+- [ ] Hyperliquid moved onto HSM keys (item 1; a setting), once RektBull has some traction. Each HSM key is a billed
+      KMS key version, so with the move comes its fee (the owner's plan, 22 December 2026): $3 a month for each
+      automatic-trading approval, paid in RektBull Points. Built with the move, not before: a Points use the CLAUDE.md
+      fee clause and docs/POINTS.md name, shown on the page before the user approves.
 - [ ] A secrets rotation schedule and a quarterly review of IAM roles.
 
 ## 16. Speed: how soon a copy follows the leader
