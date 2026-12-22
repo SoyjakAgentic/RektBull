@@ -382,6 +382,29 @@ test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinne
   await refused(sendSol(g, Uint8Array.from([1, 2, 3])), /can't be read/);
 });
 
+test('Solana: your tip only on the Trade desk\'s tipped trade, as you saved it in this browser, to Jito\'s and Helius Sender\'s pinned tip accounts, at most 0.01 SOL each, one per route', async () => {
+  const g = guard();
+  const ps = require('../src/trade/privateSend');
+  const [jito, sender] = [ps.JITO_TIP_ACCOUNTS[3], ps.SENDER_TIP_ACCOUNTS[0]];
+  assert.deepEqual(PINS.solana.tips.routes, { jito: ps.JITO_TIP_ACCOUNTS, sender: ps.SENDER_TIP_ACCOUNTS });
+  const tip = (to, lamports) => op.transfer({ from: SOL_USER, to, lamports });
+  const signTipped = (bytes, lamports = 10_000_000, route = 'both') => g.solana(Uint8Array.from(bytes), { address: SOL_USER, tips: { lamports, route } });
+  await signTipped(wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n }), tip(jito, 10_000_000n), tip(sender, 10_000_000n)]));
+  await signTipped(wire([tip(jito, 100_000n)]), 100_000, 'jito');
+  await refused(signTipped(wire([tip(jito, 10_000_001n)]), 10_000_001), /more than the 0.01 SOL a tip can be/);
+  // Not the tip you saved (#207 review): another amount, or a route you didn't choose.
+  await refused(signTipped(wire([tip(jito, 200_000n)]), 100_000, 'jito'), /0.0002 SOL, not the 0.0001 SOL tip you saved/);
+  await refused(signTipped(wire([tip(sender, 100_000n)]), 100_000, 'jito'), /sends your SOL/);
+  await refused(signTipped(wire([tip(jito, 100_000n)]), 100_000, 'sender'), /sends your SOL/);
+  await refused(g.solana(Uint8Array.from(wire([tip(jito, 100_000n)])), { address: SOL_USER, tips: true }), /sends your SOL/, 'no saved tip: no tip');
+  // Two to the same route, each within the cap: refused (#207 review), on either route.
+  await refused(signTipped(wire([tip(jito, 10_000_000n), tip(ps.JITO_TIP_ACCOUNTS[0], 10_000_000n)])), /the same route twice/);
+  await refused(signTipped(wire([tip(sender, 5000n), tip(ps.SENDER_TIP_ACCOUNTS[1], 5000n)]), 5000), /the same route twice/);
+  await refused(signTipped(wire([tip(sol(), 1000n)]), 1000), /sends your SOL/);
+  // Any other page's signature (a wallet send, a cross-chain swap, a top-up): a tip account is just another wallet.
+  await refused(sendSol(g, wire([tip(jito, 1000n)])), /sends your SOL/);
+});
+
 test('the pins publish the deposit key only once it checks out as public: never an xprv, never junk', () => {
   assert.equal(PINS.xpub, xpubNode.neuter().extendedKey);
   assert.equal(guardPins.build({ ...settings, depositXpub: xpubNode.extendedKey }).xpub, null, 'an xprv is never published');

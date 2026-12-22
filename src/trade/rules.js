@@ -40,10 +40,14 @@ const DEFAULT_SETTINGS = {
   buy_presets_usd: [25, 50, 100], sell_presets_pct: [25, 50, 100],
   // How fast to get into a block: 'standard' leaves the fee to the wallet (trade/fees.js).
   send_speed: 'standard',
+  // A tip of the user's own, on Solana trades they sign: lamports per route (0 for none), to Jito's or Helius Sender's
+  // tip accounts, and the trade sent privately through them (trade/privateSend.js userTips; docs/PRIVATE_SEND.md).
+  send_tip_lamports: 0, send_tip_route: 'jito',
 };
+const TIP_ROUTES = ['jito', 'sender', 'both'];
 const PRESETS = 4; // the most buttons of each kind
 const ARRAYS = ['buy_presets_usd', 'sell_presets_pct'];
-const NOT_NUMBERS = [...ARRAYS, 'auto_exit', 'send_speed'];
+const NOT_NUMBERS = [...ARRAYS, 'auto_exit', 'send_speed', 'send_tip_route'];
 
 /** A list of preset buttons, sorted and without repeats, or an error naming what's wrong. */
 function presets(name, list, max) {
@@ -63,6 +67,7 @@ async function settingsFor(accountId) {
     buy_presets_usd: (r.buy_presets_usd || DEFAULT_SETTINGS.buy_presets_usd).map(Number),
     sell_presets_pct: (r.sell_presets_pct || DEFAULT_SETTINGS.sell_presets_pct).map(Number),
     send_speed: r.send_speed || DEFAULT_SETTINGS.send_speed,
+    send_tip_lamports: Number(r.send_tip_lamports ?? 0), send_tip_route: r.send_tip_route || DEFAULT_SETTINGS.send_tip_route,
   };
 }
 
@@ -73,6 +78,20 @@ async function saveSettings(accountId, s) {
     if (!(s.send_speed in require('./fees').SPEEDS)) throw Object.assign(new Error('send_speed must be standard, fast or fastest'), { status: 400 });
     next.send_speed = s.send_speed;
   }
+  if (s?.send_tip_route !== undefined) {
+    if (!TIP_ROUTES.includes(s.send_tip_route)) throw Object.assign(new Error('send_tip_route must be jito, sender or both'), { status: 400 });
+    next.send_tip_route = s.send_tip_route;
+  }
+  {
+    const ps = require('./privateSend');
+    const t = next.send_tip_lamports;
+    if (!(Number.isInteger(t) && (t === 0 || (t >= ps.JITO_MIN_TIP && t <= ps.USER_TIP_MAX_LAMPORTS)))) {
+      throw Object.assign(new Error(`send_tip_lamports must be 0 (no tip) or ${ps.JITO_MIN_TIP} to ${ps.USER_TIP_MAX_LAMPORTS} (0.01 SOL), a whole number of lamports`), { status: 400 });
+    }
+    if (t > 0 && next.send_tip_route !== 'jito' && t < ps.SENDER_MIN_TIP) {
+      throw Object.assign(new Error(`Helius Sender takes a tip of at least ${ps.SENDER_MIN_TIP} lamports (0.000005 SOL)`), { status: 400 });
+    }
+  }
   if (s?.buy_presets_usd !== undefined) next.buy_presets_usd = presets('buy_presets_usd', s.buy_presets_usd, 1000000);
   if (s?.sell_presets_pct !== undefined) next.sell_presets_pct = presets('sell_presets_pct', s.sell_presets_pct, 100);
   if (!(next.stop_loss_pct >= 1 && next.stop_loss_pct <= 95)) throw Object.assign(new Error('stop_loss_pct must be 1 to 95'), { status: 400 });
@@ -82,11 +101,12 @@ async function saveSettings(accountId, s) {
   if (!(next.max_round_trip_loss_pct > 0 && next.max_round_trip_loss_pct <= 100)) throw Object.assign(new Error('max_round_trip_loss_pct must be above 0 and at most 100'), { status: 400 });
   if (!(next.slippage_bps >= 10 && next.slippage_bps <= 1000)) throw Object.assign(new Error('slippage_bps must be 10 to 1000'), { status: 400 });
   await db.query(
-    `INSERT INTO trade_settings (account_id, max_trade_usd, max_tax_bps, max_round_trip_loss_pct, slippage_bps, stop_loss_pct, take_profit_pct, auto_exit, buy_presets_usd, sell_presets_pct, send_speed)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    `INSERT INTO trade_settings (account_id, max_trade_usd, max_tax_bps, max_round_trip_loss_pct, slippage_bps, stop_loss_pct, take_profit_pct, auto_exit, buy_presets_usd, sell_presets_pct, send_speed, send_tip_lamports, send_tip_route)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (account_id) DO UPDATE SET max_trade_usd = $2, max_tax_bps = $3, max_round_trip_loss_pct = $4, slippage_bps = $5,
-       stop_loss_pct = $6, take_profit_pct = $7, auto_exit = $8, buy_presets_usd = $9, sell_presets_pct = $10, send_speed = $11, updated_at = now()`,
-    [accountId, next.max_trade_usd, next.max_tax_bps, next.max_round_trip_loss_pct, next.slippage_bps, next.stop_loss_pct, next.take_profit_pct, next.auto_exit, next.buy_presets_usd, next.sell_presets_pct, next.send_speed],
+       stop_loss_pct = $6, take_profit_pct = $7, auto_exit = $8, buy_presets_usd = $9, sell_presets_pct = $10, send_speed = $11,
+       send_tip_lamports = $12, send_tip_route = $13, updated_at = now()`,
+    [accountId, next.max_trade_usd, next.max_tax_bps, next.max_round_trip_loss_pct, next.slippage_bps, next.stop_loss_pct, next.take_profit_pct, next.auto_exit, next.buy_presets_usd, next.sell_presets_pct, next.send_speed, next.send_tip_lamports, next.send_tip_route],
   );
   return next;
 }
