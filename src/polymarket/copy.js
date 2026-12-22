@@ -570,31 +570,50 @@ async function copiedShares(followId, assetId, wallet = null) {
 }
 
 /**
- * Since copying first bought this outcome in this Deposit Wallet (ms, or null), and what copying sold of it there since
- * (any follow's copies, the ones not yet known in full): what the wallet sold beyond that was sold by hand.
+ * Copying's claim to an outcome in a Deposit Wallet, follow by follow (OPEN_ITEMS 9): the wallet's history in it replayed
+ * in order, from copying's first filled buy there. A filled copied buy adds to its follow's claim. A filled copied sale
+ * takes off its own follow's, and the wallet's sale it shows up as isn't counted as the user's. Any other sale by the
+ * wallet was the user's, by hand: it comes off the claims there are at that moment, shared between the follows in
+ * proportion. Buys by hand add nothing. So a hand sale counts against copying's shares first, once, and only against
+ * those copying held then: copying bought 40, the user sold 40 and bought 40 again, and none are copying's; the user then
+ * sells those and copying buys 40 more, and those 40 are. Only sales Polymarket answered as filled count as copying's: one
+ * still unresolved is the user's here, so it can only lower a claim, never raise one (#214 review). A trades read that
+ * can't be completed is an error. Returns a Map of follow id to shares.
  */
-async function copyWindow(followId, assetId, wallet) {
-  const { rows: [r] } = await db.query(
-    `SELECT (SELECT min(created_at) FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status = 'filled' AND ${IN_WALLET}) AS since,
-            (SELECT COALESCE(SUM(CASE WHEN status = 'filled' THEN filled_shares WHEN status IN ('sending', 'unknown') THEN COALESCE(shares, 0) END), 0)
-               FROM polymarket_copy_orders o WHERE asset_id = $2 AND side = 'SELL' AND ${IN_WALLET}
-                 AND created_at >= (SELECT min(created_at) FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status = 'filled' AND ${IN_WALLET})) AS copy_sold`,
-    [followId, assetId, wallet]);
-  return { since: r.since ? new Date(r.since).getTime() : null, copySold: Number(r.copy_sold) };
-}
-
-/**
- * What the user sold of this outcome by hand since `since` (ms): the wallet's own sales in that time (Polymarket's Data
- * API) less copying's own (`copySold`) (OPEN_ITEMS 9). They count against what copying bought first, so a copied sale
- * never sells the user's own shares: copying bought 40, the user sold 40 and bought 40 again, and none are copying's.
- * A read that can't be completed is an error.
- */
-async function soldByHand(wallet, tokenId, since, copySold) {
-  const { trades, complete } = await pm.trades(wallet, { start: Math.floor(since / 1000) - 1, pages: 5 });
+async function claims(assetId, wallet) {
+  const { rows } = await db.query(
+    `SELECT follow_id, side, filled_shares, floor(extract(epoch from created_at))::bigint AS at
+     FROM polymarket_copy_orders
+     WHERE asset_id = $1 AND status = 'filled' AND filled_shares > 0
+       AND session_id IN (SELECT id FROM polymarket_sessions WHERE lower(wallet) = lower($2))
+     ORDER BY created_at, id`, [String(assetId), wallet]);
+  const out = new Map();
+  const first = rows.find(r => r.side === 'BUY');
+  if (!first) return out;
+  const start = Number(first.at);
+  const { trades, complete } = await pm.trades(wallet, { start: start - 1, pages: 5 });
   if (!complete) throw new Error('the wallet has more trades since copying bought than RektBull reads at once');
-  const sold = (trades || []).filter(t => String(t.token_id) === String(tokenId) && String(t.side).toUpperCase() === 'SELL' && Number(t.timestamp) * 1000 >= since)
-    .reduce((n, t) => n + (Number(t.size) || 0), 0);
-  return Math.max(0, sold - copySold);
+  // Copying's own orders are recorded before their fills (to the second, as Polymarket's trades are): at the same second,
+  // copying's goes first.
+  const events = [
+    ...rows.filter(r => Number(r.at) >= start).map((r, i) => ({ at: Number(r.at), order: 0, i, kind: r.side === 'BUY' ? 'buy' : 'copied_sale', follow: r.follow_id, n: Number(r.filled_shares) })),
+    ...(trades || []).filter(t => String(t.token_id) === String(assetId) && String(t.side).toUpperCase() === 'SELL' && Number(t.timestamp) >= start)
+      .map((t, i) => ({ at: Number(t.timestamp), order: 1, i, kind: 'sale', n: Number(t.size) || 0 })),
+  ].sort((x, y) => x.at - y.at || x.order - y.order || x.i - y.i);
+  let copiedSold = 0; // copying's sales whose fills haven't shown up among the wallet's sales yet
+  for (const e of events) {
+    if (e.kind === 'buy') out.set(e.follow, (out.get(e.follow) || 0) + e.n);
+    else if (e.kind === 'copied_sale') { out.set(e.follow, Math.max(0, (out.get(e.follow) || 0) - e.n)); copiedSold += e.n; } else {
+      const ours = Math.min(copiedSold, e.n); copiedSold -= ours;
+      const byHand = e.n - ours;
+      const total = [...out.values()].reduce((x, y) => x + y, 0);
+      if (byHand > 0 && total > 0) {
+        const cut = Math.min(byHand, total);
+        for (const [k, v] of out) out.set(k, v - v * cut / total);
+      }
+    }
+  }
+  return out;
 }
 
 /** Whether a copied buy in this outcome is still being read back from Polymarket (it may have filled). */
@@ -622,9 +641,9 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     // Read fresh, not from the cache: a copy bought seconds ago, or the trader's sale, must show.
     held = (await markets.positionsFor(sess.wallet, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
     after = (await markets.positionsFor(sig.leader, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
-    // What the user sold by hand since copying bought is taken off copying's shares first (OPEN_ITEMS 9).
-    const w = held >= 0.01 ? await copyWindow(f.id, sig.token_id, sess.wallet) : { since: null };
-    if (w.since) claim = Math.max(0, copied - await soldByHand(sess.wallet, sig.token_id, w.since, w.copySold));
+    // What the user sold by hand since copying bought is taken off copying's shares first (OPEN_ITEMS 9), whatever the
+    // positions read shows: it can lag or leave an outcome out, and a sale sized without it could sell the user's own.
+    claim = Math.min(copied, (await claims(sig.token_id, sess.wallet)).get(f.id) || 0);
   } catch (err) {
     return record(f, sess, sig, { status: 'failed', price_limit: floor, error: `The trader sold, but your positions or trades couldn't be read from Polymarket (${err.message}): nothing was sold. Sell it on this page.` });
   }
@@ -1057,5 +1076,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _soldByHand: soldByHand,
+  _claims: claims,
 };

@@ -77,6 +77,7 @@ class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
+const walletChange = require('../auth/walletChange');
 
 /* ── the grant's agent key (agentKeys.js) ── */
 
@@ -256,6 +257,8 @@ async function grant(account, body, { before, place = null } = {}) {
     await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
     g = await db.tx(async c => {
       await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
+      // The wallet that signed must still be the account's: an unlink meanwhile ended its automatic trading (#214 review).
+      if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} To remove it on Hyperliquid too, sign its removal there with that wallet.`, 409, 'wallet_changed');
       await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
       await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
       await c.query(

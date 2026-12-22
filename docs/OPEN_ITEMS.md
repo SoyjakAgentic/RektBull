@@ -289,7 +289,8 @@ through), and say so on the page before the user confirms the change.
 unlink first. Unlinking the EVM wallet (`siwe.unlinkWallet`) now checks what that wallet approved (`walletChange.whatEnds`):
 the Hyperliquid and Aster grants, the Polymarket Session Key, the Hyperliquid and Aster follows, and Polymarket follows
 that copy automatically. With any of them on, it's refused (409 `ends_automatic`) with a message naming them. The page
-shows that message in a confirmation dialog and unlinks only once the user confirms (`confirm_ends`). Then
+shows that message in a confirmation dialog and unlinks only once the user confirms (`confirm_ends`, which names the
+wallet and the list shown: if either has changed by then, it's asked again). Then
 `walletChange.end` ends them all in the unlink's own transaction, with the account row locked, as a revoke ends them:
 grants and the key revoked, queued orders not yet sent cancelled, follows stopped. Polymarket follows go on with
 copying by hand only. Positions and orders on the venues stay in the old wallet's accounts, and the message says to stop
@@ -299,14 +300,20 @@ an opening queued before the change. It also makes the refused-close case unreac
 `test/walletChange.test.js`, which fails with the ending or the question left out. Polymarket's tally is now also kept
 per Deposit Wallet, as this item asked (`copiedShares` and `buyPending` take the Session Key's wallet). A copied sale
 counts only what copying bought in that wallet, even if a follow is later switched back to automatic under another
-key. Tested in `test/polymarketCopy.test.js`, which fails without it. The parts of this item that don't need a wallet
-change are still to build.
+key. Tested in `test/polymarketCopy.test.js`, which fails without it. A grant or Session Key that's being recorded
+while the unlink commits (sent to the venue before, saved after) is refused: `walletChange.stillLinked` checks, in the
+writer's own transaction with the account row locked, that the wallet that signed is still the account's (Hyperliquid
+and Aster `grant`, Polymarket `auto.start`; CodeRabbit's review of #214). The parts of this item that don't need a
+wallet change are still to build.
 
 **Hand sales on Polymarket: built (22 December 2026).** A copied sale's claim is now what copying bought, less what
-the user sold of that outcome by hand since copying first bought it in that Deposit Wallet. Hand sales are the wallet's
-own sales from Polymarket's Data API, less copying's own sales (`copyWindow`, `soldByHand` in `src/polymarket/copy.js`),
-and they count against copying's shares first. So copying never sells the user's own shares, even after they bought the
-outcome again themselves. When nothing is left to claim, the copied sale is skipped and the user is told why. A trades
+the user sold of that outcome by hand since, in that Deposit Wallet. The wallet's history in the outcome is replayed in
+order from copying's first buy there (`claims` in `src/polymarket/copy.js`): copied buys add to their follow's claim,
+copied sales Polymarket answered as filled take off it, and every other sale the Data API shows for the wallet is the
+user's, taken off the claims at that moment, shared between follows in proportion. So a hand sale counts once, against
+copying's shares first, and only against those copying held then; copying never sells the user's own shares, even after
+they bought the outcome again themselves. An unresolved copied sale counts as the user's (it can only lower a claim),
+and the replay runs whatever the positions read shows (CodeRabbit's review of #214). When nothing is left to claim, the copied sale is skipped and the user is told why. A trades
 read that can't be completed fails the sale with a message, as a failed positions read does. The page's copy terms say
 that selling copied shares by hand ends copying's claim to them. Tested in `test/polymarketCopy.test.js`, which fails
 without the cap.

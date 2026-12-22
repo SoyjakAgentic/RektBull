@@ -178,7 +178,7 @@ function errorHandler(err, req, res, _next) {
   const status = err.status || 500;
   if (status >= 500) logger.error('request failed', { path: req.path, error: err.message, stack: err.stack });
   res.status(status).json({ error: err.isNoDatabase ? 'unavailable' : status >= 500 ? 'server_error' : 'request_failed', message: status >= 500 && status !== 503 ? 'Something went wrong on our side.' : err.message,
-    ...(status < 500 && err.code ? { code: err.code } : {}), ...(status < 500 && Array.isArray(err.ends) ? { ends: err.ends } : {}) });
+    ...(status < 500 && err.code ? { code: err.code } : {}), ...(status < 500 && Array.isArray(err.ends) ? { ends: err.ends } : {}), ...(status < 500 && err.confirm ? { confirm: err.confirm } : {}) });
 }
 
 module.exports = { createApp, errorHandler };

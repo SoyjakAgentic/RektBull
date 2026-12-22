@@ -39,10 +39,18 @@ test('an EVM wallet change ends the automatic trading that wallet approved', { s
   // The page gets the code and the list (the error handler passes them on).
   let sent;
   errorHandler(err, { path: '/v1/auth/unlink' }, { status() { return this; }, json(b) { sent = b; } }, () => {});
-  assert.deepEqual([sent.code, sent.ends.length], ['ends_automatic', 5]);
+  assert.deepEqual([sent.code, sent.ends.length, sent.confirm.wallet], ['ends_automatic', 5, W]);
+
+  // The answer counts only for what the page showed (#214 review): a bare yes, another wallet, or a list that has
+  // changed since is asked again, nothing ended.
+  for (const answer of [true, { ...err.confirm, wallet: '0x' + 'cd'.repeat(20) }, { ...err.confirm, ends: err.confirm.ends.slice(1) }]) {
+    const again = await siwe.unlinkWallet({ accountId: a.id, kind: 'evm', confirmEnds: answer }).then(() => null, e => e);
+    assert.equal(again?.code, 'ends_automatic', JSON.stringify(answer));
+  }
+  assert.equal((await db.query('SELECT wallet FROM accounts WHERE id = $1', [a.id])).rows[0].wallet, W, 'still linked');
 
   // Confirmed: unlinked, and all of it ended in the same transaction.
-  const out = await siwe.unlinkWallet({ accountId: a.id, kind: 'evm', confirmEnds: true });
+  const out = await siwe.unlinkWallet({ accountId: a.id, kind: 'evm', confirmEnds: err.confirm });
   assert.equal(out.account.wallet, null);
   assert.deepEqual(out.ended, { hyperliquid: 1, aster: 1, polymarket: 1, follows: 1, polymarket_automatic_copies: 1 });
   const one = async sql => (await db.query(sql, [a.id])).rows[0];
@@ -53,6 +61,29 @@ test('an EVM wallet change ends the automatic trading that wallet approved', { s
   assert.deepEqual(Object.values(await db.query(`SELECT status, stop_reason FROM hl_copy_follows WHERE id = $1`, [follow.id]).then(r => r.rows[0])), ['stopped', 'Your EVM wallet was unlinked from the account.']);
   const p = (await db.query(`SELECT status, automatic FROM polymarket_copy_follows WHERE id = $1`, [pm.id])).rows[0];
   assert.deepEqual([p.status, p.automatic], ['active', false], 'the Polymarket follow stays, copying by hand only');
+
+  // An approval being recorded while the unlink commits waits for it, then finds the wallet gone and records nothing
+  // (#214 review): every grant and Session Key writer checks this in its own transaction.
+  const walletChange = require('../src/auth/walletChange');
+  await db.query(`UPDATE accounts SET wallet = $2 WHERE id = $1`, [a.id, W]);
+  assert.equal(await db.tx(c => walletChange.stillLinked(c, a.id, W)), true);
+  assert.equal(await db.tx(c => walletChange.stillLinked(c, a.id, '0x' + 'cd'.repeat(20))), false, 'another wallet');
+  let release; const held = new Promise(r => { release = r; });
+  const unlinking = db.tx(async c => {
+    await c.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [a.id]);
+    await c.query('UPDATE accounts SET wallet = NULL WHERE id = $1', [a.id]);
+    await held;
+  });
+  await new Promise(r => setTimeout(r, 100));
+  let answered = null;
+  const recording = db.tx(c => walletChange.stillLinked(c, a.id, W)).then(v => { answered = v; });
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(answered, null, 'waits for the unlink');
+  release(); await unlinking; await recording;
+  assert.equal(answered, false, 'then sees the wallet gone');
+  for (const f of ['hyperliquid/auto.js', 'aster/auto.js', 'polymarket/auto.js']) {
+    assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'src', f), 'utf8'), /walletChange\.stillLinked\(/, f);
+  }
 
   // Nothing on: unlinked at once, with nothing to confirm; a Solana unlink never asks.
   await db.query(`UPDATE accounts SET wallet = $2 WHERE id = $1`, [a.id, W]);

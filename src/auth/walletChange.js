@@ -42,4 +42,16 @@ async function end(c, accountId) {
   return ended;
 }
 
-module.exports = { whatEnds, end, WHY };
+/**
+ * For a transaction that records an approval (a Hyperliquid or Aster grant, a Polymarket Session Key): whether the
+ * account's EVM wallet is still `wallet`, its row locked as the unlink locks it (#214 review). An unlink that commits
+ * first ends what was recorded before it; this keeps one from being recorded after it, for a wallet no longer linked.
+ */
+async function stillLinked(c, accountId, wallet) {
+  const { rows: [a] } = await c.query('SELECT wallet FROM accounts WHERE id = $1 FOR SHARE', [accountId]);
+  return !!a?.wallet && String(a.wallet).toLowerCase() === String(wallet || '').toLowerCase();
+}
+
+const CHANGED = 'Your EVM wallet was unlinked from the account while this was being approved, so RektBull recorded nothing and won\'t use its key.';
+
+module.exports = { whatEnds, end, stillLinked, WHY, CHANGED };

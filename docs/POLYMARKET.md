@@ -237,10 +237,14 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
 - `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
 
 **When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
-acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
-then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks
+(the answer names that wallet and that list; if either has changed by the time it arrives, the page asks again); then it
+ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
 stop copying automatically (copying by hand, which the user's own wallet signs, carries on). Positions and orders already on the venue stay in that wallet's account there. To remove
-RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking. A Session Key being
+recorded at that moment (`auto.start`) checks, in its own transaction and with the account row locked as the unlink
+locks it, that the wallet is still linked, and records nothing if it isn't (409 `wallet_changed`); the Hyperliquid and
+Aster grants check the same.
 
 ## Copy trading
 
@@ -388,9 +392,14 @@ never waits.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
-  Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since copying first bought
-  it. That's the wallet's own sales from the Data API less copying's own, counted against copying's shares first, so
-  buying it again by hand never makes those shares copying's to sell. It's sold in the same share as the trader sold of their position (all of it when they sold out, or when
+  Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since. The wallet's history
+  in the outcome is replayed in order from copying's first buy there (`claims` in `src/polymarket/copy.js`): a copied
+  buy adds to its follow's claim, a copied sale Polymarket answered as filled takes off it (and the wallet's sale it shows
+  up as isn't the user's), and any other sale by the wallet is the user's, taken off the claims copying has at that
+  moment, shared between the follows in proportion. So a hand sale counts once, against copying's shares first, and
+  only against those copying held then; buying it again by hand never makes shares copying's to sell. A copied sale
+  still unresolved counts as the user's, so it can only lower a claim. This runs whatever Polymarket's positions show
+  (they can lag, or leave the outcome out). It's sold in the same share as the trader sold of their position (all of it when they sold out, or when
   what would be left is under the market's minimum order). What the trader has left is the lower of Polygon's own
   figure (`balanceOf` on the contract holding that market's shares, at the latest block) and the Data API's positions,
   which can lag a sale seen first in its fill; the Data API's alone when Polygon can't be read. Fill-and-kill at no less than the trader's price minus

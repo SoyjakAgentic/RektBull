@@ -245,7 +245,7 @@ async function linkedAlert(me, label, wallet) {
  * Removes the account's wallet of one kind; refused when it's the only wallet the account has. No wallet signs an
  * unlink, so the token it returns keeps the caller's `sat` and expiry (`session`: { sat, exp }).
  */
-async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = false }) {
+async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = null }) {
   const keep = kept(session);
   if (!KINDS.includes(kind)) throw challengeError("kind must be 'evm' or 'solana'");
   return db.tx(async c => {
@@ -259,9 +259,14 @@ async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = false
     let ended;
     if (kind === 'evm') {
       const ends = await walletChange.whatEnds(c, accountId);
-      if (ends.length && !confirmEnds) {
+      // The answer counts only for what the page showed: this wallet, and this list (#214 review). Anything else (another
+      // wallet linked since, more turned on since) is asked again.
+      const confirm = { wallet: String(me[col]).toLowerCase(), ends };
+      const agreed = confirmEnds && typeof confirmEnds === 'object' && String(confirmEnds.wallet || '').toLowerCase() === confirm.wallet
+        && Array.isArray(confirmEnds.ends) && JSON.stringify(confirmEnds.ends) === JSON.stringify(ends);
+      if (ends.length && !agreed) {
         throw Object.assign(new Error(`Unlinking this wallet ends ${listed(ends)}, which it approved: RektBull stops using it at once. To remove RektBull's key on those venues too, stop each one on its page first, while this wallet is still linked. Positions and orders already on those venues stay in that wallet's accounts there. Unlink anyway?`),
-          { status: 409, code: 'ends_automatic', ends });
+          { status: 409, code: 'ends_automatic', ends, confirm });
       }
       if (ends.length) ended = await walletChange.end(c, accountId);
     }
