@@ -89,12 +89,6 @@
     $('auto-hl').textContent = st.enforced_by_hyperliquid;
     $('auto-rb').textContent = st.enforced_by_rektbull;
     $('auto-lose').textContent = st.most_you_can_lose;
-    // The agent-key fee (hyperliquid/keyFee.js): what it costs, when, and why, before anything is approved.
-    $('auto-fee-li').hidden = !st.key_fee;
-    if (st.key_fee) {
-      $('auto-fee').textContent = `${usd(st.key_fee.usd)} of ${st.key_fee.paid_with}. ${st.key_fee.when} ${st.key_fee.refund}`;
-      $('auto-fee-why').textContent = st.key_fee.why;
-    }
     $('auto-off').hidden = !st.why_off;
     $('auto-off').textContent = st.why_off || '';
     $('a-lev').max = st.max_leverage;
@@ -144,8 +138,6 @@
       const days = Math.min(Math.max(Math.floor(Number($('a-days').value)) || 30, 1), st.max_days);
       const optIns = readOptIns('a-opt');
       if (!confirmRisks(optIns)) return;
-      const fee = st.key_fee; // the price confirmed here is the one sent, whatever reloads the status meanwhile
-      if (fee && !window.confirm(`Turning automatic trading on costs ${usd(fee.usd)} of your Safety Pro AI credits, charged once Hyperliquid accepts your approval. ${fee.refund}\n\nWhy: ${fee.why}`)) return;
       // This account's own agent key, made for it by RektBull's signing service (it takes a few seconds the first time).
       say('auto-msg', 'Getting your own agent key from RektBull…');
       let key = await api('POST', '/v1/hyperliquid/auto/agent-key', {});
@@ -159,7 +151,7 @@
       const terms = await signTerms({ agent: key.agent_address, validUntil, limits, optIns });
       say('auto-msg', `Now the approval: your RektBull agent ${key.agent_address.slice(0, 6)}…${key.agent_address.slice(-4)}, which can trade on Hyperliquid and can't withdraw.`);
       const approval = await hl().walletSign(chainId => H.approveAgentAction({ mainnet: hl().config.network === 'mainnet', signatureChainId: chainId, agentAddress: key.agent_address, name: st.agent_name, validUntilMs: validUntil, nonce: Date.now() }));
-      const out = await api('POST', '/v1/hyperliquid/auto/grant', { approval, terms, key_fee_usd: fee ? fee.usd : 0 }); // the price confirmed
+      const out = await api('POST', '/v1/hyperliquid/auto/grant', { approval, terms });
       if (out.terms_error) say('auto-msg', `Automatic trading is approved, but ${out.terms_error}`, 'bad'); else say('auto-msg', 'Automatic trading is on.', 'ok');
       await load();
     } catch (err) { say('auto-msg', err.message, 'bad'); } finally { btn.disabled = false; }

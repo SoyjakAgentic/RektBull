@@ -51,7 +51,6 @@ const H = require('../../public/hl-core.js');
 const signerClient = require('../signer/client');
 const termsLib = require('../signer/terms');
 const keys = require('./agentKeys');
-const keyFee = require('./keyFee');
 
 const AGENT_NAME = 'rektbull-auto';
 const MAX_DAYS = 30;
@@ -166,7 +165,6 @@ function status() {
     agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: keys.storage() === 'hsm'
       ? 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.'
       : 'Each approval is for an agent key RektBull makes for your account alone, kept encrypted by Google Cloud KMS and used only by RektBull\'s signing service. It is deleted when automatic trading ends, and never used for anyone else.',
-    key_fee: keyFee.terms(), // what each approval costs, from Safety Pro AI credits, and why (keyFee.js)
     // The fees: on orders the user queues, their own rate; on trades RektBull decides (the AI's, copy trading's), 0.05% to
     // open and 0.10% to close at a profit, nothing at a loss. The approval needed for those is the profit-close rate.
     fee: relay.autoBuilder() ? {
@@ -211,7 +209,7 @@ function grantValidUntil(action, now = Date.now()) {
 const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, valid_until: g.valid_until,
   max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
-  created_at: g.created_at, ended_at: g.ended_at, key_fee_usd: g.key_fee_usd === null || g.key_fee_usd === undefined ? null : Number(g.key_fee_usd),
+  created_at: g.created_at, ended_at: g.ended_at,
   // The terms the user's wallet signed (never null for a grant: it's made with them; if it were, its opens would wait until they're signed), and
   // whether the signing service has them.
   terms: g.terms ? termsLib.present(g.terms) : null, opt_ins: g.opt_ins || { thin: false, exchange_priced: false, off_hours: false },
@@ -247,39 +245,26 @@ async function grant(account, body, { before, place = null } = {}) {
   // The terms the user's wallet signed for this agent: the limits and opt-ins the signing service enforces.
   const signedTerms = checkTerms(account, body?.terms, { agent, until });
   const limits = signedTerms.limits;
-  // The approval's own agent key is paid for from AI credits (keyFee.js), at the price the page showed: held before
-  // anything goes to Hyperliquid, kept with the grant, and given back if the approval or the grant doesn't go through.
   const id = crypto.randomUUID();
-  const held = await keyFee.hold(account.id, id, body?.key_fee_usd);
-  let g;
-  try {
-    await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
-    await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
-    g = await db.tx(async c => {
-      await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
-      // The wallet that signed must still be the account's: an unlink meanwhile ended its automatic trading (#214 review).
-      if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} To remove it on Hyperliquid too, sign its removal there with that wallet.`, 409, 'wallet_changed');
-      await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
-      await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
-      await c.query(
-        `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at,
-           terms, terms_chain_id, terms_signature, opt_ins)
-         VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)`,
-        [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place,
-          JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
-      );
-      const k = await keys.claim(c, account, agent, id);
-      // Kept with the grant, once Hyperliquid has the approval: no grant, no charge.
-      const fee = await keyFee.settle(c, held);
-      const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2, key_fee_usd = $3, key_fee_paid = $4 WHERE id = $1 RETURNING *`,
-        [id, k.id, fee ? fee.usd : null, fee ? JSON.stringify({ allowance_usd: fee.allowance_usd, topup_usd: fee.topup_usd }) : null]);
-      return rows[0];
-    });
-  } catch (err) {
-    // Not recorded: the fee is given back (or by the trade service's next pass, if this fails too).
-    if (held) await keyFee.release(id).catch(e => logger.error('hyperliquid agent key fee not given back yet: the trade service will', { hold: id, error: e.message }));
-    throw err;
-  }
+  await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
+  await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
+  const g = await db.tx(async c => {
+    await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
+    // The wallet that signed must still be the account's: an unlink meanwhile ended its automatic trading (#214 review).
+    if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} To remove it on Hyperliquid too, sign its removal there with that wallet.`, 409, 'wallet_changed');
+    await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
+    await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
+    await c.query(
+      `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at,
+         terms, terms_chain_id, terms_signature, opt_ins)
+       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)`,
+      [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place,
+        JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
+    );
+    const k = await keys.claim(c, account, agent, id);
+    const { rows } = await c.query('UPDATE hl_auto_grants SET agent_key_id = $2 WHERE id = $1 RETURNING *', [id, k.id]);
+    return rows[0];
+  });
   const out = await deliverTerms(g, body.terms);
   return { ...presentGrant(out), ...(out.terms_error ? { terms_error: out.terms_error } : {}) };
 }
@@ -1276,7 +1261,6 @@ async function tick() {
   if (!env.hlAutoEnabled) {
     // Switched off: nothing is sent, but the keys of grants that ended are still disabled.
     await keys.retire().catch(err => logger.error('hyperliquid agent keys not retired yet', { error: err.message }));
-    await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
     return;
   }
   const client = await db.getPool().connect();
@@ -1307,9 +1291,6 @@ async function tick() {
       await retiring;
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
       await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message }));
-      // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the
-      // emergency stop are done: it never waits on a hold being recorded (skipped), and a failure is tried next pass.
-      await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
     }
   } finally {
