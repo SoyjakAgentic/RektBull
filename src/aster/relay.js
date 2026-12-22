@@ -52,6 +52,7 @@ const ACTIONS = {
   balance: { method: 'GET', path: '/fapi/v3/balance', kind: 'read', keys: [] },
   positions: { method: 'GET', path: '/fapi/v3/positionRisk', kind: 'read', keys: ['symbol'] },
   openOrders: { method: 'GET', path: '/fapi/v3/openOrders', kind: 'read', keys: ['symbol'] },
+  userTrades: { method: 'GET', path: '/fapi/v3/userTrades', kind: 'read', keys: ['symbol', 'startTime', 'endTime', 'limit'] },
   agents: { method: 'GET', path: '/fapi/v3/agent', kind: 'read', keys: [] },
   builders: { method: 'GET', path: '/fapi/v3/builder', kind: 'read', keys: [] },
   approveAgent: { method: 'POST', path: '/fapi/v3/approveAgent', kind: 'user', primary: 'ApproveAgent', keys: ['agentName', 'agentAddress', 'ipWhitelist', 'expired', 'canSpotTrade', 'canPerpTrade', 'canWithdraw'] },
@@ -174,6 +175,8 @@ function check(action, signed, ctx) {
     for (const k of own) if (p[k] === '') bad(`${k} is empty`);
     if (action === 'order') ({ opens } = checkOrder(p, ctx.markets, !!ctx.auto));
     if ((action === 'cancel' || action === 'queryOrder') && !(p.symbol && (/^\d+$/.test(p.orderId || '') || p.origClientOrderId))) bad(`A ${action === 'cancel' ? 'cancel' : 'lookup'} names the market and the order`);
+    if (action === 'userTrades' && !(p.symbol && /^\d{13}$/.test(p.startTime || '') && /^\d{13}$/.test(p.endTime || '') && Number(p.endTime) > Number(p.startTime)
+      && Number(p.endTime) - Number(p.startTime) <= 7 * DAY && /^\d{1,4}$/.test(p.limit || '') && Number(p.limit) <= 1000)) bad('A trades read names the market, a start and an end at most 7 days apart, and a limit of at most 1000');
     if (action === 'leverage' && !(ctx.markets.has(p.symbol) && /^\d+$/.test(p.leverage) && Number(p.leverage) >= 1 && Number(p.leverage) <= 125)) bad('leverage is a listed market and a whole number from 1 to 125');
     if (action === 'marginType' && !(ctx.markets.has(p.symbol) && ['ISOLATED', 'CROSSED'].includes(p.marginType))) bad('marginType is ISOLATED or CROSSED, on a listed market');
   }

@@ -260,6 +260,15 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   what the copy filled; reduce-only, so never opening one). The fix: at the trader's exit, read the account's trades since
   the copy opened (Aster's and Hyperliquid's own fills) and count a close the copy didn't make as closing the copy first.
 
+  **Built (22 December 2026).** On both venues, a copy's close now counts what else reduced the position since the copy
+  opened as closing the copy first: the user's own closes, or a liquidation. These are read from the account's fills
+  (`userFillsByTime` on Hyperliquid, `fillsSince` in `src/hyperliquid/auto.js`; `userTrades` on Aster, `tradesSince` in
+  `src/aster/auto.js`, a new read-only relay action of one market, at most 7 days and 1000 trades a read). What's left to
+  close is only what copying opened and nothing else closed, so the user's own position is never closed. If those fills
+  can't all be read, the close waits rather than being sized from part of them. Before this, Hyperliquid refused the
+  whole close after any such reduction, and Aster didn't look. Tested in `test/hlAutoLimits.test.js` and
+  `test/asterAutoResult.test.js`, which fail without the count.
+
 - When a copy's close is refused because the copy was opened in another wallet's Aster account (PR #185), the copy is
   already marked closed in the copy ledger (it's marked when the close is queued), so it isn't tried again: the user is
   told, on the order, to close it in that account. The wallet-change fix below makes this unreachable.

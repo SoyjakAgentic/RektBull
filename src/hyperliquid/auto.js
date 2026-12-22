@@ -554,17 +554,37 @@ async function copiedSize(intent, pos, wallet) {
   // Closed already by one of its exits: nothing is sent, and the other, if it still rests, is cancelled, so it can't
   // close the user's own position later.
   if (closedByExit) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
-  // Something else reduced the position since the copy opened (the user, or a liquidation): what's held now may be the
-  // user's own, opened since, so none of it is closed (a close that waited could otherwise close it).
+  // Something else reduced the position since the copy opened (the user, or a liquidation): that counts as closing the
+  // copy first (OPEN_ITEMS 9), so what's left to close is only what copying opened and nothing else closed. What the
+  // user opened since is never closed, and a copy closed in full by hand closes nothing.
   const ours = new Set([...seen.map(x => x.oid), ...before.flatMap(b => (Array.isArray(b.result) ? b.result : []).filter(x => x.filled && x.oid).map(x => Number(x.oid)))]);
-  const fills = await hl.info({ type: 'userFills', user: wallet }, { ttl: 0 });
-  if (!Array.isArray(fills)) throw new Error('your fills couldn\'t be read');
   const since = new Date(open.created_at).getTime();
+  const fills = await fillsSince(wallet, since);
   const reducing = open.side === 'long' ? 'A' : 'B';
-  if (fills.some(f => f.coin === intent.coin && f.side === reducing && Number(f.time) >= since && !ours.has(Number(f.oid)))) {
-    return { none: `your ${intent.coin} position was reduced outside copying since the copy opened, so what's held now may be your own: close it on the Perps page if you want to`, exits };
+  const byHand = fills.filter(f => f.coin === intent.coin && f.side === reducing && Number(f.time) >= since && !ours.has(Number(f.oid)))
+    .reduce((a, f) => a + (Number(f.sz) || 0), 0);
+  const left = size - byHand;
+  if (!(left > copied * 1e-9)) {
+    return { none: `your ${intent.coin} position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own: close it on the Perps page if you want to`, exits };
   }
-  return { size: Math.min(pos.size, size), exits };
+  return { size: Math.min(pos.size, left), exits };
+}
+
+/**
+ * The wallet's fills since `since` (ms), oldest first, all of them (Hyperliquid's userFillsByTime gives at most 2000 a
+ * read, from the 10,000 most recent): one that can't be read in full throws, so nothing is sized from part of them.
+ */
+async function fillsSince(wallet, since) {
+  const all = [];
+  let from = since;
+  for (let page = 0; page < 5; page++) {
+    const got = await hl.info({ type: 'userFillsByTime', user: wallet, startTime: from, aggregateByTime: false }, { ttl: 0 });
+    if (!Array.isArray(got)) throw new Error('your fills couldn\'t be read');
+    all.push(...got);
+    if (got.length < 2000) return all;
+    from = Math.max(...got.map(f => Number(f.time))) + 1;
+  }
+  throw new Error('you have more fills since the copy opened than RektBull reads at once');
 }
 
 /**

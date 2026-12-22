@@ -443,7 +443,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 | The trader | The follower's copy |
 |---|---|
 | Opens a position in a market they didn't hold, or flips to the other side | Opened at the follower's trade size, up to their leverage cap (never more than the trader's), with their own stop-loss (required) and take-profit (optional) |
-| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled) |
+| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled). What else reduced the position since the copy opened (the follower's own closes, a liquidation; read from the account's fills on the venue: `userFillsByTime` on Hyperliquid, `userTrades` on Aster) counts as closing the copy first, so the follower's own position is never closed. If those fills can't all be read, the close waits |
 | Adds to it, or reduces it partly | Nothing |
 | Held it before the follow began | Nothing, ever |
 

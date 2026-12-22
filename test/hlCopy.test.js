@@ -89,7 +89,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
     if (body.type === 'portfolio') return [['perpMonth', { accountValueHistory: [[1, '20000'], [2, '25000']], pnlHistory: [[1, '0.0'], [2, '4200.5']], vlm: '900000' }], ['perpAllTime', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '-310']], vlm: '5000000' }]];
-    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], userFills: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
+    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], userFills: [], userFillsByTime: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
     return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   });
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
