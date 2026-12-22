@@ -111,6 +111,8 @@ function checkSettings(body, prev = null) {
   return { collateral_usdc: Math.round(collateral * 100) / 100, max_leverage: Math.round(lev * 10) / 10, stop_loss_pct: sl, max_drift_pct: drift, alerts, label: label ? label.trim() || null : null, automatic };
 }
 
+const SETTINGS = ['label', 'alerts', 'collateral_usdc', 'max_leverage', 'stop_loss_pct', 'max_drift_pct', 'automatic'];
+
 /** Starts following a GMX trader. */
 async function follow(account, body = {}) {
   const off = whyOff();
@@ -149,9 +151,14 @@ async function update(account, id, body = {}) {
   const f = await load(account, id);
   if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
   const s = checkSettings(body, presentFollow(f));
+  // Only the settings this request names are written: another change made meanwhile (turning automatic copying off
+  // above all) is never put back from what was read here.
+  const given = SETTINGS.filter(k => body[k] !== undefined && body[k] !== '');
+  if (!given.length) return { follow: presentFollow(f) };
   const { rows: [r] } = await db.query(
-    `UPDATE gmx_copy_follows SET label = $2, alerts = $3, collateral_usdc = $4, max_leverage = $5, stop_loss_pct = $6, max_drift_pct = $7, automatic = $8 WHERE id = $1 RETURNING *`,
-    [id, s.label, s.alerts, s.collateral_usdc, s.max_leverage, s.stop_loss_pct, s.max_drift_pct, s.automatic]);
+    `UPDATE gmx_copy_follows SET ${given.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 AND status = 'active' RETURNING *`,
+    [id, ...given.map(k => s[k])]);
+  if (!r) no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
   return { follow: presentFollow(r) };
 }
 

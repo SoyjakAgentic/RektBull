@@ -7,6 +7,7 @@
  * stand-ins. With a database when TEST_DATABASE_URL is set.
  */
 const test = require('node:test');
+const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
@@ -35,7 +36,10 @@ rpc.evmRpc = async (chain, method, params) => {
   if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
   if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
   if (method === 'eth_blockNumber') return ethers.toQuantity(node.head);
-  if (method === 'eth_getLogs') return node.logs.filter(l => l.topics[2] === params[0].topics[2] && params[0].topics[1].includes(l.topics[1]));
+  if (method === 'eth_getLogs') {
+    const [from, to] = [params[0].fromBlock, params[0].toBlock].map(b => (b === 'latest' ? Infinity : Number(BigInt(b))));
+    return node.logs.filter(l => l.topics[2] === params[0].topics[2] && params[0].topics[1].includes(l.topics[1]) && Number(BigInt(l.blockNumber)) >= from && Number(BigInt(l.blockNumber)) <= to);
+  }
   return reads(chain, method, params);
 };
 
@@ -79,11 +83,12 @@ function mine({ key, executed = true, cancelled = false, block = node.head + 1, 
   squid.height = node.head;
 }
 
-test('automatic GMX trading: the grant, copies sent and read back, stop-losses, closes and the key retired', { skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run' }, async t => {
+test.after(() => process.env.TEST_DATABASE_URL && require('../src/config/db').getPool().end());
+
+test('automatic GMX trading: the grant, copies sent and read back, stop-losses, closes and the key retired', { skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run' }, async () => {
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
-  t.after(() => db.getPool().end());
   const regions = require('../src/compliance/regions');
   for (const v of ['gmx', 'gmx_auto']) await regions.set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
   const copy = require('../src/gmx/copy');
@@ -165,6 +170,7 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   // Read back: GMX's order key from the receipt, executed in the next block, then the copy's stop-loss queued.
   const KEY1 = '0x' + '11'.repeat(32);
   mine({ key: KEY1 });
+  chainState.positions = [position({ sizeUsd: 500n * e30 })]; // the copy's position, once GMX executed it
   await auto.tick();
   [opens] = [await intents('open')];
   const copied = opens.find(o => Number(o.signal_id) === Number(open2.id));
@@ -174,7 +180,8 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   assert.equal(Number(copied.filled_usd), 500);
   let [stop] = await intents('stop');
   assert.equal(Number(stop.size_usd), 500);
-  // The stop-loss is sent on the next pass: 5% under GMX's min price, filling at most 2% under that.
+  // The stop-loss is sent (of what's left of the copy, in the position it opened): 5% under GMX's min price, filling at
+  // most 2% under that.
   await db.query(`UPDATE gmx_auto_intents SET tried_at = NULL`);
   out = await auto.tick();
   req = lastSigned();
@@ -285,13 +292,17 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   assert.equal((await intents('open')).at(-1).status, 'failed');
   // Nothing of the grant's is still in flight before its key is emptied: what was sent is mined first.
   chainState.eth = 10n ** 15n;
+  node.estimate = 25000n; // Arbitrum's estimate for a transfer: more than 21,000, for its L1 data
   await auto.tick();
   assert.equal(signer.signed.filter(r => r.kind === 'sweep').length, 0, 'not while its orders are still being sent');
   for (const r of (await db.query(`SELECT tx_hash FROM gmx_auto_intents WHERE status = 'sent'`)).rows) node.receipts[r.tx_hash] = { status: '0x1', blockNumber: ethers.toQuantity(node.head), logs: [] };
   await auto.tick();
   req = lastSigned();
   assert.equal(req.kind, 'sweep');
-  assert.equal(BigInt(req.sweep.value), 10n ** 15n - 21000n * BigInt(req.gas.max_fee_per_gas), 'all of it but the gas, to the user\'s wallet (the signing service sends it only there)');
+  assert.equal(req.gas.gas_limit, 32500, 'the chain\'s estimate with headroom, not a flat 21,000 (#219 review)');
+  assert.equal(BigInt(req.sweep.value), 10n ** 15n - 32500n * BigInt(req.gas.max_fee_per_gas), 'all of it but the gas, to the user\'s wallet (the signing service sends it only there)');
+  const { rows: [kept] } = await db.query('SELECT sweep_raw, sweep_nonce FROM gmx_auto_grants');
+  assert.ok(kept.sweep_raw && kept.sweep_nonce !== null, 'kept as signed before it was sent');
   assert.equal(signer.shredded.length, 0, 'not shredded before the sweep is mined');
   node.receipts[lastTx()] = { status: '0x1', blockNumber: ethers.toQuantity(node.head), logs: [] };
   await auto.tick();
@@ -300,6 +311,233 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   assert.ok(g.swept_at && g.shredded_at);
   assert.equal(g.end_reason, 'stopped by the user');
   assert.equal((await auto.stop(acct)).stopped, false, 'stopping again is no error');
+});
+
+test('#219 review: unknown leverage, a closed trader, exits sized on the whole position, nothing failed that can still land, the sweep kept', { skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run' }, async () => {
+  const db = require('../src/config/db');
+  const copy = require('../src/gmx/copy');
+  const { EVENT_LOG1, DATA } = auto._internals;
+  const { rows: [acct] } = await db.query('SELECT * FROM accounts WHERE wallet = $1', [U]);
+  // A clean slate from the first test: its signals too old to copy, nothing of its own in flight.
+  await db.query(`UPDATE gmx_copy_signals SET seen_at = now() - interval '2 hours'`);
+  await db.query(`UPDATE gmx_auto_intents SET status = 'failed' WHERE status IN ('queued', 'sending', 'sent')`);
+  const intent = async id => (await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [id])).rows[0];
+  const byKind = async kind => (await db.query('SELECT * FROM gmx_auto_intents WHERE kind = $1 ORDER BY created_at', [kind])).rows;
+  let at = Math.floor(Date.now() / 1000) + 100;
+  const signal = async (kind, o = {}) => (await db.query(
+    `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, name, collateral_token, is_long, size_usd, entry_price, leverage, opened_at, seen_at)
+     VALUES ($1, $2, $3, 'ETH', 'ETH/USD [WETH-USDC]', $4, true, 10000, 2000, $5, $6, now()) RETURNING *`,
+    [L, kind, ETH_MARKET, C.ADDRESSES.weth, o.leverage === undefined ? 10 : o.leverage, o.openedAt || (at += 10)])).rows[0];
+  const ready = () => db.query(`UPDATE gmx_auto_intents SET tried_at = NULL`);
+
+  /* A new grant. Replacing a pending one never ends one turned on meanwhile. */
+  const prep = await auto.prepare(acct, { max_trade_usd: 2000, max_day_usd: 5000, max_leverage: 5, days: 7, max_orders: 100, float_eth: 0.003, top_up_eth: 0.0005 });
+  const { rows: [pending] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [prep.grant.id]);
+  await db.query(`UPDATE gmx_auto_grants SET status = 'active' WHERE id = $1`, [pending.id]);
+  assert.equal(await auto.end(pending, 'replaced by a new approval', db, { onlyPending: true }), null, 'a grant turned on meanwhile isn\'t ended as a pending one');
+  assert.equal((await db.query('SELECT status FROM gmx_auto_grants WHERE id = $1', [pending.id])).rows[0].status, 'active');
+  await db.query(`UPDATE gmx_auto_grants SET status = 'pending' WHERE id = $1`, [pending.id]);
+  const td = prep.typed_data;
+  await auto.signTerms(acct, { grant_id: prep.grant.id, issued_at: td.message.issuedAt, signature: await user.signTypedData(td.domain, td.types, td.message) });
+  sub = { listed: true, expires_at: Math.floor(prep.terms.validUntil / 1000), max_count: 100, count: 0, top_up: 0n, disabled: false };
+  assert.equal((await auto.activate(acct, { grant_id: prep.grant.id })).grant.status, 'active');
+  const { rows: [f] } = await db.query(`SELECT * FROM gmx_copy_follows WHERE account_id = $1 AND status = 'active'`, [acct.id]);
+  assert.equal(f.automatic, true);
+  chainState.allowance = 10n ** 9n;
+  node.estimate = 3000000n;
+
+  /* The trader's leverage couldn't be read: not copied at the user's ceiling, not copied at all. */
+  await signal('open', { leverage: null });
+  assert.equal((await auto.queueRecent([L])).filter(r => r.kind === 'open').length, 0);
+
+  /* The trader closed before the copy was sent: not sent. */
+  const early = await signal('open');
+  const [queuedOpen] = await auto.queueRecent([L]);
+  assert.equal(Number(queuedOpen.signal_id), Number(early.id));
+  await signal('close', { openedAt: Number(early.opened_at) });
+  await auto.tick();
+  assert.match((await intent(queuedOpen.id)).error, /trader closed that position before it was sent/);
+
+  /* A copy, executed, with its stop-loss on GMX. Done and the stop-loss are written together. */
+  const sA = await signal('open');
+  const [openA] = (await auto.queueRecent([L])).filter(r => Number(r.signal_id) === Number(sA.id));
+  assert.equal(Number(openA.signal_id), Number(sA.id));
+  await ready();
+  await auto.tick();
+  assert.equal((await intent(openA.id)).status, 'sent');
+  const KEY_A = '0x' + 'a1'.repeat(32);
+  mine({ key: KEY_A });
+  // The stop-loss can't be written: the copy isn't marked done either, so the next pass does both.
+  const realTx = db.tx;
+  db.tx = fn => realTx(c => fn({ query: (sql, p) => (/INSERT INTO gmx_auto_intents/.test(sql) && /'stop'/.test(sql) ? Promise.reject(new Error('connection lost')) : c.query(sql, p)) }));
+  let out = await auto.tick();
+  db.tx = realTx;
+  assert.ok(out.some(o => /connection lost/.test(o.error || '')), JSON.stringify(out));
+  assert.equal((await intent(openA.id)).status, 'sent', 'not done without its stop-loss');
+  assert.equal((await byKind('stop')).filter(s => s.close_of === openA.id).length, 0);
+  await auto.tick();
+  const doneA = await intent(openA.id);
+  assert.equal(doneA.status, 'done');
+  const [stopA] = (await byKind('stop')).filter(s => s.close_of === openA.id);
+  assert.ok(stopA, 'done and its stop-loss, together');
+  await ready();
+  await auto.tick();
+  const STOP_A = '0x' + 'a2'.repeat(32);
+  mine({ key: STOP_A, executed: false });
+  await auto.tick();
+  assert.equal((await intent(stopA.id)).order_key, STOP_A);
+
+  /* The trader closes: the copy's exit is sized on everything that reduced the position since, but another copy's exits. */
+  // Another automatic copy of the same position (another follow's), its stop-loss executed for $100 of it.
+  const otherOpen = crypto.randomUUID();
+  const OTHER_STOP = '0x' + 'b3'.repeat(32);
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, filled_usd, exec_block) VALUES ($1, $2, $3, $4, true, 'open', 100, 'copy', 'done', 100, 1)`, [otherOpen, acct.id, prep.grant.id, ETH_MARKET]);
+  const otherStop = crypto.randomUUID();
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, close_of, nonce, tx_hash, raw, sent_at)
+                  VALUES ($1, $2, $3, $4, true, 'stop', 100, 'copy', 'sent', $5, 999999, $6, '0x00', now())`, [otherStop, acct.id, prep.grant.id, ETH_MARKET, otherOpen, '0x' + 'ee'.repeat(32)]);
+  const closeSig = await signal('close', { openedAt: Number(sA.opened_at) });
+  const [closeA] = (await auto.queueRecent([L])).filter(r => r.kind === 'close');
+  assert.equal(closeA.close_of, openA.id);
+  assert.ok(Number(closeSig.id) > Number(sA.id));
+  chainState.positions = [position({ sizeUsd: 1000n * e30 })];
+  const exec = Number(doneA.exec_block);
+  // While the other copy's stop-loss is still being placed (no order key yet), a reduction can't be told apart: wait.
+  await ready();
+  out = await auto.tick();
+  assert.match(out.find(o => o.id === closeA.id).error, /another copy's order for this position is still being placed/);
+  await db.query(`UPDATE gmx_auto_intents SET status = 'done', order_key = $2 WHERE id = $1`, [otherStop, OTHER_STOP]);
+  // The indexer, read up to 10 blocks back: the other copy's stop-loss ($100, left out) and the user's own $50 by hand.
+  squid.changes = [
+    { id: 'other', orderKey: OTHER_STOP, sizeDeltaUsd: (100n * e30).toString(), block: exec + 1 },
+    { id: 'hand', orderKey: '0x' + 'c4'.repeat(32), sizeDeltaUsd: (50n * e30).toString(), block: exec + 1 },
+  ];
+  node.head += 20;
+  squid.height = node.head - 10;
+  // And in the 10 blocks it hasn't read, $25 more by hand, from GMX's own PositionDecrease event on the chain.
+  const items = (pairs = []) => [pairs, []];
+  const decrease = (usd, key, o = {}) => ({
+    address: o.address || C.ADDRESSES.eventEmitter, blockNumber: ethers.toQuantity(node.head - 5), transactionHash: ethers.id(key), logIndex: '0x0',
+    topics: [EVENT_LOG1, ethers.id('PositionDecrease'), pad32(U)],
+    data: ethers.AbiCoder.defaultAbiCoder().encode(['address', 'string', DATA], [C.ADDRESSES.eventEmitter, 'PositionDecrease', [
+      items([['account', U], ['market', o.market || ETH_MARKET], ['collateralToken', C.ADDRESSES.usdc]]),
+      items([['sizeDeltaUsd', usd * e30]]), items(), items([['isLong', true]]), items([['orderKey', key], ['positionKey', ethers.ZeroHash]]), items(), items(),
+    ]]),
+  });
+  node.logs.push(decrease(25n, '0x' + 'd5'.repeat(32)));
+  node.logs.push(decrease(40n, '0x' + 'd6'.repeat(32), { address: '0x' + '99'.repeat(20) })); // not GMX's EventEmitter
+  node.logs.push(decrease(40n, '0x' + 'd7'.repeat(32), { market: '0x' + '12'.repeat(20) })); // another market
+  await ready();
+  out = await auto.tick();
+  let req = lastSigned();
+  assert.equal(req.kind, 'close', JSON.stringify(out));
+  assert.equal(req.close.size_usd, '425.000000', '$500 copied less the user\'s $50 and $25: never the other copy\'s $100, never sized on the indexer alone');
+
+  /* Sent and not mined for a long while, its nonce still free: still in flight, sent again, never failed. */
+  const sentBefore = node.sent.length;
+  const raw = (await intent(closeA.id)).raw;
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [closeA.id]);
+  await auto.tick();
+  assert.equal((await intent(closeA.id)).status, 'sent', 'a transaction that can still be mined isn\'t failed for its age');
+  assert.equal(node.sent.length, sentBefore + 1);
+  assert.equal(node.sent.at(-1), raw, 'sent again only as signed');
+  mine({ key: '0x' + 'a3'.repeat(32) });
+  chainState.orders = []; // GMX dropped the stop-loss with the position: its cancel has nothing to do
+  await auto.tick();
+  assert.equal((await intent(closeA.id)).status, 'done');
+  assert.ok((await byKind('cancel')).some(c => c.order_key === STOP_A), 'the copy\'s stop-loss cancelled after, in the same write');
+
+  /* Mined, not executed for a day: in flight while GMX still holds the order; failed only once it doesn't. */
+  const sB = await signal('open');
+  const [openB] = (await auto.queueRecent([L])).filter(r => Number(r.signal_id) === Number(sB.id));
+  await ready();
+  await auto.tick();
+  const KEY_B = '0x' + 'b1'.repeat(32);
+  mine({ key: KEY_B, executed: false });
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '25 hours' WHERE id = $1`, [openB.id]);
+  chainState.orders = [order(KEY_B)];
+  await auto.tick();
+  assert.equal((await intent(openB.id)).status, 'sent', 'GMX still holds it: its keepers can still execute it');
+  assert.ok((await intent(openB.id)).mined_block);
+
+  /* A copy closed by hand before its stop-loss is placed: no stop-loss sized on what the user holds of their own. */
+  const sD = await signal('open');
+  const [openD] = (await auto.queueRecent([L])).filter(r => Number(r.signal_id) === Number(sD.id));
+  await ready();
+  await auto.tick();
+  mine({ key: '0x' + 'd1'.repeat(32) });
+  squid.changes = [{ id: 'handD', orderKey: '0x' + 'd2'.repeat(32), sizeDeltaUsd: (500n * e30).toString(), block: node.head }];
+  const signedD = signer.signed.length;
+  await auto.tick(); // executed: its stop-loss is queued and tried in the same pass
+  const [stopD] = (await byKind('stop')).filter(s => s.close_of === openD.id);
+  assert.equal(stopD.status, 'failed');
+  assert.match(stopD.error, /Not placed: what the copy opened was already closed/);
+  assert.equal(signer.signed.length, signedD, 'nothing signed for it');
+
+  /* An open sent but not mined when the grant ends: not sent again; it holds the key up only for a while. */
+  const sC = await signal('open');
+  const [openC] = (await auto.queueRecent([L])).filter(r => Number(r.signal_id) === Number(sC.id));
+  await ready();
+  await auto.tick();
+  assert.equal((await intent(openC.id)).status, 'sent');
+  await assert.rejects(require('../src/privacy/myData').deleteMine(acct, { confirm: 'DELETE' }), /Stop automatic trading on GMX/);
+  await auto.stop(acct);
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 minutes' WHERE id = $1`, [openC.id]);
+  chainState.eth = 10n ** 15n;
+  node.estimate = 25000n;
+  const n0 = node.sent.length;
+  const signed0 = signer.signed.length;
+  await auto.tick();
+  assert.equal(node.sent.length, n0, 'an ended grant\'s unmined open isn\'t pushed again');
+  assert.equal(signer.signed.length, signed0, 'no sweep while an order is mined and awaiting GMX, or sent not long ago');
+  chainState.orders = [];
+  await auto.tick();
+  assert.match((await intent(openB.id)).error, /no longer holds it/);
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [openC.id]);
+  await auto.tick();
+  req = lastSigned();
+  assert.equal(req.kind, 'sweep', 'a long-unmined open no longer holds the key up: the sweep takes the next nonce');
+  assert.equal((await intent(openC.id)).status, 'sent');
+
+  /* The sweep: sent again as kept while unmined; refused onchain, the key is kept and nothing more is tried. */
+  const { rows: [g1] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [prep.grant.id]);
+  assert.equal(ethers.keccak256(g1.sweep_raw), g1.sweep_tx);
+  await db.query(`UPDATE gmx_auto_grants SET sweep_sent_at = now() - interval '2 minutes' WHERE id = $1`, [g1.id]);
+  const n1 = node.sent.length;
+  await auto.tick();
+  assert.equal(node.sent.length, n1 + 1);
+  assert.equal(node.sent.at(-1), g1.sweep_raw, 'sent again, as signed');
+  node.receipts[g1.sweep_tx] = { status: '0x0', blockNumber: ethers.toQuantity(node.head), logs: [] };
+  const shred0 = signer.shredded.length;
+  await auto.tick();
+  await auto.tick();
+  const { rows: [g2] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [g1.id]);
+  assert.match(g2.sweep_error, /refused onchain/);
+  assert.equal(g2.swept_at, null);
+  assert.equal(g2.shredded_at, null, 'the key still holds the ETH: kept');
+  assert.equal(signer.shredded.length, shred0);
+  assert.equal(signer.signed.filter(r => r.kind === 'sweep').length, 2, 'never signed again by itself (one from the first test, one here)');
+
+  /* A settings change never puts back what another change turned off meanwhile. */
+  await db.query(`UPDATE gmx_copy_follows SET automatic = true WHERE id = $1`, [f.id]);
+  const realQuery = db.query;
+  db.query = async (sql, p) => {
+    if (/^\s*UPDATE gmx_copy_follows SET/.test(sql)) { db.query = realQuery; await realQuery(`UPDATE gmx_copy_follows SET automatic = false WHERE id = $1`, [f.id]); }
+    return realQuery(sql, p);
+  };
+  const upd = await copy.update(acct, f.id, { label: 'renamed' });
+  db.query = realQuery;
+  assert.equal(upd.follow.label, 'renamed');
+  assert.equal(upd.follow.automatic, false, 'turned off meanwhile: stays off');
+
+  /* Deleting the account's data: the follows go, the automatic copies stay as trades; the export has them. */
+  const privacy = require('../src/privacy/myData');
+  const exported = await privacy.exportAll(acct);
+  assert.ok(Array.isArray(exported.gmx_auto_grants) && exported.gmx_auto_grants.length >= 2, JSON.stringify(exported.gmx_auto_grants));
+  assert.ok(Array.isArray(exported.gmx_auto_orders) && exported.gmx_auto_orders.length > 5);
+  const { removed } = await privacy.deleteMine(acct, { confirm: 'DELETE' });
+  assert.equal(removed.gmx_copy_follows, 1);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM gmx_auto_intents WHERE account_id = $1 AND follow_id IS NOT NULL', [acct.id])).rows[0].n, 0);
+  assert.ok((await db.query('SELECT count(*)::int AS n FROM gmx_auto_intents WHERE account_id = $1', [acct.id])).rows[0].n > 5);
 });
 
 test('an order\'s key is read only from GMX\'s own EventEmitter, for this account', () => {

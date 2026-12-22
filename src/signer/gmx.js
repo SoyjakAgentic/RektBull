@@ -185,6 +185,8 @@ async function sign(req, { now = Date.now() } = {}) {
       // A stop-loss: it triggers only on the losing side of GMX's price now, and then fills no worse than STOP_SLIP of
       // its trigger. Protective, so it needs no terms in force, as a close doesn't.
       trigger = big(o.trigger_price, 'trigger_price');
+      // Zero would be read by GMX as no trigger at all (a long's "below the price" holds for it): only a real price.
+      if (trigger <= 0n) no('A stop-loss needs a trigger price above zero.', 'bad_trigger');
       if (isLong ? trigger >= m.min_price : trigger <= m.max_price) no(`A ${isLong ? 'long' : 'short'}'s stop-loss must be ${isLong ? 'below' : 'above'} GMX's price now.`, 'bad_trigger');
       const ok = isLong ? acceptablePrice <= trigger && acceptablePrice >= (trigger * (BPS - STOP_SLIP)) / BPS
         : acceptablePrice >= trigger && acceptablePrice <= (trigger * (BPS + STOP_SLIP)) / BPS;
@@ -237,7 +239,7 @@ async function sign(req, { now = Date.now() } = {}) {
     if (value <= 0n) no('A sweep sends something.', 'bad_request', 400);
     const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [subaccount, 'latest']));
     if (value + g.gasLimit * g.maxFeePerGas > balance) no('A sweep can send only what the key holds, less its gas.', 'over_balance');
-    if (g.gasLimit !== 21000n) no('A sweep is a plain transfer (21,000 gas).', 'bad_request', 400);
+    if (data !== '0x') no('A sweep is a plain transfer.', 'bad_request', 400);
     to = account; // only the account that signed the key's terms
   }
 

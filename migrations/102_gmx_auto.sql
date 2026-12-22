@@ -26,6 +26,10 @@ CREATE TABLE gmx_auto_grants (
   ended_at         TIMESTAMPTZ,
   swept_at         TIMESTAMPTZ,                                            -- the key's leftover ETH sent back to the wallet
   sweep_tx         TEXT,
+  sweep_raw        TEXT,                                                   -- as signed, kept before it's sent, sent again only as is
+  sweep_nonce      BIGINT,
+  sweep_sent_at    TIMESTAMPTZ,
+  sweep_error      TEXT,                                                   -- refused onchain: the key is kept for the owner
   shredded_at      TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX gmx_auto_grants_one_live ON gmx_auto_grants (account_id) WHERE status IN ('pending', 'active');
@@ -53,6 +57,7 @@ CREATE TABLE gmx_auto_intents (
   tx_hash          TEXT,
   raw              TEXT,                                                   -- the signed transaction, sent again only as is
   order_key        TEXT,
+  mined_block      BIGINT,                                                 -- the block its transaction was mined in
   filled_usd       NUMERIC,                                                -- what GMX executed (all of it, or none)
   exec_block       BIGINT,                                                 -- the Arbitrum block GMX executed (or placed) it in
   error            TEXT,

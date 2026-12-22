@@ -46,8 +46,8 @@ const MAX_DAYS = 30;
 const STALE_MS = 2 * 60 * 1000; // an open not sent within this of its signal isn't sent: the price has moved since
 const CLOSE_WAIT_MS = 30 * 60 * 1000; // a close keeps trying this long
 const REBROADCAST_MS = 60 * 1000;
-const NEVER_MINED_MS = 15 * 60 * 1000;
-const EXECUTION_WAIT_MS = DAY; // GMX's keepers normally execute in seconds; past this it's left to the user
+const NEVER_MINED_MS = 15 * 60 * 1000; // unmined this long (its nonce still free): no longer holds up retiring an ended key
+const EXECUTION_WAIT_MS = DAY; // GMX's keepers normally execute in seconds; past this, GMX is asked whether it still holds the order
 const PENDING_MS = DAY; // a grant prepared and never approved ends after a day
 const INDEXER_LAG_BLOCKS = 40; // about 10 seconds of Arbitrum blocks
 const LOCK_ID = 727071; // one trade service sends at a time (each lock's number is its own: test/advisoryLocks.test.js)
@@ -59,7 +59,8 @@ const DUST_WEI = 10n ** 12n;
 // GMX's EventEmitter logs an order's life as EventLog2: [signature, its name's hash, the order's key, the account].
 const DATA = '(((string,address)[],(string,address[])[]),((string,uint256)[],(string,uint256[])[]),((string,int256)[],(string,int256[])[]),((string,bool)[],(string,bool[])[]),((string,bytes32)[],(string,bytes32[])[]),((string,bytes)[],(string,bytes[])[]),((string,string)[],(string,string[])[]))';
 const EVENT_LOG2 = ethers.id(`EventLog2(address,string,string,bytes32,bytes32,${DATA})`);
-const EV = { created: ethers.id('OrderCreated'), executed: ethers.id('OrderExecuted'), cancelled: ethers.id('OrderCancelled') };
+const EVENT_LOG1 = ethers.id(`EventLog1(address,string,string,bytes32,${DATA})`);
+const EV = { created: ethers.id('OrderCreated'), executed: ethers.id('OrderExecuted'), cancelled: ethers.id('OrderCancelled'), decrease: ethers.id('PositionDecrease') };
 const coder = ethers.AbiCoder.defaultAbiCoder();
 const pad32 = a => ethers.zeroPadValue(a, 32).toLowerCase();
 
@@ -172,7 +173,8 @@ async function prepare(account, body = {}, { place = null } = {}) {
   const wallet = account.wallet.toLowerCase();
   const prior = await liveGrant(account.id);
   if (prior?.status === 'active') no('Automatic GMX trading is already on. Stop it first to change it.', 409, 'already_active');
-  if (prior) await end(prior, 'replaced by a new approval');
+  // Only a grant still pending is replaced: one that was turned on meanwhile stays on.
+  if (prior && !(await end(prior, 'replaced by a new approval', db, { onlyPending: true }))) no('Automatic GMX trading is already on. Stop it first to change it.', 409, 'already_active');
   const keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
   const id = crypto.randomUUID();
   const validUntil = new Date(Date.now() + l.days * DAY);
@@ -223,7 +225,9 @@ async function activate(account, body = {}) {
   if (why) no(`Not on yet: ${why}. Once your wallet's approval is in, try again.`, 409, 'not_approved_yet');
   if (st.expires_at * 1000 > new Date(g.valid_until).getTime() + 3600000) no('GMX lets the key trade past your end date: approve it again from this page.', 409, 'expiry_past_terms');
   const { rows: [r] } = await db.query(`UPDATE gmx_auto_grants SET status = 'active', activated_at = now() WHERE id = $1 AND status = 'pending' RETURNING *`, [g.id]);
-  return { grant: present(r || g), gmx: { expires_at: st.expires_at, max_orders: st.max_count, orders_used: st.count, top_up_eth: eth(st.top_up) } };
+  const now = r || (await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [g.id])).rows[0];
+  if (now.status !== 'active') no('This approval was replaced or ended meanwhile: start again from this page.', 409, 'not_found');
+  return { grant: present(now), gmx: { expires_at: st.expires_at, max_orders: st.max_count, orders_used: st.count, top_up_eth: eth(st.top_up) } };
 }
 
 /**
@@ -231,9 +235,9 @@ async function activate(account, body = {}) {
  * shredded (cleanup()). Copies already open stay open in the user's wallet, with their stop-losses on GMX, which GMX's
  * keepers execute without the key.
  */
-async function end(g, reason, q = db) {
+async function end(g, reason, q = db, { onlyPending = false } = {}) {
   const { rows: [r] } = await q.query(
-    `UPDATE gmx_auto_grants SET status = 'ended', end_reason = $2, ended_at = now() WHERE id = $1 AND status <> 'ended' RETURNING *`, [g.id, reason]);
+    `UPDATE gmx_auto_grants SET status = 'ended', end_reason = $2, ended_at = now() WHERE id = $1 AND ${onlyPending ? `status = 'pending'` : `status <> 'ended'`} RETURNING *`, [g.id, reason]);
   if (r) {
     await q.query(`UPDATE gmx_auto_intents SET status = 'failed', error = $2, finished_at = now() WHERE grant_id = $1 AND status = 'queued'`,
       [g.id, `Not sent: automatic GMX trading ended (${reason}). Close copies on the GMX page when you choose.`]);
@@ -277,7 +281,9 @@ async function queueSignals(signals) {
         if (pausedOpens || !s.symbol) continue;
         if (Number(s.opened_at) < Math.floor(new Date(f.created_at).getTime() / 1000)) continue; // from before the follow
         if (require('../compliance/regions').placeBlocked(f.country, ['gmx', 'gmx_auto'])) continue;
-        const lev = Math.min(Number(s.leverage) || Number(f.max_leverage), Number(f.max_leverage), Number(f.grant_leverage), env.gmxAutoMaxLeverage);
+        // At the trader's leverage, capped: never copied when it couldn't be read, rather than at the user's ceiling.
+        if (!(Number(s.leverage) > 0)) continue;
+        const lev = Math.min(Number(s.leverage), Number(f.max_leverage), Number(f.grant_leverage), env.gmxAutoMaxLeverage);
         const collateral = Number(f.collateral_usdc);
         const size = Math.min(collateral * Math.max(1, lev), Number(f.grant_trade));
         const { rows } = await db.query(
@@ -333,41 +339,69 @@ async function later(row, why) {
   return { id: row.id, status: 'queued', error: why };
 }
 
-/** The gas fields for the key's next transaction: its next nonce, a capped fee, and a limit from GMX's own estimate. */
+/** The gas fields for the key's next transaction: its next nonce, a capped fee, and a limit from the chain's own estimate. */
 async function gasFor(sub, call) {
   const [nonce, price] = await Promise.all([
     rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [sub, 'pending']),
     rpc.evmRpc(C.CHAIN, 'eth_gasPrice', []),
   ]);
-  let limit = 21000n;
-  if (call) {
-    const est = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_estimateGas', [{ from: sub, to: S.SUBACCOUNT_ROUTER, data: call.data, value: ethers.toQuantity(call.value) }]));
-    limit = (est * GAS_HEADROOM) / 10n;
-  }
+  const est = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_estimateGas', [{ from: sub, to: call.to, data: call.data, value: ethers.toQuantity(call.value) }]));
+  const limit = (est * GAS_HEADROOM) / 10n;
   const maxFee = BigInt(price) * 2n < env.gmxAutoMaxGasPriceWei ? BigInt(price) * 2n : env.gmxAutoMaxGasPriceWei;
   if (limit > BigInt(env.gmxAutoMaxGasLimit)) throw new AutoRefused(`GMX would need ${limit} gas, over this server's ${env.gmxAutoMaxGasLimit}.`);
   return { nonce: Number(BigInt(nonce)), max_fee_per_gas: maxFee.toString(), max_priority_fee_per_gas: '0', gas_limit: Number(limit) };
 }
 
 /**
- * What reduced this position since `fromBlock`, by anything (the user, a stop-loss, a liquidation), in dollars, from
- * GMX's indexer: each executed decrease's actual size (positionChanges, not the order's asked size, which a close-all
- * gives as the largest number). A wait while the indexer is behind the chain, so a close is never sized on old data.
+ * What reduced this position since `fromBlock`, by anything but the account's other automatic copies (the user, this
+ * copy's stop-loss, a liquidation), in dollars: each executed decrease's actual size (not the order's asked size, which
+ * a close-all gives as the largest number). From GMX's indexer up to the block it has read, and from the chain's own
+ * PositionDecrease events after it, so the sum covers the position as read now. `exclude`: order keys of the account's
+ * other copies' closes and stop-losses, whose reductions are theirs. A wait while the indexer is far behind the chain.
  */
-async function reducedSince(wallet, market, isLong, fromBlock) {
+async function reducedSince(wallet, market, isLong, fromBlock, { exclude = [] } = {}) {
   const q = `query($a: String!, $m: String!, $c: String!, $l: Boolean!, $b: Int!) {
     squidStatus { height }
-    positionChanges(limit: 1000, orderBy: block_ASC, where: { account_eq: $a, market_eq: $m, collateralToken_eq: $c, isLong_eq: $l, type_eq: decrease, block_gte: $b }) { id sizeDeltaUsd block }
+    positionChanges(limit: 1000, orderBy: block_ASC, where: { account_eq: $a, market_eq: $m, collateralToken_eq: $c, isLong_eq: $l, type_eq: decrease, block_gte: $b }) { id orderKey sizeDeltaUsd block }
   }`;
-  const [r, head] = await Promise.all([
+  const [r, headHex] = await Promise.all([
     gmx.squid(q, { a: ethers.getAddress(wallet), m: ethers.getAddress(market), c: ethers.getAddress(C.ADDRESSES.usdc), l: isLong, b: Number(fromBlock) }),
     rpc.evmRpc(C.CHAIN, 'eth_blockNumber', []),
   ]);
-  if (!(Number(r?.squidStatus?.height) >= Number(BigInt(head)) - INDEXER_LAG_BLOCKS)) return { wait: 'GMX\'s indexer hasn\'t caught up with the chain yet' };
+  const head = Number(BigInt(headHex));
+  const height = Number(r?.squidStatus?.height);
+  if (!(height >= head - INDEXER_LAG_BLOCKS)) return { wait: 'GMX\'s indexer hasn\'t caught up with the chain yet' };
   const list = r.positionChanges || [];
   if (list.length >= 1000) return { wait: 'more decreases of this position than RektBull reads at once' };
+  const changes = list.filter(t => Number(t.block) <= height).map(t => ({ id: `squid:${t.id}`, key: lower(t.orderKey), usd: usd30(BigInt(t.sizeDeltaUsd || 0)) }));
+  // The blocks the indexer hasn't read yet, from GMX's EventEmitter itself.
+  const from = Math.max(height + 1, Number(fromBlock));
+  if (from <= head) {
+    const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [{ address: C.ADDRESSES.eventEmitter, fromBlock: ethers.toQuantity(from), toBlock: ethers.toQuantity(head), topics: [EVENT_LOG1, EV.decrease, pad32(wallet)] }]);
+    for (const l of logs || []) {
+      if (l.removed || lower(l.address) !== C.ADDRESSES.eventEmitter) continue;
+      const d = positionDecrease(l);
+      if (!d) return { wait: 'a decrease of this position couldn\'t be read from the chain' };
+      if (d.market !== lower(market) || d.collateral !== C.ADDRESSES.usdc || d.isLong !== isLong) continue;
+      changes.push({ id: `log:${l.transactionHash}:${Number(BigInt(l.logIndex ?? 0))}`, key: d.orderKey, usd: d.usd });
+    }
+  }
+  const skip = new Set(exclude.map(lower));
   const seen = new Set();
-  return { usd: list.filter(t => !seen.has(t.id) && seen.add(t.id)).reduce((a, t) => a + usd30(BigInt(t.sizeDeltaUsd || 0)), 0) };
+  return { usd: changes.filter(c => !seen.has(c.id) && seen.add(c.id) && !skip.has(c.key)).reduce((a, c) => a + c.usd, 0) };
+}
+
+/** A PositionDecrease EventLog1's fields (GMX's PositionEventUtils), or null if it can't be read. */
+function positionDecrease(log) {
+  try {
+    const [, , d] = coder.decode(['address', 'string', DATA], log.data);
+    const get = (items, k) => (items.find(i => i[0] === k) || [])[1];
+    const usd = get(d[1][0], 'sizeDeltaUsd');
+    const isLong = get(d[3][0], 'isLong');
+    const orderKey = get(d[4][0], 'orderKey');
+    if (usd === undefined || isLong === undefined || !orderKey) return null;
+    return { market: lower(get(d[0][0], 'market')), collateral: lower(get(d[0][0], 'collateralToken')), isLong, orderKey: lower(orderKey), usd: usd30(BigInt(usd)) };
+  } catch { return null; }
 }
 
 /** The order request for a row, as the signing service takes it (and the calldata it will build, to estimate its gas). */
@@ -405,6 +439,27 @@ async function request(row, g) {
 }
 const units30 = d => { const [w, f = ''] = String(d).split('.'); return BigInt(w + f.slice(0, 30).padEnd(30, '0')); };
 
+/**
+ * What's left of the copy a close or stop-loss is for: what it opened less whatever else reduced that position since
+ * (reducedSince), capped by the position. { size } | { none: why } | { wait: why }. The account's other copies' exits
+ * of the position are theirs, not this copy's: left out by their order keys (one still being placed has none yet, so
+ * it waits for that).
+ */
+async function leftOfCopy(row, g) {
+  const { rows: [open] } = await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [row.close_of]);
+  const pos = (await chain.positions(g.wallet)).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
+  if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open };
+  const { rows: others } = await db.query(
+    `SELECT order_key, status FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind IN ('close', 'stop') AND close_of <> $4
+       AND (order_key IS NOT NULL OR status = 'sent')`, [row.account_id, row.market, row.is_long, open.id]);
+  if (others.some(o => !o.order_key)) return { wait: 'another copy\'s order for this position is still being placed' };
+  const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key) });
+  if (red.wait) return { wait: red.wait };
+  const left = Number(open.filled_usd) - red.usd;
+  if (!(left > 0.01)) return { none: 'what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own', open };
+  return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open };
+}
+
 /** Sends one queued row: checks what only the trade service decides, then asks the signing service and broadcasts. */
 async function execute(row) {
   const { rows: [g] } = await db.query('SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g JOIN accounts a ON a.id = g.account_id WHERE g.id = $1', [row.grant_id]);
@@ -428,6 +483,11 @@ async function execute(row) {
     if (row.kind === 'open') {
       const { rows: [sig] } = await db.query('SELECT * FROM gmx_copy_signals WHERE id = $1', [row.signal_id]);
       if (!sig || Date.now() - new Date(sig.seen_at).getTime() > STALE_MS) return fail(row, 'Not sent: the trader\'s open was seen too long ago, and the price has moved since.');
+      // The trader already closed that position: nothing to copy any more.
+      const { rows: [gone] } = await db.query(
+        `SELECT 1 FROM gmx_copy_signals WHERE leader = $1 AND kind = 'close' AND market = $2 AND is_long = $3 AND collateral_token = $4 AND id > $5 LIMIT 1`,
+        [sig.leader, sig.market, sig.is_long, sig.collateral_token, sig.id]);
+      if (gone) return fail(row, 'Not sent: the trader closed that position before it was sent.');
       built = await request(row, g);
       const { rows: [still] } = await db.query(`SELECT 1 FROM gmx_copy_follows WHERE id = $1 AND status = 'active' AND automatic`, [row.follow_id]);
       if (!still) return fail(row, 'Not sent: you stopped copying this trader automatically.');
@@ -441,17 +501,18 @@ async function execute(row) {
       const need = BigInt(built.req.open.collateral_usdc);
       if (w.usdc < need) return fail(row, `Not sent: your wallet has ${Number(w.usdc) / 1e6} USDC, under the copy's ${Number(need) / 1e6}.`);
       if (w.allowance < need) return fail(row, `Not sent: your wallet approved ${Number(w.allowance) / 1e6} USDC to GMX's Router, under the copy's ${Number(need) / 1e6}. Approve more on the GMX page.`);
-    } else if (row.kind === 'close') {
-      const { rows: [open] } = await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [row.close_of]);
-      const pos = (await chain.positions(g.wallet)).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
-      if (!pos || pos.size_usd <= 0n) { await cancelStopOf(open); return fail(row, 'Nothing to close: the position is already closed.'); }
-      const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block));
-      if (red.wait) return later(row, `Waiting: ${red.wait}.`);
-      const left = Number(open.filled_usd) - red.usd;
-      if (!(left > 0.01)) { await cancelStopOf(open); return fail(row, 'Nothing to close: what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own.'); }
-      const size = Math.min(usd30(pos.size_usd), left);
-      await db.query('UPDATE gmx_auto_intents SET size_usd = $2 WHERE id = $1', [row.id, Math.floor(size * 1e6) / 1e6]);
-      built = await request({ ...row, size_usd: Math.floor(size * 1e6) / 1e6 }, g);
+    } else if (row.kind === 'close' || row.kind === 'stop') {
+      // A close, and a stop-loss too (placed after its copy executes), only of what's left of the copy: never sized on
+      // a position the user holds of their own after closing the copy by hand.
+      const c = await leftOfCopy(row, g);
+      if (c.wait) return later(row, `Waiting: ${c.wait}.`);
+      if (c.none) {
+        if (row.kind === 'stop') return fail(row, `Not placed: ${c.none}.`);
+        await cancelStopOf(c.open);
+        return fail(row, `Nothing to close: ${c.none}.`);
+      }
+      await db.query('UPDATE gmx_auto_intents SET size_usd = $2 WHERE id = $1', [row.id, c.size]);
+      built = await request({ ...row, size_usd: c.size }, g);
     } else if (row.kind === 'cancel') {
       // GMX cancels a stop-loss itself once the position is closed, and an executed one is gone too: nothing to do then.
       const live = (await chain.orders(g.wallet)).some(o => lower(o.key) === lower(row.order_key));
@@ -470,8 +531,8 @@ async function execute(row) {
 
   let gas;
   try {
-    const call = built.params ? { data: signerPolicy().orderCall(g.wallet, signerPolicy().orderParams({ account: g.wallet, receiverFee: env.gmxAutoUiFeeReceiver, market: row.market, isLong: row.is_long, ...built.params }), built.params.fee), value: built.params.fee }
-      : { data: S.ROUTER.encodeFunctionData('cancelOrder', [row.order_key]), value: 0n };
+    const call = built.params ? { to: S.SUBACCOUNT_ROUTER, data: signerPolicy().orderCall(g.wallet, signerPolicy().orderParams({ account: g.wallet, receiverFee: env.gmxAutoUiFeeReceiver, market: row.market, isLong: row.is_long, ...built.params }), built.params.fee), value: built.params.fee }
+      : { to: S.SUBACCOUNT_ROUTER, data: S.ROUTER.encodeFunctionData('cancelOrder', [row.order_key]), value: 0n };
     gas = await gasFor(g.subaccount, call);
   } catch (err) {
     // GMX's own simulation refused it (or the chain couldn't be read): nothing signed.
@@ -528,12 +589,16 @@ async function readBack(row) {
       if (age > REBROADCAST_MS) return fail(row, 'Not sent: another transaction of the key took its place.');
       return { id: row.id, status: 'sent' };
     }
-    if (age > NEVER_MINED_MS) return fail(row, 'Not sent: the transaction wasn\'t mined.');
-    if (age > REBROADCAST_MS) await broadcast(row.raw);
+    // Not mined, and its nonce still free: it can still be mined, so it stays in flight, however old (it ends when it's
+    // mined or the key's nonce is taken by another). Sent again as signed, except an open once the grant has ended or
+    // its signal is stale: that one is left to land or be replaced, never pushed.
+    const pushOpen = row.kind !== 'open' || (g.status === 'active' && Date.now() - new Date(row.created_at).getTime() <= STALE_MS);
+    if (age > REBROADCAST_MS && pushOpen) await broadcast(row.raw);
     return { id: row.id, status: 'sent' };
   }
   if (Number(receipt.status) !== 1) return fail(row, 'Not sent: the transaction was refused onchain.');
   const block = Number(BigInt(receipt.blockNumber));
+  if (row.mined_block === null || row.mined_block === undefined) await db.query('UPDATE gmx_auto_intents SET mined_block = $2 WHERE id = $1 AND mined_block IS NULL', [row.id, block]);
   if (row.kind === 'cancel') {
     await db.query(`UPDATE gmx_auto_intents SET status = 'done', exec_block = $2, finished_at = now() WHERE id = $1`, [row.id, block]);
     return { id: row.id, status: 'done' };
@@ -550,33 +615,39 @@ async function readBack(row) {
   const cancelled = (logs || []).find(l => l.topics[1] === EV.cancelled);
   if (done) {
     const execBlock = Number(BigInt(done.blockNumber));
-    const { rows: [r] } = await db.query(
-      `UPDATE gmx_auto_intents SET status = 'done', filled_usd = size_usd, exec_block = $2, finished_at = now() WHERE id = $1 AND status = 'sent' RETURNING *`, [row.id, execBlock]);
-    if (r) await afterDone(r);
+    // Done and what follows from it (the copy's stop-loss, or the cancel of it) in one transaction: never one without the other.
+    await db.tx(async c => {
+      const { rows: [r] } = await c.query(
+        `UPDATE gmx_auto_intents SET status = 'done', filled_usd = size_usd, exec_block = $2, finished_at = now() WHERE id = $1 AND status = 'sent' RETURNING *`, [row.id, execBlock]);
+      if (r) await afterDone(r, c);
+    });
     return { id: row.id, status: 'done' };
   }
   if (cancelled) return fail(row, `GMX cancelled it${reasonOf(cancelled) ? ` (${reasonOf(cancelled)})` : ''}: nothing changed.`, 'cancelled');
-  if (age > EXECUTION_WAIT_MS) return fail(row, 'GMX hasn\'t executed it: see it on the GMX page.');
+  // Not executed for a long while: still in flight as long as GMX holds the order (its keepers can still execute it).
+  if (age > EXECUTION_WAIT_MS && !(await chain.orders(g.wallet)).some(o => lower(o.key) === key)) {
+    return fail(row, 'GMX neither executed nor cancelled it, and no longer holds it: see it on the GMX page.');
+  }
   return { id: row.id, status: 'sent' };
 }
 
 /** After an open executes, its stop-loss is queued; after a close, the copy's stop-loss is cancelled. */
-async function afterDone(r) {
+async function afterDone(r, q = db) {
   if (r.kind === 'open' && Number(r.stop_loss_pct) > 0) {
-    await db.query(
+    await q.query(
       `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of)
        VALUES ($1, $2, $3, $4, $5, 'stop', $6, $7, 'copy', $8, $9) ON CONFLICT DO NOTHING`,
       [crypto.randomUUID(), r.account_id, r.grant_id, r.market, r.is_long, r.filled_usd, r.stop_loss_pct, r.follow_id, r.id]);
   }
   if (r.kind === 'close') {
-    const { rows: [open] } = await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [r.close_of]);
-    if (open) await cancelStopOf(open);
+    const { rows: [open] } = await q.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [r.close_of]);
+    if (open) await cancelStopOf(open, q);
   }
 }
-async function cancelStopOf(open) {
-  const { rows: stops } = await db.query(`SELECT * FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'stop' AND status = 'done' AND order_key IS NOT NULL`, [open.id]);
+async function cancelStopOf(open, q = db) {
+  const { rows: stops } = await q.query(`SELECT * FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'stop' AND status = 'done' AND order_key IS NOT NULL`, [open.id]);
   for (const s of stops) {
-    await db.query(
+    await q.query(
       `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, order_key)
        VALUES ($1, $2, $3, $4, $5, 'cancel', $6, 'copy', $7, $8, $9) ON CONFLICT DO NOTHING`,
       [crypto.randomUUID(), s.account_id, s.grant_id, s.market, s.is_long, s.size_usd, s.follow_id, s.id, s.order_key]);
@@ -593,25 +664,48 @@ async function cancelStopOf(open) {
 async function cleanup() {
   await db.query(`UPDATE gmx_auto_grants SET status = 'ended', end_reason = 'expired', ended_at = now() WHERE status = 'active' AND valid_until < now()`);
   await db.query(`UPDATE gmx_auto_grants SET status = 'ended', end_reason = 'never approved', ended_at = now() WHERE status = 'pending' AND created_at < now() - ($1 || ' milliseconds')::interval`, [String(PENDING_MS)]);
+  // In flight: being signed, mined and awaiting GMX's keepers, or sent not long ago. One sent long ago and never mined
+  // doesn't hold the key up: the sweep, at the key's next nonce, either lands after it or takes its place.
   const { rows } = await db.query(
-    `SELECT g.* FROM gmx_auto_grants g WHERE g.status = 'ended' AND g.shredded_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM gmx_auto_intents i WHERE i.grant_id = g.id AND i.status IN ('sending', 'sent'))
-     ORDER BY g.ended_at LIMIT 10`);
+    `SELECT g.* FROM gmx_auto_grants g WHERE g.status = 'ended' AND g.shredded_at IS NULL AND g.sweep_error IS NULL
+       AND NOT EXISTS (SELECT 1 FROM gmx_auto_intents i WHERE i.grant_id = g.id
+                         AND (i.status = 'sending' OR (i.status = 'sent' AND (i.mined_block IS NOT NULL OR i.sent_at > now() - ($1 || ' milliseconds')::interval))))
+     ORDER BY g.ended_at LIMIT 10`, [String(NEVER_MINED_MS)]);
   for (const g of rows) {
     try {
       if (!g.subaccount) { await shred(g); continue; }
       if (g.sweep_tx && !g.swept_at) {
         const rc = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [g.sweep_tx]);
-        if (!rc) continue; // the next pass reads it again
+        if (rc && Number(rc.status) !== 1) {
+          // Refused onchain: the key is kept (it still holds the ETH) and the owner told; never tried again by itself.
+          await db.query('UPDATE gmx_auto_grants SET sweep_error = $2 WHERE id = $1', [g.id, `The sweep ${g.sweep_tx} was refused onchain.`]);
+          logger.error('gmx auto: an ended key\'s sweep was refused onchain; the key is kept for the owner to look at', { grant: g.id, tx: g.sweep_tx });
+          continue;
+        }
+        if (!rc) {
+          const used = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, 'latest'])));
+          const age = Date.now() - new Date(g.sweep_sent_at).getTime();
+          // Its nonce taken by another of the key's transactions, or long unmined: a new sweep, at the key's next nonce
+          // (only ever to the same wallet, so whichever lands, the other can only fail).
+          if (used > Number(g.sweep_nonce) || age > NEVER_MINED_MS) {
+            await db.query('UPDATE gmx_auto_grants SET sweep_tx = NULL, sweep_raw = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
+          } else if (age > REBROADCAST_MS) {
+            await broadcast(g.sweep_raw); // the next pass reads it again
+          }
+          continue;
+        }
         await db.query('UPDATE gmx_auto_grants SET swept_at = now() WHERE id = $1', [g.id]);
+        g.swept_at = new Date();
       }
       if (!g.swept_at && !g.sweep_tx && g.terms_issued_at) {
         const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [g.subaccount, 'latest']));
-        const gas = await gasFor(g.subaccount, null);
-        const cost = 21000n * BigInt(gas.max_fee_per_gas);
+        // Arbitrum's gas for a transfer is more than 21,000 (it carries the L1 data cost): GMX's chain is asked.
+        const gas = await gasFor(g.subaccount, { to: g.wallet, data: '0x', value: 1n });
+        const cost = BigInt(gas.gas_limit) * BigInt(gas.max_fee_per_gas);
         if (balance > cost + DUST_WEI) {
           const signed = await signer().gmxSign({ kind: 'sweep', account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: 'sweep', gas, sweep: { value: (balance - cost).toString() } });
-          await db.query('UPDATE gmx_auto_grants SET sweep_tx = $2 WHERE id = $1', [g.id, signed.tx_hash]);
+          // Kept before it's sent, so it's sent again (as signed) until it's mined.
+          await db.query('UPDATE gmx_auto_grants SET sweep_tx = $2, sweep_raw = $3, sweep_nonce = $4, sweep_sent_at = now() WHERE id = $1', [g.id, signed.tx_hash, signed.raw, gas.nonce]);
           await broadcast(signed.raw);
           continue; // shredded once it's mined
         }
@@ -674,5 +768,5 @@ async function overview(account, { place } = {}) {
 
 module.exports = {
   status, whyOff, prepare, signTerms, activate, stop, overview, queueSignals, queueRecent, tick, execute, readBack, cleanup, end,
-  approval, AutoRefused, _internals: { createdKey, reasonOf, reducedSince, EVENT_LOG2, EV, pad32 },
+  approval, AutoRefused, _internals: { createdKey, reasonOf, reducedSince, positionDecrease, EVENT_LOG1, EVENT_LOG2, EV, pad32, DATA },
 };

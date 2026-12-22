@@ -48,7 +48,9 @@ const TABLES = {
   yield_auto_actions: 'SELECT a.kind, a.from_venue, a.to_venue, a.asset, a.amount_raw, a.reason, a.status, a.tx_hash, a.created_at FROM yield_auto_actions a JOIN yield_permissions p ON p.id = a.permission_id WHERE p.account_id = $1 ORDER BY a.created_at',
   aster_auto_grants: 'SELECT wallet, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, status, created_at, ended_at FROM aster_auto_grants WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_follows: 'SELECT leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by, status, created_at, stopped_at FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY created_at',
-  gmx_copy_follows: 'SELECT leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct, status, created_at, stopped_at FROM gmx_copy_follows WHERE account_id = $1 ORDER BY created_at',
+  gmx_copy_follows: 'SELECT leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct, automatic, status, created_at, stopped_at FROM gmx_copy_follows WHERE account_id = $1 ORDER BY created_at',
+  gmx_auto_grants: 'SELECT wallet, subaccount, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, thin_markets, max_count, float_wei, top_up_wei, country, seen_at, terms, status, end_reason, created_at, activated_at, ended_at, swept_at, sweep_tx FROM gmx_auto_grants WHERE account_id = $1 ORDER BY created_at',
+  gmx_auto_orders: 'SELECT kind, market, is_long, size_usd, collateral_usdc, leverage, stop_loss_pct, status, tx_hash, order_key, filled_usd, error, created_at, sent_at, finished_at FROM gmx_auto_intents WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_orders: 'SELECT side, market, asset_id, outcome, amount_usd, shares, price_limit, status, filled_usd, filled_shares, error, created_at FROM polymarket_copy_orders WHERE account_id = $1 ORDER BY created_at',
   claims: 'SELECT wallet, chain, items, fee_bps, fee_wallet, status, tx_hashes, received, fee_paid, created_at, confirmed_at FROM claims WHERE account_id = $1 ORDER BY created_at',
 };
@@ -74,6 +76,7 @@ async function deleteMine(account, { confirm } = {}) {
     [`SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Hyperliquid (on the Perps page)'],
     [`SELECT count(*)::int AS n FROM aster_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Aster (on the Aster page)'],
     [`SELECT count(*)::int AS n FROM polymarket_sessions WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on Polymarket (on the Predictions page)'],
+    [`SELECT count(*)::int AS n FROM gmx_auto_grants WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on GMX (on the GMX page)'],
   ]) {
     const { rows: [on] } = await db.query(sql, [account.id]);
     if (on.n) throw new DataRefused(`Stop automatic trading ${where} first, so no permission is left running.`, 409);
@@ -97,7 +100,8 @@ async function deleteMine(account, { confirm } = {}) {
     // Polymarket traders followed: stopped and their names removed; the copies made (trades) stay, like other trades.
     await run('polymarket_copy_follows', `UPDATE polymarket_copy_follows SET status = 'stopped', label = NULL, automatic = false, alerts = false, thin_books = false, thin_books_by = NULL,
       stop_reason = 'Your data was deleted.', stopped_at = COALESCE(stopped_at, now()) WHERE account_id = $1 AND (status = 'active' OR label IS NOT NULL OR thin_books_by IS NOT NULL)`);
-    // GMX traders followed: deleted (nothing refers to them; one-tap copies were the user's own GMX orders).
+    // GMX traders followed: deleted. The automatic copies made (trades, kept like other trades) lose only their link to the follow.
+    await c.query('UPDATE gmx_auto_intents SET follow_id = NULL WHERE account_id = $1 AND follow_id IS NOT NULL', [account.id]);
     await run('gmx_copy_follows', 'DELETE FROM gmx_copy_follows WHERE account_id = $1');
     await run('ai_agents', 'DELETE FROM agent_settings WHERE account_id = $1');
     const { rows: links } = await c.query('DELETE FROM extension_tokens WHERE account_id = $1 RETURNING jti', [account.id]);

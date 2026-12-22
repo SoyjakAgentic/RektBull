@@ -234,9 +234,9 @@ by the signing service, which builds every transaction itself from what the trad
   within `GMX_AUTO_PRICE_BAND_BPS` of GMX's price, inside the terms in force, and only while GMX lists the key;
 - a **close**: the same with a `MarketDecrease` of at most the account's position, needing no terms in force (stopping is
   never blocked);
-- a **stop-loss**: a `StopLossDecrease` of at most the position, triggering only on its losing side of GMX's price and
-  filling at most 3% past its trigger, with `autoCancel` (GMX cancels it once the position closes, so it can never close
-  a later one), needing no terms in force either;
+- a **stop-loss**: a `StopLossDecrease` of at most the position, with a trigger above zero, only on its losing side of
+  GMX's price, filling at most 3% past its trigger, with `autoCancel` (GMX cancels it once the position closes, so it
+  can never close a later one), needing no terms in force either;
 - a **cancel** of one of the account's open automatic orders (never the user's own);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
@@ -269,28 +269,42 @@ loses none):
 
 - an **open** of a new position, only within 2 minutes of its signal, only in markets RektBull lists, not while paused
   or in a blocked region (where the grant was last seen): the follow's collateral in USDC at the trader's leverage,
-  capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount. Not sent once the
-  price has moved more than the follow's `max_drift_pct` against the user since the trader's entry, or without the USDC
-  in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
+  capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount (never copied when
+  the trader's leverage couldn't be read, rather than at the user's cap). Not sent once the trader has closed that
+  position, once the price has moved more than the follow's `max_drift_pct` against the user since the trader's entry,
+  or without the USDC in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
   the key before it's signed (with 30% headroom, at most `GMX_AUTO_MAX_GAS_LIMIT`), so what GMX would refuse is never
   signed.
-- once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then;
+- once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then, sized as a close is
+  (below): of what's left of the copy, so never of a position the user opened of their own after closing it by hand;
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less
-  whatever reduced that USDC position since the copy executed (the user's own closes, a stop-loss, a liquidation: each
-  executed decrease's actual size, read from GMX's indexer, `positionChanges`; while the indexer is more than 40 blocks
-  behind the chain, it waits), and never more than the position; then the copy's stop-loss is **cancelled** if GMX
-  still holds it. A close keeps trying for 30 minutes, then says to close it on the GMX page.
+  whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a
+  liquidation: each executed decrease's actual size, from GMX's indexer, `positionChanges`, up to the block it has
+  read, and from the EventEmitter's own `PositionDecrease` events after it, so the sum covers the position as read now;
+  while the indexer is more than 40 blocks behind the chain, it waits), but not the account's other automatic copies'
+  closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
+  than the position; then the copy's stop-loss is **cancelled** if GMX still holds it. A close keeps trying for 30
+  minutes, then says to close it on the GMX page.
 
 **Sending and reading back.** The trade service's pass (one at a time, and an account's orders under its own lock,
 which stopping takes too) asks the signing service to sign each at the key's next pending nonce and broadcasts it; it
 never signs again at the same nonce, and only ever sends a signed transaction again as it was. The receipt gives GMX's
 order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
-execute a market order in full or cancel it, with its reason). A transaction not mined in 15 minutes, or whose nonce
-another took, is failed; a row left mid-signing by a restart is failed, never signed afresh.
+execute a market order in full or cancel it, with its reason). An executed order and what follows from it (the copy's
+stop-loss, or the cancel of it) are recorded in one transaction. Nothing that can still land is failed: a transaction
+not mined stays in flight (sent again as signed, except an open once its grant has ended or its signal is stale) until
+it's mined or another of the key's transactions takes its nonce, and one mined but not executed stays in flight while
+GMX still holds the order (asked after a day). A row left mid-signing by a restart is failed, never signed afresh.
 
-**The key retired.** Once an ended grant has nothing in flight, its key's leftover ETH (less the gas) is sent back to
-the account's wallet (the signing service signs a sweep only to it), and once that's mined the key is shredded.
+**The key retired.** Once an ended grant has nothing in flight (a transaction unmined for 15 minutes doesn't count:
+the sweep, at the key's next nonce, lands after it or takes its place), its key's leftover ETH (less the gas, from
+Arbitrum's own estimate, which carries the L1 data cost) is sent back to the account's wallet (the signing service
+signs a sweep only to it). The signed sweep is kept before it's sent, sent again as signed until it's mined, and signed
+afresh (to the same wallet) only once its nonce is taken or it's unmined for 15 minutes; once it's mined the key is
+shredded. A sweep refused onchain keeps the key (it still holds the ETH), is logged for the owner, and isn't tried again
+by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows; its automatic
+copies stay as trades, and the data export lists the grants and their orders.
 
 Still to build: copying Hyperliquid traders onto GMX, the page, the CLAUDE.md exception and the browser test (8c).
 
