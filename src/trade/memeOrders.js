@@ -958,10 +958,12 @@ async function confirmFills() {
   const down = new Set();
   for (const f of rows) {
     if (down.has(f.chain)) continue;
-    if (f.state === 'failed') { await recheck(f); continue; }
+    if (f.state === 'failed') { if (!(await recheck(f))) down.add(f.chain); continue; }
     const c = CHAINS[f.chain];
-    const failed = async error => {
-      await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = $1`, [f.id, String(error).slice(0, 500)]);
+    // recheck: failed by a refusal the usual way, so read again for 30 minutes (recheck), set in the same write.
+    const failed = async (error, recheck = false) => {
+      await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2, recheck_until = CASE WHEN $3 THEN now() + make_interval(secs => $4) END WHERE id = $1`,
+        [f.id, String(error).slice(0, 500), recheck, NOT_SEEN_MS / 1000]);
       await db.query(`UPDATE meme_orders SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1`, [f.order_id, String(error).slice(0, 500), RETRY_MS.failed / 1000]);
     };
     // A receipt that couldn't be read (the RPC unreachable, or any error in its place) decides nothing this pass: not
@@ -987,34 +989,42 @@ async function confirmFills() {
  * read) it stays failed and is read again next pass; reverted or no fill of this order, it's read no more.
  */
 async function recheck(f) {
+  // A receipt that couldn't be read: false, and the chain's other fills wait for the next pass, as a sent fill's do.
   const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(() => undefined);
-  if (!receipt) return;
+  if (receipt === undefined) return false;
+  if (!receipt) return true;
   if (receipt.status === 1 && tx.filledEvents(receipt.logs, f.router, f.owner).some(e => e.orderHash.toLowerCase() === f.order_hash)) {
     logger.warn('meme orders: a fill failed after a refusal landed after all; recorded', { order: f.order_id, tx: f.tx_hash });
-    if (await record(f, receipt, 'failed')) return;
+    if (await record(f, receipt, 'failed')) return true;
   }
   await db.query(`UPDATE meme_order_fills SET recheck_until = NULL WHERE id = $1`, [f.id]);
+  return true;
 }
 
 /**
  * A fill's receipt holds the router's Filled event for its order: the fill, its order, its Points rebate and its alert
  * recorded. Only while the fill is still in the state it was read in (`from`), so a fill is recorded once. False when
- * the receipt holds no fill of this order.
+ * the receipt holds no fill of this order. The router's filled amount is read first, and the fill and its order are
+ * written in one transaction: a read or write that fails leaves the fill as it was, to be read again next pass.
  */
 async function record(f, receipt, from = 'sent') {
   const c = CHAINS[f.chain];
   const ev = tx.filledEvents(receipt.logs, f.router, f.owner).find(e => e.orderHash.toLowerCase() === f.order_hash);
   if (!ev) return false;
-  const { rowCount } = await db.query(
-    `UPDATE meme_order_fills SET state = 'confirmed', amount_in = $2, delivered = $3, fee = $4, fee_on_output = $5, confirmed_at = now(), recheck_until = NULL, error = NULL
-      WHERE id = $1 AND state = $6`,
-    [f.id, ev.amountIn.toString(), ev.amountOut.toString(), ev.fee.toString(), ev.feeOnOutput, from]);
-  if (!rowCount) return true;
   const filled = BigInt(await read(f.chain, f.router, ROUTER, 'filled', [f.order_hash]));
-  const { rows: [o] } = await db.query(
-    `UPDATE meme_orders SET filled_in = GREATEST(filled_in, $2), delivered = delivered + $3, last_error = NULL, attempts = 0,
-       state = CASE WHEN GREATEST(filled_in, $2) >= amount_in THEN 'filled' ELSE state END, updated_at = now() WHERE id = $1 RETURNING *`,
-    [f.order_id, filled.toString(), ev.amountOut.toString()]);
+  const o = await db.tx(async q => {
+    const { rowCount } = await q.query(
+      `UPDATE meme_order_fills SET state = 'confirmed', amount_in = $2, delivered = $3, fee = $4, fee_on_output = $5, confirmed_at = now(), recheck_until = NULL, error = NULL
+        WHERE id = $1 AND state = $6`,
+      [f.id, ev.amountIn.toString(), ev.amountOut.toString(), ev.fee.toString(), ev.feeOnOutput, from]);
+    if (!rowCount) return null;
+    const { rows: [row] } = await q.query(
+      `UPDATE meme_orders SET filled_in = GREATEST(filled_in, $2), delivered = delivered + $3, last_error = NULL, attempts = 0,
+         state = CASE WHEN GREATEST(filled_in, $2) >= amount_in THEN 'filled' ELSE state END, updated_at = now() WHERE id = $1 RETURNING *`,
+      [f.order_id, filled.toString(), ev.amountOut.toString()]);
+    return row;
+  });
+  if (!o) return true;
   const source = `${c.label} transaction ${f.tx_hash.slice(0, 10)}…, the Meme Router's Filled event`;
   // RektBull Points: a rebate of the 1% this fill paid, priced now (rewards/points.js). Never blocks the fill.
   if (ev.fee > 0n) {
@@ -1066,9 +1076,8 @@ async function sendPublicly(f, failed, age) {
   }
   // The outcome (this fill and the ones after it failed) is recorded before the retry mark is cleared, so an
   // interruption in between leaves it to be tried again, not taken as sent.
-  await failed(`it didn't land privately and the usual way refused it: ${m}`);
   // Read again for 30 minutes all the same (confirmFills): a relay or a node may still hold it, or one after it.
-  await db.query(`UPDATE meme_order_fills SET recheck_until = now() + make_interval(secs => $2) WHERE id = $1`, [f.id, NOT_SEEN_MS / 1000]);
+  await failed(`it didn't land privately and the usual way refused it: ${m}`, true);
   // Only the same account's: another executor's fills (one before or after a change of key) have nonces of their own.
   const signer = privateSend.signerOf(f.raw_tx);
   const { rows: after } = await db.query(

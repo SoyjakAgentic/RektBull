@@ -424,6 +424,28 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
     // Past its 30 minutes, the refused one is read no more, even if it had landed (it can't have: its nonce went to another).
     await db.query(`UPDATE meme_order_fills SET recheck_until = now() - interval '1 second' WHERE id = $1`, [lowF.id]);
     chain.receipts.set(lowF.tx_hash, { status: 1, logs: [{ address: ROUTER_BSC, ...late }] });
+    // A receipt that can't be read decides nothing (the chain's other fills wait), nor does a router read that fails
+    // after it: the fill stays failed and due its recheck, its order untouched, and is recorded at a later pass.
+    for (const broken of ['getTransactionReceipt', 'call']) {
+      let asked = 0;
+      orders._setProvider(name => {
+        const q = Object.create(chain.provider(orders.CHAINS[name].chainId));
+        q[broken] = async () => { asked++; throw new Error('invalid JSON-RPC response'); };
+        return q;
+      });
+      try {
+        if (broken === 'call') await assert.rejects(orders._confirmFills(), /invalid JSON-RPC/);
+        else await orders._confirmFills();
+      } finally {
+        orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId));
+      }
+      assert.ok(asked >= 1, broken);
+      if (broken === 'getTransactionReceipt') assert.equal(asked, 1, 'one unreadable receipt: the chain\'s other fills wait for the next pass');
+      const [, h] = await recheckOf();
+      assert.deepEqual([h.state, !!h.recheck_until], ['failed', true], `${broken} failing: still failed and due its recheck`);
+      const { rows: [same] } = await db.query(`SELECT delivered FROM meme_orders WHERE id = $1`, [high.order_id]);
+      assert.equal(same.delivered, ho.delivered, `${broken} failing: its order untouched`);
+    }
     await orders._confirmFills();
     await orders._confirmFills(); // once only
     [lowF, highF] = await recheckOf();
@@ -525,7 +547,7 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
     chain.onBroadcast = () => { throw new Error('insufficient funds for gas * price + value'); };
     {
       const q0 = db.query;
-      db.query = function (sql, ...rest) { if (/SET state = 'failed', error = \$2 WHERE id = \$1/.test(sql)) return Promise.reject(new Error('the worker stopped')); return q0.call(this, sql, ...rest); };
+      db.query = function (sql, ...rest) { if (/SET state = 'failed', error = \$2, recheck_until = .* WHERE id = \$1/.test(sql)) return Promise.reject(new Error('the worker stopped')); return q0.call(this, sql, ...rest); };
       try { await orders._confirmFills().catch(() => null); } finally { db.query = q0; chain.onBroadcast = null; }
     }
     g = await newest();

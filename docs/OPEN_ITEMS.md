@@ -325,7 +325,10 @@ record any that landed.
 `recheck_until`, 30 minutes on (migration 100). Until then the confirmation pass (`confirmFills`) reads its receipt
 again; one that landed with its order's Filled event is recorded as any fill (`record`): its delivery, the router's
 filled amount, its alert and its Points rebate, once (only while the row is still failed). Reverted, or holding no
-fill of its order, it's read no more. Tested in `test/memeOrders.test.js` (step 9).
+fill of its order, it's read no more. The failure and its `recheck_until` are one write; the router's filled amount is
+read before anything is written, and the fill and its order are written in one transaction, so a read or write that
+fails leaves the fill due its recheck (CodeRabbit on PR #211). A receipt that can't be read holds the chain's other fills
+to the next pass, as for a sent fill. Tested in `test/memeOrders.test.js` (step 9).
 
 ## 13. A budget no-op whose fee is too low to be mined
 
