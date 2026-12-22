@@ -4,13 +4,12 @@
  * deposit or move a day). Each now checks the fix.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
-import { network } from 'hardhat';
+import { describe, it, before, forkNetwork } from './forkLimits.js'; // node:test's, under a time limit
 import { DELEGATOR_CONTRACTS } from '@metamask/delegation-deployments';
 import * as abis from '@metamask/delegation-abis';
 import * as core from '@metamask/delegation-core';
 
-const { ethers } = await network.create('baseMainnetFork');
+const { ethers } = await forkNetwork('baseMainnetFork');
 
 const CHAIN_ID = 8453;
 const MM = DELEGATOR_CONTRACTS['1.3.0'][CHAIN_ID];

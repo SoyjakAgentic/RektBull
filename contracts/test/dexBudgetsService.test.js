@@ -9,7 +9,7 @@
  * user's withdraw and cancel. So the service can't drift from the contract.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { createRequire } from 'node:module';
 import { network } from 'hardhat';
 

@@ -8,7 +8,7 @@
  * and the deployment reads back with a live price for every token.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { network, artifacts } from 'hardhat';
 import { loadParams, routerArgs, checkSources, preflight, verifyDeployment, sameCode, autoTradingEntry } from '../scripts/lib/routerDeploy.js';
 

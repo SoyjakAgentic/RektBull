@@ -62,6 +62,8 @@ jobs:
 
   contracts:
     runs-on: ubuntu-latest
+    # 10 to 20 minutes in December 2026. The tests on copies of live chains have their own limits (test/forkLimits.js).
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: contracts

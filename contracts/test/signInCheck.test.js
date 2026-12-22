@@ -7,10 +7,9 @@
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { describe, it, before } from 'node:test';
-import { network } from 'hardhat';
+import { describe, it, before, forkNetwork } from './forkLimits.js'; // node:test's, under a time limit
 
-const { ethers } = await network.create();
+const { ethers } = await forkNetwork();
 const coder = ethers.AbiCoder.defaultAbiCoder();
 
 const CB_FACTORY = '0xba5ed110efdba3d005bfc882d75358acbbb85842';

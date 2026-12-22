@@ -10,10 +10,9 @@
  * must fail, the same as test/breakIt.test.js does for MetaMask.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
-import { network } from 'hardhat';
+import { describe, it, before, forkNetwork } from './forkLimits.js'; // node:test's, under a time limit
 
-const { ethers } = await network.create();
+const { ethers } = await forkNetwork();
 
 const SAFE_L2 = '0x29fcB43b46531BcA003ddC8FCB67FFE91900C762';
 const SAFE_FACTORY = '0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67';

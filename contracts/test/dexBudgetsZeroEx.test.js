@@ -11,7 +11,7 @@
  * ceiling and the sale's floor hold as in a pool; and calldata paying anyone else delivers nothing and is refused.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { network } from 'hardhat';
 import { createRequire } from 'node:module';
 

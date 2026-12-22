@@ -11,14 +11,13 @@
  * (or anyone else) might try, and must fail.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
-import { network } from 'hardhat';
+import { describe, it, before, forkNetwork } from './forkLimits.js'; // node:test's, under a time limit
 import { DELEGATOR_CONTRACTS } from '@metamask/delegation-deployments';
 import * as abis from '@metamask/delegation-abis';
 import * as core from '@metamask/delegation-core';
 
 // A fresh copy of Base Sepolia for this file (see hardhat.config.js).
-const { ethers } = await network.create();
+const { ethers } = await forkNetwork();
 
 const MM = DELEGATOR_CONTRACTS['1.3.0'][84532];
 // Coinbase's Spend Permission Manager on Base Sepolia (from @base-org/account).

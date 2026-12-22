@@ -11,7 +11,7 @@
  *   BSC_RPC_URL / BASE_MAINNET_RPC_URL choose the RPC, as for the repository's other fork checks.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { network } from 'hardhat';
 
 const E18 = 10n ** 18n;

@@ -10,7 +10,7 @@
  * contract never names them: it finds each pool from the venue's factory.
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { network } from 'hardhat';
 import { createRequire } from 'node:module';
 

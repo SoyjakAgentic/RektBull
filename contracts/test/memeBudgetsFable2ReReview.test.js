@@ -8,7 +8,7 @@
  *   npx hardhat test test/memeBudgetsFable2ReReview.test.js            (FABLE2_FORK=0 skips the two fork checks)
  */
 import assert from 'node:assert/strict';
-import { describe, it, before } from 'node:test';
+import { describe, it, before } from './forkLimits.js'; // node:test's, under a time limit
 import { network } from 'hardhat';
 
 const E18 = 10n ** 18n;
