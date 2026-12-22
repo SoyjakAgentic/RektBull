@@ -555,32 +555,35 @@ async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
 /**
  * What copying bought (and hasn't sold) for this follow in this outcome, in shares. A sale whose outcome isn't known yet
  * (being sent, or no clear answer) counts as sold in full until it's read back, so the next sale is never sized against
- * shares it may already have sold (and so never reaches the user's own).
+ * shares it may already have sold (and so never reaches the user's own). With `wallet`, only what copying bought and
+ * sold in that Deposit Wallet (OPEN_ITEMS 9): after the account authorises another one, a sale there is never sized
+ * from shares bought in the first, so never sells the new wallet's own shares of that outcome.
  */
-async function copiedShares(followId, assetId) {
+const IN_WALLET = `($3::text IS NULL OR session_id IN (SELECT id FROM polymarket_sessions WHERE lower(wallet) = lower($3::text)))`;
+async function copiedShares(followId, assetId, wallet = null) {
   const { rows: [r] } = await db.query(
     `SELECT COALESCE(SUM(CASE WHEN status = 'filled' AND side = 'BUY' THEN filled_shares
                               WHEN status = 'filled' THEN -filled_shares
                               WHEN side = 'SELL' AND status IN ('sending', 'unknown') THEN -COALESCE(shares, 0) END), 0) AS n
-     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2`, [followId, assetId]);
+     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND ${IN_WALLET}`, [followId, assetId, wallet]);
   return Math.max(0, Number(r.n));
 }
 
 /** Whether a copied buy in this outcome is still being read back from Polymarket (it may have filled). */
-async function buyPending(followId, assetId) {
+async function buyPending(followId, assetId, wallet = null) {
   const { rows: [r] } = await db.query(
-    `SELECT EXISTS (SELECT 1 FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status IN ('sending', 'unknown')) AS p`,
-    [followId, assetId]);
+    `SELECT EXISTS (SELECT 1 FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status IN ('sending', 'unknown') AND ${IN_WALLET}) AS p`,
+    [followId, assetId, wallet]);
   return r.p;
 }
 
 /** The trader sold: sell the same share of what copying bought for them, at no less than their price minus the limit. */
 async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
   if (!f.follow_sells) return null;
-  const copied = await copiedShares(f.id, sig.token_id);
+  const copied = await copiedShares(f.id, sig.token_id, sess.wallet); // in this Deposit Wallet only
   if (!(copied >= 0.01)) {
     // A copied buy still being read back may hold shares: the sale isn't dropped silently, the user is told.
-    if (await buyPending(f.id, sig.token_id)) return skip(f, sess, sig, 'The trader sold, but what copying bought for them is still being checked with Polymarket: nothing was sold. Sell it on this page if you want out.');
+    if (await buyPending(f.id, sig.token_id, sess.wallet)) return skip(f, sess, sig, 'The trader sold, but what copying bought for them is still being checked with Polymarket: nothing was sold. Sell it on this page if you want out.');
     return null; // copying holds none of it: nothing to follow
   }
   const why = await auto.exitBlockedReason(sess); // a sale is never stopped by a pause or the region

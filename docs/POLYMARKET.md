@@ -236,6 +236,12 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
   wrapped (ERC-7739) and in the session envelope, is accepted.
 - `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
+then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
+stop copying automatically (copying by hand, which the user's own wallet signs, carries on). Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+
 ## Copy trading
 
 The owner approved this on 3 December 2026, widening the Session Key exception (CLAUDE.md) to copy trading,

@@ -579,6 +579,29 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
+  await t.test('a copied sale counts only what copying bought in this Deposit Wallet (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // An earlier Session Key, on another Deposit Wallet, whose copies bought 40 there.
+    const { rows: [old] } = await db.query(
+      `INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 40, 70, 'revoked') RETURNING id`,
+      [crypto.randomUUID(), acct.id, acct.wallet, '0x' + '77'.repeat(20), sessionKey.address.toLowerCase(), Math.floor(Date.now() / 1000) + 170 * 86400, later]);
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40)`,
+      [crypto.randomUUID(), acct.id, follow.id, old.id, ASSET]);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 40, 'across wallets: 40');
+    assert.equal(await copy.copiedShares(follow.id, ASSET, sess.wallet), 0, 'in this Deposit Wallet: none');
+    // This wallet holds 100 of its own: the trader's sale sells none of them.
+    positions.set(WALLET.toLowerCase(), 100);
+    positions.set(LEADER, 0);
+    const n = sent.length;
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.length, n, 'nothing sold from the new wallet');
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE session_id = $1`, [old.id]);
+    await db.query(`DELETE FROM polymarket_sessions WHERE id = $1`, [old.id]);
+  });
+
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
       [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);

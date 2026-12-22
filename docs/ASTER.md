@@ -183,6 +183,12 @@ their limits.
 4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a
    $10 size, stop. Check Aster refuses the key from any other address.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Aster grant ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
+then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its
+copy follows stop too. Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+
 ## Tests
 
 - `test/asterAuto.test.js`: grants, limits, the price band, the fees, region blocks and stopping.

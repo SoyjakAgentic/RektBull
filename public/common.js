@@ -380,9 +380,15 @@
   async function unlink(kind) {
     closeMenu();
     try {
-      const out = await api('POST', '/v1/auth/unlink', { kind });
+      let out;
+      try { out = await api('POST', '/v1/auth/unlink', { kind }); } catch (err) {
+        // Automatic trading the wallet approved ends with it: the server says what, and asks first.
+        if (err.data?.code !== 'ends_automatic') throw err;
+        if (!window.confirm(err.message)) return toast('Nothing was unlinked.');
+        out = await api('POST', '/v1/auth/unlink', { kind, confirm_ends: true });
+      }
       remember(out, state.kind, state.signedAs);
-      toast(kind === 'solana' ? 'Solana wallet unlinked.' : 'EVM wallet unlinked.');
+      toast(kind === 'solana' ? 'Solana wallet unlinked.' : out.ended ? 'EVM wallet unlinked, and the automatic trading it approved ended.' : 'EVM wallet unlinked.');
       notify();
     } catch (err) { toast(err.message); }
   }

@@ -285,6 +285,23 @@ The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkW
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
 
+**The wallet change: built (22 December 2026).** A wallet is linked only into an empty slot, so a change is always an
+unlink first. Unlinking the EVM wallet (`siwe.unlinkWallet`) now checks what that wallet approved (`walletChange.whatEnds`):
+the Hyperliquid and Aster grants, the Polymarket Session Key, the Hyperliquid and Aster follows, and Polymarket follows
+that copy automatically. With any of them on, it's refused (409 `ends_automatic`) with a message naming them. The page
+shows that message in a confirmation dialog and unlinks only once the user confirms (`confirm_ends`). Then
+`walletChange.end` ends them all in the unlink's own transaction, with the account row locked, as a revoke ends them:
+grants and the key revoked, queued orders not yet sent cancelled, follows stopped. Polymarket follows go on with
+copying by hand only. Positions and orders on the venues stay in the old wallet's accounts, and the message says to stop
+each one on its page first to remove RektBull's key there too. This closes the four wallet-change gaps above: a copy's
+close under a later grant, Polymarket's tally across Deposit Wallets, Aster's reduce-only close in the old account, and
+an opening queued before the change. It also makes the refused-close case unreachable. Tested in
+`test/walletChange.test.js`, which fails with the ending or the question left out. Polymarket's tally is now also kept
+per Deposit Wallet, as this item asked (`copiedShares` and `buyPending` take the Session Key's wallet). A copied sale
+counts only what copying bought in that wallet, even if a follow is later switched back to automatic under another
+key. Tested in `test/polymarketCopy.test.js`, which fails without it. The parts of this item that don't need a wallet
+change are still to build.
+
 ## 10. Deleting data while a permission is being made
 
 Found in CodeRabbit's review of PR #185. Deleting an account's data (`deleteMine` in `src/privacy/myData.js`) is refused

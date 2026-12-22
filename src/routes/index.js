@@ -83,7 +83,7 @@ router.post('/v1/auth/link/verify', requireAuth, fullSession, requireFreshSignIn
   res.json(await siwe.linkWallet({ accountId: req.account.id, challengeId: req.body?.challenge_id, signature: req.body?.signature, session: { sat: req.account.sat, sw: req.account.sw, exp: req.account.exp } }));
 });
 router.post('/v1/auth/unlink', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
-  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind, session: { sat: req.account.sat, sw: req.account.sw, exp: req.account.exp } }));
+  res.json(await siwe.unlinkWallet({ accountId: req.account.id, kind: req.body?.kind, confirmEnds: req.body?.confirm_ends === true, session: { sat: req.account.sat, sw: req.account.sw, exp: req.account.exp } }));
 });
 
 router.get('/v1/me', requireAuth, async (req, res) => {
