@@ -393,7 +393,8 @@ never waits.
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
   Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since. The wallet's history
-  in the outcome is replayed in order from copying's first buy there (`claims` in `src/polymarket/copy.js`): a copied
+  in the outcome is replayed in order from copying's first buy there (`claims` in `src/polymarket/copy.js`; a copied
+  order at when it was signed, just before it was posted, since it can't be matched earlier): a copied
   buy adds to its follow's claim, a copied sale Polymarket answered as filled takes off it (and the wallet's sale it shows
   up as isn't the user's), and any other sale by the wallet is the user's, taken off the claims copying has at that
   moment, shared between the follows in proportion. So a hand sale counts once, against copying's shares first, and

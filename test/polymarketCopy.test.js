@@ -680,8 +680,8 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       [crypto.randomUUID(), acct.id, '0x' + '5e'.repeat(20)]);
     const { rows: [{ t0 }] } = await db.query('SELECT floor(extract(epoch from clock_timestamp()))::bigint AS t0');
     const T = n => Number(t0) - 100 + n;
-    const buy = (f, n, at) => db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares, created_at)
-      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 1, $6, to_timestamp($7))`, [crypto.randomUUID(), acct.id, f, sess.id, X, n, T(at)]);
+    const buy = (f, n, at, signed = at) => db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares, created_at, signed_at)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 1, $6, to_timestamp($7), to_timestamp($8))`, [crypto.randomUUID(), acct.id, f, sess.id, X, n, T(at), T(signed)]);
     const sell = (n, at) => ({ side: 'SELL', token_id: X, size: n, price: 0.5, timestamp: T(at), transaction_hash: '0x' + crypto.randomBytes(32).toString('hex') });
     try {
       // Two follows each bought 40; the user sold 40 by hand: 20 is left to each, not none to either.
@@ -697,6 +697,10 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       await buy(follow.id, 40, 20);
       c = await copy._claims(X, w);
       assert.equal(c.get(follow.id), 40);
+      // The same when the new buy was recorded before that sale but signed and posted after it: it's placed when signed.
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE asset_id = $1 AND created_at = to_timestamp($2)`, [X, T(20)]);
+      await buy(follow.id, 40, 5, 20);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 40, 'recorded at 5, signed at 20, after the sale at 10');
       // Copying's sale is the user's only beyond what copying sold: its fill isn't counted twice.
       await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, filled_shares, created_at)
         VALUES ($1, $2, $3, $4, 'SELL', $5, 'filled', 10, 10, to_timestamp($6))`, [crypto.randomUUID(), acct.id, follow.id, sess.id, X, T(30)]);

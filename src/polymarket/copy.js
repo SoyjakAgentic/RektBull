@@ -582,19 +582,21 @@ async function copiedShares(followId, assetId, wallet = null) {
  */
 async function claims(assetId, wallet) {
   const { rows } = await db.query(
-    `SELECT follow_id, side, filled_shares, floor(extract(epoch from created_at))::bigint AS at
+    `SELECT follow_id, side, filled_shares, floor(extract(epoch from COALESCE(signed_at, created_at)))::bigint AS at
      FROM polymarket_copy_orders
      WHERE asset_id = $1 AND status = 'filled' AND filled_shares > 0
        AND session_id IN (SELECT id FROM polymarket_sessions WHERE lower(wallet) = lower($2))
-     ORDER BY created_at, id`, [String(assetId), wallet]);
+     ORDER BY COALESCE(signed_at, created_at), id`, [String(assetId), wallet]);
   const out = new Map();
   const first = rows.find(r => r.side === 'BUY');
   if (!first) return out;
   const start = Number(first.at);
   const { trades, complete } = await pm.trades(wallet, { start: start - 1, pages: 5 });
   if (!complete) throw new Error('the wallet has more trades since copying bought than RektBull reads at once');
-  // Copying's own orders are recorded before their fills (to the second, as Polymarket's trades are): at the same second,
-  // copying's goes first.
+  // A copied order is placed in time when it was signed, just before it was posted (`signed_at`): a fill-and-kill order
+  // is matched only once posted, so a wallet sale from an earlier second came before it, whenever the order was recorded
+  // (#214 review). Within the same second (Polymarket's trades are to the second) copying's goes first: a buy then
+  // takes that sale, if it was the user's, which leaves copied shares unsold rather than selling the user's own.
   const events = [
     ...rows.filter(r => Number(r.at) >= start).map((r, i) => ({ at: Number(r.at), order: 0, i, kind: r.side === 'BUY' ? 'buy' : 'copied_sale', follow: r.follow_id, n: Number(r.filled_shares) })),
     ...(trades || []).filter(t => String(t.token_id) === String(assetId) && String(t.side).toUpperCase() === 'SELL' && Number(t.timestamp) >= start)
