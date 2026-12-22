@@ -23,7 +23,7 @@ function createApp() {
   app.use(express.json({ limit: '100kb' }));
   // The API is rate-limited per IP; pages and their files aren't (one page load makes many requests).
   app.use(rateLimit({
-    windowMs: 60 * 1000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false,
+    windowMs: 60 * 1000, limit: require('./config/env').apiRateLimitPerMinute, standardHeaders: 'draft-7', legacyHeaders: false,
     // Every page load reads /v1/site and a data page /v1/glance (in memory, or memoized for minutes), so they're left out
     // of the limit, like the pages themselves were when the server rendered those bits into them.
     skip: req => (!req.path.startsWith('/v1/') && req.path !== '/mcp') || req.path === '/v1/site' || req.path === '/v1/glance',
