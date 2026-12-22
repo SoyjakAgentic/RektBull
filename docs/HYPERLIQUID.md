@@ -360,7 +360,9 @@ the trade service recorded its key made, so it counts against the signing servic
 **No charge for the key.** Approving automatic trading costs nothing beyond the fees on fills above: no AI credits
 and no pass. Each approval's key is kept sealed under the signing service's wrap key (`envelope`), which costs
 RektBull nothing per key, so the $3 agent-key fee that paid for an HSM key per approval was removed (the owner's call,
-21 December 2026; migration 099 drops its table and columns).
+21 December 2026; migration 099 drops its table and columns). Keys stay `envelope` for now. If Hyperliquid moves
+onto HSM keys (docs/OPEN_ITEMS.md), each key is a billed KMS key version again, and the owner's plan is a fee with the
+move: $3 a month for each approval, paid in RektBull Points, shown before the user approves.
 
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
