@@ -237,6 +237,29 @@ test('Aster: a copy the user closed in full by hand closes nothing of their own 
   assert.equal(s.positions.ETHUSDT.positionAmt, '2');
 });
 
+test('Aster: what the user traded before the copy filled isn\'t counted against it (#215 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = s.positions.ETHUSDT.positionAmt;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'long'`);
+  const entry = open.result.find(x => !x.exit).orderId;
+  const queued = new Date(open.created_at).getTime();
+  // After the copy was queued and before it filled, the user bought 1 ETH and sold it again; then the copy filled.
+  s.trades = [
+    { symbol: 'ETHUSDT', id: 1, orderId: 990011, side: 'BUY', qty: '1', price: '3000', time: queued + 1 },
+    { symbol: 'ETHUSDT', id: 2, orderId: 990012, side: 'SELL', qty: '1', price: '3000', time: queued + 2 },
+    { symbol: 'ETHUSDT', id: 3, orderId: entry, side: 'BUY', qty: copied, price: '3000', time: queued + 3 },
+  ];
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(closes.length, 1, 'the copy is closed');
+  assert.equal(closes[0].p.quantity, copied, 'all of it: that sale was of the user\'s own ETH, before the copy filled');
+});
+
 test('Aster: a copy\'s close whose answer was lost cancels the copy\'s stop-loss once read back', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
   await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });

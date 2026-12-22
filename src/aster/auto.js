@@ -428,8 +428,13 @@ async function copiedQty(intent, pos, wallet, purpose) {
   // user opened since is never closed, and a copy closed in full by hand closes nothing.
   const ours = new Set([open, ...before].flatMap(r => (Array.isArray(r.result) ? r.result : []).filter(x => x.orderId).map(x => String(x.orderId))));
   const reducing = open.side === 'long' ? 'SELL' : 'BUY';
-  const byHand = (await tradesSince(intent.symbol, new Date(open.created_at).getTime(), wallet, purpose))
-    .filter(t => t.side === reducing && !ours.has(String(t.orderId))).reduce((a, t) => a + (Number(t.qty) || 0), 0);
+  // Counted from the copy's own first fill, not from when it was queued: what the user traded before it filled was their
+  // own position's, not the copy's (#215 review). Its fills are among the trades read; if they aren't, from the queue.
+  const trades = await tradesSince(intent.symbol, new Date(open.created_at).getTime(), wallet, purpose);
+  const entry = String(results.find(x => !x.exit && x.orderId)?.orderId || '');
+  const filledAt = Math.min(...trades.filter(t => entry && String(t.orderId) === entry).map(t => Number(t.time)).filter(n => n > 0));
+  const since = Number.isFinite(filledAt) ? filledAt : new Date(open.created_at).getTime();
+  const byHand = trades.filter(t => t.side === reducing && Number(t.time) >= since && !ours.has(String(t.orderId))).reduce((a, t) => a + (Number(t.qty) || 0), 0);
   const left = qty - byExits - byHand;
   if (!(left > copied * 1e-9)) return { none: `your ${intent.symbol} position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own: close it on the Aster page if you want to`, exits };
   return { qty: Math.min(Math.abs(amt), left), exits };

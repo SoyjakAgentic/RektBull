@@ -558,8 +558,13 @@ async function copiedSize(intent, pos, wallet) {
   // copy first (OPEN_ITEMS 9), so what's left to close is only what copying opened and nothing else closed. What the
   // user opened since is never closed, and a copy closed in full by hand closes nothing.
   const ours = new Set([...seen.map(x => x.oid), ...before.flatMap(b => (Array.isArray(b.result) ? b.result : []).filter(x => x.filled && x.oid).map(x => Number(x.oid)))]);
-  const since = new Date(open.created_at).getTime();
-  const fills = await fillsSince(wallet, since);
+  // Counted from the copy's own first fill, not from when it was queued: what the user traded before it filled was their
+  // own position's, not the copy's (#215 review). Its fills are among those read; if they aren't, from the queue.
+  const queued = new Date(open.created_at).getTime();
+  const fills = await fillsSince(wallet, queued);
+  const entry = Number(results.find(x => !x.exit && x.oid)?.oid || 0);
+  const filledAt = Math.min(...fills.filter(f => entry && Number(f.oid) === entry).map(f => Number(f.time)).filter(n => n > 0));
+  const since = Number.isFinite(filledAt) ? filledAt : queued;
   const reducing = open.side === 'long' ? 'A' : 'B';
   const byHand = fills.filter(f => f.coin === intent.coin && f.side === reducing && Number(f.time) >= since && !ours.has(Number(f.oid)))
     .reduce((a, f) => a + (Number(f.sz) || 0), 0);

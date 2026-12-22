@@ -265,7 +265,9 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   (`userFillsByTime` on Hyperliquid, `fillsSince` in `src/hyperliquid/auto.js`; `userTrades` on Aster, `tradesSince` in
   `src/aster/auto.js`, a new read-only relay action of one market, at most 7 days and 1000 trades a read). What's left to
   close is only what copying opened and nothing else closed, so the user's own position is never closed. If those fills
-  can't all be read, the close waits rather than being sized from part of them. Before this, Hyperliquid refused the
+  can't all be read, the close waits rather than being sized from part of them. The fills are counted from the copy's
+  own first fill (found among them by its order id), not from when it was queued: what the user traded in between was
+  their own position's (CodeRabbit's review of #215). Before this, Hyperliquid refused the
   whole close after any such reduction, and Aster didn't look. Tested in `test/hlAutoLimits.test.js` and
   `test/asterAutoResult.test.js`, which fail without the count.
 

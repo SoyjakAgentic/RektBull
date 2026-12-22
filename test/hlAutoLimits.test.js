@@ -1024,6 +1024,33 @@ test('a copy\'s missing exits wait while its close is under way; its close cance
   assert.match(u.error, /The copy closed before its stop-loss was placed: none is needed now/);
 });
 
+test('what the user traded before a copy filled isn\'t counted against it (#215 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  s.orderStatus = () => ({ order: { status: 'open' } }); // the copy's stop-loss still rests
+  const queued = new Date(open.created_at).getTime();
+  // After the copy was queued and before it filled, the user bought 1 ETH and sold it again; then the copy filled.
+  s.fills = [
+    { coin: 'ETH', side: 'B', time: queued + 1, oid: 5001, sz: '1', px: '1832' },
+    { coin: 'ETH', side: 'A', time: queued + 2, oid: 5002, sz: '1', px: '1832' },
+    { coin: 'ETH', side: 'B', time: queued + 3, oid: 1, sz: String(eth), px: '1832' },
+  ];
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(b => b.action.type === 'order').flatMap(b => b.action.orders).filter(o => o.r && !o.t.trigger);
+  assert.equal(closes.length, 1, 'the copy is closed');
+  assert.ok(Math.abs(Number(closes[0].s) - eth) < 1e-9, `all of it (${eth}): that sale was of the user's own ETH, before the copy filled; not ${closes[0].s}`);
+});
+
 test('a copy\'s close looks for an exit recorded without its order id, and waits while it can\'t be read; what something else closed of the position counts against the copy first', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const leader = ethers.Wallet.createRandom().address.toLowerCase();
