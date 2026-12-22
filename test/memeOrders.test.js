@@ -410,6 +410,38 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.match(gone[1].error, /an earlier fill from RektBull's executor didn't go through/);
   assert.equal((await db.query(`SELECT state FROM meme_order_fills WHERE id = $1`, [other.id])).rows[0].state, 'sent', 'another account\'s fill isn\'t failed by this one\'s refusal');
   await db.query(`DELETE FROM meme_order_fills WHERE id = $1`, [other.id]);
+  // A fill the refusal failed can still land: a node held it, and the fill again at its nonce came first, filling the gap
+  // (OPEN_ITEMS 12). For 30 minutes the confirmation pass reads it again and, if it landed, records it as any fill.
+  {
+    const recheckOf = async () => (await db.query(`SELECT id, tx_hash, state, error, recheck_until FROM meme_order_fills WHERE state <> 'sent' AND order_id = ANY($1::bigint[]) ORDER BY nonce`, [buys])).rows;
+    let [lowF, highF] = await recheckOf();
+    assert.ok(lowF.recheck_until && highF.recheck_until, 'both read again for a while: the refused one and the one after it');
+    assert.ok(new Date(highF.recheck_until) - Date.now() > 29 * 60_000, 'for 30 minutes');
+    const { rows: [ho] } = await db.query(`SELECT order_hash, delivered, filled_in FROM meme_orders WHERE id = $1`, [high.order_id]);
+    const late = tx.ROUTER.encodeEventLog('Filled', [ho.order_hash, user.address, WBNB, FOUR, 10n ** 15n, 10n ** 13n, false, 30n * E18]);
+    chain.receipts.set(highF.tx_hash, { status: 1, logs: [{ address: ROUTER_BSC, ...late }] });
+    chain.filled.set(ho.order_hash, 10n ** 15n);
+    // Past its 30 minutes, the refused one is read no more, even if it had landed (it can't have: its nonce went to another).
+    await db.query(`UPDATE meme_order_fills SET recheck_until = now() - interval '1 second' WHERE id = $1`, [lowF.id]);
+    chain.receipts.set(lowF.tx_hash, { status: 1, logs: [{ address: ROUTER_BSC, ...late }] });
+    await orders._confirmFills();
+    await orders._confirmFills(); // once only
+    [lowF, highF] = await recheckOf();
+    assert.deepEqual([highF.state, highF.error, highF.recheck_until], ['confirmed', null, null], 'landed after all: recorded');
+    assert.equal(lowF.state, 'failed', 'past its 30 minutes: not read');
+    chain.receipts.delete(lowF.tx_hash);
+    const { rows: [hn] } = await db.query(`SELECT delivered, filled_in FROM meme_orders WHERE id = $1`, [high.order_id]);
+    assert.deepEqual([BigInt(hn.delivered) - BigInt(ho.delivered), BigInt(hn.filled_in)], [30n * E18, 10n ** 15n], 'its delivery counted once, and the router\'s filled amount');
+    const { rows: told } = await db.query(`SELECT title FROM monitor_alerts WHERE dedupe_key LIKE $1`, [`%:fill:${highF.tx_hash}`]);
+    assert.equal(told.length, 1, 'the user is told of it, once');
+    // One that reverted, or holds no fill of its order, is read no more and stays failed.
+    await db.query(`UPDATE meme_order_fills SET state = 'failed', recheck_until = now() + interval '30 minutes' WHERE id = $1`, [lowF.id]);
+    chain.receipts.set(lowF.tx_hash, { status: 0, logs: [] });
+    await orders._confirmFills();
+    const [gone2] = await recheckOf();
+    assert.deepEqual([gone2.state, gone2.recheck_until], ['failed', null], 'reverted: read no more');
+    chain.receipts.delete(lowF.tx_hash);
+  }
   assert.deepEqual(pf.filter(f => f.state === 'sent' && f.raw_tx !== theirs).map(f => [f.order_id, Number(f.nonce), f.sent_via]), [[high.order_id, 5, 'private']],
     'the later one is filled again at once, its nonce counted again from the chain (not past the other account\'s 40)');
   // Both privacy RPCs refuse: the usual way at once, never held.

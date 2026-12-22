@@ -944,10 +944,13 @@ async function triggers() {
 /** The fills sent earlier: confirmed from the router's Filled event, or failed. */
 async function confirmFills() {
   // Up to 100 per chain, so a chain whose RPC can't be reached (its fills kept as sent) never holds up another's.
+  // Also, for 30 minutes, fills a refusal the usual way failed (sendPublicly): a node may still hold one and land it once
+  // its nonce's gap is filled, so one that lands is recorded all the same (OPEN_ITEMS 12).
   const { rows } = await db.query(
     `SELECT * FROM (SELECT f.*, o.account_id, o.chain, o.router, o.kind, o.symbol, o.token, o.owner, o.decimals, o.order_hash, o.amount_in AS order_amount,
-            row_number() OVER (PARTITION BY o.chain ORDER BY f.id) AS chain_rank
-       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE f.state = 'sent') s WHERE chain_rank <= 100 ORDER BY id`);
+            row_number() OVER (PARTITION BY o.chain, f.state ORDER BY f.id) AS chain_rank
+       FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id
+      WHERE f.state = 'sent' OR (f.state = 'failed' AND f.recheck_until > now())) s WHERE chain_rank <= 100 ORDER BY id`);
   // RektBull's emergency stop holds every fill, so no fill is sent the usual way while it's on, the first time or again
   // (each is a new send: the relays may never have taken it). Read at each send, not once per pass: the stop may come
   // on while a pass waits on the chain's receipts.
@@ -955,6 +958,7 @@ async function confirmFills() {
   const down = new Set();
   for (const f of rows) {
     if (down.has(f.chain)) continue;
+    if (f.state === 'failed') { await recheck(f); continue; }
     const c = CHAINS[f.chain];
     const failed = async error => {
       await db.query(`UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = $1`, [f.id, String(error).slice(0, 500)]);
@@ -973,30 +977,59 @@ async function confirmFills() {
       continue;
     }
     if (receipt.status !== 1) { await failed('it reverted onchain'); continue; }
-    const ev = tx.filledEvents(receipt.logs, f.router, f.owner).find(e => e.orderHash.toLowerCase() === f.order_hash);
-    if (!ev) { await failed('the transaction made no fill of this order'); continue; }
-    await db.query(`UPDATE meme_order_fills SET state = 'confirmed', amount_in = $2, delivered = $3, fee = $4, fee_on_output = $5, confirmed_at = now() WHERE id = $1`,
-      [f.id, ev.amountIn.toString(), ev.amountOut.toString(), ev.fee.toString(), ev.feeOnOutput]);
-    const filled = BigInt(await read(f.chain, f.router, ROUTER, 'filled', [f.order_hash]));
-    const { rows: [o] } = await db.query(
-      `UPDATE meme_orders SET filled_in = GREATEST(filled_in, $2), delivered = delivered + $3, last_error = NULL, attempts = 0,
-         state = CASE WHEN GREATEST(filled_in, $2) >= amount_in THEN 'filled' ELSE state END, updated_at = now() WHERE id = $1 RETURNING *`,
-      [f.order_id, filled.toString(), ev.amountOut.toString()]);
-    const source = `${c.label} transaction ${f.tx_hash.slice(0, 10)}…, the Meme Router's Filled event`;
-    // RektBull Points: a rebate of the 1% this fill paid, priced now (rewards/points.js). Never blocks the fill.
-    if (ev.fee > 0n) {
-      await usdOf(quoteOfRow(o))
-        .then(usd => (usd > 0 ? require('../rewards/points').safeCredit({ accountId: o.account_id, source: 'order_fill', ref: f.tx_hash, feeUsd: whole(ev.fee, 18) * usd }) : null))
-        .catch(err => logger.warn('meme orders: a fill\'s Points rebate was not priced', { fill: f.tx_hash, error: err.message }));
-    }
-    if (isBuy(o)) {
-      await alert(o, 'high', `fill:${f.tx_hash}`, o.state === 'filled' ? 'bought' : 'bought in part',
-        `Bought ${fmt(whole(ev.amountOut, o.decimals))} ${o.symbol || 'coins'}, sent to your wallet, for ${nat(ev.amountIn)} of your ${quoteOfRow(o).spendName} (RektBull's fee: ${nat(ev.fee)} ${quoteOfRow(o).spendName}, included). What wasn't used went back to your wallet.`, source);
-    } else {
-      await alert(o, 'high', `fill:${f.tx_hash}`, o.state === 'filled' ? 'sold' : 'sold in part',
-        `Sold ${fmt(whole(ev.amountIn, o.decimals))} ${o.symbol || 'coins'} for ${nat(ev.amountOut)} ${quoteOfRow(o).symbol}, sent to your wallet (RektBull's fee: ${nat(ev.fee)} ${quoteOfRow(o).symbol}).`, source);
-    }
+    if (!(await record(f, receipt))) await failed('the transaction made no fill of this order');
   }
+}
+
+/**
+ * A fill a refusal failed, read again while its recheck_until lasts: one that landed after all is recorded as a fill
+ * like any other (its delivery, its alert, its Points). Nothing else changes it: not landed (or the receipt couldn't be
+ * read) it stays failed and is read again next pass; reverted or no fill of this order, it's read no more.
+ */
+async function recheck(f) {
+  const receipt = await provider(f.chain).getTransactionReceipt(f.tx_hash).catch(() => undefined);
+  if (!receipt) return;
+  if (receipt.status === 1 && tx.filledEvents(receipt.logs, f.router, f.owner).some(e => e.orderHash.toLowerCase() === f.order_hash)) {
+    logger.warn('meme orders: a fill failed after a refusal landed after all; recorded', { order: f.order_id, tx: f.tx_hash });
+    if (await record(f, receipt, 'failed')) return;
+  }
+  await db.query(`UPDATE meme_order_fills SET recheck_until = NULL WHERE id = $1`, [f.id]);
+}
+
+/**
+ * A fill's receipt holds the router's Filled event for its order: the fill, its order, its Points rebate and its alert
+ * recorded. Only while the fill is still in the state it was read in (`from`), so a fill is recorded once. False when
+ * the receipt holds no fill of this order.
+ */
+async function record(f, receipt, from = 'sent') {
+  const c = CHAINS[f.chain];
+  const ev = tx.filledEvents(receipt.logs, f.router, f.owner).find(e => e.orderHash.toLowerCase() === f.order_hash);
+  if (!ev) return false;
+  const { rowCount } = await db.query(
+    `UPDATE meme_order_fills SET state = 'confirmed', amount_in = $2, delivered = $3, fee = $4, fee_on_output = $5, confirmed_at = now(), recheck_until = NULL, error = NULL
+      WHERE id = $1 AND state = $6`,
+    [f.id, ev.amountIn.toString(), ev.amountOut.toString(), ev.fee.toString(), ev.feeOnOutput, from]);
+  if (!rowCount) return true;
+  const filled = BigInt(await read(f.chain, f.router, ROUTER, 'filled', [f.order_hash]));
+  const { rows: [o] } = await db.query(
+    `UPDATE meme_orders SET filled_in = GREATEST(filled_in, $2), delivered = delivered + $3, last_error = NULL, attempts = 0,
+       state = CASE WHEN GREATEST(filled_in, $2) >= amount_in THEN 'filled' ELSE state END, updated_at = now() WHERE id = $1 RETURNING *`,
+    [f.order_id, filled.toString(), ev.amountOut.toString()]);
+  const source = `${c.label} transaction ${f.tx_hash.slice(0, 10)}…, the Meme Router's Filled event`;
+  // RektBull Points: a rebate of the 1% this fill paid, priced now (rewards/points.js). Never blocks the fill.
+  if (ev.fee > 0n) {
+    await usdOf(quoteOfRow(o))
+      .then(usd => (usd > 0 ? require('../rewards/points').safeCredit({ accountId: o.account_id, source: 'order_fill', ref: f.tx_hash, feeUsd: whole(ev.fee, 18) * usd }) : null))
+      .catch(err => logger.warn('meme orders: a fill\'s Points rebate was not priced', { fill: f.tx_hash, error: err.message }));
+  }
+  if (isBuy(o)) {
+    await alert(o, 'high', `fill:${f.tx_hash}`, o.state === 'filled' ? 'bought' : 'bought in part',
+      `Bought ${fmt(whole(ev.amountOut, o.decimals))} ${o.symbol || 'coins'}, sent to your wallet, for ${nat(ev.amountIn)} of your ${quoteOfRow(o).spendName} (RektBull's fee: ${nat(ev.fee)} ${quoteOfRow(o).spendName}, included). What wasn't used went back to your wallet.`, source);
+  } else {
+    await alert(o, 'high', `fill:${f.tx_hash}`, o.state === 'filled' ? 'sold' : 'sold in part',
+      `Sold ${fmt(whole(ev.amountIn, o.decimals))} ${o.symbol || 'coins'} for ${nat(ev.amountOut)} ${quoteOfRow(o).symbol}, sent to your wallet (RektBull's fee: ${nat(ev.fee)} ${quoteOfRow(o).symbol}).`, source);
+  }
+  return true;
 }
 
 /**
@@ -1034,14 +1067,16 @@ async function sendPublicly(f, failed, age) {
   // The outcome (this fill and the ones after it failed) is recorded before the retry mark is cleared, so an
   // interruption in between leaves it to be tried again, not taken as sent.
   await failed(`it didn't land privately and the usual way refused it: ${m}`);
+  // Read again for 30 minutes all the same (confirmFills): a relay or a node may still hold it, or one after it.
+  await db.query(`UPDATE meme_order_fills SET recheck_until = now() + make_interval(secs => $2) WHERE id = $1`, [f.id, NOT_SEEN_MS / 1000]);
   // Only the same account's: another executor's fills (one before or after a change of key) have nonces of their own.
   const signer = privateSend.signerOf(f.raw_tx);
   const { rows: after } = await db.query(
     `SELECT f.id, f.raw_tx FROM meme_order_fills f JOIN meme_orders o ON o.id = f.order_id WHERE o.chain = $1 AND f.state = 'sent' AND f.nonce > $2`,
     [f.chain, f.nonce]);
   const { rows: later } = await db.query(
-    `UPDATE meme_order_fills SET state = 'failed', error = $2 WHERE id = ANY($1::bigint[]) AND state = 'sent' RETURNING order_id`,
-    [after.filter(r => privateSend.signedBy(r.raw_tx, signer)).map(r => r.id), 'an earlier fill from RektBull\'s executor didn\'t go through, so this one couldn\'t land: it\'s sent again']);
+    `UPDATE meme_order_fills SET state = 'failed', error = $2, recheck_until = now() + make_interval(secs => $3) WHERE id = ANY($1::bigint[]) AND state = 'sent' RETURNING order_id`,
+    [after.filter(r => privateSend.signedBy(r.raw_tx, signer)).map(r => r.id), 'an earlier fill from RektBull\'s executor didn\'t go through, so this one couldn\'t land: it\'s sent again', NOT_SEEN_MS / 1000]);
   if (later.length) await db.query(`UPDATE meme_orders SET next_attempt_at = now(), updated_at = now() WHERE id = ANY($1::bigint[])`, [later.map(r => r.order_id)]);
   await done();
 }
