@@ -124,6 +124,12 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   assert.deepEqual(toSender[0].body.params, ['AQ==', { encoding: 'base64', skipPreflight: true, maxRetries: 0 }]);
   ps._setTransport(async () => { throw Object.assign(new Error('x'), { response: { status: 429 } }); });
   assert.deepEqual(await ps.sendSender('AQ=='), { ok: false, error: 'HTTP 429' });
+  // No answer at all (a timeout, a dropped connection): it may have taken it (#207 review). A connection that never
+  // opened didn't.
+  ps._setTransport(async () => { throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED' }); });
+  assert.deepEqual(await ps.sendSender('AQ=='), { ok: false, error: 'timeout of 5000ms exceeded', unsure: true });
+  ps._setTransport(async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); });
+  assert.deepEqual(await ps.sendSender('AQ=='), { ok: false, error: 'connect ECONNREFUSED' });
   // A refusal in Sender's reply counts as an error (the Services screen), with its URL and key taken out.
   const usage = require('../src/providers/usage');
   const realTrack = usage.track;
@@ -153,11 +159,20 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   // Both at once, the same transaction; either taking it is enough.
   const both = [];
   ps._setTransport(async (url, body) => { both.push(new URL(url).hostname); return url.includes('helius') ? { error: { message: 'Too many requests' } } : { result: 'sig' }; });
-  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: ['jito'] });
+  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: ['jito'], unsure: [] });
   assert.deepEqual(both.sort(), ['beta.helius-rpc.com', 'ny.mainnet.block-engine.jito.wtf']);
   ps._resetSpacing();
   ps._setTransport(async () => ({ error: { message: 'no' } }));
-  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: [] }, 'none: the caller sends it the usual way');
+  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: [], unsure: [] }, 'none: the caller sends it the usual way');
+  // Jito answered no; Sender didn't answer: it may hold it.
+  ps._resetSpacing();
+  ps._setTransport(async url => { if (url.includes('helius')) throw new Error('socket hang up'); return { error: { message: 'no' } }; });
+  assert.deepEqual(await ps.sendSolana('AQ==', tips), { accepted: [], unsure: ['sender'] });
+  // Jito's limit reached on RektBull's side (nothing sent): a definite no.
+  const usageMod = require('../src/providers/usage');
+  const realTrack2 = usageMod.track;
+  usageMod.track = async provider => { throw Object.assign(new Error(`${provider} is switched off`), { isProviderLimit: true }); };
+  try { assert.deepEqual(await ps.sendJito('AQ=='), { ok: false, error: 'jito is switched off' }); } finally { usageMod.track = realTrack2; }
   // Jito's tip accounts unreadable: Sender's alone.
   ps._setTransport(async () => ({ result: [] })); fresh();
   assert.deepEqual((await ps.solanaTips(false)).map(x => x.route), ['sender']);
