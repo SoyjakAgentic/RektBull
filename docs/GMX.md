@@ -202,12 +202,14 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
   that market and side, within a day.
 - **Never automatic.** RektBull holds no key for GMX: nothing is copied without the user's wallet sending it.
+- **Automatic.** A follow can be copied automatically instead (`automatic: true`), under the account's automatic GMX
+  approval while it's on ("Automatic trading" below).
 - **Region and switch.** Copying an open is refused in a blocked region and while `gmx` or `gmx_copy` is paused (new
   follows too); alerts, copying a close and stopping a follow never are.
 
 Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
 
-## Automatic trading (`src/signer/gmx.js`, being built: OPEN_ITEMS 8)
+## Automatic trading (`src/signer/gmx.js`, `src/gmx/auto.js`, being built: OPEN_ITEMS 8)
 
 Approved by the owner on 13 December 2026 (docs/OPEN_ITEMS.md, item 8). The permission is GMX's own subaccounts: the
 user's wallet adds a key RektBull made for that grant alone as a subaccount on GMX's `SubaccountRouter`
@@ -232,6 +234,9 @@ by the signing service, which builds every transaction itself from what the trad
   within `GMX_AUTO_PRICE_BAND_BPS` of GMX's price, inside the terms in force, and only while GMX lists the key;
 - a **close**: the same with a `MarketDecrease` of at most the account's position, needing no terms in force (stopping is
   never blocked);
+- a **stop-loss**: a `StopLossDecrease` of at most the position, triggering only on its losing side of GMX's price and
+  filling at most 3% past its trigger, with `autoCancel` (GMX cancels it once the position closes, so it can never close
+  a later one), needing no terms in force either;
 - a **cancel** of one of the account's open automatic orders (never the user's own);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
@@ -242,7 +247,52 @@ is logged before it's made (`signer.gmx_signatures`, and `key_signatures` as `gm
 against the wrap key's Decrypts with Hyperliquid's). **The most a user can lose** is the margin in their GMX positions
 plus the USDC and WETH they approved to GMX's Router.
 
-Still to build: the grant flow, orders and read-back in the trade service, copying onto GMX, and the page (8b, 8c).
+### The trade service's half (`src/gmx/auto.js`)
+
+**The grant.** `POST /v1/gmx/auto/prepare` (refused in a region blocked for `gmx` or `gmx_auto`, or while `gmx` or
+`gmx_auto` is paused) has the signing service make a key (`gmx-sub-…`) and returns the terms to sign and the one
+transaction the user's wallet sends to the SubaccountRouter: `multicall([sendNativeToken(key, float),
+addSubaccount(key), setSubaccountExpiresAt(key, ORDER_ACTION, the terms' end), setMaxAllowedSubaccountActionCount(key,
+ORDER_ACTION, most orders), setSubaccountAutoTopUpAmount(key, top-up)])`, with the float (0.0005 to 0.05 ETH, 0.003 by
+default) as its value: the key's gas and GMX's execution fees, which GMX refunds to the account as an order executes.
+`POST /v1/gmx/auto/terms` checks the signature is the linked wallet's, of these terms, then sends them to the signing
+service; `POST /v1/gmx/auto/activate` turns the grant on once GMX's DataStore lists the key with an expiry no later
+than the terms' (with an hour's leeway) and orders left. `POST /v1/gmx/auto/stop` is never refused: nothing more is
+sent, and it returns `removeSubaccount(key)` for the wallet to end the key on GMX at once. A grant ends when stopped,
+at its end date, when the account's wallet changes, or a day after it was prepared and never approved; nothing more is
+sent under it then (what's queued is failed), and copies already open stay open in the user's wallet with their
+stop-losses on GMX, which GMX's keepers execute without the key.
+
+**Copies.** A follow of a GMX trader (`gmx/copy.js`) with `automatic: true` is copied under the account's active grant.
+Each pass that reads the trader queues, from their signals of the last hour (each once, so a pass that stops partway
+loses none):
+
+- an **open** of a new position, only within 2 minutes of its signal, only in markets RektBull lists, not while paused
+  or in a blocked region (where the grant was last seen): the follow's collateral in USDC at the trader's leverage,
+  capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount. Not sent once the
+  price has moved more than the follow's `max_drift_pct` against the user since the trader's entry, or without the USDC
+  in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
+  the key before it's signed (with 30% headroom, at most `GMX_AUTO_MAX_GAS_LIMIT`), so what GMX would refuse is never
+  signed.
+- once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then;
+- a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
+  holds one position there, so a later close is of a later position): never more than what the copy opened less
+  whatever reduced that USDC position since the copy executed (the user's own closes, a stop-loss, a liquidation: each
+  executed decrease's actual size, read from GMX's indexer, `positionChanges`; while the indexer is more than 40 blocks
+  behind the chain, it waits), and never more than the position; then the copy's stop-loss is **cancelled** if GMX
+  still holds it. A close keeps trying for 30 minutes, then says to close it on the GMX page.
+
+**Sending and reading back.** The trade service's pass (one at a time, and an account's orders under its own lock,
+which stopping takes too) asks the signing service to sign each at the key's next pending nonce and broadcasts it; it
+never signs again at the same nonce, and only ever sends a signed transaction again as it was. The receipt gives GMX's
+order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
+execute a market order in full or cancel it, with its reason). A transaction not mined in 15 minutes, or whose nonce
+another took, is failed; a row left mid-signing by a restart is failed, never signed afresh.
+
+**The key retired.** Once an ended grant has nothing in flight, its key's leftover ETH (less the gas) is sent back to
+the account's wallet (the signing service signs a sweep only to it), and once that's mined the key is shredded.
+
+Still to build: copying Hyperliquid traders onto GMX, the page, the CLAUDE.md exception and the browser test (8c).
 
 ## Not yet
 

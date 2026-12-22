@@ -228,8 +228,11 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   market-risk opt-ins as the other venues.
 - **Built so far (8a):** the signing service's half (`src/signer/gmx.js`, docs/GMX.md "Automatic trading"): GMX keys
   sealed like Hyperliquid's, the terms, and the rules it signs opens, closes, cancels and sweeps by; the second fee
-  receiver's settings are `GMX_AUTO_UI_FEE_RECEIVER` and `GMX_AUTO_UI_FEE_TENTHS_BPS`. Still to build: the trade
-  service's grant flow, orders and read-back, copying (8b); the page, the CLAUDE.md exception and the browser test (8c).
+  receiver's settings are `GMX_AUTO_UI_FEE_RECEIVER` and `GMX_AUTO_UI_FEE_TENTHS_BPS`. **8b:** the trade service's half
+  (`src/gmx/auto.js`): the grant flow, automatic copies of followed GMX traders (opens, stop-losses, closes sized so the
+  user's own position is never closed, from GMX's indexer), sent and read back from GMX's events, and ended keys emptied
+  back to the user and shredded; the switch `gmx_auto` and the region list `gmx_auto`. Still to build (8c): copying
+  Hyperliquid traders onto GMX, the page, the CLAUDE.md exception and the browser test.
 
 ## 9. Automatic trading when the account's linked wallet changes; copied-share accounting
 
