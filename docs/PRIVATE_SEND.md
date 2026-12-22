@@ -149,7 +149,16 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    refuses (a first send or a retry) gets the same no-op rather than being
    failed at once: a relay may still hold it, and the executor's later
    trades may already be signed above its nonce. Once there's a no-op, it's
-   sent again at each pass until it or the trade lands, for up to 2 hours,
+   sent again at each pass until it or the trade lands. One not mined 10
+   minutes after it was signed is re-signed at the same nonce with a higher
+   fee (30% up, and at least the network's own), recorded before it's sent,
+   the one it replaces kept (`noop_prev`: either may be the one mined, so
+   each is read for a receipt). Never above the chain's ceiling
+   (`NOOP_MAX_FEE_GWEI_<CHAIN>`: 60 gwei on Ethereum, 10 on BNB Chain, 2 on
+   Base, 1 on Arbitrum and Robinhood Chain by default) and only when both fees
+   rise the 10% a node needs; at the ceiling, the owners are told (at most
+   once a day per chain and nonce) how many of the executor's trades wait
+   behind it, and the last one is sent as it is. This goes on for up to 2 hours,
    and after that until the account's mined count is past its nonce: a
    signed no-op can still land, so its nonce stays held. Even then, the
    trade's receipt is read once more before it's failed, in case the trade
