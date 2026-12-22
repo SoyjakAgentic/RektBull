@@ -109,6 +109,23 @@
     const [out] = await send.signAndSendTransaction({ account: sol.account, chain: SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
     return base58(out.signature);
   }
+  /** Whether the connected Solana wallet can sign a transaction without sending it (so a tip can go through Jito or Sender). */
+  const solCanSign = ({ sol = state.sol } = {}) => !!sol?.wallet?.features?.['solana:signTransaction'];
+  /**
+   * Signs a Solana transaction without sending it, after the guard checks it, and returns it signed (base64): the
+   * server checks it's the one it prepared, then sends it through the routes it tips (/v1/trading/proposals/:id/send).
+   */
+  async function solSign(base64, { sol = state.sol, tips = null } = {}) {
+    const sign = sol?.wallet?.features?.['solana:signTransaction'];
+    if (!sign) throw new Error('This wallet can\'t sign a Solana transaction without sending it.');
+    const transaction = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
+    // `tips`: the Trade desk's trade with your tip, as you saved it in this browser ({ lamports, route })
+    await guard().solana(transaction, { address: sol.address, tips });
+    const [out] = await sign.signTransaction({ account: sol.account, chain: SOL_CHAIN, transaction });
+    let bin = '';
+    for (const b of out.signedTransaction) bin += String.fromCharCode(b);
+    return btoa(bin);
+  }
 
   const connected = () => state.provider || state.sol;
 
@@ -604,7 +621,7 @@
     state, el, say, api, short, usd, request, check, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
-    connect, signIn, link, SOL_CHAIN, base58, solSend,
+    connect, signIn, link, SOL_CHAIN, base58, solSend, solSign, solCanSign,
     // Signs a plain message with the connected wallet of a kind ('evm' or 'solana'): a referral withdrawal.
     signText: (kind, message) => signChallenge({ kind, message }),
   };

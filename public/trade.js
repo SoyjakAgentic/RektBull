@@ -3,6 +3,7 @@
   'use strict';
   const { ethers } = window;
   const $ = id => document.getElementById(id);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const DEFAULT_LIMITS = { trade: 500, day: 10000 };
   const ROUTER_ABI = [
     'function setLimits(uint128 perTradeUsd, uint128 perPeriodUsd, uint32 periodSeconds, uint64 validUntil)',
@@ -147,6 +148,8 @@
     ...(isSell() ? { sell_fraction: Number($('fraction').value) / 100 } : { amount_usd: Number($('amount').value) }),
     ...(tradeState.ack ? { acknowledge_risks: true } : {}),
     ...(tradeState.snipe && isSolanaChain() && !isSell() ? { snipe: true } : {}),
+    // The wallet can sign without sending: the server adds the user's tip, and sends it through Jito or Helius Sender.
+    ...(isSolanaChain() && RB.solCanSign() ? { sign_only: true } : {}),
     ...(exitsAsked() ? { exits: { stop_loss: $('x-stop').checked, take_profit: $('x-take').checked, stop_pct: Number($('x-stop-pct').value), take_pct: Number($('x-take-pct').value),
       ...($('x-stop').checked && $('x-trail').checked ? { trail_pct: Number($('x-stop-pct').value) } : {}),
       ...($('x-stop').checked && tradeState.copy && $('x-copy').checked ? { copy_wallet: tradeState.copy.wallet } : {}) } } : {}),
@@ -261,9 +264,17 @@
       el('ul', {}, pv.plan.checks.map(c => el('li', { class: c.ok === false ? 'check-warn' : 'check-ok' }, c.detail))),
       el('p', {}, s.fee ? `RektBull fee: ${s.fee.amount} ${s.fee.asset} (${s.fee.pct}%), ${s.fee.taken_by || 'taken inside the swap'}.` : 'No RektBull fee on this trade.'),
       ...exitsView(s.exits),
+      ...tipView(s.tip),
       el('p', { class: 'muted small', id: 'plan-age' }),
     );
     showAge();
+  }
+  /** Your tip on a Solana trade: to whom, in SOL and dollars, and when it's paid; or why it's left out. */
+  function tipView(t) {
+    if (!t) return [];
+    if (t.none) return [el('p', { class: 'warn small' }, t.none)];
+    const each = t.routes.map(r => `${r.route === 'jito' ? 'Jito' : 'Helius Sender'} ${r.sol} SOL`).join(' + ');
+    return [el('p', {}, `Your tip: ${t.sol} SOL (about $${t.usd}): ${each}. `, el('span', { class: 'small muted' }, t.note))];
   }
   /** The exits placed with the buy: what they are, their worst case, their costs; or why none were added. */
   function exitsView(x) {
@@ -326,14 +337,34 @@
     try {
       say('trade-msg', 'Checking again on a fresh price…');
       t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
+      // Your tip changed since the check you saw (a settings change in another tab): show the new one first (#207 review).
+      const tipNow = tipsKey(t.plan?.summary?.tip?.routes), tipSeen = tipsKey(pv?.plan?.summary?.tip?.routes);
+      if (pv && tipNow !== tipSeen) {
+        await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {});
+        t = null;
+        await previewNow();
+        return say('trade-msg', 'Your tip changed since this trade was checked: it\'s shown again above. Click again to trade.', 'warn');
+      }
+      // This browser can't sign the tip this trade carries (none saved here, or another one): asked before the wallet, with
+      // the trade offered without a tip, the usual way, rather than refused (a sale included) (#207 review).
+      const wrongTip = t.calls?.private ? tipMismatch(t.calls.private.tips) : null;
+      if (wrongTip) {
+        await api('POST', `/v1/trading/proposals/${t.id}/cancel`).catch(() => {});
+        t = null;
+        if (!window.confirm(`${wrongTip}\n\nSend this trade without a tip instead, the usual way (your wallet sends it)?`)) return say('trade-msg', wrongTip, 'bad');
+        const { sign_only: _signOnly, ...untipped } = i;
+        say('trade-msg', 'Checking again without a tip…');
+        t = await api('POST', '/v1/trading/trades', { ...untipped, ...(pv ? { seen: pv.seen } : {}) });
+      }
       say('trade-msg', 'Confirm in your wallet…');
       const toPrompt = Math.round(performance.now() - clickAt);
-      if (t.chain === 'solana') txHash = await sendSolana(t.calls);
+      if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, toPrompt);
+      else if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
         txHash = await sendCalls(t.calls, t.fees, run);
       }
-      await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
+      if (!t.calls.private) await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
       const note = run.stopped ? stoppedNote(run) : '';
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
@@ -452,6 +483,74 @@
     return RB.solSend(calls.transaction);
   }
 
+  /*
+   * Your tip as you saved it in this browser (#207 review): the page's own record, never the server's answer, so a tip the
+   * API slips into a trade (a changed amount or route) is refused before your wallet is asked, and the guard checks it too.
+   */
+  const TIP_KEY = 'rb_tip';
+  const routeName = r => ({ jito: 'Jito', sender: 'Helius Sender', both: 'Jito and Helius Sender' }[r] || r);
+  function tipHere() {
+    try {
+      const t = JSON.parse(localStorage.getItem(TIP_KEY) || 'null');
+      return t && Number.isSafeInteger(t.lamports) && ['jito', 'sender', 'both'].includes(t.route) ? t : null;
+    } catch { return null; }
+  }
+  function keepTipHere(tip) { try { localStorage.setItem(TIP_KEY, JSON.stringify(tip)); } catch { /* then tipped trades are refused here */ } }
+  /** The tips a trade carries, by route, for comparing two of them: 'jito:100000+sender:5000', or '' for none. */
+  const tipsKey = tips => (tips || []).map(x => `${x.route}:${x.lamports}`).sort().join('+');
+  /** Why this trade's tips aren't the tip you saved in this browser, or null when they are. */
+  function tipMismatch(tips) {
+    const here = tipHere();
+    const said = tips.map(x => `${Number(x.lamports) / 1e9} SOL to ${routeName(x.route)}`).join(' and ');
+    if (!here || !here.lamports) return `This trade tips ${said}, but no tip is saved in this browser. Save your settings here (Settings: Solana tip) to tip from this browser, or set the tip to 0.`;
+    const ok = tips.every(x => Number(x.lamports) === here.lamports && (here.route === 'both' || x.route === here.route));
+    return ok ? null : `This trade tips ${said}, but the tip saved in this browser is ${here.lamports / 1e9} SOL to ${routeName(here.route)}. Save your settings here to use the new tip.`;
+  }
+
+  /**
+   * A Solana trade with your tip: the wallet signs it (only), and RektBull sends it to the routes it tips, which marks it
+   * sent. If it hasn't landed after the grace period, the same signed transaction goes the usual way too (it lands once).
+   */
+  async function sendTipped(t, toPrompt) {
+    const calls = t.calls;
+    // Checked before the setup too, so nothing is paid for a trade the page would refuse (#207 review), and again after
+    // it: the tip saved here can change in another tab while the wallet asks.
+    const wrongFirst = tipMismatch(calls.private.tips);
+    if (wrongFirst) throw new Error(wrongFirst);
+    if (calls.setup) {
+      say('trade-msg', `First, a one-time setup for your exits (about ${calls.setup.sol} SOL, once per wallet): confirm it in your wallet, then the buy.`);
+      await RB.solSend(calls.setup.transaction);
+    }
+    const wrong = tipMismatch(calls.private.tips);
+    if (wrong) throw new Error(wrong);
+    const signed = await RB.solSign(calls.transaction, { tips: tipHere() });
+    say('trade-msg', 'Signed. Sending it with your tip…');
+    // Sending again is safe (the same transaction, which lands once): tried again when the answer was lost or the server
+    // couldn't send it just then (#207 review).
+    let r;
+    for (let i = 0; ; i++) {
+      try { r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, click_to_prompt_ms: toPrompt }); break; } catch (err) {
+        if (i >= 2 || (err.status && err.status < 500)) throw err;
+        await sleep(1000 * 2 ** i);
+      }
+    }
+    if (r.grace_ms) setTimeout(() => sendUsualWay(t.id, signed), r.grace_ms);
+    return r.signature;
+  }
+  /** After the grace period, the same signed transaction the usual way too, while it's still sent and not landed. */
+  async function sendUsualWay(id, signed) {
+    for (let i = 0; i < 6; i++) {
+      const p = await api('GET', `/v1/trading/proposals/${id}`).catch(() => null);
+      if (p && p.status !== 'submitted') return;
+      if (p) {
+        try { return await api('POST', `/v1/trading/proposals/${id}/send`, { transaction: signed, public: true }); } catch (err) {
+          if (err.status && err.status < 500 && err.status !== 425) return; // refused for good (not merely too early)
+        }
+      }
+      await sleep(Math.min(16000, 2000 * 2 ** i));
+    }
+  }
+
   async function waitFor(hash) {
     for (let i = 0; i < 120; i++) {
       const r = await req('eth_getTransactionReceipt', [hash]);
@@ -490,6 +589,11 @@
     $('x-stop-pct').value = s.stop_loss_pct; $('x-take-pct').value = s.take_profit_pct; // exits with a Solana buy start from your settings
     $('s-buys').value = s.buy_presets_usd.join(', '); $('s-sells').value = s.sell_presets_pct.join(', ');
     $('s-speed').value = s.send_speed || 'standard';
+    $('s-tip').value = s.send_tip_lamports ? String(s.send_tip_lamports / 1e9) : '0'; $('s-tip-route').value = s.send_tip_route || 'jito';
+    const here = tipHere();
+    const sameHere = !s.send_tip_lamports || (here && here.lamports === s.send_tip_lamports && here.route === s.send_tip_route);
+    $('s-tip-here').hidden = !!sameHere;
+    if (!sameHere) $('s-tip-here').textContent = `Your tip was set on another device or tab${here ? ` (this browser has ${here.lamports / 1e9} SOL, ${routeName(here.route)})` : ''}. Save settings here to tip ${s.send_tip_lamports / 1e9} SOL (${routeName(s.send_tip_route)}) from this browser; until then, Solana trades with a tip are refused here before your wallet is asked.`;
     tradeState.presets = { buy: s.buy_presets_usd, sell: s.sell_presets_pct };
     showPresets();
     applyCopy();
@@ -497,12 +601,15 @@
   const list = v => String(v).split(/[\s,]+/).filter(Boolean).map(Number);
   $('s-save').addEventListener('click', async () => {
     try {
+      const tip = { lamports: Math.round(Number($('s-tip').value || 0) * 1e9), route: $('s-tip-route').value };
       await api('PUT', '/v1/trading/settings', {
         max_trade_usd: Number($('s-max').value), max_tax_bps: Math.round(Number($('s-tax').value) * 100),
         max_round_trip_loss_pct: Number($('s-loss').value), slippage_bps: Math.round(Number($('s-slip').value) * 100),
         stop_loss_pct: Number($('s-stop').value), take_profit_pct: Number($('s-tp').value), auto_exit: $('s-auto').value === 'true',
         buy_presets_usd: list($('s-buys').value), sell_presets_pct: list($('s-sells').value), send_speed: $('s-speed').value,
+        send_tip_lamports: tip.lamports, send_tip_route: tip.route,
       });
+      keepTipHere(tip); // what you typed here, not what the server answers: the tip your wallet may be asked to sign
       say('settings-msg', 'Saved.', 'ok');
       await loadSettings();
       changed({ keepAck: true }); // the limits a preview checked against may have changed
