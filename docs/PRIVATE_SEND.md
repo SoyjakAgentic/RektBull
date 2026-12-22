@@ -357,8 +357,10 @@ and through which route; RektBull never tips for them and never takes any of it.
 - **`SOLANA_JITO_TIP_MAX_LAMPORTS`:** the most one fill tips Jito (default 200,000).
 - **`HELIUS_SENDER_URL`:** Helius Sender's endpoint with RektBull's Helius key
   in it (`https://beta.helius-rpc.com/fast?api-key=…`). A secret: the
-  environment's secret settings, never the repo or chat. Unset (the default),
-  Sender isn't used.
+  environment's secret settings, never the repo or chat. Set on the trade
+  service (fills, budget copies) and on the API (the Trade desk's tips, which
+  the API prepares and sends). Unset (the default), Sender isn't used: on the
+  API, a Trade desk tip on Sender is left out, and the preview says so.
 - **`SOLANA_SENDER_TIP_LAMPORTS`:** Sender's tip (default 5,000, never less).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
