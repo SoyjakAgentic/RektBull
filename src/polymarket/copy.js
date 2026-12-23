@@ -64,6 +64,9 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 const MIN_COPY_USD = 5;
 const LOOKBACK_S = 120;
 const RETRY_AFTER_S = 30; // a copied sale that failed on a read is tried again this long after (retrySales)
+// A copied sale is sent only this soon after its claim was read (#216 review): one that waited longer for its hold (the
+// hold pool's queue) could be sized from before a sale the user made by hand, so it's sized again on a retry instead.
+const SALE = { sizedMaxMs: 5000 };
 const PERIODS = ['day', 'week', 'month', 'all'];
 
 class CopyRefused extends Error {
@@ -423,7 +426,7 @@ async function finish(id, status, x = {}) {
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
-async function send(row, built, { exit = false, lease = readLease.UNFENCED, priced = null } = {}) {
+async function send(row, built, { exit = false, lease = readLease.UNFENCED, priced = null, sizedAt = null } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
   let posting = false; // past the lease's last check: it goes out
   let answer;
@@ -434,6 +437,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     // it themselves.
     let read = false;
     let blocked = null;
+    let again = false; // a sale not sent now, but tried again (retrySales), priced and sized afresh
     try {
       await auto.clobCredentials(); // the key's CLOB credentials, before the hold: a stop never waits for them (#216 review)
       await auto.withKeyHeld(row.session_id, row.follow_id, async (now, follow, alive) => {
@@ -442,7 +446,12 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         if (!blocked && !(follow?.status === 'active' && follow.automatic)) blocked = 'you stopped copying this trader automatically';
         // Priced and sized by the follow as the batch read it (`priced`): settings saved since (a smaller order, a tighter
         // price limit, sales no longer followed) mean this one isn't the user's copy any more (#216 review).
-        if (!blocked && priced && COPY_SETTINGS.some(k => String(follow[k]) !== String(priced[k]))) blocked = 'you changed your copy settings since it was priced';
+        if (!blocked && priced && COPY_SETTINGS.some(k => String(follow[k]) !== String(priced[k]))) { blocked = 'you changed your copy settings since it was priced'; again = exit; }
+        // A sale that waited too long for its hold since it was sized: tried again, sized from a fresh read (#216 review).
+        if (!blocked && exit && sizedAt && Date.now() - sizedAt > SALE.sizedMaxMs) {
+          blocked = `it waited ${Math.round((Date.now() - sizedAt) / 1000)} seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted`;
+          again = true;
+        }
         if (blocked) return;
         // The read's lease, once more just before signing, then checked as the order is posted (#206 review): renewed for
         // LEASE_S, and posted only while most of that is left (lease.held), so no other read can have taken the trader,
@@ -466,6 +475,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         ? `The trader sold, but RektBull couldn't read your key just before selling (${err.message}): nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.`
         : `Not sent: RektBull couldn't read your key just before signing (${err.message}). Nothing was sent.` });
     }
+    if (blocked && again) return await finish(row.id, 'failed', { retry: true, error: `The trader sold, but ${blocked}: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
@@ -481,8 +491,9 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     // posting (the lease), it was never sent.
     // Signed but stopped before posting because the hold was lost: never sent.
     if (err instanceof db.HoldLost && !posting) {
-      return finish(row.id, 'failed', { error: exit
-        ? `The trader sold, but ${err.message} just before selling: nothing was sold. Sell it on this page if you want to.`
+      // Lost before it was signed: a sale is tried again (finish sets a retry only while nothing was signed).
+      return finish(row.id, 'failed', { retry: exit && !sent, error: exit
+        ? `The trader sold, but ${err.message} just before selling: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}`
         : `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
     }
     if (sent && !(err instanceof readLease.LeaseLost && !posting)) {
@@ -673,7 +684,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
   const why = await auto.exitBlockedReason(sess); // a sale is never stopped by a pause or the region
   if (why) return skip(f, sess, sig, `The trader sold, but RektBull can't sell for you: ${why}. Sell it on this page.`);
   const floor = Math.max(0.001, Number(sig.price) - Number(f.max_over_cents) / 100);
-  let held; let after; let claim = copied;
+  let held; let after; let claim = copied; let sizedAt = null;
   try {
     // Read fresh, not from the cache: a copy bought seconds ago, or the trader's sale, must show.
     held = (await markets.positionsFor(sess.wallet, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
@@ -681,6 +692,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     // What the user sold by hand since copying bought is taken off copying's shares first (OPEN_ITEMS 9), whatever the
     // positions read shows: it can lag or leave an outcome out, and a sale sized without it could sell the user's own.
     claim = Math.min(copied, (await claims(sig.token_id, sess.wallet)).get(f.id) || 0);
+    sizedAt = Date.now();
   } catch (err) {
     return record(f, sess, sig, { status: 'failed', retry: true, price_limit: floor, error: `The trader sold, but your positions or trades couldn't be read from Polymarket (${err.message}): nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
   }
@@ -717,7 +729,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     if (Number(built.summary.price) < floor) {
       return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
-    return await send(row, built, { exit: true, lease, priced: f });
+    return await send(row, built, { exit: true, lease, priced: f, sizedAt });
   } catch (err) {
     if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
@@ -1149,5 +1161,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _send: send, _claims: claims, retrySales,
+  _send: send, _claims: claims, _sale: SALE, retrySales,
 };

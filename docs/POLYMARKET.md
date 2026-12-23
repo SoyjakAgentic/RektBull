@@ -393,8 +393,10 @@ never waits.
   again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
   it's a failed copy on the page; a sale says nothing was sold yet and that it's tried again (below).
 - **A copied sale that failed on a read is tried again** (`retrySales` in `src/polymarket/copy.js`): one that failed
-  because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, before
-  anything was signed. It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
+  because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, or whose hold
+  couldn't be started or was lost, before anything was signed. So is one whose settings changed while it was priced, and
+  one that waited more than 5 seconds for its hold after it was sized (a sale the user made by hand meanwhile might not
+  be counted): it's sized again from a fresh read. It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
   first try (copyOne), for as long as the trader's sale is recent enough to copy (`POLYMARKET_COPY_MAX_AGE_S`) and the
   trader hasn't traded that outcome since: a later trade of theirs there is copied in its own order, never after a sale
   that came before it. The try takes over the same copy order, so a trade is still copied at most once. A try that
@@ -442,7 +444,8 @@ stopped or a wallet change that lands meanwhile waits for that one order (its si
 out at 15 seconds; the key's API credentials are loaded before anything is held), and nothing is signed after it. The
 hold's connection is checked just before the order is signed and just before it's posted: lost, its rows are no longer
 held (a stop may have gone through), so nothing is sent. A copy is sent only with the settings it was priced by: a
-change saved meanwhile (a smaller order, a tighter price limit, sales no longer followed) refuses it. The admin panel's
+change saved meanwhile (a smaller order, a tighter price limit, sales no longer followed) refuses it; a sale refused so
+is tried again with the settings as they are then (below). The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
 ## Top traders, ranked by RektBull

@@ -474,6 +474,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
+    assert.ok(unread.retry_at, 'tried again (#216 review: a hold that can\'t be started)');
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The follow can't be read just before the sale is copied: the signal is already recorded, so no later pass copies
     // it; nothing is sold, and the user is told to sell it themselves.
@@ -864,8 +865,13 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       assert.equal(sent.length, n, 'nothing sent');
       const lost = await last();
       assert.equal(lost.status, 'failed'); assert.match(lost.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
-      if (at === 1) assert.equal(lost.order_hash, null, 'not signed');
-      else assert.ok(lost.order_hash && lost.signed_at, 'signed, never posted');
+      if (at === 1) {
+        assert.equal(lost.order_hash, null, 'not signed');
+        assert.ok(lost.retry_at, 'tried again'); assert.match(lost.error, /nothing was sold yet\. RektBull tries again/);
+      } else {
+        assert.ok(lost.order_hash && lost.signed_at, 'signed, never posted');
+        assert.equal(lost.retry_at, null, 'signed: never tried again'); assert.match(lost.error, /Sell it on this page/);
+      }
     }
     // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
     const ctx = desk.context;
@@ -880,8 +886,27 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     } finally { desk.context = ctx; }
     assert.equal(sent.length, n, 'nothing signed or sent');
     const changed = await last();
-    assert.equal(changed.status, 'refused'); assert.match(changed.error, /Not sent: you changed your copy settings since it was priced\. Nothing was sent\./);
+    // A sale is tried again, priced by the settings as they are then (#220).
+    assert.equal(changed.status, 'failed'); assert.match(changed.error, /The trader sold, but you changed your copy settings since it was priced: nothing was sold yet\. RektBull tries again/);
+    assert.ok(changed.retry_at, 'tried again');
     await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1 WHERE id = $1', [follow.id]);
+    // A sale that waited too long for its hold after it was sized (a hand sale meanwhile might not be counted): not sent,
+    // tried again, and then sized and sold from a fresh read (#216 review).
+    const sizedMax = copy._sale.sizedMaxMs;
+    copy._sale.sizedMaxMs = 50;
+    db.holdTx = fn => new Promise(r => setTimeout(r, 120)).then(() => tx0(fn)); // the hold pool's queue
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { db.holdTx = tx0; copy._sale.sizedMaxMs = sizedMax; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const waited = await last();
+    assert.equal(waited.status, 'failed'); assert.match(waited.error, /it waited \d+ seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted: nothing was sold yet/);
+    assert.ok(waited.retry_at);
+    await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [waited.id]);
+    assert.equal(await copy.retrySales(LEADER), 1);
+    assert.equal(sent.length, n + 1, 'sized again and sold');
+    assert.equal((await db.query('SELECT status FROM polymarket_copy_orders WHERE id = $1', [waited.id])).rows[0].status, 'filled');
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
