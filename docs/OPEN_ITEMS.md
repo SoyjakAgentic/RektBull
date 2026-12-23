@@ -14,14 +14,15 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
 | 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
-| 10 | Deleting data while a permission is being made | Code | To build |
+| 10 | Deleting data while a permission is being made | Code | Built (22 Dec 2026); done once merged |
 | 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
-| 12 | Meme order fills failed by a refusal that a node still holds | Code | To build |
-| 13 | A budget no-op whose fee is too low to be mined | Code | To build |
+| 12 | Meme order fills failed by a refusal that a node still holds | Code | Built (22 Dec 2026); done once merged |
+| 13 | A budget no-op whose fee is too low to be mined | Code | Built (22 Dec 2026); done once merged |
 | 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
 | 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
 | 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
+| 18 | Up or Down: short crypto rounds on Polymarket | Code | Approved 22 Dec 2026; to build after items 12, 13, 10 and 9 |
 
 ## 1. Key storage for the agent keys
 
@@ -330,6 +331,18 @@ The same goes for anything else the deletion clears: a Polymarket copy follow sa
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
 
+**Built (22 December 2026).** `deleteMine` now locks the account row (`FOR UPDATE`) in its own transaction and runs every
+check inside it. Grants, permissions, Session Keys, orders and follows are all saved with a foreign key to the account,
+and that insert takes a key-share lock on the account row, which waits on the deletion's. So one being saved as the
+deletion starts is either seen by its checks (it committed first: refused) or saved after the deletion commits, as
+something done since; no creating path needed a lock of its own. Two paths don't insert. An order going from prepared
+to open: the deletion locks the account's order rows and reads their states, so one opened meanwhile refuses it, and
+one opened after finds its row gone. Saving a follow's settings writes only an active follow, and the deletion's own
+update re-reads the row it waited on, so a save is either cleared by the deletion or finds the follow stopped. A
+Polymarket Session Key that is still pending already refuses the deletion. Tested in `test/privacy.test.js`: an Aster
+grant saved, and a Solana order opened, while the deletion waits. Each test fails on the old code, and the order test
+fails with the order lock left out.
+
 ## 11. The contracts tests read live price feeds
 
 **Done (16 December 2026).** Found on PR #191's CI (a run on commit 5e8503d; it passed on the next commit), and again on
@@ -354,6 +367,15 @@ recorded. This was possible before the private-send recovery work. Its public re
 reached) makes it a little more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and
 record any that landed.
 
+**Built (22 December 2026).** A fill failed this way (the refused one, and the executor's later ones it failed) gets
+`recheck_until`, 30 minutes on (migration 100). Until then the confirmation pass (`confirmFills`) reads its receipt
+again; one that landed with its order's Filled event is recorded as any fill (`record`): its delivery, the router's
+filled amount, its alert and its Points rebate, once (only while the row is still failed). Reverted, or holding no
+fill of its order, it's read no more. The failure and its `recheck_until` are one write; the router's filled amount is
+read before anything is written, and the fill and its order are written in one transaction, so a read or write that
+fails leaves the fill due its recheck (CodeRabbit on PR #211). A receipt that can't be read holds the chain's other fills
+to the next pass, as for a sent fill. Tested in `test/memeOrders.test.js` (step 9).
+
 ## 13. A budget no-op whose fee is too low to be mined
 
 Found by CodeRabbit on PR #192 (review 6351409949). A no-op put at a budget trade's nonce
@@ -369,6 +391,16 @@ isn't mined.
 The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
 by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
 both; until then, the alert above should also say how many trades are held this way.
+
+**Built (22 December 2026).** A no-op not mined 10 minutes after it was signed (`noop_at`, migration 101) is re-signed
+at the same nonce, 30% up and at least the network's fee (`noOpFor`'s `over`), recorded before it's sent, the one it
+replaces kept in `noop_prev` (the confirmation pass reads each for a receipt: any of them landing ends the trade). Never
+above the chain's ceiling (`NOOP_MAX_FEE_GWEI_<CHAIN>`, `noOpCeiling`), and only when both fees rise the 10% a node needs;
+past it, the owners are alerted (`noOpStuck`, kind `budget_noop`, at most once a day per chain and nonce) with how many
+of the executor's trades on that chain wait behind it and how many are held by a no-op of their own, and the last one is
+sent again. Re-pricing is tried again 10 minutes on, not every pass. Meme and DEX budgets alike (they share the
+executor). Tested in `test/dexBudgets.test.js` (the raises, the ceiling, the alert, an earlier no-op mined) and
+`test/memeBudgets.test.js`.
 
 ## 14. Launch prerequisites
 
@@ -491,3 +523,21 @@ For it: more than 550 markets (equities, commodities, FX, pre-IPO), no trading f
 as GMX, users' margin in their own onchain pool with withdrawals only to their linked wallet, and four audits. **What
 would change the answer:** a trading API on mainnet, a key that can trade but never withdraw, an integrator fee, and
 per-trader data. Owner: ask Variational's team about all four (the address on its API page).
+
+## 18. Up or Down: short crypto rounds on Polymarket
+
+Asked by the owner, 22 December 2026: a page for betting whether BTC, ETH, SOL and other coins go up or down over a
+short round. **Built on Polymarket's own crypto up/down markets**, not RektBull's own pools: the user's wallet signs each
+order through the Polymarket desk as now, with RektBull's builder code (`POLYMARKET_BUILDER_CODE`, fills only), and
+winnings are claimed through the usual redeem (its 10% profit share). Polymarket is the operator, its books are deep,
+and nothing new holds user money. A pool of RektBull's own would hold user funds in a contract, need a price feed, its own
+audit, and likely a gambling licence; not planned.
+
+- **The page:** a coin and a round length, the round's countdown, its price to beat and the live price, Up and Down at
+  their prices, one tap with a stake in pUSD, the user's open rounds and results. The page says plainly that a round
+  is close to a coin flip and the stake can be lost in minutes, and shows Polymarket's own fee on these markets
+  with RektBull's before each bet. Region rules and the signing guard as on the Polymarket desk.
+- **Before building:** check the markets Polymarket lists now (coins, round lengths, how each resolves, its source) and
+  its fees on them.
+- **Order (decided 22 December 2026):** after items 12, 13, 10 and 9 (smaller fixes about recording and permissions),
+  before items 8, 1, 2, 7, 15 and 16. It adds no new kind of risk, so launch doesn't wait on it.
