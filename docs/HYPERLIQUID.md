@@ -72,6 +72,12 @@ one exception to CLAUDE.md's rule that session-key limits are enforced
 onchain. The owner approved it, because Hyperliquid has no onchain spend
 limits for agents.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Hyperliquid grant ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
+then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its
+copy follows stop too. Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+
 ### The signing service (built 9 December 2026)
 
 The trade service decides what to trade; it can't sign. Only the signing service (`SERVICE_ROLE=signer`, its own
