@@ -384,14 +384,27 @@ never waits.
   on again with it. While they stay on, only that wallet can make the follow copy more (automatic turned on, a larger
   order or price limit, a shorter time left or a smaller trade from the trader, sales followed; `other_wallet`
   otherwise); copying less, and turning thin books off, are open to any wallet signed in to the account. A copied sale
-  into a thin book whose thin-books choice can't be read sells nothing and says so, so the user can sell it themselves.
+  into a thin book whose thin-books choice can't be read sells nothing yet and says so (it's tried again, below).
 - **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
   planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
-  may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
+  may have just landed): a copied sale says so, and that it's tried again (below).
 - **Each trade is copied with the follow as it is then**, read again per trade, so a stop or a change saved during a
   pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass reads it
   again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
-  it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
+  it's a failed copy on the page; a sale says nothing was sold yet and that it's tried again (below).
+- **A copied sale that failed on a read is tried again** (`retrySales` in `src/polymarket/copy.js`): one that failed
+  because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, or whose hold
+  couldn't be started or was lost, before anything was signed. So is one whose settings changed while it was priced, and
+  one sized more than 5 seconds before it would go out (a sale the user made by hand meanwhile might not be counted):
+  checked after its hold is taken and again after the hold's checks, before anything is signed, and it's sized again
+  from a fresh read. Found that late once it's signed, it's never posted, and it isn't tried again (as for a hold lost
+  then). It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
+  first try (copyOne), for as long as the trader's sale is recent enough to copy (`POLYMARKET_COPY_MAX_AGE_S`) and the
+  trader hasn't traded that outcome since, by when the trades were made, not when RektBull found them: a later trade
+  of theirs there is copied in its own order, never after a sale that came before it. A sale that can't be tried again
+  for that reason doesn't take a place in the pass's batch of traders to try. The try takes over the same copy order, so a trade is still copied at most once. A try that
+  fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
+  The page says so, and that the user can sell it themselves to get out now.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
@@ -438,8 +451,45 @@ Each check waits at most 2 seconds for an answer (no answer counts as lost), and
 idle for 90 seconds, so a connection that died unseen can't keep a stop waiting. A copy's read lease is checked last,
 after that check, just before the post. A copy is sent only with the settings it was priced by: a change saved meanwhile
 (a smaller order, a tighter price limit, sales no longer followed) refuses it; a sale is refused only for the settings
-a sale uses (copying on, sales followed, the price limit, thin books), not a buy's amount or market filters. The admin panel's
+a sale uses (copying on, sales followed, the price limit, thin books), not a buy's amount or market filters, and a sale
+refused so is tried again with the settings as they are then (below). The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
+
+## Up or Down
+
+Polymarket's short crypto markets ask whether a coin ends a window at or above where it began. The Predictions page has
+a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GET /v1/polymarket/updown?coin=&interval=`):
+
+- **Coins and windows:** Bitcoin, Ethereum, Solana, XRP, Dogecoin, BNB and HYPE; 5 minutes, 15 minutes, 1 hour, 4 hours
+  and 1 day. Polymarket opens one market per coin and window, back to back. The card shows the open window and the next
+  one, with a countdown.
+- **Found by slug:** Polymarket names each window's event `{coin}-updown-{5m|15m|1h|4h|1d}-{start in unix seconds}`.
+  5-minute, 15-minute and hourly windows start on the clock (UTC). 4-hour windows start at midnight, 4, 8, 12, 16 and 20
+  o'clock New York time; daily ones at noon New York time. For those two the reader also tries an hour either side, for
+  the days the clocks change. (Read live from Gamma on 22 December 2026; Gamma's `end_date_min` filter was failing that
+  day, and without it a series lists old windows, so the reader asks by slug.)
+- **How a window resolves:** "Up" if Chainlink's 60-second average price (TWAP) of the coin at the end is at least the
+  one at the start, otherwise "Down". Polymarket's own rules text and resolution source (a Chainlink data stream) are
+  shown with each window, and they decide.
+- **Prices** are the live order book's best bid and ask for Up and for Down (2-second cache); the next window shows
+  Gamma's last prices. The card reads again every 5 seconds while it's on screen, and not for a minute after the API's
+  per-visitor limit (`API_RATE_LIMIT_PER_MINUTE`, 120 by default and at least 60, shared with the rest of the page)
+  refused a read. A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
+  until the chosen one's own read arrives (#217 review).
+- **Coinbase, for reference only:** the coin's price on Coinbase Exchange now, and the open of Coinbase's 1-minute
+  candle when the window began, each named. The card says that Chainlink's average decides, and it can differ from
+  Coinbase's, so a window can be decided the other way from what Coinbase shows. Gamma gives no "price to beat".
+- **Fees:** these markets carry Polymarket's own taker fee, `shares × rate × price × (1 − price)` from the market's
+  `feeSchedule` (5% for Bitcoin's 5- and 15-minute windows and 1% for the rest, on 22 December 2026; read from each
+  market, never assumed). The card shows it as a share of what's paid at today's price, with RektBull's main builder
+  fee on top. Makers pay no Polymarket fee.
+- **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
+  `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
+  signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. A prepared
+  bet is sent at most once: it's cleared as it's sent, so a send that fails after Polymarket took it (its answer
+  couldn't be recorded) needs a new preparation, never a second click, and the result names its own market. After
+  sending, the card keeps Polymarket's answer: a position shows only for what filled.
 
 ## Top traders, ranked by RektBull
 
@@ -512,6 +562,9 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/polymarketAuto.test.js`: the disclosures, turning it on and off, the AI's entries within the limits, the fee
   on fills only, region blocks, stopping; a `delayed` or lost answer counted in full and reconciled; the Predictions
   pause; and the plaintext key refused outside the tests.
+- `test/polymarketUpdown.test.js`: Up or Down windows' start times (on the clock, New York's 4-hour and noon windows,
+  winter and summer), the open and next window read by slug with their books, Coinbase's reference prices, and what's
+  said when a window, a book or Coinbase can't be read.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.
@@ -519,4 +572,5 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/browser/predictions.js`: the page in Chromium. It covers credentials
   from a ClobAuth signature, an order signed by the wallet and sent from the
   browser with correct L2 headers, and checks the server never stored the
-  credentials.
+  credentials. Up or Down: the open window with its fee and Coinbase's reference prices, and a bet on Up signed by the
+  wallet with the main builder code, sent once even when its answer can't be recorded.
