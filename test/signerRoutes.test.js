@@ -46,7 +46,15 @@ test('the signing service signs only for the trade service; the API may only han
     assert.ok(passed(await call(p, TRADE)));
     assert.equal((await call(p, API)).status, 403, 'the API never makes or shreds a key');
   }
-  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms', '/internal/signer/hl/keys', '/internal/signer/hl/keys/shred']) {
+  // GMX's (signer/gmx.js): the same callers. (Past the caller check a request may still be refused with 503, automatic
+  // GMX trading being off here, so only the 403s tell.)
+  for (const p of ['/internal/signer/gmx/sign', '/internal/signer/gmx/keys', '/internal/signer/gmx/keys/shred']) {
+    assert.notEqual((await call(p, TRADE)).status, 403);
+    assert.equal((await call(p, API)).status, 403, 'the API never asks for a GMX signature or key');
+  }
+  assert.ok(passed(await call('/internal/signer/gmx/terms', API)));
+  for (const p of ['/internal/signer/hl/sign', '/internal/signer/hl/terms', '/internal/signer/hl/keys', '/internal/signer/hl/keys/shred',
+    '/internal/signer/gmx/sign', '/internal/signer/gmx/terms', '/internal/signer/gmx/keys', '/internal/signer/gmx/keys/shred']) {
     assert.equal((await call(p, 'someone@else.iam.gserviceaccount.com')).status, 403);
     assert.equal((await call(p, null)).status, 403);
   }

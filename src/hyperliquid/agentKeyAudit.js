@@ -4,8 +4,9 @@
  *
  * The signing service writes every signature it makes to key_signatures before it signs (signer/policy.js). KMS's Data
  * Access audit log records every use of a key:
- *   - a sealed key (envelope storage, signer/keystore.js) is opened with one Decrypt on the wrap key per signature, so
- *     the wrap key's successful Decrypts are compared with the signatures logged for all sealed keys together: more
+ *   - a sealed key (envelope storage, signer/keystore.js; Hyperliquid's and GMX's) is opened with one Decrypt on the wrap
+ *     key per signature, so the wrap key's successful Decrypts are compared with the signatures logged for all sealed keys
+ *     together: more
  *     Decrypts than signatures is an alarm (someone opened sealed keys RektBull didn't sign with), and so is a day with
  *     signatures but no Decrypts in the log (the log is off or incomplete, so nothing could be checked);
  *   - an HSM key (hsm storage) signs in KMS, so each key's AsymmetricSign entries are compared with what was logged for
@@ -142,7 +143,11 @@ async function check({ day, from, to }) {
   // sealed key's.
   const byVersion = new Map(known.map(k => [k.key_version, [k.address]]));
   if (wrap) {
-    const { rows: sealed } = await db.query(`SELECT address FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
+    // The wrap key also opens the GMX subaccount keys the signing service keeps (signer/gmx.js), one Decrypt per
+    // signature it logs as gmx:…, so their signatures count against its Decrypts too.
+    const { rows: sealed } = await db.query(
+      `SELECT address FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL
+       UNION SELECT DISTINCT signer FROM key_signatures WHERE purpose LIKE 'gmx:%'`);
     byVersion.set(wrap, sealed.map(k => k.address));
   }
   const { rows: logged } = await db.query(

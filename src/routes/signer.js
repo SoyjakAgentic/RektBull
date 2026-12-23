@@ -1,6 +1,6 @@
 /**
  * The signing service's only routes (SERVICE_ROLE=signer, src/signer/): the trade service asks it to sign a Hyperliquid
- * automatic-trading action and to make and shred the agent keys it keeps, and the API sends it the terms a user just
+ * automatic-trading action (or a GMX one, signer/gmx.js) and to make and shred the agent keys it keeps, and the API sends it the terms a user just
  * signed. Private: Cloud Run lets only those two services' accounts call it (its invokers) and checks the ID token
  * before a request gets here; this checks the token names the right one too: signing and keys only for SIGNER_CALLERS
  * (the trade service), terms for those or SIGNER_TERMS_CALLERS (the API, which is public-facing, so it can never ask for
@@ -10,6 +10,7 @@ const express = require('express');
 const env = require('../config/env');
 const policy = require('../signer/policy');
 const keystore = require('../signer/keystore');
+const gmx = require('../signer/gmx');
 
 /** The claims of a JWT, read without checking its signature (Cloud Run has checked it), or null. */
 function claimsOf(raw) {
@@ -55,6 +56,11 @@ function router() {
   // The trade service asks for a grant's agent key to be made (it gets the address) and shredded (signer/keystore.js).
   r.post('/internal/signer/hl/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'hyperliquid' })));
   r.post('/internal/signer/hl/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'hyperliquid' })));
+  // GMX automatic trading (signer/gmx.js): the same, for a grant's GMX subaccount key.
+  r.post('/internal/signer/gmx/sign', caller(signers), answer(b => gmx.sign(b)));
+  r.post('/internal/signer/gmx/terms', caller(termsSenders), answer(b => gmx.receiveTerms(b)));
+  r.post('/internal/signer/gmx/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'gmx' })));
+  r.post('/internal/signer/gmx/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'gmx' })));
   return r;
 }
 
