@@ -212,6 +212,18 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   assert.equal(p.addresses.receiver.toLowerCase(), s.account, 'what the close frees goes to the account');
   assert.equal(p.numbers.initialCollateralDeltaAmount, 0n);
 
+  // A stop-loss: on the losing side only, at most 3% past its trigger, never over the position; ended terms don't stop it.
+  const stopReq = (o = {}) => base(s, 'stop', { market: ETH, is_long: true, size_usd: String(o.size ?? 250), trigger_price: String(o.trigger ?? (PX * 95n) / 100n), acceptable_price: String(o.acceptable ?? (PX * 95n * 99n) / 10000n), execution_fee: String(FEE) });
+  const st = decode((await gmx.sign(stopReq(), { now: later })).raw).calls[1].args[1];
+  assert.equal(Number(st.orderType), C.ORDER_TYPE.StopLossDecrease);
+  assert.equal(st.numbers.triggerPrice, (PX * 95n) / 100n);
+  assert.equal(st.autoCancel, true, 'GMX cancels it once the position closes');
+  assert.equal(st.addresses.uiFeeReceiver.toLowerCase(), AUTO_FEE, 'so the key can cancel it, as an automatic order');
+  await assert.rejects(gmx.sign(stopReq({ trigger: (PX * 105n) / 100n, acceptable: (PX * 104n) / 100n }), { now: later }), refused('bad_trigger'), 'a long\'s stop above the price would close it at once');
+  await assert.rejects(gmx.sign(stopReq({ acceptable: (PX * 95n * 96n) / 10000n }), { now: later }), refused('outside_band'), '4% past the trigger');
+  await assert.rejects(gmx.sign(stopReq({ size: 300 }), { now: later }), refused('over_position'));
+  await assert.rejects(gmx.sign(stopReq({ trigger: 0, acceptable: 0 }), { now: later }), refused('bad_trigger'), 'a trigger of zero is no stop-loss (#219 review)');
+
   const key = '0x' + 'ab'.repeat(32);
   const cancel = base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } });
   s.orders = [{ key, ui_fee_receiver: '0x' + '11'.repeat(20) }];
@@ -233,6 +245,13 @@ test('a sweep goes only to the account, only what the key holds less its gas; a 
   assert.equal(d.data, '0x');
   assert.equal(d.value, s.balance - gasCost);
   await assert.rejects(gmx.sign({ ...sweep(1000), account: ethers.Wallet.createRandom().address.toLowerCase() }), refused('wrong_account'), 'never to another address');
+  // Arbitrum's gas for a transfer is over 21,000 (its L1 data cost): the estimate is signed, and paid for out of the value.
+  const arb = 32000n;
+  const big = { ...sweep(s.balance - 21000n * 100000000n), gas: { ...sweep(0).gas, gas_limit: Number(arb) } };
+  await assert.rejects(gmx.sign(big), refused('over_balance'), 'the gas still comes out of what the key holds');
+  const d2 = decode((await gmx.sign({ ...big, sweep: { value: String(s.balance - arb * 100000000n) } })).raw);
+  assert.equal(d2.to, s.account);
+  assert.equal(d2.value, s.balance - arb * 100000000n);
 
   await keystore.shred({ venue: 'gmx', key_id: s.keyId, account_id: '41', reason: 'test' });
   await assert.rejects(gmx.sign(sweep(1000)), refused('agent_key_disabled'));

@@ -27,6 +27,9 @@ const C = require('./constants');
 
 const SUBACCOUNT_ROUTER = '0x63e3ffcf0bbc43f2ed253134eba534e31a268509';
 
+/** The most a grant may ask of GMX, the same in the trade service (gmx/auto.js) and the page's signing guard. */
+const GRANT_CAPS = Object.freeze({ maxDays: 30, maxCount: 5000, maxFloatEth: 0.05, maxTopUpEth: 0.005 });
+
 const ROUTER = new ethers.Interface([
   'function multicall(bytes[] data) payable returns (bytes[] results)',
   'function sendWnt(address receiver, uint256 amount) payable',
@@ -109,4 +112,4 @@ function whyNot(st, { nowS = Math.floor(Date.now() / 1000), marginS = 60 } = {})
   return null;
 }
 
-module.exports = { SUBACCOUNT_ROUTER, ROUTER, DATA_STORE, KEYS, ORDER_ACTION, status, whyNot };
+module.exports = { SUBACCOUNT_ROUTER, GRANT_CAPS, ROUTER, DATA_STORE, KEYS, ORDER_ACTION, status, whyNot };
