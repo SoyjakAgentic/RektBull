@@ -299,6 +299,34 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(sent.length, n + 1, 'only the order sent before the stop');
   });
 
+  await t.test('an entry loads the key\'s credentials before the hold, and sends nothing once the hold is lost (#216 review)', async () => {
+    await db.query(`UPDATE polymarket_sessions SET status = 'active', ended_at = NULL WHERE id = $1`, [sess.id]);
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+    const key = (await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [sess.id])).rows[0];
+    const n = sent.length;
+    const tx0 = db.holdTx; const get0 = pm.http.get;
+    for (const at of [1, 2]) { // lost just before signing, or after signing and before posting
+      auto.resetCredentials();
+      const seen = [];
+      pm.http.get = (url, ...a) => { if (url.endsWith('/auth/derive-api-key')) seen.push('credentials'); return get0(url, ...a); };
+      db.holdTx = fn => { seen.push('hold'); return tx0(async (c, alive) => {
+        const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
+        let calls = 0;
+        return fn(c, async () => {
+          if (++calls === at) { await db.query('SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); }
+          return alive();
+        });
+      }); };
+      let r;
+      try { r = await auto.place(key, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }); } finally { db.holdTx = tx0; pm.http.get = get0; }
+      assert.deepStrictEqual(seen, ['credentials', 'hold'], 'a stop never waits for the credentials');
+      assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost .* just before it was sent\. Nothing was sent\./);
+      assert.equal(sent.length, n, 'nothing sent');
+      if (at === 1) assert.equal(r.order_hash, null, 'not signed');
+      else assert.ok(r.order_hash, 'signed, never posted');
+    }
+  });
+
   await t.test('the worker ends keys past the user\'s stop date', async () => {
     await db.query(`UPDATE polymarket_sessions SET status = 'revoked'`);
     const out = await auto.start(acct, { accept: true, max_order_usd: 50, max_day_usd: 80, stop_days: 1 }, { country: 'MX' });

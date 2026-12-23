@@ -567,8 +567,10 @@ const followActive = async (id, c = db, held = '') => (await c.query(`SELECT 1 F
  */
 async function grantRefusal(g, m, intent, c = null) {
   const q = c || db; const held = c ? 'FOR SHARE' : '';
-  if (intent.follow_id && !(await followActive(intent.follow_id, q, held))) return 'Not opened: you stopped copying this trader. Nothing was sent.';
+  // The grant first, then the follow: the order a wallet change ends them in (auth/walletChange.js), so the two never
+  // wait for each other (#216 review).
   const { rows: [now] } = await q.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1 ${held}`, [g.id]);
+  if (intent.follow_id && !(await followActive(intent.follow_id, q, held))) return 'Not opened: you stopped copying this trader. Nothing was sent.';
   if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return 'The automatic-trading grant ended before this was sent. Nothing was sent.';
   const still = marketRefusal(m, now.opt_ins || []);
   return still ? `Not opened: automatic trading doesn't open positions in ${intent.symbol} now (${still}). Nothing was sent.` : null;
@@ -580,9 +582,9 @@ async function grantRefusal(g, m, intent, c = null) {
  * stopped or a wallet change that lands meanwhile waits for that one opening, and nothing is placed once it has. The
  * refusal, or null and fn's own result: { refused } or { out }.
  */
-const withGrantHeld = (g, m, intent, fn) => db.holdTx(async c => { // from the hold pool: see db.holdTx
+const withGrantHeld = (g, m, intent, fn) => db.holdTx(async (c, alive) => { // from the hold pool: see db.holdTx
   const refused = await grantRefusal(g, m, intent, c);
-  return refused ? { refused } : { out: await fn() };
+  return refused ? { refused } : { out: await fn(alive) };
 });
 
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
@@ -687,7 +689,10 @@ async function execute(row) {
       const qty = A.toStep(Number(intent.size_usd) / m.mark, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
       // The last read of the grant and the follow, held until the order and its exits are placed (withGrantHeld).
-      const h = await withGrantHeld(g, m, intent, async () => {
+      const h = await withGrantHeld(g, m, intent, async alive => {
+        // Placed only while the grant (and follow) are still held (#216 review): a hold lost, and so maybe a revoke gone
+        // through, places nothing. Its stop-loss and take-profit, once it's placed, still are: they only protect it.
+        await alive();
         // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
         inFlight = true;
         const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);

@@ -42,22 +42,35 @@ const query = (text, params) => getPool().query(text, params);
 /** Runs fn(client) inside one transaction; rolls back if it throws. */
 const tx = fn => inTx(getPool(), fn);
 
+/** The hold's connection was lost: its rows are no longer held, so nothing may be signed or sent under it. */
+class HoldLost extends Error {
+  constructor(cause) { super(`the hold on its rows was lost (${cause?.message || 'connection lost'})`); this.name = 'HoldLost'; }
+}
+
 /**
  * A transaction on the hold pool (getHoldPool) that holds rows (FOR SHARE) while an order is sent and answered. fn's
  * other reads and writes go through the main pool as usual. The hold itself only reads and locks, so once fn has
  * returned, a COMMIT that fails loses nothing: fn's result stands, and a confirmed order is never taken for an unknown
  * one (#216 review). A connection lost while held fails the hold's next query, never the process.
+ *
+ * fn(client, alive): alive() resolves only while the hold still holds its rows (its connection answers), and throws
+ * HoldLost otherwise. A lost connection releases the rows, so a stop may already have gone through: senders call it just
+ * before signing and just before posting, and send nothing once it throws (#216 review).
  */
 async function holdTx(fn) {
   const client = await getHoldPool().connect();
   let broken;
   const onError = err => { broken = err; };
   client.on('error', onError);
+  const alive = async () => {
+    if (broken) throw new HoldLost(broken);
+    try { await client.query('SELECT 1'); } catch (err) { broken = broken || err; throw new HoldLost(err); }
+  };
   try {
     await client.query('BEGIN');
     let out;
     try {
-      out = await fn(client);
+      out = await fn(client, alive);
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
@@ -90,4 +103,4 @@ async function inTx(p, fn) {
   }
 }
 
-module.exports = { query, tx, holdTx, getPool, getHoldPool, NoDatabaseError };
+module.exports = { query, tx, holdTx, getPool, getHoldPool, NoDatabaseError, HoldLost };
