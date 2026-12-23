@@ -263,7 +263,7 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   assert.equal((await post('/v1/gmx/copy/follows', { leader: ethers.Wallet.createRandom().address })).status, 503);
   const page = await (await fetch(base + '/v1/gmx/copy', { headers: auth })).json();
   assert.deepEqual(page.signals.map(s => [s.kind, s.copyable]), [['open', true], ['close', true]]);
-  assert.match(page.never_automatic, /Nothing is ever copied for you/);
+  assert.match(page.never_automatic, /Nothing is copied for you unless you choose to copy a trader automatically/);
   assert.equal((await post(`/v1/gmx/copy/follows/${follow.id}/stop`)).status, 200);
   assert.equal((await post(`/v1/gmx/copy/signals/${closeSig.id}/order`)).status, 403, 'stopped: no longer a follower');
   chainState.positions = [];

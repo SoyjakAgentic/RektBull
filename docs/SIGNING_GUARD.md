@@ -82,6 +82,7 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 |------|----------|---------|
 | `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`, each read within 10 seconds or refused), never the API; the Settler's `execute` pays the user and asks for more than nothing |
 | `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
+| `gmx_subaccount` | GMX SubaccountRouter | the automatic-trading approval: one `multicall` naming one key, the one the page was given for the approval (`RBGuard.expect('agent', …)`), that adds it, sends it exactly the ETH the transaction carries and at most `GRANT_CAPS.maxFloatEth`, an order-action expiry within 30 days, a count and a top-up within the caps (`src/gmx/subaccount.js`); `removeSubaccount` always |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
 | `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
 | `yield_router`, `aave`, `comet`, `erc4626` | Yield Router and venues | supplies, deposits and withdrawals for the user only; Compound's `allow` only to the Yield Router |
@@ -108,6 +109,7 @@ a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module
 | Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |
 | Aster `ApproveAgent` | RektBull's pinned agent or a key the page made; `ApproveBuilder`/`UpdateBuilder` RektBull's builder at most RektBull's rate; `DelAgent`, `DelBuilder` |
 | RektBull automatic-trading terms, Snapshot `Vote` | for the user |
+| RektBull GMX automatic-trading terms (`GmxAutoTradingTerms`) | for the user's account, and the key the page was given for the approval |
 | MetaMask `Delegation` | MetaMask's Delegation Manager; to RektBull's session key; limited to the Trade Router, to that key as redeemer, and to listed methods |
 | `Permit`, Permit2's `PermitSingle`/`PermitBatch`/`PermitTransferFrom` and witness forms | the spender is pinned |
 | Anything else | refused |
