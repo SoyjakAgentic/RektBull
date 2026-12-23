@@ -59,15 +59,17 @@ const USAGE_TTL_S = 2 * 86400;
 // The shared count is kept ahead of what's counted (#206 review): a block of logs (1% of the day's limit, at least 50) is
 // added to it before they're counted, so a leader that stops without saving leaves a count that already holds all it
 // used, and at most a block more: however often the lead changes, the day's allowance is never exceeded. With no block
-// left the feed closes until one is added. In a day's last minutes, the next day's first block is added too.
+// left the feed closes until one is added. The next day's first block is added too, from the start of each day
+// (#206 review), so a process held up across midnight finds the new day's block already counted.
 const RESERVE = () => Math.max(50, Math.floor(env.polymarketCopyStreamDailyLogs / 100));
 const left = () => st.day.reserved - st.day.logs;
-const NEXT_DAY_MS = 10 * 60_000;
 // In a day's last minute the feed is open only with the next day's first block added, so no log after midnight is ever
 // counted with no block for it (#206 review).
 const LAST_MINUTE_MS = 60_000;
 const msLeftToday = () => 86_400_000 - (Date.now() % 86_400_000);
-const unreadyForTomorrow = () => msLeftToday() <= LAST_MINUTE_MS && !st.next;
+// The next day's block, only while it is still for a day to come (#209 review): a marker saved as midnight passed is not.
+const nextReady = () => !!st.next && st.next.date > today();
+const unreadyForTomorrow = () => msLeftToday() <= LAST_MINUTE_MS && !nextReady();
 function newDay() {
   const reserved = st.next?.date === today() ? st.next.reserved : 0;
   st.next = null; // now the day's own block
@@ -271,13 +273,20 @@ function stopAll() {
   for (const x of st.due.values()) clearTimeout(x.timer);
   st.due.clear();
   disconnect('stopped');
-  const settle = st.restored ? { ...st.day, next: st.next } : null;
-  st.next = null;
+  const s = st; // this lead's own state, whatever st is by the time the reservation is written
+  const restored = s.restored;
+  const day = s.day;
   st.leading = false;
   st.restored = false;
-  if (st.lock) {
-    const client = st.lock;
-    st.lock = null;
+  if (!st.lock) { st.next = null; return; }
+  const client = st.lock;
+  st.lock = null;
+  // A reservation still being written is waited for first (#209 review), so what it adds is in what's given back, not
+  // counted after it. The lock is held until then; if its connection died, a lead taken meanwhile keeps its own next block.
+  (st.reserving || Promise.resolve()).then(() => {
+    const next = s.lock ? null : s.next;
+    if (!s.lock) s.next = null;
+    const settle = restored ? { ...day, next } : null;
     // The block added ahead and unused is given back before the lead is (#206 review): the shared count set to what was
     // counted, on the lock's own connection, queued ahead of the unlock (not the pool's, which a shutdown may be closing).
     // A process that stops without getting here leaves its block counted: the day is at most a block short, never over.
@@ -287,7 +296,7 @@ function stopAll() {
       if (settle.next && settle.next.date !== settle.date) cache.settleCount(usageKey(settle.next.date), 'logs', 0, settle.next.reserved, USAGE_TTL_S, client).catch(warn);
     }
     client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]).catch(() => {}).finally(() => client.release());
-  }
+  });
 }
 
 function stateNow() {
@@ -302,7 +311,7 @@ function stateNow() {
 const publish = async () => {
   await cache.set(STATE_KEY, stateNow(), STATE_TTL_S).catch(() => {});
   // A block added while the feed is open; closed, only what was counted past the last one.
-  if (st.restored && (st.conn ? left() < RESERVE() / 2 || (Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) : left() < 0)) {
+  if (st.restored && (st.conn ? left() < RESERVE() / 2 || !nextReady() : left() < 0)) {
     await reserve(st.conn ? RESERVE() : 0);
   }
 };
@@ -322,12 +331,15 @@ function reserve(ahead = RESERVE()) {
       await cache.raiseCount(usageKey(date), 'logs', to, USAGE_TTL_S);
       if (st.day.date === date) st.day.reserved = Math.max(st.day.reserved, to);
     }
-    if (ahead && Date.now() % 86_400_000 > 86_400_000 - NEXT_DAY_MS && !st.next) {
-      const next = new Date(Date.now() + NEXT_DAY_MS).toISOString().slice(0, 10);
-      if (next !== date) {
-        await cache.raiseCount(usageKey(next), 'logs', RESERVE(), USAGE_TTL_S);
-        st.next = { date: next, reserved: RESERVE() };
-      }
+    // The next day's first block, as soon as this day's is added (#206 review): not left to the day's last minutes, so
+    // a process held up across midnight finds the new day's block already counted.
+    if (ahead && !nextReady()) {
+      const next = new Date(Date.parse(date) + 86_400_000).toISOString().slice(0, 10);
+      await cache.raiseCount(usageKey(next), 'logs', RESERVE(), USAGE_TTL_S);
+      // The day may have turned during the writes (#209 review): a block for what's now today is today's own, never
+      // kept as the next day's.
+      if (st.day.date === next) st.day.reserved = Math.max(st.day.reserved, RESERVE());
+      else if (next > today()) st.next = { date: next, reserved: RESERVE() };
     }
   })().catch(err => { st.status.last_error = `the day's log count couldn't be saved: ${err.message}`; })
     .finally(() => { st.reserving = null; });
