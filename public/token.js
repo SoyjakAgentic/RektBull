@@ -117,10 +117,20 @@
       b.disabled = true;
       try { await api('POST', '/v1/graduation-watch', { chain, token }); on(); } catch (err) { b.disabled = false; box.append(el('span', { class: 'small bad' }, ` ${err.message}`)); }
     });
-    box.replaceChildren(b);
-    if (window.RB.signedIn()) {
-      api('GET', '/v1/graduation-watch').then(r => { if ((r.tokens || []).some(t => t.chain === chain && t.token === String(token).toLowerCase())) on(); }).catch(() => {});
-    }
+    // Its state for whoever is signed in now (read again on a sign-in or account change; an older answer is dropped).
+    let asked = 0;
+    const refresh = () => {
+      const n = ++asked;
+      b.disabled = false;
+      box.replaceChildren(b);
+      if (!window.RB.signedIn()) return;
+      api('GET', '/v1/graduation-watch').then(r => {
+        if (n === asked && r.enabled && (r.tokens || []).some(t => t.chain === chain && t.token === String(token).toLowerCase())) on();
+      }).catch(() => {});
+    };
+    refresh();
+    window.RB.onSignedIn(refresh);
+    document.addEventListener('rb:account-changed', refresh);
     return box;
   }
 

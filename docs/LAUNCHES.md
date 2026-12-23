@@ -359,8 +359,10 @@ the worker job `graduation_watch`), on unless switched off.
   after the last read). A coin that isn't on a curve, or has graduated or closed, isn't read again.
 - **The alerts**, each once per account:
   - at 90% of what the curve sells sold ("close to graduating");
-  - at graduation, to anyone watching then, for a day after RektBull saw it (a graduation it didn't see, such as a
-    coin first read already graduated, isn't alerted);
+  - at graduation, to anyone watching it in the day after RektBull saw it graduate, so a holder who bought in that
+    day is told too (a graduation it didn't see, such as a coin first read already graduated, isn't alerted);
+  - one graduation alert per account, whether it holds the coin, lists it, or both (a holder who sells but still
+    lists it isn't told again);
   - a holder's graduation alert is the same as Meme Watch's (the same key), so they get one, from whichever sees it
     first;
   - a holder's alerts come with a sale of all of it ready on the Trade desk; a listed coin's link its page (for

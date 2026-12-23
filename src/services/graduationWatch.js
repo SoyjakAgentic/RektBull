@@ -35,7 +35,7 @@ const PADS = {
   fourmeme: { name: 'four.meme', dex: 'PancakeSwap' },
   pumpfun: { name: 'pump.fun', dex: 'PumpSwap' },
 };
-const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBull saw it, to anyone watching it then
+const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBull saw it, to anyone watching it in that day
 // "Not a curve coin" is read again after a day: a launchpad lookup that failed reads the same (launchpads.identify keeps
 // a token's launchpad a day, and a contract call that fails there counts as "none").
 const NOT_CURVE_RECHECK_HOURS = 24;
@@ -218,10 +218,13 @@ async function tick() {
   const { rows: accts } = await db.query('SELECT id::text, COALESCE(wallet, solana_wallet) AS wallet FROM accounts WHERE id = ANY($1::bigint[])', [accounts]);
   const walletOf = Object.fromEntries(accts.map(a => [a.id, a.wallet]));
   const alerts = due.map(([w, c, kind]) => ({ account_id: w.account_id, a: alertFor(w, c, kind, walletOf[w.account_id] || '') }));
+  // A graduation goes under the holder's key (Meme Watch's) or the list's: either one already sent counts, so a holder
+  // who sells but still lists the coin isn't told twice.
+  const twin = k => (k.startsWith('meme:') ? k.replace(/^meme:/, 'grad:') : k.startsWith('grad:') && k.endsWith(':graduated') ? k.replace(/^grad:/, 'meme:') : k);
   const { rows: have } = await db.query(
     'SELECT account_id::text, dedupe_key FROM monitor_alerts WHERE account_id = ANY($1::bigint[]) AND dedupe_key = ANY($2::text[])',
-    [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
-  const seen = new Set(have.map(h => `${h.account_id}|${h.dedupe_key}`));
+    [accounts, [...new Set(alerts.flatMap(x => [x.a.dedupe, twin(x.a.dedupe)]))]]);
+  const seen = new Set(have.flatMap(h => [`${h.account_id}|${h.dedupe_key}`, `${h.account_id}|${twin(h.dedupe_key)}`]));
   // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again while
   // it's due. enqueue() adds only the deliveries missing, so an account with no channel costs nothing.
   const { rows: unsent } = await db.query(

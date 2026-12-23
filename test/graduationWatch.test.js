@@ -156,6 +156,18 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [NC])).rows[0].state, 'curve', 'read again after a day');
   assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${NC}:about`));
 
+  // Held and listed: one graduation alert, whichever key it went under. Sold, still listed: not told again.
+  const V5C = T(0xa506);
+  curves[V5C] = { launchpad: 'virtuals', state: 'curve', progress: 20 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, V5C]);
+  await gw.addCoin(d, 'base', V5C);
+  await gw.tick();
+  curves[V5C] = { launchpad: 'virtuals', state: 'graduated' };
+  await gw.tick();
+  await db.query(`DELETE FROM positions WHERE account_id = $1 AND token = $2`, [d, V5C]);
+  await gw.tick();
+  assert.deepEqual((await alerts()).filter(x => x.account === Number(d) && x.dedupe_key.endsWith(`${V5C}:graduated`)).map(x => x.dedupe_key), [`meme:base:${V5C}:graduated`], 'told once, as a holder');
+
   // An alert stored but not queued (the queue failed after the insert): queued on a later pass.
   const e = await acct(`0x${'34'.repeat(20)}`);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '42', now())`, [e]);

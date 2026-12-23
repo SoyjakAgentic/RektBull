@@ -131,7 +131,8 @@
   const gradWatched = new Set();
   const gradKey = (chain, token) => `${chain}:${chain === 'solana' ? token : String(token).toLowerCase()}`;
   const gradOn = () => el('span', { class: 'small muted grad-on' }, 'Graduation alert on');
-  const keepGrad = r => { gradWatched.clear(); for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
+  // Shown as on only while the agent is: switched off, a listed coin offers the button again (an add switches it on).
+  const keepGrad = r => { gradWatched.clear(); if (r.enabled) for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
   async function loadGradWatch() {
     if (!window.RB.signedIn()) return;
     try { keepGrad(await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }

@@ -109,6 +109,10 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.reload();
     await page.locator('#v-near li:first-child .grad-on').waitFor();
     assert.equal(await page.locator('#v-near li:nth-child(2) button', { hasText: 'Alert me at graduation' }).count(), 1, 'the other curve still offers it');
+    // Switched off on the agents page: the coin stays listed, and its card offers the button again.
+    await db.query(`UPDATE agent_settings SET enabled = false WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
+    await page.reload();
+    await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
     console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
 
     await page.selectOption('#v-chain', 'bsc');
