@@ -460,13 +460,17 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
     // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
     // is told to sell it themselves.
-    const q0 = db.query; const before = sent.length;
-    db.query = function (sql, ...a) {
-      if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
-      return q0.call(this, sql, ...a);
-    };
+    const q0 = db.query; const tx0 = db.holdTx; const before = sent.length;
+    db.holdTx = fn => tx0(async (c, alive) => { // the key's last read, in the transaction that holds it while the order is sent
+      const own = Object.prototype.hasOwnProperty.call(c, 'query'); const q = c.query;
+      c.query = function (sql, ...a) {
+        if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.holdTx = tx0; return Promise.reject(new Error('connection lost')); }
+        return q.call(this, sql, ...a);
+      };
+      try { return await fn(c, alive); } finally { if (own) c.query = q; else delete c.query; }
+    });
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
-    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    try { await copy.watch(LEADER); } finally { db.holdTx = tx0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
     assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
@@ -729,6 +733,114 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, n);
   });
 
+  await t.test('a stop that lands while a copy is sent waits for that one order, then holds (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const post = pm.http.post;
+    let stopping = null; let doneWhilePosting = null;
+    pm.http.post = async (url, body, opts) => {
+      stopping = copy.stop(acct, follow.id); // the user stops copying while the sale is on its way
+      let done = false; stopping.then(() => { done = true; });
+      await new Promise(r => setTimeout(r, 300));
+      doneWhilePosting = done;
+      return post(url, body, opts);
+    };
+    const n = sent.length;
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { pm.http.post = post; }
+    assert.equal(sent.length, n + 1, 'the sale on its way went out');
+    assert.equal(doneWhilePosting, false, 'the stop waited for it');
+    assert.equal((await stopping).follow.status, 'stopped');
+    // A copy that comes after the stop reads the follow as it is now: nothing is signed.
+    const { rows: [row] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status)
+      VALUES ($1, $2, $3, $4, 'SELL', $5, 'sending') RETURNING *`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const out = await copy._send(row, { summary: { side: 'SELL' } }, { exit: true });
+    assert.equal(out.status, 'refused'); assert.match(out.error, /Not sent: you stopped copying this trader automatically\. Nothing was sent\./);
+    assert.equal(sent.length, n + 1);
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', stop_reason = NULL, stopped_at = NULL WHERE id = $1`, [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+  });
+
+  await t.test('a copy whose hold is lost before it\'s signed, or whose settings changed since it was priced, sends nothing (#216 review)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const last = async () => (await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' AND created_at >= $1 ORDER BY created_at DESC LIMIT 1`, [since])).rows[0];
+    const n = sent.length;
+    // The hold's own connection is ended at its first check (before the sale's hash is kept), while the sale's hash is written (after the check before that
+    // wait: a hold lost there must sign nothing), or once it's signed (before it's posted): its rows aren't held any more
+    // (a stop may have gone through), so nothing is sent, and nothing is signed once it's lost.
+    const tx0 = db.holdTx; const sign0 = sessionKey.signTypedData; const q0 = db.query;
+    for (const when of ['start', 'hash', 'signed']) {
+      let pid = null; let lost = false; let signedAfter = 0;
+      const lose = async () => { await q0.call(db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
+      db.holdTx = fn => tx0(async (c, alive) => {
+        ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid'));
+        return fn(c, async () => { if (when === 'start' && !lost) await lose(); return alive(); });
+      });
+      db.query = async function (sql, params) {
+        if (when === 'hash' && pid && !lost && /SET order_hash/.test(sql)) await lose();
+        return q0.call(this, sql, params);
+      };
+      sessionKey.signTypedData = async function (...a) {
+        if (lost) signedAfter++;
+        const out = await sign0.apply(this, a);
+        if (when === 'signed' && pid && !lost) await lose();
+        return out;
+      };
+      try {
+        leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { db.holdTx = tx0; db.query = q0; sessionKey.signTypedData = sign0; }
+      assert.ok(lost, `the hold was lost (${when})`);
+      assert.equal(sent.length, n, 'nothing sent');
+      assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
+      const lostRow = await last();
+      assert.equal(lostRow.status, 'failed'); assert.match(lostRow.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
+      if (when === 'start') assert.equal(lostRow.order_hash, null, 'no hash kept, not signed');
+      else if (when === 'hash') assert.ok(lostRow.order_hash && !lostRow.signed_at, 'its hash kept, never signed');
+      else assert.ok(lostRow.order_hash && lostRow.signed_at, 'signed, never posted');
+    }
+    // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
+    const ctx = desk.context;
+    desk.context = async (...a) => {
+      desk.context = ctx;
+      await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents + 1 WHERE id = $1', [follow.id]);
+      return ctx(...a);
+    };
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { desk.context = ctx; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const changed = await last();
+    assert.equal(changed.status, 'refused'); assert.match(changed.error, /Not sent: you changed your copy settings since it was priced\. Nothing was sent\./);
+    await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1 WHERE id = $1', [follow.id]);
+    // A buy-only setting saved meanwhile (here: the buy amount) doesn't change a sale: it's still sent (#216 review).
+    desk.context = async (...a) => {
+      desk.context = ctx;
+      await db.query('UPDATE polymarket_copy_follows SET order_usd = order_usd + 1 WHERE id = $1', [follow.id]);
+      return ctx(...a);
+    };
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { desk.context = ctx; }
+    assert.equal(sent.length, n + 1, 'the sale was sent');
+    const unrelated = await last();
+    assert.notEqual(unrelated.status, 'refused', String(unrelated.error));
+    assert.equal(sent[sent.length - 1].order.side, 'SELL');
+    await db.query('UPDATE polymarket_copy_follows SET order_usd = order_usd - 1 WHERE id = $1', [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+  });
+
   await t.test('the overview; stopping is never blocked, and an ended key turns automatic copies off', async () => {
     const o = await copy.overview(acct);
     assert.equal(o.follows.length, 1); assert.ok(o.signals.length >= 5); assert.ok(o.copies.length >= 5);
@@ -856,6 +968,23 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, n + 1, 'signed, never posted');
     const slept_ = await ordersOf((await signalOf(h.transaction_hash)).id);
     assert.equal(slept_.length, 1); assert.equal(slept_[0].status, 'skipped');
+    // The same with the hold's own probe slow to answer once it's signed: the lease is checked after that probe, last
+    // before the post, so the wait counts and it isn't sent (#216 review).
+    const k = trade('BUY', 100, 0.5);
+    leaderTrades = [k, ...leaderTrades];
+    const realHoldTx = db.holdTx;
+    let signed = false;
+    paused = 0;
+    performance.now = () => realNow() + paused;
+    sessionKey.signTypedData = async function (...args) { signed = true; return realSign.apply(this, args); };
+    db.holdTx = fn => realHoldTx(async (c, alive) => fn(c, async () => { await alive(); if (signed) paused = (LEASE_S - POST_MARGIN_S) * 1000; }));
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends: its lease too old to send on once the probe answered');
+    } finally { performance.now = realNow; sessionKey.signTypedData = realSign; db.holdTx = realHoldTx; }
+    assert.ok(signed, 'it got as far as signing');
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const probed = await ordersOf((await signalOf(k.transaction_hash)).id);
+    assert.equal(probed.length, 1); assert.equal(probed[0].status, 'skipped'); assert.match(probed[0].error, /stalled before copying it/);
 
     // Lost as it was about to record a sale's order: nothing sold.
     positions.set(WALLET.toLowerCase(), 60);

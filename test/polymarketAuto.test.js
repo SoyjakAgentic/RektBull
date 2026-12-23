@@ -274,6 +274,71 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(sent.length, sentBefore);
   });
 
+  await t.test('a stop that lands while an entry is sent waits for that one order; an entry planned before a stop signs nothing (OPEN_ITEMS 9)', async () => {
+    await db.query(`UPDATE polymarket_sessions SET status = 'active', ended_at = NULL WHERE id = $1`, [sess.id]);
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+    const planned = (await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [sess.id])).rows[0]; // as the pass read it
+    const post = pm.http.post;
+    let stopping = null; let stoppedWhilePosting = null;
+    pm.http.post = async (url, body, opts) => {
+      stopping = auto.stop(acct); // the user stops while the order is on its way
+      let done = false; stopping.then(() => { done = true; });
+      await new Promise(r => setTimeout(r, 300));
+      stoppedWhilePosting = done;
+      return post(url, body, opts);
+    };
+    const n = sent.length;
+    let r;
+    try { r = await auto.place(planned, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }); } finally { pm.http.post = post; }
+    assert.equal(stoppedWhilePosting, false, 'the stop waited for the order on its way');
+    assert.equal(r.status, 'filled');
+    assert.equal((await stopping).stopped, true, 'then it stopped');
+    // The pass's copy of the key still says active: the key as it is now signs nothing.
+    const after = await auto.place(planned, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
+    assert.equal(after.status, 'refused'); assert.match(after.error, /Not sent: the key isn't active\. Nothing was sent\./);
+    assert.equal(sent.length, n + 1, 'only the order sent before the stop');
+  });
+
+  await t.test('an entry loads the key\'s credentials before the hold, and sends nothing once the hold is lost (#216 review)', async () => {
+    await db.query(`UPDATE polymarket_sessions SET status = 'active', ended_at = NULL WHERE id = $1`, [sess.id]);
+    await db.query(`UPDATE polymarket_auto_orders SET created_at = now() - interval '2 days'`);
+    const key = (await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [sess.id])).rows[0];
+    const n = sent.length;
+    const tx0 = db.holdTx; const get0 = pm.http.get; const sign0 = sessionKey.signTypedData; const q0 = db.query;
+    // The hold's own connection is ended at its first check (before the hash is kept), while the entry's hash is written (after the check before that wait),
+    // or once it's signed (before it's posted): nothing is sent, and nothing is signed once the hold is lost.
+    for (const when of ['start', 'hash', 'signed']) {
+      auto.resetCredentials();
+      const seen = [];
+      let pid = null; let lost = false; let signedAfter = 0;
+      const lose = async () => { await q0.call(db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
+      pm.http.get = (url, ...a) => { if (url.endsWith('/auth/derive-api-key')) seen.push('credentials'); return get0(url, ...a); };
+      db.holdTx = fn => { seen.push('hold'); return tx0(async (c, alive) => {
+        ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid'));
+        return fn(c, async () => { if (when === 'start' && !lost) await lose(); return alive(); });
+      }); };
+      db.query = async function (sql, params) {
+        if (when === 'hash' && pid && !lost && /SET order_hash/.test(sql)) await lose();
+        return q0.call(this, sql, params);
+      };
+      sessionKey.signTypedData = async function (...a) {
+        if (lost) signedAfter++;
+        const out = await sign0.apply(this, a);
+        if (when === 'signed' && pid && !lost) await lose();
+        return out;
+      };
+      let r;
+      try { r = await auto.place(key, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }); } finally { db.holdTx = tx0; pm.http.get = get0; sessionKey.signTypedData = sign0; db.query = q0; }
+      assert.deepStrictEqual(seen, ['credentials', 'hold'], 'a stop never waits for the credentials');
+      assert.ok(lost, `the hold was lost (${when})`);
+      assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost .* just before it was sent\. Nothing was sent\./);
+      assert.equal(sent.length, n, 'nothing sent');
+      assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
+      if (when === 'start') assert.equal(r.order_hash, null, 'no hash kept');
+      else assert.ok(r.order_hash, 'its hash kept');
+    }
+  });
+
   await t.test('the worker ends keys past the user\'s stop date', async () => {
     await db.query(`UPDATE polymarket_sessions SET status = 'revoked'`);
     const out = await auto.start(acct, { accept: true, max_order_usd: 50, max_day_usd: 80, stop_days: 1 }, { country: 'MX' });
