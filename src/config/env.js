@@ -61,6 +61,8 @@ const env = {
   jupiterApiKey: process.env.JUPITER_API_KEY || '',
   // {"goplus": 2000, "etherscan": 90000, ...}: calls per UTC day before a provider is skipped.
   providerDailyLimits: json('PROVIDER_DAILY_LIMITS', {}),
+  // The share of each daily limit only exits may use (providers/usage.js); exits are never refused by one.
+  providerExitReservePct: Number(process.env.PROVIDER_EXIT_RESERVE_PCT || 10),
 
   // Trading (approve-each now; automatic trading with session keys in milestone 2)
   tradingEnabled: process.env.TRADING_ENABLED === 'true',
