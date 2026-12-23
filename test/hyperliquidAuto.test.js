@@ -6,7 +6,6 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -71,7 +70,6 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const call = async (method, p, body, headers = {}) => {
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct)}`, ...headers }, body: body ? JSON.stringify(body) : undefined });
     return { status: r.status, body: await r.json().catch(() => null) };
@@ -128,25 +126,25 @@ test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABA
   const renamed = await call('POST', '/v1/hyperliquid/exchange', await grantApproval(30, agent, 'my-bot'));
   assert.equal(renamed.status, 422, 'not under another name either'); assert.equal(renamed.body.error, 'use_auto_grant');
   // An approval naming an address that isn't this account's open key: refused before anything is relayed.
-  const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS, key_fee_usd: 3 });
+  const other = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, ethers.Wallet.createRandom().address), limits: LIMITS });
   assert.equal(other.status, 422); assert.equal(other.body.error, 'wrong_agent');
   // Signed by someone else's wallet: refused, nothing recorded.
-  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval(30, agent, auto.AGENT_NAME, Date.now() + 30 * DAY)).action, ethers.Wallet.createRandom()), terms: await hlSigner.signedTerms(user, { agent, validUntil: Date.now() + 30 * DAY, limits: LIMITS }), key_fee_usd: 3 });
+  const forged = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await approval((await grantApproval(30, agent, auto.AGENT_NAME, Date.now() + 30 * DAY)).action, ethers.Wallet.createRandom()), terms: await hlSigner.signedTerms(user, { agent, validUntil: Date.now() + 30 * DAY, limits: LIMITS }) });
   assert.equal(forged.status, 403);
   assert.equal(sent.length, 0);
 
   // The terms the user's wallet signs with the approval: the limits and opt-ins the signing service enforces.
   const until = Date.now() + 30 * DAY;
   const terms = (extra = {}) => hlSigner.signedTerms(user, { agent, validUntil: until, limits: LIMITS, ...extra });
-  const noTerms = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), key_fee_usd: 3 });
+  const noTerms = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until) });
   assert.equal(noTerms.status, 400); assert.equal(noTerms.body.error, 'no_terms');
   const otherWallet = await hlSigner.signedTerms(ethers.Wallet.createRandom(), { agent, validUntil: until, limits: LIMITS });
-  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: otherWallet, key_fee_usd: 3 })).status, 403, 'terms another wallet signed');
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: otherWallet })).status, 403, 'terms another wallet signed');
   const longer = await terms({ validUntil: until + 2 * DAY });
-  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: longer, key_fee_usd: 3 })).body.error, 'bad_terms', 'terms past the approval');
+  assert.equal((await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: longer })).body.error, 'bad_terms', 'terms past the approval');
   assert.equal(sent.length, 0);
 
-  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: await terms(), key_fee_usd: 3 });
+  const g = await call('POST', '/v1/hyperliquid/auto/grant', { approval: await grantApproval(30, agent, auto.AGENT_NAME, until), terms: await terms() });
   assert.equal(g.status, 201, JSON.stringify(g.body));
   assert.equal(g.body.max_trade_usd, 500); assert.equal(g.body.agent_address, agent);
   assert.equal(g.body.terms_delivered, true); assert.deepEqual(g.body.opt_ins, { thin: false, exchange_priced: false, off_hours: false });

@@ -5,7 +5,6 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -40,7 +39,7 @@ async function approval(action, signer = user) {
 async function grantBody() {
   const until = Date.now() + 30 * DAY;
   const ap = await approval(H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: agent, name: auto.AGENT_NAME, validUntilMs: until, nonce: Date.now() }));
-  return { approval: ap, terms: await hlSigner.signedTerms(user, { agent, validUntil: until, limits: LIMITS }), key_fee_usd: 3 };
+  return { approval: ap, terms: await hlSigner.signedTerms(user, { agent, validUntil: until, limits: LIMITS }) };
 }
 const LIMITS = { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null };
 /** A position as Hyperliquid's clearinghouseState gives it. */
@@ -61,7 +60,6 @@ test('copy trading: following a trader, copying their opens and closes, and stop
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const call = async (method, p, body) => {
     const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct)}` }, body: body ? JSON.stringify(body) : undefined });
     return { status: r.status, body: await r.json().catch(() => null) };
@@ -89,7 +87,7 @@ test('copy trading: following a trader, copying their opens and closes, and stop
       return { marginSummary: { accountValue: body.user === leader ? '25000' : '1000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '1000', assetPositions: held[body.user] || [], time: Date.now() };
     }
     if (body.type === 'portfolio') return [['perpMonth', { accountValueHistory: [[1, '20000'], [2, '25000']], pnlHistory: [[1, '0.0'], [2, '4200.5']], vlm: '900000' }], ['perpAllTime', { accountValueHistory: [], pnlHistory: [[1, '0.0'], [2, '-310']], vlm: '5000000' }]];
-    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], userFills: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
+    const v = { metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: [], userFills: [], userFillsByTime: [], extraAgents: [{ name: 'rektbull-auto', address: agent, validUntil: Date.now() + DAY }], userRole: body.user === agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' }, maxBuilderFee: builderApproved }[body.type];
     return v !== undefined ? v : hlSigner.answer(body, fixture('metaAndAssetCtxs'));
   });
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());

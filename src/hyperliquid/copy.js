@@ -85,7 +85,7 @@ function status(venue = 'hyperliquid') {
     enabled: !off, why_off: off, max_follows: MAX_FOLLOWS,
     poll_seconds: env.hlCopyPollMs / 1000, max_drift_pct: env.hlCopyMaxDriftBps / 100,
     fee: a.fee,
-    copies: 'A new position the trader opens (or a flip to the other side), at your trade size and up to your leverage cap, with your stop-loss; and its close, when the trader closes.',
+    copies: 'A new position the trader opens (or a flip to the other side), at your trade size and up to your leverage cap, with your stop-loss; and its close, when the trader closes: only what the copy opened and nothing else has closed. What you close of that position yourself counts as closing the copy first, so the trader\'s exit never closes a position you opened yourself.',
     doesnt_copy: 'Adds and partial reductions, positions the trader held before you started, anything in a market where you hold a position copying didn\'t open, and an open once the price has moved past the limit since the trader\'s entry.',
     delay: env.hlCopyStream
       ? `RektBull sees the trader's trades on Hyperliquid's live trades feed and places the copy about a second or two after, at the price then, never the trader's. Should the feed be down, it reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds instead (a copy then ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after).`

@@ -236,6 +236,16 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
   wrapped (ERC-7739) and in the session envelope, is accepted.
 - `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks
+(the answer names that wallet and that list; if either has changed by the time it arrives, the page asks again); then it
+ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
+stop copying automatically (copying by hand, which the user's own wallet signs, carries on). Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking. A Session Key being
+recorded at that moment (`auto.start`) checks, in its own transaction and with the account row locked as the unlink
+locks it, that the wallet is still linked, and records nothing if it isn't (409 `wallet_changed`); the Hyperliquid and
+Aster grants check the same.
+
 ## Copy trading
 
 The owner approved this on 3 December 2026, widening the Session Key exception (CLAUDE.md) to copy trading,
@@ -325,7 +335,10 @@ before Polymarket's own real-time site feed showed the same trade.
   left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
   so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
   the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
-  lock's connection before the lock. In a day's last 10 minutes, the next day's first block is added too, and in its
+  lock's connection before the lock, once any count write still under way has finished (so a block written as it
+  stops is given back too). The next day's first block is added too, as soon as the day's own is (from the
+  start of each day, not left to its last minutes: a process held up across midnight finds the new day's block already
+  counted; a block written as midnight passes is the new day's own, never kept as the next day's), and in the day's
   last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
   minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
   again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
@@ -381,8 +394,16 @@ never waits.
   it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
-- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
-  in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
+- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
+  Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since. The wallet's history
+  in the outcome is replayed in order from copying's first buy there (`claims` in `src/polymarket/copy.js`; a copied
+  order at when it was signed, just before it was posted, since it can't be matched earlier): a copied
+  buy adds to its follow's claim, a copied sale Polymarket answered as filled takes off it (and the wallet's sale it shows
+  up as isn't the user's), and any other sale by the wallet is the user's, taken off the claims copying has at that
+  moment, shared between the follows in proportion. So a hand sale counts once, against copying's shares first, and
+  only against those copying held then; buying it again by hand never makes shares copying's to sell. A copied sale
+  still unresolved counts as the user's, so it can only lower a claim. This runs whatever Polymarket's positions show
+  (they can lag, or leave the outcome out). It's sold in the same share as the trader sold of their position (all of it when they sold out, or when
   what would be left is under the market's minimum order). What the trader has left is the lower of Polygon's own
   figure (`balanceOf` on the contract holding that market's shares, at the latest block) and the Data API's positions,
   which can lag a sale seen first in its fill; the Data API's alone when Polygon can't be read. Fill-and-kill at no less than the trader's price minus

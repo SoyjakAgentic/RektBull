@@ -52,6 +52,7 @@ class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
+const walletChange = require('../auth/walletChange');
 const fsettings = () => require('../forecasts/settings').get();
 
 /* ── RektBull's Session Key ── */
@@ -248,11 +249,16 @@ async function start(account, input, { country }) {
   if (!(Number.isInteger(days) && days >= 1 && days <= MAX_STOP_DAYS)) no(`stop_days must be 1 to ${MAX_STOP_DAYS}.`, 400, 'bad_request');
   const aiEntries = input.ai_entries !== false; // off: the key is used for copying only
   const t = await wallets.prepare(account, 'session_authorize', { session_signer: env.polymarketSessionAddress, wallet_type: 'deposit' });
-  await db.query(`UPDATE polymarket_sessions SET status = 'ended', ended_at = now() WHERE account_id = $1 AND status = 'pending'`, [account.id]);
   const id = crypto.randomUUID();
-  await db.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at, ai_entries)
-    VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now(), $12)`,
-  [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country, aiEntries]);
+  await db.tx(async c => {
+    // The wallet must still be the account's: an unlink meanwhile ended its automatic trading (#214 review), and a key
+    // recorded after it would act for a wallet no longer linked.
+    if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} Nothing was sent to sign.`, 409, 'wallet_changed');
+    await c.query(`UPDATE polymarket_sessions SET status = 'ended', ended_at = now() WHERE account_id = $1 AND status = 'pending'`, [account.id]);
+    await c.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at, ai_entries)
+      VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now(), $12)`,
+    [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country, aiEntries]);
+  });
   return { session_id: id, ...t, disclosures: disclosures() };
 }
 

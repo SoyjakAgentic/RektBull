@@ -64,6 +64,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
     if (path === '/fapi/v3/builder') return ok(builders);
     if (onPath && path === onPath.path && p.symbol === 'THINUSDT') { const f = onPath.fn; onPath = null; await f(); }
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(positions).filter(x => !p.symbol || x.symbol === p.symbol));
+    if (path === '/fapi/v3/userTrades') return ok([]); // the user made no trades of their own
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), symbol: p.symbol, status: 'CANCELED' });
     if (path === '/fapi/v3/order') {
