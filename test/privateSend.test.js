@@ -182,3 +182,19 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   ps._setTransport(async () => ({ result: ['not an address'] })); fresh();
   await assert.rejects(ps.tipAccounts(), /no tip accounts/);
 });
+
+test('a budget no-op\'s fee ceiling: the defaults, a setting, and a bad one never throws (OPEN_ITEMS 13)', () => {
+  const key = 'NOOP_MAX_FEE_GWEI_BASE', was = process.env[key];
+  try {
+    delete process.env[key];
+    assert.equal(ps.noOpCeiling('base'), 2_000_000_000n, 'Base: 2 gwei by default');
+    assert.equal(ps.noOpCeiling('ethereum'), 60_000_000_000n);
+    assert.equal(ps.noOpCeiling('nowhere'), 0n, 'no default: no ceiling, nothing re-priced');
+    process.env[key] = '0.5';
+    assert.equal(ps.noOpCeiling('base'), 500_000_000n, 'a setting in gwei');
+    for (const bad of ['Infinity', '1e300', 'abc', '-1']) {
+      process.env[key] = bad;
+      assert.equal(ps.noOpCeiling('base'), 0n, `${bad}: no ceiling, not a throw that stops the trade pass`);
+    }
+  } finally { if (was === undefined) delete process.env[key]; else process.env[key] = was; }
+});
