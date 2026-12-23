@@ -190,9 +190,11 @@
       el('td', {}, f.label ? `${f.label} ` : '', el('span', { class: 'muted small' }, short(f.leader))),
       el('td', { class: 'num' }, `${f.collateral_usdc} USDC`), el('td', { class: 'num' }, `${f.max_leverage}×`),
       el('td', { class: 'num' }, f.stop_loss_pct === null ? 'none' : `${f.stop_loss_pct}%`), el('td', { class: 'num' }, `${f.max_drift_pct}%`),
+      el('td', { class: 'small' }, f.automatic ? 'automatically ' : 'one tap each ',
+        el('button', { type: 'button', class: 'link', onclick: () => setAutomatic(f, !f.automatic) }, f.automatic ? 'make one tap' : 'make automatic')),
       el('td', { class: 'small' }, f.read_error ? el('span', { class: 'bad' }, f.read_error) : f.read_at ? `read ${new Date(f.read_at).toLocaleTimeString()}` : 'first read pending'),
       el('td', {}, el('button', { type: 'button', class: 'link', onclick: () => stopFollow(f) }, 'Stop'))))
-      : [el('tr', {}, el('td', { colspan: 7, class: 'muted' }, 'You don\'t follow any GMX trader yet: pick one from the board above, or paste an address.'))]));
+      : [el('tr', {}, el('td', { colspan: 8, class: 'muted' }, 'You don\'t follow any GMX trader yet: pick one from the board above, or paste an address.'))]));
     $('c-signals').replaceChildren(...(r.signals.length ? r.signals.map(s => {
       const what = `${s.kind === 'open' ? 'Opened' : 'Closed'} a ${s.side} on ${s.symbol || s.name || short(s.market)}${s.leverage ? ` at ${s.leverage}×` : ''}`;
       const btn = !s.copyable
@@ -219,6 +221,17 @@
     } catch (err) { say('c-msg', err.message, 'bad'); }
   }
 
+  /** Copies of this trader sent automatically (under the automatic GMX approval, while it's on), or one tap each. */
+  async function setAutomatic(f, automatic) {
+    try {
+      await api('PATCH', `/v1/gmx/copy/follows/${f.id}`, { automatic });
+      say('c-msg', automatic
+        ? `${f.label || short(f.leader)} is now copied automatically while automatic trading is on (below), within the terms you signed.`
+        : `${f.label || short(f.leader)} is copied one tap at a time again.`, 'ok');
+      loadCopy();
+    } catch (err) { say('c-msg', err.message, 'bad'); }
+  }
+
   async function stopFollow(f) {
     try { const r = await api('POST', `/v1/gmx/copy/follows/${f.id}/stop`); say('c-msg', r.note || 'Stopped.', 'ok'); loadCopy(); } catch (err) { say('c-msg', err.message, 'bad'); }
   }
@@ -230,6 +243,7 @@
       const r = await api('POST', '/v1/gmx/copy/follows', {
         leader: $('c-leader').value.trim(), label: $('c-label').value.trim() || null, collateral_usdc: Number($('c-collateral').value),
         max_leverage: Number($('c-lev').value), stop_loss_pct: sl ? Number(sl) : null, max_drift_pct: Number($('c-drift').value),
+        automatic: $('c-auto').checked,
       });
       say('c-form-msg', `Following ${r.follow.label || short(r.follow.leader)}. ${r.note}`, 'ok');
       $('c-leader').value = ''; $('c-label').value = '';
@@ -254,6 +268,8 @@
   // The market list loads on its own: the account (and its close controls) never waits for it.
   configReady.then(() => (st.config?.enabled ? loadMarkets() : null)).catch(err => say('markets-msg', err.message, 'bad'));
   if (/^0x[0-9a-fA-F]{40}$/.test(params.get('trader') || '')) $('c-leader').value = params.get('trader');
+  // For the automatic-trading cards (gmx-auto.js): the wallet signed in with, and GMX's markets.
+  RB.state.gmx = { st };
   RB.onSignedIn(async () => {
     await configReady;
     if (!st.config?.enabled || !RB.signedIn()) return;
@@ -263,9 +279,10 @@
     $('account-card').hidden = false;
     $('order-card').hidden = false;
     $('copy-card').hidden = false;
-    await Promise.all([loadAccount(), loadCopy()]);
+    const autoLoad = () => RB.state.gmxAuto?.load();
+    await Promise.all([loadAccount(), loadCopy(), autoLoad()]);
     if (params.get('signal') || params.get('trader')) $('copy-card').scrollIntoView({ behavior: 'smooth' });
     clearInterval(st.timer);
-    st.timer = setInterval(() => { if (!document.hidden) { loadAccount(); loadCopy(); } }, 30000);
+    st.timer = setInterval(() => { if (!document.hidden) { loadAccount(); loadCopy(); autoLoad(); } }, 30000);
   });
 })();
