@@ -20,7 +20,7 @@
 
   function worst() {
     const total = val('sn-total') || 0; const day = val('sn-day') || 0; const buy = val('sn-buy') || 0;
-    $('sn-worst').textContent = `The most you can lose is your budget: ${total} SOL${usd(total)} in all, at most ${day} SOL${usd(day)} in any 24 hours, ${buy} SOL a buy.`;
+    $('sn-worst').textContent = `The most you can lose is your budget: ${total} SOL${usd(total)} in all, at most ${day} SOL${usd(day)} in any 24 hours, ${buy} SOL a buy. Trading is risky: only use money you can afford to lose.`;
     $('sn-any').hidden = $('sn-loss').value !== '100';
   }
 
