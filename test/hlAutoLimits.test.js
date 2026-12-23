@@ -71,7 +71,7 @@ async function setup(t) {
     }
     if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
     if (body.type === 'orderStatus') return s.orderStatus(body);
-    if (body.type === 'userFills') return typeof s.fills === 'function' ? s.fills() : s.fills;
+    if (body.type === 'userFills' || body.type === 'userFillsByTime') return typeof s.fills === 'function' ? s.fills() : s.fills;
     if (body.type === 'clearinghouseState' && s.onAccountRead) { // something happening while an order is being checked
       const f = s.onAccountRead;
       s.onAccountRead = null;
@@ -1022,7 +1022,34 @@ test('a copy\'s missing exits wait while its close is under way; its close cance
   assert.match(u.error, /The copy closed before its stop-loss was placed: none is needed now/);
 });
 
-test('a copy\'s close looks for an exit recorded without its order id, and waits while it can\'t be read; it closes nothing once something else reduced the position', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('what the user traded before a copy filled isn\'t counted against it (#215 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: 2 } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 1 } });
+  await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  s.held[leader] = [pos('ETH', 2, 1832)];
+  await copy.watch(leader); await auto.tick();
+  const { rows: [open] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  const eth = Number(open.result.find(x => x.filled && !x.exit).size);
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  s.orderStatus = () => ({ order: { status: 'open' } }); // the copy's stop-loss still rests
+  const queued = new Date(open.created_at).getTime();
+  // After the copy was queued and before it filled, the user bought 1 ETH and sold it again; then the copy filled.
+  s.fills = [
+    { coin: 'ETH', side: 'B', time: queued + 1, oid: 5001, sz: '1', px: '1832' },
+    { coin: 'ETH', side: 'A', time: queued + 2, oid: 5002, sz: '1', px: '1832' },
+    { coin: 'ETH', side: 'B', time: queued + 3, oid: 1, sz: String(eth), px: '1832' },
+  ];
+  s.held[leader] = [];
+  const n = s.sent.length;
+  await copy.watch(leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(b => b.action.type === 'order').flatMap(b => b.action.orders).filter(o => o.r && !o.t.trigger);
+  assert.equal(closes.length, 1, 'the copy is closed');
+  assert.ok(Math.abs(Number(closes[0].s) - eth) < 1e-9, `all of it (${eth}): that sale was of the user's own ETH, before the copy filled; not ${closes[0].s}`);
+});
+
+test('a copy\'s close looks for an exit recorded without its order id, and waits while it can\'t be read; what something else closed of the position counts against the copy first', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   const leader = ethers.Wallet.createRandom().address.toLowerCase();
   s.held[leader] = [];
@@ -1046,15 +1073,31 @@ test('a copy\'s close looks for an exit recorded without its order id, and waits
   assert.match(c.error, /Waiting: .*couldn't be read from Hyperliquid/);
   assert.equal(s.sent.length, n, 'nothing sent');
 
-  // Read now (Hyperliquid never had it); meanwhile the user sold ETH themselves and holds a new long: what's held may be
-  // theirs, so nothing is closed, and they're told.
+  // Read now (Hyperliquid never had it). The user sold part of the copy by hand and bought 1 ETH of their own: that sale
+  // counts as closing the copy first, so only the rest of the copy is closed, never their 1 ETH (OPEN_ITEMS 9).
   s.orderStatus = () => ({ status: 'unknownOid' });
-  s.fills = [{ coin: 'ETH', side: 'A', time: Date.now(), oid: 4243, sz: String(eth), px: '1840' }];
+  const part = Math.round(eth / 4 * 10000) / 10000;
+  s.fills = [{ coin: 'ETH', side: 'A', time: Date.now(), oid: 4242, sz: String(part), px: '1840' }, { coin: 'ETH', side: 'B', time: Date.now(), oid: 4241, sz: '1', px: '1840' }];
+  s.held[s.wallet] = [pos('ETH', eth - part + 1, 1832)];
   await s.db.query(`UPDATE hl_auto_intents SET tried_at = NULL WHERE id = $1`, [c.id]);
+  n = s.sent.length;
+  await auto.tick();
+  const partClose = s.sent.slice(n).filter(b => b.action.type === 'order').flatMap(b => b.action.orders).filter(o => o.r);
+  assert.equal(partClose.length, 1);
+  assert.ok(Math.abs(Number(partClose[0].s) - (eth - part)) < 1e-9, `closes ${eth - part} (the copy less what the user sold of it), not ${partClose[0].s}`);
+  ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'done');
+  // Another close of the same copy (as when the trader opens and exits again), after the user sold the rest of it by
+  // hand and bought their own again: what's held now is the user's own, so nothing is closed, and they're told.
+  c = (await s.db.query(`INSERT INTO hl_auto_intents (id, account_id, grant_id, coin, side, size_usd, leverage, source, follow_id, close_of)
+    SELECT gen_random_uuid(), account_id, grant_id, coin, 'close', size_usd, leverage, source, follow_id, id FROM hl_auto_intents WHERE id = $1 RETURNING *`, [open.id])).rows[0];
+  s.held[s.wallet] = [pos('ETH', eth, 1832)];
+  s.fills = [{ coin: 'ETH', side: 'A', time: Date.now(), oid: 4242, sz: String(part), px: '1840' }, { coin: 'ETH', side: 'B', time: Date.now(), oid: 4241, sz: '1', px: '1840' },
+    { coin: 'ETH', side: 'A', time: Date.now(), oid: 4243, sz: String(eth), px: '1840' }];
   n = s.sent.length;
   await auto.tick();
   ({ rows: [c] } = await s.db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [c.id]));
   assert.equal(c.status, 'failed');
-  assert.match(c.error, /Nothing to close: your ETH position was reduced outside copying since the copy opened, so what's held now may be your own/);
+  assert.match(c.error, /Nothing to close: your ETH position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own/);
   assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'the user\'s ETH isn\'t touched');
 });
