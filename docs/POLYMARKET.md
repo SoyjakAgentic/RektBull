@@ -395,11 +395,14 @@ never waits.
 - **A copied sale that failed on a read is tried again** (`retrySales` in `src/polymarket/copy.js`): one that failed
   because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, or whose hold
   couldn't be started or was lost, before anything was signed. So is one whose settings changed while it was priced, and
-  one that waited more than 5 seconds for its hold after it was sized (a sale the user made by hand meanwhile might not
-  be counted): it's sized again from a fresh read. It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
+  one sized more than 5 seconds before it would go out (a sale the user made by hand meanwhile might not be counted):
+  checked after its hold is taken and again after the hold's checks, before anything is signed, and it's sized again
+  from a fresh read. Found that late once it's signed, it's never posted, and it isn't tried again (as for a hold lost
+  then). It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
   first try (copyOne), for as long as the trader's sale is recent enough to copy (`POLYMARKET_COPY_MAX_AGE_S`) and the
-  trader hasn't traded that outcome since: a later trade of theirs there is copied in its own order, never after a sale
-  that came before it. The try takes over the same copy order, so a trade is still copied at most once. A try that
+  trader hasn't traded that outcome since, by when the trades were made, not when RektBull found them: a later trade
+  of theirs there is copied in its own order, never after a sale that came before it. A sale that can't be tried again
+  for that reason doesn't take a place in the pass's batch of traders to try. The try takes over the same copy order, so a trade is still copied at most once. A try that
   fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
   The page says so, and that the user can sell it themselves to get out now.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until

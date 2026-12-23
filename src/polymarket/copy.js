@@ -67,6 +67,15 @@ const RETRY_AFTER_S = 30; // a copied sale that failed on a read is tried again 
 // A copied sale is sent only this soon after its claim was read (#216 review): one that waited longer for its hold (the
 // hold pool's queue) could be sized from before a sale the user made by hand, so it's sized again on a retry instead.
 const SALE = { sizedMaxMs: 5000 };
+// A later trade of the trader's in the same outcome, by when it was traded (the id only breaks ties: trades are recorded
+// in the order they're found, and an older one can be found after a newer one): a failed sale is tried again only while
+// there's none, so it's never sold after a trade that came after it (#220 review).
+const LATER_TRADE = `EXISTS (SELECT 1 FROM polymarket_copy_signals x WHERE x.leader = s.leader AND x.token_id = s.token_id
+  AND (x.traded_at > s.traded_at OR (x.traded_at = s.traded_at AND x.id > s.id)))`;
+/** A sale sized more than SALE.sizedMaxMs ago: not sent (a sale the user made by hand since might not be counted). */
+class SizedTooLong extends Error {
+  constructor(ms) { super(`it waited ${Math.round(ms / 1000)} seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted`); this.name = 'SizedTooLong'; }
+}
 const PERIODS = ['day', 'week', 'month', 'all'];
 
 class CopyRefused extends Error {
@@ -451,8 +460,9 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         // price limit, sales no longer followed) mean this one isn't the user's copy any more (#216 review).
         if (!blocked && priced && (exit ? SALE_SETTINGS : COPY_SETTINGS).some(k => String(follow[k]) !== String(priced[k]))) { blocked = 'you changed your copy settings since it was priced'; again = exit; }
         // A sale that waited too long for its hold since it was sized: tried again, sized from a fresh read (#216 review).
-        if (!blocked && exit && sizedAt && Date.now() - sizedAt > SALE.sizedMaxMs) {
-          blocked = `it waited ${Math.round((Date.now() - sizedAt) / 1000)} seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted`;
+        const sizedLate = () => exit && sizedAt && Date.now() - sizedAt > SALE.sizedMaxMs;
+        if (!blocked && sizedLate()) {
+          blocked = new SizedTooLong(Date.now() - sizedAt).message;
           again = true;
         }
         if (blocked) return;
@@ -462,6 +472,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         answer = await auto.sendAsSession(built, async hash => {
           await lease.fence();
           await alive(); // the key and follow still held (#216 review): a hold lost, and so maybe a stop gone through, signs nothing
+          if (sizedLate()) throw new SizedTooLong(Date.now() - sizedAt); // checked again after those waits (#220 review)
           sent = true;
           await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
           await alive(); // and again once the hash is kept, just before signing: a hold lost during that write signs nothing
@@ -469,6 +480,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
           // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
           await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
           await alive();
+          if (sizedLate()) throw new SizedTooLong(Date.now() - sizedAt); // and once signed, before it's posted (#220 review)
           lease.held(); // last, after the hold's probe (#216 review): posted only while the lease still has its margin
           posting = true;
         });
@@ -493,6 +505,11 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
     // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash. Signed and stopped before
     // posting (the lease), it was never sent.
+    // Sized too long before it would have gone out: never posted. Before its hash was kept it's tried again, sized
+    // afresh; once kept (it may have been signed), it isn't, as for a lost hold below (#220 review).
+    if (err instanceof SizedTooLong && !posting) {
+      return finish(row.id, 'failed', { retry: !sent, error: `The trader sold, but ${err.message}: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}` });
+    }
     // Signed but stopped before posting because the hold was lost: never sent.
     if (err instanceof db.HoldLost && !posting) {
       // Lost before its hash was kept (`sent`): a sale is tried again. Once it's kept, it isn't (finish sets a retry only
@@ -992,11 +1009,12 @@ async function retrySales(leader, lease = readLease.UNFENCED) {
     `SELECT o.id AS copy_order_id, o.follow_id AS copy_follow_id, s.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
      WHERE s.leader = $1 AND o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
        AND s.traded_at > extract(epoch from now()) - $2
-       AND NOT EXISTS (SELECT 1 FROM polymarket_copy_signals x WHERE x.leader = s.leader AND x.token_id = s.token_id AND x.id > s.id)
-     ORDER BY s.id LIMIT 20`, [leader, env.polymarketCopyMaxAgeS]);
+       AND NOT ${LATER_TRADE}
+     ORDER BY s.traded_at, s.id LIMIT 20`, [leader, env.polymarketCopyMaxAgeS]);
   let n = 0;
   for (const { copy_order_id: id, copy_follow_id: followId, ...sig } of rows) {
-    const stopTrying = () => db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1 AND status = 'failed'`, [id]);
+    // Only the schedule this pass found due: one a later pass set since (it took the trader over) is left for it.
+    const stopTrying = () => db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1 AND status = 'failed' AND retry_at <= now()`, [id]);
     const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [followId]);
     if (!f) { await stopTrying(); continue; }
     n += 1;
@@ -1087,7 +1105,8 @@ async function tick() {
       // Copied sales that failed on a read, tried again (retrySales): each trader's under their lease, after their read.
       const { rows: again } = await db.query(
         `SELECT DISTINCT s.leader FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
-         WHERE o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND s.traded_at > extract(epoch from now()) - $1 LIMIT 50`, [env.polymarketCopyMaxAgeS]);
+         WHERE o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
+           AND s.traded_at > extract(epoch from now()) - $1 AND NOT ${LATER_TRADE} LIMIT 50`, [env.polymarketCopyMaxAgeS]);
       for (const r of again) await asLeader(r.leader, lease => retrySales(r.leader, lease)).catch(err => logger.error('Polymarket copy: failed sales not tried again', { leader: r.leader, error: err.message }));
       return n;
     } finally {
