@@ -126,7 +126,8 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#o-plan', { hasText: 'Fees:' }).waitFor();
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
     await page.click('#o-go');
-    await page.locator('#order-msg', { hasText: 'Sent: filled' }).waitFor();
+    // The final message, once RektBull has recorded the answer: "Sent: filled. Recording it at RektBull…" comes first.
+    await page.locator('#order-msg', { hasText: /: Sent: filled\.$/ }).waitFor();
 
     // Credentials: from a ClobAuth signature by the wallet itself.
     assert.equal(seen.auth.poly_address, wallet.address);
@@ -391,7 +392,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     seen.order = null;
     page.once('dialog', d => d.accept('2'));
     await page.locator('#copy-signals button', { hasText: 'Copy' }).click();
-    await page.locator('#copy-msg', { hasText: 'Sent: filled' }).waitFor({ timeout: 20000 });
+    await page.locator('#copy-msg', { hasText: /: Sent: filled\.$/ }).waitFor({ timeout: 20000 }); // recorded, not "Recording it…"
     const cb = JSON.parse(seen.order.body);
     assert.equal(cb.order.builder, BUILDER, 'a one-tap copy carries the main builder code');
     const { rows: [co] } = await db.query(`SELECT source, copy_signal_id, status FROM polymarket_orders WHERE source = 'copy'`);
