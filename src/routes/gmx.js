@@ -21,10 +21,11 @@ const APP = 'https://app.gmx.io/#/trade';
 const copy = require('../gmx/copy');
 const rankings = require('../gmx/rankings');
 const auto = require('../gmx/auto');
+const hlCopy = require('../hyperliquid/copy');
 
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked || err instanceof copy.CopyRefused || err instanceof auto.AutoRefused) return res.status(err.status).json({ error: err.code, message: err.message });
+    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked || err instanceof copy.CopyRefused || err instanceof auto.AutoRefused || err instanceof hlCopy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
     if (err.refused) return res.status(err.status).json({ error: err.code, message: err.message }); // the signing service's refusal
     if (err.code === 'service_paused') return res.status(503).json({ error: 'service_paused', message: err.message });
     if (err.isGmx || err.isProviderLimit) return res.status(503).json({ error: 'gmx_unavailable', message: err.isProviderLimit ? `GMX couldn't be reached: ${err.message}.` : err.message });
@@ -165,7 +166,30 @@ router.post('/v1/gmx/auto/prepare', requireEvmWallet, refusal(async (req, res) =
 }));
 router.post('/v1/gmx/auto/terms', requireEvmWallet, refusal(async (req, res) => res.json(await auto.signTerms(req.account, req.body || {}))));
 router.post('/v1/gmx/auto/activate', requireEvmWallet, refusal(async (req, res) => res.json(await auto.activate(req.account, req.body || {}))));
+router.post('/v1/gmx/auto/allowances', requireEvmWallet, refusal(async (req, res) => res.json(auto.allowances(req.account, req.body || {}))));
 // Stopping is never blocked.
 router.post('/v1/gmx/auto/stop', requireAuth, refusal(async (req, res) => res.json(await auto.stop(req.account))));
+
+/*
+ * Copying Hyperliquid traders onto GMX (gmx/hlCopy.js, through hyperliquid/copy.js's watcher), under automatic GMX
+ * trading. Starting is refused in a blocked region or while paused; stopping never is.
+ */
+router.get('/v1/gmx/hl-copy', requireEvmWallet, refusal(async (req, res) => res.json(await hlCopy.overview(req.account, { venue: 'gmx' }))));
+router.post('/v1/gmx/hl-copy', requireEvmWallet, refusal(async (req, res) => {
+  res.status(201).json(await hlCopy.follow(req.account, { ...(req.body || {}), venue: 'gmx' }, {
+    before: async () => {
+      regions.refuseIfBlocked(req, 'gmx');
+      regions.refuseIfBlocked(req, 'gmx_auto');
+      await services.refuseIfPaused('gmx');
+      await services.refuseIfPaused('gmx_auto');
+      await services.refuseIfPaused('perps_copy');
+    },
+  }));
+}));
+router.post('/v1/gmx/hl-copy/:id/stop', requireEvmWallet, refusal(async (req, res) => {
+  const { rows: [f] } = await require('../config/db').query(`SELECT venue FROM hl_copy_follows WHERE id = $1 AND account_id = $2`, [req.params.id, req.account.id]);
+  if (f && f.venue !== 'gmx') return res.status(404).json({ error: 'not_found', message: 'No such copy onto GMX.' });
+  res.json(await hlCopy.stop(req.account, req.params.id, { close: req.body?.close === true }));
+}));
 
 module.exports = router;

@@ -222,6 +222,42 @@ test('GMX: the order pays the user, its collateral goes only to GMX\'s vault, an
   await refused(send(g, tx(to, multi(order({ callback: EVIL }))), 42161), /another contract/);
 });
 
+test('GMX automatic trading: the approval adds and funds only the key the page was given, within the caps; removing a key always passes', async () => {
+  const auto = require('../src/gmx/auto');
+  const S = require('../src/gmx/subaccount');
+  const G = require('../public/gmx-auto-core');
+  const KEY = addr('4b');
+  const grant = (over = {}) => ({ subaccount: KEY, float_wei: '3000000000000000', valid_until: new Date(Date.now() + 7 * 86400000), max_count: 200, top_up_wei: '500000000000000', ...over });
+  const approvalTx = a => tx(a.to, a.data, ethers.toQuantity(BigInt(a.value)));
+  const g = guard();
+  // Not before the page says which key it was given (the one in the terms its wallet signs).
+  await refused(send(g, approvalTx(auto.approval(grant())), 42161), /isn't the key this page was given/);
+  g.expect('agent', KEY);
+  await send(g, approvalTx(auto.approval(grant())), 42161);
+  // A key the page wasn't given, more ETH than the cap, past 30 days, more orders or top-up than the caps.
+  await refused(send(g, approvalTx(auto.approval(grant({ subaccount: EVIL }))), 42161), /0x6666…6666 trade your GMX account/);
+  await refused(send(g, approvalTx(auto.approval(grant({ float_wei: '60000000000000000' }))), 42161), /more ETH than/);
+  await refused(send(g, approvalTx(auto.approval(grant({ valid_until: new Date(Date.now() + 40 * 86400000) }))), 42161), /past 30 days/);
+  await refused(send(g, approvalTx(auto.approval(grant({ max_count: 6000 }))), 42161), /more orders/);
+  await refused(send(g, approvalTx(auto.approval(grant({ top_up_wei: '6000000000000000' }))), 42161), /tops the key up/);
+  // The ETH the transaction carries all goes to the key, and only to the key being added.
+  const a = auto.approval(grant());
+  await refused(send(g, tx(a.to, a.data, ethers.toQuantity(BigInt(a.value) + 1n)), 42161), /different amount of ETH/);
+  const R = S.ROUTER;
+  const multi = (...inner) => R.encodeFunctionData('multicall', [inner]);
+  await refused(send(g, tx(a.to, multi(R.encodeFunctionData('sendNativeToken', [EVIL, 1n]), R.encodeFunctionData('addSubaccount', [KEY])), '0x1'), 42161), /more than one key/);
+  await refused(send(g, tx(a.to, multi(R.encodeFunctionData('sendNativeToken', [KEY, 1n])), '0x1'), 42161), /doesn't add the key/);
+  await refused(send(g, tx(a.to, multi(R.encodeFunctionData('addSubaccount', [KEY]), R.encodeFunctionData('setSubaccountExpiresAt', [KEY, ethers.ZeroHash, 1n]))), 42161), /other than placing orders/);
+  await refused(send(g, tx(a.to, R.encodeFunctionData('addSubaccount', [KEY])), 42161), /don't send it/);
+  // Removing a key: always, whichever it is.
+  await send(guard(), tx(a.to, R.encodeFunctionData('removeSubaccount', [EVIL])), 42161);
+  // The terms: for the user's own account and the key the page was given.
+  const terms = over => G.typedData({ venue: G.VENUE, account: USER, subaccount: KEY, validUntil: Date.now() + 86400000, maxTradeUsd: 100, maxDayUsd: 500, maxLeverage: 5, markets: [], thinMarkets: false, issuedAt: Date.now(), ...over }, 42161);
+  await sign(g, terms(), 42161);
+  await refused(sign(g, terms({ subaccount: EVIL }), 42161), /not the key this page was given/);
+  await refused(sign(g, terms({ account: EVIL }), 42161), /for another wallet/);
+});
+
 test('yield venues: deposits and withdrawals only for the user', async () => {
   const g = guard();
   const pool = '0xa238dd80c259a72e81d7e4664a9801593f98d1c5'; // Aave v3 on Base

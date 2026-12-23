@@ -51,6 +51,15 @@ async function wallet(owner) {
   return { usdc, allowance, eth: BigInt(eth) };
 }
 
+/** The wallet's WETH and its WETH allowance for GMX's Router (what GMX tops an automatic-trading key up from). */
+async function weth(owner) {
+  const [[balance], [allowance]] = await Promise.all([
+    call(C.ADDRESSES.weth, C.ERC20, 'balanceOf', [owner]),
+    call(C.ADDRESSES.weth, C.ERC20, 'allowance', [owner, C.ADDRESSES.router]),
+  ]);
+  return { balance, allowance };
+}
+
 /** The wallet's GMX positions, through GMX's Reader: now, or at `block` (a node that hasn't reached it throws). */
 async function positions(owner, { block = null } = {}) {
   const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountPositions', [C.ADDRESSES.dataStore, owner, 0, 100], block === null ? 'latest' : ethers.toQuantity(block));
@@ -134,4 +143,4 @@ async function traderReferralCode(account) {
   return code;
 }
 
-module.exports = { uints, settings, wallet, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3, ARBSYS };
+module.exports = { uints, settings, wallet, weth, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3, ARBSYS };

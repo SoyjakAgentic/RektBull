@@ -681,3 +681,21 @@ test('an order\'s key is read only from GMX\'s own EventEmitter, for this accoun
   assert.equal(auto._internals.createdKey({ logs: [{ ...log, topics: [EVENT_LOG2, EV.created, key, pad32(L)] }] }, U), null, 'another account\'s order');
   assert.equal(auto._internals.createdKey({ logs: [{ ...log, topics: [EVENT_LOG2, EV.executed, key, pad32(U)] }] }, U), null);
 });
+
+test('the page\'s approvals to GMX\'s Router: exact amounts of USDC and WETH, never unlimited; thin markets only once their risk is accepted', () => {
+  const ERC20 = C.ERC20;
+  const out = auto.allowances({ wallet: U }, { usdc: 250.5, weth: 0.01 });
+  assert.equal(out.chain_id, C.CHAIN_HEX);
+  assert.deepEqual(out.calls.map(c => [c.to, ...ERC20.decodeFunctionData('approve', c.data).map(String)]),
+    [[C.ADDRESSES.usdc, ethers.getAddress(C.ADDRESSES.router), '250500000'], [C.ADDRESSES.weth, ethers.getAddress(C.ADDRESSES.router), '10000000000000000']]);
+  assert.deepEqual(auto.allowances({ wallet: U }, { usdc: 0 }).calls.map(c => ERC20.decodeFunctionData('approve', c.data)[1]), [0n], '0 takes it away');
+  assert.throws(() => auto.allowances({ wallet: U }, {}), /Say how much/);
+  assert.throws(() => auto.allowances({ wallet: U }, { usdc: 1e12 }), /usdc must be 0 to 10,000,000/);
+  assert.throws(() => auto.allowances({ wallet: U }, { weth: 2 }), /weth must be 0 to 1/);
+  assert.throws(() => auto.allowances({ wallet: U }, { usdc: -1 }), /usdc must be/);
+  const { checkLimits } = auto._internals;
+  assert.throws(() => checkLimits({ max_trade_usd: 100, max_day_usd: 300, thin_markets: true }), /risk you take only knowingly[\s\S]*less than \$1,000,000 of liquidity/);
+  assert.equal(checkLimits({ max_trade_usd: 100, max_day_usd: 300, thin_markets: true, accept_risks: true }).thin, true);
+  assert.equal(checkLimits({ max_trade_usd: 100, max_day_usd: 300 }).thin, false);
+  assert.match(auto.status().thin_markets.notice, /Off unless you tick it/);
+});

@@ -42,7 +42,7 @@ const markets = require('./markets');
 const orders = require('./orders');
 
 const DAY = 86400000;
-const MAX_DAYS = 30;
+const MAX_DAYS = S.GRANT_CAPS.maxDays;
 const STALE_MS = 2 * 60 * 1000; // an open not sent within this of its signal isn't sent: the price has moved since
 const CLOSE_WAIT_MS = 30 * 60 * 1000; // a close keeps trying this long
 const REBROADCAST_MS = 60 * 1000;
@@ -92,9 +92,16 @@ function status() {
     fee: `Automatic orders carry RektBull's automatic-order fee on GMX, ${env.gmxAutoUiFeeTenthsBps / 1000}% of each order's size, opens and closes, taken by GMX when the order executes (it can't depend on profit: GMX fixes it per receiver).`,
     gas: 'The approval sends the key a little ETH for gas and GMX\'s execution fees (GMX refunds what an order doesn\'t use to your wallet). GMX tops the key up from your WETH after each order, up to the amount you set, while you approve that WETH to GMX\'s Router. When the approval ends, the key\'s leftover ETH is sent back to your wallet.',
     copies: 'Only traders you follow and chose to copy automatically are copied: which trades are copied, and when, is RektBull\'s rule, not GMX\'s.',
+    thin_markets: thinNotice(),
     source: C.SOURCE,
   };
 }
+
+/** The one market risk a user may opt into, in the terms they sign: the page shows this before it's taken. */
+const thinNotice = () => ({
+  label: 'Thin markets',
+  notice: `Markets where GMX has less than $${env.gmxAutoMinLiquidityUsd.toLocaleString('en-US')} of liquidity left on the copy's side. Off unless you tick it. A big order there moves GMX's price impact and fees against you more, and GMX may refuse or cap a position when its pool fills up; your stop-loss can fill well past its price.`,
+});
 
 /* ── the grant ── */
 
@@ -113,14 +120,15 @@ function checkLimits(b = {}) {
     if (!list.every(isAddress)) no('markets must be GMX market addresses.', 400, 'bad_request');
   }
   const thin = b.thin_markets === true;
+  if (thin && b.accept_risks !== true) no(`Thin markets are a risk you take only knowingly: ${thinNotice().notice} Send accept_risks: true with them.`, 400, 'risk_not_accepted');
   const days = n('days', 7);
   if (!(Number.isInteger(days) && days >= 1 && days <= MAX_DAYS)) no(`days must be a whole number from 1 to ${MAX_DAYS}.`, 400, 'bad_request');
   const count = n('max_orders', 200);
-  if (!(Number.isInteger(count) && count >= 1 && count <= 5000)) no('max_orders must be 1 to 5,000.', 400, 'bad_request');
+  if (!(Number.isInteger(count) && count >= 1 && count <= S.GRANT_CAPS.maxCount)) no(`max_orders must be 1 to ${S.GRANT_CAPS.maxCount.toLocaleString('en-US')}.`, 400, 'bad_request');
   const float = n('float_eth', 0.003);
-  if (!(float >= 0.0005 && float <= 0.05)) no('float_eth must be 0.0005 to 0.05 ETH.', 400, 'bad_request');
+  if (!(float >= 0.0005 && float <= S.GRANT_CAPS.maxFloatEth)) no(`float_eth must be 0.0005 to ${S.GRANT_CAPS.maxFloatEth} ETH.`, 400, 'bad_request');
   const topUp = n('top_up_eth', 0.0005);
-  if (!(topUp >= 0 && topUp <= 0.005)) no('top_up_eth must be 0 to 0.005 ETH.', 400, 'bad_request');
+  if (!(topUp >= 0 && topUp <= S.GRANT_CAPS.maxTopUpEth)) no(`top_up_eth must be 0 to ${S.GRANT_CAPS.maxTopUpEth} ETH.`, 400, 'bad_request');
   return { trade, day, lev, list, thin, days, count, floatWei: ethers.parseEther(float.toFixed(6)), topUpWei: ethers.parseEther(topUp.toFixed(6)) };
 }
 
@@ -332,6 +340,59 @@ async function queueRecent(leaders) {
   return queueSignals(rows);
 }
 
+/**
+ * Queues a copy of a followed Hyperliquid trader onto GMX (gmx/hlCopy.js, docs/GMX.md "Copying Hyperliquid traders"),
+ * under the account's active grant: { kind: 'open', hl_follow_id, coin, market, is_long, size_usd, leverage,
+ * stop_loss_pct, entry_px } at the follow's trade size and leverage, capped by the terms; or { kind: 'close', close_of }
+ * of one copy, sized when it's sent (leftOfCopy). inTx: { before(c), after(c, row) }, run in the same transaction (the
+ * Hyperliquid read's fence, and the copy's record). Refused with AutoRefused.
+ */
+async function queueHl(accountId, o, { inTx } = {}) {
+  const off = whyOff();
+  if (off) no(off, 503, 'not_enabled');
+  if (o.kind === 'open' && (await services.isPaused('gmx_auto') || await services.isPaused('gmx') || await services.isPaused('perps_copy'))) {
+    no('Copying onto GMX is paused by RektBull for now: nothing was opened.', 503, 'paused');
+  }
+  return db.tx(async c => {
+    if (inTx?.before) await inTx.before(c);
+    const { rows: [g] } = await c.query(
+      `SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g JOIN accounts a ON a.id = g.account_id WHERE g.account_id = $1 AND g.status = 'active' FOR SHARE OF g`, [accountId]);
+    if (!g) no('Automatic GMX trading isn\'t on: approve it on the GMX page first.', 409, 'no_grant');
+    if (lower(g.account_wallet) !== g.wallet) no('Your linked wallet changed, so automatic GMX trading for the old one ends.', 409, 'wallet_changed');
+    let row;
+    if (o.kind === 'open') {
+      const where = require('../compliance/regions').placeBlocked(g.country, ['gmx', 'gmx_auto']);
+      if (where) no(where, 451, 'region_blocked');
+      if (!isAddress(o.market)) no('No GMX market to copy into.', 422, 'no_market');
+      if (g.markets?.length && !g.markets.includes(o.market)) no('That GMX market isn\'t one your terms allow.', 422, 'market_not_allowed');
+      // At the trader's leverage, capped by the follow's (the caller's) and the terms'.
+      const lev = Math.max(1, Math.min(Number(o.leverage) || 1, Number(g.max_leverage), env.gmxAutoMaxLeverage));
+      const size = Math.min(Number(o.size_usd), Number(g.max_trade_usd));
+      if (!(size > 0)) no('The copy has no size.', 422, 'too_small');
+      const collateral = Math.round((size / lev) * 100) / 100;
+      ({ rows: [row] } = await c.query(
+        `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, collateral_usdc, leverage, stop_loss_pct, source, hl_follow_id, hl_coin, leader_entry_px)
+         VALUES ($1, $2, $3, $4, $5, 'open', $6, $7, $8, $9, 'hl_copy', $10, $11, $12) RETURNING *`,
+        [crypto.randomUUID(), g.account_id, g.id, o.market, o.is_long, Math.round(size * 100) / 100, collateral, Math.round((size / collateral) * 100) / 100,
+          o.stop_loss_pct || null, o.hl_follow_id, o.coin, o.entry_px]));
+    } else {
+      const { rows: [open] } = await c.query(`SELECT * FROM gmx_auto_intents WHERE id = $1 AND account_id = $2 AND kind = 'open'`, [o.close_of, accountId]);
+      if (!open) no('That copy isn\'t one of yours.', 404, 'not_found');
+      // Under the grant now on: a copy opened under an earlier one is closed with this one's key, in the same account.
+      if (open.grant_id !== g.id) {
+        const { rows: [was] } = await c.query('SELECT wallet FROM gmx_auto_grants WHERE id = $1', [open.grant_id]);
+        if (was?.wallet !== g.wallet) no('That copy was opened in another wallet\'s GMX account: close it there.', 409, 'wallet_changed');
+      }
+      ({ rows: [row] } = await c.query(
+        `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, hl_follow_id, hl_coin, close_of)
+         VALUES ($1, $2, $3, $4, $5, 'close', $6, 'hl_copy', $7, $8, $9) RETURNING *`,
+        [crypto.randomUUID(), accountId, g.id, open.market, open.is_long, open.filled_usd || open.size_usd, open.hl_follow_id, open.hl_coin, open.id]));
+    }
+    if (inTx?.after) await inTx.after(c, row);
+    return row;
+  });
+}
+
 /* ── sending ── */
 
 async function fail(row, message, status = 'failed') {
@@ -414,7 +475,7 @@ async function request(row, g) {
   if (!m || m.min_price === null) throw new AutoRefused(`GMX's price for this market couldn't be read just now.`, 503, 'no_price');
   const s = await chain.settings({ market: m.market, uiFeeReceiver: env.gmxAutoUiFeeReceiver });
   const band = BigInt(Math.floor(env.gmxAutoPriceBandBps / 2));
-  const base = { account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: `copy:${row.follow_id || ''}`.slice(0, 60) };
+  const base = { account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: (row.source === 'hl_copy' ? `hl_copy:${row.hl_follow_id}` : `copy:${row.follow_id || ''}`).slice(0, 60) };
   const ex = kind => orders.executionFee(s, kind).fee;
   const fee = ex(row.kind === 'open' ? 'increase' : 'decrease');
   if (fee > env.gmxAutoMaxExecutionFeeWei) throw new AutoRefused('GMX\'s execution fee is over this server\'s cap just now.', 503, 'fee_high');
@@ -479,6 +540,32 @@ async function leftOfCopy(row, g) {
   return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open, charged };
 }
 
+/** Why the wallet can't fund an open's collateral (null when it can): its USDC, and what it approved to GMX's Router. */
+async function fundsShort(row, g, built) {
+  const w = await chain.wallet(g.wallet);
+  const need = BigInt(built.req.open.collateral_usdc);
+  if (w.usdc < need) return `Not sent: your wallet has ${Number(w.usdc) / 1e6} USDC, under the copy's ${Number(need) / 1e6}.`;
+  if (w.allowance < need) return `Not sent: your wallet approved ${Number(w.allowance) / 1e6} USDC to GMX's Router, under the copy's ${Number(need) / 1e6}. Approve more on the GMX page.`;
+  return null;
+}
+
+/**
+ * An open copying a Hyperliquid trader: still copied onto GMX, and the trader read now on Hyperliquid still holding that
+ * side of that coin (a close the watcher hasn't seen yet is never copied as an open). { result } to stop with, or {}.
+ */
+async function hlOpenChecks(row) {
+  const { rows: [f] } = await db.query(`SELECT * FROM hl_copy_follows WHERE id = $1`, [row.hl_follow_id]);
+  if (!f || f.status !== 'active' || f.venue !== 'gmx') return { result: await fail(row, 'Not sent: you stopped copying this trader onto GMX.') };
+  let held;
+  try {
+    held = (await require('../hyperliquid/copy')._positionsOf(f.leader)).some(p => p.coin === row.hl_coin && p.side === (row.is_long ? 'long' : 'short'));
+  } catch (err) {
+    return { result: await later(row, `Waiting: the trader's positions couldn't be read from Hyperliquid (${String(err.message).slice(0, 100)}).`) };
+  }
+  if (!held) return { result: await fail(row, 'Not sent: the trader no longer holds that position on Hyperliquid.') };
+  return {};
+}
+
 /** Sends one queued row: checks what only the trade service decides, then asks the signing service and broadcasts. */
 async function execute(row) {
   const { rows: [g] } = await db.query('SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g JOIN accounts a ON a.id = g.account_id WHERE g.id = $1', [row.grant_id]);
@@ -499,7 +586,18 @@ async function execute(row) {
 
   let built;
   try {
-    if (row.kind === 'open') {
+    if (row.kind === 'open' && row.source === 'hl_copy') {
+      const ok = await hlOpenChecks(row);
+      if (ok.result) return ok.result;
+      built = await request(row, g);
+      const entry = Number(row.leader_entry_px);
+      if (entry > 0 && built.m.price) {
+        const against = row.is_long ? built.m.price / entry - 1 : 1 - built.m.price / entry;
+        if (against * 10000 > env.hlCopyMaxDriftBps) return fail(row, `Not sent: GMX's price has moved ${(against * 100).toFixed(2)}% against you since the trader's entry on Hyperliquid (${entry}), over ${env.hlCopyMaxDriftBps / 100}%.`);
+      }
+      const short = await fundsShort(row, g, built);
+      if (short) return fail(row, short);
+    } else if (row.kind === 'open') {
       const { rows: [sig] } = await db.query('SELECT * FROM gmx_copy_signals WHERE id = $1', [row.signal_id]);
       if (!sig || Date.now() - new Date(sig.seen_at).getTime() > STALE_MS) return fail(row, 'Not sent: the trader\'s open was seen too long ago, and the price has moved since.');
       // The trader already closed that position: nothing to copy any more.
@@ -525,10 +623,8 @@ async function execute(row) {
         const against = row.is_long ? built.m.price / entry - 1 : 1 - built.m.price / entry;
         if (against * 100 > Number(f.max_drift_pct)) return fail(row, `Not sent: the price has moved ${(against * 100).toFixed(2)}% against you since the trader's entry, over your ${Number(f.max_drift_pct)}%.`);
       }
-      const w = await chain.wallet(g.wallet);
-      const need = BigInt(built.req.open.collateral_usdc);
-      if (w.usdc < need) return fail(row, `Not sent: your wallet has ${Number(w.usdc) / 1e6} USDC, under the copy's ${Number(need) / 1e6}.`);
-      if (w.allowance < need) return fail(row, `Not sent: your wallet approved ${Number(w.allowance) / 1e6} USDC to GMX's Router, under the copy's ${Number(need) / 1e6}. Approve more on the GMX page.`);
+      const short = await fundsShort(row, g, built);
+      if (short) return fail(row, short);
     } else if (row.kind === 'close' || row.kind === 'stop') {
       if (row.kind === 'stop' && await copyClosed(row.close_of)) return fail(row, 'Not placed: the copy was already closed.');
       // A close, and a stop-loss too (placed after its copy executes), only of what's left of the copy: never sized on
@@ -674,9 +770,20 @@ async function readBack(row) {
 async function afterDone(r, q = db) {
   if (r.kind === 'open' && Number(r.stop_loss_pct) > 0) {
     await q.query(
-      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of)
-       VALUES ($1, $2, $3, $4, $5, 'stop', $6, $7, 'copy', $8, $9) ON CONFLICT DO NOTHING`,
-      [crypto.randomUUID(), r.account_id, r.grant_id, r.market, r.is_long, r.filled_usd, r.stop_loss_pct, r.follow_id, r.id]);
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, hl_follow_id, hl_coin, close_of)
+       VALUES ($1, $2, $3, $4, $5, 'stop', $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING`,
+      [crypto.randomUUID(), r.account_id, r.grant_id, r.market, r.is_long, r.filled_usd, r.stop_loss_pct, r.source, r.follow_id, r.hl_follow_id, r.hl_coin, r.id]);
+  }
+  if (r.kind === 'open' && r.source === 'hl_copy' && Number(r.filled_usd) > 0) {
+    // The Hyperliquid trader closed (or the user stopped copying with a close) while this was on its way: closed now.
+    const { rows: [t] } = await q.query(`SELECT id FROM hl_copy_trades WHERE gmx_open_intent = $1 AND status = 'open' AND close_wanted_at IS NOT NULL FOR UPDATE`, [r.id]);
+    if (t) {
+      const { rows: [c] } = await q.query(
+        `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, hl_follow_id, hl_coin, close_of)
+         VALUES ($1, $2, $3, $4, $5, 'close', $6, 'hl_copy', $7, $8, $9) RETURNING id`,
+        [crypto.randomUUID(), r.account_id, r.grant_id, r.market, r.is_long, r.filled_usd, r.hl_follow_id, r.hl_coin, r.id]);
+      await q.query(`UPDATE hl_copy_trades SET status = 'closed', gmx_close_intent = $2, reason = 'Closed as soon as it executed: the trader had closed.', closed_at = now() WHERE id = $1`, [t.id, c.id]);
+    }
   }
   if (r.kind === 'close') {
     const { rows: [open] } = await q.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [r.close_of]);
@@ -693,9 +800,9 @@ async function cancelStopOf(open, q = db) {
   const { rows: stops } = await q.query(`SELECT * FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'stop' AND status = 'done' AND order_key IS NOT NULL`, [open.id]);
   for (const s of stops) {
     await q.query(
-      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, order_key)
-       VALUES ($1, $2, $3, $4, $5, 'cancel', $6, 'copy', $7, $8, $9) ON CONFLICT DO NOTHING`,
-      [crypto.randomUUID(), s.account_id, s.grant_id, s.market, s.is_long, s.size_usd, s.follow_id, s.id, s.order_key]);
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, hl_follow_id, hl_coin, close_of, order_key)
+       VALUES ($1, $2, $3, $4, $5, 'cancel', $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING`,
+      [crypto.randomUUID(), s.account_id, s.grant_id, s.market, s.is_long, s.size_usd, s.source, s.follow_id, s.hl_follow_id, s.hl_coin, s.id, s.order_key]);
   }
 }
 
@@ -819,11 +926,54 @@ async function overview(account, { place } = {}) {
   if (place !== undefined) await db.query(`UPDATE gmx_auto_grants SET country = $2, seen_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id, place]);
   const g = await liveGrant(account.id);
   const { rows } = await db.query(
-    `SELECT id, kind, market, is_long, size_usd, status, error, tx_hash, order_key, created_at, finished_at FROM gmx_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 30`, [account.id]);
-  return { status: status(), grant: present(g), remove: g?.subaccount ? removal(g) : null, orders: rows.map(r => ({ ...r, size_usd: Number(r.size_usd), side: r.is_long ? 'long' : 'short' })) };
+    `SELECT id, kind, market, is_long, size_usd, source, hl_coin, status, error, tx_hash, order_key, created_at, finished_at FROM gmx_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 30`, [account.id]);
+  return {
+    status: status(), grant: present(g), remove: g?.subaccount ? removal(g) : null, funds: g ? await funds(g.wallet) : null,
+    orders: rows.map(r => ({ ...r, size_usd: Number(r.size_usd), side: r.is_long ? 'long' : 'short' })),
+  };
+}
+
+/** What the wallet holds and approved to GMX's Router, read now: USDC (collateral) and WETH (the key's top-ups). */
+async function funds(wallet) {
+  try {
+    const [w, x] = await Promise.all([chain.wallet(wallet), chain.weth(wallet)]);
+    return { usdc: Number(w.usdc) / 1e6, usdc_approved: Number(w.allowance) / 1e6, weth: eth(x.balance), weth_approved: eth(x.allowance), eth: eth(w.eth) };
+  } catch (err) {
+    return { error: `Your wallet's USDC and WETH couldn't be read from Arbitrum just now (${err.message}).` };
+  }
+}
+
+const MAX_USDC_APPROVAL = 10_000_000;
+const MAX_WETH_APPROVAL = 1;
+/**
+ * The approvals the user's wallet sends to GMX's Router for automatic trading, for exactly the amounts they choose
+ * (never unlimited): USDC, the copies' collateral; WETH, what GMX tops the key up from. An amount left out isn't changed;
+ * 0 takes that approval away. Nothing here is sent: the page's wallet sends it.
+ */
+function allowances(account, body = {}) {
+  const calls = [];
+  const amount = (k, max) => {
+    const v = body[k];
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    if (!(Number.isFinite(n) && n >= 0 && n <= max)) no(`${k} must be 0 to ${max.toLocaleString('en-US')}.`, 400, 'bad_request');
+    return n;
+  };
+  const usdc = amount('usdc', MAX_USDC_APPROVAL);
+  const weth = amount('weth', MAX_WETH_APPROVAL);
+  if (usdc === null && weth === null) no('Say how much USDC, WETH or both to approve to GMX\'s Router.', 400, 'bad_request');
+  if (usdc !== null) {
+    calls.push({ to: C.ADDRESSES.usdc, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseUnits(usdc.toFixed(6), 6)]), value: '0x0',
+      label: usdc ? `Let GMX's Router move up to ${usdc} USDC from your wallet, for your automatic copies' collateral` : 'Take away GMX\'s Router\'s USDC approval' });
+  }
+  if (weth !== null) {
+    calls.push({ to: C.ADDRESSES.weth, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseEther(weth.toFixed(6))]), value: '0x0',
+      label: weth ? `Let GMX's Router move up to ${weth} WETH from your wallet, for topping the key's gas up` : 'Take away GMX\'s Router\'s WETH approval' });
+  }
+  return { chain_id: C.CHAIN_HEX, atomic: false, calls, wallet: account.wallet };
 }
 
 module.exports = {
-  status, whyOff, prepare, signTerms, activate, stop, overview, queueSignals, queueRecent, tick, execute, readBack, cleanup, end,
-  approval, AutoRefused, _internals: { createdKey, reasonOf, reducedSince, positionDecrease, EVENT_LOG1, EVENT_LOG2, EV, pad32, DATA },
+  status, whyOff, prepare, signTerms, activate, stop, overview, funds, allowances, queueSignals, queueRecent, queueHl, liveGrant, tick, execute, readBack, cleanup, end,
+  approval, AutoRefused, _internals: { checkLimits, createdKey, reasonOf, reducedSince, positionDecrease, EVENT_LOG1, EVENT_LOG2, EV, pad32, DATA },
 };

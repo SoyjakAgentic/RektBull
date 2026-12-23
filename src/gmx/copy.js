@@ -21,7 +21,9 @@
  *     and after OPEN_MAX_AGE_S.
  *   - A copied close closes the user's own position in that market and side (USDC collateral), within CLOSE_MAX_AGE_S.
  *
- * Never automatic: RektBull holds no key for GMX and sends nothing. Following and copying opens can be paused
+ * One tap each, unless the user chose to copy a trader automatically (the follow's `automatic`): then, while their
+ * automatic GMX approval is on, gmx/auto.js sends the copies with that approval's key, within its terms. Nothing here
+ * sends. Following and copying opens can be paused
  * (admin service gmx_copy, and gmx); alerts of closes, copying a close and stopping a follow never are.
  */
 const crypto = require('crypto');
@@ -68,7 +70,7 @@ function status() {
     how: `${require('./copyStream').configured() ? 'RektBull reads each trader\'s positions from GMX\'s contracts the moment GMX logs a change to one, usually within a few seconds, and' : 'RektBull reads each trader\'s positions from GMX\'s contracts'} every ${env.gmxCopyPollMs / 1000} seconds${require('./copyStream').configured() ? ' while that feed is down' : ''}. A new position is an open; a position gone is a close. Adds and partial closes aren't copied, nor anything the trader held before you followed them.`,
     one_tap: 'A copy is an order your own wallet signs and sends to GMX, like any other on this page, with RektBull\'s usual GMX fee. It opens the same market and side with your collateral, at the trader\'s leverage up to your cap, with your stop-loss.',
     doesnt_copy: `An open once the price has moved more than your limit against you since the trader's entry (it isn't chased), once the trader has closed it, or after ${OPEN_MAX_AGE_S / 60} minutes; a market RektBull's page doesn't trade (copy it on GMX itself).`,
-    never_automatic: 'Nothing is ever copied for you: RektBull holds no key for GMX. Each copy is yours to sign.',
+    never_automatic: 'Nothing is copied for you unless you choose to copy a trader automatically and turn automatic GMX trading on (below), within the limits you sign; otherwise each copy is yours to sign.',
     not_advice: 'RektBull doesn\'t vet traders: any account can be followed. Past results don\'t predict future ones. Perpetuals can lose all the collateral in a position. Not financial advice.',
     source: C.SOURCE,
   };

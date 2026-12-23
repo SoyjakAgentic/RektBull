@@ -204,15 +204,15 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
   can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
   that market and side, within a day.
-- **Never automatic.** RektBull holds no key for GMX: nothing is copied without the user's wallet sending it.
-- **Automatic.** A follow can be copied automatically instead (`automatic: true`), under the account's automatic GMX
-  approval while it's on ("Automatic trading" below).
+- **One tap each, or automatic.** Nothing is copied without the user's wallet sending it, unless the user chose to
+  copy that trader automatically (`automatic: true`, the follow's "make automatic"), and then only under the account's
+  automatic GMX approval while it's on ("Automatic trading" below).
 - **Region and switch.** Copying an open is refused in a blocked region and while `gmx` or `gmx_copy` is paused (new
   follows too); alerts, copying a close and stopping a follow never are.
 
 Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
 
-## Automatic trading (`src/signer/gmx.js`, `src/gmx/auto.js`, being built: OPEN_ITEMS 8)
+## Automatic trading (`src/signer/gmx.js`, `src/gmx/auto.js`, `src/gmx/hlCopy.js`, `public/gmx-auto.js`; OPEN_ITEMS 8)
 
 Approved by the owner on 13 December 2026 (docs/OPEN_ITEMS.md, item 8). The permission is GMX's own subaccounts: the
 user's wallet adds a key RektBull made for that grant alone as a subaccount on GMX's `SubaccountRouter`
@@ -318,7 +318,52 @@ keeps failing never holds the others up. A sweep refused onchain keeps the key (
 by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows and, from its ended grants, where the user was last
 seen; its automatic copies stay as trades, and the data export lists the grants and their orders.
 
-Still to build: copying Hyperliquid traders onto GMX, the page, the CLAUDE.md exception and the browser test (8c).
+### Copying Hyperliquid traders onto GMX (`src/gmx/hlCopy.js`)
+
+As Aster does (Aster and GMX don't publish other traders' activity in a way that can be followed the same way;
+Hyperliquid's is public), a Hyperliquid trader can be copied onto GMX under the same approval and terms:
+`POST /v1/gmx/hl-copy` (refused in a region blocked for `gmx` or `gmx_auto`, while `gmx`, `gmx_auto` or `perps_copy` is
+paused, without an active, unexpired grant whose wallet is the account's, and with a take-profit: GMX copies carry the
+follow's stop-loss only), `GET /v1/gmx/hl-copy`, `POST /v1/gmx/hl-copy/:id/stop` (never refused; with `close: true` it
+also closes the follow's open copies). Follows are `hl_copy_follows` rows with venue `gmx`, read by Hyperliquid's copy
+watcher (`hyperliquid/copy.js`) with the others; what the trader held when followed is never copied.
+
+- **The market:** the trader's coin as a GMX market with USDC collateral (WETH counts as ETH; WBTC and BTC.b as BTC),
+  the deepest on the copy's side when GMX has several, in the terms' markets; none, and it isn't copied. HIP-3 coins
+  aren't copied.
+- **An open:** the follow's size, at the trader's leverage capped by the follow's, the terms' and
+  `GMX_AUTO_MAX_LEVERAGE`, at most the per-trade amount; not sent once GMX's price has moved more than
+  `HL_COPY_MAX_DRIFT_BPS` against the user since the trader's entry, nor once Hyperliquid, read live just before it's
+  signed, shows the trader no longer holding that side of that coin (unread, it waits); then its stop-loss, as for a
+  GMX trader's copy. Nothing is added to a position the user holds in that market that copying didn't open (a copy
+  of the other side still being closed, as the trader flips, doesn't count).
+- **A close:** the trader's close closes the copy (sized as above, never the user's own position); a close seen while
+  the open is still queued cancels it; one seen while the open is in flight is kept (`close_wanted_at`) and queued the
+  moment the open executes.
+- **Ended:** stopping the follow cancels its queued opens; the follow stops by itself once the account has no active GMX
+  grant ("Stopped: your automatic-trading approval on GMX ended.").
+
+Tests: `test/gmxHlCopy.test.js`.
+
+### The page (`public/gmx.html`, `public/gmx-auto.js`)
+
+The "Automatic trading" card shows, from `status()`: how it works, **what GMX enforces**, **what RektBull enforces, not
+onchain and not by GMX**, **the most you can lose** (the margin in your GMX positions plus the USDC and WETH you
+approved to GMX's Router), the fee and the gas. Approving takes the limits (per trade, 24 hours, leverage, days, most
+orders, markets by coin, turned into GMX market addresses, the gas float and the top-up) and **thin markets**, off
+unless ticked, and then only after the risk notice is shown and confirmed (`accept_risks`, refused without it). The
+wallet signs the terms for the key named in them (the signing guard accepts the terms and the approval only for that key,
+`public/guard.js`, kind `gmx_subaccount`: one key, the ETH the transaction carries all to it and within the cap, an
+expiry within 30 days, a count and top-up within the caps, `src/gmx/subaccount.js` `GRANT_CAPS`), then sends the one
+transaction to the SubaccountRouter; the page turns the grant on once GMX lists the key. **The key's gas is paid from
+the user's own wallet** (the float, the transaction's value) **and WETH** (GMX's top-ups), never from a RektBull wallet,
+and what's left goes back to the wallet when the grant ends. `POST /v1/gmx/auto/allowances` prepares exact approvals
+to GMX's Router (USDC for collateral, up to 10,000,000; WETH for top-ups, up to 1; 0 takes one away; never unlimited).
+A manual order on the page sets the USDC approval to that order's amount, so the card says to approve again after one.
+Stopping is never refused, and the card then offers the wallet's `removeSubaccount`. The GMX follows table makes a
+follow automatic or one tap again; a second card copies Hyperliquid traders onto GMX while the grant is on.
+
+Tests: `test/browser/gmxAuto.js`, and the guard's in `test/signingGuard.test.js`.
 
 ## Not yet
 

@@ -57,6 +57,7 @@ function install({ U, RECEIVER }) {
       [C.uiFeeFactorKey(RECEIVER)]: 10n ** 26n, // 0.01%, as RektBull's receiver sets it
     },
     usdc: 1000n * 10n ** 6n, allowance: 0n, eth: 10n ** 17n, positions: [], orders: [],
+    weth: 10n ** 16n, wethAllowance: 0n, // the wallet's WETH and its approval to GMX's Router (an automatic key's top-ups)
     accounts: {}, failAccounts: new Set(), multicallFails: false, // other accounts' positions, read together (followed traders)
     block: 1000, blocks: null, reads: [], // the Arbitrum block those reads are at, and the accounts each read named
     // GMX's ReferralStorage: code owners, traders' codes, and the tiers as they are live (tier 0: 10% back, half to the trader).
@@ -97,6 +98,12 @@ function install({ U, RECEIVER }) {
       if (d.name === 'balanceOf') return C.ERC20.encodeFunctionResult('balanceOf', [chainState.usdc]);
       assert.equal(d.args[1].toLowerCase(), C.ADDRESSES.router, 'the allowance read is for GMX\'s Router');
       return C.ERC20.encodeFunctionResult('allowance', [chainState.allowance]);
+    }
+    if (to === C.ADDRESSES.weth) {
+      const d = C.ERC20.parseTransaction({ data });
+      if (d.name === 'balanceOf') return C.ERC20.encodeFunctionResult('balanceOf', [chainState.weth]);
+      assert.equal(d.args[1].toLowerCase(), C.ADDRESSES.router, 'the allowance read is for GMX\'s Router');
+      return C.ERC20.encodeFunctionResult('allowance', [chainState.wethAllowance]);
     }
     if (to === C.ADDRESSES.reader) {
       const d = C.READER.parseTransaction({ data });
