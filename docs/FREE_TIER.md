@@ -2,7 +2,20 @@
 
 Every external data call goes through `providers/usage.track()`, which counts
 calls per provider per UTC day and skips a provider at its limit
-(`PROVIDER_DAILY_LIMITS`), warning at 80%. Results are cached (`lib/cache.js`):
+(`PROVIDER_DAILY_LIMITS`), warning at 80%.
+
+**Room for exits** (#217 review): a call made to protect money already in a position is never refused by a daily
+limit, and every other call stops `PROVIDER_EXIT_RESERVE_PCT` (10%) short of it, so reads (a busy page, rankings,
+price refreshes) can't use up what exits need. Protective calls are the ones made inside `usage.protective()`: every
+API request `lib/protective.js` counts as protective (a sale, a close, a stop-loss or take-profit, a cancel, stopping
+automatic trading or a copy, withdrawing from a hold, revoking a permission, the browser's report of what a venue
+answered), and the trade service's exits (budget sales in `trade/sniper.js`, `dexBudgets.js` and `memeBudgets.js`,
+copied Polymarket sales and their retries, Hyperliquid and Aster close orders). Over the limit, an exit goes ahead
+and a warning is logged once a day. A provider switched off in the admin panel is off for every call, exits included:
+that switch is the owner's. The per-IP request limit gives protective requests a bucket of their own, the same size,
+so reads from one address never use it up (`src/app.js`).
+
+Results are cached (`lib/cache.js`):
 token scans 6 hours, market data 5 minutes, AI reports 1 hour, approval
 scans 15 minutes (shared by the free preview and the cleanup; a fresh scan
 can be asked for after revoking), GoPlus spender checks 24 hours, Discover's rankings 30 minutes, its token lists 5 minutes and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
