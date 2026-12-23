@@ -1,0 +1,274 @@
+/**
+ * The signing service's rules for automatic trading on GMX (docs/GMX.md, "Automatic trading").
+ *
+ * The user's wallet adds a key RektBull made for that grant alone as a GMX subaccount (gmx/subaccount.js), and signs
+ * terms for it (public/gmx-auto-core.js). GMX holds the key to its own subaccount rules: receiver the account, an
+ * expiry, a most number of orders, collateral only through the account's Router approval, gas top-ups capped by the
+ * user. Everything else is held here, on this service's own reads, never on the trade service's word: the terms, GMX's
+ * price now, the market's liquidity, the account's position, the UI fee's onchain rate, and what it signed in 24 hours.
+ *
+ * The trade service asks for a transaction by what it should do; this service builds the transaction itself, so a field
+ * it doesn't set can't be slipped in. What it signs, from the key, on Arbitrum, and nothing else:
+ *   - an open: SubaccountRouter.multicall([sendWnt(OrderVault, fee), createOrder(account, a MarketIncrease)]) with the
+ *     account as receiver and cancellation receiver, no callback, no swap, USDC collateral, RektBull's automatic UI fee
+ *     receiver, under the terms (market, per trade, 24 hours, leverage, thin markets) and within the price band;
+ *   - a close: the same with a MarketDecrease of at most the account's position (needs no terms: stopping is never
+ *     blocked), within the band;
+ *   - a cancel of one of the account's open automatic orders;
+ *   - a sweep: the key's own ETH back to the account that signed its terms, and nowhere else.
+ * Each with a capped execution fee, gas price and gas limit, at the key's next nonce (read here); an open only while GMX's
+ * own expiry for the key ends with the terms.
+ */
+const { ethers } = require('ethers');
+const env = require('../config/env');
+const rpc = require('../providers/rpc');
+const C = require('../gmx/constants');
+const S = require('../gmx/subaccount');
+const chain = require('../gmx/chain');
+const markets = require('../gmx/markets');
+const keystore = require('./keystore');
+const gmxTerms = require('./gmxTerms');
+const ledger = require('./ledger');
+
+const ADDR = /^0x[0-9a-f]{40}$/;
+const KEY32 = /^0x[0-9a-f]{64}$/;
+const ZERO = ethers.ZeroAddress;
+const ZERO32 = ethers.ZeroHash;
+const BPS = 10000n;
+const SIZE_SLACK = 1.01;
+const MAX_PRICE_AGE_MS = 2 * 60 * 1000;
+const usd30 = v => C.toNumber(v, 30);
+
+class SignRefused extends Error {
+  constructor(message, status = 422, code = 'signer_refused', checks = []) { super(message); this.status = status; this.code = code; this.checks = checks; }
+}
+const no = (m, code = 'signer_refused', status = 422, checks = []) => { throw new SignRefused(m, status, code, checks); };
+
+const big = (v, what) => {
+  if (!/^\d{1,78}$/.test(String(v ?? ''))) no(`${what} must be a whole number, as a string.`, 'bad_request', 400);
+  return BigInt(v);
+};
+/** Dollars (a decimal string or number) in GMX's 30 decimals, cut, never rounded up. */
+function usdUnits(v, what) {
+  const s = String(v ?? '').trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) no(`${what} must be a positive number of dollars.`, 'bad_request', 400);
+  const [whole, frac = ''] = s.split('.');
+  const out = BigInt(whole + frac.slice(0, 30).padEnd(30, '0'));
+  if (out <= 0n) no(`${what} must be more than zero.`, 'bad_request', 400);
+  return out;
+}
+
+/** The gas fields, within this service's caps. */
+function gas(req) {
+  const g = req.gas || {};
+  const nonce = Number(g.nonce);
+  if (!Number.isSafeInteger(nonce) || nonce < 0) no('gas.nonce must be the key\'s next nonce.', 'bad_request', 400);
+  const maxFee = big(g.max_fee_per_gas, 'gas.max_fee_per_gas');
+  const tip = big(g.max_priority_fee_per_gas, 'gas.max_priority_fee_per_gas');
+  const limit = Number(g.gas_limit);
+  if (maxFee > env.gmxAutoMaxGasPriceWei) no(`A gas price of ${maxFee} wei is over this service's ${env.gmxAutoMaxGasPriceWei}.`, 'over_gas_price');
+  if (tip > maxFee) no('The priority fee can\'t be over the gas price.', 'bad_request', 400);
+  if (!Number.isSafeInteger(limit) || limit < 21000 || limit > env.gmxAutoMaxGasLimit) no(`gas.gas_limit must be 21,000 to ${env.gmxAutoMaxGasLimit}.`, 'over_gas_limit');
+  return { nonce, maxFeePerGas: maxFee, maxPriorityFeePerGas: tip, gasLimit: BigInt(limit) };
+}
+
+/** The UI fee receiver for automatic orders and its onchain rate, refused when over GMX_AUTO_UI_FEE_TENTHS_BPS. */
+async function uiFee(market) {
+  const receiver = env.gmxAutoUiFeeReceiver;
+  if (!receiver) no('No UI fee receiver is set for automatic GMX orders (GMX_AUTO_UI_FEE_RECEIVER), so nothing is signed.', 'not_enabled', 503);
+  const s = await chain.settings({ market, uiFeeReceiver: receiver });
+  const cap = BigInt(env.gmxAutoUiFeeTenthsBps) * 10n ** 25n;
+  if (s.UI_FEE_FACTOR > cap) no(`RektBull's automatic-order fee is set higher onchain (${(usd30(s.UI_FEE_FACTOR) * 100).toFixed(4)}%) than this service allows (${(usd30(cap) * 100).toFixed(4)}%), so nothing was signed.`, 'fee_too_high', 503);
+  return { receiver, factor: s.UI_FEE_FACTOR, settings: s };
+}
+
+/** The market, read now on this service's own call, with a fresh price. */
+async function marketNow(address) {
+  const a = String(address || '').toLowerCase();
+  if (!ADDR.test(a)) no('market must be a GMX market address.', 'bad_request', 400);
+  const m = await markets.market(a, { fresh: true });
+  if (!m) no('That isn\'t a GMX market RektBull trades (listed, with USDC as its collateral).', 'unknown_market');
+  if (m.min_price === null || m.max_price === null || m.max_price <= 0n) no(`GMX's API gave no price for ${m.symbol} just now.`, 'no_price', 503);
+  if (!m.price_at || Date.now() - m.price_at > MAX_PRICE_AGE_MS) no(`GMX's price for ${m.symbol} is over two minutes old.`, 'stale_price', 503);
+  return m;
+}
+
+/** A market order's acceptable price must be within the band of GMX's price: buying pays at most max*(1+band). */
+function checkBand(m, acceptablePrice, buying) {
+  const band = BigInt(env.gmxAutoPriceBandBps);
+  const ok = buying ? acceptablePrice <= (m.max_price * (BPS + band)) / BPS : acceptablePrice >= (m.min_price * (BPS - band)) / BPS;
+  if (!ok) no(`The order's acceptable price is over ${Number(band) / 100}% from GMX's price for ${m.symbol}.`, 'outside_band');
+  if (acceptablePrice <= 0n) no('The acceptable price must be more than zero.', 'bad_request', 400);
+}
+
+function feeFor(req) {
+  const fee = big(req.execution_fee, 'execution_fee');
+  if (fee <= 0n) no('An order carries an execution fee for GMX\'s keepers.', 'bad_request', 400);
+  if (fee > env.gmxAutoMaxExecutionFeeWei) no(`An execution fee of ${fee} wei is over this service's ${env.gmxAutoMaxExecutionFeeWei}.`, 'over_execution_fee');
+  return fee;
+}
+
+/** The order's parameters, as SubaccountRouter.createOrder takes them: only these fields, set here. */
+function orderParams({ account, receiverFee, market, increase, isLong, sizeUsd, collateral, acceptablePrice, fee }) {
+  return {
+    addresses: {
+      receiver: account, cancellationReceiver: account, callbackContract: ZERO, uiFeeReceiver: receiverFee,
+      market, initialCollateralToken: C.ADDRESSES.usdc, swapPath: [],
+    },
+    numbers: {
+      sizeDeltaUsd: sizeUsd, initialCollateralDeltaAmount: increase ? collateral : 0n, triggerPrice: 0n, acceptablePrice,
+      executionFee: fee, callbackGasLimit: 0n, minOutputAmount: 0n, validFromTime: 0n,
+    },
+    orderType: increase ? C.ORDER_TYPE.MarketIncrease : C.ORDER_TYPE.MarketDecrease,
+    decreasePositionSwapType: increase ? C.SWAP_TYPE.NoSwap : C.SWAP_TYPE.SwapPnlTokenToCollateralToken,
+    isLong, shouldUnwrapNativeToken: false, autoCancel: false, referralCode: ZERO32, dataList: [],
+  };
+}
+
+const orderCall = (account, params, fee) => S.ROUTER.encodeFunctionData('multicall', [[
+  S.ROUTER.encodeFunctionData('sendWnt', [C.ADDRESSES.orderVault, fee]),
+  S.ROUTER.encodeFunctionData('createOrder', [account, params]),
+]]);
+
+/**
+ * Checks a request and signs its transaction with the grant's key. req: { kind: 'open'|'close'|'cancel'|'sweep',
+ * account, subaccount, key_id, terms_issued_at, gas: { nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit },
+ * and for an open { market, is_long, size_usd, collateral_usdc (6 decimals, whole), acceptable_price, execution_fee },
+ * a close { market, is_long, size_usd, acceptable_price, execution_fee }, a cancel { order_key }, a sweep { value } }.
+ * Returns { raw, tx_hash, checks }: the signed transaction, for the trade service to send.
+ */
+async function sign(req, { now = Date.now() } = {}) {
+  if (!env.gmxAutoEnabled) no('Automatic trading on GMX isn\'t switched on (GMX_AUTO_ENABLED).', 'not_enabled', 503);
+  const account = String(req?.account || '').toLowerCase();
+  const subaccount = String(req?.subaccount || '').toLowerCase();
+  if (!ADDR.test(account) || !ADDR.test(subaccount)) no('account and subaccount must be addresses.', 'bad_request', 400);
+  if (account === subaccount) no('A key can\'t be its own account.', 'bad_request', 400);
+  const kind = req.kind;
+  if (!['open', 'close', 'cancel', 'sweep'].includes(kind)) no(`Automatic GMX trading signs opens, closes, cancels and sweeps only, never "${kind}".`, 'action_not_signed');
+  const g = gas(req);
+
+  // The terms bind the key to the account: signed by that account's own wallet, naming this key. Every kind needs them
+  // stored (a sweep goes only to the account they name); only opens need them in force.
+  const stored = await ledger.gmxTerms(subaccount);
+  if (!stored) no('No terms signed by the account are stored for this key.', 'no_terms', 409);
+  if (stored.account !== account) no('The terms stored for this key are another account\'s.', 'wrong_account', 409);
+  const v = gmxTerms.verify({ terms: stored.terms, chain_id: Number(stored.chain_id), signature: stored.signature }, { account, subaccount, now: Math.min(now, Number(stored.terms.validUntil)) });
+  const inForce = v.terms.validUntil > now;
+
+  const checks = [];
+  let gmxExpiry = null;
+  if (kind !== 'sweep') {
+    const st = await S.status(account, subaccount).catch(err => no(`GMX's record of this key couldn't be read (${err.message}), so nothing was signed.`, 'gmx_unreadable', 503));
+    const why = S.whyNot(st, { nowS: Math.floor(now / 1000) });
+    if (why) no(`Not signed: ${why}.`, 'subaccount_not_approved', 409);
+    gmxExpiry = st.expires_at;
+    checks.push({ check: 'subaccount', ok: true, source: 'GMX DataStore (SubaccountUtils)', count: st.count, max_count: st.max_count, expires_at: st.expires_at });
+  }
+
+  let to; let data = '0x'; let value = 0n; let open = null;
+  if (kind === 'open' || kind === 'close') {
+    const o = req[kind] || {};
+    const m = await marketNow(o.market);
+    const isLong = o.is_long === true;
+    if (o.is_long !== true && o.is_long !== false) no('is_long must be true or false.', 'bad_request', 400);
+    const sizeUsd = usdUnits(o.size_usd, 'size_usd');
+    const acceptablePrice = big(o.acceptable_price, 'acceptable_price');
+    const fee = feeFor(o);
+    const buying = kind === 'open' ? isLong : !isLong;
+    checkBand(m, acceptablePrice, buying);
+    const fees = await uiFee(m.market);
+    let collateral = 0n;
+    if (kind === 'open') {
+      if (!inForce) no('The terms this user signed for automatic GMX trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409);
+      if (Number(req.terms_issued_at) !== v.terms.issuedAt) no(TERMS_NOT_CURRENT, 'terms_not_current', 409);
+      // GMX's own expiry for the key ends no later than the terms (with an hour's leeway), so what the terms allow can't
+      // outlive them onchain.
+      if (gmxExpiry * 1000 > v.terms.validUntil + 3600000) no('GMX lets this key trade for longer than the user\'s terms: approve it on GMX until the terms end.', 'expiry_past_terms', 409);
+      if (v.markets && !v.markets.includes(m.market)) no(`The user's terms don't cover ${m.symbol} (${m.market}).`, 'market_not_allowed');
+      const liquidity = isLong ? m.liquidity_long_usd : m.liquidity_short_usd;
+      const thin = !(liquidity >= env.gmxAutoMinLiquidityUsd);
+      checks.push({ check: 'liquidity', ok: !thin || v.thin, source: 'GMX API (markets info)', available_usd: liquidity, min_usd: env.gmxAutoMinLiquidityUsd });
+      if (thin && !v.thin) no(`Not opened in ${m.symbol}: under $${env.gmxAutoMinLiquidityUsd.toLocaleString('en-US')} is available on that side, and the user didn't choose thin markets.`, 'needs_opt_in', 422, checks);
+      collateral = big(o.collateral_usdc, 'collateral_usdc');
+      if (collateral <= 0n) no('An open needs USDC collateral.', 'bad_request', 400);
+      const sizeDollars = usd30(sizeUsd);
+      const collateralDollars = Number(collateral) / 10 ** C.USDC_DECIMALS;
+      if (sizeDollars > v.terms.maxTradeUsd * SIZE_SLACK) no(`$${Math.round(sizeDollars)} is over the user's per-trade amount of $${v.terms.maxTradeUsd}.`, 'over_trade_limit');
+      const cap = Math.min(v.terms.maxLeverage, env.gmxAutoMaxLeverage);
+      if (sizeDollars > collateralDollars * cap * SIZE_SLACK) no(`${(sizeDollars / collateralDollars).toFixed(2)}x is over ${cap}x (the user's cap and this service's).`, 'over_leverage');
+      open = { market: m.market, size: sizeDollars };
+    } else {
+      // Only what the account holds in that market, on that side, with USDC collateral: a close never opens.
+      const pos = (await chain.positions(account).catch(err => no(`The account's GMX positions couldn't be read (${err.message}).`, 'gmx_unreadable', 503)))
+        .find(p => p.market === m.market && p.is_long === isLong && p.collateral_token === C.ADDRESSES.usdc);
+      if (!pos || pos.size_usd <= 0n) no(`The account holds no ${isLong ? 'long' : 'short'} in ${m.symbol} with USDC collateral to close.`, 'no_position', 409);
+      if (sizeUsd > pos.size_usd) no('A close can\'t be bigger than the position.', 'over_position');
+    }
+    const params = orderParams({ account, receiverFee: fees.receiver, market: m.market, increase: kind === 'open', isLong, sizeUsd, collateral, acceptablePrice, fee });
+    to = S.SUBACCOUNT_ROUTER; data = orderCall(account, params, fee); value = fee;
+    checks.push({ check: 'price', ok: true, source: 'GMX API (tickers)', band_bps: env.gmxAutoPriceBandBps, min_price: String(m.min_price), max_price: String(m.max_price) });
+    checks.push({ check: 'ui_fee', ok: true, source: 'GMX DataStore (UI_FEE_FACTOR)', receiver: fees.receiver, rate_pct: usd30(fees.factor) * 100 });
+  } else if (kind === 'cancel') {
+    const key = String(req.cancel?.order_key || '').toLowerCase();
+    if (!KEY32.test(key)) no('cancel.order_key must be a GMX order key.', 'bad_request', 400);
+    const ords = await chain.orders(account).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
+    const ord = ords.find(x => String(x.key).toLowerCase() === key);
+    // Only an automatic order: the user's own orders (their stop-losses above all) are never cancelled by the key.
+    if (!ord || ord.ui_fee_receiver !== env.gmxAutoUiFeeReceiver) no('The account has no open automatic order with that key.', 'no_order', 409);
+    to = S.SUBACCOUNT_ROUTER; data = S.ROUTER.encodeFunctionData('cancelOrder', [key]);
+  } else {
+    value = big(req.sweep?.value, 'sweep.value');
+    if (value <= 0n) no('A sweep sends something.', 'bad_request', 400);
+    const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [subaccount, 'latest']));
+    if (value + g.gasLimit * g.maxFeePerGas > balance) no('A sweep can send only what the key holds, less its gas.', 'over_balance');
+    if (g.gasLimit !== 21000n) no('A sweep is a plain transfer (21,000 gas).', 'bad_request', 400);
+    to = account; // only the account that signed the key's terms
+  }
+
+  // Only at the key's next nonce, read here: a signature can't be kept back to send later behind newer ones.
+  const next = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [subaccount, 'pending'])));
+  if (g.nonce !== next) no(`The key's next nonce is ${next}, not ${g.nonce}.`, 'wrong_nonce', 409);
+  const tx = { type: 2, chainId: C.CHAIN_ID, to: ethers.getAddress(to), data, value, ...g };
+  const unsigned = ethers.Transaction.from(tx);
+  const digest = unsigned.unsignedHash;
+  const row = await keystore.live(req.key_id, subaccount, 'gmx').catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
+  const signNow = async c => {
+    await ledger.logGmxSignature(c, { subaccount, account, txHash: digest, kind, tx, checks });
+    await require('../trade/signers').logSignature(subaccount, digest, `gmx:${String(req.purpose || kind).slice(0, 80)}:${kind}`);
+    const wallet = await keystore.open(row, c).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
+    return wallet.signTransaction(tx);
+  };
+  let raw;
+  if (open) {
+    raw = await ledger.withAccount(`gmx:${account}`, async c => {
+      if (!await ledger.gmxTermsStill(c, subaccount, v.terms.issuedAt)) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409);
+      const used = await ledger.gmxUsedToday(c, account);
+      if (used + open.size > v.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.size)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit');
+      await c.query('INSERT INTO signer.gmx_opens (tx_hash, account, subaccount, market, size_usd, nonce) VALUES ($1, $2, $3, $4, $5, $6)',
+        [digest, account, subaccount, open.market, Math.round(open.size * 100) / 100, g.nonce]);
+      return signNow(c);
+    });
+  } else {
+    raw = await ledger.tx(signNow);
+  }
+  return { raw, tx_hash: ethers.keccak256(raw), checks };
+}
+
+const TERMS_NOT_CURRENT = 'The terms the trade service holds for this grant aren\'t the ones the user last sent here: nothing new is opened until they agree (the user signs them again on the GMX page).';
+
+/** Stores terms the user signed: refused unless signed by the account's own wallet, just now, naming a key GMX lists. */
+async function receiveTerms(body, { now = Date.now() } = {}) {
+  const account = String(body?.terms?.account || '').toLowerCase();
+  if (!ADDR.test(account)) no('The terms name no account.', 'bad_request', 400);
+  const v = gmxTerms.verify(body, { account, now, fresh: true });
+  const subaccount = v.terms.subaccount.toLowerCase();
+  if (subaccount === account) no('A key can\'t be its own account.', 'bad_request', 400);
+  // Only for a key this service made and still holds for GMX: terms naming any other address are of no use to anyone.
+  const { rows: [key] } = await ledger.query(`SELECT 1 FROM signer.agent_keys WHERE venue = 'gmx' AND address = $1 AND shredded_at IS NULL`, [subaccount]);
+  if (!key) no('These terms name a key the signing service doesn\'t hold for GMX.', 'unknown_key', 422);
+  const r = await ledger.storeGmxTerms({ subaccount, account, terms: v.terms, chainId: v.chainId, signature: v.signature });
+  if (!r.stored && Number(r.current?.issued_at) !== v.terms.issuedAt) no('Newer terms are already in place for this key, or it is another account\'s.', 'older_terms', 409);
+  return { stored: true, terms: gmxTerms.present(v.terms) };
+}
+
+module.exports = { sign, receiveTerms, SignRefused, orderParams };

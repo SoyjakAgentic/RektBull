@@ -210,9 +210,44 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
 
 Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
 
+## Automatic trading (`src/signer/gmx.js`, being built: OPEN_ITEMS 8)
+
+Approved by the owner on 13 December 2026 (docs/OPEN_ITEMS.md, item 8). The permission is GMX's own subaccounts: the
+user's wallet adds a key RektBull made for that grant alone as a subaccount on GMX's `SubaccountRouter`
+(`0x63e3ffcf0bbc43f2ed253134eba534e31a268509`, the one router GMX's RoleStore gives CONTROLLER for subaccount orders,
+read live 22 December 2026; `src/gmx/subaccount.js`), with an expiry and a most number of order actions, and signs
+**terms** for it (EIP-712, `public/gmx-auto-core.js`: per trade, 24 hours, leverage, markets, thin markets, until when).
+
+**What GMX enforces** (SubaccountUtils, read in GMX's verified source): only a key in the account's list, before its
+expiry, within its action count (creates, updates and cancels count); every order's receiver is the account and its
+cancellation receiver the account or none; collateral comes only from the account, through its approval to GMX's
+Router; gas is topped up from the account's WETH to the key, at most the amount the user set, only while that WETH is
+approved to the Router; the account removes the key at any time (`removeSubaccount`), which also resets its limits.
+
+**What the signing service enforces, not GMX** (and the page must say so): the market, the per-trade and 24-hour
+amounts, the leverage, thin markets, the price band, the UI fee receiver, no callback and no swap. The key is kept the
+way Hyperliquid's are (sealed under the signing service's KMS wrap key, `signer/keystore.js`, venue `gmx`), used only
+by the signing service, which builds every transaction itself from what the trade service asks for, and signs only:
+
+- an **open**: `multicall([sendWnt(OrderVault, fee), createOrder(account, MarketIncrease)])` to the SubaccountRouter,
+  with the account as receiver and cancellation receiver, no callback, no swap path, USDC collateral,
+  `GMX_AUTO_UI_FEE_RECEIVER` (whose onchain rate must be at most `GMX_AUTO_UI_FEE_TENTHS_BPS`), an acceptable price
+  within `GMX_AUTO_PRICE_BAND_BPS` of GMX's price, inside the terms in force, and only while GMX lists the key;
+- a **close**: the same with a `MarketDecrease` of at most the account's position, needing no terms in force (stopping is
+  never blocked);
+- a **cancel** of one of the account's open automatic orders (never the user's own);
+- a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
+
+Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
+key's next nonce, read by the signing service (a signed transaction has no expiry of its own, so none can be kept back
+to send later behind newer ones); an open only while GMX's expiry for the key ends with the terms. Every signature
+is logged before it's made (`signer.gmx_signatures`, and `key_signatures` as `gmx:…`, which the daily KMS audit counts
+against the wrap key's Decrypts with Hyperliquid's). **The most a user can lose** is the margin in their GMX positions
+plus the USDC and WETH they approved to GMX's Router.
+
+Still to build: the grant flow, orders and read-back in the trade service, copying onto GMX, and the page (8b, 8c).
+
 ## Not yet
 
-- Automatic copy trading on GMX (needs the owner's exception; GMX's subaccounts can be limited to an action count and
-  an expiry, but not to markets or sizes).
 - Limit opens; collateral other than USDC; GMX on Avalanche.
 - Points and referral credit on GMX UI fees and referral rewards.

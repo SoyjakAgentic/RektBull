@@ -287,6 +287,22 @@ const env = {
   gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
   gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 25,
   gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+  // Automatic trading on GMX (docs/GMX.md, "Automatic trading"; signer/gmx.js): off until GMX_AUTO_ENABLED=true. Its
+  // orders name a second UI fee receiver (GMX fixes a rate per receiver), whose onchain rate must be at most
+  // GMX_AUTO_UI_FEE_TENTHS_BPS (tenths of a basis point: 50 = 0.05%) or nothing is signed.
+  gmxAutoEnabled: process.env.GMX_AUTO_ENABLED === 'true',
+  gmxAutoUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_AUTO_UI_FEE_RECEIVER || '') ? process.env.GMX_AUTO_UI_FEE_RECEIVER.toLowerCase() : '',
+  gmxAutoUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_AUTO_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_AUTO_UI_FEE_TENTHS_BPS)) : 50,
+  // An automatic order's acceptable price: within GMX_AUTO_PRICE_BAND_BPS of GMX's oracle price (GMX cancels it past that).
+  gmxAutoPriceBandBps: Math.min(300, Math.max(5, int(process.env.GMX_AUTO_PRICE_BAND_BPS, 50))),
+  gmxAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.GMX_AUTO_MAX_LEVERAGE, 20))),
+  // What the key may spend on one transaction: its execution fee to GMX's keepers and its gas (both topped up from the
+  // user's WETH by GMX, up to the amount the user set), never more than these.
+  gmxAutoMaxExecutionFeeWei: BigInt(/^\d{1,20}$/.test(process.env.GMX_AUTO_MAX_EXECUTION_FEE_WEI || '') ? process.env.GMX_AUTO_MAX_EXECUTION_FEE_WEI : '2000000000000000'),
+  gmxAutoMaxGasPriceWei: BigInt(/^\d{1,15}$/.test(process.env.GMX_AUTO_MAX_GAS_PRICE_WEI || '') ? process.env.GMX_AUTO_MAX_GAS_PRICE_WEI : '1000000000'),
+  gmxAutoMaxGasLimit: Math.min(20_000_000, Math.max(100_000, int(process.env.GMX_AUTO_MAX_GAS_LIMIT, 6_000_000))),
+  // A market with less than this available to open on that side counts as thin: only for users who opt in.
+  gmxAutoMinLiquidityUsd: Math.max(0, int(process.env.GMX_AUTO_MIN_LIQUIDITY_USD, 1_000_000)),
   // Following GMX traders (gmx/copy.js): their positions read from GMX's Reader every GMX_COPY_POLL_MS, at most
   // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
   gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
