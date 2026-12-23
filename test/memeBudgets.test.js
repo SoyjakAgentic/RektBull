@@ -446,6 +446,20 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
       assert.equal(n1.noop_tx, ethers.keccak256(chain.sent[sentAtStop].raw), 'recorded before it\'s sent');
       await budgets.confirmTrades();
       assert.equal(chain.sent.at(-1).raw, n1.noop_raw, 'the same no-op sent again at the next pass, never the buy');
+      // Not mined 10 minutes on: re-signed at the same nonce with a higher fee, the one it replaces kept (OPEN_ITEMS 13;
+      // dexBudgets.test.js covers the ceiling and the owners' alert).
+      {
+        await db.query(`UPDATE meme_budget_trades SET noop_at = now() - interval '11 minutes' WHERE id = $1`, [old.id]);
+        await budgets.confirmTrades();
+        const n2 = (await db.query(`SELECT noop_tx, noop_raw, noop_prev FROM meme_budget_trades WHERE id = $1`, [old.id])).rows[0];
+        assert.notEqual(n2.noop_tx, n1.noop_tx, 're-signed');
+        isNoOp(n2.noop_raw, 'still a no-op at the buy\'s nonce');
+        assert.equal(chain.sent.at(-1).raw, n2.noop_raw, 'the new one sent');
+        const fee = raw => ethers.Transaction.from(raw).maxFeePerGas ?? ethers.Transaction.from(raw).gasPrice;
+        assert.ok(fee(n2.noop_raw) * 100n >= fee(n1.noop_raw) * 110n, 'at a fee at least 10% higher');
+        assert.deepEqual(n2.noop_prev, [n1.noop_tx], 'the one it replaced kept');
+        await db.query(`UPDATE meme_budget_trades SET noop_prev = '{}', noop_at = NULL WHERE id = $1`, [old.id]);
+      }
       await db.query(`UPDATE meme_budget_trades SET side = 'sell', noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
       const sentAtSale = chain.sent.length;
       await budgets.confirmTrades();

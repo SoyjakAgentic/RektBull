@@ -349,7 +349,46 @@ function signerOf(rawTx) {
   try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase(); } catch { return null; }
 }
 
-async function noOpFor(rawTx, exec, p, label) {
+/**
+ * The most a budget no-op re-signed at a higher fee may pay per gas (OPEN_ITEMS 13), in wei: NOOP_MAX_FEE_GWEI_<CHAIN>,
+ * else these defaults. Above it, the no-op waits for fees to fall and the owners are told (noOpStuck).
+ */
+const NOOP_MAX_FEE_GWEI = { ethereum: 60, arbitrum: 1, base: 2, bsc: 10, robinhood: 1 };
+function noOpCeiling(chain) {
+  const v = Number(process.env[`NOOP_MAX_FEE_GWEI_${String(chain).toUpperCase()}`] || NOOP_MAX_FEE_GWEI[chain] || 0);
+  const wei = v * 1e9; // "Infinity", or so large it overflows: no ceiling (nothing re-priced, the owners told), never a throw
+  return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
+}
+/** A no-op not mined this long after it was signed is re-signed at a higher fee (noOpFor's `over`). */
+const NOOP_REPRICE_MS = 10 * 60_000;
+
+/**
+ * A budget no-op that can't be re-priced (the chain's ceiling) and still isn't mined: the owners are alerted, at most
+ * once a day for that chain and nonce, with how many of the executor's trades on that chain wait behind it (meme and
+ * DEX budgets share the executor) and how many of its trades are held by a no-op of their own.
+ */
+async function noOpStuck({ chain, label, signer, nonce, ceiling, error }) {
+  const db = require('../config/db');
+  const { rows } = await db.query(
+    `SELECT raw_tx, nonce, (noop_tx IS NOT NULL) AS noop FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+     UNION ALL SELECT raw_tx, nonce, (noop_tx IS NOT NULL) AS noop FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+  const mine = rows.filter(r => signedBy(r.raw_tx, signer));
+  const behind = mine.filter(r => Number(r.nonce) > Number(nonce)).length;
+  const withNoOp = mine.filter(r => r.noop).length;
+  const gwei = Number(ceiling) / 1e9;
+  await require('../alerts/owners').alertOwners({ monitorKind: 'budget_noop', source: 'RektBull\'s budget executor (trade service)' },
+    `noop_stuck:${chain}:${nonce}`, `A budget no-op on ${chain} isn't being mined`,
+    `The no-op at the executor's nonce ${nonce} on ${chain} (${label}) hasn't been mined, and ${error}${gwei > 0 ? ` (${gwei} gwei, NOOP_MAX_FEE_GWEI_${String(chain).toUpperCase()})` : ''}. ` +
+    `${behind} of the executor's trades on ${chain} wait behind it, exits included, and ${withNoOp} of its trades there are held by a no-op of their own. ` +
+    'It is sent again each pass and re-signed once fees allow; raising the ceiling lets it pay more now.');
+}
+
+/**
+ * over: a no-op already signed at this nonce that hasn't been mined (OPEN_ITEMS 13): this one is re-signed from its fees
+ * (30% up, and at least the chain's own now), never above `ceiling` (wei; noOpCeiling), and only if that still raises
+ * both fees by the 10% a node needs to take a replacement; else err.atCeiling, and nothing is signed.
+ */
+async function noOpFor(rawTx, exec, p, label, { over = null, ceiling = 0n } = {}) {
   const { ethers } = require('ethers');
   // Either of these is final (err.noNoOp): there can never be a no-op for this trade. Anything after (the fee read is
   // caught; the signature log, the signer) may work at the next try.
@@ -358,13 +397,31 @@ async function noOpFor(rawTx, exec, p, label) {
   try { orig = ethers.Transaction.from(rawTx); } catch (err) { throw never(`the trade's signed transaction can't be read: ${err.message}`); }
   // Only the account that signed the trade can use its nonce: never another (a changed executor) in its place.
   if (!orig.from || orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw never(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
+  let prev = null;
+  if (over) {
+    try { prev = ethers.Transaction.from(over); } catch (err) { throw never(`the no-op to replace can't be read: ${err.message}`); }
+    if (prev.nonce !== orig.nonce || !prev.from || prev.from.toLowerCase() !== orig.from.toLowerCase()) throw never('the no-op to replace isn\'t at this trade\'s nonce');
+  }
+  const base = prev || orig;
   const fee = await p.getFeeData().catch(() => ({}));
   const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
   const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };
   if (orig.type === 2) {
-    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(orig.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(orig.maxFeePerGas, fee.maxFeePerGas) });
+    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(base.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(base.maxFeePerGas, fee.maxFeePerGas) });
     if (t.maxFeePerGas < t.maxPriorityFeePerGas) t.maxFeePerGas = t.maxPriorityFeePerGas;
-  } else Object.assign(t, { type: 0, gasPrice: up(orig.gasPrice, fee.gasPrice) });
+  } else Object.assign(t, { type: 0, gasPrice: up(base.gasPrice, fee.gasPrice) });
+  if (prev) {
+    const cap = BigInt(ceiling || 0n);
+    const enough = (now, was) => BigInt(now) * 100n >= BigInt(was ?? 0n) * 110n;
+    if (t.type === 2) {
+      if (cap > 0n && t.maxFeePerGas > cap) t.maxFeePerGas = cap;
+      if (t.maxPriorityFeePerGas > t.maxFeePerGas) t.maxPriorityFeePerGas = t.maxFeePerGas;
+    } else if (cap > 0n && t.gasPrice > cap) t.gasPrice = cap;
+    const ok = cap > 0n && (t.type === 2
+      ? enough(t.maxFeePerGas, prev.maxFeePerGas) && enough(t.maxPriorityFeePerGas, prev.maxPriorityFeePerGas)
+      : enough(t.gasPrice, prev.gasPrice));
+    if (!ok) throw Object.assign(new Error(cap > 0n ? 'its fee can\'t be raised the 10% a node needs without going over the chain\'s ceiling' : 'no fee ceiling is set for this chain'), { atCeiling: true });
+  }
   await require('./signers').logSignature(exec.address, ethers.Transaction.from(t).unsignedHash, label);
   const raw = await exec.signer.signTransaction(t);
   return { raw, hash: ethers.keccak256(raw) };
@@ -372,6 +429,7 @@ async function noOpFor(rawTx, exec, p, label) {
 
 module.exports = {
   relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
+  noOpCeiling, NOOP_REPRICE_MS, noOpStuck,
   senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
   JITO_TIP_ACCOUNTS, USER_TIP_MAX_LAMPORTS, userTips,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },

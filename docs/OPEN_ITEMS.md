@@ -17,7 +17,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 10 | Deleting data while a permission is being made | Code | To build |
 | 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
 | 12 | Meme order fills failed by a refusal that a node still holds | Code | Built (22 Dec 2026); done once merged |
-| 13 | A budget no-op whose fee is too low to be mined | Code | To build |
+| 13 | A budget no-op whose fee is too low to be mined | Code | Built (22 Dec 2026); done once merged |
 | 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
 | 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
 | 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
@@ -346,6 +346,16 @@ isn't mined.
 The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
 by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
 both; until then, the alert above should also say how many trades are held this way.
+
+**Built (22 December 2026).** A no-op not mined 10 minutes after it was signed (`noop_at`, migration 101) is re-signed
+at the same nonce, 30% up and at least the network's fee (`noOpFor`'s `over`), recorded before it's sent, the one it
+replaces kept in `noop_prev` (the confirmation pass reads each for a receipt: any of them landing ends the trade). Never
+above the chain's ceiling (`NOOP_MAX_FEE_GWEI_<CHAIN>`, `noOpCeiling`), and only when both fees rise the 10% a node needs;
+past it, the owners are alerted (`noOpStuck`, kind `budget_noop`, at most once a day per chain and nonce) with how many
+of the executor's trades on that chain wait behind it and how many are held by a no-op of their own, and the last one is
+sent again. Re-pricing is tried again 10 minutes on, not every pass. Meme and DEX budgets alike (they share the
+executor). Tested in `test/dexBudgets.test.js` (the raises, the ceiling, the alert, an earlier no-op mined) and
+`test/memeBudgets.test.js`.
 
 ## 14. Launch prerequisites
 
