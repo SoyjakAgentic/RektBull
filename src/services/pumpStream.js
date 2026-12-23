@@ -211,6 +211,7 @@ let STANDBY_MS = 30000;
 const HEARTBEAT_MS = 15000;
 
 let stop = null;
+let pumpControl = null; // the shared stream's control while it runs
 let flusher = null;
 let watcher = null;
 let ranker = null;
@@ -284,12 +285,16 @@ async function lead() {
   const rankings = require('./walletRankings'); // realised profit per wallet, from every trade on pump.fun's curves
   const sniper = require('../trade/sniper'); // the graduation sniper: candidates near graduation, and their migrations
   rankings.reset();
+  // Its control: stopping it (stopStream) also closes an open still under way, and any restart to come.
+  const control = { stopped: false };
+  pumpControl = control;
   stop = await yellowstone.subscribe('pumpfun', pumpFilter, t => {
     const tx = yellowstone.readTransaction(t);
     for (const e of eventsOf(tx)) { apply(e); rankings.onEvent(e); sniper.onEvent(e); }
     insiders.onTransaction(tx);
     tracker.onTransaction(tx);
-  });
+  }, control);
+  if (control.stopped) return false; // the lock was lost while it opened
   // The filters beside pump.fun's: PumpSwap's pools the wallet rankings follow (one filter, only when there are any: an
   // empty one would match every transaction), then the wallets users follow (the Wallet Tracker), then Meme Watch's insiders.
   const watch = async () => {
@@ -302,6 +307,8 @@ async function lead() {
     } catch (err) { logger.warn('stream filters not refreshed', { error: err.message }); }
   };
   watch();
+  // The followed wallets' own stream, at "processed" (solanaTracker.js): seen sooner; this one stays their backup.
+  tracker.startStream().catch(err => logger.warn('solana tracker: its own stream not started', { error: err.message }));
   watcher = setInterval(watch, 60000);
   watcher.unref();
   flusher = setInterval(() => {
@@ -323,7 +330,14 @@ async function start() {
   if (!yellowstone.configured() || leading || standby) return leading;
   return lead();
 }
-function stopStream() { clearInterval(flusher); flusher = null; clearInterval(watcher); watcher = null; clearInterval(ranker); ranker = null; if (stop) stop(); stop = null; }
+function stopStream() {
+  clearInterval(flusher); flusher = null; clearInterval(watcher); watcher = null; clearInterval(ranker); ranker = null;
+  if (pumpControl) pumpControl.stopped = true;
+  pumpControl = null;
+  if (stop) stop();
+  stop = null;
+  require('./solanaTracker').stopStream();
+}
 /** Stops streaming and gives the lock back (a standby elsewhere takes over). */
 function halt() {
   clearTimeout(standby); standby = null;

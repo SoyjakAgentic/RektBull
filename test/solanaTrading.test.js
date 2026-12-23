@@ -321,6 +321,264 @@ test('confirming a trade: the transaction\'s own token balances for the wallet a
   assert.ok(!solana.isSignature('0x' + 'ab'.repeat(32)));
 });
 
+/* ── Your tip, on trades your wallet signs and RektBull sends ── */
+
+const privateSend = require('../src/trade/privateSend');
+const SYSTEM = '11111111111111111111111111111111';
+const isTip = to => privateSend.JITO_TIP_ACCOUNTS.includes(to) || privateSend.SENDER_TIP_ACCOUNTS.includes(to);
+/** The SOL transfers in a transaction: [to, lamports, whether `to` is read from the transaction's own keys]. */
+function transfers(wire) {
+  const msg = k.getCompiledTransactionMessageDecoder().decode(k.getTransactionDecoder().decode(Buffer.from(wire, 'base64')).messageBytes);
+  return msg.instructions.filter(ix => msg.staticAccounts[ix.programAddressIndex] === SYSTEM && Buffer.from(ix.data).readUInt32LE(0) === 2)
+    .map(ix => [msg.staticAccounts[ix.accountIndices[1]] ?? null, Buffer.from(ix.data).readBigUInt64LE(4), ix.accountIndices[1] < msg.staticAccounts.length]);
+}
+const cuPrice = wire => {
+  const msg = k.getCompiledTransactionMessageDecoder().decode(k.getTransactionDecoder().decode(Buffer.from(wire, 'base64')).messageBytes);
+  const ix = msg.instructions.find(i => msg.staticAccounts[i.programAddressIndex] === 'ComputeBudget111111111111111111111111111111' && i.data[0] === 3);
+  return ix ? Buffer.from(ix.data).readBigUInt64LE(1) : 0n;
+};
+function routesOn(t, { jito = true, sender = true } = {}) {
+  const env = require('../src/config/env');
+  const saved = [env.solanaJitoUrl, env.heliusSenderUrl];
+  env.solanaJitoUrl = jito ? 'https://ny.mainnet.block-engine.jito.wtf' : '';
+  env.heliusSenderUrl = sender ? 'https://sender.example/fast?api-key=test-key' : '';
+  t.after(() => { [env.solanaJitoUrl, env.heliusSenderUrl] = saved; });
+}
+
+test('your tip: a transfer to Jito\'s and Sender\'s own tip accounts in the trade, never through a table, shown in SOL and $', async t => {
+  routesOn(t);
+  stage(t, { settings: { send_tip_lamports: 100_000, send_tip_route: 'both' } });
+  const p = await buy({ signOnly: true });
+  assert.ok(p.summary.tip?.routes, JSON.stringify(p.summary.tip));
+  const tips = transfers(p.solana.transaction).filter(([to]) => isTip(to));
+  assert.equal(tips.length, 2, 'one to each route');
+  assert.ok(tips.some(([to]) => privateSend.JITO_TIP_ACCOUNTS.includes(to)) && tips.some(([to]) => privateSend.SENDER_TIP_ACCOUNTS.includes(to)));
+  assert.ok(tips.every(([, lamports, own]) => lamports === 100_000n && own), 'the amount chosen, each to an account in the transaction\'s own keys');
+  assert.ok(transfers(p.solana.transaction).some(([to, l]) => to === FEE_WALLET && l === 100_000n), 'RektBull\'s fee is still there, apart from the tip');
+  assert.ok(cuPrice(p.solana.transaction) >= 1n, 'Sender takes only a transaction with a compute unit price');
+  assert.deepEqual([p.summary.tip.lamports, p.summary.tip.sol, p.summary.tip.usd], ['200000', '0.0002', 0.02]);
+  assert.deepEqual(p.summary.tip.routes.map(r => r.route), ['jito', 'sender']);
+  assert.match(p.summary.tip.note, /never to RektBull.*paid only if the trade lands and succeeds/);
+  assert.deepEqual(p.solana.tips.map(x => x.route), ['jito', 'sender'], 'what RektBull sends it through');
+
+  await t.test('a wallet that can only sign and send: no tip, saying why', async t2 => {
+    stage(t2, { settings: { send_tip_lamports: 100_000, send_tip_route: 'both' } });
+    const q = await buy();
+    assert.equal(transfers(q.solana.transaction).filter(([to]) => isTip(to)).length, 0, 'no tip');
+    assert.match(q.summary.tip.none, /can only sign and send/);
+    assert.equal(q.solana.tips, undefined);
+  });
+  await t.test('no tip set: nothing added, nothing shown', async t2 => {
+    stage(t2);
+    const q = await buy({ signOnly: true });
+    assert.equal(q.summary.tip, undefined);
+    assert.equal(transfers(q.solana.transaction).filter(([to]) => isTip(to)).length, 0);
+  });
+  await t.test('a route that isn\'t on here is left out, saying so', async t2 => {
+    routesOn(t2, { sender: false });
+    stage(t2, { settings: { send_tip_lamports: 100_000, send_tip_route: 'both' } });
+    const q = await buy({ signOnly: true });
+    assert.deepEqual(q.summary.tip.routes.map(r => r.route), ['jito']);
+    assert.match(q.summary.tip.note, /Helius Sender isn't set up here/);
+  });
+  await t.test('the tip counts in what the wallet needs', async t2 => {
+    stage(t2, { lamports: 20_100_000, settings: { send_tip_lamports: 100_000, send_tip_route: 'both' } });
+    await refused(buy({ signOnly: true }), 'your 0.0002 SOL tip');
+  });
+  await t.test('a sale carries it too', async t2 => {
+    stage(t2, { held: 353134691175, settings: { send_tip_lamports: 5000, send_tip_route: 'sender' } });
+    const q = await solana.prepare({ accountId: 1, wallet: USER, side: 'sell', token: PUMP, sellFraction: 1, signOnly: true });
+    assert.deepEqual(q.summary.tip.routes.map(r => [r.route, r.lamports]), [['sender', '5000']]);
+  });
+});
+
+/** A fresh Ed25519 key (a test-only key) and its Solana address. */
+function keypair() {
+  const { publicKey, privateKey } = require('crypto').generateKeyPairSync('ed25519');
+  const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(12);
+  return { address: require('../src/lib/base58').encode(raw), privateKey };
+}
+/** The wire transaction signed by `key`: its one signature slot filled in. */
+/** A recorded route rebuilt for another taker: the same instructions, with `wallet` in USER's place. */
+const routeFor = wallet => JSON.parse(JSON.stringify(fixture('buy-pump')).split(USER).join(wallet));
+function signWire(unsigned, key) {
+  const buf = Buffer.from(unsigned, 'base64');
+  const out = Buffer.from(buf);
+  require('crypto').sign(null, buf.subarray(65), key.privateKey).copy(out, 1);
+  return out.toString('base64');
+}
+
+test('a transaction your wallet signed is sent only if it\'s exactly the one prepared, signed by your wallet', () => {
+  const me = keypair();
+  const prepared = solana.compose({ wallet: me.address, b: routeFor(me.address), fee: null, units: 300000, microLamports: 1 }).transaction;
+  const signed = signWire(prepared, me);
+  assert.equal(solana.checkSigned(prepared, signed, me.address), require('../src/lib/base58').encode(Buffer.from(signed, 'base64').subarray(1, 65)));
+  const changed = Buffer.from(signed, 'base64'); changed[changed.length - 1] ^= 1;
+  assert.throws(() => solana.checkSigned(prepared, changed.toString('base64'), me.address), err => err.status === 409 && /changed it from the one RektBull checked/.test(err.message));
+  assert.throws(() => solana.checkSigned(prepared, signWire(prepared, keypair()), me.address), /isn't signed by your wallet/);
+  assert.throws(() => solana.checkSigned(prepared, prepared, me.address), /isn't signed by your wallet/, 'unsigned');
+  assert.throws(() => solana.checkSigned(prepared, 'not base64!', me.address), /isn't a Solana transaction/);
+});
+
+test('through the API: a trade with your tip, signed by the wallet, sent by RektBull to its routes, then the usual way', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate(); // the pool is closed by the file's last test
+  routesOn(t, { sender: false });
+  stage(t, { settings: { send_tip_lamports: 100_000, send_tip_route: 'jito' } });
+  const sent = [];
+  let jitoAnswer = { jsonrpc: '2.0', id: 1, result: 'accepted' };
+  let statusAtSend = null; // the proposal's status when it went out: marked sent first (#207 review)
+  privateSend._setTransport(async (url, body) => {
+    sent.push({ url, body });
+    if (body.method === 'sendTransaction' && statusAtSend) statusAtSend.push((await require('../src/config/db').query('SELECT status FROM trade_proposals ORDER BY id DESC LIMIT 1')).rows[0].status);
+    if (jitoAnswer instanceof Error) throw jitoAnswer;
+    return jitoAnswer;
+  });
+  privateSend._resetSpacing();
+  t.after(() => privateSend._setTransport(async () => { throw new Error('no network in tests'); }));
+  const stubbed = rpc.solanaRpc;
+  const usual = [];
+  let usualFails = false, landed = null;
+  rpc.solanaRpc = async (method, params) => {
+    if (method === 'sendTransaction') { if (usualFails) throw new Error('node unreachable'); usual.push(params[0]); return 'sig'; }
+    if (method === 'getSignatureStatuses') return { value: [landed] };
+    return stubbed(method, params);
+  };
+  t.after(() => { rpc.solanaRpc = stubbed; });
+  const { createApp } = require('../src/app');
+  const { issueToken } = require('../src/auth/siwe');
+  const server = createApp().listen(0);
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (token, method, p, body) => {
+    const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const { rows: [sol] } = await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet, solana_wallet', [USER]);
+  const token = issueToken(sol);
+
+  // The setting: 0, or 1,000 to 10,000,000 lamports; Sender at least 5,000.
+  const put = body => call(token, 'PUT', '/v1/trading/settings', body);
+  assert.equal((await put({ send_tip_lamports: 999 })).status, 400);
+  assert.equal((await put({ send_tip_lamports: 10_000_001 })).status, 400, 'over 0.01 SOL');
+  assert.equal((await put({ send_tip_lamports: 1.5 })).status, 400);
+  assert.equal((await put({ send_tip_lamports: 4000, send_tip_route: 'both' })).status, 400, 'under Sender\'s minimum');
+  assert.equal((await put({ send_tip_route: 'anyone' })).status, 400);
+  const ok = await put({ send_tip_lamports: 100_000, send_tip_route: 'jito' });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.deepEqual([ok.body.send_tip_lamports, ok.body.send_tip_route], [100_000, 'jito']);
+
+  const trade = { chain: 'solana', side: 'buy', token: PUMP, amount_usd: 1, sign_only: true };
+  const made = await call(token, 'POST', '/v1/trading/trades', trade);
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.equal(made.body.calls.private.tips[0].route, 'jito');
+  assert.equal(made.body.plan.summary.tip.sol, '0.0001');
+  // The test can't sign for USER: the trade's wallet and transaction become a fresh key's, built the same way.
+  const me = keypair();
+  const prepared = solana.compose({ wallet: me.address, b: routeFor(me.address), fee: null, units: 300000, microLamports: 1, extra: [], shown: [] }).transaction;
+  await db.query(`UPDATE trade_proposals SET wallet = $2, calls = jsonb_set(calls, '{transaction}', to_jsonb($3::text)) WHERE id = $1`, [made.body.id, me.address, prepared]);
+  const send = body => call(token, 'POST', `/v1/trading/proposals/${made.body.id}/send`, body);
+
+  const other = await send({ transaction: signWire(prepared, keypair()) });
+  assert.deepEqual([other.status, sent.length, usual.length], [409, 0, 0], 'signed by another wallet: nothing sent');
+  const signed = signWire(prepared, me);
+  statusAtSend = [];
+  const r = await send({ transaction: signed, click_to_prompt_ms: 800 });
+  assert.deepEqual(statusAtSend, ['submitted'], 'marked sent before it went anywhere, so it can\'t be cancelled while it goes');
+  statusAtSend = null;
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.via, 'jito');
+  assert.ok(r.body.grace_ms > 0);
+  const toJito = sent.filter(s => s.body.method === 'sendTransaction');
+  assert.deepEqual([toJito.length, toJito[0].url, toJito[0].body.params[0], usual.length], [1, 'https://ny.mainnet.block-engine.jito.wtf/api/v1/transactions?bundleOnly=true', signed, 0], 'exactly what the wallet signed, to Jito only');
+  const { rows: [row] } = await db.query('SELECT status, tx_hash, sent_via, sent_at FROM trade_proposals WHERE id = $1', [made.body.id]);
+  assert.deepEqual([row.status, row.tx_hash, row.sent_via, !!row.sent_at], ['submitted', r.body.signature, 'jito', true]);
+  assert.equal((await call(token, 'POST', `/v1/trading/proposals/${made.body.id}/cancel`)).status, 409, 'sent: no longer cancellable');
+  // Sent again (its answer was lost): the same transaction to the same route, the record unchanged.
+  privateSend._resetSpacing();
+  const repeat = await send({ transaction: signed });
+  assert.deepEqual([repeat.status, repeat.body.signature, repeat.body.via, sent.filter(s => s.body.method === 'sendTransaction').length], [200, r.body.signature, 'jito', 2]);
+  assert.equal((await db.query('SELECT sent_via FROM trade_proposals WHERE id = $1', [made.body.id])).rows[0].sent_via, 'jito');
+  // Again within Jito's spacing (refused for now): not the usual way before the grace period, either.
+  const soon = await send({ transaction: signed });
+  assert.deepEqual([soon.status, soon.body.via, usual.length], [200, 'jito', 0]);
+  assert.ok(soon.body.grace_ms > 0 && soon.body.grace_ms <= r.body.grace_ms, 'what is left of the grace period');
+  // The usual way only after the grace period, and only if it hasn't landed (#207 review).
+  const early = await send({ transaction: signed, public: true });
+  assert.deepEqual([early.status, usual.length], [425, 0], JSON.stringify(early.body));
+  await db.query(`UPDATE trade_proposals SET sent_at = now() - interval '1 minute' WHERE id = $1`, [made.body.id]);
+  landed = { slot: 1, confirmationStatus: 'processed', err: null };
+  const already = await send({ transaction: signed, public: true });
+  assert.deepEqual([already.status, already.body.via, usual.length], [200, 'landed', 0], 'landed: not sent again');
+  landed = null;
+  const again = await send({ transaction: signed, public: true });
+  assert.deepEqual([again.status, usual], [200, [signed]]);
+  assert.equal((await db.query('SELECT sent_via FROM trade_proposals WHERE id = $1', [made.body.id])).rows[0].sent_via, 'jito+public');
+  const twice = await send({ transaction: signed, public: true });
+  assert.deepEqual([twice.status, usual.length], [200, 1], 'the usual way once');
+
+  // Jito refusing it: the usual way at once.
+  jitoAnswer = { jsonrpc: '2.0', id: 1, error: { message: 'bundle refused' } };
+  privateSend._resetSpacing();
+  const second = await call(token, 'POST', '/v1/trading/trades', trade);
+  await db.query(`UPDATE trade_proposals SET wallet = $2, calls = jsonb_set(calls, '{transaction}', to_jsonb($3::text)) WHERE id = $1`, [second.body.id, me.address, prepared]);
+  const r2 = await call(token, 'POST', `/v1/trading/proposals/${second.body.id}/send`, { transaction: signed });
+  assert.deepEqual([r2.status, r2.body.via, r2.body.grace_ms, usual.length], [200, 'public', null, 2]);
+
+  // Jito gave no answer (a timeout): it may hold the trade, so not the usual way at once, which would show it to
+  // everyone; it waits for the grace period, as a send whose answer was lost does (#207 review).
+  jitoAnswer = Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED' });
+  privateSend._resetSpacing();
+  const quiet = await call(token, 'POST', '/v1/trading/trades', trade);
+  await db.query(`UPDATE trade_proposals SET wallet = $2, calls = jsonb_set(calls, '{transaction}', to_jsonb($3::text)) WHERE id = $1`, [quiet.body.id, me.address, prepared]);
+  const unanswered = await call(token, 'POST', `/v1/trading/proposals/${quiet.body.id}/send`, { transaction: signed });
+  assert.deepEqual([unanswered.status, unanswered.body.via, usual.length], [200, 'waiting', 2], 'not the usual way within the grace period');
+  assert.ok(unanswered.body.grace_ms > 0 && unanswered.body.grace_ms <= privateSend.graceMs());
+  assert.equal((await db.query('SELECT status FROM trade_proposals WHERE id = $1', [quiet.body.id])).rows[0].status, 'submitted');
+
+  // Neither Jito (a refusal) nor the node takes it: kept as sent (it may have gone out), and it can be sent again.
+  jitoAnswer = { jsonrpc: '2.0', id: 1, error: { message: 'bundle refused' } };
+  usualFails = true;
+  privateSend._resetSpacing();
+  const third = await call(token, 'POST', '/v1/trading/trades', trade);
+  await db.query(`UPDATE trade_proposals SET wallet = $2, calls = jsonb_set(calls, '{transaction}', to_jsonb($3::text)) WHERE id = $1`, [third.body.id, me.address, prepared]);
+  const lost = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.equal(lost.status, 503);
+  assert.match(lost.body.message, /couldn't be sent just now.*sending it again sends the same transaction.*30 minutes/);
+  assert.equal((await db.query('SELECT status FROM trade_proposals WHERE id = $1', [third.body.id])).rows[0].status, 'submitted');
+  assert.equal((await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/cancel`)).status, 409, 'it may have gone out: not cancelled');
+  jitoAnswer = { jsonrpc: '2.0', id: 1, result: 'accepted' };
+  usualFails = false;
+  privateSend._resetSpacing();
+  const retried = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([retried.status, retried.body.via], [200, 'jito']);
+  // A route took it but the request stopped before recording that (or another request is still sending it): sent again
+  // and refused, it waits for the grace period, then goes the usual way only if it hasn't landed (#207 review).
+  await db.query('UPDATE trade_proposals SET sent_via = NULL, sent_at = NULL WHERE id = $1', [third.body.id]);
+  jitoAnswer = { jsonrpc: '2.0', id: 1, error: { message: 'bundle refused' } };
+  privateSend._resetSpacing();
+  const publicBefore = usual.length;
+  const unrecorded = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([unrecorded.status, unrecorded.body.via, usual.length], [200, 'waiting', publicBefore], 'not the usual way within the grace period');
+  assert.ok(unrecorded.body.grace_ms > 0);
+  await db.query(`UPDATE trade_proposals SET submitted_at = now() - interval '1 minute' WHERE id = $1`, [third.body.id]);
+  landed = { slot: 1, confirmationStatus: 'processed', err: null };
+  privateSend._resetSpacing();
+  const landedLate = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([landedLate.body.via, usual.length], ['landed', publicBefore], 'landed: not sent the usual way');
+  landed = null;
+  privateSend._resetSpacing();
+  const late = await call(token, 'POST', `/v1/trading/proposals/${third.body.id}/send`, { transaction: signed });
+  assert.deepEqual([late.body.via, late.body.grace_ms, usual.length], ['public', null, publicBefore + 1], 'after the grace period: the usual way');
+  assert.equal((await db.query('SELECT sent_via FROM trade_proposals WHERE id = $1', [third.body.id])).rows[0].sent_via, '+public');
+  jitoAnswer = { jsonrpc: '2.0', id: 1, result: 'accepted' };
+  // A trade without a tip isn't sent by RektBull.
+  const plain = await call(token, 'POST', '/v1/trading/trades', { ...trade, sign_only: false });
+  assert.equal(plain.body.calls.private, undefined);
+  assert.equal((await call(token, 'POST', `/v1/trading/proposals/${plain.body.id}/send`, { transaction: signed })).status, 409);
+});
+
 test('through the API: Solana trades from the account\'s Solana wallet, previewed, sent, confirmed', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');

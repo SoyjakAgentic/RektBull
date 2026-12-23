@@ -57,17 +57,74 @@ async function set(key, value, ttlSeconds) {
   }
 }
 
-/** The cached value for key, or fn()'s result, stored for ttlSeconds. */
+/**
+ * A count every process shares (a live feed's logs for the day): read from the database itself, never this process's
+ * memory (another process may have counted more since), and a failed read throws rather than reading as none
+ * (#206 review). Without a database (tests, a local run), this process's memory.
+ */
+async function readCount(key, field) {
+  if (!dbEnabled()) return Number(memGet(key)?.[field]) || 0;
+  const { rows } = await db.query('SELECT value FROM cache WHERE key = $1 AND expires_at > now()', [key]);
+  return Number(rows[0]?.value?.[field]) || 0;
+}
+
+/** Raises a shared count to n, never lowers it: a process that counted less can't overwrite one that counted more. */
+async function raiseCount(key, field, n, ttlSeconds, q = db) {
+  const now = Math.max(n, Number(memGet(key)?.[field]) || 0);
+  memSet(key, { [field]: now }, ttlSeconds);
+  if (!dbEnabled()) return;
+  await q.query(
+    `INSERT INTO cache (key, value, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))
+     ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
+       value = CASE WHEN COALESCE((cache.value->>$4)::numeric, 0) >= $5 THEN cache.value ELSE EXCLUDED.value END`,
+    [key, JSON.stringify({ [field]: n }), ttlSeconds, field, n],
+  );
+}
+
+/**
+ * A count raised ahead of use (raiseCount) set back to what was used, `n`, by the one process that writes it (its lock
+ * held): while it's still at most `upTo` (what that process raised it to), else only raised to n if it's below. So it
+ * gives back what was raised and unused, and never goes below what was used.
+ */
+async function settleCount(key, field, n, upTo, ttlSeconds, q = db) {
+  const mem = Number(memGet(key)?.[field]) || 0;
+  if (mem <= upTo || mem < n) memSet(key, { [field]: n }, ttlSeconds);
+  if (!dbEnabled()) return;
+  await q.query(
+    `INSERT INTO cache (key, value, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))
+     ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at,
+       value = CASE WHEN COALESCE((cache.value->>$4)::numeric, 0) <= $6 OR COALESCE((cache.value->>$4)::numeric, 0) < $5
+                    THEN EXCLUDED.value ELSE cache.value END`,
+    [key, JSON.stringify({ [field]: n }), ttlSeconds, field, n, upTo],
+  );
+}
+// Misses being fetched now, by key: a second caller for the same key waits for the first one's fetch instead of
+// making the same data call again (two copies of one coin, or the trade service's check and the checks service's
+// own in the same process, at once). Each process's own: nothing here is read from another service.
+const inflight = new Map();
+
+/** The cached value for key, or fn()'s result, stored for ttlSeconds. Callers asking at once share one fn() call. */
 async function cached(key, ttlSeconds, fn) {
-  const hit = await get(key);
-  if (hit !== undefined) return hit;
-  const value = await fn();
-  if (value !== undefined) await set(key, value, ttlSeconds);
-  return value;
+  const m = memGet(key);
+  if (m !== undefined) return m;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    const hit = await get(key);
+    if (hit !== undefined) return hit;
+    const value = await fn();
+    if (value !== undefined) await set(key, value, ttlSeconds);
+    return value;
+  })();
+  inflight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    inflight.delete(key);
+  }
 }
 
 async function purgeExpired() {
   if (dbEnabled()) await db.query('DELETE FROM cache WHERE expires_at <= now()');
 }
 
-module.exports = { cached, get, set, purgeExpired, _memory: memory, _memGet: memGet, _memSet: memSet };
+module.exports = { cached, get, set, readCount, raiseCount, settleCount, purgeExpired, _memory: memory, _inflight: inflight, _memGet: memGet, _memSet: memSet };

@@ -54,7 +54,7 @@ graduations. `recent()` and the Launches page show each candidate's checks with 
    - then `budget_buy` straight on PumpSwap (`buy_exact_quote_in_v2`, pumpSwap.js), at least the pool's price less
      `SNIPER_SLIPPAGE_BPS` (15%).
 
-   The executor signs it, and it goes through Jito when that's on, with its tip in the same transaction. The coins go
+   The executor signs it, and it goes through Jito and Helius Sender when they're on, with their tips in the same transaction (docs/PRIVATE_SEND.md). The coins go
    to the user's hold. The program checks every limit again.
 4. **Exits**, on every tick, never blocked by a pause or the emergency stop. Each open position is valued from its
    pool and sold all at once (`budget_sell`, `sell_v2`) when:
@@ -213,6 +213,40 @@ a little ETH on Ethereum, Arbitrum and Base, and BNB on BNB Chain.
 - `contracts/test/dexBudgetsService.test.js`: the service's own calls against the contract on a copy of Base. That
   covers the routes it tries (AERO's Aerodrome pool among them), opening, a buy and a sale priced the service's way,
   withdrawing and cancelling.
+
+## Checked ahead of time (built 21 December 2026)
+
+A copy checks its coin when the followed wallet's buy arrives. For a coin no one has checked lately, that meant
+reading every source then, one after another: RektBull's token check, DexScreener's market, the bundle check, the mint
+and the symbol. That took 0.5–2 seconds of a copy's time, and on a DEX budget copy the checks service paid it again
+before signing. Now:
+
+- **The checks start together.** A coin check (`sniper.checkCoin`, `memeBudgets.checkCoin`, the checks service's
+  `coinChecks`) starts every read at once and judges them in the same order as before. The first check that fails is
+  still the reason, and a check that couldn't run still fails the coin. While the checks run, the copy also reads what
+  isn't priced: the mint, the followers' budgets, the coin's symbol and, in DEX pools, its pools. The price a buy is
+  sent at is read only after the checks pass. A symbol is kept a day.
+- **One fetch is shared.** Two callers asking for the same cached source at once share one fetch (`lib/cache.cached`),
+  for example two copies of one coin, or a launchpad copy and a DEX copy of the same buy.
+- **Coins that are likely next are checked before anyone copies them** (`checks/ahead.js`, the trade service's job
+  `coin_checks_ahead`, every 15 seconds). Followed wallets often buy the same coins within minutes of each other. The
+  job checks the coins followed wallets bought in the last `COIN_CHECKS_AHEAD_WINDOW_MIN` minutes (30). It starts with
+  the coins the most wallets bought, then the newest, and leaves out quote assets. It checks a coin again every
+  `COIN_CHECKS_AHEAD_REFRESH_S` (100), under the market's 2-minute cache. It only runs on chains where an automatic
+  copy budget is open, and at most `COIN_CHECKS_AHEAD_PER_HOUR` times an hour (120; 0 switches it off), because the
+  sources are on free data plans.
+- **The checks service starts early too.** The trade service tells the checks service the same coins
+  (`/internal/checks/ahead`, which only the trade service may call). When a copy signal arrives for a DEX pool or
+  launchpad buy, it also sends that one coin straight away, so the checks service is checking while the trade service
+  checks and reads the pools. The checks service runs its own checks with its own reads, into its own memory. It
+  never takes a result from the trade service, so a hint can only make it spend its own hourly runs. A signal's one
+  coin doesn't count against those runs: the signature's own check would read the same sources moments later. With
+  `COIN_CHECKS_AHEAD_PER_HOUR=0` the checks service takes no hint at all, a signal's neither.
+
+**Nothing is decided ahead of time.** A copy still runs every check itself when it fires, and every source keeps its
+usual cache time: the token scan 6 hours, the market 2 minutes, the bundle check 30 minutes. What changes is that
+those sources have usually been read before the copy needs them. A coin no followed wallet has bought lately, the
+first copy's usual case, is checked as before, only with its reads running together.
 
 ## Snipe now (built 29 November 2026)
 
@@ -416,6 +450,16 @@ open. The emergency stop for automatic trading stops buys too, never exits.
   - a signal over 90 seconds old skipped;
   - the buy confirmed;
   - the wallet's sale selling the copy on the curve, with native SOL to the user and never below the floor.
+- checked ahead of time (`test/coinChecksAhead.test.js`):
+  - two callers of one cached source share one fetch, and a failed fetch is tried again;
+  - a coin check starts every read at once, still judges them in order (the first that fails is the reason), fails
+    the coin when the bundle check throws, and keeps the symbol;
+  - the trade service checks the coins followed wallets bought lately, most buyers first. It leaves out quote assets,
+    old buys and chains with no open copy budget, does nothing while no copy budget is open, doesn't check a coin
+    again before its refresh time, and keeps to its hourly runs. It tells the checks service the same coins, and a
+    copy's coin at once;
+  - the checks service takes hints only for chains and addresses it can check, keeps to its own hourly runs (a copy's
+    one coin aside), and takes none while switched off.
 
 The program side of every transaction is tested in `solana/programs/rektbull-orders/tests/budget_client.rs` and,
 against PumpSwap's real program, `tests/pumpswap_js.rs`.

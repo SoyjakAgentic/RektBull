@@ -4,7 +4,7 @@
  * of SIGNER_CALLERS too). In local development and tests, where one process runs every role and no SIGNER_SERVICE_URL is
  * set, the call is made in the same process.
  *
- * The trade service never signs with a Hyperliquid agent key itself: in production it has no permission to.
+ * The trade service never signs with a Hyperliquid agent key or a GMX subaccount key itself: in production it has no permission to.
  */
 const axios = require('axios');
 const env = require('../config/env');
@@ -59,4 +59,11 @@ const makeKey = ({ key_id, account_id }) => call('/internal/signer/hl/keys', { k
 /** Asks for an agent key to be shredded: { key_id, shredded }. */
 const shredKey = ({ key_id, account_id, reason }) => call('/internal/signer/hl/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'hyperliquid' }));
 
-module.exports = { sign, sendTerms, makeKey, shredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+const gmx = () => require('./gmx');
+/** GMX automatic trading (signer/gmx.js): a signed Arbitrum transaction { raw, tx_hash, checks }, and terms, keys as above. */
+const gmxSign = req => call('/internal/signer/gmx/sign', req, b => gmx().sign(b));
+const gmxSendTerms = body => call('/internal/signer/gmx/terms', body, b => gmx().receiveTerms(b));
+const gmxMakeKey = ({ key_id, account_id }) => call('/internal/signer/gmx/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'gmx' }));
+const gmxShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/gmx/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'gmx' }));
+
+module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

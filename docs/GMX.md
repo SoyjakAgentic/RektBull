@@ -149,10 +149,47 @@ browser test (`test/browser/gmxPage.js`) check the same orders against stand-ins
 The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALLET_TRACKER.md, "GMX traders"), and
 "Traders you follow" follows any of them, or any address:
 
-- **Reading.** The worker reads each followed trader's positions from GMX's Reader every `GMX_COPY_POLL_MS` (15 s),
-  25 traders to one Multicall3 call. A position (market, collateral, side) that wasn't there at the last read is an
-  open; one that's gone is a close. The first read is the starting point; adds, partial closes, and a close and reopen
-  between two reads aren't signals. **A read that fails is never taken as a close**: the trader is left unread.
+- **Reading.** The worker reads each followed trader's positions from GMX's Reader, 25 traders to one Multicall3 call
+  with Arbitrum's block number (ArbSys): the moment GMX logs one of their positions changing (the live feed, below), and
+  every `GMX_COPY_POLL_MS` (15 s), or every `GMX_COPY_BACKSTOP_MS` (60 s) once the feed has covered them since their
+  last read (each trader from the pass that subscribed them, `lib/feedCoverage.js`). Only a read at the log's block or
+  later counts as a check: one that never reached it doesn't put the backstop off. A position (market,
+  collateral, side) that wasn't there at the last read is an open; one that's gone is a close. The first read is the
+  starting point; adds, partial closes, and a close and reopen between two reads aren't signals. **A read that fails is
+  never taken as a close**: the trader is left unread. **A read from an older block than the last is never compared**
+  (two reads can reach nodes a block apart): it would show a closed position as an open, or the reverse.
+- **The live feed** (`src/gmx/copyStream.js`, built 20 December 2026). GMX's EventEmitter
+  (`0xc8ee91a54287db53897056e12d9819156d3822fb`, whose `roleStore()` is GMX's RoleStore) logs every position change as
+  an `EventLog1` whose topics are the event's name (`PositionIncrease`, `PositionDecrease`) and the trader's account.
+  Over `RPC_WS_ARBITRUM` (the provider's `wss://` URL, a secret; the Wallet Tracker's Arbitrum URL), the worker
+  subscribes to those two events for the followed accounts only, 100 to a filter. A log only starts a read, at the
+  log's block or later (read again every 0.4 s for up to 8 s while the node is behind; then the poll reads it): what's
+  alerted is what GMX's Reader holds, never anything from the log, so a log can't make up a trade. Opens are alerted
+  a few seconds after GMX executes them, instead of 0 to 15 seconds (plus up to 5 for the worker's pass): on a free
+  public Arbitrum node (20 December 2026) logs arrived 3 to 5 seconds after their block's time and a read took 0.1 to
+  0.35 s; the provider's node should be quicker, and the Health tab measures it. Reads are batched (traders due within
+  0.3 s are one read), one at a time, at most `GMX_COPY_STREAM_READS_PER_MINUTE` (120); past
+  `GMX_COPY_STREAM_DAILY_LOGS` pushed logs in a UTC day (50,000; each is a billed request) it closes until the next.
+  The day's count is kept in the shared cache, and an instance that takes over the feed (a restart, or another
+  instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day, and a count that can't be
+  read opens nothing until it is. The shared count is kept ahead of the logs (#206 review): a block of them (1% of the
+  day's limit, at least 50) is added to it before they're counted, the next block once half is used, and with no block
+  left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
+  so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
+  the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
+  lock's connection before the lock, once any count write still under way has finished (so a block written as it
+  stops is given back too). The next day's first block is added too, as soon as the day's own is (from the
+  start of each day, not left to its last minutes: a process held up across midnight finds the new day's block already
+  counted; a block written as midnight passes is the new day's own, never kept as the next day's), and in the day's
+  last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
+  minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
+  again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
+  shared count at once).
+  Live means connected, every filter subscribed and the connection answering; off with `GMX_COPY_STREAM=false` or no
+  URL. The Health tab shows its state (as the service that streams published it, so the web service needs no feed URL of
+  its own) and, over 7 days, how soon the followed traders' opens were seen (median and 90th
+  percentile, by feed and by poll; GMX times an open in whole seconds). Order events (`OrderCreated`, before GMX's keeper
+  runs the order) aren't followed: an order can still be cancelled or fail, and its trader is in another topic.
 - **Alerts.** Each open or close goes to the follower's alert channels (`gmx_copy`), linking to it on the page. An open
   from before the user followed isn't sent, listed as copyable or copied. A change read while GMX's markets can't be
   read isn't recorded (it would look like an untraded market): it's recorded on the next read. A signal recorded but not yet alerted (the worker stopped between the two)
@@ -173,9 +210,44 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
 
 Tests: `test/gmxCopy.test.js` and `test/browser/gmxCopy.js`.
 
+## Automatic trading (`src/signer/gmx.js`, being built: OPEN_ITEMS 8)
+
+Approved by the owner on 13 December 2026 (docs/OPEN_ITEMS.md, item 8). The permission is GMX's own subaccounts: the
+user's wallet adds a key RektBull made for that grant alone as a subaccount on GMX's `SubaccountRouter`
+(`0x63e3ffcf0bbc43f2ed253134eba534e31a268509`, the one router GMX's RoleStore gives CONTROLLER for subaccount orders,
+read live 22 December 2026; `src/gmx/subaccount.js`), with an expiry and a most number of order actions, and signs
+**terms** for it (EIP-712, `public/gmx-auto-core.js`: per trade, 24 hours, leverage, markets, thin markets, until when).
+
+**What GMX enforces** (SubaccountUtils, read in GMX's verified source): only a key in the account's list, before its
+expiry, within its action count (creates, updates and cancels count); every order's receiver is the account and its
+cancellation receiver the account or none; collateral comes only from the account, through its approval to GMX's
+Router; gas is topped up from the account's WETH to the key, at most the amount the user set, only while that WETH is
+approved to the Router; the account removes the key at any time (`removeSubaccount`), which also resets its limits.
+
+**What the signing service enforces, not GMX** (and the page must say so): the market, the per-trade and 24-hour
+amounts, the leverage, thin markets, the price band, the UI fee receiver, no callback and no swap. The key is kept the
+way Hyperliquid's are (sealed under the signing service's KMS wrap key, `signer/keystore.js`, venue `gmx`), used only
+by the signing service, which builds every transaction itself from what the trade service asks for, and signs only:
+
+- an **open**: `multicall([sendWnt(OrderVault, fee), createOrder(account, MarketIncrease)])` to the SubaccountRouter,
+  with the account as receiver and cancellation receiver, no callback, no swap path, USDC collateral,
+  `GMX_AUTO_UI_FEE_RECEIVER` (whose onchain rate must be at most `GMX_AUTO_UI_FEE_TENTHS_BPS`), an acceptable price
+  within `GMX_AUTO_PRICE_BAND_BPS` of GMX's price, inside the terms in force, and only while GMX lists the key;
+- a **close**: the same with a `MarketDecrease` of at most the account's position, needing no terms in force (stopping is
+  never blocked);
+- a **cancel** of one of the account's open automatic orders (never the user's own);
+- a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
+
+Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
+key's next nonce, read by the signing service (a signed transaction has no expiry of its own, so none can be kept back
+to send later behind newer ones); an open only while GMX's expiry for the key ends with the terms. Every signature
+is logged before it's made (`signer.gmx_signatures`, and `key_signatures` as `gmx:…`, which the daily KMS audit counts
+against the wrap key's Decrypts with Hyperliquid's). **The most a user can lose** is the margin in their GMX positions
+plus the USDC and WETH they approved to GMX's Router.
+
+Still to build: the grant flow, orders and read-back in the trade service, copying onto GMX, and the page (8b, 8c).
+
 ## Not yet
 
-- Automatic copy trading on GMX (needs the owner's exception; GMX's subaccounts can be limited to an action count and
-  an expiry, but not to markets or sizes).
 - Limit opens; collateral other than USDC; GMX on Avalanche.
 - Points and referral credit on GMX UI fees and referral rewards.

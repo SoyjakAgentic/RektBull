@@ -29,10 +29,15 @@ Migrations run on start.
    once with `gcloud run services update --update-env-vars`. Deploys keep them:
    `cloudbuild.yaml` only updates `SERVICE_ROLE`. `RPC_URLS_*` hold API keys
    in their URLs, so restrict those keys in the provider's dashboard. The
-   WebSocket URLs (`RPC_WS_<CHAIN>` for the Wallet Tracker, on the worker;
+   WebSocket URLs (`RPC_WS_<CHAIN>` for the Wallet Tracker, on the worker, where `RPC_WS_ARBITRUM` also carries
+   the live feed of followed GMX traders;
    `MEME_STREAM_WS_*` for the order triggers and `POLYMARKET_COPY_STREAM_WS`
    (Polygon) for Polymarket copy trading's live feed, on the trade service)
-   carry the same keys: put them in the environment's secret settings.
+   carry the same keys: put them in the environment's secret settings, as
+   `HELIUS_SENDER_URL` (Helius Sender, with the Helius key in it; on the trade
+   service, for fills and budget copies, and on the API, for the Trade desk's tips the user chose:
+   docs/PRIVATE_SEND.md). The same secret on both; without it on the API, a Trade desk tip on Sender
+   is left out and the preview says so.
 6. A Cloud Build trigger on pushes to `main`.
 
 ## Privacy page

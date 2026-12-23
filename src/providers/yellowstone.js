@@ -29,6 +29,7 @@ const STALE_MS = 60000; // no message for a minute: treated as down until one co
 
 let loadClient = () => require('@triton-one/yellowstone-grpc');
 const streams = new Map(); // name -> { status, stream, timer }
+const controls = new Map(); // name -> its control while it's meant to run (open, opening, or waiting to restart)
 
 const configured = () => !!(env.yellowstoneGrpcUrl && env.yellowstoneGrpcToken);
 
@@ -60,7 +61,10 @@ function checkFilters(filters) {
  * transaction filters ({ name: { accountInclude, accountRequired? } }, at
  * most 20, each list at most 200 accounts). onTransaction(update.transaction,
  * filterNames) is called for each confirmed, successful transaction that
- * matches, with the names of the filters it matched. updateFilters() changes
+ * matches, with the names of the filters it matched; with control.commitment
+ * 'processed', as soon as the provider's node has executed it, about half a
+ * second sooner, before the cluster has voted on its block (a few such blocks
+ * are dropped: their transactions never happen). updateFilters() changes
  * them on the live connection, and every restart uses the current set.
  * Returns a stop function. Does nothing when unset.
  */
@@ -69,9 +73,17 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
   if (streams.has(name)) throw new Error(`a Yellowstone stream called ${name} is already open`);
   control.filters ||= filters;
   checkFilters(control.filters);
+  controls.set(name, control);
   const status = { connected: false, started_at: Date.now(), last_message_at: null, messages: 0, transactions: 0, reconnects: 0, last_error: null, filters: Object.keys(control.filters).length };
   const entry = { status, stream: null, timer: null, request: null, control };
   streams.set(name, entry);
+  // Unless it was stopped meanwhile: a worker that gave up its lock must never reopen it.
+  function restartLater() {
+    clearInterval(entry.timer);
+    if (streams.get(name) === entry) streams.delete(name);
+    if (control.stopped && controls.get(name) === control) controls.delete(name);
+    if (!control.stopped) setTimeout(() => { if (!control.stopped && !streams.has(name)) subscribe(name, control.filters, onTransaction, control).catch(e => logger.warn('yellowstone restart failed', { name, error: e.message })); }, 60000).unref();
+  }
   try {
     const lib = loadClient();
     const Client = lib.default || lib.Client;
@@ -79,11 +91,19 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
     const request = {
       accounts: {}, slots: {}, transactionsStatus: {}, blocks: {}, blocksMeta: {}, entry: {}, accountsDataSlice: [],
       transactions: Object.fromEntries(Object.entries(control.filters).map(([k, f]) => [k, asFilter(f)])),
-      commitment: lib.CommitmentLevel ? lib.CommitmentLevel.CONFIRMED : 1,
+      commitment: control.commitment === 'processed' ? (lib.CommitmentLevel?.PROCESSED ?? 0) : (lib.CommitmentLevel?.CONFIRMED ?? 1),
     };
     entry.request = request;
+    // Stopped while it opened (a worker that gave up its lock, or a restart's): never left running.
+    const gone = () => {
+      if (streams.get(name) === entry) streams.delete(name);
+      if (controls.get(name) === control) controls.delete(name);
+      return () => {};
+    };
     await track('yellowstone', () => client.connect());
+    if (control.stopped) return gone();
     const stream = await client.subscribeWithReconnect(request);
+    if (control.stopped) { try { stream.end?.(); } catch { /* already closed */ } return gone(); }
     entry.stream = stream;
     status.connected = true;
     stream.on('data', event => {
@@ -100,22 +120,21 @@ async function subscribe(name, filters, onTransaction, control = { stopped: fals
       status.last_error = String(err.message || err).replace(/token=[^&\s]+/gi, 'token=…').slice(0, 300);
       logger.warn('yellowstone stream ended', { name, error: status.last_error });
       // The client already spent its retries: start again in a minute, from scratch.
-      clearInterval(entry.timer);
-      streams.delete(name);
-      // Unless it was stopped meanwhile: a worker that gave up its lock must never reopen it.
-      if (!control.stopped) setTimeout(() => { if (!control.stopped) subscribe(name, control.filters, onTransaction, control).catch(e => logger.warn('yellowstone restart failed', { name, error: e.message })); }, 60000).unref();
+      restartLater();
     });
     let id = 1;
     entry.timer = setInterval(() => { try { stream.write({ ...request, ping: { id: id++ } }); } catch { /* the error handler sees it */ } }, PING_MS);
     entry.timer.unref();
   } catch (err) {
     status.connected = false;
-    status.last_error = String(err.message || err).slice(0, 300);
+    status.last_error = String(err.message || err).replace(/token=[^&\s]+/gi, 'token=…').slice(0, 300);
     logger.warn('yellowstone stream could not open', { name, error: status.last_error });
+    restartLater(); // e.g. the provider refusing a stream over the plan's number: tried again each minute
   }
   // Stops it for good: whichever connection is current (after a restart, not the first), and any restart still to come.
   return () => {
     control.stopped = true;
+    if (controls.get(name) === control) controls.delete(name);
     const cur = streams.get(name);
     if (!cur) return;
     clearInterval(cur.timer);
@@ -129,13 +148,19 @@ const subscribeTransactions = (name, filter, onTransaction, control) => subscrib
 
 /**
  * Replaces a subscription's filters on the live connection (the client sends
- * the new request; its reconnects use it too), and for any restart to come.
- * Returns false when there's no such subscription open.
+ * the new request; its reconnects use it too), and for any restart to come
+ * (one waiting to restart takes them too). Returns false when there's no such
+ * subscription open.
  */
 function updateFilters(name, filters) {
   checkFilters(filters);
   const e = streams.get(name);
-  if (!e) return false;
+  if (!e) {
+    // Waiting to restart: the restart opens with these.
+    const c = controls.get(name);
+    if (c && !c.stopped) c.filters = filters;
+    return false;
+  }
   e.control.filters = filters;
   e.status.filters = Object.keys(filters).length;
   if (!e.request || !e.stream) return true; // still opening: it will use them
@@ -200,5 +225,5 @@ function readTransaction(t) {
 
 module.exports = {
   SOURCE, MAX_FILTERS, MAX_ACCOUNTS, configured, status, subscribe, subscribeTransactions, updateFilters, readTransaction,
-  _setClient: fn => { loadClient = fn; }, _reset: () => { for (const e of streams.values()) clearInterval(e.timer); streams.clear(); },
+  _setClient: fn => { loadClient = fn; }, _reset: () => { for (const e of streams.values()) clearInterval(e.timer); streams.clear(); controls.clear(); },
 };

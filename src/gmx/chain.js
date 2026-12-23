@@ -62,24 +62,36 @@ const shape = p => ({
   increased_at: Number(p.numbers.increasedAtTime),
 });
 
+// Arbitrum's own block number (ArbSys, a precompile): inside a call, `block.number` is an estimate of Ethereum's.
+const ARBSYS = '0x0000000000000000000000000000000000000064';
+const ARB_SYS = new ethers.Interface(['function arbBlockNumber() view returns (uint256)']);
+
 /**
- * Several accounts' positions at once (one Multicall3 call of GMX's Reader per 25 accounts): Map(account -> positions),
- * where an account whose read failed is missing. A missing account is unread, never "holds nothing".
+ * Several accounts' positions at once (one Multicall3 call of GMX's Reader per 25 accounts, with the Arbitrum block it
+ * read at): Map(account -> { positions, block }), where an account whose read failed is missing. A missing account is
+ * unread, never "holds nothing". The block lets a reader tell an older state from a newer one (gmx/copy.compare): two
+ * reads can reach nodes a block apart.
  */
 async function positionsMany(owners) {
   const out = new Map();
   for (let i = 0; i < owners.length; i += 25) {
     const batch = owners.slice(i, i + 25);
-    const data = MC.encodeFunctionData('aggregate3', [batch.map(o => ({ target: C.ADDRESSES.reader, allowFailure: true, callData: C.READER.encodeFunctionData('getAccountPositions', [C.ADDRESSES.dataStore, o, 0, 100]) }))]);
-    let results;
+    const data = MC.encodeFunctionData('aggregate3', [[
+      { target: ARBSYS, allowFailure: false, callData: ARB_SYS.encodeFunctionData('arbBlockNumber') },
+      ...batch.map(o => ({ target: C.ADDRESSES.reader, allowFailure: true, callData: C.READER.encodeFunctionData('getAccountPositions', [C.ADDRESSES.dataStore, o, 0, 100]) })),
+    ]]);
+    let results; let block;
     try {
       [results] = MC.decodeFunctionResult('aggregate3', await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to: MULTICALL3, data }, 'latest']));
+      block = Number(ARB_SYS.decodeFunctionResult('arbBlockNumber', results[0].returnData)[0]);
     } catch { continue; } // this batch unread: the next pass reads it again
+    if (!(Number.isSafeInteger(block) && block > 0)) continue;
     batch.forEach((o, j) => {
-      if (!results[j].success) return;
+      const r = results[j + 1];
+      if (!r?.success) return;
       try {
-        const [list] = C.READER.decodeFunctionResult('getAccountPositions', results[j].returnData);
-        out.set(o.toLowerCase(), list.map(shape));
+        const [list] = C.READER.decodeFunctionResult('getAccountPositions', r.returnData);
+        out.set(o.toLowerCase(), { positions: list.map(shape), block });
       } catch { /* unreadable answer: left unread */ }
     });
   }
@@ -122,4 +134,4 @@ async function traderReferralCode(account) {
   return code;
 }
 
-module.exports = { uints, settings, wallet, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3 };
+module.exports = { uints, settings, wallet, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3, ARBSYS };

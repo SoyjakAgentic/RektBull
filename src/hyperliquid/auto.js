@@ -51,7 +51,6 @@ const H = require('../../public/hl-core.js');
 const signerClient = require('../signer/client');
 const termsLib = require('../signer/terms');
 const keys = require('./agentKeys');
-const keyFee = require('./keyFee');
 
 const AGENT_NAME = 'rektbull-auto';
 const MAX_DAYS = 30;
@@ -77,6 +76,7 @@ class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
+const walletChange = require('../auth/walletChange');
 
 /* ── the grant's agent key (agentKeys.js) ── */
 
@@ -165,7 +165,6 @@ function status() {
     agent_name: AGENT_NAME, max_days: MAX_DAYS, agent_key: keys.storage() === 'hsm'
       ? 'Each approval is for an agent key RektBull makes for your account alone, in Google Cloud KMS. It is disabled when automatic trading ends, and never used for anyone else.'
       : 'Each approval is for an agent key RektBull makes for your account alone, kept encrypted by Google Cloud KMS and used only by RektBull\'s signing service. It is deleted when automatic trading ends, and never used for anyone else.',
-    key_fee: keyFee.terms(), // what each approval costs, from Safety Pro AI credits, and why (keyFee.js)
     // The fees: on orders the user queues, their own rate; on trades RektBull decides (the AI's, copy trading's), 0.05% to
     // open and 0.10% to close at a profit, nothing at a loss. The approval needed for those is the profit-close rate.
     fee: relay.autoBuilder() ? {
@@ -210,7 +209,7 @@ function grantValidUntil(action, now = Date.now()) {
 const presentGrant = g => g && ({
   id: g.id, status: g.status, agent_address: g.agent_address, valid_until: g.valid_until,
   max_trade_usd: Number(g.max_trade_usd), max_day_usd: Number(g.max_day_usd), max_leverage: g.max_leverage, markets: g.markets, country: g.country || null,
-  created_at: g.created_at, ended_at: g.ended_at, key_fee_usd: g.key_fee_usd === null || g.key_fee_usd === undefined ? null : Number(g.key_fee_usd),
+  created_at: g.created_at, ended_at: g.ended_at,
   // The terms the user's wallet signed (never null for a grant: it's made with them; if it were, its opens would wait until they're signed), and
   // whether the signing service has them.
   terms: g.terms ? termsLib.present(g.terms) : null, opt_ins: g.opt_ins || { thin: false, exchange_priced: false, off_hours: false },
@@ -246,37 +245,26 @@ async function grant(account, body, { before, place = null } = {}) {
   // The terms the user's wallet signed for this agent: the limits and opt-ins the signing service enforces.
   const signedTerms = checkTerms(account, body?.terms, { agent, until });
   const limits = signedTerms.limits;
-  // The approval's own agent key is paid for from AI credits (keyFee.js), at the price the page showed: held before
-  // anything goes to Hyperliquid, kept with the grant, and given back if the approval or the grant doesn't go through.
   const id = crypto.randomUUID();
-  const held = await keyFee.hold(account.id, id, body?.key_fee_usd);
-  let g;
-  try {
-    await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
-    await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
-    g = await db.tx(async c => {
-      await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
-      await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
-      await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
-      await c.query(
-        `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at,
-           terms, terms_chain_id, terms_signature, opt_ins)
-         VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)`,
-        [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place,
-          JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
-      );
-      const k = await keys.claim(c, account, agent, id);
-      // Kept with the grant, once Hyperliquid has the approval: no grant, no charge.
-      const fee = await keyFee.settle(c, held);
-      const { rows } = await c.query(`UPDATE hl_auto_grants SET agent_key_id = $2, key_fee_usd = $3, key_fee_paid = $4 WHERE id = $1 RETURNING *`,
-        [id, k.id, fee ? fee.usd : null, fee ? JSON.stringify({ allowance_usd: fee.allowance_usd, topup_usd: fee.topup_usd }) : null]);
-      return rows[0];
-    });
-  } catch (err) {
-    // Not recorded: the fee is given back (or by the trade service's next pass, if this fails too).
-    if (held) await keyFee.release(id).catch(e => logger.error('hyperliquid agent key fee not given back yet: the trade service will', { hold: id, error: e.message }));
-    throw err;
-  }
+  await keys.restoreGate(db); // nothing goes to Hyperliquid while the owner's `reshred` runs (checked again below)
+  await relay.send(body.approval, { wallet: account.wallet, before }); // checks the user's own wallet signed it
+  const g = await db.tx(async c => {
+    await keys.restoreGate(c); // held to the end, before any row the owner's `reshred` may update (agentKeys.js)
+    // The wallet that signed must still be the account's: an unlink meanwhile ended its automatic trading (#214 review).
+    if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} To remove it on Hyperliquid too, sign its removal there with that wallet.`, 409, 'wallet_changed');
+    await c.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
+    await c.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = 'Cancelled: a new automatic-trading approval replaced the one it was queued under. Nothing was sent.', finished_at = now() WHERE account_id = $1 AND status = 'queued'`, [account.id]);
+    await c.query(
+      `INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, country, seen_at,
+         terms, terms_chain_id, terms_signature, opt_ins)
+       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), $6, $7, $8, $9, $10, now(), $11, $12, $13, $14)`,
+      [id, account.id, account.wallet, agent, until, limits.max_trade_usd, limits.max_day_usd, limits.max_leverage, limits.markets, place,
+        JSON.stringify(signedTerms.v.terms), signedTerms.v.chainId, signedTerms.v.signature, JSON.stringify(signedTerms.v.opt_ins)],
+    );
+    const k = await keys.claim(c, account, agent, id);
+    const { rows } = await c.query('UPDATE hl_auto_grants SET agent_key_id = $2 WHERE id = $1 RETURNING *', [id, k.id]);
+    return rows[0];
+  });
   const out = await deliverTerms(g, body.terms);
   return { ...presentGrant(out), ...(out.terms_error ? { terms_error: out.terms_error } : {}) };
 }
@@ -373,7 +361,7 @@ async function usedToday(accountId, { client = db, except = null, statuses = COU
  * stop_loss_pct?, take_profit_pct? }. Checked now against the grant; checked
  * again against the market just before it's signed.
  */
-async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null, closeOf = null } = {}) {
+async function queue(account, input, { source = 'user', reason = null, followId = null, notifyChat = null, closeOf = null, inTx = null } = {}) {
   const off = whyOff();
   if (off) no(off, 503, 'not_enabled');
   if (await stops.isStopped('auto_trading')) no('Automatic trading is paused by RektBull for now. You can still trade on the Perps page yourself.', 503, 'stopped');
@@ -414,6 +402,8 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   // separate processes, and two checks made side by side would both pass (audit B, finding 3).
   const row = await db.tx(async c => {
     await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ACCOUNT_LOCK_ID, Number(account.id)]);
+    // inTx (copy trading): the read's lease fenced before the insert, and its copy's record after, in this transaction.
+    if (inTx?.before) await inTx.before(c);
     if (side !== 'close') {
       const used = await usedToday(account.id, { client: c });
       if (used + size > Number(g.max_day_usd)) no(`That would open $${used + size} in 24 hours, over your $${Number(g.max_day_usd)} a day.`, 422, 'over_day_limit');
@@ -423,6 +413,7 @@ async function queue(account, input, { source = 'user', reason = null, followId 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
       [crypto.randomUUID(), account.id, g.id, coin, side, size, lev, sl, tp, source === 'agent' ? 'agent' : 'user', reason ? String(reason).slice(0, 500) : null, followId, notifyChat, side === 'close' ? closeOf : null],
     );
+    if (inTx?.after) await inTx.after(c, rows[0]);
     return rows[0];
   });
   return presentIntent(row);
@@ -551,17 +542,42 @@ async function copiedSize(intent, pos, wallet) {
   // Closed already by one of its exits: nothing is sent, and the other, if it still rests, is cancelled, so it can't
   // close the user's own position later.
   if (closedByExit) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
-  // Something else reduced the position since the copy opened (the user, or a liquidation): what's held now may be the
-  // user's own, opened since, so none of it is closed (a close that waited could otherwise close it).
+  // Something else reduced the position since the copy opened (the user, or a liquidation): that counts as closing the
+  // copy first (OPEN_ITEMS 9), so what's left to close is only what copying opened and nothing else closed. What the
+  // user opened since is never closed, and a copy closed in full by hand closes nothing.
   const ours = new Set([...seen.map(x => x.oid), ...before.flatMap(b => (Array.isArray(b.result) ? b.result : []).filter(x => x.filled && x.oid).map(x => Number(x.oid)))]);
-  const fills = await hl.info({ type: 'userFills', user: wallet }, { ttl: 0 });
-  if (!Array.isArray(fills)) throw new Error('your fills couldn\'t be read');
-  const since = new Date(open.created_at).getTime();
+  // Counted from the copy's own first fill, not from when it was queued: what the user traded before it filled was their
+  // own position's, not the copy's (#215 review). Its fills are among those read; if they aren't, from the queue.
+  const queued = new Date(open.created_at).getTime();
+  const fills = await fillsSince(wallet, queued);
+  const entry = Number(results.find(x => !x.exit && x.oid)?.oid || 0);
+  const filledAt = Math.min(...fills.filter(f => entry && Number(f.oid) === entry).map(f => Number(f.time)).filter(n => n > 0));
+  const since = Number.isFinite(filledAt) ? filledAt : queued;
   const reducing = open.side === 'long' ? 'A' : 'B';
-  if (fills.some(f => f.coin === intent.coin && f.side === reducing && Number(f.time) >= since && !ours.has(Number(f.oid)))) {
-    return { none: `your ${intent.coin} position was reduced outside copying since the copy opened, so what's held now may be your own: close it on the Perps page if you want to`, exits };
+  const byHand = fills.filter(f => f.coin === intent.coin && f.side === reducing && Number(f.time) >= since && !ours.has(Number(f.oid)))
+    .reduce((a, f) => a + (Number(f.sz) || 0), 0);
+  const left = size - byHand;
+  if (!(left > copied * 1e-9)) {
+    return { none: `your ${intent.coin} position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own: close it on the Perps page if you want to`, exits };
   }
-  return { size: Math.min(pos.size, size), exits };
+  return { size: Math.min(pos.size, left), exits };
+}
+
+/**
+ * The wallet's fills since `since` (ms), oldest first, all of them (Hyperliquid's userFillsByTime gives at most 2000 a
+ * read, from the 10,000 most recent): one that can't be read in full throws, so nothing is sized from part of them.
+ */
+async function fillsSince(wallet, since) {
+  const all = [];
+  let from = since;
+  for (let page = 0; page < 5; page++) {
+    const got = await hl.info({ type: 'userFillsByTime', user: wallet, startTime: from, aggregateByTime: false }, { ttl: 0 });
+    if (!Array.isArray(got)) throw new Error('your fills couldn\'t be read');
+    all.push(...got);
+    if (got.length < 2000) return all;
+    from = Math.max(...got.map(f => Number(f.time))) + 1;
+  }
+  throw new Error('you have more fills since the copy opened than RektBull reads at once');
 }
 
 /**
@@ -1270,7 +1286,6 @@ async function tick() {
   if (!env.hlAutoEnabled) {
     // Switched off: nothing is sent, but the keys of grants that ended are still disabled.
     await keys.retire().catch(err => logger.error('hyperliquid agent keys not retired yet', { error: err.message }));
-    await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
     return;
   }
   const client = await db.getPool().connect();
@@ -1301,9 +1316,6 @@ async function tick() {
       await retiring;
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
       await keys.provision().catch(err => logger.error('hyperliquid agent keys not made yet', { error: err.message }));
-      // Fees held for approvals a stopped service never recorded are given back last, once queued orders, closes and the
-      // emergency stop are done: it never waits on a hold being recorded (skipped), and a failure is tried next pass.
-      await keyFee.releaseStale().catch(err => logger.error('hyperliquid agent key fees not given back yet', { error: err.message }));
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
     }
   } finally {

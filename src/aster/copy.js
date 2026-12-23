@@ -13,6 +13,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { UNFENCED } = require('../lib/readLease');
 const env = require('../config/env');
 const services = require('../admin/services');
 const auto = require('./auto');
@@ -26,16 +27,24 @@ async function symbolFor(coin) {
   return (await auto.market(`${coin}USDT`)) ? `${coin}USDT` : null;
 }
 
-async function record(f, p, symbol, status, reason, openIntent = null) {
-  await db.query(
+async function record(f, p, symbol, status, reason, openIntent = null, q = db) {
+  await q.query(
     `INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason, aster_open_intent, closed_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $6 = 'open' THEN NULL ELSE now() END)`,
     [crypto.randomUUID(), f.id, p.coin, p.side, p.entry_px, status, reason, openIntent],
   );
 }
 
+/** A copy closed without an order, under the read's fence and only while still open (hyperliquid/copy.js, closeCopy). */
+async function closeCopy(lease, id, reason) {
+  await db.tx(async c => {
+    await lease.fence(c);
+    await c.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1 AND status = 'open'`, [id, reason]);
+  });
+}
+
 /** The trader opened `p` on Hyperliquid: open the follower's copy on Aster, or record why not. */
-async function copyOpen(f, p) {
+async function copyOpen(f, p, lease = UNFENCED) {
   const skip = reason => record(f, p, null, 'skipped', reason);
   if (await services.isPaused('aster') || await services.isPaused('perps_copy')) return skip('Copy trading on Aster is paused by RektBull for now: nothing was opened.');
   const symbol = await symbolFor(p.coin).catch(() => null);
@@ -50,7 +59,7 @@ async function copyOpen(f, p) {
   }
   const heldSide = held ? (Number(held.positionAmt) > 0 ? 'long' : 'short') : null;
   if (prev && !held) {
-    await db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = 'Closed outside copying (by its stop-loss or take-profit, or by you).', closed_at = now() WHERE id = $1`, [prev.id]);
+    await closeCopy(lease, prev.id, 'Closed outside copying (by its stop-loss or take-profit, or by you).');
   } else if (prev) return skip(`Your earlier copy in ${symbol} is still open, so it wasn't added to.`);
   let flipping = false;
   if (held && heldSide !== p.side) {
@@ -68,10 +77,11 @@ async function copyOpen(f, p) {
   }
   const lev = Math.max(1, Math.min(p.leverage || 1, f.max_leverage, env.asterAutoMaxLeverage));
   try {
-    const intent = await auto.queue({ id: f.account_id, wallet: f.wallet },
+    await auto.queue({ id: f.account_id, wallet: f.wallet },
       { symbol, side: p.side, size_usd: Number(f.trade_usd), leverage: lev, stop_loss_pct: Number(f.stop_loss_pct), take_profit_pct: f.take_profit_pct === null ? null : Number(f.take_profit_pct) },
-      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they opened a ${p.side} in ${p.coin}`, followId: f.id });
-    await record(f, p, symbol, 'open', null, intent.id);
+      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they opened a ${p.side} in ${p.coin}`, followId: f.id,
+        // The read's lease fenced and the copy recorded with its order, in one transaction (hyperliquid/copy.js, fenced).
+        inTx: { before: c => lease.fence(c), after: (c, row) => record(f, p, symbol, 'open', null, row.id, c) } });
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
     await skip(err.message);
@@ -79,19 +89,25 @@ async function copyOpen(f, p) {
 }
 
 /** The trader closed `p` on Hyperliquid: close the follower's Aster copy, if copying opened one. */
-async function copyClose(f, p) {
+async function copyClose(f, p, lease = UNFENCED) {
   const { rows: [t] } = await db.query(
     `SELECT t.*, i.status AS open_status, i.filled_usd, i.symbol FROM hl_copy_trades t LEFT JOIN aster_auto_intents i ON i.id = t.aster_open_intent
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
-    return db.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1`, [t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.']);
+    return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
   }
   try {
     // closeOf: the close is sized to what this copy filled, not the whole position (aster/auto.js, copiedSize).
-    const intent = await auto.queue({ id: f.account_id, wallet: f.wallet }, { symbol: t.symbol, side: 'close' },
-      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.aster_open_intent });
-    await db.query(`UPDATE hl_copy_trades SET status = 'closed', aster_close_intent = $2, reason = 'Closed when the trader closed.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
+    await auto.queue({ id: f.account_id, wallet: f.wallet }, { symbol: t.symbol, side: 'close' },
+      { source: 'agent', reason: `Copying ${short(f.leader)} onto Aster: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.aster_open_intent,
+        inTx: {
+          before: c => lease.fence(c),
+          after: async (c, row) => {
+            const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', aster_close_intent = $2, reason = 'Closed when the trader closed.', closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, row.id]);
+            if (!rowCount) throw new Error('this copy was closed meanwhile');
+          },
+        } });
   } catch (err) {
     if (!(err instanceof auto.AutoRefused)) throw err;
     await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1`, [t.id, `The trader closed, but the close couldn't be queued: ${err.message} Close it on the Aster page.`]);

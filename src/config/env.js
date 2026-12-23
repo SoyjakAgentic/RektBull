@@ -3,6 +3,8 @@
  * See .env.example for what each one means.
  */
 const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+// Jito's mainnet block engines (docs.jito.wtf/lowlatencytxnsend, read 21 December 2026), nearest us-central1 first.
+const JITO_REGIONS = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'];
 const int = (v, d) => (v === undefined || v === '' ? d : Number.parseInt(v, 10));
 
 function json(name, fallback) {
@@ -81,6 +83,8 @@ const env = {
   referralAttachDays: Math.min(30, Math.max(0, int(process.env.REFERRAL_ATTACH_DAYS, 7))),
   referralCashHoldHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_CASH_HOLD_HOURS, 24))),
   referralNewWalletHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_NEW_WALLET_HOURS, 48))),
+  // At least 60: the Predictions page's Up or Down card alone reads 12 a minute (#217 review).
+  apiRateLimitPerMinute: Math.max(60, Math.floor(Number(process.env.API_RATE_LIMIT_PER_MINUTE || 120)) || 120),
   referralWithdrawMinUsd: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD || 5)),
   referralWithdrawMinUsdEthereum: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD_ETHEREUM || 25)),
   referralUserDailyUsd: Math.max(1, Number(process.env.REFERRAL_USER_DAILY_USD || 500)),
@@ -127,6 +131,12 @@ const env = {
   sniperEnabled: process.env.SNIPER_ENABLED === 'true',
   sniperCheckAtPct: Number(process.env.SNIPER_CHECK_AT_PCT || 85), // a curve this far sold is checked before it graduates
   sniperMaxChecksPerHour: int(process.env.SNIPER_MAX_CHECKS_PER_HOUR, 60), // free data plans: the checks' own limit
+  // Coin checks ahead of time (src/checks/ahead.js, docs/SNIPER.md "Checked ahead of time"): the coins followed wallets
+  // bought in the last COIN_CHECKS_AHEAD_WINDOW_MIN minutes, checked every COIN_CHECKS_AHEAD_REFRESH_S, at most
+  // COIN_CHECKS_AHEAD_PER_HOUR times an hour in each service (the trade service and the checks service). 0: off.
+  coinChecksAheadPerHour: Math.max(0, int(process.env.COIN_CHECKS_AHEAD_PER_HOUR, 120)),
+  coinChecksAheadWindowMin: Math.max(1, int(process.env.COIN_CHECKS_AHEAD_WINDOW_MIN, 30)),
+  coinChecksAheadRefreshS: Math.max(30, int(process.env.COIN_CHECKS_AHEAD_REFRESH_S, 100)),
   sniperFreshMinutes: int(process.env.SNIPER_FRESH_MINUTES, 180), // a check older than this at migration doesn't count
   sniperMinPoolSol: Number(process.env.SNIPER_MIN_POOL_SOL || 20), // the pool's SOL at migration, at least
   sniperInsiderDropPct: Number(process.env.SNIPER_INSIDER_DROP_PCT || 10), // a launch-bundle group holding this much less: skipped
@@ -192,9 +202,11 @@ const env = {
   memeStreamWsBase: (process.env.MEME_STREAM_WS_BASE || '').trim(),
   memeStreamWsBsc: (process.env.MEME_STREAM_WS_BSC || '').trim(),
   // Private submission of the order services' fills (src/trade/privateSend.js, docs/PRIVATE_SEND.md). MEME_PRIVATE_SEND
-  // is JSON, chain to privacy RPC URLs ({"bsc":["https://…"]}, '{}' for none); SOLANA_JITO_URL is Jito's block engine
-  // ('off' for none). Unset, they're on wherever real fills can be sent (production, or a KMS executor key for that
-  // chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain development).
+  // is JSON, chain to privacy RPC URLs ({"bsc":["https://…"]}, '{}' for none); SOLANA_JITO_URL is Jito's block engines,
+  // comma-separated ('off' for none; Jito allows one send a second from an address in each region, so several regions
+  // take a burst of fills without waiting). Unset, they're on wherever real fills can be sent (production, or a KMS
+  // executor key for that chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain
+  // development). The regions are listed nearest the trade service (us-central1) first.
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION || process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION);
@@ -204,9 +216,14 @@ const env = {
     const v = (process.env.SOLANA_JITO_URL || '').trim();
     if (v === 'off') return '';
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_SOLANA_EXECUTOR_KEY_VERSION);
-    return v || (live ? 'https://mainnet.block-engine.jito.wtf' : '');
+    return v || (live ? JITO_REGIONS.map(r => `https://${r}.mainnet.block-engine.jito.wtf`).join(',') : '');
   })(),
   solanaJitoTipMaxLamports: int(process.env.SOLANA_JITO_TIP_MAX_LAMPORTS, 200_000),
+  // Helius Sender's staked route for the same fills, at the same time (privateSend.js): its URL with the key in it, so
+  // a secret (the environment's secret settings, never the repo or chat). Off until set. Its tip, in lamports (at least
+  // Sender's minimum of 5,000 on that route), is paid by the executor only when the fill lands.
+  heliusSenderUrl: (process.env.HELIUS_SENDER_URL || '').trim(),
+  solanaSenderTipLamports: int(process.env.SOLANA_SENDER_TIP_LAMPORTS, 5000),
   // A privately sent fill not seen onchain after this is sent the usual way too (the same signed transaction).
   privateSendGraceMs: int(process.env.PRIVATE_SEND_GRACE_MS, 12_000),
   // KMS only: these orders run on mainnets, so there is no stand-in key (tests inject a signer).
@@ -270,10 +287,37 @@ const env = {
   gmxUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_UI_FEE_RECEIVER || '') ? process.env.GMX_UI_FEE_RECEIVER.toLowerCase() : '',
   gmxUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_UI_FEE_TENTHS_BPS)) : 25,
   gmxMaxLeverage: Math.min(100, Math.max(1.1, Number(process.env.GMX_MAX_LEVERAGE) || 50)),
+  // Automatic trading on GMX (docs/GMX.md, "Automatic trading"; signer/gmx.js): off until GMX_AUTO_ENABLED=true. Its
+  // orders name a second UI fee receiver (GMX fixes a rate per receiver), whose onchain rate must be at most
+  // GMX_AUTO_UI_FEE_TENTHS_BPS (tenths of a basis point: 50 = 0.05%) or nothing is signed.
+  gmxAutoEnabled: process.env.GMX_AUTO_ENABLED === 'true',
+  gmxAutoUiFeeReceiver: /^0x[0-9a-fA-F]{40}$/.test(process.env.GMX_AUTO_UI_FEE_RECEIVER || '') ? process.env.GMX_AUTO_UI_FEE_RECEIVER.toLowerCase() : '',
+  gmxAutoUiFeeTenthsBps: /^\d{1,3}$/.test(process.env.GMX_AUTO_UI_FEE_TENTHS_BPS || '') ? Math.min(100, Number(process.env.GMX_AUTO_UI_FEE_TENTHS_BPS)) : 50,
+  // An automatic order's acceptable price: within GMX_AUTO_PRICE_BAND_BPS of GMX's oracle price (GMX cancels it past that).
+  gmxAutoPriceBandBps: Math.min(300, Math.max(5, int(process.env.GMX_AUTO_PRICE_BAND_BPS, 50))),
+  gmxAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.GMX_AUTO_MAX_LEVERAGE, 20))),
+  // What the key may spend on one transaction: its execution fee to GMX's keepers and its gas (both topped up from the
+  // user's WETH by GMX, up to the amount the user set), never more than these.
+  gmxAutoMaxExecutionFeeWei: BigInt(/^\d{1,20}$/.test(process.env.GMX_AUTO_MAX_EXECUTION_FEE_WEI || '') ? process.env.GMX_AUTO_MAX_EXECUTION_FEE_WEI : '2000000000000000'),
+  gmxAutoMaxGasPriceWei: BigInt(/^\d{1,15}$/.test(process.env.GMX_AUTO_MAX_GAS_PRICE_WEI || '') ? process.env.GMX_AUTO_MAX_GAS_PRICE_WEI : '1000000000'),
+  gmxAutoMaxGasLimit: Math.min(20_000_000, Math.max(100_000, int(process.env.GMX_AUTO_MAX_GAS_LIMIT, 6_000_000))),
+  // A market with less than this available to open on that side counts as thin: only for users who opt in.
+  gmxAutoMinLiquidityUsd: Math.max(0, int(process.env.GMX_AUTO_MIN_LIQUIDITY_USD, 1_000_000)),
   // Following GMX traders (gmx/copy.js): their positions read from GMX's Reader every GMX_COPY_POLL_MS, at most
   // GMX_COPY_MAX_LEADERS traders, in one Multicall3 call per 25 (docs/COST_LIMITS.md).
   gmxCopyPollMs: Math.max(5000, int(process.env.GMX_COPY_POLL_MS, 15000)),
   gmxCopyMaxLeaders: Math.min(500, Math.max(1, int(process.env.GMX_COPY_MAX_LEADERS, 100))),
+  // The live feed (src/gmx/copyStream.js): GMX's EventEmitter on Arbitrum logs each position change with the trader's
+  // address, pushed over RPC_WS_ARBITRUM (the same secret URL as the Wallet Tracker's, docs/DEPLOY.md), so a followed
+  // trader is read the moment it happens. Off while that's unset or GMX_COPY_STREAM=false. While it's live, a trader is
+  // read on the poll only every GMX_COPY_BACKSTOP_MS; the feed's reads (one call per 25 traders) are at most
+  // GMX_COPY_STREAM_READS_PER_MINUTE; past GMX_COPY_STREAM_DAILY_LOGS pushed logs (each one a billed request) in a UTC
+  // day it closes until the next.
+  gmxCopyStream: process.env.GMX_COPY_STREAM !== 'false',
+  gmxCopyStreamWs: (process.env.RPC_WS_ARBITRUM || '').trim(),
+  gmxCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.GMX_COPY_BACKSTOP_MS, 60000))),
+  gmxCopyStreamDailyLogs: Math.min(1_000_000, Math.max(1000, int(process.env.GMX_COPY_STREAM_DAILY_LOGS, 50_000))),
+  gmxCopyStreamReadsPerMinute: Math.min(600, Math.max(10, int(process.env.GMX_COPY_STREAM_READS_PER_MINUTE, 120))),
   // RektBull's GMX referral code (GMX's own referral program, docs/GMX.md): its name as registered on GMX's
   // ReferralStorage, and the PUBLIC address that registered it. Orders carry it only for a trader with no code of their
   // own, and only while GMX records it as that address's; either unset, orders carry none.
@@ -331,9 +375,6 @@ const env = {
   kmsHlAgentKeyRing: process.env.KMS_HL_AGENT_KEY_RING || '',
   hlAgentKeysPerAccountDay: Math.min(10, Math.max(1, int(process.env.HL_AGENT_KEYS_PER_ACCOUNT_DAY, 3))),
   hlAgentKeysMax: Math.max(1, int(process.env.HL_AGENT_KEYS_MAX, 500)),
-  // What each automatic-trading approval costs, in US dollars of Safety Pro AI credits, charged when it's made
-  // (src/hyperliquid/keyFee.js): it pays for that approval's own agent key. 0 charges nothing.
-  hlAgentKeyFeeUsd: Math.round(Math.max(0, Number(process.env.HL_AGENT_KEY_FEE_USD ?? 3) || 0) * 100) / 100, // whole cents: shown, held and recorded alike
   // The most leverage an automatic position may use (and the user may allow), and how far from Hyperliquid's
   // mark price an automatic order may fill, in basis points (also the most mark and oracle may differ).
   hlAutoMaxLeverage: Math.min(50, Math.max(1, int(process.env.HL_AUTO_MAX_LEVERAGE, 10))),
@@ -408,6 +449,7 @@ const env = {
   // request) in a UTC day, it closes until the next.
   polymarketCopyStream: process.env.POLYMARKET_COPY_STREAM !== 'false',
   polymarketCopyStreamWs: (process.env.POLYMARKET_COPY_STREAM_WS || '').trim(),
+  polymarketCopyFromFills: process.env.POLYMARKET_COPY_FROM_FILLS !== 'false',
   polymarketCopyStreamDailyLogs: Math.min(1_000_000, Math.max(1000, int(process.env.POLYMARKET_COPY_STREAM_DAILY_LOGS, 100_000))),
   polymarketCopyBackstopMs: Math.min(120000, Math.max(15000, int(process.env.POLYMARKET_COPY_BACKSTOP_MS, 30000))),
   polymarketCopyStreamReadsPerMinute: Math.min(600, Math.max(10, int(process.env.POLYMARKET_COPY_STREAM_READS_PER_MINUTE, 120))),

@@ -25,10 +25,30 @@ const auto = require('../src/polymarket/auto');
 const pm = require('../src/providers/polymarket');
 const desk = require('../src/polymarket/desk');
 const markets = require('../src/polymarket/markets');
+const pmWallets = require('../src/polymarket/wallets');
 const settings = require('../src/admin/settings');
 
 const ASSET = '94559586571241563470235664821564670251180951772614764383113614156422396181162';
 const LEADER = '0x' + '1e'.repeat(20);
+
+test('fills as trades: a transaction\'s fills in one outcome and side added up, each log once, prices between 0 and 1', () => {
+  const tx = `0x${'ab'.repeat(32)}`;
+  const g = copy.groupFills([
+    { key: 'a', tx: tx.toUpperCase().replace('0X', '0x'), side: 0, token: '7', making: '30000000', taking: '60000000', at: 100 },
+    { key: 'b', tx, side: 0, token: '7', making: '20000000', taking: '25000000', at: 101 },
+    { key: 'b', tx, side: 0, token: '7', making: '20000000', taking: '25000000', at: 101 }, // the same log again
+    { key: 'c', tx, side: 1, token: '7', making: '10000000', taking: '7000000', at: 101 }, // a sale: shares for pUSD
+    { key: 'd', tx, side: 2, token: '7', making: '1', taking: '1', at: 101 }, // no such side
+    { key: 'e', tx, side: 0, token: '0x7', making: '1', taking: '2', at: 101 }, // not a token id
+    { key: 'f', tx, side: 0, token: '8', making: '5000000', taking: '4000000', at: 101 }, // $1.25 a share: no such price
+    { key: 'g', tx: '0x12', side: 0, token: '7', making: '1', taking: '2', at: 101 }, // not a transaction
+    null,
+  ]);
+  assert.deepEqual(g.map(x => [x.side, x.token_id, x.tx_hash, Math.round(x.shares * 1e6) / 1e6, Math.round(x.usd * 1e6) / 1e6, Math.round(x.price * 1e6) / 1e6, x.traded_at]), [
+    ['BUY', '7', tx, 85, 50, 0.588235, 101],
+    ['SELL', '7', tx, 10, 7, 0.7, 101],
+  ]);
+});
 
 test('a trader is followed by their wallet, or a polymarket.com profile link with it; a username alone is refused', () => {
   assert.equal(copy.leaderFrom(LEADER.toUpperCase().replace('0X', '0x')), LEADER);
@@ -104,8 +124,14 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
   const positions = new Map(); // wallet -> size of ASSET
   const real = { trades: pm.trades, context: desk.context, positionsFor: markets.positionsFor, book: pm.book, market: pm.market };
   t.after(() => { Object.assign(pm, { trades: real.trades, book: real.book, market: real.market }); desk.context = real.context; markets.positionsFor = real.positionsFor; });
-  pm.trades = async () => ({ trades: leaderTrades, complete: true });
+  const walletTrades = new Map(); // the user's own trades (the Deposit Wallet), by wallet
+  pm.trades = async user => ({ trades: String(user).toLowerCase() === LEADER.toLowerCase() ? leaderTrades : walletTrades.get(String(user).toLowerCase()) || [], complete: true });
   markets.positionsFor = async w => ({ positions: positions.has(w.toLowerCase()) ? [{ asset_id: ASSET, size: positions.get(w.toLowerCase()) }] : [], totals: {} });
+  // The trader's shares on Polygon (unread unless a test sets them: the Data API's figure is used then).
+  const chainShares = new Map();
+  const realSharesOf = pmWallets.sharesOf;
+  t.after(() => { pmWallets.sharesOf = realSharesOf; });
+  pmWallets.sharesOf = async w => { if (!chainShares.has(w.toLowerCase())) throw new Error('not read in this test'); return chainShares.get(w.toLowerCase()); };
   const book = { asset_id: ASSET, position_system: 'ctf', neg_risk: false, tick_size: '0.01', min_order_size: '5', bids: [{ price: 0.5, size: 400 }, { price: 0.45, size: 400 }], asks: [{ price: 0.52, size: 500 }, { price: 0.6, size: 500 }], best_bid: 0.5, best_ask: 0.52 };
   let endDate = new Date(Date.now() + 10 * 86400000).toISOString();
   let liquidity = 20000;
@@ -203,6 +229,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o] } = await db.query('SELECT * FROM polymarket_copy_orders');
     assert.equal(o.status, 'filled'); assert.equal(Number(o.filled_usd), 40); assert.equal(Number(o.filled_shares), 76);
     assert.ok(o.order_hash, 'the hash kept before sending');
+    assert.ok(o.signed_at, 'marked signed just before it was posted');
     // Its fills are this account's, by that hash.
     const fills = require('../src/polymarket/fills');
     assert.equal(String(await fills.accountFor({ maker: WALLET.toLowerCase(), takerOrderHash: o.order_hash, tradeType: 'TAKER' })), String(acct.id));
@@ -433,16 +460,21 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
     // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
     // is told to sell it themselves.
-    const q0 = db.query; const before = sent.length;
-    db.query = function (sql, ...a) {
-      if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1')) { db.query = q0; return Promise.reject(new Error('connection lost')); }
-      return q0.call(this, sql, ...a);
-    };
+    const q0 = db.query; const tx0 = db.holdTx; const before = sent.length;
+    db.holdTx = fn => tx0(async (c, alive) => { // the key's last read, in the transaction that holds it while the order is sent
+      const own = Object.prototype.hasOwnProperty.call(c, 'query'); const q = c.query;
+      c.query = function (sql, ...a) {
+        if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.holdTx = tx0; return Promise.reject(new Error('connection lost')); }
+        return q.call(this, sql, ...a);
+      };
+      try { return await fn(c, alive); } finally { if (own) c.query = q; else delete c.query; }
+    });
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
-    try { await copy.watch(LEADER); } finally { db.query = q0; }
+    try { await copy.watch(LEADER); } finally { db.holdTx = tx0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
+    assert.ok(unread.retry_at, 'tried again (#216 review: a hold that can\'t be started)');
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The follow can't be read just before the sale is copied: the signal is already recorded, so no later pass copies
     // it; nothing is sold, and the user is told to sell it themselves.
@@ -455,7 +487,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     try { await copy.watch(LEADER); } finally { db.query = q1; }
     assert.equal(sent.length, before1, 'nothing signed or sent');
     const { rows: [unreadSell] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The book is thin and the thin-books choice can't be read: nothing is sold, and the user is told to sell it.
     await db.query(`UPDATE polymarket_copy_follows SET thin_books = true, thin_books_by = $2 WHERE id = $1`, [follow.id, acct.wallet]);
@@ -468,7 +500,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     try { await copy.watch(LEADER); } finally { db.query = q0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [thinUnread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold\. Sell it on this page/);
+    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
     liquidity = 20000;
     await db.query(`UPDATE polymarket_copy_follows SET thin_books = false, thin_books_by = NULL WHERE id = $1`, [follow.id]);
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
@@ -477,11 +509,13 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(s.order.side, 'SELL'); assert.equal(s.order.builder, '0x' + 'bb'.repeat(32));
     assert.equal(Number(s.order.makerAmount), 62e6, 'half of the 124 copying bought, not of the 200 held');
     assert.equal(await copy.copiedShares(follow.id, ASSET), 62);
-    // The trader sells out: the rest of what copying bought goes too, never the user's own 76.
-    positions.set(LEADER, 0);
+    // The trader sells out: the rest of what copying bought goes too, never the user's own 76. The Data API still shows
+    // their 300 (it hasn't indexed the sale yet); Polygon shows none: all of it, not half (#203 review).
+    positions.set(LEADER, 300);
+    chainShares.set(LEADER, 0);
     positions.set(WALLET.toLowerCase(), 138);
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
-    await copy.watch(LEADER);
+    try { await copy.watch(LEADER); } finally { chainShares.clear(); positions.set(LEADER, 0); }
     assert.equal(Number(sent.at(-1).order.makerAmount), 62e6);
     assert.equal(await copy.copiedShares(follow.id, ASSET), 0);
     // Nothing more copied: the next sale isn't followed.
@@ -551,6 +585,142 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
+  await t.test('a copied sale counts only what copying bought in this Deposit Wallet (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // An earlier Session Key, on another Deposit Wallet, whose copies bought 40 there.
+    const { rows: [old] } = await db.query(
+      `INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 40, 70, 'revoked') RETURNING id`,
+      [crypto.randomUUID(), acct.id, acct.wallet, '0x' + '77'.repeat(20), sessionKey.address.toLowerCase(), Math.floor(Date.now() / 1000) + 170 * 86400, later]);
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40)`,
+      [crypto.randomUUID(), acct.id, follow.id, old.id, ASSET]);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 40, 'across wallets: 40');
+    assert.equal(await copy.copiedShares(follow.id, ASSET, sess.wallet), 0, 'in this Deposit Wallet: none');
+    // This wallet holds 100 of its own: the trader's sale sells none of them.
+    positions.set(WALLET.toLowerCase(), 100);
+    positions.set(LEADER, 0);
+    const n = sent.length;
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.length, n, 'nothing sold from the new wallet');
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE session_id = $1`, [old.id]);
+    await db.query(`DELETE FROM polymarket_sessions WHERE id = $1`, [old.id]);
+  });
+
+  await t.test('shares copying bought that the user sold by hand stop being copying\'s to sell (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // Earlier tests' copies of this outcome are set aside: this one's trades are the wallet's whole history in it.
+    await db.query(`UPDATE polymarket_copy_orders SET asset_id = asset_id || ':aside' WHERE follow_id = $1 AND asset_id = $2`, [follow.id, ASSET]);
+    // Copying's last buy, of 40, is the newest (this test's clock: its trades are seconds after it, `at(n)`).
+    const { rows: [{ t0 }] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40) RETURNING extract(epoch from created_at)::float AS t0`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const ago = n => Math.ceil(t0) + (10 - n); // ago(9) is the copied buy's own fill, ago(2) the latest
+    // The user then sold those 40 by hand and bought 40 again by hand; they hold 100.
+    const w = WALLET.toLowerCase();
+    walletTrades.set(w, [
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'a2'.repeat(32) },
+      { side: 'SELL', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'a1'.repeat(32) },
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(9), transaction_hash: '0x' + 'a0'.repeat(32) }, // the copied buy itself
+    ]);
+    positions.set(w, 100);
+    positions.set(LEADER, 0);
+    try {
+      const n = sent.length;
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+      assert.equal(sent.length, n, 'none of the user\'s 100 sold');
+      const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(o.status, 'skipped'); assert.match(o.error, /you sold what copying bought for them yourself since/);
+      // Polymarket's positions leaving the outcome out (a lag, a partial list) doesn't skip the hand sales (#214 review):
+      // still none sold.
+      positions.set(w, 0);
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+      assert.equal(sent.length, n, 'none sold with the outcome missing from the positions either');
+      const { rows: [o2] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.match(o2.error, /you sold what copying bought for them yourself since/);
+      positions.set(w, 100);
+      // Sold 20 by hand: copying's claim is the other 20; then copying sold 15 of them (its fill, at ago(1), isn't
+      // counted as the user's), leaving 5.
+      const handTrades = [
+        { side: 'BUY', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'b2'.repeat(32) },
+        { side: 'SELL', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'b1'.repeat(32) },
+        { side: 'SELL', token_id: 'another', size: 99, price: 0.5, timestamp: ago(4), transaction_hash: '0x' + 'b0'.repeat(32) },
+      ];
+      walletTrades.set(w, handTrades);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 20, '40 less the 20 by hand; another outcome not counted');
+      walletTrades.set(w, [{ side: 'SELL', token_id: ASSET, size: 15, price: 0.5, timestamp: ago(1), transaction_hash: '0x' + 'b3'.repeat(32) }, ...handTrades]);
+      const at = n => `to_timestamp(${ago(n)})`;
+      const sale = async (status, n) => (await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, filled_shares, created_at)
+        VALUES ($1, $2, $3, $4, 'SELL', $5, $6, 15, $7, ${at(n)}) RETURNING id`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET, status, status === 'filled' ? 15 : null])).rows[0].id;
+      // A copied sale still unresolved isn't counted as copying's: the wallet's sale at ago(1) is the user's, lowering the
+      // claim (never raising it, #214 review): 20 less 15.
+      const open = await sale('sending', 3);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 5);
+      await db.query('DELETE FROM polymarket_copy_orders WHERE id = $1', [open]);
+      const done = await sale('filled', 3);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 5, '20, less copying\'s own 15');
+      await db.query('DELETE FROM polymarket_copy_orders WHERE id = $1', [done]);
+      // A trades read that can't finish: nothing sold, the user told.
+      const pmTrades = pm.trades;
+      pm.trades = async user => (String(user).toLowerCase() === w ? Promise.reject(new Error('timeout')) : pmTrades(user));
+      try {
+        leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { pm.trades = pmTrades; }
+      const { rows: [failed] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(failed.status, 'failed'); assert.match(failed.error, /positions or trades couldn't be read from Polymarket \(timeout\)/);
+    } finally {
+      walletTrades.clear();
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+      await db.query(`UPDATE polymarket_copy_orders SET asset_id = $2 WHERE follow_id = $1 AND asset_id = $2 || ':aside'`, [follow.id, ASSET]);
+    }
+  });
+
+  await t.test('a hand sale counts once across follows, and only against what copying held then (#214 review)', async () => {
+    const X = 'replay-' + crypto.randomUUID();
+    const w = WALLET.toLowerCase();
+    const { rows: [other] } = await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, automatic) VALUES ($1, $2, $3, 5, true) RETURNING id`,
+      [crypto.randomUUID(), acct.id, '0x' + '5e'.repeat(20)]);
+    const { rows: [{ t0 }] } = await db.query('SELECT floor(extract(epoch from clock_timestamp()))::bigint AS t0');
+    const T = n => Number(t0) - 100 + n;
+    const buy = (f, n, at, signed = at) => db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares, created_at, signed_at)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 1, $6, to_timestamp($7), to_timestamp($8))`, [crypto.randomUUID(), acct.id, f, sess.id, X, n, T(at), T(signed)]);
+    const sell = (n, at) => ({ side: 'SELL', token_id: X, size: n, price: 0.5, timestamp: T(at), transaction_hash: '0x' + crypto.randomBytes(32).toString('hex') });
+    try {
+      // Two follows each bought 40; the user sold 40 by hand: 20 is left to each, not none to either.
+      await buy(follow.id, 40, 1); await buy(other.id, 40, 2);
+      walletTrades.set(w, [sell(40, 10)]);
+      let c = await copy._claims(X, w);
+      assert.deepEqual([c.get(follow.id), c.get(other.id)], [20, 20]);
+      // The user sold all 80 they held (40 of their own, 40 copied, on this follow alone now); copying then bought 40 more:
+      // those 40 are copying's, and the earlier sale isn't taken off them.
+      await db.query('DELETE FROM polymarket_copy_orders WHERE asset_id = $1', [X]);
+      await buy(follow.id, 40, 1);
+      walletTrades.set(w, [sell(80, 10)]);
+      await buy(follow.id, 40, 20);
+      c = await copy._claims(X, w);
+      assert.equal(c.get(follow.id), 40);
+      // The same when the new buy was recorded before that sale but signed and posted after it: it's placed when signed.
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE asset_id = $1 AND created_at = to_timestamp($2)`, [X, T(20)]);
+      await buy(follow.id, 40, 5, 20);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 40, 'recorded at 5, signed at 20, after the sale at 10');
+      // Copying's sale is the user's only beyond what copying sold: its fill isn't counted twice.
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, filled_shares, created_at)
+        VALUES ($1, $2, $3, $4, 'SELL', $5, 'filled', 10, 10, to_timestamp($6))`, [crypto.randomUUID(), acct.id, follow.id, sess.id, X, T(30)]);
+      walletTrades.set(w, [sell(10, 30), sell(80, 10)]);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 30);
+      // A later hand sale of 30 takes the rest.
+      walletTrades.set(w, [sell(30, 40), sell(10, 30), sell(80, 10)]);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 0);
+    } finally {
+      walletTrades.clear();
+      await db.query('DELETE FROM polymarket_copy_orders WHERE asset_id = $1', [X]);
+      await db.query('DELETE FROM polymarket_copy_follows WHERE id = $1', [other.id]);
+    }
+  });
+
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
       [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
@@ -562,6 +732,270 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders ORDER BY created_at DESC LIMIT 1`);
     assert.equal(o.status, 'refused'); assert.match(o.error, /nothing was sold/);
     assert.equal(sent.length, n);
+  });
+
+  await t.test('a copied sale that failed on a read is tried again while the trader\'s sale is recent, and only then (OPEN_ITEMS 9)', async () => {
+    const w = WALLET.toLowerCase();
+    const answer0 = answer; const positionsFor0 = markets.positionsFor;
+    answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
+    let failing = true;
+    markets.positionsFor = async (who, o) => (failing && who.toLowerCase() === w ? Promise.reject(new Error('timeout')) : positionsFor0(who, o));
+    positions.set(w, 1000);
+    positions.set(LEADER, 0); // the trader sold all theirs: copying sells all it bought
+    const row = async tx => (await db.query(`SELECT o.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id WHERE s.tx_hash = $1 AND o.follow_id = $2`, [tx, follow.id])).rows[0];
+    try {
+      const copied = await copy.copiedShares(follow.id, ASSET, sess.wallet);
+      assert.ok(copied >= 5, `copying holds ${copied}`);
+      // Positions can't be read: nothing sold, the user told it's tried again, and when.
+      const t1 = trade('SELL', 50, 0.5);
+      leaderTrades = [t1, ...leaderTrades];
+      const n = sent.length;
+      await copy.watch(LEADER);
+      const failed = await row(t1.transaction_hash);
+      assert.equal(failed.status, 'failed'); assert.match(failed.error, /couldn't be read from Polymarket \(timeout\): nothing was sold yet\. RektBull tries again/);
+      assert.ok(failed.retry_at, 'due to be tried again');
+      assert.equal(sent.length, n);
+      // Not before it's due.
+      failing = false;
+      assert.equal(await copy.retrySales(LEADER), 0);
+      assert.equal(sent.length, n, 'not tried before its time');
+      // Due: the trade pass tries it again, with the same checks, and it's sold, as the same copy order.
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [failed.id]);
+      await copy.tick();
+      assert.equal(sent.length, n + 1, 'sold on the try again');
+      const sold = await row(t1.transaction_hash);
+      assert.equal(sold.id, failed.id, 'the same copy order');
+      assert.equal(sold.status, 'filled'); assert.equal(sold.retry_at, null);
+      assert.equal(sent.at(-1).order.side, 'SELL');
+      assert.equal(await copy.retrySales(LEADER), 0, 'filled: never tried again');
+
+      // Copying holds more again. A failed sale, then the trader trades that outcome again: not tried any more (the later
+      // trade is copied in its own order, never after a sale that came before it).
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      failing = true;
+      const t2 = trade('SELL', 50, 0.5);
+      leaderTrades = [t2, ...leaderTrades];
+      await copy.watch(LEADER);
+      failing = false;
+      const f2 = await row(t2.transaction_hash);
+      assert.equal(f2.status, 'failed');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f2.id]);
+      const { rows: [later] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'poll') RETURNING id`,
+        [LEADER, ASSET, now(), '0x' + 'ee'.repeat(32)]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'the trader has traded that outcome since');
+      assert.equal(sent.length, n + 1);
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = $1', [later.id]);
+      // Nor once the trader's sale is too old to copy.
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = traded_at - 3600 WHERE id = $1`, [f2.signal_id]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'too old');
+      assert.equal(sent.length, n + 1);
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = traded_at + 3600 WHERE id = $1`, [f2.signal_id]);
+      // Within its time and with nothing since, it's tried again; a stopped follow ends the trying.
+      await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped' WHERE id = $1`, [follow.id]);
+      assert.equal(await copy.retrySales(LEADER), 0);
+      assert.equal((await row(t2.transaction_hash)).retry_at, null, 'a stopped follow isn\'t tried again');
+      await db.query(`UPDATE polymarket_copy_follows SET status = 'active' WHERE id = $1`, [follow.id]);
+      // "Since" is by when the trades were made, not when RektBull found them (#220 review): an older trade of the
+      // trader's found after the failed sale doesn't stop it being tried again...
+      const { rows: [{ traded_at: at2 }] } = await db.query('SELECT traded_at FROM polymarket_copy_signals WHERE id = $1', [f2.signal_id]);
+      const { rows: [older] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'poll') RETURNING id`,
+        [LEADER, ASSET, Number(at2) - 10, '0x' + 'ef'.repeat(32)]);
+      assert.ok(Number(older.id) > Number(f2.signal_id), 'found after the sale');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f2.id]);
+      assert.equal(await copy.retrySales(LEADER), 1, 'an older trade found later doesn\'t count as since');
+      assert.equal(sent.length, n + 2, 'sold on the try again');
+      assert.equal((await row(t2.transaction_hash)).status, 'filled');
+      // ...and a failed sale found after a later trade of theirs (here, the one found first) isn't tried again, nor does
+      // it take a place in the trade pass's batch of traders to try again.
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      const { rows: [newer] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'fill') RETURNING id`,
+        [LEADER, ASSET, now(), '0x' + 'f0'.repeat(32)]);
+      failing = true;
+      const t3 = trade('SELL', 50, 0.5);
+      leaderTrades = [t3, ...leaderTrades];
+      await copy.watch(LEADER);
+      failing = false;
+      const f3 = await row(t3.transaction_hash);
+      assert.equal(f3.status, 'failed');
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = $2 WHERE id = $1`, [f3.signal_id, now() - 5]);
+      assert.ok(Number(f3.signal_id) > Number(newer.id), 'found after the later trade');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f3.id]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'a later trade found first counts as since');
+      await copy.tick();
+      assert.equal(sent.length, n + 2, 'never sold after the trade that came after it');
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = ANY($1)', [[older.id, newer.id]]);
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1`, [f3.id]);
+    } finally {
+      answer = answer0; markets.positionsFor = positionsFor0;
+    }
+  });
+
+  await t.test('a stop that lands while a copy is sent waits for that one order, then holds (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const post = pm.http.post;
+    let stopping = null; let doneWhilePosting = null;
+    pm.http.post = async (url, body, opts) => {
+      stopping = copy.stop(acct, follow.id); // the user stops copying while the sale is on its way
+      let done = false; stopping.then(() => { done = true; });
+      await new Promise(r => setTimeout(r, 300));
+      doneWhilePosting = done;
+      return post(url, body, opts);
+    };
+    const n = sent.length;
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { pm.http.post = post; }
+    assert.equal(sent.length, n + 1, 'the sale on its way went out');
+    assert.equal(doneWhilePosting, false, 'the stop waited for it');
+    assert.equal((await stopping).follow.status, 'stopped');
+    // A copy that comes after the stop reads the follow as it is now: nothing is signed.
+    const { rows: [row] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status)
+      VALUES ($1, $2, $3, $4, 'SELL', $5, 'sending') RETURNING *`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const out = await copy._send(row, { summary: { side: 'SELL' } }, { exit: true });
+    assert.equal(out.status, 'refused'); assert.match(out.error, /Not sent: you stopped copying this trader automatically\. Nothing was sent\./);
+    assert.equal(sent.length, n + 1);
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', stop_reason = NULL, stopped_at = NULL WHERE id = $1`, [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+  });
+
+  await t.test('a copy whose hold is lost before it\'s signed, or whose settings changed since it was priced, sends nothing (#216 review)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const last = async () => (await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' AND created_at >= $1 ORDER BY created_at DESC LIMIT 1`, [since])).rows[0];
+    const n = sent.length;
+    // The hold's own connection is ended at its first check (before the sale's hash is kept), while the sale's hash is written (after the check before that
+    // wait: a hold lost there must sign nothing), or once it's signed (before it's posted): its rows aren't held any more
+    // (a stop may have gone through), so nothing is sent, and nothing is signed once it's lost.
+    const tx0 = db.holdTx; const sign0 = sessionKey.signTypedData; const q0 = db.query;
+    for (const when of ['start', 'hash', 'signed']) {
+      let pid = null; let lost = false; let signedAfter = 0;
+      const lose = async () => { await q0.call(db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
+      db.holdTx = fn => tx0(async (c, alive) => {
+        ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid'));
+        return fn(c, async () => { if (when === 'start' && !lost) await lose(); return alive(); });
+      });
+      db.query = async function (sql, params) {
+        if (when === 'hash' && pid && !lost && /SET order_hash/.test(sql)) await lose();
+        return q0.call(this, sql, params);
+      };
+      sessionKey.signTypedData = async function (...a) {
+        if (lost) signedAfter++;
+        const out = await sign0.apply(this, a);
+        if (when === 'signed' && pid && !lost) await lose();
+        return out;
+      };
+      try {
+        leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { db.holdTx = tx0; db.query = q0; sessionKey.signTypedData = sign0; }
+      assert.ok(lost, `the hold was lost (${when})`);
+      assert.equal(sent.length, n, 'nothing sent');
+      assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
+      const lostRow = await last();
+      assert.equal(lostRow.status, 'failed'); assert.match(lostRow.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
+      if (when === 'start') {
+        assert.equal(lostRow.order_hash, null, 'no hash kept, not signed');
+        assert.ok(lostRow.retry_at, 'tried again'); assert.match(lostRow.error, /nothing was sold yet\. RektBull tries again/);
+      } else {
+        if (when === 'hash') assert.ok(lostRow.order_hash && !lostRow.signed_at, 'its hash kept, never signed');
+        else assert.ok(lostRow.order_hash && lostRow.signed_at, 'signed, never posted');
+        // Its hash kept: never tried again (finish), though nothing was sold.
+        assert.equal(lostRow.retry_at, null, 'never tried again once its hash is kept'); assert.match(lostRow.error, /Sell it on this page/);
+      }
+    }
+    // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
+    const ctx = desk.context;
+    desk.context = async (...a) => {
+      desk.context = ctx;
+      await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents + 1 WHERE id = $1', [follow.id]);
+      return ctx(...a);
+    };
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { desk.context = ctx; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const changed = await last();
+    // A sale is tried again, priced by the settings as they are then (#220).
+    assert.equal(changed.status, 'failed'); assert.match(changed.error, /The trader sold, but you changed your copy settings since it was priced: nothing was sold yet\. RektBull tries again/);
+    assert.ok(changed.retry_at, 'tried again');
+    await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1 WHERE id = $1', [follow.id]);
+    // A sale that waited too long for its hold after it was sized (a hand sale meanwhile might not be counted): not sent,
+    // tried again, and then sized and sold from a fresh read (#216 review).
+    const sizedMax = copy._sale.sizedMaxMs;
+    copy._sale.sizedMaxMs = 50;
+    db.holdTx = fn => new Promise(r => setTimeout(r, 120)).then(() => tx0(fn)); // the hold pool's queue
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { db.holdTx = tx0; copy._sale.sizedMaxMs = sizedMax; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const waited = await last();
+    assert.equal(waited.status, 'failed'); assert.match(waited.error, /it waited \d+ seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted: nothing was sold yet/);
+    assert.ok(waited.retry_at);
+    await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [waited.id]);
+    assert.equal(await copy.retrySales(LEADER), 1);
+    assert.equal(sent.length, n + 1, 'sized again and sold');
+    assert.equal((await db.query('SELECT status FROM polymarket_copy_orders WHERE id = $1', [waited.id])).rows[0].status, 'filled');
+    // The sizing's age is checked again after the waits that follow the hold (#220 review): late once the hold's probe
+    // answered, before its hash is kept, it's tried again; late once it's signed, it's never posted, and not tried again.
+    const realDate = Date.now;
+    for (const when of ['probe', 'signed']) {
+      let late = 0;
+      Date.now = () => realDate() + late;
+      const sign0 = sessionKey.signTypedData;
+      if (when === 'probe') {
+        db.holdTx = fn => tx0(async (c, alive) => fn(c, async () => { await alive(); late = copy._sale.sizedMaxMs + 1000; }));
+      } else {
+        sessionKey.signTypedData = async function (...a) { const out = await sign0.apply(this, a); late = copy._sale.sizedMaxMs + 1000; return out; };
+      }
+      try {
+        leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { Date.now = realDate; db.holdTx = tx0; sessionKey.signTypedData = sign0; }
+      assert.ok(late > 0, `it got as far as the ${when}`);
+      assert.equal(sent.length, n + 1, `${when}: nothing posted`);
+      const tooLate = await last();
+      assert.equal(tooLate.status, 'failed', `${when}: ${tooLate.error}`);
+      assert.match(tooLate.error, /it waited \d+ seconds to be sent after it was sized/);
+      if (when === 'probe') {
+        assert.equal(tooLate.order_hash, null, 'no hash kept, not signed');
+        assert.ok(tooLate.retry_at, 'tried again'); assert.match(tooLate.error, /nothing was sold yet\. RektBull tries again/);
+      } else {
+        assert.ok(tooLate.order_hash && tooLate.signed_at, 'signed, never posted');
+        assert.equal(tooLate.retry_at, null, 'not tried again'); assert.match(tooLate.error, /nothing was sold\. Sell it on this page/);
+      }
+      await db.query('UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1', [tooLate.id]);
+    }
+    // A buy-only setting saved meanwhile (here: the buy amount) doesn't change a sale: it's still sent (#216 review).
+    desk.context = async (...a) => {
+      desk.context = ctx;
+      await db.query('UPDATE polymarket_copy_follows SET order_usd = order_usd + 1 WHERE id = $1', [follow.id]);
+      return ctx(...a);
+    };
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { desk.context = ctx; }
+    assert.equal(sent.length, n + 2, 'the sale was sent');
+    const unrelated = await last();
+    assert.notEqual(unrelated.status, 'refused', String(unrelated.error));
+    assert.equal(sent[sent.length - 1].order.side, 'SELL');
+    await db.query('UPDATE polymarket_copy_follows SET order_usd = order_usd - 1 WHERE id = $1', [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
   await t.test('the overview; stopping is never blocked, and an ended key turns automatic copies off', async () => {
@@ -601,17 +1035,137 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(off.ai_entries, false);
   });
 
+  await t.test('a read whose lease another read took records and copies nothing more, and says so for what it had recorded (#206 review)', async () => {
+    const { LeaseLost } = require('../src/lib/readLease');
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = true, follow_sells = true, thin_books = false WHERE id = $1`, [follow.id]);
+    await db.query(`UPDATE polymarket_sessions SET status = 'ended'`);
+    sess = await newSession({ max_day_usd: 1000 });
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE created_at > now() - interval '1 hour'`); // room in the day's limit
+    liquidity = 20000;
+    answer = () => ({ status: 'matched', making: 30e6, taking: 60e6 });
+    // A lease that's another read's from the moment trade `x` is recorded (or at once).
+    const lapsing = x => ({ fence: async (q = db) => {
+      if (!x || (await q.query('SELECT 1 FROM polymarket_copy_signals WHERE tx_hash = $1', [x.transaction_hash])).rows.length) throw new LeaseLost('the read lease lapsed');
+    } });
+    const sinceNow = async () => Number((await db.query('SELECT since FROM polymarket_copy_leaders WHERE leader = $1', [LEADER])).rows[0].since);
+    const signalOf = async tx => (await db.query('SELECT id FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0];
+    const ordersOf = async id => (await db.query('SELECT * FROM polymarket_copy_orders WHERE signal_id = $1', [id])).rows;
+
+    // Lost before it recorded anything: nothing recorded, sent or moved on; the read that has the lease copies it.
+    const a = trade('BUY', 100, 0.5);
+    leaderTrades = [a, ...leaderTrades];
+    const since = await sinceNow();
+    const n = sent.length;
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(null) }), LeaseLost);
+    assert.equal(await signalOf(a.transaction_hash), undefined, 'not recorded');
+    assert.equal(sent.length, n);
+    assert.equal(await sinceNow(), since, 'where reading starts is unmoved');
+    assert.equal(await copy.watch(LEADER), 1);
+    assert.equal(sent.length, n + 1, 'copied by the next read');
+
+    // Lost after it recorded two trades, before it copied them: neither sent, now or later (a later read's trades may be
+    // copied already), and each told as skipped.
+    const b = trade('BUY', 100, 0.5, 1); const c = trade('BUY', 100, 0.5);
+    leaderTrades = [c, b, ...leaderTrades];
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(c) }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing sent');
+    for (const x of [b, c]) {
+      const sig = await signalOf(x.transaction_hash);
+      assert.ok(sig, 'recorded while the lease was its own');
+      const rows = await ordersOf(sig.id);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, 'skipped');
+      assert.match(rows[0].error, /^Not copied: RektBull's read of this trader stalled before copying it and a later read had taken over, so it wasn't copied out of order\. Nothing was sent\.$/);
+    }
+    assert.equal(await copy.watch(LEADER), 0, 'not new to the next read');
+    assert.equal(sent.length, n + 1, 'and never copied late');
+
+    // Lost after its order was recorded, just before it's signed: nothing sent, and the order skipped, saying why.
+    const e = trade('BUY', 100, 0.5);
+    leaderTrades = [e, ...leaderTrades];
+    const onOrder = { fence: async (q = db) => {
+      const { rows } = await q.query('SELECT 1 FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id WHERE s.tx_hash = $1', [e.transaction_hash]);
+      if (rows.length) throw new LeaseLost('the read lease lapsed');
+    } };
+    await assert.rejects(copy.watch(LEADER, { lease: onOrder }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing signed or sent');
+    const held = await ordersOf((await signalOf(e.transaction_hash)).id);
+    assert.equal(held.length, 1); assert.equal(held[0].status, 'skipped'); assert.match(held[0].error, /stalled before copying it/);
+    assert.equal(held[0].order_hash, null);
+
+    // Signed, then a pause (a process frozen past most of the lease) before it's posted: the lease is checked as it's
+    // posted (lease.held), so it isn't sent, though its lease was renewed just before signing (#206 review).
+    const { LEASE_S, POST_MARGIN_S } = require('../src/lib/readLease');
+    const g = trade('BUY', 100, 0.5);
+    leaderTrades = [g, ...leaderTrades];
+    const realNow = performance.now.bind(performance);
+    const realSign = sessionKey.signTypedData;
+    let paused = 0;
+    performance.now = () => realNow() + paused;
+    sessionKey.signTypedData = async function (...args) { paused = (LEASE_S - POST_MARGIN_S) * 1000; return realSign.apply(this, args); };
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends, its lease too old to send on');
+    } finally { performance.now = realNow; sessionKey.signTypedData = realSign; }
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const frozen = await ordersOf((await signalOf(g.transaction_hash)).id);
+    assert.equal(frozen.length, 1); assert.equal(frozen[0].status, 'skipped'); assert.match(frozen[0].error, /stalled before copying it/);
+    assert.ok(frozen[0].order_hash, 'its hash kept as it was signed');
+    assert.equal(await copy.watch(LEADER), 0, 'not copied late by the next read');
+    assert.equal(sent.length, n + 1);
+    // The same with the machine suspended while it signed: its monotonic clock stops, the wall clock doesn't.
+    const h = trade('BUY', 100, 0.5);
+    leaderTrades = [h, ...leaderTrades];
+    const realDate = Date.now;
+    let slept = 0;
+    Date.now = () => realDate() + slept;
+    sessionKey.signTypedData = async function (...args) { slept = (LEASE_S - POST_MARGIN_S) * 1000; return realSign.apply(this, args); };
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends: by the wall clock its lease is too old to send on');
+    } finally { Date.now = realDate; sessionKey.signTypedData = realSign; }
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const slept_ = await ordersOf((await signalOf(h.transaction_hash)).id);
+    assert.equal(slept_.length, 1); assert.equal(slept_[0].status, 'skipped');
+    // The same with the hold's own probe slow to answer once it's signed: the lease is checked after that probe, last
+    // before the post, so the wait counts and it isn't sent (#216 review).
+    const k = trade('BUY', 100, 0.5);
+    leaderTrades = [k, ...leaderTrades];
+    const realHoldTx = db.holdTx;
+    let signed = false;
+    paused = 0;
+    performance.now = () => realNow() + paused;
+    sessionKey.signTypedData = async function (...args) { signed = true; return realSign.apply(this, args); };
+    db.holdTx = fn => realHoldTx(async (c, alive) => fn(c, async () => { await alive(); if (signed) paused = (LEASE_S - POST_MARGIN_S) * 1000; }));
+    try {
+      assert.equal(await copy.watchOne(LEADER), 0, 'the read ends: its lease too old to send on once the probe answered');
+    } finally { performance.now = realNow; sessionKey.signTypedData = realSign; db.holdTx = realHoldTx; }
+    assert.ok(signed, 'it got as far as signing');
+    assert.equal(sent.length, n + 1, 'signed, never posted');
+    const probed = await ordersOf((await signalOf(k.transaction_hash)).id);
+    assert.equal(probed.length, 1); assert.equal(probed[0].status, 'skipped'); assert.match(probed[0].error, /stalled before copying it/);
+
+    // Lost as it was about to record a sale's order: nothing sold.
+    positions.set(WALLET.toLowerCase(), 60);
+    const d = trade('SELL', 100, 0.5);
+    leaderTrades = [d, ...leaderTrades];
+    await assert.rejects(copy.watch(LEADER, { lease: lapsing(d) }), LeaseLost);
+    assert.equal(sent.length, n + 1, 'nothing sold');
+    const sale = await ordersOf((await signalOf(d.transaction_hash)).id);
+    assert.equal(sale.length, 1); assert.equal(sale[0].status, 'skipped'); assert.match(sale[0].error, /^The trader sold, but RektBull's read of them stalled/);
+    positions.delete(WALLET.toLowerCase());
+    await db.query(`UPDATE polymarket_copy_follows SET automatic = false WHERE id = $1`, [follow.id]);
+  });
+
   await t.test('the live feed: a read until the Data API has the trade, one read of a trader at a time, the backstop pace, the delays', async () => {
     const stream = require('../src/polymarket/copyStream');
-    const realCovered = stream.coveredSince;
-    t.after(() => { stream.coveredSince = realCovered; });
+    const realCovering = stream.covering;
+    t.after(() => { stream.covering = realCovering; });
     await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = false WHERE id = $1`, [follow.id]);
 
     // The feed saw the fill before the Data API has it: read again each second until it's there.
     const late = trade('BUY', 20, 0.5);
     let reads = 0;
     const realTrades = pm.trades;
-    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; };
+    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; }; // only the trader's are read here
     try {
       const t0 = Date.now();
       assert.equal(await copy.readNow(LEADER, [late.transaction_hash.toUpperCase()]), 1);
@@ -627,25 +1181,39 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       assert.ok(reads >= 2 && reads <= 3 && Date.now() - t1 < 4000);
 
       // A read of the trader under way: the feed's waits for it and reads after; the poll's skips it.
-      const other = await db.getPool().connect();
+      // The other read's lease on the trader's row (lib/readLease.js), not a connection kept for the read (#203 review).
+      await db.query(`UPDATE polymarket_copy_leaders SET reading_until = now() + interval '1 minute', reading_by = gen_random_uuid() WHERE leader = $1`, [LEADER]);
       try {
-        await other.query('SELECT pg_advisory_lock(727044, hashtext($1))', [LEADER]);
         assert.equal(await copy.watchOne(LEADER), null);
         reads = 0;
         assert.equal(await copy.readNow(LEADER, ['0x' + 'cd'.repeat(32)], { forMs: 600 }), 0);
-        assert.equal(reads, 0, 'nothing read while another read of them held the lock');
-      } finally { await other.query('SELECT pg_advisory_unlock(727044, hashtext($1))', [LEADER]); other.release(); }
+        assert.equal(reads, 0, 'nothing read while another read of them held the lease');
+        // A lease its holder never gave back (the process stopped) lapses.
+        await db.query(`UPDATE polymarket_copy_leaders SET reading_until = now() - interval '1 second' WHERE leader = $1`, [LEADER]);
+        assert.notEqual(await copy.watchOne(LEADER), null, 'the lapsed lease is taken');
+        assert.equal((await db.query('SELECT reading_until FROM polymarket_copy_leaders WHERE leader = $1', [LEADER])).rows[0].reading_until, null, 'and given back');
+        // The read holds no connection of its own: it runs with a single one free in the pool.
+        const pool = db.getPool();
+        const held = [];
+        try {
+          while (held.length < pool.options.max - 1) held.push(await pool.connect());
+          const done = await Promise.race([copy.watchOne(LEADER).then(() => true), new Promise(r => setTimeout(() => r(false), 5000))]);
+          assert.equal(done, true, 'read with one connection free');
+        } finally { held.forEach(c => c.release()); }
+      } finally { await db.query('UPDATE polymarket_copy_leaders SET reading_until = NULL, reading_by = NULL WHERE leader = $1', [LEADER]); }
     } finally { pm.trades = realTrades; }
 
     // The poll's pace: every POLYMARKET_COPY_POLL_MS (15 s), or every POLYMARKET_COPY_BACKSTOP_MS (30 s) for a trader read
     // since the feed went live.
     const env = require('../src/config/env');
+    const coverage = require('../src/lib/feedCoverage');
     const checked = async ago => { await db.query(`UPDATE polymarket_copy_leaders SET checked_at = now() - make_interval(secs => $2) WHERE leader = $1`, [LEADER, ago]); };
     const readAt = async () => (await db.query('SELECT checked_at FROM polymarket_copy_leaders WHERE leader = $1', [LEADER])).rows[0].checked_at.getTime();
     const ticks = async (ago, covered) => {
       await checked(ago);
       const before = await readAt();
-      stream.coveredSince = async () => covered;
+      // Each trader covered from the pass that subscribed them; `covered` alone: the feed's live and took them in then.
+      stream.covering = async () => (covered === null ? null : coverage.view(covered.since ?? covered, [[LEADER, covered.taken ?? covered]]));
       await copy.tick();
       return (await readAt()) !== before;
     };
@@ -653,11 +1221,103 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(await ticks(20, Date.now() - 60_000), false, 'the feed live since before their last read: not yet');
     assert.equal(await ticks(env.polymarketCopyBackstopMs / 1000 + 2, Date.now() - 600_000), true, 'the backstop: read every 30 seconds');
     assert.equal(await ticks(20, Date.now() - 5_000), true, 'the feed live only since after their last read: the poll\'s pace');
+    stream.covering = async () => coverage.view(Date.now() - 600_000, []);
+    await checked(20);
+    const before = await readAt();
+    await copy.tick();
+    assert.notEqual(await readAt(), before, 'live, but the trader not subscribed yet (followed since the last pass): the poll\'s pace');
+    assert.equal(await ticks(20, { since: Date.now() - 600_000, taken: Date.now() - 5_000 }), true, 'subscribed only after their last read: the poll\'s pace');
 
     const d = await copy.delays();
     assert.deepEqual(d.seen.map(x => x.via).sort(), ['poll', 'stream']);
     assert.ok(d.seen.every(x => x.signals > 0 && x.p50_s >= 0));
     assert.equal(typeof d.placed.orders, 'number');
     assert.match(d.source, /polymarket_copy_signals/);
+  });
+
+  await t.test('copied from the fill: recorded and copied at once, its market named by its token, then checked by the Data API', async () => {
+    await db.query(`UPDATE polymarket_copy_follows SET status = 'active', automatic = true WHERE id = $1`, [follow.id]);
+    const realTrades = pm.trades; const realByToken = pm.marketByToken;
+    const named = [];
+    pm.marketByToken = async id => { named.push(id); return id === ASSET ? { slug: 'alpha', question: 'Will alpha happen?', conditionId: '0xcond', outcomes: '["Yes","No"]', clobTokenIds: JSON.stringify([ASSET, '2']), events: [{ slug: 'alpha-event' }] } : null; };
+    let reads = 0; let shown = [];
+    pm.trades = async () => { reads++; return { trades: [...(reads >= 2 ? shown : []), ...leaderTrades], complete: true }; };
+    t.after(() => { pm.trades = realTrades; pm.marketByToken = realByToken; });
+    const tx = `0x${'f1'.repeat(32)}`;
+    // Two of the trader's fills in one transaction (their order crossed two resting ones), the same log pushed twice.
+    const fills = [
+      { key: `${tx}:1`, tx, side: 0, token: ASSET, making: '60000000', taking: '120000000', at: now() },
+      { key: `${tx}:2`, tx, side: 0, token: ASSET, making: '40000000', taking: '80000000', at: now() },
+      { key: `${tx}:2`, tx, side: 0, token: ASSET, making: '40000000', taking: '80000000', at: now() },
+    ];
+    shown = [{ ...trade('BUY', 200, 0.5, 4), transaction_hash: tx }];
+    const ordersBefore = (await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n;
+    const t0 = Date.now();
+    assert.equal(await copy.readNow(LEADER, [tx], { fills }), 1);
+    const { rows: [sig] } = await db.query('SELECT * FROM polymarket_copy_signals WHERE tx_hash = $1', [tx]);
+    assert.equal(sig.via, 'fill');
+    assert.equal(Number(sig.shares), 200); assert.equal(Number(sig.usd), 100); assert.equal(Number(sig.price), 0.5);
+    assert.equal(sig.slug, 'alpha'); assert.equal(sig.event_slug, 'alpha-event'); assert.equal(sig.outcome, 'Yes'); assert.equal(sig.title, 'Will alpha happen?'); assert.equal(sig.condition_id, '0xcond');
+    assert.deepEqual(named, [ASSET]);
+    // Copied from the fill (an alert, and the automatic copy's row), before the Data API had shown it.
+    const { rows: alerts } = await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'polymarket_copy' AND dedupe_key = $1`, [`pmcopy:${sig.id}`]);
+    assert.equal(alerts.length, 1);
+    const { rows: copied } = await db.query('SELECT * FROM polymarket_copy_orders WHERE signal_id = $1', [sig.id]);
+    assert.equal(copied.length, 1, 'the automatic copy was handled from the fill');
+    assert.ok((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_orders')).rows[0].n === ordersBefore + 1);
+    // Then the Data API: read until it showed the trade (the fill's check), which kept its block time; not counted again.
+    assert.equal(reads, 2);
+    assert.ok(Date.now() - t0 >= 1900, 'its first read a second after the fill, then each second');
+    assert.ok(sig.confirmed_at, 'confirmed by the Data API');
+    assert.ok(Number(sig.traded_at) <= now() - 3, 'the Data API\'s block time, earlier than when the log arrived');
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0].n, 1);
+
+    // The Data API shows the same transaction as another outcome as well: recorded, not alerted or copied again.
+    const alertsBefore = (await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'polymarket_copy'`)).rows[0].n;
+    leaderTrades = [{ ...trade('BUY', 50, 0.3), transaction_hash: tx, token_id: '2', outcome: 'No', condition_id: '0xcond' }, ...leaderTrades];
+    assert.equal(await copy.watch(LEADER), 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0].n, 2);
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'polymarket_copy'`)).rows[0].n, alertsBefore);
+    // Another market in the same transaction is another trade: copied as usual (#203 review).
+    leaderTrades = [{ ...trade('BUY', 200, 0.5), transaction_hash: tx, token_id: '3', outcome: 'Yes', condition_id: '0xother', slug: 'beta' }, ...leaderTrades];
+    assert.equal(await copy.watch(LEADER), 1);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM polymarket_copy_signals WHERE tx_hash = $1', [tx])).rows[0].n, 3);
+    assert.equal((await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'polymarket_copy'`)).rows[0].n, alertsBefore + 1);
+    leaderTrades = leaderTrades.slice(2);
+
+    // A fill whose market Gamma can't name: left to the Data API, recorded once it shows it.
+    const tx2 = `0x${'f2'.repeat(32)}`;
+    reads = 0; shown = [{ ...trade('BUY', 10, 0.4), transaction_hash: tx2 }];
+    await copy.readNow(LEADER, [tx2], { fills: [{ key: `${tx2}:1`, tx: tx2, side: 0, token: '2', making: '4000000', taking: '10000000', at: now() }] });
+    assert.equal((await db.query('SELECT via FROM polymarket_copy_signals WHERE tx_hash = $1', [tx2])).rows[0].via, 'stream');
+
+    // Switched off (POLYMARKET_COPY_FROM_FILLS=false): only what the Data API shows.
+    const env = require('../src/config/env');
+    env.polymarketCopyFromFills = false;
+    try {
+      const tx3 = `0x${'f3'.repeat(32)}`;
+      reads = 0; shown = [{ ...trade('SELL', 5, 0.6), transaction_hash: tx3 }];
+      named.length = 0;
+      await copy.readNow(LEADER, [tx3], { fills: [{ key: `${tx3}:1`, tx: tx3, side: 1, token: ASSET, making: '5000000', taking: '3000000', at: now() }] });
+      assert.equal((await db.query('SELECT via FROM polymarket_copy_signals WHERE tx_hash = $1', [tx3])).rows[0].via, 'stream');
+      assert.deepEqual(named, [], 'Gamma not asked');
+    } finally { env.polymarketCopyFromFills = true; }
+
+    // The delays count a fill once it's confirmed; one the Data API never showed, 10 minutes on, is named.
+    await db.query(
+      `INSERT INTO polymarket_copy_signals (leader, side, token_id, price, shares, usd, traded_at, tx_hash, via, created_at)
+       VALUES ($1, 'BUY', $2, 0.5, 10, 5, $3, $4, 'fill', now() - interval '11 minutes')`, [LEADER, ASSET, now() - 660, `0x${'f4'.repeat(32)}`]);
+    const d = await copy.delays();
+    assert.ok(d.seen.find(x => x.via === 'fill')?.signals === 1, 'the confirmed fill only');
+    assert.equal(d.unconfirmed, 1);
+    assert.equal(d.unconfirmed_sent, 0, 'no copy order was sent for it');
+    // A copy order with its hash kept, but whose signing failed, wasn't sent; one signed may have been (#206 review).
+    const { rows: [sg4] } = await db.query('SELECT id FROM polymarket_copy_signals WHERE tx_hash = $1', [`0x${'f4'.repeat(32)}`]);
+    const { rows: [co4] } = await db.query(
+      `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, signal_id, side, asset_id, status, order_hash, unknown_at)
+       SELECT gen_random_uuid(), account_id, id, $1, 'BUY', $2, 'unknown', $3, now() FROM polymarket_copy_follows WHERE id = $4 RETURNING id`, [sg4.id, ASSET, `0x${'a4'.repeat(32)}`, follow.id]);
+    assert.equal((await copy.delays()).unconfirmed_sent, 0, 'a hash, but never signed: not sent');
+    await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [co4.id]);
+    assert.equal((await copy.delays()).unconfirmed_sent, 1, 'signed: maybe sent');
   });
 });

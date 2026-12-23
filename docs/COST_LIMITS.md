@@ -23,8 +23,14 @@ a settings change, not a rebuild, unless noted.
   requests a second (BNB Chain and Base RPC and WebSockets). Sized on
   25 November 2026 (docs/MEME_ROUTER.md). Every pushed WebSocket log counts as
   a request.
-- **Chainstack Yellowstone gRPC (Solana):** one subscription, at most 20
-  filters (`providers/yellowstone.js`, `MAX_FILTERS`).
+- **Chainstack Yellowstone gRPC (Solana):** $49 a month for two streams (since
+  10 June 2026; $149 for 7, $449 for 25): the shared one (pump.fun's events, the
+  rankings, the sniper, Meme Watch's insiders, the followed wallets as backup)
+  and the followed wallets' own, at "processed". At most 20 filters each
+  (`providers/yellowstone.js`, `MAX_FILTERS`). A followed wallet's sale seen
+  at "processed" costs a few `getSignatureStatuses` calls on the Solana RPC
+  (one each half second until it's confirmed, about one to three), and while any
+  wait past that, one call every 3 seconds for all of them.
 
 ## BNB Chain and Base (the WebSocket stream, `trade/memeStream.js`, admin panel: Controls, "Order triggers over WebSocket")
 
@@ -47,6 +53,15 @@ a settings change, not a rebuild, unless noted.
 
 Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how-a-trade-is-seen).
 
+## Coin checks ahead of time (`checks/ahead.js`, docs/SNIPER.md "Checked ahead of time")
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| `COIN_CHECKS_AHEAD_PER_HOUR`: coins checked ahead an hour, in each of the trade service and the checks service | 120 | Past it, coins are checked only when a copy needs them: that copy waits 0.5–2 seconds for its checks | Raise the setting. Each run reads DexScreener's market (when its 2-minute copy has expired) and, on Solana, the mint. A new coin also gets a token scan (kept 6 hours) and, while it's young, a bundle check (kept 30 minutes, the heaviest on Solana RPC) |
+| `COIN_CHECKS_AHEAD_WINDOW_MIN`: how long after a followed wallet's buy its coin is kept checked | 30 minutes | A coin a second wallet buys later than that is checked when it's copied | Raise the setting |
+| `COIN_CHECKS_AHEAD_REFRESH_S`: how often such a coin is checked again | 100 seconds | Raised over 120, the market's 2-minute copy can expire before a copy needs it | Lower the setting (at least 30) |
+| Chains checked | Only those with an open automatic copy budget | None: nothing is checked where nothing can be copied | |
+
 ## Not built yet, to keep scope and cost down
 
 - **Wallet rankings on Base.** Virtuals' curve trades are emitted by a
@@ -66,8 +81,9 @@ Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how
 
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
-| Filters on the one subscription | 20 (Chainstack's limit): pump.fun's program, PumpSwap's pools, the Wallet Tracker's wallets, Meme Watch's insiders | Beyond them, insider wallets fall back to the 6-hour check; followed wallets beyond the stream's room aren't followed (the health view counts both) | A second subscription, on the provider's terms |
+| Filters on the shared subscription | 20 (Chainstack's limit): pump.fun's program, PumpSwap's pools, the Wallet Tracker's wallets, Meme Watch's insiders | Beyond them, insider wallets fall back to the 6-hour check; followed wallets beyond the stream's room aren't followed (the health view counts both) | A second subscription, on the provider's terms |
 | Meme Watch insider wallets | 200 a filter, at most 19 filters: 3,800 wallets | As above | As above |
+| Followed wallets' own subscription | 20 filters of 200: 4,000 wallets, at "processed" | Beyond them, a wallet is seen only on the shared one, about half a second later (if it has room) | A third stream ($149 tier) |
 | `max_amm_pools`: PumpSwap pools followed for the wallet rankings | 200, the most recently graduated first | A position on a coin over the cap is dropped (the Health tab counts them) | `RULES.max_amm_pools` in `services/walletRankings.js` (a code change) |
 
 ## Hyperliquid copy trading (`hyperliquid/copy.js`)
@@ -98,7 +114,9 @@ read from GMX's Reader onchain, through `providers/rpc` on Arbitrum.
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
 | Traders read in all | 100 (`GMX_COPY_MAX_LEADERS`): one Multicall3 `eth_call` per 25, so 4 calls every 15 seconds, about 23,000 a day | A new trader can't be followed once 100 are read; traders others already follow still can | Raise it: each 25 more is one more call a read |
-| How often a trader is read | Every 15 seconds (`GMX_COPY_POLL_MS`) | An open or close is shown and alerted 15 to 30 seconds after it | Lower it: the calls grow with it |
+| How often a trader is read | The moment GMX logs one of their positions changing, over `RPC_WS_ARBITRUM` (the live feed, docs/GMX.md); every 15 seconds (`GMX_COPY_POLL_MS`) without it, every 60 (`GMX_COPY_BACKSTOP_MS`) with it | Without the feed, an open or close is shown and alerted 0 to 15 seconds after it (plus up to 5 for the worker's pass) | Set `RPC_WS_ARBITRUM` |
+| The live feed's pushed logs a day | 50,000 (`GMX_COPY_STREAM_DAILY_LOGS`): at most about 1.5 million of Chainstack's 20 million requests a month (200 followed traders at 20 orders a day push about 12,000 a day: two events each, open and close) | Past it, the feed closes until the next UTC day and every trader is read on the poll | Raise it, within the plan |
+| The live feed's reads | At most 120 a minute (`GMX_COPY_STREAM_READS_PER_MINUTE`), each one call per 25 traders | Past it, a read waits for the minute's allowance | Raise it |
 | Traders per account | 10 (`MAX_FOLLOWS` in `gmx/copy.js`, a code change) | | |
 | Open positions read for the board | 20 pages of 1,000 (`RULES.max_pages` in `gmx/rankings.js`) | Over that, the board says it couldn't be read (about 2,000 were open on 7 December 2026) | A code change |
 
@@ -114,8 +132,9 @@ usage, and only followed traders' fills are pushed.
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
 | Traders read in all | 200 (`POLYMARKET_COPY_MAX_LEADERS`) | A new trader can't be followed once 200 are read; traders others already copy still can | Raise it |
-| How often a trader is read on the poll | Every 15 seconds (`POLYMARKET_COPY_POLL_MS`) while the feed is down or hasn't covered them; every 30 seconds (`POLYMARKET_COPY_BACKSTOP_MS`) while it has | With the feed live, a copy goes out once the Data API has the trade, usually 1 to 3 seconds after its block; one the feed missed, at the next backstop read (up to 30 seconds); with it down, 15 to 30 seconds after | Lower them |
-| The feed's reads | 120 a minute in all (`POLYMARKET_COPY_STREAM_READS_PER_MINUTE`), 4 at once; one trader at most every 2 seconds (`POLYMARKET_COPY_STREAM_GAP_MS`); each read is asked again each second, for up to 20 seconds, until the Data API has the trade | Past it, a read waits its turn: a copy a few seconds later | Raise it |
+| How often a trader is read on the poll | Every 15 seconds (`POLYMARKET_COPY_POLL_MS`) while the feed is down or hasn't covered them; every 30 seconds (`POLYMARKET_COPY_BACKSTOP_MS`) while it has | With the feed live, a copy goes out from the trade's fill, usually a second or two after its block (one a fill couldn't name: once the Data API has it, 1 to 3 seconds after); one the feed missed, at the next backstop read (up to 30 seconds); with it down, 15 to 30 seconds after | Lower them |
+| The feed's reads | 120 a minute in all (`POLYMARKET_COPY_STREAM_READS_PER_MINUTE`), 4 at once; one trader at most every 2 seconds (`POLYMARKET_COPY_STREAM_GAP_MS`) unless the read copies from its fills; each read is asked again each second, for up to 20 seconds, until the Data API has the trade (for a fill: its check) | Past it, a read waits its turn: a copy a few seconds later | Raise it |
+| Naming a fill's market | One Gamma read per new outcome token (`markets?clob_token_ids=`), cached an hour; free, no key | Gamma down: the trade is copied once the Data API has it instead | None needed |
 | Pushed logs a day | 100,000 (`POLYMARKET_COPY_STREAM_DAILY_LOGS`): at most about 3 million of Chainstack's 20 million requests a month | Past it (a followed bot filling all day), the feed closes until the next UTC day and every trader is read on the poll | Raise it, within the plan |
 
 ## Other costs held down
@@ -123,8 +142,12 @@ usage, and only followed traders' fills are pushed.
 - **Wallet rankings' open positions** are kept in the streaming process's
   memory: at most 400,000 a chain, the least recent dropped first. A restart
   starts them afresh. (`MAX_POSITIONS`)
-- **Jito tips** on Solana order fills: at most 0.0002 SOL a fill
-  (`SOLANA_JITO_TIP_MAX_LAMPORTS`), paid by RektBull. docs/PRIVATE_SEND.md
+- **Jito and Helius Sender tips** on Solana fills and budget trades: Jito's at
+  most 0.0002 SOL a transaction (`SOLANA_JITO_TIP_MAX_LAMPORTS`), Sender's
+  5,000 lamports (`SOLANA_SENDER_TIP_LAMPORTS`, only while `HELIUS_SENDER_URL` is
+  set), paid by RektBull only on transactions that land: about 0.00001 SOL a
+  trade together, roughly 0.3 SOL a month at 1,000 trades a day.
+  docs/PRIVATE_SEND.md
 - **Private submission relays** on BNB Chain: free ones only (48 Club,
   BlockRazor full privacy). docs/PRIVATE_SEND.md
 - **The trade pass** polls every 15 seconds (`TRADE_TICK_MS`), with

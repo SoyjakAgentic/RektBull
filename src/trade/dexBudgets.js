@@ -578,6 +578,18 @@ async function copySellSignal(chain, wallet, token) {
   return rowCount;
 }
 
+const NOT_COPYING = 'Its owner stopped copying this wallet automatically, or the budget ended, before the buy.';
+/**
+ * Whether the budget's owner still copies `wallet` automatically and the budget is still open, read just before its
+ * buy: the followers are read while the coin's checks run, and the user may switch copying off meanwhile (#205 review).
+ */
+async function stillCopying(budgetId, wallet) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM dex_budgets b JOIN followed_wallets f ON f.account_id = b.account_id AND f.address = $2 AND f.auto_copy
+      WHERE b.id = $1 AND b.state = 'open' AND b.valid_until > now()`, [budgetId, wallet]);
+  return rows.length > 0;
+}
+
 /** One copy signal: the coin checked, the pool found per quote asset, then bought for every follower's budget. */
 async function fireCopy(id) {
   const cfg = config();
@@ -597,11 +609,27 @@ async function fireCopy(id) {
   const contract = cfg.contracts[chain];
   const check = await contractCheck(chain, contract);
   if (!check.ok) return skip(check.why);
-  const cc = await require('../checks/service').coinChecks(chain, sg.token).catch(err => ({ passed: false, checks: [], reason: `The checks couldn't run: ${err.message}` }));
-  if (!cc.passed) return skip(cc.reason, cc.checks);
-  let { rows: budgets } = await db.query(
+  // The checks service signs every buy: it starts its own checks of the coin now, while these run (checks/ahead.js).
+  require('../checks/ahead').hint([{ chain, coin: sg.token }], { signal: true });
+  const ccP = require('../checks/service').coinChecks(chain, sg.token).catch(err => ({ passed: false, checks: [], reason: `The checks couldn't run: ${err.message}` }));
+  // Read while the checks run (nothing is bought before they pass): the followers' budgets, the coin's symbol, and its
+  // pools for each quote asset those budgets spend (reading the routes, and finding a v4 pool with an unusual tick
+  // spacing, take time; the contract checks each pool's depth and the price impact itself when it buys).
+  const budgetsP = db.query(
     `SELECT b.* FROM followed_wallets f JOIN dex_budgets b ON b.account_id = f.account_id AND b.state = 'open' AND b.valid_until > now()
-      WHERE f.address = $1 AND f.auto_copy AND b.chain = $2 AND b.contract = $3 ORDER BY b.confirmed_at LIMIT $4`, [sg.wallet, chain, contract, BUYS_PER_SIGNAL]);
+      WHERE f.address = $1 AND f.auto_copy AND b.chain = $2 AND b.contract = $3 ORDER BY b.confirmed_at LIMIT $4`, [sg.wallet, chain, contract, BUYS_PER_SIGNAL]).then(r => r.rows);
+  const foundP = budgetsP.then(async bs => {
+    const found = {};
+    for (const q of new Set(bs.map(b => b.quote))) {
+      found[q] = await poolsFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
+    }
+    return found;
+  });
+  foundP.catch(() => {}); // awaited below when the checks pass
+  const symbolP = require('../checks/ahead').symbolOf(chain, sg.token, () => read(chain, sg.token, ERC20, 'symbol'));
+  const cc = await ccP;
+  if (!cc.passed) return skip(cc.reason, cc.checks);
+  let budgets = await budgetsP;
   if (!budgets.length) return skip('No copy budget in DEX pools follows this wallet.', cc.checks);
   // A launchpad coin a user's copy budget in the Meme Budgets contract buys (memeBudgets.js) isn't bought twice.
   const memeCfg = ['bsc', 'base'].includes(chain) ? require('./memeBudgets').config() : { off: true };
@@ -614,15 +642,11 @@ async function fireCopy(id) {
       if (!budgets.length) return skip('Every follower copying it buys it with their launchpad copy budget instead.', cc.checks);
     }
   }
-  const symbol = await read(chain, sg.token, ERC20, 'symbol').catch(() => null);
+  const symbol = await symbolP;
   const exec = await executor(chain);
   if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
-  // The pool for each quote asset, found before the sender's lock (every budget's buys and exits wait on it): reading
-  // the routes, and finding a v4 pool with an unusual tick spacing, take time nothing else should wait for.
-  const found = {};
-  for (const q of new Set(budgets.map(b => b.quote))) {
-    found[q] = await poolsFor(chain, contract, sg.token, q, sg.pools).catch(err => ({ none: `its pools couldn't be read (${err.message})` }));
-  }
+  // The pool for each quote asset, found before the sender's lock (every budget's buys and exits wait on it).
+  const found = await foundP;
   // Each budget's own: the pools at least its depth (ZX-3: a thinner pool doesn't keep it from 0x).
   const routes = Object.fromEntries(budgets.map(b => [b.id, pick(chain, b.quote, found[b.quote], b.min_liquidity)]));
   if (await pastDeadline(sg.not_after)) return skip(PAST_DEADLINE, cc.checks);
@@ -632,6 +656,7 @@ async function fireCopy(id) {
     for (const b of budgets) {
       // Again before each budget's buy: the wallet may have sold while the sender's lock was awaited or earlier buys sent.
       if (await soldSince(chain, sg.wallet, sg.token, sg.tx_hash)) { out.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
+      if (!(await stillCopying(b.id, sg.wallet))) { out.push({ budget: b.id, skipped: NOT_COPYING }); continue; }
       const rt = routes[b.id];
       if (rt.none) { out.push({ budget: b.id, skipped: `No pool to buy in: ${rt.none}.` }); continue; }
       out.push(await buyInto(b, { token: sg.token, symbol, route: rt.route, usdPerCoin: sg.usd_per_coin ? Number(sg.usd_per_coin) : null, copyWallet: sg.wallet, copiedTx: sg.tx_hash, notAfter: sg.not_after }, contract, exec).catch(err => {
@@ -757,13 +782,42 @@ async function noOp(t) {
       await db.query(`UPDATE dex_budget_trades SET noop_due = true WHERE id = $1 AND state = 'sent'`, [t.id]);
       return null;
     }
-    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
+    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3, noop_at = now() WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
     raw = n.raw;
-  }
+  } else if (!t.noop_at || Date.now() - new Date(t.noop_at).getTime() > privateSend.NOOP_REPRICE_MS) raw = (await reprice(t, p)) || raw;
   await p.broadcastTransaction(raw).catch(err => {
     if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held trade\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
   });
   return true;
+}
+
+/**
+ * A no-op that hasn't been mined in NOOP_REPRICE_MS (the caller read neither it nor the trade landed): re-signed at the
+ * same nonce with a higher fee (OPEN_ITEMS 13), never above the chain's ceiling (privateSend.noOpCeiling), and recorded
+ * before it's sent, the one it replaces kept in noop_prev (either can still land, and either uses the nonce). Its raw,
+ * or null to send the current one again: it can't be raised under the ceiling (the owners are told: noOpStuck), or
+ * couldn't be signed this time. Either way tried again NOOP_REPRICE_MS on, not every pass.
+ */
+async function reprice(t, p) {
+  const later = () => db.query(`UPDATE dex_budget_trades SET noop_at = now() WHERE id = $1 AND noop_tx = $2`, [t.id, t.noop_tx]);
+  const ceiling = privateSend.noOpCeiling(t.chain);
+  let n;
+  try {
+    n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}:${(t.noop_prev || []).length + 1}`, { over: t.noop_raw, ceiling });
+  } catch (err) {
+    await later();
+    if (err.atCeiling) {
+      await privateSend.noOpStuck({ chain: t.chain, label: `dex_budget ${t.id}`, signer: privateSend.signerOf(t.raw_tx), nonce: t.nonce, ceiling, error: err.message })
+        .catch(e => logger.warn('dex budgets: the owners weren\'t told of a stuck no-op', { tx: t.noop_tx, error: e.message }));
+    } else logger.warn('dex budgets: a no-op couldn\'t be re-signed at a higher fee; sending it again as it is', { tx: t.noop_tx, error: err.message });
+    return null;
+  }
+  const { rowCount } = await db.query(
+    `UPDATE dex_budget_trades SET noop_prev = array_append(noop_prev, noop_tx), noop_tx = $3, noop_raw = $4, noop_at = now()
+      WHERE id = $1 AND state = 'sent' AND noop_tx = $2`, [t.id, t.noop_tx, n.hash, n.raw]);
+  if (!rowCount) return null;
+  logger.warn('dex budgets: a no-op wasn\'t mined; re-signed at a higher fee', { tx: t.tx_hash, was: t.noop_tx, now: n.hash });
+  return n.raw;
 }
 
 async function confirmTrades() {
@@ -787,8 +841,13 @@ async function confirmTrades() {
     if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
       // The no-op sent at its nonce in its place has landed: it can't.
+      // Any of its no-ops: one re-signed at a higher fee replaces the last, but the last may still be the one mined.
       if (t.noop_tx) {
-        const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(() => undefined);
+        let nr = null;
+        for (const h of [t.noop_tx, ...(t.noop_prev || [])]) {
+          nr = await provider(t.chain).getTransactionReceipt(h).catch(() => undefined);
+          if (nr !== null) break;
+        }
         if (nr === undefined) { down.add(t.chain); continue; }
         if (nr) {
           await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');

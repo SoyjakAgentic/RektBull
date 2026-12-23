@@ -41,7 +41,10 @@ RektBull's own node, instead of the tracker asking every few seconds:
   Transfers to them), every followed wallet with alerts on, kept equal to the
   list every 15 seconds. One worker instance streams (a database lock).
 - **A pushed Transfer names a transaction.** Its receipt (one request) gives
-  every Transfer in it, so a swap is never read from half its logs. The same
+  every Transfer in it, so a swap is never read from half its logs. A
+  transaction's pushed logs (a block's come at once) are gathered for 250 ms on
+  Base, Arbitrum and BNB Chain, whose blocks come 0.2 to 0.45 seconds apart
+  (measured 20 December 2026), and 750 ms elsewhere, then read together. The same
   rules as below tell a trade from a transfer, and the trade is recorded and
   alerted once: a trade both pushed and read by the backstop is acted on once
   (`wallet_trades`' unique key). A log the chain undid (a reorg) is ignored; the
@@ -270,9 +273,49 @@ at once.
 ## Solana (built 23 November 2026, with the Yellowstone stream)
 
 `src/services/solanaTracker.js`.
-- **Only with the stream.** Followed Solana wallets ride the one Yellowstone
-  subscription ([LAUNCHES.md](LAUNCHES.md)) as filters of 200, ahead of Meme
-  Watch's insider wallets, which get the room left. There's no affordable way
+- **Two streams.** Followed Solana wallets have a Yellowstone subscription of
+  their own (`wallets`, filters of 200, up to 20), at "processed" commitment: a
+  trade is seen as soon as the provider's node has executed it, about half a
+  second before "confirmed". They also ride the shared subscription
+  ([LAUNCHES.md](LAUNCHES.md), at "confirmed", which pump.fun's events, the
+  rankings and the sniper need) as filters of 200, ahead of Meme Watch's
+  insider wallets, which get the room left: the backup. A trade both bring is
+  recorded, alerted and copied once (`wallet_trades`' unique key), from the
+  first. A block seen at "processed" is now and then dropped before it's
+  confirmed, and its trades never happen: an alert or a copied buy made from
+  one is the user's own trade all the same, within their copy budget's limits.
+  A **sale** seen at "processed" sells nothing until its block is confirmed:
+  the copies that sell with that wallet (one-tap copies' sell-with-wallet
+  orders, copy budgets' positions) fire once Solana's RPC
+  (`getSignatureStatuses`, every half second for up to 15 seconds) or the
+  shared stream at "confirmed" shows it, whichever is first. The sale is kept
+  in `solana_pending_sales` (not only in memory), so one confirmed after those
+  15 seconds, or after a restart, still fires its exits, once: the leading
+  worker sweeps the rest every 3 seconds (one `getSignatureStatuses` call for
+  up to 256 of them), and drops one that failed or isn't confirmed within 5
+  minutes (its block dropped: nothing sells with it, logged). Its exits are
+  the copies that were open when the sale arrived (by the database's clock,
+  read as it arrives, before its symbols and price are looked up, or, if that
+  read fails, the trade service's clock at that moment, never a later one): a copy
+  opened after that isn't sold for it, nor a copy budget's position closed and
+  reopened under the same row meanwhile (each is kept with its `opened_at`,
+  which every buy sets afresh: a buy is made only while the program has no
+  account for the position, read again just before its row is written, even if
+  its row still reads open, and never over a buy of it still in flight, one
+  sent and not read back or a row opened in the last two minutes, so two copy
+  signals for the same coin at once never give a sold-with position a new
+  `opened_at`; the read-back never deletes such a row as never bought either,
+  and closes or deletes only the lifetime it read). The sale is
+  recorded with its pending row in one transaction, and marked fired in the
+  same transaction as both exits' requests, so a failure leaves it pending for
+  the next sweep, never fired with an exit missing. The health view counts a wallet
+  as watched only on a stream that's live: while their own is down or
+  retrying, only what the shared one has room for (`backup`).
+  Chainstack's $49 Yellowstone tier allows two streams (since 10 June 2026); if
+  the provider refuses the second, it's tried again each minute and the shared
+  one carries the wallets meanwhile. The leading worker runs both, and a worker
+  that loses its lock while either is opening closes it as soon as it opens.
+- **Only with the stream.** There's no affordable way
   to poll Solana wallets, so while the stream isn't set up
   (`YELLOWSTONE_GRPC_URL`), following one is refused, saying why. Followed
   wallets beyond what the stream takes aren't followed, and the health view

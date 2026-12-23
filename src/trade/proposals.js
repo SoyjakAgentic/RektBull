@@ -61,7 +61,13 @@ async function withEvmExits(p, x) {
 
 /** What the wallet signs: EVM calls (with exits, the router's approval after the swap), or one Solana transaction. */
 const walletCalls = p => {
-  if (p.chain === 'solana') return { chain: 'solana', transaction: p.solana.transaction, last_valid_block_height: p.solana.last_valid_block_height, bytes: p.solana.bytes, ...(p.solana.setup ? { setup: p.solana.setup } : {}) };
+  if (p.chain === 'solana') {
+    return {
+      chain: 'solana', transaction: p.solana.transaction, last_valid_block_height: p.solana.last_valid_block_height, bytes: p.solana.bytes, ...(p.solana.setup ? { setup: p.solana.setup } : {}),
+      // With the user's tip: the wallet signs only, and RektBull sends it to the routes it tips (sendSigned).
+      ...(p.solana.tips?.length ? { private: { tips: p.solana.tips } } : {}),
+    };
+  }
   const calls = evmCalls(p);
   if (p.memeExits?.approve) calls.calls.push(p.memeExits.approve);
   return calls;
@@ -91,6 +97,8 @@ const inputOf = (account, input) => ({
   base: input.base, amountUsd: input.amount_usd, sellFraction: input.sell_fraction, acknowledgeRisks: !!input.acknowledge_risks,
   // "Snipe now" (Solana only): the buy goes before the risk checks, once the user has confirmed it (trade/solana.js).
   snipe: isSolana(input.chain) && input.side === 'buy' && !!input.snipe,
+  // The wallet can sign a Solana transaction without sending it: the user's tip can go in (trade/solana.js tipsOf).
+  signOnly: isSolana(input.chain) && !!input.sign_only,
   // Exits with a buy: on Solana in the same transaction (trade/solana.js); on BNB Chain and Base, Meme Router orders.
   exits: EXIT_CHAINS.has(String(input.chain || '').toLowerCase()) && input.side === 'buy' && input.exits && typeof input.exits === 'object' ? exitsOf(input.exits) : null,
 });
@@ -196,7 +204,7 @@ async function load(account, id, client = db) {
   return rows[0];
 }
 
-async function approve(account, id) {
+async function approve(account, id, input = {}) {
   const row = await load(account, id);
   if (row.status !== 'proposed') throw Object.assign(new Error(`this proposal is ${row.status}`), { status: 409 });
   if (Date.now() - new Date(row.created_at).getTime() > APPROVE_WINDOW_MINUTES * 60 * 1000) {
@@ -212,6 +220,7 @@ async function approve(account, id) {
     p = await prepare({
       accountId: account.id, wallet: row.wallet, chain: row.chain, side: row.side, token: row.token, base: row.base,
       amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: !!row.plan?.acknowledge_risks, exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
+      signOnly: isSolana(row.chain) && !!input?.sign_only,
     });
   } catch (err) {
     if (err.isTradeBlocked) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
@@ -258,6 +267,73 @@ async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes
   return present(rows[0]);
 }
 
+/**
+ * A Solana trade with the user's tip, signed by their wallet (only signed, not sent) and sent by RektBull: privately to
+ * the routes it tips (Jito, Helius Sender: privateSend.sendSolana), and the usual way at once when none takes it. Only
+ * exactly the transaction RektBull prepared, signed by the trade's wallet (solana.checkSigned). Marks the trade sent.
+ * With `public` (after the grace period, when it hasn't landed): the same signed transaction the usual way too, for a
+ * trade already sent; it can only land once (the same signature).
+ */
+async function sendSigned(account, id, signed, { clickToPromptMs = null, public: publicToo = false } = {}) {
+  const row = await load(account, id);
+  if (row.chain !== 'solana' || !row.calls?.private) throw Object.assign(new Error('only a Solana trade with your tip is sent by RektBull; your wallet sends the others'), { status: 409 });
+  const signature = solana.checkSigned(row.calls.transaction, signed, row.wallet);
+  const rpc = require('../providers/rpc');
+  const privateSend = require('./privateSend');
+  const usual = () => rpc.solanaRpc('sendTransaction', [signed, { encoding: 'base64', skipPreflight: true, maxRetries: 3 }]);
+  const sentAlready = row.status === 'submitted' && row.tx_hash === signature;
+  const wentPublic = /(^|\+)public$/.test(row.sent_via || '');
+  // What's left of the grace period the routes you tipped have, from when it was first sent (#207 review): this request's
+  // own time when it's the first.
+  let firstSend = null;
+  const graceLeft = () => new Date(row.sent_at || row.submitted_at || firstSend).getTime() + privateSend.graceMs() - Date.now();
+  // The usual way after the grace period, only if it hasn't landed: false when it has (#207 review).
+  const usualLate = async () => {
+    const seen = await rpc.solanaRpc('getSignatureStatuses', [[signature], { searchTransactionHistory: false }]);
+    if (seen?.value?.[0]) return false;
+    await usual();
+    await db.query(`UPDATE trade_proposals SET sent_via = COALESCE(sent_via, '') || '+public' WHERE id = $1 AND COALESCE(sent_via, '') !~ '(^|\\+)public$'`, [id]);
+    return true;
+  };
+  if (publicToo) {
+    if (!sentAlready) throw Object.assign(new Error('only a trade already sent with this transaction can be sent again'), { status: 409 });
+    if (wentPublic) return { signature, via: 'public' };
+    const wait = graceLeft();
+    if (wait > 0) throw Object.assign(new Error(`it goes the usual way only once the routes you tipped have had ${privateSend.graceMs()} ms: ${Math.ceil(wait)} ms to go`), { status: 425 });
+    return (await usualLate()) ? { signature, via: 'public' } : { signature, via: 'landed' };
+  }
+  if (!sentAlready) {
+    if (row.status !== 'approved') throw Object.assign(new Error(`this trade is ${row.status}`), { status: 409 });
+    // Marked sent before it goes anywhere: from here it can't be cancelled, and the confirmation worker follows it (it
+    // fails it if it isn't seen onchain within 30 minutes). A send that's repeated (its answer was lost) sends the same
+    // transaction again, which lands once (#207 review).
+    await submitted(account, id, signature, clickToPromptMs);
+    firstSend = new Date();
+  }
+  // Sent again after a route already took it: not the usual way now (that waits for the grace period).
+  const took = sentAlready && row.sent_via && !wentPublic ? row.sent_via : null;
+  let accepted, unsure, late = null;
+  try {
+    ({ accepted, unsure } = await privateSend.sendSolana(signed, row.calls.private.tips));
+    if (!accepted.length && !took) {
+      // Every route said no on its first send: the usual way at once.
+      if ((!sentAlready || wentPublic) && !unsure.length) await usual();
+      // A route may hold it anyway: it gave no answer (#207 review), or it was sent before by a request whose answer (or
+      // record) was lost. So the usual way only once the grace period is over, and only if it hasn't landed.
+      else late = graceLeft() > 0 ? 'waiting' : (await usualLate()) ? 'public' : 'landed';
+    }
+  } catch (err) {
+    throw Object.assign(new Error(`Your signed trade couldn't be sent just now (${err.message}). It's kept as sent: sending it again sends the same transaction, and if it isn't seen onchain within 30 minutes it's marked failed.`), { status: 503 });
+  }
+  // Nothing recorded as having taken it, and not the usual way yet: the page sends it the usual way after the grace.
+  if (late === 'waiting') return { signature, via: 'waiting', grace_ms: Math.max(1, graceLeft()) };
+  if (late === 'landed') return { signature, via: 'landed', grace_ms: null };
+  const via = accepted.length ? accepted.join('+') : took || 'public';
+  const { rows: [after] } = await db.query('UPDATE trade_proposals SET sent_via = COALESCE(sent_via, $2), sent_at = COALESCE(sent_at, now()) WHERE id = $1 RETURNING sent_at', [id, via]);
+  const left = Math.max(1, new Date(after.sent_at).getTime() + privateSend.graceMs() - Date.now());
+  return { signature, via, grace_ms: via === 'public' ? null : left };
+}
+
 async function cancel(account, id) {
   const { rows } = await db.query(
     `UPDATE trade_proposals SET status = 'cancelled', finished_at = now() WHERE id = $1 AND account_id = $2 AND status IN ('proposed', 'approved') RETURNING *`,
@@ -274,4 +350,4 @@ async function list(account) {
 
 const get = async (account, id) => present(await load(account, id));
 
-module.exports = { preview, trade, propose, approve, submitted, cancel, list, get, PREVIEW_MAX_AGE_MS };
+module.exports = { preview, trade, propose, approve, submitted, sendSigned, cancel, list, get, PREVIEW_MAX_AGE_MS };

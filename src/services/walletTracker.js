@@ -621,13 +621,20 @@ async function youngEnough(chain, buys) {
  * in the order program, on BNB Chain and Base in the Meme Router). They sell at the market, never below their own
  * floor. Only wallets someone follows are read, so a copy's stop-loss sells with the wallet while it's followed.
  */
-async function copySold(d) {
+async function copySold(d, only = null, client = null) {
   const reason = { copy: { wallet: d.wallet, tx: d.tx, tx_url: chainOf(d.chain)?.explorerTx(d.tx) || null }, text: `${short(d.wallet)} sold ${d.symbol || short(d.token)}` };
+  if (client) {
+    // A Solana sale that waited for its confirmation (solanaTracker.fire): both exits requested in its transaction, and
+    // a failure thrown, so the sale stays pending and is fired again (#206 review).
+    await require('../trade/sniper').copySellSignal(d.wallet, d.token, only?.positions ?? null, client);
+    return require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason, only?.orders ?? null, client);
+  }
   try {
     if (d.chain === 'solana') {
-      // Automatic copies' positions (copy budgets) sell now too, never below their budget's floor.
-      await require('../trade/sniper').copySellSignal(d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
-      return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason);
+      // Automatic copies' positions (copy budgets) sell now too, never below their budget's floor. `only`: a sale that
+      // waited for its confirmation sells only the copies open when it was seen (solanaTracker.js).
+      await require('../trade/sniper').copySellSignal(d.wallet, d.token, only?.positions).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
+      return await require('../trade/solanaOrders').copySellSignal(d.wallet, d.token, reason, only?.orders);
     }
     if (d.chain !== 'solana') await require('../trade/dexBudgets').copySellSignal(d.chain, d.wallet, d.token).catch(err => logger.warn('wallet tracker: automatic copies not sold', { wallet: d.wallet, token: d.token, error: err.message }));
     if (['base', 'bsc'].includes(d.chain)) {

@@ -142,7 +142,10 @@ their limits.
 - **A copy's close takes only the copy.** It's sent only in the Aster account the copy was opened in (a copy opened under
   an earlier grant for another wallet is never closed, sized or read back through the new one: the user closes it there),
   and closes at most what the copy filled, on its side, less what earlier closes
-  of it took and less what its own stop-loss or take-profit already filled of it (one can fill in part), and nothing
+  of it took, less what its own stop-loss or take-profit already filled of it (one can fill in part), and less what
+  else reduced the position since the copy filled (from its own first fill, not from when it was queued): the user's
+  own closes, or a liquidation. Those are read from the account's trades (`userTrades`, one market, 7 days and 1000 trades a read) and count as closing the copy first, so a
+  trader's exit never closes a position the user opened themselves. Nothing is closed
   once either filled in full (or together they used it up): then nothing is sent, and what still rests of them is
   cancelled, so it can't close the user's own position later. A copy whose outcome is still `unknown`
   (or an earlier close of it) is read from Aster first; while Aster can't say what it filled (or can't be read at all),
@@ -161,7 +164,15 @@ their limits.
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
   raise an earlier approval). The relay accepts those rates only from the trade service.
 - **Stopping** is never blocked: "Stop automatic trading" ends it at once (queued orders cancelled), and with the
-  wallet's `DelAgent` Aster removes the key too. Copies stop with it.
+  wallet's `DelAgent` Aster removes the key too. Copies stop with it. Each automatic opening reads the grant, and a
+  copy reads its follow too, just before it's sent. Both rows are held (`FOR SHARE`, `withGrantHeld` in
+  `src/aster/auto.js`) until the order and its stop-loss and take-profit are placed. A revoke, a follow stopped or a
+  wallet change that lands meanwhile waits for that one opening, and nothing opens after it. The grant is held before
+  the follow, the order a wallet change ends them in, so neither waits for the other. The hold's connection is checked
+  just before the opening is signed (after its key is read and its signature logged) and again just before it's sent:
+  lost, the rows are no longer held, so nothing is signed or placed after. Each check waits at most 2 seconds (no
+  answer counts as lost), and the database ends a hold left idle for 90 seconds. The opening's stop-loss
+  and take-profit stay, protecting it. Closes are never held up.
 - **Copy trading.** Aster doesn't publish other traders' positions or fills, so the traders copied are Hyperliquid's:
   a follow with venue `aster` (`POST /v1/aster/copy`) is watched by the same watcher as Hyperliquid copies
   (`src/hyperliquid/copy.js`), and its copies are placed in the user's Aster account: the trader's coin as its USDT
@@ -182,6 +193,12 @@ their limits.
 3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on both.
 4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a
    $10 size, stop. Check Aster refuses the key from any other address.
+
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Aster grant ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
+then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its
+copy follows stop too. Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
 
 ## Tests
 

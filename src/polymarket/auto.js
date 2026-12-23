@@ -52,6 +52,7 @@ class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
+const walletChange = require('../auth/walletChange');
 const fsettings = () => require('../forecasts/settings').get();
 
 /* ── RektBull's Session Key ── */
@@ -92,11 +93,12 @@ async function clobCredentials() {
 const resetCredentials = () => { creds = null; };
 
 /** POST /order with L2 headers: HMAC-SHA256 of timestamp + method + path + body, URL-safe base64. */
-async function postOrder(body) {
+async function postOrder(body, beforePost = async () => {}) {
   const c = await clobCredentials();
   const raw = JSON.stringify(body);
   const timestamp = String(Math.floor(Date.now() / 1000));
   const sig = crypto.createHmac('sha256', Buffer.from(c.secret, 'base64')).update(timestamp + 'POST' + '/order' + raw).digest('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  await beforePost(); // the last moment the caller can still stop it (copy.js: the read's lease)
   const out = await pm.http.post(`${pm.CLOB}/order`, raw, {
     headers: { 'content-type': 'application/json', POLY_ADDRESS: c.address, POLY_SIGNATURE: sig, POLY_TIMESTAMP: timestamp, POLY_API_KEY: c.key, POLY_PASSPHRASE: c.passphrase },
     timeout: 15000, validateStatus: () => true, transformRequest: [d => d],
@@ -247,11 +249,16 @@ async function start(account, input, { country }) {
   if (!(Number.isInteger(days) && days >= 1 && days <= MAX_STOP_DAYS)) no(`stop_days must be 1 to ${MAX_STOP_DAYS}.`, 400, 'bad_request');
   const aiEntries = input.ai_entries !== false; // off: the key is used for copying only
   const t = await wallets.prepare(account, 'session_authorize', { session_signer: env.polymarketSessionAddress, wallet_type: 'deposit' });
-  await db.query(`UPDATE polymarket_sessions SET status = 'ended', ended_at = now() WHERE account_id = $1 AND status = 'pending'`, [account.id]);
   const id = crypto.randomUUID();
-  await db.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at, ai_entries)
-    VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now(), $12)`,
-  [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country, aiEntries]);
+  await db.tx(async c => {
+    // The wallet must still be the account's: an unlink meanwhile ended its automatic trading (#214 review), and a key
+    // recorded after it would act for a wallet no longer linked.
+    if (!await walletChange.stillLinked(c, account.id, account.wallet)) no(`${walletChange.CHANGED} Nothing was sent to sign.`, 409, 'wallet_changed');
+    await c.query(`UPDATE polymarket_sessions SET status = 'ended', ended_at = now() WHERE account_id = $1 AND status = 'pending'`, [account.id]);
+    await c.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, batch_id, country, seen_at, ai_entries)
+      VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8, $9, $10, $11, now(), $12)`,
+    [id, account.id, String(account.wallet).toLowerCase(), String(t.wallet).toLowerCase(), env.polymarketSessionAddress, t.detail.valid_until, days, maxOrder, maxDay, t.id, country, aiEntries]);
+  });
   return { session_id: id, ...t, disclosures: disclosures() };
 }
 
@@ -297,6 +304,21 @@ const withSessionLock = (sessionId, fn) => db.tx(async c => {
   return fn(c);
 });
 
+/**
+ * Runs fn(key, follow, alive) with the Session Key's row (and the copy's follow, when there is one) read now and held
+ * FOR SHARE until fn returns, that is, until the order is signed, posted and answered (OPEN_ITEMS 9). A stop, a
+ * follow stopped, or a wallet change that lands meanwhile waits for that one order (its signing, and Polymarket's post,
+ * which times out at 15 seconds), and nothing is signed once it has. Its callers load the key's CLOB credentials
+ * (clobCredentials) before anything is held, so a stop never waits for them (#216 review). fn gets the rows as they are now (null when gone), and
+ * alive() (db.holdTx): called just before signing and posting, it throws once the hold is lost. The hold's client comes
+ * from its own pool (db.holdTx), so holds can't take the clients fn's own writes need.
+ */
+const withKeyHeld = (sessionId, followId, fn) => db.holdTx(async (c, alive) => {
+  const { rows: [key] } = await c.query('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE', [sessionId]);
+  const { rows: [follow] } = followId ? await c.query('SELECT * FROM polymarket_copy_follows WHERE id = $1 FOR SHARE', [followId]) : { rows: [null] };
+  return fn(key || null, follow || null, alive);
+});
+
 /** Can this session sell to follow a trader's exit? A reason, or null. No region check: selling is never blocked. */
 async function exitBlockedReason(sess) {
   if (sess.status !== 'active') return 'the key isn\'t active';
@@ -311,7 +333,7 @@ async function exitBlockedReason(sess) {
  * first, to be kept before it's sent: its fills are matched to the account by it (polymarket/fills.js).
  * Returns Polymarket's answer: { success, orderID, status, makingAmount, takingAmount, errorMsg }.
  */
-async function sendAsSession(built, onHash) {
+async function sendAsSession(built, onHash, beforePost) {
   const signer = await sessionSigner();
   const td = built.typed_data;
   const { EIP712Domain, ...types } = td.types;
@@ -319,7 +341,7 @@ async function sendAsSession(built, onHash) {
   const inner = await signer.signTypedData(td.domain, types, td.message);
   const signature = ethers.hexlify(orders.sessionEnvelope(env.polymarketSessionAddress, orders.wrapDepositWalletSignature(td, inner)));
   const c = await clobCredentials();
-  return postOrder({ ...built.body, owner: c.key, order: { ...built.body.order, signature } });
+  return postOrder({ ...built.body, owner: c.key, order: { ...built.body.order, signature } }, beforePost);
 }
 
 /** Can this session trade right now? A reason, or null. */
@@ -364,6 +386,7 @@ async function place(sess, forecast, plan) {
     return u;
   };
   let sent = false; // the order is on its way: from here a lost answer leaves its outcome unknown, not failed
+  let posting = false; // past the hold's last check: it goes out
   try {
     const { book, market } = await desk.context(plan.assetId, forecast.market);
     const aiB = require('./builders').ai(); // automatic entries carry the AI builder code
@@ -372,8 +395,24 @@ async function place(sess, forecast, plan) {
       walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) > plan.priceLimit) return finish('refused', { error: `The price is now ${built.summary.price}, past the forecast's limit of ${plan.priceLimit}: the edge is gone. Nothing was sent.` });
-    // RektBull's key signs the Deposit Wallet's order; its hash is kept before it's sent.
-    const answer = await sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); });
+    // The key as it is now, held until the order is answered: one stopped since the entry was planned, or while it's
+    // priced, signs nothing (OPEN_ITEMS 9). RektBull's key signs the Deposit Wallet's order; its hash is kept first.
+    let blocked = null;
+    await clobCredentials(); // before the hold: a stop never waits for them (withKeyHeld)
+    const answer = await withKeyHeld(sess.id, null, async (key, _, alive) => {
+      blocked = !key ? 'the key is gone' : (key.ai_entries ? await blockedReason(key) : 'you turned the AI\'s entries off');
+      if (blocked) return null;
+      // Signed and posted only while the key is still held (#216 review): a hold lost, and so maybe a stop gone through, sends nothing.
+      // Checked before the hash is kept, again once it's kept (just before signing: a hold lost during that write signs
+      // nothing), and just before posting.
+      return sendAsSession(built, async hash => {
+        await alive();
+        sent = true;
+        await db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]);
+        await alive();
+      }, async () => { await alive(); posting = true; });
+    });
+    if (blocked) return finish('refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' (a market's matching delay) or 'live': it may still fill, so it counts in full until reconcile() reads it.
     if (!finalAnswer(answer)) return finish('unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking, and counts it at its full amount until then.` });
@@ -388,7 +427,8 @@ async function place(sess, forecast, plan) {
     return finish('filled', paidFrom ? { order_id: answer.orderID, filled_usd: filledUsd, fee_usd: fee, paid_from: paidFrom }
       : { order_id: answer.orderID, filled_usd: filledUsd, error: 'The automation fee couldn\'t be charged; nothing was taken for it.' });
   } catch (err) {
-    if (sent) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    if (sent && !(err instanceof db.HoldLost && !posting)) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    if (err instanceof db.HoldLost) return finish('failed', { error: `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
     return finish('failed', { error: err.message });
   }
 }
@@ -447,5 +487,5 @@ function publicConfig() { return { enabled: !whyOff(), session_signer: env.polym
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, clobCredentials, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

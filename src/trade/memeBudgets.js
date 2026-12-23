@@ -389,19 +389,23 @@ async function send(chain, contract, exec, data, record) {
 async function checkCoin(chain, token, check) {
   const checks = [];
   const fail = reason => ({ passed: false, checks, reason });
-  const market = await marketOf(chain, token, check);
+  // Every read starts at once (docs/SNIPER.md, "Checked ahead of time"); they're judged in the same order as ever.
+  const marketP = marketOf(chain, token, check);
+  const riskP = require('../services/dueDiligence').quickCheck({ chain, token }).catch(err => ({ incomplete: err.message }));
+  const launchP = require('../services/launches').forTrade({ chain, token }).catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
+  const symbolP = require('../checks/ahead').symbolOf(chain, token, () => read(chain, token, ERC20, 'symbol'));
+  const market = await marketP;
   checks.push({ check: 'launchpad', ok: !market.none, detail: market.none || `${market.pad.name}'s coin, on ${tx.VENUE_NAMES[market.venue]}, in ${market.quote.symbol}`, source: market.pad?.source || 'the launchpads\' contracts onchain' });
   if (market.none) return fail(`Budgets can't buy it: ${market.none}.`);
-  const risk = await require('../services/dueDiligence').quickCheck({ chain, token }).catch(err => ({ incomplete: err.message }));
+  const risk = await riskP;
   if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
   checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
   if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
-  const launch = await require('../services/launches').forTrade({ chain, token });
+  const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') return fail(launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.`);
-  const symbol = await read(chain, token, ERC20, 'symbol').catch(() => null);
-  return { passed: true, checks, reason: null, market, symbol };
+  return { passed: true, checks, reason: null, market, symbol: await symbolP };
 }
 
 /* ── Buying ── */
@@ -750,13 +754,42 @@ async function noOp(t) {
       await db.query(`UPDATE meme_budget_trades SET noop_due = true WHERE id = $1 AND state = 'sent'`, [t.id]);
       return null;
     }
-    if (!(await db.query(`UPDATE meme_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
+    if (!(await db.query(`UPDATE meme_budget_trades SET noop_tx = $2, noop_raw = $3, noop_at = now() WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
     raw = n.raw;
-  }
+  } else if (!t.noop_at || Date.now() - new Date(t.noop_at).getTime() > privateSend.NOOP_REPRICE_MS) raw = (await reprice(t, p)) || raw;
   await p.broadcastTransaction(raw).catch(err => {
     if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held trade\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
   });
   return true;
+}
+
+/**
+ * A no-op that hasn't been mined in NOOP_REPRICE_MS (the caller read neither it nor the trade landed): re-signed at the
+ * same nonce with a higher fee (OPEN_ITEMS 13), never above the chain's ceiling (privateSend.noOpCeiling), and recorded
+ * before it's sent, the one it replaces kept in noop_prev (either can still land, and either uses the nonce). Its raw,
+ * or null to send the current one again: it can't be raised under the ceiling (the owners are told: noOpStuck), or
+ * couldn't be signed this time. Either way tried again NOOP_REPRICE_MS on, not every pass.
+ */
+async function reprice(t, p) {
+  const later = () => db.query(`UPDATE meme_budget_trades SET noop_at = now() WHERE id = $1 AND noop_tx = $2`, [t.id, t.noop_tx]);
+  const ceiling = privateSend.noOpCeiling(t.chain);
+  let n;
+  try {
+    n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `meme_budget:noop:${t.id}:${(t.noop_prev || []).length + 1}`, { over: t.noop_raw, ceiling });
+  } catch (err) {
+    await later();
+    if (err.atCeiling) {
+      await privateSend.noOpStuck({ chain: t.chain, label: `meme_budget ${t.id}`, signer: privateSend.signerOf(t.raw_tx), nonce: t.nonce, ceiling, error: err.message })
+        .catch(e => logger.warn('meme budgets: the owners weren\'t told of a stuck no-op', { tx: t.noop_tx, error: e.message }));
+    } else logger.warn('meme budgets: a no-op couldn\'t be re-signed at a higher fee; sending it again as it is', { tx: t.noop_tx, error: err.message });
+    return null;
+  }
+  const { rowCount } = await db.query(
+    `UPDATE meme_budget_trades SET noop_prev = array_append(noop_prev, noop_tx), noop_tx = $3, noop_raw = $4, noop_at = now()
+      WHERE id = $1 AND state = 'sent' AND noop_tx = $2`, [t.id, t.noop_tx, n.hash, n.raw]);
+  if (!rowCount) return null;
+  logger.warn('meme budgets: a no-op wasn\'t mined; re-signed at a higher fee', { tx: t.tx_hash, was: t.noop_tx, now: n.hash });
+  return n.raw;
 }
 
 async function confirmTrades() {
@@ -780,8 +813,13 @@ async function confirmTrades() {
     if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
       // The no-op sent at its nonce in its place has landed: it can't.
+      // Any of its no-ops: one re-signed at a higher fee replaces the last, but the last may still be the one mined.
       if (t.noop_tx) {
-        const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(() => undefined);
+        let nr = null;
+        for (const h of [t.noop_tx, ...(t.noop_prev || [])]) {
+          nr = await provider(t.chain).getTransactionReceipt(h).catch(() => undefined);
+          if (nr !== null) break;
+        }
         if (nr === undefined) { down.add(t.chain); continue; }
         if (nr) {
           await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');

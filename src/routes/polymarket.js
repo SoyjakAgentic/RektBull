@@ -51,6 +51,20 @@ router.get('/v1/polymarket/books/:assetId', read(async (req, res) => {
   res.json(markets.presentBook(await pm.book(req.params.assetId)));
 }));
 
+/** Up or Down: the open window of a coin's short market and the next one (polymarket/updown.js). Public, cached briefly. */
+const updown = require('../polymarket/updown');
+router.get('/v1/polymarket/updown', read(async (req, res) => {
+  if (req.query.coin === undefined && req.query.interval === undefined) return res.json(updown.choices());
+  try {
+    const out = await updown.windows(req.query.coin, req.query.interval);
+    res.set('cache-control', 'public, max-age=2');
+    res.json(out);
+  } catch (err) {
+    if (err.isUpDownRefused) return res.status(400).json({ error: 'bad_request', message: err.message });
+    throw err;
+  }
+}));
+
 /** Positions and PnL of any Polymarket wallet (public data; the page passes the user's own). */
 router.get('/v1/polymarket/positions', read(async (req, res) => {
   if (!isAddress(req.query.wallet)) return res.status(400).json({ error: 'bad_request', message: 'wallet must be a Polymarket wallet address (0x…)' });

@@ -1,8 +1,11 @@
 # Private submission of order fills
 
-Built 25 November 2026. Code: `src/trade/privateSend.js`, used by the two order
+Built 25 November 2026. Code: `src/trade/privateSend.js`, used by the order
 services (`src/trade/memeOrders.js` on BNB Chain and Base,
-`src/trade/solanaOrders.js` on Solana). Migration 044.
+`src/trade/solanaOrders.js` on Solana) and the budgets (`src/trade/sniper.js`
+on Solana, `memeBudgets.js` and `dexBudgets.js` on EVM chains). Migration 044.
+Solana's regions and Helius Sender: 21 December 2026, migration 095. Your own tip on the Trade desk's Solana trades:
+21 December 2026, migration 098 ("Trades you sign", below).
 
 ## Why
 
@@ -22,7 +25,7 @@ broadcasting it, so there's nothing to watch.
 | Chain | Route | Default |
 |---|---|---|
 | BNB Chain | Privacy RPCs: the same signed transaction to each at once | 48 Club (`https://rpc.48.club`) and BlockRazor's full-privacy mode (`https://bsc.blockrazor.xyz/fullprivacy`) |
-| Solana | Jito's `sendTransaction` with `bundleOnly=true`: a single-transaction bundle | `https://mainnet.block-engine.jito.wtf` |
+| Solana | Jito's `sendTransaction` with `bundleOnly=true`: a single-transaction bundle, to the region free soonest; and, at the same time, Helius Sender's staked route | Jito's 8 regional block engines; Sender off until `HELIUS_SENDER_URL` is set |
 | Base | The usual way | None: its sequencer orders transactions, and it has no public mempool to watch |
 
 **Sources (read 25 November 2026):**
@@ -47,6 +50,24 @@ broadcasting it, so there's nothing to watch.
   - The limit is one request a second from an address.
   - There are 8 tip accounts (`getTipAccounts`), plus a tip floor
     (`bundles.jito.wtf/api/v1/bundles/tip_floor`) of what landed bundles paid.
+  - The limit is per region (read again 21 December 2026: "1 request per
+    second per IP per region"), across 8 regional block engines. The tip floor
+    that day: 25th percentile 1,012 lamports, median 1,608, 75th 5,142, 95th
+    199,815.
+- Helius Sender's docs (helius.dev/docs/sending-transactions/sender,
+  sender-swqos-only, mev-protect and the sendTransaction reference, read
+  21 December 2026):
+  - Endpoint `https://beta.helius-rpc.com/fast?api-key=…`, any Helius plan
+    including the free one; Sender uses no API credits.
+  - Its staked-only route (`swqos_only=true`) needs a tip of at least 0.000005
+    SOL (5,000 lamports) to one of its 10 tip accounts, in the same transaction,
+    and a compute-unit price instruction. Its full route (Jito and other
+    pathways at once) needs 0.001 SOL a transaction.
+  - `mev-protect=true` routes away from validators linked to sandwiching, with
+    no change to tips; Helius says the effect on landing is negligible.
+  - At most 5 transactions a second per project at first, rising with the tips
+    paid in the last 7 days (25 a second from 3 SOL).
+  - `maxRetries: 0`: the sender resends; a 200 doesn't mean it landed.
 
 PancakeSwap's and Merkle's pages didn't load when checked, so neither is a
 default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
@@ -97,9 +118,12 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    executor's later fills on that chain, whose nonces come after it. They are
    all marked failed with the reason and filled again, with fresh nonces, in
    the same pass (only the same account's: another executor's fills have
-   nonces of their own). A later fill that still landed somehow can't harm anyone:
+   nonces of their own). A node or relay may still hold one of them and land
+   it once the fill again at its nonce fills the gap. That can't harm anyone:
    the router never fills more than the order signed, and its read-back
-   records what was filled.
+   records what was filled. For 30 minutes each such fill's receipt is read
+   again at every pass (`recheck_until`), and one that landed is recorded as
+   any fill is: its delivery, the user's alert and its Points rebate, once.
    If the chain's RPC can't be reached at all (no reply, a timeout, a server
    error), that isn't a refusal: it says nothing about the transaction, which
    the relay may have landed. It stays sent, and is sent the usual way again
@@ -128,7 +152,16 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    refuses (a first send or a retry) gets the same no-op rather than being
    failed at once: a relay may still hold it, and the executor's later
    trades may already be signed above its nonce. Once there's a no-op, it's
-   sent again at each pass until it or the trade lands, for up to 2 hours,
+   sent again at each pass until it or the trade lands. One not mined 10
+   minutes after it was signed is re-signed at the same nonce with a higher
+   fee (30% up, and at least the network's own), recorded before it's sent,
+   the one it replaces kept (`noop_prev`: either may be the one mined, so
+   each is read for a receipt). Never above the chain's ceiling
+   (`NOOP_MAX_FEE_GWEI_<CHAIN>`: 60 gwei on Ethereum, 10 on BNB Chain, 2 on
+   Base, 1 on Arbitrum and Robinhood Chain by default) and only when both fees
+   rise the 10% a node needs; at the ceiling, the owners are told (at most
+   once a day per chain and nonce) how many of the executor's trades wait
+   behind it, and the last one is sent as it is. This goes on for up to 2 hours,
    and after that until the account's mined count is past its nonce: a
    signed no-op can still land, so its nonce stays held. Even then, the
    trade's receipt is read once more before it's failed, in case the trade
@@ -174,45 +207,173 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    deadline marks it not sent only while `public_at` is empty and no no-op is
    out at its nonce (`noop_tx`): that no-op may still land.
 
-**Solana:**
-1. **Tip.** The fill gets one more instruction: a SOL transfer from the
-   executor to one of Jito's 8 tip accounts, picked at random. The tip account
-   is named in the transaction itself, never taken from a lookup table.
-   - The tip is what bundles that landed lately paid (Jito's tip floor, read
-     at most once a minute).
-   - A stop-loss or a Meme Watch exit tips the 75th percentile, since those
-     must land. Others tip the median.
-   - It's always between Jito's minimum of 1,000 lamports and
-     `SOLANA_JITO_TIP_MAX_LAMPORTS` (200,000 lamports, 0.0002 SOL, by default).
-   - RektBull's executor pays it, like the network fee, and only if the fill
-     lands.
-2. **Send.** It goes to Jito as a single-transaction bundle. Sends are at least
-   1.1 seconds apart, for Jito's limit.
-   - If adding the tip would make the fill bigger than Solana's 1,232 bytes, it
-     goes the usual way without a tip.
-   - If Jito's tip accounts can't be read, it also goes the usual way without
-     a tip.
-3. **If Jito refuses it,** it's sent the usual way at once (`public_at`).
+**Solana** (order fills, and the budgets' buys and sales: copies, snipes and their exits):
+1. **Tips.** The transaction gets a SOL transfer from the executor for each
+   route it goes through, each to a tip account named in the transaction
+   itself, never taken from a lookup table:
+   - **Jito:** one of its 8 tip accounts, at random. The tip is what bundles
+     that landed lately paid (Jito's tip floor, read at most once a minute):
+     the 75th percentile for a stop-loss, a Meme Watch exit, and every budget
+     buy or sale but a take-profit (copies and snipes are races, exits must
+     land); the median for the rest. Always between Jito's minimum of 1,000
+     lamports and `SOLANA_JITO_TIP_MAX_LAMPORTS` (200,000 lamports, 0.0002 SOL,
+     by default).
+   - **Helius Sender,** while `HELIUS_SENDER_URL` is set: one of its 10 tip
+     accounts, at random, `SOLANA_SENDER_TIP_LAMPORTS` (5,000 lamports, Sender's
+     minimum on its staked route, by default). The priority price is then at
+     least 1 micro-lamport a unit, since Sender refuses a transaction with no
+     compute-unit price instruction.
+   - RektBull's executor pays them, like the network fee, and only if the
+     transaction lands: a failed one reverts its tips. Both are paid when it
+     lands, whichever route landed it.
+2. **Send.** The same signed transaction goes to both at once:
+   - **Jito,** as a single-transaction bundle, to the regional block engine
+     free soonest (Jito allows one send a second from an address in each of
+     its 8 regions), held for that send at once so sends at the same moment
+     take different regions. A region that says it's rate limited is passed
+     over for the next free one, once. If none is free within 300 ms, the
+     transaction doesn't wait: it goes the other ways.
+   - **Helius Sender's staked route** (`swqos_only=true`, `mev-protect=true`).
+   - If the tips would make the transaction bigger than Solana's 1,232 bytes,
+     it carries Jito's alone, else Sender's alone, else none (the usual way).
+   - If Jito's tip accounts can't be read, it goes without Jito.
+   - A tip account in a lookup table the transaction uses is masked in place
+     (by the table's own address), never removed, so every other account
+     keeps its index in that table: the chain reads the index.
+3. **If neither takes it,** it's sent the usual way at once (`public_at`,
+   noted once the RPC took it). Not a budget buy while RektBull's emergency
+   stop (`auto_trading`) or the sniper's pause is on, nor an order fill while
+   the stop is on, read again just before. Then, if a route was tried, it may
+   have taken the transaction without saying so (no answer, a timeout), so
+   it's kept to be confirmed until its blockhash expires, but its signed bytes
+   are dropped (`raw_tx` emptied) and it's never sent the usual way; if none
+   was tried, nothing went out and it's failed as not sent. A budget sale is
+   sent all the same (exits run under them).
 4. **If it hasn't landed after the grace period,** the same signed transaction
    (same signature, so it lands once at most) is sent the usual way as well.
+   The budgets keep their signed transaction for this (`sol_budget_trades.raw_tx`)
+   as order fills do. `public_at` is set only once the RPC took it, so a worker
+   stopped first, or an RPC that can't be reached, leaves it to the next pass.
+   A pass sends its resends all at once and waits on them at most 3 seconds,
+   so a slow RPC never holds up the rest of the pass (its exits, the trade
+   loop); one cut short is due again next pass. Not, ever:
+   - a budget buy or an order fill seen under what holds it (above): its bytes
+     are dropped then, so it isn't sent once that's lifted either. A row can't
+     tell whether a relay ever had it (one the sender recorded and stopped
+     before sending looks the same), and what the stop held isn't sent after
+     it. It still lands if a relay had it.
+   - a budget sale whose position has closed, or was opened again (the same
+     row, a later `opened_at`), since the sale was decided: that exit was
+     decided for the position before.
+
    The blockhash expiry still applies as before.
+
+**Why both.** Jito reaches only Jito's validators (most of the stake, not all),
+and a bundle waits for the next Jito leader. Sender's staked route reaches the
+leader whoever it is, through staked connections, which is what keeps a
+transaction from being dropped when Solana is busy. Jito's bundle has revert
+protection (a fill that would fail doesn't land and costs nothing); through
+Sender a fill that fails onchain still pays its network fee (about 0.00001 to
+0.00002 SOL), never its tips. MEV Protect keeps it away from validators known
+for sandwiching, and the user's floor or limit holds either way.
+
+**What it costs** (the executor's SOL, only on transactions that land): Jito's
+tip (about 1,600 lamports at the median and 5,100 at the 75th percentile on
+21 December 2026) plus Sender's 5,000 lamports: about 0.00001 SOL a trade. At
+1,000 trades a day that's about 0.3 SOL a month, $30 to $60 at a SOL price of
+$100 to $200. Sender's full route (0.001 SOL a trade, $3,000 to $6,000 a month
+at that volume) isn't used.
 
 **Never a reason to wait.** A relay or Jito being down, refusing or slow
 never holds an exit. The fallback is the usual way, which is what every fill
 did before this. The user's floor or limit protects them the same either way.
 
-**Every call is counted** (`usage.track`: `private-send:<host>` and `jito`).
+**Every call is counted** (`usage.track`: `private-send:<host>`, `jito` and `helius-sender`), and a refusal in
+Jito's or Sender's reply counts as an error there, so the Services screen shows a route that refuses every fill even
+while another lands them. What's logged or kept from Sender's reply has its URL and key taken out (the key is in
+`HELIUS_SENDER_URL`).
 Jito's tip accounts and tip floor are cached (`lib/cache`).
+
+## Trades you sign (your tip, on Solana)
+
+On the Trade desk, a Solana trade the user signs can carry a tip of the user's own (settings: *Solana tip for trades
+you sign*, `send_tip_lamports` and `send_tip_route` in `trade_settings`). The user chooses whether to tip, how much,
+and through which route; RektBull never tips for them and never takes any of it.
+
+- **The tip.** Per route, 0 (none, the default) or 1,000 lamports (Jito's minimum) to 10,000,000 (0.01 SOL,
+  `USER_TIP_MAX_LAMPORTS`); Helius Sender takes at least 5,000. Route: Jito, Helius Sender, or both (each paid; the
+  page shows the total). It's a plain SOL transfer from the user's wallet, in the trade's own transaction, to one of the
+  route's fixed tip accounts (`JITO_TIP_ACCOUNTS`, Jito's 8 from docs.jito.wtf/lowlatencytxnsend, read 21 December
+  2026; `SENDER_TIP_ACCOUNTS`), never to RektBull and never through a lookup table. A transaction that fails is undone
+  whole, the tip with it: it's paid only if the trade lands and succeeds (the network fee is paid either way, except
+  through Jito, where a failing trade isn't included at all). With Sender, the transaction's compute unit price is at
+  least 1, as Sender requires.
+- **Only with a wallet that signs without sending** (Wallet Standard `solana:signTransaction`: Phantom, Solflare).
+  The page then asks the wallet only to sign, after the signing guard checks the transaction (`public/guard.js`: a SOL
+  transfer only to those tip accounts, at most 0.01 SOL each, one per route, and only for the Trade desk's trade with
+  your tip (`RB.solSign(…, { tips })`): on any other page a tip account is just another wallet, refused). It posts the signed transaction to
+  `POST /v1/trading/proposals/:id/send`. A wallet that can only sign and send gets no tip, and the preview says so.
+- **Only the tip you saved in this browser.** When you save your settings on the Trade desk, the page keeps the tip as
+  you typed it (`localStorage` `rb_tip`: amount and route), not as the server answers it. A trade whose tips aren't
+  exactly that amount, on the route(s) you chose, isn't sent to the wallet: the trade is cancelled and the page asks
+  whether to send it without a tip instead, the usual way (prepared again without `sign_only`, so the wallet sends it
+  itself), so a trade, a sale included, is never stuck on a tip this browser doesn't know. That's checked before a
+  first buy's exits setup too, so nothing is paid for a trade the page refuses (and again after it, in case the saved
+  tip changed meanwhile). The guard checks the same (`tips` is that saved tip: each tip transfer must be its amount, to a route it names), so
+  an API that slipped a tip in (another amount, a route you didn't choose) gets no further than the page. A tip set on
+  another device needs saving once in this browser, and the settings say so until it is. And if your tip changed after
+  the check you looked at (a settings change in another tab), the trade isn't sent to the wallet: the new tip is shown
+  in the check, and you click again.
+- **RektBull sends only what it prepared.** `/send` takes the signed transaction only for the account's own approved
+  trade with a tip, only if its message is byte for byte the one RektBull checked and simulated
+  (`solana.checkSigned`), signed by the trade's wallet (Ed25519, checked). A wallet that changed it (some add their own
+  fees) gets a refusal, and nothing is sent. Then it goes to each route the trade tips (`privateSend.sendSolana`:
+  Jito as a single-transaction bundle, Sender's staked route), and the usual way at once if every one refuses it.
+  A route that gives no answer (a timeout, a dropped connection, after the request went out) may have taken it, so it
+  isn't a refusal: the trade waits for the grace period (`via: 'waiting'`) as below, rather than going where everyone
+  can see it. A refusal in the route's reply, an HTTP error, or a connection that never opened is a refusal.
+- **Marked sent before it goes anywhere.** The trade is marked sent (`submitted`, with its signature) before RektBull
+  sends it, so it can't be cancelled while it goes, and the confirmation worker follows it whatever happens next (it's
+  marked failed if it isn't seen onchain within 30 minutes). Then `sent_via` (`jito`, `sender`, `jito+sender` or
+  `public`) and `sent_at`. If the sending fails (no route and no node takes it), the answer says so and the trade stays
+  sent: the page sends it again (up to 3 tries, then the error), and a repeated send goes to the routes again, the same
+  transaction, which lands once. A repeat after a route took it never goes the usual way before the grace period, and
+  its answer gives what's left of it. Nor does a repeat that no route takes when nothing recorded the first send's
+  answer (it stopped after a route took it, before writing that down, or it's still on its way): a route may have it,
+  so the repeat answers `via: 'waiting'` with what's left of the grace period from when it was marked sent, and goes the
+  usual way only after it, and only if it hasn't landed. Only a trade's first send, when every route refused it, goes
+  the usual way at once.
+- **The usual way too, after the grace period.** If it hasn't landed after `PRIVATE_SEND_GRACE_MS`, the page sends the
+  same signed transaction once more with `public: true`, and RektBull sends it the usual way (`sent_via` gains
+  `+public`). The server checks both itself: before the grace period from `sent_at` it refuses (425), and if the
+  signature is already onchain (`getSignatureStatuses`) it doesn't send it (`via: 'landed'`). The page tries again
+  after a failure (up to 6 times, waiting 2 to 16 seconds) while the trade is still sent and not settled. It's the same
+  signature, so it lands once at most. (The page holds the signed transaction, so a restart of the server loses
+  nothing.)
+- **Jito's rate limit is shared.** These sends use the same regions, one request a second each, as the executor's
+  fills: a user's send waits at most `JITO_WAIT_MS` for a free region and otherwise goes through Sender or the usual
+  way at once.
+- **Too big with the tip:** with exits in the same transaction (Solana's 1,232 bytes), the tip is left out first,
+  saying so, and the exits kept, whether it's too big as first built or once its compute unit price is set (which can
+  add the price instruction).
 
 ## Settings
 
 - **`MEME_PRIVATE_SEND`:** JSON, chain to privacy RPC URLs, e.g.
   `{"bsc":["https://rpc.48.club","https://bsc.blockrazor.xyz/fullprivacy"]}`.
   Use `{}` for none. Only `https://` URLs count.
-- **`SOLANA_JITO_URL`:** Jito's block engine, global or regional (Jito lists
-  Amsterdam, Dublin, Frankfurt, London, New York, Salt Lake City, Singapore
-  and Tokyo). Use `off` for none.
-- **`SOLANA_JITO_TIP_MAX_LAMPORTS`:** the most one fill tips (default 200,000).
+- **`SOLANA_JITO_URL`:** Jito's block engines, comma-separated. By default all
+  8 regions, nearest the trade service (us-central1) first: New York, Salt Lake
+  City, London, Dublin, Amsterdam, Frankfurt, Tokyo, Singapore. Use `off` for
+  none.
+- **`SOLANA_JITO_TIP_MAX_LAMPORTS`:** the most one fill tips Jito (default 200,000).
+- **`HELIUS_SENDER_URL`:** Helius Sender's endpoint with RektBull's Helius key
+  in it (`https://beta.helius-rpc.com/fast?api-key=…`). A secret: the
+  environment's secret settings, never the repo or chat. Set on the trade
+  service (fills, budget copies) and on the API (the Trade desk's tips, which
+  the API prepares and sends). Unset (the default), Sender isn't used: on the
+  API, a Trade desk tip on Sender is left out, and the preview says so.
+- **`SOLANA_SENDER_TIP_LAMPORTS`:** Sender's tip (default 5,000, never less).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
 
@@ -228,9 +389,32 @@ sets `MEME_PRIVATE_SEND` to `{}` and `SOLANA_JITO_URL` to `off`: otherwise the
 signed fills go to 48 Club and BlockRazor (BNB Chain) or to Jito, with a tip
 of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 
-None of these is a secret. No key is needed for the defaults.
+None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defaults.
 
 ## Tests
+
+- **`test/solanaTrading.test.js`** (your tip): the transfers to Jito's and Sender's own tip accounts, at the amount
+  chosen, in the transaction's own keys, with a compute unit price for Sender, shown in SOL and dollars; none for a
+  wallet that can only sign and send, none when unset, a route that's off left out saying so, the tip counted in what
+  the wallet needs, a sale's tip; a signed transaction sent only if it's exactly the one prepared, signed by the
+  wallet; through the API: the setting's bounds, the trade marked sent before it goes to Jito and no longer
+  cancellable, a repeated send to the same route with the record unchanged (and, within Jito's spacing, not the usual
+  way before the grace period), the usual way refused before the grace period and skipped once it has landed, then
+  sent once, the usual way at once when Jito refuses, not when Jito gives no answer (held for the grace period), a send
+  no route or node takes kept as sent and sent again, a
+  repeat no route takes after an unrecorded send held for the grace period (then skipped once it has landed, else sent
+  the usual way once), a trade with no tip refused.
+- **`test/signingGuard.test.js`**: on the Trade desk's tipped trade, a tip to a pinned tip account within the cap is let
+  through, one per route, only at the amount and on the route(s) saved in this browser; over the cap, another amount,
+  a route not chosen, no saved tip, two to the same route, or SOL to any other account is refused, and so is a tip on
+  any other page's signature.
+- **`test/browser/solanaTip.js`** (in Chromium): the tip set in the Trade desk's settings, shown in the preview,
+  signed (only signed) by a stand-in wallet with a real test key, checked by the server, sent to Jito, then the usual
+  way after the grace period, recorded as `jito+public`; then the tip changed elsewhere: shown again in the check, and
+  on the next click the page asks first: declined, nothing signed or sent and the trade cancelled; agreed, the same
+  trade prepared again without a tip and sent by the wallet itself.
+- **`test/privateSend.test.js`**: a route that gives no answer is reported as maybe holding it (`unsure`); a refusal, an
+  HTTP error, a connection that never opened, or RektBull's own limit is a plain no.
 
 - **`test/memeOrders.test.js`, step 9** (BNB Chain):
   - each fill goes to both privacy RPCs and not the public mempool, with the
@@ -241,10 +425,15 @@ None of these is a secret. No key is needed for the defaults.
     transaction is;
   - when the usual way refuses the earlier fill, both fail and the later is
     filled again at once with a fresh nonce;
+  - a fill failed that way that lands after all, within 30 minutes, is
+    recorded once (its delivery, the router's filled amount, one alert); past
+    the 30 minutes, or reverted, it's read no more;
   - when both relays refuse, the fill is sent the usual way at once.
 - **`test/solanaOrders.test.js`, steps 3 and 7:**
-  - a stop-loss goes to Jito as a bundle, tipping the 75th percentile from the
-    executor to a tip account named in the transaction;
+  - a stop-loss goes to Jito as a bundle and to Helius Sender's staked route,
+    the same signed transaction, tipping Jito's 75th percentile and Sender's
+    5,000 lamports from the executor to tip accounts named in the transaction,
+    with a compute-unit price;
   - after the grace period, the same transaction is sent the usual way;
   - when Jito refuses a limit buy (tipping the median), it's sent the usual way
     at once.
@@ -252,5 +441,13 @@ None of these is a secret. No key is needed for the defaults.
   - only `https://` relays count;
   - "already known" counts as accepted;
   - the tip's bounds;
-  - Jito sends are spaced a second apart;
+  - Jito's 8 regions by default; sends at the same moment take different
+    regions, none waits for a busy one, and a rate-limited region is passed
+    over for the next;
+  - Sender: off until set, https only, always staked-only with MEV Protect,
+    never under its minimum tip;
+  - both routes at once, either taking it enough;
   - a refusal is reported, not thrown.
+- **`test/sniper.test.js`:** a budget trade keeps its signed transaction; one
+  sent privately that hasn't landed is sent the usual way after the grace
+  period, once.

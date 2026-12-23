@@ -7,9 +7,14 @@
  *     without broadcasting them (MEME_PRIVATE_SEND; by default 48 Club's and
  *     BlockRazor's "full privacy" mode, both listed as free by BNB Chain's MEV
  *     guide). The same signed transaction goes to each; only one can land.
- *   - Solana: Jito's sendTransaction with bundleOnly=true (SOLANA_JITO_URL), a
- *     single-transaction bundle that runs whole or not at all, with a tip to a
- *     Jito tip account in the same transaction, paid by RektBull's executor.
+ *   - Solana: Jito's sendTransaction with bundleOnly=true (SOLANA_JITO_URL: one
+ *     block engine or several, by region), a single-transaction bundle that runs
+ *     whole or not at all, with a tip to a Jito tip account in the same
+ *     transaction, paid by RektBull's executor. Jito allows one send a second
+ *     from an address in each region, so each send takes the region free
+ *     soonest. And at the same time, when HELIUS_SENDER_URL is set, Helius
+ *     Sender's staked route (swqos_only, mev-protect), with Helius's own tip in
+ *     the same transaction: the same signed transaction, so it lands once.
  *   - Base: none by default. Its sequencer orders transactions and there is no
  *     public mempool to watch.
  *
@@ -21,7 +26,8 @@
  */
 const axios = require('axios');
 const env = require('../config/env');
-const { track } = require('../providers/usage');
+const usage = require('../providers/usage');
+const track = (provider, fn) => usage.track(provider, fn); // read at each call (a test can watch what's counted)
 const { cached } = require('../lib/cache');
 const logger = require('../config/logger');
 
@@ -70,14 +76,17 @@ async function sendEvm(chain, raw) {
 
 /* ── Jito (Solana) ── */
 
-const jitoUrl = () => (env.solanaJitoUrl || '').replace(/\/+$/, '');
+/** Jito's block engines (SOLANA_JITO_URL, comma-separated): one a second from an address in each. */
+const jitoUrls = () => String(env.solanaJitoUrl || '').split(',').map(u => u.trim().replace(/\/+$/, '')).filter(u => /^https:\/\//.test(u));
 const JITO_MIN_TIP = 1000; // lamports: Jito's minimum for a bundle
-let lastJitoSend = 0;
+const JITO_SPACING_MS = 1100; // Jito's limit: one request a second from an address, per region
+const JITO_WAIT_MS = 300; // the longest a send waits for a region to be free; longer, it goes the other ways at once
+const nextFree = new Map(); // block engine → when it may be sent to again
 
 /** Jito's tip accounts (8), from the block engine, kept a day. Never in a lookup table (Jito's rule). */
 async function tipAccounts() {
   return cached('jito:tip_accounts', 86_400, async () => {
-    const data = await track('jito', () => transport(`${jitoUrl()}/api/v1/getTipAccounts`, { jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }, 5000));
+    const data = await track('jito', () => transport(`${jitoUrls()[0]}/api/v1/getTipAccounts`, { jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }, 5000));
     const list = [].concat(data?.result || []).filter(a => typeof a === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a));
     if (!list.length) throw new Error('Jito gave no tip accounts');
     return list;
@@ -86,8 +95,8 @@ async function tipAccounts() {
 
 /**
  * The tip for a fill, in lamports: what bundles that landed lately paid (Jito's tip floor, kept a minute), the 75th
- * percentile for an exit that must land (a stop-loss, a Meme Watch exit), else the 50th; at least Jito's minimum,
- * at most SOLANA_JITO_TIP_MAX_LAMPORTS.
+ * percentile for one that's a race or must land (copies, snipes, stop-losses, Meme Watch exits), else the 50th; at
+ * least Jito's minimum, at most SOLANA_JITO_TIP_MAX_LAMPORTS.
  */
 async function tipLamports(urgent) {
   const max = Math.max(JITO_MIN_TIP, env.solanaJitoTipMaxLamports);
@@ -108,25 +117,200 @@ async function tipLamports(urgent) {
 }
 
 /** Whether Solana fills go through Jito. */
-const jitoOn = () => !!jitoUrl();
+const jitoOn = () => jitoUrls().length > 0;
 
 /**
- * A signed Solana transaction (base64, with its tip in it) to Jito as a single-transaction bundle: { ok, error }.
- * Jito allows one request a second from an address, so sends are spaced.
+ * The block engine a send may use now: the one free soonest, held for it at once (so sends at the same moment take
+ * different regions), or null when none is free within JITO_WAIT_MS. Skip: block engines that just refused.
+ */
+function takeRegion(skip = []) {
+  const now = Date.now();
+  const free = jitoUrls().filter(u => !skip.includes(u)).map(u => ({ u, at: Math.max(now, nextFree.get(u) || 0) })).sort((a, b) => a.at - b.at)[0];
+  if (!free || free.at - now > JITO_WAIT_MS) return null;
+  nextFree.set(free.u, free.at + JITO_SPACING_MS);
+  return free;
+}
+
+/**
+ * A signed Solana transaction (base64, with its tip in it) to Jito as a single-transaction bundle: { ok, error, region }.
+ * Each send takes the block engine free soonest (one a second each, Jito's limit); one that says it's rate limited is
+ * held a second more and the next free one tried, once. None free: { ok: false }, at once, so nothing waits on Jito.
  */
 async function sendJito(wire) {
-  const wait = lastJitoSend + 1100 - Date.now();
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  lastJitoSend = Date.now();
+  const tried = [];
+  let error = 'every Jito block engine was used in the last second';
+  let unsure = false;
+  for (let i = 0; i < 2; i++) {
+    const r = takeRegion(tried);
+    if (!r) break;
+    tried.push(r.u);
+    if (r.at > Date.now()) await new Promise(res => setTimeout(res, r.at - Date.now()));
+    const sent = { at: false };
+    try {
+      // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+      await track('jito', async () => {
+        sent.at = true;
+        const data = await transport(`${r.u}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000);
+        if (data?.error) throw Object.assign(new Error(data.error.message || 'refused'), { refused: true, limited: /rate.?limit|congested|too many/i.test(data.error.message || '') });
+      });
+      return { ok: true, region: host(r.u) };
+    } catch (err) {
+      error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+      unsure = unsure || mayHaveTaken(err, sent.at);
+      if (!(err.limited || err.response?.status === 429)) break;
+      nextFree.set(r.u, Date.now() + JITO_SPACING_MS);
+    }
+  }
+  logger.warn('private send: Jito didn\'t take a fill', { error, unsure });
+  return unsure ? { ok: false, error, unsure } : { ok: false, error };
+}
+
+/**
+ * Whether a route may hold a transaction it didn't say it took: sent, but no reply came (a timeout, a dropped
+ * connection), so it may have taken it and the reply was lost. A refusal in its reply, an HTTP error, or a connection
+ * that never opened (refused, no such host) is a definite no (#207 review).
+ */
+const NEVER_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+const mayHaveTaken = (err, sent) => sent && !err.refused && !err.response && !NEVER_CONNECTED.has(err.code) && !NEVER_CONNECTED.has(err.cause?.code);
+
+/**
+ * Jito's 8 tip accounts on mainnet (docs.jito.wtf/lowlatencytxnsend, getTipAccounts' example, read 21 December 2026:
+ * "The tip accounts have remained constant"). A trade the user signs tips only one of these (or Sender's, below), the
+ * same list the browser's signing guard pins (public/guard.js), never one read at the time.
+ */
+const JITO_TIP_ACCOUNTS = Object.freeze([
+  '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5', 'HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe',
+  'Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY', 'ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49',
+  'DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh', 'ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt',
+  'DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL', '3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT',
+]);
+const USER_TIP_MAX_LAMPORTS = 10_000_000; // the most a user can tip a route on a trade: 0.01 SOL (the guard's cap too)
+
+/* ── Helius Sender (Solana) ── */
+
+// Helius Sender's tip accounts on mainnet (helius.dev/docs/sending-transactions/sender, read 21 December 2026).
+const SENDER_TIP_ACCOUNTS = Object.freeze([
+  '4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE', 'D2L6yPZ2FmmmTKPgzaMKdhu6EWZcTpLy1Vhx8uvZe7NZ',
+  '9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta', '5VY91ws6B2hMmBFRsXkoAAdsPHBJwRfBht4DXox3xkwn',
+  '2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD', '2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ',
+  'wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF', '3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT',
+  '4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey', '4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or',
+]);
+const SENDER_MIN_TIP = 5000; // lamports: Sender's minimum on its staked-only (swqos_only) route
+
+/** Helius Sender's URL (HELIUS_SENDER_URL, a secret: the key is in it) with its staked-only and MEV Protect routing, or ''. */
+function senderUrl() {
+  const raw = String(env.heliusSenderUrl || '').trim();
+  if (!/^https:\/\//.test(raw)) return '';
   try {
-    const data = await track('jito', () => transport(`${jitoUrl()}/api/v1/transactions?bundleOnly=true`, { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64' }] }, 5000));
-    if (data?.error) throw new Error(data.error.message || 'refused');
+    const u = new URL(raw);
+    u.searchParams.set('swqos_only', 'true');
+    u.searchParams.set('mev-protect', 'true');
+    return u.toString();
+  } catch { return ''; }
+}
+
+/** Whether Solana fills also go through Helius Sender. */
+const senderOn = () => !!senderUrl();
+
+/** Sender's tip: one of its tip accounts, at random, and SOLANA_SENDER_TIP_LAMPORTS (at least Sender's minimum). */
+function senderTip() {
+  return { account: SENDER_TIP_ACCOUNTS[require('crypto').randomInt(SENDER_TIP_ACCOUNTS.length)], lamports: Math.max(SENDER_MIN_TIP, Number(env.solanaSenderTipLamports) || 0) };
+}
+
+/** The least priority price (micro-lamports a unit) a fill may have: Sender refuses one with no compute-unit price. */
+const leastPriorityPrice = () => (senderOn() ? 1 : 0);
+
+/**
+ * Text from Sender's reply with its URL and key taken out (the key is in HELIUS_SENDER_URL, a secret), before it's
+ * logged or kept: the configured URL, its query values, any URL, and anything written as a key.
+ */
+function scrubSender(text) {
+  let s = String(text);
+  const raw = String(env.heliusSenderUrl || '').trim();
+  if (raw) {
+    s = s.split(raw).join('[Sender URL]');
+    try { for (const v of new URL(raw).searchParams.values()) if (v.length >= 6) s = s.split(v).join('[key]'); } catch { /* not a URL: nothing more to take out */ }
+  }
+  return s.replace(/https?:\/\/\S+/gi, '[URL]').replace(/(api[-_]?key|apikey|token|key)([=:]\s*)[^\s&"',]+/gi, '$1$2[key]');
+}
+
+/** A signed Solana transaction (base64, with Sender's tip in it) to Helius Sender: { ok, error }. Never thrown. */
+async function sendSender(wire) {
+  const sent = { at: false };
+  try {
+    // A refusal in the reply is thrown inside the count, so the Services screen counts it as an error.
+    await track('helius-sender', async () => {
+      sent.at = true;
+      const data = await transport(senderUrl(), { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [wire, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }] }, 5000);
+      if (data?.error) throw Object.assign(new Error(scrubSender(data.error.message || 'refused')), { refused: true });
+    });
     return { ok: true };
   } catch (err) {
-    const error = (err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
-    logger.warn('private send: Jito refused a fill', { error });
-    return { ok: false, error };
+    const error = scrubSender(err.response?.status ? `HTTP ${err.response.status}` : err.message || String(err)).slice(0, 200);
+    const unsure = mayHaveTaken(err, sent.at);
+    logger.warn('private send: Helius Sender didn\'t take a fill', { error, unsure });
+    return unsure ? { ok: false, error, unsure } : { ok: false, error };
   }
+}
+
+/**
+ * The tips a Solana fill carries, in the fill itself (so they're paid only if it lands), each to an account named in
+ * the transaction, never a lookup table's: [{ route: 'jito' | 'sender', account, lamports }]. Jito's is left out when
+ * its tip accounts can't be read.
+ */
+async function solanaTips(urgent) {
+  const tips = [];
+  if (jitoOn()) {
+    try {
+      const accounts = await tipAccounts();
+      tips.push({ route: 'jito', account: accounts[require('crypto').randomInt(accounts.length)], lamports: await tipLamports(urgent) });
+    } catch (err) {
+      logger.warn('private send: Jito\'s tip accounts not read; not through Jito', { error: err.message });
+    }
+  }
+  if (senderOn()) tips.push({ route: 'sender', ...senderTip() });
+  return tips;
+}
+
+/**
+ * The tips a trade the user signs carries, from their own settings (trade/rules.js send_tip_lamports, send_tip_route):
+ * { tips: [{ route, account, lamports }], note } for each route asked for that's on here, at the amount they chose,
+ * each to one of the route's own tip accounts at random. A route asked for that's off here is left out, saying so.
+ */
+function userTips({ send_tip_lamports: lamports, send_tip_route: route } = {}) {
+  const tips = [];
+  const off = [];
+  if (!(lamports > 0)) return { tips, note: null };
+  const pick = list => list[require('crypto').randomInt(list.length)];
+  if (route === 'jito' || route === 'both') {
+    if (jitoOn() && lamports >= JITO_MIN_TIP) tips.push({ route: 'jito', account: pick(JITO_TIP_ACCOUNTS), lamports });
+    else off.push('Jito isn\'t set up here (SOLANA_JITO_URL)');
+  }
+  if (route === 'sender' || route === 'both') {
+    if (senderOn() && lamports >= SENDER_MIN_TIP) tips.push({ route: 'sender', account: pick(SENDER_TIP_ACCOUNTS), lamports });
+    else off.push(senderOn() ? `Helius Sender takes at least ${SENDER_MIN_TIP} lamports` : 'Helius Sender isn\'t set up here (HELIUS_SENDER_URL)');
+  }
+  const note = off.length ? `${off.join('; ')}, so ${tips.length ? 'that route was left out' : 'no tip was added and the trade goes the usual way'}.` : null;
+  return { tips, note };
+}
+
+/** What a fill with these tips is recorded as sent through: 'jito', 'sender', 'jito+sender', or 'public' for none. */
+const viaOf = tips => tips.map(t => t.route).sort().join('+') || 'public';
+
+/**
+ * A signed Solana transaction to each route it carries a tip for, at the same time (the same transaction, so it lands
+ * once): { accepted: ['jito', 'sender'], unsure: [] }. `unsure`: routes that gave no answer, so may hold it anyway. None
+ * accepted and none unsure: the caller may send it the usual way at once.
+ */
+async function sendSolana(wire, tips) {
+  const routes = tips.map(t => t.route);
+  const results = await Promise.all([
+    routes.includes('jito') ? sendJito(wire).then(r => ({ route: 'jito', ...r })) : null,
+    routes.includes('sender') ? sendSender(wire).then(r => ({ route: 'sender', ...r })) : null,
+  ]);
+  const done = results.filter(Boolean);
+  return { accepted: done.filter(r => r.ok).map(r => r.route), unsure: done.filter(r => r.unsure).map(r => r.route) };
 }
 
 /**
@@ -165,7 +349,46 @@ function signerOf(rawTx) {
   try { return require('ethers').ethers.Transaction.from(rawTx).from.toLowerCase(); } catch { return null; }
 }
 
-async function noOpFor(rawTx, exec, p, label) {
+/**
+ * The most a budget no-op re-signed at a higher fee may pay per gas (OPEN_ITEMS 13), in wei: NOOP_MAX_FEE_GWEI_<CHAIN>,
+ * else these defaults. Above it, the no-op waits for fees to fall and the owners are told (noOpStuck).
+ */
+const NOOP_MAX_FEE_GWEI = { ethereum: 60, arbitrum: 1, base: 2, bsc: 10, robinhood: 1 };
+function noOpCeiling(chain) {
+  const v = Number(process.env[`NOOP_MAX_FEE_GWEI_${String(chain).toUpperCase()}`] || NOOP_MAX_FEE_GWEI[chain] || 0);
+  const wei = v * 1e9; // "Infinity", or so large it overflows: no ceiling (nothing re-priced, the owners told), never a throw
+  return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
+}
+/** A no-op not mined this long after it was signed is re-signed at a higher fee (noOpFor's `over`). */
+const NOOP_REPRICE_MS = 10 * 60_000;
+
+/**
+ * A budget no-op that can't be re-priced (the chain's ceiling) and still isn't mined: the owners are alerted, at most
+ * once a day for that chain and nonce, with how many of the executor's trades on that chain wait behind it (meme and
+ * DEX budgets share the executor) and how many of its trades are held by a no-op of their own.
+ */
+async function noOpStuck({ chain, label, signer, nonce, ceiling, error }) {
+  const db = require('../config/db');
+  const { rows } = await db.query(
+    `SELECT raw_tx, nonce, (noop_tx IS NOT NULL) AS noop FROM meme_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL
+     UNION ALL SELECT raw_tx, nonce, (noop_tx IS NOT NULL) AS noop FROM dex_budget_trades WHERE chain = $1 AND state = 'sent' AND nonce IS NOT NULL`, [chain]);
+  const mine = rows.filter(r => signedBy(r.raw_tx, signer));
+  const behind = mine.filter(r => Number(r.nonce) > Number(nonce)).length;
+  const withNoOp = mine.filter(r => r.noop).length;
+  const gwei = Number(ceiling) / 1e9;
+  await require('../alerts/owners').alertOwners({ monitorKind: 'budget_noop', source: 'RektBull\'s budget executor (trade service)' },
+    `noop_stuck:${chain}:${nonce}`, `A budget no-op on ${chain} isn't being mined`,
+    `The no-op at the executor's nonce ${nonce} on ${chain} (${label}) hasn't been mined, and ${error}${gwei > 0 ? ` (${gwei} gwei, NOOP_MAX_FEE_GWEI_${String(chain).toUpperCase()})` : ''}. ` +
+    `${behind} of the executor's trades on ${chain} wait behind it, exits included, and ${withNoOp} of its trades there are held by a no-op of their own. ` +
+    'It is sent again each pass and re-signed once fees allow; raising the ceiling lets it pay more now.');
+}
+
+/**
+ * over: a no-op already signed at this nonce that hasn't been mined (OPEN_ITEMS 13): this one is re-signed from its fees
+ * (30% up, and at least the chain's own now), never above `ceiling` (wei; noOpCeiling), and only if that still raises
+ * both fees by the 10% a node needs to take a replacement; else err.atCeiling, and nothing is signed.
+ */
+async function noOpFor(rawTx, exec, p, label, { over = null, ceiling = 0n } = {}) {
   const { ethers } = require('ethers');
   // Either of these is final (err.noNoOp): there can never be a no-op for this trade. Anything after (the fee read is
   // caught; the signature log, the signer) may work at the next try.
@@ -174,19 +397,41 @@ async function noOpFor(rawTx, exec, p, label) {
   try { orig = ethers.Transaction.from(rawTx); } catch (err) { throw never(`the trade's signed transaction can't be read: ${err.message}`); }
   // Only the account that signed the trade can use its nonce: never another (a changed executor) in its place.
   if (!orig.from || orig.from.toLowerCase() !== String(exec.address).toLowerCase()) throw never(`the trade was signed by ${orig.from}, not the executor now (${exec.address})`);
+  let prev = null;
+  if (over) {
+    try { prev = ethers.Transaction.from(over); } catch (err) { throw never(`the no-op to replace can't be read: ${err.message}`); }
+    if (prev.nonce !== orig.nonce || !prev.from || prev.from.toLowerCase() !== orig.from.toLowerCase()) throw never('the no-op to replace isn\'t at this trade\'s nonce');
+  }
+  const base = prev || orig;
   const fee = await p.getFeeData().catch(() => ({}));
   const up = (was, now) => { const x = (BigInt(was ?? 0n) * 13n) / 10n + 1n; return now != null && BigInt(now) > x ? BigInt(now) : x; };
   const t = { to: exec.address, value: 0n, data: '0x', nonce: orig.nonce, chainId: orig.chainId, gasLimit: 21_000n };
   if (orig.type === 2) {
-    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(orig.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(orig.maxFeePerGas, fee.maxFeePerGas) });
+    Object.assign(t, { type: 2, maxPriorityFeePerGas: up(base.maxPriorityFeePerGas, fee.maxPriorityFeePerGas), maxFeePerGas: up(base.maxFeePerGas, fee.maxFeePerGas) });
     if (t.maxFeePerGas < t.maxPriorityFeePerGas) t.maxFeePerGas = t.maxPriorityFeePerGas;
-  } else Object.assign(t, { type: 0, gasPrice: up(orig.gasPrice, fee.gasPrice) });
+  } else Object.assign(t, { type: 0, gasPrice: up(base.gasPrice, fee.gasPrice) });
+  if (prev) {
+    const cap = BigInt(ceiling || 0n);
+    const enough = (now, was) => BigInt(now) * 100n >= BigInt(was ?? 0n) * 110n;
+    if (t.type === 2) {
+      if (cap > 0n && t.maxFeePerGas > cap) t.maxFeePerGas = cap;
+      if (t.maxPriorityFeePerGas > t.maxFeePerGas) t.maxPriorityFeePerGas = t.maxFeePerGas;
+    } else if (cap > 0n && t.gasPrice > cap) t.gasPrice = cap;
+    const ok = cap > 0n && (t.type === 2
+      ? enough(t.maxFeePerGas, prev.maxFeePerGas) && enough(t.maxPriorityFeePerGas, prev.maxPriorityFeePerGas)
+      : enough(t.gasPrice, prev.gasPrice));
+    if (!ok) throw Object.assign(new Error(cap > 0n ? 'its fee can\'t be raised the 10% a node needs without going over the chain\'s ceiling' : 'no fee ceiling is set for this chain'), { atCeiling: true });
+  }
   await require('./signers').logSignature(exec.address, ethers.Transaction.from(t).unsignedHash, label);
   const raw = await exec.signer.signTransaction(t);
   return { raw, hash: ethers.keccak256(raw) };
 }
 
 module.exports = {
-  relays, relayName, sendEvm, graceMs, jitoOn, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
-  _setTransport: (post, getter) => { transport = post; if (getter) get = getter; lastJitoSend = 0; },
+  relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
+  noOpCeiling, NOOP_REPRICE_MS, noOpStuck,
+  senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
+  JITO_TIP_ACCOUNTS, USER_TIP_MAX_LAMPORTS, userTips,
+  _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },
+  _resetSpacing: () => nextFree.clear(),
 };

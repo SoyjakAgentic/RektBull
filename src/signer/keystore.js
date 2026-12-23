@@ -23,7 +23,7 @@ const logger = require('../config/logger');
 const ledger = require('./ledger');
 const { kmsClient, wrapping, N } = require('../trade/kmsSigner'); // KMS is reached only through kmsSigner.js
 
-const VENUES = { hyperliquid: /^hl-agent-[0-9a-f]{32}$/ };
+const VENUES = { hyperliquid: /^hl-agent-[0-9a-f]{32}$/, gmx: /^gmx-sub-[0-9a-f]{32}$/ };
 const WRAP_KEY = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}\/cryptoKeys\/[A-Za-z0-9_-]{1,63}$/;
 const ACCOUNT = /^[0-9]{1,18}$/;
 const ADDR = /^0x[0-9a-f]{40}$/;
@@ -124,11 +124,12 @@ async function make(req) {
   return (await existing()) || no('That agent key couldn\'t be made.', 503, 'agent_key_unavailable'); // made at the same moment
 }
 
-/** The live key with this id and address, without opening it: refused once shredded (the grant then ends). */
-async function live(keyId, agent) {
-  if (!VENUES.hyperliquid.test(String(keyId || ''))) no('That isn\'t an agent key RektBull made.', 503, 'agent_key_mismatch');
+/** The live key with this id and address on this venue, without opening it: refused once shredded (the grant then ends). */
+async function live(keyId, agent, venue = 'hyperliquid') {
+  if (!VENUES[venue] || !VENUES[venue].test(String(keyId || ''))) no('That isn\'t an agent key RektBull made.', 503, 'agent_key_mismatch');
   const { rows: [r] } = await ledger.query('SELECT * FROM signer.agent_keys WHERE key_id = $1', [keyId]);
   if (!r) no('The signing service holds no agent key by that id.', 503, 'agent_key_mismatch');
+  if (r.venue !== venue) no('That key is for another venue.', 503, 'agent_key_mismatch');
   if (r.shredded_at) no('This grant\'s agent key was shredded.', 409, 'agent_key_disabled');
   if (!ADDR.test(String(agent || '')) || r.address !== String(agent).toLowerCase()) no(`The signing service's key is ${r.address}, but the grant approved ${agent}.`, 503, 'agent_key_mismatch');
   return r;

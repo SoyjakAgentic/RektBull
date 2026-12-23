@@ -236,6 +236,16 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
   wrapped (ERC-7739) and in the session envelope, is accepted.
 - `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks
+(the answer names that wallet and that list; if either has changed by the time it arrives, the page asks again); then it
+ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
+stop copying automatically (copying by hand, which the user's own wallet signs, carries on). Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking. A Session Key being
+recorded at that moment (`auto.start`) checks, in its own transaction and with the account row locked as the unlink
+locks it, that the wallet is still linked, and records nothing if it isn't (409 `wallet_changed`); the Hyperliquid and
+Aster grants check the same.
+
 ## Copy trading
 
 The owner approved this on 3 December 2026, widening the Session Key exception (CLAUDE.md) to copy trading,
@@ -268,25 +278,71 @@ carries a query of its own (`_`) and always reaches Polymarket.
 fills, with the order's owner (`maker`: the trader's Polymarket wallet, whether their order rested or crossed) indexed.
 The trade service subscribes to those logs on Polygon over `POLYMARKET_COPY_STREAM_WS` (`eth_subscribe`, through
 `providers/evmStream.js`), filtered to the exchanges RektBull's orders are signed for (`polymarket/contracts.js`) and
-the followed traders' wallets, 100 to a filter: only their fills are pushed. A log only starts a read
-(`copy.readNow`): the trader's trades are read at once, and again each second until the Data API has the
-transaction (it indexes a trade about 1 to 3 seconds after its block), for up to 20 seconds; what's copied is what the
-Data API says, recorded and deduplicated as on the poll, with `via` = `stream`. A log from a block that's undone is
+the followed traders' wallets, 100 to a filter: only their fills are pushed. A log from a block that's undone is
 ignored. Measured on 19 December 2026: a fill's log arrived 0.1 to 0.7 seconds after its block, 0.4 to 0.8 seconds
 before Polymarket's own real-time site feed showed the same trade.
+- **Copied from the fill** (`copy.readNow`, `fromFills`). The log's data says what filled: the order's `side` (0 a buy:
+  it gave `makerAmountFilled` pUSD for `takerAmountFilled` shares; 1 a sale: shares for pUSD; both 6 decimals) and
+  the outcome's `tokenId`. Every order a match fills logs its own OrderFilled, its owner as `maker` (the taker's order
+  too, with the exchange as its `taker`), so a trader's fills in one transaction, outcome and side, added up, are the
+  trade the Data API records: on 20 December 2026, live fills on Polygon gave the same side, token, shares and price
+  as the Data API for each trader checked, the fee logged apart (`fee`, not taken from the amounts). That trade is
+  recorded at once with `via` = `fill` (deduplicated with the Data API's on the same key: transaction, outcome, side),
+  its market named by its token through Gamma (`markets?clob_token_ids=`, cached an hour; only a market whose own
+  token list holds it), and copied as any signal is. Not before the trader's first read (it sets where copying
+  starts), and not a trade whose market Gamma can't name or whose log can't be read: the Data API's read records those.
+  A fill's time is the block's when the node gives it in the log (`blockTimestamp`), else when the log arrived.
+- **The Data API checks each fill.** The trader is then read from the Data API as before, a second after the fill and
+  again each second until it shows every one of those transactions, for up to 20 seconds (the poll after that). When it
+  shows a trade recorded from its fill, that's the fill's check: `confirmed_at` is set and the Data API's block time
+  kept; a gap between the two (shares off by over 1%, or price by over half a cent) is logged, and a transaction the Data
+  API shows as another outcome or side of a market its fills named is recorded but never copied a second time (logged
+  too); another market traded in the same transaction is another trade, copied as usual. The copy has already
+  been made from the fill: like every onchain copy, it trusts the provider's node to report the exchanges' logs as
+  they are. A fill the Data API hasn't shown 10 minutes on is counted in the copy delays (`unconfirmed`) and named on
+  the admin panel's Health tab, which says apart how many of them had copy orders sent (`unconfirmed_sent`: signed, its `signed_at`
+  set just before it's posted, and so maybe sent, including one the service stopped before posting; one recorded and
+  never signed, or whose signing failed, isn't counted, though its hash is kept before signing, to read it back): the
+  first is about the trader's trade, the second about what was done for followers. A trade the Data API shows that no fill named is recorded with `via` = `stream`, and
+  copied then. `POLYMARKET_COPY_FROM_FILLS` = `false` copies only what the Data API shows (the log just starts the
+  read).
 - **Why logs, not Polymarket's feed.** Polymarket's real-time feed (RTDS, `ws-live-data.polymarket.com`) also pushes
   every trade with the trader's wallet, free, but its trades topic isn't in Polymarket's documentation, and RTDS is
   being moved to PolyBolt, which carries only prices (its comments stream is retired with no replacement). The logs are
   the exchange's own record, and as fast.
 - **The provider sees which wallets are followed** (as it does the Wallet Tracker's); Polymarket isn't told.
-- **Spacing.** One read of a trader at a time (a Postgres lock per trader, shared with the poll), one trader at most
-  every `POLYMARKET_COPY_STREAM_GAP_MS` (a burst of fills is one read), `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in
-  all, four at once.
+- **Spacing.** One read of a trader at a time (a lease on the trader's row, shared with the poll, `lib/readLease.js`; it
+  lapses after 60 seconds if its holder stops, and keeps no database connection while the read runs), a burst of fills one
+  read (300 ms after the first; each trade is copied once whatever reads it). A read whose lease lapsed while it ran (a
+  paused process) and is now another read's writes nothing more (#206 review): each trade it records, each copy order it
+  records before sending, and its read point are written only while the lease is still its own (`lease.fence`), and
+  the lease is checked again, and renewed for its 60 seconds, just before each copy is signed, and the order is posted
+  only if that check started under 45 seconds before (`lease.held`, by both the process's monotonic clock and the wall
+  clock, which keeps counting while the machine is suspended), so with at least 15
+  seconds of the lease left no other read can have taken the trader: it can't copy a trade after a later read has
+  copied the trader's next one, even if it paused between signing and posting (a copy recorded but not sent is
+  skipped, saying why). A trade it recorded but hadn't copied yet is
+  never copied late: the copy is recorded as skipped, saying why (the next read doesn't take it as new), one trader at most every `POLYMARKET_COPY_STREAM_GAP_MS` unless the read copies from
+  its fills, `POLYMARKET_COPY_STREAM_READS_PER_MINUTE` in all, four at once.
 - **The backstop.** The poll stays: while the feed is live (connected, every filter subscribed, the node answering its
-  checks every 4 minutes), a trader it has covered since their last read is read every `POLYMARKET_COPY_BACKSTOP_MS`
+  checks every 4 minutes), a trader it has covered since their last read (from the pass that subscribed them, `lib/feedCoverage.js`) is read every `POLYMARKET_COPY_BACKSTOP_MS`
   (30 seconds) instead of every 15. Once it drops, goes quiet for 5½ minutes (it's opened again) or reaches
   `POLYMARKET_COPY_STREAM_DAILY_LOGS` in a UTC day (it closes until the next), every trader is read every 15 seconds
-  until the feed has been live since their next read.
+  until the feed has been live since their next read. The day's count is kept in the shared cache, and an instance that
+  takes over the feed (a restart, or another instance) starts from it, read from the database itself, so the allowance isn't spent twice in a day, and a count that can't be
+  read opens nothing until it is. The shared count is kept ahead of the logs (#206 review): a block of them (1% of the
+  day's limit, at least 50) is added to it before they're counted, the next block once half is used, and with no block
+  left (the count's writes failing) the feed closes until one is added. An instance that stops without saving (a crash)
+  so leaves a count that already holds all it used, and at most a block more: however often the feed changes hands,
+  the day's limit is never exceeded. One that gives up the feed cleanly sets the count back to what it used, on its
+  lock's connection before the lock, once any count write still under way has finished (so a block written as it
+  stops is given back too). The next day's first block is added too, as soon as the day's own is (from the
+  start of each day, not left to its last minutes: a process held up across midnight finds the new day's block already
+  counted; a block written as midnight passes is the new day's own, never kept as the next day's), and in the day's
+  last minute the feed is open only once that block is (closed over midnight otherwise, by a timer of its own set for that
+  minute, so a slow pass or a quiet minute never leaves it open; a process held up past midnight closes it when it runs
+  again, unless the new day has a block, and a log counted with no block for it closes the feed and is saved to the
+  shared count at once).
 - One trade service instance streams (a Postgres advisory lock); its state is in the shared cache for the others and
   the admin panel's Health tab, which shows how long copies took over 7 days (`copy.delays()`: from the trade's block
   time to the signal, by how it was found, and to the automatic copy). With no follows, there's no connection.
@@ -328,19 +384,42 @@ never waits.
   on again with it. While they stay on, only that wallet can make the follow copy more (automatic turned on, a larger
   order or price limit, a shorter time left or a smaller trade from the trader, sales followed; `other_wallet`
   otherwise); copying less, and turning thin books off, are open to any wallet signed in to the account. A copied sale
-  into a thin book whose thin-books choice can't be read sells nothing and says so, so the user can sell it themselves.
+  into a thin book whose thin-books choice can't be read sells nothing yet and says so (it's tried again, below).
 - **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
   planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
-  may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
+  may have just landed): a copied sale says so, and that it's tried again (below).
 - **Each trade is copied with the follow as it is then**, read again per trade, so a stop or a change saved during a
   pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass reads it
   again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
-  it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
+  it's a failed copy on the page; a sale says nothing was sold yet and that it's tried again (below).
+- **A copied sale that failed on a read is tried again** (`retrySales` in `src/polymarket/copy.js`): one that failed
+  because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, or whose hold
+  couldn't be started or was lost, before anything was signed. So is one whose settings changed while it was priced, and
+  one sized more than 5 seconds before it would go out (a sale the user made by hand meanwhile might not be counted):
+  checked after its hold is taken and again after the hold's checks, before anything is signed, and it's sized again
+  from a fresh read. Found that late once it's signed, it's never posted, and it isn't tried again (as for a hold lost
+  then). It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
+  first try (copyOne), for as long as the trader's sale is recent enough to copy (`POLYMARKET_COPY_MAX_AGE_S`) and the
+  trader hasn't traded that outcome since, by when the trades were made, not when RektBull found them: a later trade
+  of theirs there is copied in its own order, never after a sale that came before it. A sale that can't be tried again
+  for that reason doesn't take a place in the pass's batch of traders to try. The try takes over the same copy order, so a trade is still copied at most once. A try that
+  fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
+  The page says so, and that the user can sell it themselves to get out now.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
-- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader (and still
-  in the wallet), in the same share as the trader sold of their position (all of it when they sold out, or when
-  what would be left is under the market's minimum order), fill-and-kill at no less than the trader's price minus
+- **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
+  Deposit Wallet (and still in the wallet), less what the user sold of that outcome by hand since. The wallet's history
+  in the outcome is replayed in order from copying's first buy there (`claims` in `src/polymarket/copy.js`; a copied
+  order at when it was signed, just before it was posted, since it can't be matched earlier): a copied
+  buy adds to its follow's claim, a copied sale Polymarket answered as filled takes off it (and the wallet's sale it shows
+  up as isn't the user's), and any other sale by the wallet is the user's, taken off the claims copying has at that
+  moment, shared between the follows in proportion. So a hand sale counts once, against copying's shares first, and
+  only against those copying held then; buying it again by hand never makes shares copying's to sell. A copied sale
+  still unresolved counts as the user's, so it can only lower a claim. This runs whatever Polymarket's positions show
+  (they can lag, or leave the outcome out). It's sold in the same share as the trader sold of their position (all of it when they sold out, or when
+  what would be left is under the market's minimum order). What the trader has left is the lower of Polygon's own
+  figure (`balanceOf` on the contract holding that market's shares, at the latest block) and the Data API's positions,
+  which can lag a sale seen first in its fill; the Data API's alone when Polygon can't be read. Fill-and-kill at no less than the trader's price minus
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
   user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
   in full until it's read back (one left `sending` when the service stopped mid-send is read back too, ten minutes
@@ -361,8 +440,56 @@ never waits.
 withdraw. Which trades are copied, the limits, the stop date and the region are RektBull's trade service's rules,
 not onchain, and the page says so; the most a user can lose is what's in their Polymarket wallet.
 
-**Stopping** a follow is never blocked; what copying bought stays in the wallet. The admin panel's
+**Stopping** a follow is never blocked; what copying bought stays in the wallet. Each order the Session Key signs
+(a copy, or one of the AI's entries) reads the key, and a copy reads its follow too, just before it's signed. Both
+rows are held (`FOR SHARE`, `withKeyHeld` in `src/polymarket/auto.js`) until Polymarket answers. A stop, a follow
+stopped or a wallet change that lands meanwhile waits for that one order (its signing and Polymarket's post, which times
+out at 15 seconds; the key's API credentials are loaded before anything is held), and nothing is signed after it. The
+hold's connection is checked before the order's hash is kept, again once it's kept (just before signing) and just
+before it's posted: lost, its rows are no longer held (a stop may have gone through), so nothing is signed or sent after.
+Each check waits at most 2 seconds for an answer (no answer counts as lost), and the database itself ends a hold left
+idle for 90 seconds, so a connection that died unseen can't keep a stop waiting. A copy's read lease is checked last,
+after that check, just before the post. A copy is sent only with the settings it was priced by: a change saved meanwhile
+(a smaller order, a tighter price limit, sales no longer followed) refuses it; a sale is refused only for the settings
+a sale uses (copying on, sales followed, the price limit, thin books), not a buy's amount or market filters, and a sale
+refused so is tried again with the settings as they are then (below). The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
+
+## Up or Down
+
+Polymarket's short crypto markets ask whether a coin ends a window at or above where it began. The Predictions page has
+a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GET /v1/polymarket/updown?coin=&interval=`):
+
+- **Coins and windows:** Bitcoin, Ethereum, Solana, XRP, Dogecoin, BNB and HYPE; 5 minutes, 15 minutes, 1 hour, 4 hours
+  and 1 day. Polymarket opens one market per coin and window, back to back. The card shows the open window and the next
+  one, with a countdown.
+- **Found by slug:** Polymarket names each window's event `{coin}-updown-{5m|15m|1h|4h|1d}-{start in unix seconds}`.
+  5-minute, 15-minute and hourly windows start on the clock (UTC). 4-hour windows start at midnight, 4, 8, 12, 16 and 20
+  o'clock New York time; daily ones at noon New York time. For those two the reader also tries an hour either side, for
+  the days the clocks change. (Read live from Gamma on 22 December 2026; Gamma's `end_date_min` filter was failing that
+  day, and without it a series lists old windows, so the reader asks by slug.)
+- **How a window resolves:** "Up" if Chainlink's 60-second average price (TWAP) of the coin at the end is at least the
+  one at the start, otherwise "Down". Polymarket's own rules text and resolution source (a Chainlink data stream) are
+  shown with each window, and they decide.
+- **Prices** are the live order book's best bid and ask for Up and for Down (2-second cache); the next window shows
+  Gamma's last prices. The card reads again every 5 seconds while it's on screen, and not for a minute after the API's
+  per-visitor limit (`API_RATE_LIMIT_PER_MINUTE`, 120 by default and at least 60, shared with the rest of the page)
+  refused a read. A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
+  until the chosen one's own read arrives (#217 review).
+- **Coinbase, for reference only:** the coin's price on Coinbase Exchange now, and the open of Coinbase's 1-minute
+  candle when the window began, each named. The card says that Chainlink's average decides, and it can differ from
+  Coinbase's, so a window can be decided the other way from what Coinbase shows. Gamma gives no "price to beat".
+- **Fees:** these markets carry Polymarket's own taker fee, `shares × rate × price × (1 − price)` from the market's
+  `feeSchedule` (5% for Bitcoin's 5- and 15-minute windows and 1% for the rest, on 22 December 2026; read from each
+  market, never assumed). The card shows it as a share of what's paid at today's price, with RektBull's main builder
+  fee on top. Makers pay no Polymarket fee.
+- **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
+  `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
+  signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. A prepared
+  bet is sent at most once: it's cleared as it's sent, so a send that fails after Polymarket took it (its answer
+  couldn't be recorded) needs a new preparation, never a second click, and the result names its own market. After
+  sending, the card keeps Polymarket's answer: a position shows only for what filled.
 
 ## Top traders, ranked by RektBull
 
@@ -435,6 +562,9 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/polymarketAuto.test.js`: the disclosures, turning it on and off, the AI's entries within the limits, the fee
   on fills only, region blocks, stopping; a `delayed` or lost answer counted in full and reconciled; the Predictions
   pause; and the plaintext key refused outside the tests.
+- `test/polymarketUpdown.test.js`: Up or Down windows' start times (on the clock, New York's 4-hour and noon windows,
+  winter and summer), the open and next window read by slug with their books, Coinbase's reference prices, and what's
+  said when a window, a book or Coinbase can't be read.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.
@@ -442,4 +572,5 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/browser/predictions.js`: the page in Chromium. It covers credentials
   from a ClobAuth signature, an order signed by the wallet and sent from the
   browser with correct L2 headers, and checks the server never stored the
-  credentials.
+  credentials. Up or Down: the open window with its fee and Coinbase's reference prices, and a bet on Up signed by the
+  wallet with the main builder code, sent once even when its answer can't be recorded.

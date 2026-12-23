@@ -302,6 +302,35 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(chain.sent.length, sentBefore2, 'not sent');
   } finally { slowPopulate = 0; }
   chain.setBudget(7n, { owner, validUntil: BigInt(p.validUntil), maxLossBps: 5000, maxImpactBps: 500, maxBuys: 5, executor, periodSecs: 86400, checker: '0x' + 'd0'.repeat(20), quote: WETH, perTradeMax: p.perTradeMax, periodMax: p.periodMax, totalMax: p.totalMax, minLiquidity: p.minLiquidity, maxMcap: p.maxMcap });
+  // Copying switched off while the coin's checks run (the followers are read alongside them): not bought (#205 review).
+  const checksService = require('../src/checks/service');
+  const realCoinChecks = checksService.coinChecks, realQuery = db.query;
+  // Switched off once the followers' budgets have been read, so the recheck before buying is what stops it (switched
+  // off before that read, it would end at "No copy budget follows this wallet", which CI's timing once did).
+  let budgetsRead;
+  db.query = function (sql, ...rest) {
+    const q = realQuery.call(this, sql, ...rest);
+    if (/FROM followed_wallets f JOIN dex_budgets/.test(sql)) budgetsRead = q;
+    return q;
+  };
+  checksService.coinChecks = async (...a) => {
+    const out = await realCoinChecks.apply(checksService, a);
+    assert.ok(budgetsRead, 'the followers\' budgets are read while the checks run');
+    await budgetsRead;
+    await realQuery.call(db, 'UPDATE followed_wallets SET auto_copy = false WHERE address = $1', [FOLLOWED]);
+    return out;
+  };
+  try {
+    const sentBefore = chain.sent.length;
+    const off = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'f3'.repeat(32), usd: 300, amount_whole: 100 });
+    const r = await budgets.fireCopy(off);
+    assert.match(r.results?.[0]?.skipped || '', /stopped copying this wallet automatically/, JSON.stringify(r));
+    assert.equal(chain.sent.length, sentBefore, 'nothing sent');
+  } finally {
+    checksService.coinChecks = realCoinChecks;
+    db.query = realQuery;
+    await db.query('UPDATE followed_wallets SET auto_copy = true WHERE address = $1', [FOLLOWED]);
+  }
   const s4 = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'ad'.repeat(32), usd: 300, amount_whole: 100 });
   assert.match((await budgets.fireCopy(s4)).results[0].skipped, /the checks service refused it: the budget doesn't name this service as its checker/);
   assert.equal(chain.sent.length, sent, 'nothing sent');
@@ -501,6 +530,52 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       assert.equal(n1.noop_tx, ethers.keccak256(chain.sent[sentAtStop].raw), 'recorded before it\'s sent');
       await budgets.confirmTrades();
       assert.equal(chain.sent.at(-1).raw, n1.noop_raw, 'the same no-op sent again at the next pass, never the buy');
+      // Not mined 10 minutes on (fees rose): re-signed at the same nonce with a higher fee, recorded before it's sent, the
+      // one it replaces kept (either may be mined). Up to the chain's ceiling (base: 2 gwei by default); past it, the
+      // owners are told how many trades wait behind it, and the last one is sent as it is (OPEN_ITEMS 13).
+      {
+        const fees = raw => { const x = ethers.Transaction.from(raw); return [x.maxFeePerGas, x.maxPriorityFeePerGas]; };
+        const stale = () => db.query(`UPDATE dex_budget_trades SET noop_at = now() - interval '11 minutes' WHERE id = $1`, [old.id]);
+        const told = [];
+        const stuckWas = privateSend.noOpStuck;
+        privateSend.noOpStuck = async x => { told.push(x); };
+        try {
+          await budgets.confirmTrades();
+          assert.equal((await noopOf()).noop_tx, n1.noop_tx, 'not yet 10 minutes: the same one');
+          let last = n1, raises = 0;
+          for (let i = 0; i < 6 && !told.length; i++) {
+            await stale();
+            const before = chain.sent.length;
+            await budgets.confirmTrades();
+            const now = (await db.query(`SELECT noop_tx, noop_raw, noop_prev, noop_at FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
+            assert.equal(chain.sent.length, before + 1, 'one transaction a pass');
+            if (now.noop_tx === last.noop_tx) { assert.equal(chain.sent.at(-1).raw, last.noop_raw, 'at the ceiling: the last one sent again'); break; }
+            raises++;
+            isNoOp(now.noop_raw, 'still a no-op at the buy\'s nonce');
+            assert.equal(chain.sent.at(-1).raw, now.noop_raw, 'the new one sent');
+            const [f1, p1] = fees(last.noop_raw), [f2, p2] = fees(now.noop_raw);
+            assert.ok(f2 * 100n >= f1 * 110n && p2 * 100n >= p1 * 110n, 'both fees raised at least the 10% a node needs');
+            assert.ok(f2 <= 2_000_000_000n, 'never over the ceiling');
+            assert.ok(now.noop_prev.includes(last.noop_tx), 'the one it replaced kept');
+            last = now;
+          }
+          assert.ok(raises >= 1, 're-priced at least once');
+          assert.equal(told.length, 1, 'the owners told once it can\'t be raised under the ceiling');
+          assert.equal(told[0].chain, old.chain);
+          assert.equal(Number(told[0].nonce), Number(ethers.Transaction.from(old.raw_tx).nonce));
+          assert.match(told[0].error, /ceiling/);
+          // Tried again 10 minutes on, not every pass.
+          await budgets.confirmTrades();
+          assert.equal(told.length, 1, 'not every pass');
+          // Any of them may be the one mined: an earlier one landing ends the buy as the last one would.
+          const { rows: [r] } = await db.query(`SELECT noop_prev FROM dex_budget_trades WHERE id = $1`, [old.id]);
+          chain.receipts.set(r.noop_prev[0], { status: 1, logs: [] });
+          await budgets.confirmTrades();
+          assert.match((await row()).error || '', /a no-op used its place/, 'an earlier no-op mined: the buy can\'t land');
+          chain.receipts.delete(r.noop_prev[0]);
+        } finally { privateSend.noOpStuck = stuckWas; }
+        await db.query(`UPDATE dex_budget_trades SET state = 'sent', error = NULL, noop_prev = '{}', noop_at = NULL WHERE id = $1`, [old.id]);
+      }
       await db.query(`UPDATE dex_budget_trades SET side = 'sell', noop_tx = NULL, noop_raw = NULL WHERE id = $1`, [old.id]);
       const sentAtSale = chain.sent.length;
       await budgets.confirmTrades();

@@ -87,6 +87,9 @@ async function main() {
     // CoW Swap orders waiting for a solver: their status from CoW's order book, every 15 seconds (a fill counts the fee).
     job('cow', 15 * 1000, () => require('./trade/cow').refreshOpen());
     // GMX traders followed: their positions from GMX's Reader (one onchain read per 25), opens and closes as alerts (gmx/copy.js).
+    // Read at once when GMX logs one of their positions changing, over RPC_WS_ARBITRUM (gmx/copyStream.js); then the
+    // read above is the backstop, every GMX_COPY_BACKSTOP_MS.
+    require('./gmx/copyStream').start();
     job('gmx_copy', 5 * 1000, () => require('./gmx/copy').tick());
     job('background_runs', 5 * 1000, () => require('./payments/backgroundRuns').tick()); // paid runs that take minutes (the contract audit)
     logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
@@ -113,6 +116,9 @@ async function main() {
     setInterval(() => jobs.run('referral_payouts', () => require('./rewards/payouts').tick()), env.tradeTickMs);
     // Telegram chats told their queued automatic perps order was cancelled: a job of its own, so a slow Telegram never
     // holds up the trade pass (hyperliquid/auto.js, notifyCancelled).
+    // Coin checks ahead of time (checks/ahead.js): the coins followed wallets bought lately, checked before their copies
+    // need them; the checks service is told the same coins. Nothing while no copy budget is open.
+    require('./checks/ahead').start();
     setInterval(() => jobs.run('hl_telegram_cancelled', () => require('./hyperliquid/auto').notifyCancelled()), env.tradeTickMs);
     // Their triggers over WebSocket (trade/memeStream.js): does nothing until its URLs are set and it's switched on in the admin panel.
     require('./trade/memeStream').start();

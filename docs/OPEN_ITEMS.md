@@ -14,14 +14,15 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
 | 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
-| 10 | Deleting data while a permission is being made | Code | To build |
+| 10 | Deleting data while a permission is being made | Code | Built (22 Dec 2026); done once merged |
 | 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
-| 12 | Meme order fills failed by a refusal that a node still holds | Code | To build |
-| 13 | A budget no-op whose fee is too low to be mined | Code | To build |
+| 12 | Meme order fills failed by a refusal that a node still holds | Code | Built (22 Dec 2026); done once merged |
+| 13 | A budget no-op whose fee is too low to be mined | Code | Built (22 Dec 2026); done once merged |
 | 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
 | 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
 | 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
+| 18 | Up or Down: short crypto rounds on Polymarket | Code | Approved 22 Dec 2026; to build after items 12, 13, 10 and 9 |
 
 ## 1. Key storage for the agent keys
 
@@ -109,6 +110,19 @@ Settings only the owner can change. Tick each when done.
 - [ ] `ASTER_AGENT_IP_WHITELIST` set to the trade service's outbound addresses (Aster automatic trading stays off until
       it is).
 - [ ] A small referral payout float, with an alert when it's spent faster than usual.
+- [ ] Both live copy feeds on from launch (the owner's decision, 20 December 2026): `POLYMARKET_COPY_STREAM_WS` set
+      on the trade service to Chainstack's Polygon WebSocket URL (a secret: the environment's secret settings, never
+      the repo; docs/POLYMARKET.md, "The live feed"). Hyperliquid's feed needs no setting. GMX's alerts feed needs
+      `RPC_WS_ARBITRUM` on the worker (docs/GMX.md, "The live feed"). Check: the Health tab shows the copy feeds `live`
+      once someone follows a trader on each.
+- [ ] `HELIUS_SENDER_URL` set on the trade service and the API (a Helius project key, the free plan is enough; a
+      secret: the environment's secret settings, never the repo), so Solana fills and budget copies (the trade
+      service), and Trade desk trades whose user chose a Sender tip (the API, which prepares and sends those), also go
+      through Helius Sender's staked route (docs/PRIVATE_SEND.md, built 21 December 2026). Its tips (5,000 lamports a trade, with Jito's
+      about 0.3 SOL a month at 1,000 trades a day) come from the executor's SOL: keep its balance topped up. Check:
+      after some fills, the admin panel's Services screen shows `helius-sender` calls and no errors (a refusal in its
+      reply counts as one), and the logs have no "Helius Sender didn't take a fill". `sent_via` (`jito+sender`) only
+      says which tips the fill carried, not which route took it.
 
 Code side of the same list:
 
@@ -201,8 +215,8 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   subaccount once. GMX's contracts then hold it to: orders whose receiver and cancellation receiver are the user's
   own wallet; an expiry (at most 30 days); a most number of orders; collateral only up to the USDC the user approved to
   GMX's Router; execution fees topped up from the user's wrapped ETH, at most a set amount each. Revocable at any time.
-- **Not onchain:** the per-trade size, the 24-hour amount, the leverage cap and the markets, kept by the trade service;
-  the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC they approved.
+- **Not onchain:** the per-trade size, the 24-hour amount, the leverage cap and the markets, kept by the signing service
+  against terms the user's wallet signs (as on Hyperliquid); the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC they approved.
 - **The fee:** a second UI fee receiver at 0.05% for automatic orders, open and close, at a loss too (GMX's rate is
   fixed per receiver, so it can't be profit-only); manual orders keep 0.025%. Owner's setup, before it can run:
   1. Pick a second address the owner controls (another Ledger account is fine; it only sets its rate and claims), with
@@ -213,6 +227,10 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   4. Claim later from it with `claimUiFees(markets, tokens, receiver)`.
 - **Also:** a new exception in CLAUDE.md, like Aster's; the key stored by envelope encryption (item 1); the same
   market-risk opt-ins as the other venues.
+- **Built so far (8a):** the signing service's half (`src/signer/gmx.js`, docs/GMX.md "Automatic trading"): GMX keys
+  sealed like Hyperliquid's, the terms, and the rules it signs opens, closes, cancels and sweeps by; the second fee
+  receiver's settings are `GMX_AUTO_UI_FEE_RECEIVER` and `GMX_AUTO_UI_FEE_TENTHS_BPS`. Still to build: the trade
+  service's grant flow, orders and read-back, copying (8b); the page, the CLAUDE.md exception and the browser test (8c).
 
 ## 9. Automatic trading when the account's linked wallet changes; copied-share accounting
 
@@ -247,6 +265,17 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   what the copy filled; reduce-only, so never opening one). The fix: at the trader's exit, read the account's trades since
   the copy opened (Aster's and Hyperliquid's own fills) and count a close the copy didn't make as closing the copy first.
 
+  **Built (22 December 2026).** On both venues, a copy's close now counts what else reduced the position since the copy
+  opened as closing the copy first: the user's own closes, or a liquidation. These are read from the account's fills
+  (`userFillsByTime` on Hyperliquid, `fillsSince` in `src/hyperliquid/auto.js`; `userTrades` on Aster, `tradesSince` in
+  `src/aster/auto.js`, a new read-only relay action of one market, at most 7 days and 1000 trades a read). What's left to
+  close is only what copying opened and nothing else closed, so the user's own position is never closed. If those fills
+  can't all be read, the close waits rather than being sized from part of them. The fills are counted from the copy's
+  own first fill (found among them by its order id), not from when it was queued: what the user traded in between was
+  their own position's (CodeRabbit's review of #215). Before this, Hyperliquid refused the
+  whole close after any such reduction, and Aster didn't look. Tested in `test/hlAutoLimits.test.js` and
+  `test/asterAutoResult.test.js`, which fail without the count.
+
 - When a copy's close is refused because the copy was opened in another wallet's Aster account (PR #185), the copy is
   already marked closed in the copy ledger (it's marked when the close is queued), so it isn't tried again: the user is
   told, on the order, to close it in that account. The wallet-change fix below makes this unreachable.
@@ -260,17 +289,86 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   the stop; they only protect that position, and the same lock (with the stop cancelling open orders after it) closes
   this too.
 
+  **Built (22 December 2026).** The last read of the key (and the copy's follow) is now held, `FOR SHARE`, until the
+  venue answers: on Polymarket until the order is answered (`withKeyHeld`), on Aster until the opening and its
+  stop-loss and take-profit are placed (`withGrantHeld`). A stop, a follow stopped, or a wallet change that lands
+  meanwhile waits for that one order, at most Polymarket's 15-second post or Aster's order and its exits, and nothing
+  is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
+  does. A hold whose connection is lost no longer holds its rows, so it's checked (`alive`, `db.holdTx`) after every wait
+  before signing (a Polymarket order's hash write, an Aster order's key read and signature log) and again just before
+  posting, and nothing is signed or sent once it's lost (CodeRabbit, thread 5027242496); that check is bounded
+(`db.HOLD.probeMs`, 2 seconds; no answer counts as lost) and the server ends a hold left idle past `db.HOLD.idleMaxS`
+(90 seconds, `idle_in_transaction_session_timeout`), so a half-open connection can't keep a stop waiting until TCP gives
+up; a Polymarket copy's read lease is checked after it, last before the post; an Aster opening holds the grant before the
+  follow, the order a wallet change ends them in, so neither waits for the other; a Polymarket copy is sent only with the
+  follow settings it was priced by; and the key's CLOB credentials are loaded before the hold (#216 review). Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
+  the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own
+  (`db.holdTx`, at most 4 per service), while its writes (an order's hash, kept before signing) go through the main one:
+  holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). A hold only reads
+  and locks, so a COMMIT that fails after the order is answered loses nothing: the answer stands (a confirmed buy, or
+  an Aster opening and its exits, is recorded as such, not unknown). An Aster opening whose outcome Aster didn't settle
+  stays unknown, and is read back. **Still open:** where the API runs in the same process as the senders (the
+  all-in-one role; production runs them apart, docs/DEPLOY.md), requests that wait for a held row could take every
+  main-pool client, and the hold's own writes (an order's hash, Aster's signature log) would then wait for them: both
+  stall. The fix is for a hold's own writes to use a main-pool client it takes before it holds anything, passed to
+  each of them (the Polymarket hash and fence writes, Aster's `logSignature` and usage writes), never by context: work
+  a hold merely starts (a revoke it triggers) must not queue on that client (#216 review).
+
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
   re-read before `sendAsSession`.
+
+  **Built (22 December 2026)**, with the hold above: an AI entry reads the key, and whether it takes the AI's entries,
+  just before signing. One stopped since the entry was planned signs nothing, and the entry says why. Tested in
+  `test/polymarketAuto.test.js`, which fails without the re-read.
 
 - A copied Polymarket sale that fails on a read (the positions, the key, the thin-books choice) isn't tried again: it
   sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next
   pass, for as long as the trader's sale is recent, with the same checks.
 
+  **Built (23 December 2026)**: such a sale (one that failed on a read of the follow, the key, the user's positions or
+  trades, or the thin-books choice, or whose hold couldn't be started or was lost, before anything was signed; one whose
+  settings changed while it was priced; one sized over 5 seconds before it would go out, checked after the hold's waits
+  as well as before them) is tried again every 30 seconds, under the trader's lease, with the same checks, while the
+  trader's sale is recent enough to copy and they haven't traded that outcome since (by trade time, #220 review) (`retrySales` in `src/polymarket/copy.js`, docs/POLYMARKET.md). It takes over the same copy order, so a trade is
+  still copied at most once. Tested in `test/polymarketCopy.test.js`, which fails without each part of it.
+
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
+
+**The wallet change: built (22 December 2026).** A wallet is linked only into an empty slot, so a change is always an
+unlink first. Unlinking the EVM wallet (`siwe.unlinkWallet`) now checks what that wallet approved (`walletChange.whatEnds`):
+the Hyperliquid and Aster grants, the Polymarket Session Key, the Hyperliquid and Aster follows, and Polymarket follows
+that copy automatically. With any of them on, it's refused (409 `ends_automatic`) with a message naming them. The page
+shows that message in a confirmation dialog and unlinks only once the user confirms (`confirm_ends`, which names the
+wallet and the list shown: if either has changed by then, it's asked again). Then
+`walletChange.end` ends them all in the unlink's own transaction, with the account row locked, as a revoke ends them:
+grants and the key revoked, queued orders not yet sent cancelled, follows stopped. Polymarket follows go on with
+copying by hand only. Positions and orders on the venues stay in the old wallet's accounts, and the message says to stop
+each one on its page first to remove RektBull's key there too. This closes the four wallet-change gaps above: a copy's
+close under a later grant, Polymarket's tally across Deposit Wallets, Aster's reduce-only close in the old account, and
+an opening queued before the change. It also makes the refused-close case unreachable. Tested in
+`test/walletChange.test.js`, which fails with the ending or the question left out. Polymarket's tally is now also kept
+per Deposit Wallet, as this item asked (`copiedShares` and `buyPending` take the Session Key's wallet). A copied sale
+counts only what copying bought in that wallet, even if a follow is later switched back to automatic under another
+key. Tested in `test/polymarketCopy.test.js`, which fails without it. A grant or Session Key that's being recorded
+while the unlink commits (sent to the venue before, saved after) is refused: `walletChange.stillLinked` checks, in the
+writer's own transaction with the account row locked, that the wallet that signed is still the account's (Hyperliquid
+and Aster `grant`, Polymarket `auto.start`; CodeRabbit's review of #214). The parts of this item that don't need a
+wallet change are still to build.
+
+**Hand sales on Polymarket: built (22 December 2026).** A copied sale's claim is now what copying bought, less what
+the user sold of that outcome by hand since, in that Deposit Wallet. The wallet's history in the outcome is replayed in
+order from copying's first buy there (`claims` in `src/polymarket/copy.js`): copied buys add to their follow's claim,
+copied sales Polymarket answered as filled take off it, and every other sale the Data API shows for the wallet is the
+user's, taken off the claims at that moment, shared between follows in proportion. So a hand sale counts once, against
+copying's shares first, and only against those copying held then; copying never sells the user's own shares, even after
+they bought the outcome again themselves. An unresolved copied sale counts as the user's (it can only lower a claim),
+and the replay runs whatever the positions read shows (CodeRabbit's review of #214). When nothing is left to claim, the copied sale is skipped and the user is told why. A trades
+read that can't be completed fails the sale with a message, as a failed positions read does. The page's copy terms say
+that selling copied shares by hand ends copying's claim to them. Tested in `test/polymarketCopy.test.js`, which fails
+without the cap.
 
 ## 10. Deleting data while a permission is being made
 
@@ -283,6 +381,18 @@ path that makes a grant, permission, key or order take the same lock (or refuse 
 The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
+
+**Built (22 December 2026).** `deleteMine` now locks the account row (`FOR UPDATE`) in its own transaction and runs every
+check inside it. Grants, permissions, Session Keys, orders and follows are all saved with a foreign key to the account,
+and that insert takes a key-share lock on the account row, which waits on the deletion's. So one being saved as the
+deletion starts is either seen by its checks (it committed first: refused) or saved after the deletion commits, as
+something done since; no creating path needed a lock of its own. Two paths don't insert. An order going from prepared
+to open: the deletion locks the account's order rows and reads their states, so one opened meanwhile refuses it, and
+one opened after finds its row gone. Saving a follow's settings writes only an active follow, and the deletion's own
+update re-reads the row it waited on, so a save is either cleared by the deletion or finds the follow stopped. A
+Polymarket Session Key that is still pending already refuses the deletion. Tested in `test/privacy.test.js`: an Aster
+grant saved, and a Solana order opened, while the deletion waits. Each test fails on the old code, and the order test
+fails with the order lock left out.
 
 ## 11. The contracts tests read live price feeds
 
@@ -308,6 +418,15 @@ recorded. This was possible before the private-send recovery work. Its public re
 reached) makes it a little more likely. The fix: for 30 minutes, also read the receipts of fills failed this way, and
 record any that landed.
 
+**Built (22 December 2026).** A fill failed this way (the refused one, and the executor's later ones it failed) gets
+`recheck_until`, 30 minutes on (migration 100). Until then the confirmation pass (`confirmFills`) reads its receipt
+again; one that landed with its order's Filled event is recorded as any fill (`record`): its delivery, the router's
+filled amount, its alert and its Points rebate, once (only while the row is still failed). Reverted, or holding no
+fill of its order, it's read no more. The failure and its `recheck_until` are one write; the router's filled amount is
+read before anything is written, and the fill and its order are written in one transaction, so a read or write that
+fails leaves the fill due its recheck (CodeRabbit on PR #211). A receipt that can't be read holds the chain's other fills
+to the next pass, as for a sent fill. Tested in `test/memeOrders.test.js` (step 9).
+
 ## 13. A budget no-op whose fee is too low to be mined
 
 Found by CodeRabbit on PR #192 (review 6351409949). A no-op put at a budget trade's nonce
@@ -323,6 +442,16 @@ isn't mined.
 The same stuck no-op also keeps its trade in the confirmation passes' scan (the oldest 100 sent trades per chain each pass, found
 by CodeRabbit on PR #192, review 6351890449): enough of them would crowd newer trades out of it. Re-pricing them fixes
 both; until then, the alert above should also say how many trades are held this way.
+
+**Built (22 December 2026).** A no-op not mined 10 minutes after it was signed (`noop_at`, migration 101) is re-signed
+at the same nonce, 30% up and at least the network's fee (`noOpFor`'s `over`), recorded before it's sent, the one it
+replaces kept in `noop_prev` (the confirmation pass reads each for a receipt: any of them landing ends the trade). Never
+above the chain's ceiling (`NOOP_MAX_FEE_GWEI_<CHAIN>`, `noOpCeiling`), and only when both fees rise the 10% a node needs;
+past it, the owners are alerted (`noOpStuck`, kind `budget_noop`, at most once a day per chain and nonce) with how many
+of the executor's trades on that chain wait behind it and how many are held by a no-op of their own, and the last one is
+sent again. Re-pricing is tried again 10 minutes on, not every pass. Meme and DEX budgets alike (they share the
+executor). Tested in `test/dexBudgets.test.js` (the raises, the ceiling, the alert, an earlier no-op mined) and
+`test/memeBudgets.test.js`.
 
 ## 14. Launch prerequisites
 
@@ -375,7 +504,10 @@ After launch:
 
 - [ ] A bug bounty, once the audit report is public.
 - [ ] Monitoring for lookalike domains and impersonating bots, with one official links page.
-- [ ] Hyperliquid moved onto HSM keys (item 1; a setting).
+- [ ] Hyperliquid moved onto HSM keys (item 1; a setting), once RektBull has some traction. Each HSM key is a billed
+      KMS key version, so with the move comes its fee (the owner's plan, 22 December 2026): $3 a month for each
+      automatic-trading approval, paid in RektBull Points. Built with the move, not before: a Points use the CLAUDE.md
+      fee clause and docs/POINTS.md name, shown on the page before the user approves.
 - [ ] A secrets rotation schedule and a quarterly review of IAM roles.
 
 ## 16. Speed: how soon a copy follows the leader
@@ -403,7 +535,21 @@ Before launch:
       trade, about 1 to 3 seconds after it; the 15-second read stays as a 30-second backstop. Needs
       `POLYMARKET_COPY_STREAM_WS` (Chainstack's Polygon WebSocket URL, owner). The same PR fixed reads the Data API's
       CDN could serve up to 5 minutes stale.
-- [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream (owner).
+- [x] **GMX alerts from a live feed** (20 December 2026): GMX's EventEmitter logs on Arbitrum
+      (`PositionIncrease`, `PositionDecrease`), filtered to the followed traders, start a read of their positions at
+      once, so an open or close is alerted a few seconds after GMX executes it (3 to 5 s on a free public node) instead of 0 to
+      20 seconds;
+      the 15-second read stays as a 60-second backstop. Needs `RPC_WS_ARBITRUM` (the Wallet Tracker's, owner).
+- [x] **Polymarket copies from the onchain fill** (20 December 2026): the `OrderFilled` log itself says the side, the
+      outcome's token and the amounts, so the trade is recorded and copied at once, its market named through Gamma,
+      without waiting the 1 to 3 seconds for the Data API, which then checks each fill (`confirmed_at`; a fill it
+      never shows is named on the Health tab). `POLYMARKET_COPY_FROM_FILLS` = `false` goes back to waiting for it.
+- [x] **Wallet Tracker sooner** (20 December 2026): pushed EVM logs gathered 250 ms instead of 750 on Base, Arbitrum
+      and BNB Chain; followed Solana wallets on a second Yellowstone stream of their own at "processed" (about half a
+      second before "confirmed"), the shared stream kept as their backup; a sale seen there sells copies only once it's
+      confirmed. Within Chainstack's $49 tier (two streams).
+- [ ] **Paid WebSocket RPCs** on Solana, Base and BNB Chain for the wallet stream, on Arbitrum for the wallet stream and GMX's
+      feed, and on Polygon for Polymarket's copy feed (owner; item 4).
 
 After launch:
 
@@ -428,3 +574,21 @@ For it: more than 550 markets (equities, commodities, FX, pre-IPO), no trading f
 as GMX, users' margin in their own onchain pool with withdrawals only to their linked wallet, and four audits. **What
 would change the answer:** a trading API on mainnet, a key that can trade but never withdraw, an integrator fee, and
 per-trader data. Owner: ask Variational's team about all four (the address on its API page).
+
+## 18. Up or Down: short crypto rounds on Polymarket
+
+Asked by the owner, 22 December 2026: a page for betting whether BTC, ETH, SOL and other coins go up or down over a
+short round. **Built on Polymarket's own crypto up/down markets**, not RektBull's own pools: the user's wallet signs each
+order through the Polymarket desk as now, with RektBull's builder code (`POLYMARKET_BUILDER_CODE`, fills only), and
+winnings are claimed through the usual redeem (its 10% profit share). Polymarket is the operator, its books are deep,
+and nothing new holds user money. A pool of RektBull's own would hold user funds in a contract, need a price feed, its own
+audit, and likely a gambling licence; not planned.
+
+- **The page:** a coin and a round length, the round's countdown, its price to beat and the live price, Up and Down at
+  their prices, one tap with a stake in pUSD, the user's open rounds and results. The page says plainly that a round
+  is close to a coin flip and the stake can be lost in minutes, and shows Polymarket's own fee on these markets
+  with RektBull's before each bet. Region rules and the signing guard as on the Polymarket desk.
+- **Before building:** check the markets Polymarket lists now (coins, round lengths, how each resolves, its source) and
+  its fees on them.
+- **Order (decided 22 December 2026):** after items 12, 13, 10 and 9 (smaller fixes about recording and permissions),
+  before items 8, 1, 2, 7, 15 and 16. It adds no new kind of risk, so launch doesn't wait on it.

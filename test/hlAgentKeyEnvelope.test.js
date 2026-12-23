@@ -435,7 +435,9 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   // Two days before yesterday: two signatures, two Decrypts (one logged against the key's version): matched.
   const at2 = new Date(day(2).getTime() + 3600000);
   await logged(at2, 2);
-  decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`)];
+  // And one signature with a GMX subaccount key (signer/gmx.js), sealed under the same wrap key: its Decrypt is matched too.
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0xg', 'gmx:copy:open', $2)`, ['0x' + '6d'.repeat(20), at2]);
+  decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`), dec(at2)];
   // The day before yesterday: one signature, three Decrypts, and one refused (not counted). Yesterday: one signature,
   // no Decrypt in the log.
   const at1 = new Date(day(1).getTime() + 3600000);
@@ -447,8 +449,8 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
 
   const out = await audit.tick({ now });
   const byDay = Object.fromEntries(out.map(r => [r.day, r]));
-  assert.equal(byDay[iso(day(2))].kms_count, 2);
-  assert.deepEqual(byDay[iso(day(2))].unmatched, [], 'one Decrypt per signature');
+  assert.equal(byDay[iso(day(2))].kms_count, 3);
+  assert.deepEqual(byDay[iso(day(2))].unmatched, [], 'one Decrypt per signature, GMX\'s counted with Hyperliquid\'s');
   const over = byDay[iso(day(1))].unmatched;
   assert.deepEqual(over.map(u => [u.key_version, u.kms, u.excess]).slice(0, 1), [[WRAP_KEY, 3, 2]]);
   assert.match(over[0].why, /opened sealed agent keys more often than RektBull signed/);

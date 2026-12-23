@@ -72,6 +72,12 @@ one exception to CLAUDE.md's rule that session-key limits are enforced
 onchain. The owner approved it, because Hyperliquid has no onchain spend
 limits for agents.
 
+**When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Hyperliquid grant ends with it, since it
+acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
+then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its
+copy follows stop too. Positions and orders already on the venue stay in that wallet's account there. To remove
+RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+
 ### The signing service (built 9 December 2026)
 
 The trade service decides what to trade; it can't sign. Only the signing service (`SERVICE_ROLE=signer`, its own
@@ -357,25 +363,12 @@ included, which `shred` records there too), and marks every key the ledger shows
 so its id is never made again and its grant ends (the account approves a new key); each such empty row is dated when
 the trade service recorded its key made, so it counts against the signing service's day only if that key was made in it.
 
-**The agent key fee** (the owner's call, 8 December 2026; `src/hyperliquid/keyFee.js`). Each
-automatic-trading approval costs `HL_AGENT_KEY_FEE_USD` ($3) of Safety Pro AI credits: this period's
-allowance first, then a top-up. Only Hyperliquid has it, because only Hyperliquid has a key made per
-approval. It is:
-
-- checked before a key is made, and held before the approval goes to Hyperliquid: taken from the credits in its own
-  transaction (`hl_key_fee_holds`), so an AI run can't spend the same credits while the approval is on its way. Without
-  an active Safety Pro pass and enough AI credits, nothing is sent and nothing is taken (402, `no_ai_credits`);
-- charged at the price the page showed: the page sends it with the approval, and a different one (a page loaded before
-  the price changed, or before the fee) is refused (409, `fee_changed`) before anything is sent or taken;
-- kept with the grant, in the transaction that records it, once Hyperliquid accepted the approval, and given back,
-  allowance and top-up, if Hyperliquid refuses it or the grant isn't recorded (and by the trade service's pass an hour
-  later, for a hold a service that stopped in between left behind). The grant records what it paid (`key_fee_usd`,
-  `key_fee_paid`; migration 081), and the top-up's share is an `ai_topups` use with ref `hl_agent_key:<grant>`;
-- charged again for each new approval (renewing, or changing the limits), since each has its own key;
-- not refunded if the approval ends early: the key was made and is kept for it.
-
-The Perps page shows the price, when it's charged, that it isn't refunded, and why, and the user
-confirms it before their wallet signs. 0 turns it off.
+**No charge for the key.** Approving automatic trading costs nothing beyond the fees on fills above: no AI credits
+and no pass. Each approval's key is kept sealed under the signing service's wrap key (`envelope`), which costs
+RektBull nothing per key, so the $3 agent-key fee that paid for an HSM key per approval was removed (the owner's call,
+21 December 2026; migration 099 drops its table and columns). Keys stay `envelope` for now. If Hyperliquid moves
+onto HSM keys (docs/OPEN_ITEMS.md), each key is a billed KMS key version again, and the owner's plan is a fee with the
+move: $3 a month for each approval, paid in RektBull Points, shown before the user approves.
 
 **If a key may be misused.** An agent key can only trade the one account that
 approved it: never withdraw or transfer. To stop all automatic signing at once,
@@ -443,7 +436,7 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
 | The trader | The follower's copy |
 |---|---|
 | Opens a position in a market they didn't hold, or flips to the other side | Opened at the follower's trade size, up to their leverage cap (never more than the trader's), with their own stop-loss (required) and take-profit (optional) |
-| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled) |
+| Closes it (or flips) | Closed, but only what the copy filled: never the follower's own added size, and nothing if the copy's own stop-loss or take-profit already closed it (the other, if it still rests, is cancelled). What else reduced the position since the copy filled (from its own first fill, not when it was queued; the follower's own closes, a liquidation; read from the account's fills on the venue: `userFillsByTime` on Hyperliquid, `userTrades` on Aster) counts as closing the copy first, so the follower's own position is never closed. If those fills can't all be read, the close waits |
 | Adds to it, or reduces it partly | Nothing |
 | Held it before the follow began | Nothing, ever |
 
@@ -460,7 +453,8 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
     in a market, each naming its buyer and seller (`users`). The trade service
     subscribes to `trades` in every market copying can open (Hyperliquid's own
     perps that aren't delisted, and the HIP-3 dexes in `HL_AUTO_HIP3_DEXES`,
-    from Hyperliquid's own market list every 5 minutes; at most 900
+    from Hyperliquid's own market list every 5 minutes; a dex whose list
+    can't be read keeps the markets it had; at most 900
     subscriptions of the 1,000 allowed per IP). When a followed trader is one
     of the two, they're read at once (`copy.readNow`), and the copies' orders
     are sent at once (`auto.sendNow` on Hyperliquid and on Aster) rather than at
@@ -478,16 +472,27 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
     Postgres advisory lock); its state is in the shared cache.
   - **The poll**, as the backstop: each trader is read on the trade pass every
     `HL_COPY_POLL_MS` (15 seconds), or every `HL_COPY_BACKSTOP_MS` (30 seconds)
-    once the feed has been live since their last read. The feed is live once
+    once the feed has covered them since their last read (each trader from
+    the pass that subscribed them, `lib/feedCoverage.js`: one followed since
+    is at the poll's pace until it has). The feed is live once
     every market's subscription is confirmed, and stops being live the moment
     the connection drops or goes a minute without a message (it's then opened
     again): every trader is read at the poll's pace until the feed has been
     live since their next read. A copy found by the poll is placed 15 to 30
     seconds after the trader's trade.
 
-  One read of a trader at a time (an advisory lock per trader): the feed's read
+  One read of a trader at a time (a lease on the trader's row, `lib/readLease.js`,
+  that lapses after 60 seconds if its holder stops; not a lock that would keep a
+  database connection for the whole read): the feed's read
   waits for a poll's under way (which may have started before the trade), then
-  reads again. A read that fails is never taken as a close: the follower's
+  reads again. A read whose lease lapsed while it ran (its process paused past
+  the 60 seconds) writes nothing more: each copy's order and its record are
+  queued in one transaction that must still hold the lease (and holds the
+  trader's row until it commits), as are the trader's snapshot and a copy
+  closed without an order (one closed outside copying, or one whose open never
+  filled; only while it's still open), so a later read that took the lease never
+  sees a copy queued twice, a copy it opened marked closed, or its snapshot
+  overwritten. A read that fails is never taken as a close: the follower's
   stop-loss covers the gap.
 - **The copy delay, measured.** Each change seen in a trader's positions is
   recorded (`hl_copy_seen`): how it was seen (`stream` or `poll`), when the
@@ -495,7 +500,8 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   (or skip) names it (`hl_copy_trades.open_seen`, `close_seen`). The admin
   panel's Health tab shows, over 7 days, the median and 90th percentile from
   the trader's trade to the exchange answering the copy's order
-  (`copy.delays()`), and how many changes the poll found rather than the feed
+  (`copy.delays()`; only orders the exchange answered, done or failed, never
+  one cancelled before it was sent), and how many changes the poll found rather than the feed
   (each one the feed missed).
 - **The fees.** Copies are trades RektBull decides (`source = 'agent'`): 0.05%
   to open, 0.10% to close at a profit, nothing at a loss (above, "The fees on
@@ -845,7 +851,6 @@ the blocks refuse everyone.
 | `KMS_AGENT_WRAP_KEY` | The wrap key sealed agent keys are kept under (an HSM symmetric key; the signing service uses it, the API, trade service and worker only need its name) |
 | `KMS_HL_AGENT_KEY_RING` | The key ring HSM agent keys are made on, one per grant (trade service; the worker reads its audit log) |
 | `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
-| `HL_AGENT_KEY_FEE_USD` | What each automatic-trading approval costs in Safety Pro AI credits, for its own agent key ($3; 0 for none) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
 | `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | Below these a market is thin, open only to users who chose it: open interest ($5M; $2M in a market's first week), average daily volume ($2M) |
 | `HL_AUTO_OUTSIDE_PRICE_BPS`, `HL_AUTO_BOOK_SHARE_PCT` | How far Hyperliquid's oracle may be from the outside price (50 = 0.5%); the most of the closing side's book an order may take (25%) |
@@ -928,12 +933,6 @@ the blocks refuse everyone.
   grant kept when it can't be read); keys disabled when their grant ends or
   after 24 hours unapproved; the overall
   cap held for accounts asking at once; a key disabled in KMS ending its grant;
-  each approval charged $3 of Safety Pro AI credits (the allowance first, then
-  a top-up), held before it goes out so an AI run spending meanwhile can't undo
-  it, again for the next approval; nothing sent or taken without a pass and
-  enough credits or from a page showing another price; given back when
-  Hyperliquid refuses it, and by the trade service's pass for a hold never
-  recorded;
   a key with under a minute left not granted; and the daily audit-log check
   (each day once, a signature across midnight not flagged, run while automatic
   trading is off, failed days caught up, alerts sent again).
