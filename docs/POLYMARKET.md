@@ -455,6 +455,42 @@ a sale uses (copying on, sales followed, the price limit, thin books), not a buy
 refused so is tried again with the settings as they are then (below). The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
+## Up or Down
+
+Polymarket's short crypto markets ask whether a coin ends a window at or above where it began. The Predictions page has
+a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GET /v1/polymarket/updown?coin=&interval=`):
+
+- **Coins and windows:** Bitcoin, Ethereum, Solana, XRP, Dogecoin, BNB and HYPE; 5 minutes, 15 minutes, 1 hour, 4 hours
+  and 1 day. Polymarket opens one market per coin and window, back to back. The card shows the open window and the next
+  one, with a countdown.
+- **Found by slug:** Polymarket names each window's event `{coin}-updown-{5m|15m|1h|4h|1d}-{start in unix seconds}`.
+  5-minute, 15-minute and hourly windows start on the clock (UTC). 4-hour windows start at midnight, 4, 8, 12, 16 and 20
+  o'clock New York time; daily ones at noon New York time. For those two the reader also tries an hour either side, for
+  the days the clocks change. (Read live from Gamma on 22 December 2026; Gamma's `end_date_min` filter was failing that
+  day, and without it a series lists old windows, so the reader asks by slug.)
+- **How a window resolves:** "Up" if Chainlink's 60-second average price (TWAP) of the coin at the end is at least the
+  one at the start, otherwise "Down". Polymarket's own rules text and resolution source (a Chainlink data stream) are
+  shown with each window, and they decide.
+- **Prices** are the live order book's best bid and ask for Up and for Down (2-second cache); the next window shows
+  Gamma's last prices. The card reads again every 5 seconds while it's on screen, and not for a minute after the API's
+  per-visitor limit (`API_RATE_LIMIT_PER_MINUTE`, 120 by default and at least 60, shared with the rest of the page)
+  refused a read. A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
+  until the chosen one's own read arrives (#217 review).
+- **Coinbase, for reference only:** the coin's price on Coinbase Exchange now, and the open of Coinbase's 1-minute
+  candle when the window began, each named. The card says that Chainlink's average decides, and it can differ from
+  Coinbase's, so a window can be decided the other way from what Coinbase shows. Gamma gives no "price to beat".
+- **Fees:** these markets carry Polymarket's own taker fee, `shares × rate × price × (1 − price)` from the market's
+  `feeSchedule` (5% for Bitcoin's 5- and 15-minute windows and 1% for the rest, on 22 December 2026; read from each
+  market, never assumed). The card shows it as a share of what's paid at today's price, with RektBull's main builder
+  fee on top. Makers pay no Polymarket fee.
+- **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
+  `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
+  signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. A prepared
+  bet is sent at most once: it's cleared as it's sent, so a send that fails after Polymarket took it (its answer
+  couldn't be recorded) needs a new preparation, never a second click, and the result names its own market. After
+  sending, the card keeps Polymarket's answer: a position shows only for what filled.
+
 ## Top traders, ranked by RektBull
 
 Part of the wallet rankings plan (the owner's messages of 3 December 2026). Code: `src/polymarket/rankings.js`, GET
@@ -526,6 +562,9 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/polymarketAuto.test.js`: the disclosures, turning it on and off, the AI's entries within the limits, the fee
   on fills only, region blocks, stopping; a `delayed` or lost answer counted in full and reconciled; the Predictions
   pause; and the plaintext key refused outside the tests.
+- `test/polymarketUpdown.test.js`: Up or Down windows' start times (on the clock, New York's 4-hour and noon windows,
+  winter and summer), the open and next window read by slug with their books, Coinbase's reference prices, and what's
+  said when a window, a book or Coinbase can't be read.
 - `test/polymarket.test.js`: market data, order building and signing against
   Polymarket's documented formats, wallet set-up and orders end to end, and
   region blocks.
@@ -533,4 +572,5 @@ latest refresh. Public facts about public traders, not about RektBull's users.
 - `test/browser/predictions.js`: the page in Chromium. It covers credentials
   from a ClobAuth signature, an order signed by the wallet and sent from the
   browser with correct L2 headers, and checks the server never stored the
-  credentials.
+  credentials. Up or Down: the open window with its fee and Coinbase's reference prices, and a bet on Up signed by the
+  wallet with the main builder code, sent once even when its answer can't be recorded.

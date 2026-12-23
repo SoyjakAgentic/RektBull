@@ -48,6 +48,34 @@ async function coinbase(base) {
   return v.missing ? null : v;
 }
 
+/**
+ * Coinbase Exchange's price when the minute `atSec` (unix seconds, a whole minute) began, its 1-minute candle's open: { open, at, source },
+ * or null when Coinbase has none for that minute (not listed, or no trades). Kept an hour: a past minute's candle doesn't
+ * change. Used to show where a coin was when an Up or Down window opened (polymarket/updown.js).
+ */
+async function coinbaseMinute(base, atSec) {
+  if (!SAFE.test(base) || !Number.isInteger(atSec) || atSec % 60) return null;
+  const product = `${base.toUpperCase()}-USD`;
+  const v = await cached(`xq:cbm:${product}:${atSec}`, 3600, async () => {
+    try {
+      const start = new Date(atSec * 1000).toISOString(); const end = new Date((atSec + 60) * 1000).toISOString();
+      const d = (await track('coinbase', () => axios.get(`https://api.exchange.coinbase.com/products/${product}/candles`, { params: { granularity: 60, start, end }, headers: HEADERS, timeout: 5000 }))).data;
+      // Each candle is [time, low, high, open, close, volume], newest first.
+      const c = (Array.isArray(d) ? d : []).find(r => Array.isArray(r) && Number(r[0]) === atSec);
+      if (!c || !(Number(c[3]) > 0)) {
+        // A minute only just begun may have no candle yet: not remembered as none, asked again next time.
+        if (Date.now() / 1000 < atSec + 180) throw new Error(`Coinbase Exchange has no ${product} candle for that minute yet`);
+        return { missing: true };
+      }
+      return { open: Number(c[3]), at: start, source: `Coinbase Exchange's ${product} 1-minute candles (the open of the minute)` };
+    } catch (err) {
+      if ([400, 404].includes(err.response?.status)) return { missing: true };
+      throw err;
+    }
+  });
+  return v.missing ? null : v;
+}
+
 /** Kraken: a pair's best bid and ask, or null when Kraken doesn't list it. tokenized: an xStock. */
 async function kraken(pair, { tokenized = false } = {}) {
   if (!SAFE.test(pair)) return null;
@@ -124,4 +152,4 @@ async function usMarketOpen(ticker, now = Date.now()) {
   }
 }
 
-module.exports = { coinbase, kraken, coinQuotes, stockQuote, usMarketOpen, quote };
+module.exports = { coinbase, coinbaseMinute, kraken, coinQuotes, stockQuote, usMarketOpen, quote };

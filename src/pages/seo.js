@@ -29,7 +29,7 @@ const PAGES = {
   '/launches': ['New Meme Coins, Checked for Rugs and Bundles | RektBull', 'New tokens on Base, Ethereum, Arbitrum and BNB Chain with their warning signs. Buying runs a honeypot, tax and bundle check first; your wallet signs.'],
   '/trade': ['Trade Crypto With Limits You Set | RektBull', 'Every token checked before you buy, within limits you set. Your wallet signs each trade, or gives a limited permission you can revoke any time.'],
   '/points': ['RektBull Points: Rebates on Trading Fees | RektBull', 'Earn RektBull Points back on the trading fees you pay RektBull, and spend them on subscriptions. See your balance and history.'],
-  '/predictions': ['Polymarket Predictions From Your Own Wallet | RektBull', 'Browse Polymarket prediction markets and trade them from your own wallet: order books, resolution sources and your positions. Your wallet signs every order.'],
+  '/predictions': ['Polymarket Predictions From Your Own Wallet | RektBull', 'Trade Polymarket prediction markets and crypto Up or Down windows from your own wallet: order books, resolution sources, positions. Your wallet signs.'],
   '/perps': ['Hyperliquid Perps From Your Own Account | RektBull', 'Trade Hyperliquid perpetuals from your own account: live markets, positions and liquidation prices. Trading keys can trade but never withdraw.'],
   '/gmx': ['GMX Perps From Your Own Wallet | RektBull', 'Trade GMX v2 perpetuals on Arbitrum from your own wallet: live markets, open interest and room to open. Your wallet sends each order to GMX\'s contracts.'],
   '/aster': ['Aster Perps From Your Own Account | RektBull', 'Trade Aster perpetuals from your own Aster account: live markets, mark prices and funding. A trading key you approve can trade but never withdraw.'],
@@ -154,6 +154,7 @@ const FAQ = {
     ['Does RektBull hold my money or keys?', 'No. Your wallet signs every order and every set-up step, and your Polymarket wallet belongs to your own key. Signed orders go from your browser straight to Polymarket, with Polymarket API credentials made in your browser and kept in that tab only.'],
     ['What does RektBull charge?', 'A Polymarket builder fee on what fills, 0.01% by default, charged and paid out by Polymarket only when an order fills. An order that doesn\'t fill, or is cancelled, costs nothing. Polymarket\'s own fee on some markets is separate.'],
     ['Where do the figures come from?', 'From Polymarket\'s own Gamma, order-book and Data APIs, each named where it\'s shown. Positions and PnL are Polymarket\'s own figures. If something can\'t be read, the page says so.'],
+    ['What is Up or Down?', 'Polymarket\'s short crypto markets: will Bitcoin, Ethereum, Solana, XRP, Dogecoin, BNB or HYPE end a window of 5 minutes to a day at or above where it began? Chainlink\'s 60-second average price at the start and the end decides. RektBull shows the open window, its prices, fees and rules; you choose Up or Down, and your wallet signs the order.'],
     ['How much can I lose?', 'Everything you put into a position: shares in an outcome that doesn\'t happen are worth nothing when the market resolves.'],
   ],
   '/developers': [
