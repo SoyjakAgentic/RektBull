@@ -112,6 +112,37 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.equal((await call('GET', '/v1/me', null, ext)).status, 401, 'the extension link is gone');
   });
 
+  await t.test('delete: a grant or an order saved while the deletion runs is seen by its checks, not deleted under it (OPEN_ITEMS 10)', async () => {
+    const myData = require('../src/privacy/myData');
+    const me = { id: acct.id };
+    // Another request part-way through saving: its transaction is open when the deletion starts, and commits after.
+    const during = async (sql, params, expect) => {
+      const other = await db.getPool().connect();
+      try {
+        await other.query('BEGIN');
+        await other.query(sql, params);
+        const deleting = myData.deleteMine(me, { confirm: 'DELETE' }).then(r => ({ r }), e => ({ e }));
+        await new Promise(r => setTimeout(r, 300)); // the deletion is waiting on the account row (or the order's)
+        await other.query('COMMIT');
+        const { r, e } = await deleting;
+        assert.ok(e, `refused, not ${JSON.stringify(r?.removed)}`);
+        assert.equal(e.status, 409); assert.match(e.message, expect);
+      } finally { other.release(); }
+    };
+    // An Aster grant saved once Aster accepted the approval, as the deletion starts.
+    await during(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
+      VALUES (gen_random_uuid(), $1, $2, '0xagent2', '1.2.3.4', now() + interval '1 day', 50, 200, 3)`, [acct.id, acct.wallet], /Stop automatic trading on Aster/);
+    await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1`, [acct.id]);
+    // A Solana order the user's wallet just sent, going from prepared to open as the deletion starts: not deleted while open.
+    const { rows: [o] } = await db.query(`INSERT INTO solana_orders (account_id, owner, order_address, program, nonce, kind, token, token_program, decimals, source, amount_in, min_out, ref_out, executor, valid_until)
+      VALUES ($1, 'Owner1', 'OrderAddr1', 'Prog1', 1, 'stop_loss', 'Mint1', 'TokenProg', 6, 'jupiter', 1000, 900, 950, 'Exec1', now() + interval '1 day') RETURNING id`, [acct.id]);
+    await during(`UPDATE solana_orders SET state = 'open' WHERE id = $1 AND state = 'prepared'`, [o.id], /Cancel your Solana orders first/);
+    assert.equal((await db.query('SELECT state FROM solana_orders WHERE id = $1', [o.id])).rows[0]?.state, 'open', 'the open order is kept');
+    await db.query(`UPDATE solana_orders SET state = 'cancelled' WHERE id = $1`, [o.id]);
+    const r = await myData.deleteMine(me, { confirm: 'DELETE' });
+    assert.equal(r.removed.solana_orders, 1, 'with nothing on, it goes ahead');
+  });
+
   await t.test('retention: old rows go on the stated periods, recent ones stay', async () => {
     const q = (sql, p = []) => db.query(sql, p);
     await q(`INSERT INTO siwe_challenges (id, wallet, message, expires_at) VALUES (gen_random_uuid(), 'w', 'old', now() - interval '2 days'), (gen_random_uuid(), 'w', 'new', now() + interval '5 minutes')`);

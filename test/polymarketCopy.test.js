@@ -124,7 +124,8 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
   const positions = new Map(); // wallet -> size of ASSET
   const real = { trades: pm.trades, context: desk.context, positionsFor: markets.positionsFor, book: pm.book, market: pm.market };
   t.after(() => { Object.assign(pm, { trades: real.trades, book: real.book, market: real.market }); desk.context = real.context; markets.positionsFor = real.positionsFor; });
-  pm.trades = async () => ({ trades: leaderTrades, complete: true });
+  const walletTrades = new Map(); // the user's own trades (the Deposit Wallet), by wallet
+  pm.trades = async user => ({ trades: String(user).toLowerCase() === LEADER.toLowerCase() ? leaderTrades : walletTrades.get(String(user).toLowerCase()) || [], complete: true });
   markets.positionsFor = async w => ({ positions: positions.has(w.toLowerCase()) ? [{ asset_id: ASSET, size: positions.get(w.toLowerCase()) }] : [], totals: {} });
   // The trader's shares on Polygon (unread unless a test sets them: the Data API's figure is used then).
   const chainShares = new Map();
@@ -583,6 +584,142 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 
+  await t.test('a copied sale counts only what copying bought in this Deposit Wallet (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // An earlier Session Key, on another Deposit Wallet, whose copies bought 40 there.
+    const { rows: [old] } = await db.query(
+      `INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 40, 70, 'revoked') RETURNING id`,
+      [crypto.randomUUID(), acct.id, acct.wallet, '0x' + '77'.repeat(20), sessionKey.address.toLowerCase(), Math.floor(Date.now() / 1000) + 170 * 86400, later]);
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40)`,
+      [crypto.randomUUID(), acct.id, follow.id, old.id, ASSET]);
+    assert.equal(await copy.copiedShares(follow.id, ASSET), 40, 'across wallets: 40');
+    assert.equal(await copy.copiedShares(follow.id, ASSET, sess.wallet), 0, 'in this Deposit Wallet: none');
+    // This wallet holds 100 of its own: the trader's sale sells none of them.
+    positions.set(WALLET.toLowerCase(), 100);
+    positions.set(LEADER, 0);
+    const n = sent.length;
+    leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+    await copy.watch(LEADER);
+    assert.equal(sent.length, n, 'nothing sold from the new wallet');
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE session_id = $1`, [old.id]);
+    await db.query(`DELETE FROM polymarket_sessions WHERE id = $1`, [old.id]);
+  });
+
+  await t.test('shares copying bought that the user sold by hand stop being copying\'s to sell (OPEN_ITEMS 9)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    // Earlier tests' copies of this outcome are set aside: this one's trades are the wallet's whole history in it.
+    await db.query(`UPDATE polymarket_copy_orders SET asset_id = asset_id || ':aside' WHERE follow_id = $1 AND asset_id = $2`, [follow.id, ASSET]);
+    // Copying's last buy, of 40, is the newest (this test's clock: its trades are seconds after it, `at(n)`).
+    const { rows: [{ t0 }] } = await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 20, 40) RETURNING extract(epoch from created_at)::float AS t0`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    const ago = n => Math.ceil(t0) + (10 - n); // ago(9) is the copied buy's own fill, ago(2) the latest
+    // The user then sold those 40 by hand and bought 40 again by hand; they hold 100.
+    const w = WALLET.toLowerCase();
+    walletTrades.set(w, [
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'a2'.repeat(32) },
+      { side: 'SELL', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'a1'.repeat(32) },
+      { side: 'BUY', token_id: ASSET, size: 40, price: 0.5, timestamp: ago(9), transaction_hash: '0x' + 'a0'.repeat(32) }, // the copied buy itself
+    ]);
+    positions.set(w, 100);
+    positions.set(LEADER, 0);
+    try {
+      const n = sent.length;
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+      assert.equal(sent.length, n, 'none of the user\'s 100 sold');
+      const { rows: [o] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(o.status, 'skipped'); assert.match(o.error, /you sold what copying bought for them yourself since/);
+      // Polymarket's positions leaving the outcome out (a lag, a partial list) doesn't skip the hand sales (#214 review):
+      // still none sold.
+      positions.set(w, 0);
+      leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+      assert.equal(sent.length, n, 'none sold with the outcome missing from the positions either');
+      const { rows: [o2] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.match(o2.error, /you sold what copying bought for them yourself since/);
+      positions.set(w, 100);
+      // Sold 20 by hand: copying's claim is the other 20; then copying sold 15 of them (its fill, at ago(1), isn't
+      // counted as the user's), leaving 5.
+      const handTrades = [
+        { side: 'BUY', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(2), transaction_hash: '0x' + 'b2'.repeat(32) },
+        { side: 'SELL', token_id: ASSET, size: 20, price: 0.5, timestamp: ago(5), transaction_hash: '0x' + 'b1'.repeat(32) },
+        { side: 'SELL', token_id: 'another', size: 99, price: 0.5, timestamp: ago(4), transaction_hash: '0x' + 'b0'.repeat(32) },
+      ];
+      walletTrades.set(w, handTrades);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 20, '40 less the 20 by hand; another outcome not counted');
+      walletTrades.set(w, [{ side: 'SELL', token_id: ASSET, size: 15, price: 0.5, timestamp: ago(1), transaction_hash: '0x' + 'b3'.repeat(32) }, ...handTrades]);
+      const at = n => `to_timestamp(${ago(n)})`;
+      const sale = async (status, n) => (await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, filled_shares, created_at)
+        VALUES ($1, $2, $3, $4, 'SELL', $5, $6, 15, $7, ${at(n)}) RETURNING id`, [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET, status, status === 'filled' ? 15 : null])).rows[0].id;
+      // A copied sale still unresolved isn't counted as copying's: the wallet's sale at ago(1) is the user's, lowering the
+      // claim (never raising it, #214 review): 20 less 15.
+      const open = await sale('sending', 3);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 5);
+      await db.query('DELETE FROM polymarket_copy_orders WHERE id = $1', [open]);
+      const done = await sale('filled', 3);
+      assert.equal((await copy._claims(ASSET, w)).get(follow.id), 5, '20, less copying\'s own 15');
+      await db.query('DELETE FROM polymarket_copy_orders WHERE id = $1', [done]);
+      // A trades read that can't finish: nothing sold, the user told.
+      const pmTrades = pm.trades;
+      pm.trades = async user => (String(user).toLowerCase() === w ? Promise.reject(new Error('timeout')) : pmTrades(user));
+      try {
+        leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { pm.trades = pmTrades; }
+      const { rows: [failed] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
+      assert.equal(failed.status, 'failed'); assert.match(failed.error, /positions or trades couldn't be read from Polymarket \(timeout\)/);
+    } finally {
+      walletTrades.clear();
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+      await db.query(`UPDATE polymarket_copy_orders SET asset_id = $2 WHERE follow_id = $1 AND asset_id = $2 || ':aside'`, [follow.id, ASSET]);
+    }
+  });
+
+  await t.test('a hand sale counts once across follows, and only against what copying held then (#214 review)', async () => {
+    const X = 'replay-' + crypto.randomUUID();
+    const w = WALLET.toLowerCase();
+    const { rows: [other] } = await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, automatic) VALUES ($1, $2, $3, 5, true) RETURNING id`,
+      [crypto.randomUUID(), acct.id, '0x' + '5e'.repeat(20)]);
+    const { rows: [{ t0 }] } = await db.query('SELECT floor(extract(epoch from clock_timestamp()))::bigint AS t0');
+    const T = n => Number(t0) - 100 + n;
+    const buy = (f, n, at, signed = at) => db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares, created_at, signed_at)
+      VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 1, $6, to_timestamp($7), to_timestamp($8))`, [crypto.randomUUID(), acct.id, f, sess.id, X, n, T(at), T(signed)]);
+    const sell = (n, at) => ({ side: 'SELL', token_id: X, size: n, price: 0.5, timestamp: T(at), transaction_hash: '0x' + crypto.randomBytes(32).toString('hex') });
+    try {
+      // Two follows each bought 40; the user sold 40 by hand: 20 is left to each, not none to either.
+      await buy(follow.id, 40, 1); await buy(other.id, 40, 2);
+      walletTrades.set(w, [sell(40, 10)]);
+      let c = await copy._claims(X, w);
+      assert.deepEqual([c.get(follow.id), c.get(other.id)], [20, 20]);
+      // The user sold all 80 they held (40 of their own, 40 copied, on this follow alone now); copying then bought 40 more:
+      // those 40 are copying's, and the earlier sale isn't taken off them.
+      await db.query('DELETE FROM polymarket_copy_orders WHERE asset_id = $1', [X]);
+      await buy(follow.id, 40, 1);
+      walletTrades.set(w, [sell(80, 10)]);
+      await buy(follow.id, 40, 20);
+      c = await copy._claims(X, w);
+      assert.equal(c.get(follow.id), 40);
+      // The same when the new buy was recorded before that sale but signed and posted after it: it's placed when signed.
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE asset_id = $1 AND created_at = to_timestamp($2)`, [X, T(20)]);
+      await buy(follow.id, 40, 5, 20);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 40, 'recorded at 5, signed at 20, after the sale at 10');
+      // Copying's sale is the user's only beyond what copying sold: its fill isn't counted twice.
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, shares, filled_shares, created_at)
+        VALUES ($1, $2, $3, $4, 'SELL', $5, 'filled', 10, 10, to_timestamp($6))`, [crypto.randomUUID(), acct.id, follow.id, sess.id, X, T(30)]);
+      walletTrades.set(w, [sell(10, 30), sell(80, 10)]);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 30);
+      // A later hand sale of 30 takes the rest.
+      walletTrades.set(w, [sell(30, 40), sell(10, 30), sell(80, 10)]);
+      assert.equal((await copy._claims(X, w)).get(follow.id), 0);
+    } finally {
+      walletTrades.clear();
+      await db.query('DELETE FROM polymarket_copy_orders WHERE asset_id = $1', [X]);
+      await db.query('DELETE FROM polymarket_copy_follows WHERE id = $1', [other.id]);
+    }
+  });
+
   await t.test('a sale below the trader\'s price minus the limit isn\'t sent', async () => {
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
       [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
@@ -779,7 +916,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     const late = trade('BUY', 20, 0.5);
     let reads = 0;
     const realTrades = pm.trades;
-    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; };
+    pm.trades = async () => { reads++; return { trades: reads >= 3 ? [late, ...leaderTrades] : leaderTrades, complete: true }; }; // only the trader's are read here
     try {
       const t0 = Date.now();
       assert.equal(await copy.readNow(LEADER, [late.transaction_hash.toUpperCase()]), 1);

@@ -117,7 +117,7 @@ function status() {
         : `RektBull sees each trader's orders fill on Polygon as they happen, and reads the trade from Polymarket's Data API once it has it, usually 1 to 3 seconds later. A copy is placed then, at the price then, never the trader's. Should that feed be down, RektBull reads each trader every ${env.polymarketCopyPollMs / 1000} seconds instead.`)
       : `RektBull reads each trader's trades from Polymarket's Data API every ${env.polymarketCopyPollMs / 1000} seconds. A copy is placed after that, at the price then, never the trader's.`,
     one_tap: `A one-tap copy is an order your own wallet signs, like any other on this page, carrying RektBull's builder fee of ${builders.feeText(builders.main())}, and it never pays more than the trader's price plus your limit.`,
-    automatic: 'Automatic copies use your automatic-trading key (the Session Key) and its limits: your per-order and 24-hour limits and stop date apply to every copied buy, together with the AI\'s entries if you take them. A buy is fill-and-kill at no more than the trader\'s price plus your limit. If you follow sales, a sale is fill-and-kill at no less than the trader\'s price minus your limit, of what copying bought for that trader only, in the same share as the trader sold of theirs. The money from a sale stays in your Polymarket wallet.',
+    automatic: 'Automatic copies use your automatic-trading key (the Session Key) and its limits: your per-order and 24-hour limits and stop date apply to every copied buy, together with the AI\'s entries if you take them. A buy is fill-and-kill at no more than the trader\'s price plus your limit. If you follow sales, a sale is fill-and-kill at no less than the trader\'s price minus your limit, of what copying bought for that trader only, in the same share as the trader sold of theirs. Selling copied shares yourself ends copying\'s claim to them: what you sell of that outcome by hand counts against what copying bought first, so buying it again yourself later never makes those shares copying\'s to sell. The money from a sale stays in your Polymarket wallet.',
     doesnt_copy: `A trade read more than ${Math.round(env.polymarketCopyMaxAgeS / 60)} minutes after it happened, a buy smaller than your minimum, a market closing within your minimum hours, a buy whose price has moved past your limit (it isn't chased), an automatic copy where the book is thin (unless you opt in for that trader) or has no bid or no ask, and anything the trader did before you followed them.`,
     opt_ins: optIns(),
     fee: `Automatic copies carry RektBull's AI builder fee: ${builders.feeText(ai)}, charged by Polymarket on fills only; no AI credits. One-tap copies carry the usual ${builders.pct(builders.main().takerBps)}.`,
@@ -565,48 +565,104 @@ async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
 /**
  * What copying bought (and hasn't sold) for this follow in this outcome, in shares. A sale whose outcome isn't known yet
  * (being sent, or no clear answer) counts as sold in full until it's read back, so the next sale is never sized against
- * shares it may already have sold (and so never reaches the user's own).
+ * shares it may already have sold (and so never reaches the user's own). With `wallet`, only what copying bought and
+ * sold in that Deposit Wallet (OPEN_ITEMS 9): after the account authorises another one, a sale there is never sized
+ * from shares bought in the first, so never sells the new wallet's own shares of that outcome.
  */
-async function copiedShares(followId, assetId) {
+const IN_WALLET = `($3::text IS NULL OR session_id IN (SELECT id FROM polymarket_sessions WHERE lower(wallet) = lower($3::text)))`;
+async function copiedShares(followId, assetId, wallet = null) {
   const { rows: [r] } = await db.query(
     `SELECT COALESCE(SUM(CASE WHEN status = 'filled' AND side = 'BUY' THEN filled_shares
                               WHEN status = 'filled' THEN -filled_shares
                               WHEN side = 'SELL' AND status IN ('sending', 'unknown') THEN -COALESCE(shares, 0) END), 0) AS n
-     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2`, [followId, assetId]);
+     FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND ${IN_WALLET}`, [followId, assetId, wallet]);
   return Math.max(0, Number(r.n));
 }
 
+/**
+ * Copying's claim to an outcome in a Deposit Wallet, follow by follow (OPEN_ITEMS 9): the wallet's history in it replayed
+ * in order, from copying's first filled buy there. A filled copied buy adds to its follow's claim. A filled copied sale
+ * takes off its own follow's, and the wallet's sale it shows up as isn't counted as the user's. Any other sale by the
+ * wallet was the user's, by hand: it comes off the claims there are at that moment, shared between the follows in
+ * proportion. Buys by hand add nothing. So a hand sale counts against copying's shares first, once, and only against
+ * those copying held then: copying bought 40, the user sold 40 and bought 40 again, and none are copying's; the user then
+ * sells those and copying buys 40 more, and those 40 are. Only sales Polymarket answered as filled count as copying's: one
+ * still unresolved is the user's here, so it can only lower a claim, never raise one (#214 review). A trades read that
+ * can't be completed is an error. Returns a Map of follow id to shares.
+ */
+async function claims(assetId, wallet) {
+  const { rows } = await db.query(
+    `SELECT follow_id, side, filled_shares, floor(extract(epoch from COALESCE(signed_at, created_at)))::bigint AS at
+     FROM polymarket_copy_orders
+     WHERE asset_id = $1 AND status = 'filled' AND filled_shares > 0
+       AND session_id IN (SELECT id FROM polymarket_sessions WHERE lower(wallet) = lower($2))
+     ORDER BY COALESCE(signed_at, created_at), id`, [String(assetId), wallet]);
+  const out = new Map();
+  const first = rows.find(r => r.side === 'BUY');
+  if (!first) return out;
+  const start = Number(first.at);
+  const { trades, complete } = await pm.trades(wallet, { start: start - 1, pages: 5 });
+  if (!complete) throw new Error('the wallet has more trades since copying bought than RektBull reads at once');
+  // A copied order is placed in time when it was signed, just before it was posted (`signed_at`): a fill-and-kill order
+  // is matched only once posted, so a wallet sale from an earlier second came before it, whenever the order was recorded
+  // (#214 review). Within the same second (Polymarket's trades are to the second) copying's goes first: a buy then
+  // takes that sale, if it was the user's, which leaves copied shares unsold rather than selling the user's own.
+  const events = [
+    ...rows.filter(r => Number(r.at) >= start).map((r, i) => ({ at: Number(r.at), order: 0, i, kind: r.side === 'BUY' ? 'buy' : 'copied_sale', follow: r.follow_id, n: Number(r.filled_shares) })),
+    ...(trades || []).filter(t => String(t.token_id) === String(assetId) && String(t.side).toUpperCase() === 'SELL' && Number(t.timestamp) >= start)
+      .map((t, i) => ({ at: Number(t.timestamp), order: 1, i, kind: 'sale', n: Number(t.size) || 0 })),
+  ].sort((x, y) => x.at - y.at || x.order - y.order || x.i - y.i);
+  let copiedSold = 0; // copying's sales whose fills haven't shown up among the wallet's sales yet
+  for (const e of events) {
+    if (e.kind === 'buy') out.set(e.follow, (out.get(e.follow) || 0) + e.n);
+    else if (e.kind === 'copied_sale') { out.set(e.follow, Math.max(0, (out.get(e.follow) || 0) - e.n)); copiedSold += e.n; } else {
+      const ours = Math.min(copiedSold, e.n); copiedSold -= ours;
+      const byHand = e.n - ours;
+      const total = [...out.values()].reduce((x, y) => x + y, 0);
+      if (byHand > 0 && total > 0) {
+        const cut = Math.min(byHand, total);
+        for (const [k, v] of out) out.set(k, v - v * cut / total);
+      }
+    }
+  }
+  return out;
+}
+
 /** Whether a copied buy in this outcome is still being read back from Polymarket (it may have filled). */
-async function buyPending(followId, assetId) {
+async function buyPending(followId, assetId, wallet = null) {
   const { rows: [r] } = await db.query(
-    `SELECT EXISTS (SELECT 1 FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status IN ('sending', 'unknown')) AS p`,
-    [followId, assetId]);
+    `SELECT EXISTS (SELECT 1 FROM polymarket_copy_orders WHERE follow_id = $1 AND asset_id = $2 AND side = 'BUY' AND status IN ('sending', 'unknown') AND ${IN_WALLET}) AS p`,
+    [followId, assetId, wallet]);
   return r.p;
 }
 
 /** The trader sold: sell the same share of what copying bought for them, at no less than their price minus the limit. */
 async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
   if (!f.follow_sells) return null;
-  const copied = await copiedShares(f.id, sig.token_id);
+  const copied = await copiedShares(f.id, sig.token_id, sess.wallet); // in this Deposit Wallet only
   if (!(copied >= 0.01)) {
     // A copied buy still being read back may hold shares: the sale isn't dropped silently, the user is told.
-    if (await buyPending(f.id, sig.token_id)) return skip(f, sess, sig, 'The trader sold, but what copying bought for them is still being checked with Polymarket: nothing was sold. Sell it on this page if you want out.');
+    if (await buyPending(f.id, sig.token_id, sess.wallet)) return skip(f, sess, sig, 'The trader sold, but what copying bought for them is still being checked with Polymarket: nothing was sold. Sell it on this page if you want out.');
     return null; // copying holds none of it: nothing to follow
   }
   const why = await auto.exitBlockedReason(sess); // a sale is never stopped by a pause or the region
   if (why) return skip(f, sess, sig, `The trader sold, but RektBull can't sell for you: ${why}. Sell it on this page.`);
   const floor = Math.max(0.001, Number(sig.price) - Number(f.max_over_cents) / 100);
-  let held; let after;
+  let held; let after; let claim = copied;
   try {
     // Read fresh, not from the cache: a copy bought seconds ago, or the trader's sale, must show.
     held = (await markets.positionsFor(sess.wallet, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
     after = (await markets.positionsFor(sig.leader, { fresh: true })).positions.find(p => p.asset_id === String(sig.token_id))?.size || 0;
+    // What the user sold by hand since copying bought is taken off copying's shares first (OPEN_ITEMS 9), whatever the
+    // positions read shows: it can lag or leave an outcome out, and a sale sized without it could sell the user's own.
+    claim = Math.min(copied, (await claims(sig.token_id, sess.wallet)).get(f.id) || 0);
   } catch (err) {
-    return record(f, sess, sig, { status: 'failed', price_limit: floor, error: `The trader sold, but positions couldn't be read from Polymarket (${err.message}): nothing was sold. Sell it on this page.` });
+    return record(f, sess, sig, { status: 'failed', price_limit: floor, error: `The trader sold, but your positions or trades couldn't be read from Polymarket (${err.message}): nothing was sold. Sell it on this page.` });
   }
+  if (!(claim >= 0.01)) return skip(f, sess, sig, 'The trader sold, but you sold what copying bought for them yourself since: nothing was sold. What you hold now is yours, not copying\'s.');
   // Polymarket's figures can lag a copy bought moments ago: when they show none, what copying bought is tried (Polymarket
   // refuses a sale of shares the wallet doesn't hold, and the reason is recorded).
-  const mine = held >= 0.01 ? Math.min(copied, held) : copied;
+  const mine = held >= 0.01 ? Math.min(claim, held) : claim;
   const fraction = left => (left < 0.01 ? 1 : Math.min(1, Number(sig.shares) / (left + Number(sig.shares))));
   let shares = floor2(mine * fraction(after));
   const row = await db.tx(async c => { await lease.fence(c); return record(f, sess, sig, { shares, price_limit: floor }, c); }); // fenced, as a buy
@@ -1032,5 +1088,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _send: send,
+  _send: send, _claims: claims,
 };
