@@ -43,6 +43,16 @@ test('a hold whose COMMIT fails after fn returned keeps fn\'s answer', { skip: !
     return 'filled';
   });
   assert.equal(answer, 'filled');
+  // alive(): while held it answers; once the connection is lost (its rows no longer held, so a stop may have gone
+  // through) it throws HoldLost, and senders sign nothing (#216 review).
+  const lost = await db.holdTx(async (c, alive) => {
+    await alive();
+    const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
+    await db.query('SELECT pg_terminate_backend($1)', [pid]);
+    await new Promise(r => setTimeout(r, 100));
+    return alive().then(() => 'still held', err => err);
+  });
+  assert.ok(lost instanceof db.HoldLost, String(lost));
   await assert.rejects(db.holdTx(async () => { throw new Error('refused'); }), /refused/);
   assert.equal((await db.query('SELECT 1 AS one')).rows[0].one, 1, 'the pools still work after');
 });

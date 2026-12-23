@@ -157,6 +157,47 @@ test('Aster: a revoke that lands while an opening is sent waits for it and its s
   assert.equal(limitOrders(s).length, 1, 'nothing opened after the revoke');
 });
 
+test('Aster: a copied opening holds the grant before the follow, as a wallet change ends them, so neither waits for the other (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader);
+  // A wallet change has ended the grant, and has yet to stop the follow, when the opening's hold reads them.
+  const change = await s.db.getPool().connect();
+  let ticking;
+  try {
+    await change.query('BEGIN');
+    await change.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1`, [s.acct.id]);
+    ticking = auto.tick();
+    for (let i = 0; i < 100; i++) { // until the hold waits for the grant
+      const { rows } = await s.db.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR SHARE%'`);
+      if (rows.length) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    // Held follow first, this would wait for the opening while the opening waits for the grant: one of them aborted.
+    await change.query(`UPDATE hl_copy_follows SET status = 'stopped', stopped_at = now() WHERE account_id = $1`, [s.acct.id]);
+    await change.query('COMMIT');
+  } finally { change.release(); }
+  await ticking;
+  const { rows: [i] } = await s.db.query(`SELECT status, error FROM aster_auto_intents WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1`, [s.acct.id]);
+  assert.equal(i.status, 'failed'); assert.match(i.error, /Nothing was sent/);
+  assert.equal(limitOrders(s).length, 0, 'nothing opened');
+});
+
+test('Aster: an opening whose hold is lost before it\'s placed places nothing (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  const holdTx = s.db.holdTx;
+  s.db.holdTx = fn => holdTx(async (c, alive) => {
+    const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
+    return fn(c, async () => { await s.db.query('SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); return alive(); });
+  });
+  try { await auto.tick(); } finally { s.db.holdTx = holdTx; }
+  const { rows: [r] } = await s.db.query('SELECT status, error FROM aster_auto_intents WHERE id = $1', [i.id]);
+  assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost/);
+  assert.equal(limitOrders(s).length, 0, 'nothing placed');
+});
+
 test('Aster: an order whose answer is lost is unknown, counted in full, then reconciled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 300, max_leverage: 5, markets: null });
   s.answer = 'lost';
@@ -318,7 +359,7 @@ test('Aster: an opening Aster didn\'t settle stays unknown when the hold then fa
   s.answer = 'ack'; s.queryDown = true;
   const holdTx = s.db.holdTx;
   let ended = 0; // the hold's transaction runs, then fails as it ends (its COMMIT)
-  s.db.holdTx = fn => holdTx(async c => { const out = await fn(c); ++ended; throw new Error('connection terminated'); });
+  s.db.holdTx = fn => holdTx(async (c, alive) => { const out = await fn(c, alive); ++ended; throw new Error('connection terminated'); });
   try { await auto.tick(); } finally { s.db.holdTx = holdTx; s.queryDown = false; }
   assert.equal(ended, 1);
   let { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);

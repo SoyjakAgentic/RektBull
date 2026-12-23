@@ -461,13 +461,13 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     // The key can't be read just before the sale is signed (a stop may have just landed): nothing is sold, and the user
     // is told to sell it themselves.
     const q0 = db.query; const tx0 = db.holdTx; const before = sent.length;
-    db.holdTx = fn => tx0(async c => { // the key's last read, in the transaction that holds it while the order is sent
+    db.holdTx = fn => tx0(async (c, alive) => { // the key's last read, in the transaction that holds it while the order is sent
       const own = Object.prototype.hasOwnProperty.call(c, 'query'); const q = c.query;
       c.query = function (sql, ...a) {
         if (String(sql).startsWith('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE')) { db.holdTx = tx0; return Promise.reject(new Error('connection lost')); }
         return q.call(this, sql, ...a);
       };
-      try { return await fn(c); } finally { if (own) c.query = q; else delete c.query; }
+      try { return await fn(c, alive); } finally { if (own) c.query = q; else delete c.query; }
     });
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
     try { await copy.watch(LEADER); } finally { db.holdTx = tx0; }
@@ -831,6 +831,57 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(out.status, 'refused'); assert.match(out.error, /Not sent: you stopped copying this trader automatically\. Nothing was sent\./);
     assert.equal(sent.length, n + 1);
     await db.query(`UPDATE polymarket_copy_follows SET status = 'active', stop_reason = NULL, stopped_at = NULL WHERE id = $1`, [follow.id]);
+    await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+  });
+
+  await t.test('a copy whose hold is lost before it\'s signed, or whose settings changed since it was priced, sends nothing (#216 review)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+      [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+    positions.set(WALLET.toLowerCase(), 20);
+    positions.set(LEADER, 0);
+    const last = async () => (await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' AND created_at >= $1 ORDER BY created_at DESC LIMIT 1`, [since])).rows[0];
+    const n = sent.length;
+    // The hold's connection is lost just before the sale is signed (the 1st check), or after it's signed and before it's
+    // posted (the 2nd): its rows aren't held any more (a stop may have gone through), so nothing is sent.
+    const tx0 = db.holdTx;
+    for (const at of [1, 2]) {
+      db.holdTx = fn => tx0(async (c, alive) => {
+        const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
+        let calls = 0;
+        return fn(c, async () => {
+          if (++calls === at) {
+            await db.query('SELECT pg_terminate_backend($1)', [pid]);
+            await new Promise(r => setTimeout(r, 100));
+          }
+          return alive();
+        });
+      });
+      try {
+        leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { db.holdTx = tx0; }
+      assert.equal(sent.length, n, 'nothing sent');
+      const lost = await last();
+      assert.equal(lost.status, 'failed'); assert.match(lost.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
+      if (at === 1) assert.equal(lost.order_hash, null, 'not signed');
+      else assert.ok(lost.order_hash && lost.signed_at, 'signed, never posted');
+    }
+    // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
+    const ctx = desk.context;
+    desk.context = async (...a) => {
+      desk.context = ctx;
+      await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents + 1 WHERE id = $1', [follow.id]);
+      return ctx(...a);
+    };
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { desk.context = ctx; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const changed = await last();
+    assert.equal(changed.status, 'refused'); assert.match(changed.error, /Not sent: you changed your copy settings since it was priced\. Nothing was sent\./);
+    await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1 WHERE id = $1', [follow.id]);
     await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
   });
 

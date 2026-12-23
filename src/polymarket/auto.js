@@ -305,16 +305,18 @@ const withSessionLock = (sessionId, fn) => db.tx(async c => {
 });
 
 /**
- * Runs fn(key, follow) with the Session Key's row (and the copy's follow, when there is one) read now and held
+ * Runs fn(key, follow, alive) with the Session Key's row (and the copy's follow, when there is one) read now and held
  * FOR SHARE until fn returns, that is, until the order is signed, posted and answered (OPEN_ITEMS 9). A stop, a
- * follow stopped, or a wallet change that lands meanwhile waits for that one order (Polymarket's post times out at
- * 15 seconds), and nothing is signed once it has. fn gets the rows as they are now (null when gone). The hold's
- * client comes from its own pool (db.holdTx), so holds can't take the clients fn's own writes need.
+ * follow stopped, or a wallet change that lands meanwhile waits for that one order (its signing, and Polymarket's post,
+ * which times out at 15 seconds), and nothing is signed once it has. Its callers load the key's CLOB credentials
+ * (clobCredentials) before anything is held, so a stop never waits for them (#216 review). fn gets the rows as they are now (null when gone), and
+ * alive() (db.holdTx): called just before signing and posting, it throws once the hold is lost. The hold's client comes
+ * from its own pool (db.holdTx), so holds can't take the clients fn's own writes need.
  */
-const withKeyHeld = (sessionId, followId, fn) => db.holdTx(async c => {
+const withKeyHeld = (sessionId, followId, fn) => db.holdTx(async (c, alive) => {
   const { rows: [key] } = await c.query('SELECT * FROM polymarket_sessions WHERE id = $1 FOR SHARE', [sessionId]);
   const { rows: [follow] } = followId ? await c.query('SELECT * FROM polymarket_copy_follows WHERE id = $1 FOR SHARE', [followId]) : { rows: [null] };
-  return fn(key || null, follow || null);
+  return fn(key || null, follow || null, alive);
 });
 
 /** Can this session sell to follow a trader's exit? A reason, or null. No region check: selling is never blocked. */
@@ -384,6 +386,7 @@ async function place(sess, forecast, plan) {
     return u;
   };
   let sent = false; // the order is on its way: from here a lost answer leaves its outcome unknown, not failed
+  let posting = false; // past the hold's last check: it goes out
   try {
     const { book, market } = await desk.context(plan.assetId, forecast.market);
     const aiB = require('./builders').ai(); // automatic entries carry the AI builder code
@@ -395,10 +398,13 @@ async function place(sess, forecast, plan) {
     // The key as it is now, held until the order is answered: one stopped since the entry was planned, or while it's
     // priced, signs nothing (OPEN_ITEMS 9). RektBull's key signs the Deposit Wallet's order; its hash is kept first.
     let blocked = null;
-    const answer = await withKeyHeld(sess.id, null, async key => {
+    await clobCredentials(); // before the hold: a stop never waits for them (withKeyHeld)
+    const answer = await withKeyHeld(sess.id, null, async (key, _, alive) => {
       blocked = !key ? 'the key is gone' : (key.ai_entries ? await blockedReason(key) : 'you turned the AI\'s entries off');
       if (blocked) return null;
-      return sendAsSession(built, hash => { sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); });
+      // Signed and posted only while the key is still held (#216 review): a hold lost, and so maybe a stop gone through, sends nothing.
+      return sendAsSession(built, async hash => { await alive(); sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); },
+        async () => { await alive(); posting = true; });
     });
     if (blocked) return finish('refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
@@ -415,7 +421,8 @@ async function place(sess, forecast, plan) {
     return finish('filled', paidFrom ? { order_id: answer.orderID, filled_usd: filledUsd, fee_usd: fee, paid_from: paidFrom }
       : { order_id: answer.orderID, filled_usd: filledUsd, error: 'The automation fee couldn\'t be charged; nothing was taken for it.' });
   } catch (err) {
-    if (sent) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    if (sent && !(err instanceof db.HoldLost && !posting)) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
+    if (err instanceof db.HoldLost) return finish('failed', { error: `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
     return finish('failed', { error: err.message });
   }
 }
@@ -474,5 +481,5 @@ function publicConfig() { return { enabled: !whyOff(), session_signer: env.polym
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, clobCredentials, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

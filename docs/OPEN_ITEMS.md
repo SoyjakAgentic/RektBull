@@ -279,7 +279,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   stop-loss and take-profit are placed (`withGrantHeld`). A stop, a follow stopped, or a wallet change that lands
   meanwhile waits for that one order, at most Polymarket's 15-second post or Aster's order and its exits, and nothing
   is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
-  does. Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
+  does. A hold whose connection is lost no longer holds its rows, so it's checked (`alive`, `db.holdTx`) just before
+  each order is signed and posted, and nothing is sent once it's lost; an Aster opening holds the grant before the
+  follow, the order a wallet change ends them in, so neither waits for the other; a Polymarket copy is sent only with the
+  follow settings it was priced by; and the key's CLOB credentials are loaded before the hold (#216 review). Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
   the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own
   (`db.holdTx`, at most 4 per service), while its writes (an order's hash, kept before signing) go through the main one:
   holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). A hold only reads

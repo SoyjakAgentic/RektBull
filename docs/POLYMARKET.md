@@ -438,8 +438,11 @@ not onchain, and the page says so; the most a user can lose is what's in their P
 **Stopping** a follow is never blocked; what copying bought stays in the wallet. Each order the Session Key signs
 (a copy, or one of the AI's entries) reads the key, and a copy reads its follow too, just before it's signed. Both
 rows are held (`FOR SHARE`, `withKeyHeld` in `src/polymarket/auto.js`) until Polymarket answers. A stop, a follow
-stopped or a wallet change that lands meanwhile waits for that one order (Polymarket's post times out at 15 seconds),
-and nothing is signed after it. The admin panel's
+stopped or a wallet change that lands meanwhile waits for that one order (its signing and Polymarket's post, which times
+out at 15 seconds; the key's API credentials are loaded before anything is held), and nothing is signed after it. The
+hold's connection is checked just before the order is signed and just before it's posted: lost, its rows are no longer
+held (a stop may have gone through), so nothing is sent. A copy is sent only with the settings it was priced by: a
+change saved meanwhile (a smaller order, a tighter price limit, sales no longer followed) refuses it. The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
 ## Top traders, ranked by RektBull
