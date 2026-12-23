@@ -108,6 +108,9 @@ async function main() {
       await require('./hyperliquid/copy').tick(); // copy trading: read followed traders, queue their copies (does nothing unless HL_COPY_ENABLED)
       await require('./hyperliquid/auto').tick(); // automatic perps orders (sends nothing unless HL_AUTO_ENABLED; retires ended grants' keys either way)
       await require('./aster/auto').tick(); // automatic Aster orders, copies included (does nothing unless ASTER_AUTO_ENABLED)
+      // Automatic GMX orders, copies of GMX traders (sends nothing unless GMX_AUTO_ENABLED; retires ended grants' keys
+      // either way). A failed GMX pass is logged and the pass goes on: Polymarket's below never waits on it.
+      await require('./gmx/auto').tick().catch(err => logger.warn('gmx auto: the pass failed; tried again next tick', { error: err.message }));
       await require('./polymarket/auto').placePending(); // the AI's automatic Polymarket entries the worker planned (only this service holds the key)
       await require('./polymarket/copy').tick(); // Polymarket traders followed: their trades, alerts and automatic copies (off until POLYMARKET_COPY_ENABLED)
     }), env.tradeTickMs);

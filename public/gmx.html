@@ -101,12 +101,13 @@
         <label>Most leverage<input id="c-lev" type="number" min="1.1" step="0.1" value="5"></label>
         <label>Stop-loss (% price move, empty for none)<input id="c-sl" type="number" min="0.5" step="0.5" value="10"></label>
         <label>Don't copy past (% move against you)<input id="c-drift" type="number" min="0.1" max="10" step="0.1" value="1"></label>
+        <label class="optin"><input id="c-auto" type="checkbox"> Copy automatically, under your automatic-trading approval (below), instead of one tap each</label>
         <div class="row"><button id="c-go" class="primary" type="submit">Follow</button></div>
       </form>
       <p id="c-form-msg" class="msg small"></p>
       <h3>Following</h3>
       <div class="tablewrap"><table class="rank">
-        <thead><tr><th>Trader</th><th class="num">Collateral</th><th class="num">Most leverage</th><th class="num">Stop-loss</th><th class="num">Not past</th><th>Read</th><th></th></tr></thead>
+        <thead><tr><th>Trader</th><th class="num">Collateral</th><th class="num">Most leverage</th><th class="num">Stop-loss</th><th class="num">Not past</th><th>Copies</th><th>Read</th><th></th></tr></thead>
         <tbody id="c-follows"></tbody>
       </table></div>
       <h3>Their opens and closes (7 days)</h3>
@@ -117,12 +118,76 @@
       <p id="c-never" class="small muted"></p>
       <p id="c-msg" class="msg"></p>
     </section>
+
+    <section class="card" id="auto-card" hidden>
+      <h2>Automatic trading</h2>
+      <p class="muted">Let a key RektBull makes for this approval alone place your copies on GMX, within limits you sign: the traders you choose to copy automatically, from GMX's board or from Hyperliquid (below). Your wallet adds the key on GMX once, for up to 30 days, and you can remove it at any time.</p>
+      <ul class="small" id="auto-terms"></ul>
+      <div id="auto-off" class="msg bad" hidden></div>
+      <div id="auto-setup" hidden>
+        <div class="grid">
+          <label>Most per trade (USD, position size)<input id="a-trade" type="number" min="10" step="1" value="100"></label>
+          <label>Most in 24 hours (USD)<input id="a-day" type="number" min="10" step="1" value="500"></label>
+          <label>Leverage cap<input id="a-lev" type="number" min="1" step="1" value="5"></label>
+          <label>Days<input id="a-days" type="number" min="1" max="30" step="1" value="7"></label>
+          <label>Most orders (GMX counts each)<input id="a-orders" type="number" min="1" max="5000" step="1" value="200"></label>
+          <label>Markets (optional)<input id="a-markets" placeholder="ETH, BTC (empty: any market the rules allow)"></label>
+          <label>ETH for the key's gas<input id="a-float" type="number" min="0.0005" max="0.05" step="0.0005" value="0.003"></label>
+          <label>Top-up from your WETH, each order (ETH)<input id="a-topup" type="number" min="0" max="0.005" step="0.0001" value="0.0005"></label>
+        </div>
+        <fieldset class="optins">
+          <legend>Market risks (off unless you tick them)</legend>
+          <label class="optin"><input type="checkbox" id="a-thin"> <strong id="a-thin-label">Thin markets.</strong> <span id="a-thin-notice" class="small"></span></label>
+        </fieldset>
+        <div class="row"><button id="a-go" class="primary" type="button">Sign the terms and approve the key</button></div>
+      </div>
+      <p id="a-status" class="msg"></p>
+      <div id="a-funds-wrap" hidden>
+        <h3>What the key can use</h3>
+        <p id="a-funds" class="small"></p>
+        <div class="grid">
+          <label>USDC GMX's Router may move (the copies' collateral)<input id="a-usdc" type="number" min="0" step="1"></label>
+          <label>WETH GMX's Router may move (the key's top-ups)<input id="a-weth" type="number" min="0" max="1" step="0.001"></label>
+        </div>
+        <div class="row"><button id="a-approve" class="btn" type="button">Approve these amounts</button></div>
+        <p class="small muted">Exact amounts, never unlimited; 0 takes an approval away. A manual order on this page sets the USDC approval to that order's own amount, so approve again here after one.</p>
+      </div>
+      <div class="row"><button id="a-stop" class="btn" type="button" hidden>Stop automatic trading</button><button id="a-remove" class="link" type="button" hidden>Remove the key on GMX</button></div>
+      <h3>Automatic orders</h3>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>When</th><th>What</th><th>Market</th><th class="num">Size</th><th>Copying</th><th>Status</th></tr></thead>
+        <tbody id="a-orders-list"></tbody>
+      </table></div>
+      <p id="a-msg" class="msg"></p>
+    </section>
+
+    <section class="card" id="hlcopy-card" hidden>
+      <h2>Copy Hyperliquid traders onto GMX</h2>
+      <p class="muted">Hyperliquid's trades are public. When a trader you copy opens a position there, RektBull opens the same side of the same coin on GMX for you, under your automatic-trading approval, at your size and leverage cap, with your stop-loss; when they close it, your copy closes.</p>
+      <ul class="small" id="h-terms"></ul>
+      <div class="grid">
+        <label>Trader (Hyperliquid account)<input id="h-leader" placeholder="0x…" spellcheck="false"></label>
+        <label>Size of each copy (USD)<input id="h-trade" type="number" min="5" step="1" value="50"></label>
+        <label>Leverage cap<input id="h-lev" type="number" min="1" step="1" value="3"></label>
+        <label>Stop-loss (% price move)<input id="h-sl" type="number" min="0.5" step="0.5" value="5"></label>
+      </div>
+      <div class="row"><button id="h-go" class="primary" type="button">Start copying</button></div>
+      <div id="h-follows"></div>
+      <h3>Copies</h3>
+      <div class="tablewrap"><table class="rank">
+        <thead><tr><th>When</th><th>Trader</th><th>Coin</th><th>Side</th><th>Status</th></tr></thead>
+        <tbody id="h-trades"></tbody>
+      </table></div>
+      <p id="h-msg" class="msg"></p>
+    </section>
   </main>
   <!--#footer:Figures from GMX's API and GMX's contracts on Arbitrum. Perpetuals can lose all the collateral in a position. Not financial advice.-->
   <script src="/vendor/ethers.umd.min.js"></script>
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
+  <script src="/gmx-auto-core.js"></script>
   <script src="/gmx.js"></script>
+  <script src="/gmx-auto.js"></script>
 </body>
 </html>

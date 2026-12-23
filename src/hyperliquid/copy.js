@@ -28,7 +28,9 @@
  * the trader's close is missed or comes late.
  *
  * Onto Aster (aster/copy.js): a follow with venue 'aster' copies the same Hyperliquid trader into the user's own Aster
- * account, through Aster automatic trading (the owner's exception of 30 November 2026), with the same rules.
+ * account, through Aster automatic trading (the owner's exception of 30 November 2026), with the same rules. Onto GMX
+ * (gmx/hlCopy.js): a follow with venue 'gmx' copies into the user's own GMX account, through automatic GMX trading (the
+ * owner's approval of 13 December 2026, OPEN_ITEMS 8), with the same rules.
  *
  * How the trader is watched: their positions from Hyperliquid's info API
  * (clearinghouseState, weight 2). Hyperliquid's public trades feed
@@ -71,16 +73,21 @@ const no = (m, status, code, extra) => { throw new CopyRefused(m, status, code, 
 const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const pct = x => Math.round(x * 10000) / 100;
 
-/** Why copying into a venue is off (null when on): Hyperliquid's automatic trading, or Aster's. */
+/** The automatic trading a venue's copies run on: Hyperliquid's, Aster's or GMX's. */
+const autoOf = venue => (venue === 'aster' ? require('../aster/auto') : venue === 'gmx' ? require('../gmx/auto') : auto);
+const VENUES = ['hyperliquid', 'aster', 'gmx'];
+const anyOn = () => VENUES.some(v => !whyOff(v));
+
+/** Why copying into a venue is off (null when on): Hyperliquid's automatic trading, Aster's or GMX's. */
 function whyOff(venue = 'hyperliquid') {
-  const v = venue === 'aster' ? require('../aster/auto').whyOff() : auto.whyOff();
+  const v = autoOf(venue).whyOff();
   return v || (env.hlCopyEnabled ? null : 'Copy trading isn\'t switched on yet (HL_COPY_ENABLED).');
 }
-const venueOf = v => (v === 'aster' ? 'aster' : 'hyperliquid');
+const venueOf = v => (VENUES.includes(v) ? v : 'hyperliquid');
 
 function status(venue = 'hyperliquid') {
   const off = whyOff(venue);
-  const a = venue === 'aster' ? require('../aster/auto').status() : auto.status();
+  const a = autoOf(venue).status();
   return {
     enabled: !off, why_off: off, max_follows: MAX_FOLLOWS,
     poll_seconds: env.hlCopyPollMs / 1000, max_drift_pct: env.hlCopyMaxDriftBps / 100,
@@ -90,11 +97,15 @@ function status(venue = 'hyperliquid') {
     delay: env.hlCopyStream
       ? `RektBull sees the trader's trades on Hyperliquid's live trades feed and places the copy about a second or two after, at the price then, never the trader's. Should the feed be down, it reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds instead (a copy then ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after).`
       : `RektBull reads the trader's positions every ${env.hlCopyPollMs / 1000} seconds, so a copy is placed about ${env.hlCopyPollMs / 1000} to ${2 * env.hlCopyPollMs / 1000} seconds after the trader's trade, at the price then, never the trader's.`,
-    ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' } : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
+    ...(venue === 'aster' ? { venue, enforced_by_aster: a.enforced_by_aster, markets: 'The trader\'s coin as its USDT perpetual on Aster (BTC to BTCUSDT), when Aster lists it and it\'s deep enough. Hyperliquid\'s HIP-3 markets aren\'t copied.' }
+      : venue === 'gmx' ? { venue, enforced_by_gmx: a.gmx_enforces, markets: 'The trader\'s coin as a GMX market with USDC collateral (the deepest on the copy\'s side, when GMX has several), when GMX lists one. Hyperliquid\'s HIP-3 markets aren\'t copied. Copies carry your stop-loss; GMX copies don\'t take a take-profit.', copies_by: a.copies }
+        : { enforced_by_hyperliquid: a.enforced_by_hyperliquid }),
     enforced_by_rektbull: venue === 'aster'
       ? `Your automatic-trading limits (per trade, per 24 hours, leverage, markets) and the copy's own settings. These are checked by RektBull's trade service, not onchain.`
-      : `Your automatic-trading terms (per trade, per 24 hours, leverage, markets, and the market risks you chose) and the copy's own settings. These are checked by RektBull's signing service on every order, not onchain.`,
-    ...(venue === 'aster' ? {} : {
+      : venue === 'gmx'
+        ? `Your automatic-trading terms on GMX (per trade, per 24 hours, leverage, markets, thin markets) and the copy's own settings. These are checked by RektBull's signing service on every order, not onchain and not by GMX; which trades are copied, and when, is RektBull's trade service's rule.`
+        : `Your automatic-trading terms (per trade, per 24 hours, leverage, markets, and the market risks you chose) and the copy's own settings. These are checked by RektBull's signing service on every order, not onchain.`,
+    ...(venue !== 'hyperliquid' ? {} : {
       market_risks: 'A copy opens only where your terms allow: in a thin market, a market priced only by its exchange (a pre-launch token, a pre-IPO stock, an index) or a stock outside its market hours only if you chose that risk when you signed your terms. A trade the trader makes in a market you didn\'t choose isn\'t copied, and the copy says why. Change your choices under Automatic trading.',
     }),
     most_you_can_lose: a.most_you_can_lose,
@@ -110,7 +121,7 @@ const presentFollow = f => f && ({
 const presentTrade = t => ({
   id: t.id, follow_id: t.follow_id, leader: t.leader, coin: t.coin, side: t.side,
   leader_entry_px: t.leader_entry_px === null ? null : Number(t.leader_entry_px), status: t.status, reason: t.reason,
-  open_intent: t.open_intent || t.aster_open_intent || null, close_intent: t.close_intent || t.aster_close_intent || null, created_at: t.created_at, closed_at: t.closed_at,
+  open_intent: t.open_intent || t.aster_open_intent || t.gmx_open_intent || null, close_intent: t.close_intent || t.aster_close_intent || t.gmx_close_intent || null, created_at: t.created_at, closed_at: t.closed_at,
 });
 
 /* ── reading traders ── */
@@ -216,13 +227,21 @@ async function follow(account, body, { before } = {}) {
   const off = whyOff(venue);
   if (off) no(off, 503, 'not_enabled');
   const asterAuto = venue === 'aster' ? require('../aster/auto') : null;
-  const g = asterAuto ? await asterAuto.activeGrant(account.id) : await auto.activeGrant(account.id);
-  if (!g) no(`Copy trading runs on automatic trading: approve RektBull's ${asterAuto ? 'Aster key' : 'agent'}, with your limits, in the Automatic trading section first.`, 409, 'no_grant');
+  const gmxAuto = venue === 'gmx' ? require('../gmx/auto') : null;
+  let g;
+  if (gmxAuto) {
+    g = await gmxAuto.liveGrant(account.id);
+    if (g && !(g.status === 'active' && new Date(g.valid_until) > new Date())) g = null;
+  } else g = asterAuto ? await asterAuto.activeGrant(account.id) : await auto.activeGrant(account.id);
+  if (!g) no(`Copy trading runs on automatic trading: ${gmxAuto ? 'approve automatic GMX trading, with your limits, on the GMX page' : `approve RektBull's ${asterAuto ? 'Aster key' : 'agent'}, with your limits, in the Automatic trading section`} first.`, 409, 'no_grant');
+  if (gmxAuto && String(account.wallet || '').toLowerCase() !== g.wallet) no('Your linked wallet changed since you approved automatic GMX trading: approve it again with this one.', 409, 'wallet_changed');
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
   if (leader === relay.builder()?.b || leader === env.asterAgentAddress || await require('./agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
+  // GMX copies carry the follow's stop-loss (a StopLossDecrease GMX cancels when the position closes); not a take-profit.
+  if (gmxAuto && s.tp !== null) no('Copies onto GMX carry your stop-loss only: leave take_profit_pct empty.', 400, 'bad_request');
   if (asterAuto && require('../aster/relay').builder()) {
     // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).
     const r = require('../aster/relay').decidedRates();
@@ -243,7 +262,7 @@ async function follow(account, body, { before } = {}) {
     }
   }
   const { rows: mine } = await db.query(`SELECT leader, venue FROM hl_copy_follows WHERE account_id = $1 AND status = 'active'`, [account.id]);
-  if (mine.some(f => f.leader === leader && f.venue === venue)) no(`You already copy this trader${venue === 'aster' ? ' onto Aster' : ''}.`, 409, 'already_following');
+  if (mine.some(f => f.leader === leader && f.venue === venue)) no(`You already copy this trader${venue === 'aster' ? ' onto Aster' : venue === 'gmx' ? ' onto GMX' : ''}.`, 409, 'already_following');
   if (mine.length >= MAX_FOLLOWS) no(`You can copy up to ${MAX_FOLLOWS} traders at once. Stop one first.`, 409, 'too_many_follows');
   const { rows: watched } = await db.query(`SELECT DISTINCT leader FROM hl_copy_follows WHERE status = 'active'`);
   if (!watched.some(w => w.leader === leader) && watched.length >= env.hlCopyMaxLeaders) {
@@ -297,8 +316,15 @@ async function stop(account, id, { close = false } = {}) {
     await db.query(`UPDATE ${table} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
       WHERE follow_id = $1 AND status = 'queued' AND side <> 'close'`, [id]);
   }
+  // On GMX, an open not sent yet is cancelled the same way; one already on its way is left to the copy's record (a
+  // close asked for below is queued as soon as it executes, gmx/hlCopy.js closeWhenDone).
+  if (!close) {
+    await db.query(`UPDATE gmx_auto_intents SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
+      WHERE hl_follow_id = $1 AND status = 'queued' AND kind = 'open'`, [id]);
+  }
   const closes = [];
   if (close && f.venue === 'aster') return { follow: presentFollow(row), closes: await require('../aster/copy').closeAll(account, f) };
+  if (close && f.venue === 'gmx') return { follow: presentFollow(row), closes: await require('../gmx/hlCopy').closeAll(account, f) };
   if (close) {
     const { rows: open } = await db.query(`SELECT * FROM hl_copy_trades WHERE follow_id = $1 AND status = 'open'`, [id]);
     for (const t of open) {
@@ -456,8 +482,8 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
       const { rows: follows } = await db.query(
         `SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.leader = $1 AND f.status = 'active' ORDER BY f.created_at`, [leader]);
       for (const f of follows) {
-        // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster copies there.
-        const into = f.venue === 'aster' ? require('../aster/copy') : { copyOpen, copyClose };
+        // Closes first, so a flip closes the old side before the new one opens. A follow onto Aster or GMX copies there.
+        const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen, copyClose };
         // A lapsed lease ends the read (readLease): nothing more is copied or saved.
         const failed = what => err => { if (err instanceof readLease.LeaseLost) throw err; logger.error(`copy ${what} failed`, { follow: f.id, error: err.message }); };
         for (const p of closed) await into.copyClose(f, p, lease).catch(failed(`close in ${p.coin}`));
@@ -511,7 +537,7 @@ async function watchOne(leader, opts) {
  * before the trade, so this waits for it to end and reads again. Resolves to whether it read.
  */
 async function readNow(leader, times = null) {
-  if (whyOff('hyperliquid') && whyOff('aster')) return false;
+  if (!anyOn()) return false;
   for (let i = 0; i < READ_NOW_TRIES; i++) {
     if (await watchOne(leader, { via: 'stream', times })) return true;
     await wait(250);
@@ -526,7 +552,7 @@ async function readNow(leader, times = null) {
  * auto.tick().
  */
 async function tick() {
-  if (whyOff('hyperliquid') && whyOff('aster')) return;
+  if (!anyOn()) return;
   const client = await db.getPool().connect();
   try {
     const { rows: [lock] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
@@ -538,6 +564,9 @@ async function tick() {
       await db.query(
         `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval on Aster ended.'
          WHERE f.status = 'active' AND f.venue = 'aster' AND NOT EXISTS (SELECT 1 FROM aster_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
+      await db.query(
+        `UPDATE hl_copy_follows f SET status = 'stopped', stopped_at = now(), stop_reason = 'Stopped: your automatic-trading approval on GMX ended.'
+         WHERE f.status = 'active' AND f.venue = 'gmx' AND NOT EXISTS (SELECT 1 FROM gmx_auto_grants g WHERE g.account_id = f.account_id AND g.status = 'active' AND g.valid_until > now())`);
       // The traders the feed covers, each since the pass that took them in (null: it isn't live). One read before then,
       // or not taken in yet, is read at the poll's pace (lib/feedCoverage.js).
       const cov = await require('./copyStream').covering().catch(() => null);
@@ -584,11 +613,14 @@ async function delays(days = 7) {
        -- here before it was sent, nor one whose answer never came (#203 review).
        FROM (SELECT s.trade_at,
                     COALESCE(CASE WHEN hi.result IS NOT NULL AND hi.status IN ('done', 'failed') THEN hi.finished_at END,
-                             CASE WHEN ai.result IS NOT NULL AND ai.status IN ('done', 'failed') THEN ai.finished_at END) AS at
+                             CASE WHEN ai.result IS NOT NULL AND ai.status IN ('done', 'failed') THEN ai.finished_at END,
+                             -- GMX answers when its keepers execute or cancel the order, read back from its events.
+                             CASE WHEN gi.mined_block IS NOT NULL AND gi.status IN ('done', 'failed') THEN gi.finished_at END) AS at
                FROM hl_copy_seen s
                JOIN hl_copy_trades t ON t.open_seen = s.id OR t.close_seen = s.id
                LEFT JOIN hl_auto_intents hi ON hi.id = CASE WHEN t.open_seen = s.id THEN t.open_intent ELSE t.close_intent END
                LEFT JOIN aster_auto_intents ai ON ai.id = CASE WHEN t.open_seen = s.id THEN t.aster_open_intent ELSE t.aster_close_intent END
+               LEFT JOIN gmx_auto_intents gi ON gi.id = CASE WHEN t.open_seen = s.id THEN t.gmx_open_intent ELSE t.gmx_close_intent END
               WHERE s.via = 'stream' AND s.trade_at IS NOT NULL AND s.seen_at > now() - make_interval(days => $1)) x
       WHERE x.at IS NOT NULL`, [days]);
   const r = x => (x === null || x === undefined ? null : Math.round(Number(x) * 10) / 10);
@@ -596,7 +628,7 @@ async function delays(days = 7) {
     days,
     seen: rows.map(x => ({ via: x.via, changes: x.changes, p50_s: r(x.seen_p50_s), p90_s: r(x.seen_p90_s) })),
     placed: { orders: sent?.orders || 0, p50_s: r(sent?.p50_s), p90_s: r(sent?.p90_s) },
-    source: 'hl_copy_seen (the trader\'s trade, timed by Hyperliquid\'s trades feed), hl_auto_intents and aster_auto_intents (when the exchange answered the copy\'s order)',
+    source: 'hl_copy_seen (the trader\'s trade, timed by Hyperliquid\'s trades feed), hl_auto_intents, aster_auto_intents and gmx_auto_intents (when the exchange answered the copy\'s order)',
   };
 }
 
