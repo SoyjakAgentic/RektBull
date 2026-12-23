@@ -384,14 +384,22 @@ never waits.
   on again with it. While they stay on, only that wallet can make the follow copy more (automatic turned on, a larger
   order or price limit, a shorter time left or a smaller trade from the trader, sales followed; `other_wallet`
   otherwise); copying less, and turning thin books off, are open to any wallet signed in to the account. A copied sale
-  into a thin book whose thin-books choice can't be read sells nothing and says so, so the user can sell it themselves.
+  into a thin book whose thin-books choice can't be read sells nothing yet and says so (it's tried again, below).
 - **The key is read again just before each copy is signed**: one stopped (or past its stop date) since the copy was
   planned signs nothing (`Not sent: the key isn't active`). If the key can't be read then, nothing is sent either (a stop
-  may have just landed): a copied sale says so, and that the user can sell it on the page themselves.
+  may have just landed): a copied sale says so, and that it's tried again (below).
 - **Each trade is copied with the follow as it is then**, read again per trade, so a stop or a change saved during a
   pass applies to the pass's next trade. If that read fails, the trade (already recorded, so no later pass reads it
   again) is handled with the follow as the pass read it: its alert is sent, and, for a follow that would have copied it,
-  it's a failed copy on the page; a sale says nothing was sold and that the user can sell it on the page themselves.
+  it's a failed copy on the page; a sale says nothing was sold yet and that it's tried again (below).
+- **A copied sale that failed on a read is tried again** (`retrySales` in `src/polymarket/copy.js`): one that failed
+  because the follow, the key, the user's positions or trades, or the thin-books choice couldn't be read, before
+  anything was signed. It's tried again every 30 seconds, under the trader's lease like a read, with every check of a
+  first try (copyOne), for as long as the trader's sale is recent enough to copy (`POLYMARKET_COPY_MAX_AGE_S`) and the
+  trader hasn't traded that outcome since: a later trade of theirs there is copied in its own order, never after a sale
+  that came before it. The try takes over the same copy order, so a trade is still copied at most once. A try that
+  fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
+  The page says so, and that the user can sell it themselves to get out now.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this

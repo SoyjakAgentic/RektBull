@@ -304,6 +304,12 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next
   pass, for as long as the trader's sale is recent, with the same checks.
 
+  **Built (23 December 2026)**: such a sale (one that failed on a read of the follow, the key, the user's positions or
+  trades, or the thin-books choice, before anything was signed) is tried again every 30 seconds, under the trader's
+  lease, with the same checks, while the trader's sale is recent enough to copy and they haven't traded that outcome
+  since (`retrySales` in `src/polymarket/copy.js`, docs/POLYMARKET.md). It takes over the same copy order, so a trade is
+  still copied at most once. Tested in `test/polymarketCopy.test.js`, which fails without each part of it.
+
 The fix for the wallet change: when the linked EVM wallet changes (`siwe.unlinkWallet`, `siwe.linkWallet`), end that account's Aster grant,
 Hyperliquid grant and Polymarket Session Key and stop its automatic follows, as a revoke does (queued closes still go
 through), and say so on the page before the user confirms the change.
