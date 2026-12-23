@@ -14,7 +14,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
 | 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
 | 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
-| 10 | Deleting data while a permission is being made | Code | To build |
+| 10 | Deleting data while a permission is being made | Code | Built (22 Dec 2026); done once merged |
 | 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
 | 12 | Meme order fills failed by a refusal that a node still holds | Code | Built (22 Dec 2026); done once merged |
 | 13 | A budget no-op whose fee is too low to be mined | Code | Built (22 Dec 2026); done once merged |
@@ -297,6 +297,18 @@ path that makes a grant, permission, key or order take the same lock (or refuse 
 The same goes for anything else the deletion clears: a Polymarket copy follow saved during it (even one that copies by
 hand, with no key) keeps its label and, if chosen, its thin-books choice and the wallet that accepted it; following,
 and saving a follow's settings, must take the lock too.
+
+**Built (22 December 2026).** `deleteMine` now locks the account row (`FOR UPDATE`) in its own transaction and runs every
+check inside it. Grants, permissions, Session Keys, orders and follows are all saved with a foreign key to the account,
+and that insert takes a key-share lock on the account row, which waits on the deletion's. So one being saved as the
+deletion starts is either seen by its checks (it committed first: refused) or saved after the deletion commits, as
+something done since; no creating path needed a lock of its own. Two paths don't insert. An order going from prepared
+to open: the deletion locks the account's order rows and reads their states, so one opened meanwhile refuses it, and
+one opened after finds its row gone. Saving a follow's settings writes only an active follow, and the deletion's own
+update re-reads the row it waited on, so a save is either cleared by the deletion or finds the follow stopped. A
+Polymarket Session Key that is still pending already refuses the deletion. Tested in `test/privacy.test.js`: an Aster
+grant saved, and a Solana order opened, while the deletion waits. Each test fails on the old code, and the order test
+fails with the order lock left out.
 
 ## 11. The contracts tests read live price feeds
 
