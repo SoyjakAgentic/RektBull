@@ -49,6 +49,7 @@ const db = require('../config/db');
 const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const readLease = require('../lib/readLease'); // one read of a trader at a time (the poll's or the feed's)
 const services = require('../admin/services');
 const pm = require('../providers/polymarket');
@@ -792,7 +793,7 @@ async function copyOne(f, sig, lease = readLease.UNFENCED) {
     await db.query(`UPDATE polymarket_copy_follows SET automatic = false WHERE id = $1`, [f.id]);
     return skip(f, null, sig, 'Your automatic-trading key has ended, so automatic copies are off: copy by hand, or turn automatic trading on again.');
   }
-  return sig.side === 'BUY' ? copyBuy(f, sess, sig, lease) : copySell(f, sess, sig, lease);
+  return sig.side === 'BUY' ? copyBuy(f, sess, sig, lease) : usage.protective(() => copySell(f, sess, sig, lease));
 }
 
 /** A trade the follow couldn't be read for, just before copying it, with the follow as the pass read it: its alert (as
@@ -1107,7 +1108,7 @@ async function tick() {
         `SELECT DISTINCT s.leader FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
          WHERE o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
            AND s.traded_at > extract(epoch from now()) - $1 AND NOT ${LATER_TRADE} LIMIT 50`, [env.polymarketCopyMaxAgeS]);
-      for (const r of again) await asLeader(r.leader, lease => retrySales(r.leader, lease)).catch(err => logger.error('Polymarket copy: failed sales not tried again', { leader: r.leader, error: err.message }));
+      for (const r of again) await asLeader(r.leader, lease => usage.protective(() => retrySales(r.leader, lease))).catch(err => logger.error('Polymarket copy: failed sales not tried again', { leader: r.leader, error: err.message }));
       return n;
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);

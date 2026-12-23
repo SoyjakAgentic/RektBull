@@ -41,6 +41,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const stops = require('../admin/stops');
 const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
@@ -1316,7 +1317,7 @@ async function tick() {
       }
       // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
       await retiring;
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
@@ -1347,7 +1348,7 @@ async function sendNow({ waitMs = 2000 } = {}) {
     try {
       if (await stops.isStopped('auto_trading')) return { stopped: true };
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' AND tried_at IS NULL ORDER BY created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
       return { sent: rows.length };
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
