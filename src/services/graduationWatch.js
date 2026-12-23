@@ -23,6 +23,7 @@
  * ready on the Trade desk for their wallet to sign.
  */
 const db = require('../config/db');
+const { cached } = require('../lib/cache');
 const logger = require('../config/logger');
 const rpc = require('../providers/rpc');
 const agentStates = require('../admin/agentStates');
@@ -39,7 +40,6 @@ const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBu
 // "Not a curve coin" is read again after a day: a launchpad lookup that failed reads the same (launchpads.identify keeps
 // a token's launchpad a day, and a contract call that fails there counts as "none").
 const NOT_CURVE_RECHECK_HOURS = 24;
-const ADD_LOCK_ID = 727081; // one account's list added to one request at a time (pg_advisory_xact_lock(id, account))
 const SWING = 'Prices often swing hard around graduating.';
 
 const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
@@ -51,9 +51,19 @@ const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy
 
 /* ── reading the curves ── */
 
-/** A Virtuals or four.meme coin, from the launchpad's own contracts: { launchpad, state, progress_pct, symbol, source, agent_token }. */
-async function evmCurve(chain, token) {
-  const pad = await require('./launchpads').identify(chain, token);
+/**
+ * A Virtuals or four.meme coin, from the launchpad's own contracts: { launchpad, state, progress_pct, symbol, source,
+ * agent_token }. A coin already known to be on one's curve is read from that curve directly, kept 30 seconds: a failed
+ * read throws, so the coin keeps its state. identify() is only for a coin not known yet: it reads a failed call as "no
+ * launchpad" and keeps that a day, which the worker never lets replace a known curve (tick()).
+ */
+async function evmCurve(chain, token, known = null) {
+  const lp = require('./launchpads');
+  const pad = known === 'virtuals' || known === 'fourmeme'
+    ? await cached(`graduation:curve:${chain}:${token}`, module.exports.CURVE_CACHE_S, async () => (known === 'fourmeme'
+      ? await lp.fourMemeCurve(token)
+      : (await lp.virtualsV5Curve(token)) || (await lp.virtualsCurve(token))) || { launchpad: null })
+    : await lp.identify(chain, token);
   if (!pad || !['virtuals', 'fourmeme'].includes(pad.launchpad)) return { state: 'not_curve' };
   const state = pad.state === 'graduated' ? 'graduated' : pad.state === 'curve' || pad.state === 'prelaunch' ? 'curve' : 'closed';
   return {
@@ -185,24 +195,42 @@ async function tick() {
     try { for (const [m, v] of Object.entries(await pumpCurves(sol))) read.set(keyOf('solana', m), v); } catch (err) { notRead.push(`pump.fun curves: ${err.message}`); }
   }
   await Promise.all(toRead.filter(c => c.chain !== 'solana').map(async c => {
-    try { read.set(keyOf(c.chain, c.token), await evmCurve(c.chain, c.token)); } catch (err) { notRead.push(`${c.chain} ${c.token}: ${err.message}`); }
+    const before = memory.get(keyOf(c.chain, c.token));
+    try { read.set(keyOf(c.chain, c.token), await evmCurve(c.chain, c.token, before?.state === 'curve' ? before.launchpad : null)); } catch (err) { notRead.push(`${c.chain} ${c.token}: ${err.message}`); }
   }));
   for (const c of toRead) {
     const now = read.get(keyOf(c.chain, c.token));
     if (!now) continue;
-    const before = memory.get(keyOf(c.chain, c.token));
-    // Graduated while RektBull watched it on its curve: the moment is kept, and told.
-    const graduatedAt = now.state === 'graduated' && before?.state === 'curve' ? new Date() : before?.graduated_at || null;
+    // Decided against the row as stored when this is written, not this pass's earlier snapshot (an add may have saved
+    // the coin on its curve since): a coin seen on its curve that now reads graduated graduated now, and is told; a
+    // coin known to be on a curve is never changed to "not a curve coin" (a failed lookup reads that way).
+    const keep = `EXCLUDED.state = 'not_curve' AND graduation_coins.state = 'curve'`;
     const { rows: [row] } = await db.query(
-      `INSERT INTO graduation_coins (chain, token, launchpad, symbol, state, progress_pct, agent_token, source, graduated_at, checked_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-       ON CONFLICT (chain, token) DO UPDATE SET launchpad = EXCLUDED.launchpad, symbol = COALESCE(EXCLUDED.symbol, graduation_coins.symbol),
-         state = EXCLUDED.state, progress_pct = EXCLUDED.progress_pct, agent_token = COALESCE(EXCLUDED.agent_token, graduation_coins.agent_token),
-         source = EXCLUDED.source, graduated_at = COALESCE(graduation_coins.graduated_at, EXCLUDED.graduated_at), checked_at = now()
+      `INSERT INTO graduation_coins (chain, token, launchpad, symbol, state, progress_pct, agent_token, source, checked_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+       ON CONFLICT (chain, token) DO UPDATE SET
+         launchpad = CASE WHEN ${keep} THEN graduation_coins.launchpad ELSE EXCLUDED.launchpad END,
+         symbol = COALESCE(EXCLUDED.symbol, graduation_coins.symbol),
+         state = CASE WHEN ${keep} THEN graduation_coins.state ELSE EXCLUDED.state END,
+         progress_pct = CASE WHEN ${keep} THEN graduation_coins.progress_pct ELSE EXCLUDED.progress_pct END,
+         agent_token = COALESCE(EXCLUDED.agent_token, graduation_coins.agent_token),
+         source = CASE WHEN ${keep} THEN graduation_coins.source ELSE EXCLUDED.source END,
+         graduated_at = COALESCE(graduation_coins.graduated_at, CASE WHEN EXCLUDED.state = 'graduated' AND graduation_coins.state = 'curve' THEN now() END),
+         checked_at = now()
        RETURNING *`,
-      [c.chain, c.token, now.launchpad || null, now.symbol || null, now.state, now.progress_pct ?? null, now.agent_token || null, now.source || null, graduatedAt]);
+      [c.chain, c.token, now.launchpad || null, now.symbol || null, now.state, now.progress_pct ?? null, now.agent_token || null, now.source || null]);
     memory.set(keyOf(c.chain, c.token), row);
   }
+
+  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again on a
+  // later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates). Only for
+  // accounts with a channel on; enqueue() adds only the deliveries missing.
+  const { rows: unsent } = await db.query(
+    `SELECT a.id FROM monitor_alerts a WHERE a.kind = 'graduation_watch' AND a.created_at > now() - interval '1 day'
+       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
+       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL)
+     ORDER BY a.id LIMIT 200`);
+  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
 
   // Which alerts are due, and which of those each account already has.
   const due = [];
@@ -225,13 +253,6 @@ async function tick() {
     'SELECT account_id::text, dedupe_key FROM monitor_alerts WHERE account_id = ANY($1::bigint[]) AND dedupe_key = ANY($2::text[])',
     [accounts, [...new Set(alerts.flatMap(x => [x.a.dedupe, twin(x.a.dedupe)]))]]);
   const seen = new Set(have.flatMap(h => [`${h.account_id}|${h.dedupe_key}`, `${h.account_id}|${twin(h.dedupe_key)}`]));
-  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again while
-  // it's due. enqueue() adds only the deliveries missing, so an account with no channel costs nothing.
-  const { rows: unsent } = await db.query(
-    `SELECT a.id FROM monitor_alerts a WHERE a.account_id = ANY($1::bigint[]) AND a.dedupe_key = ANY($2::text[])
-       AND a.created_at > now() - interval '1 day' AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`,
-    [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
   const raise = require('./myAgents').raise;
   let raised = 0;
   for (const x of alerts) {
@@ -256,17 +277,33 @@ async function remember(chain, token, c) {
 }
 
 /**
- * Adds a coin to an account's list (the Live card, the token page): the list read and written back under a lock per
- * account, so two adds at once can't each write the list without the other's coin.
+ * Adds a coin to an account's list (the Live card, the token page) and switches the agent on. The coin is read first;
+ * then the list is appended to in one statement, so two adds at once can't drop each other's coin, and the limit holds
+ * at the moment it's written. No connection or lock is held while the coin is read.
  */
 async function addCoin(accountId, chain, token) {
   const myAgents = require('./myAgents');
-  return db.tx(async c => {
-    await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ADD_LOCK_ID, Number(accountId)]);
-    const a = (await myAgents.list(accountId)).agents.find(x => x.id === 'graduation_watch');
-    if (!a) throw new myAgents.AgentsRefused('Graduation Watch is paused by RektBull for now.', 503);
-    return myAgents.update(accountId, 'graduation_watch', { tokens: [...a.tokens, { chain, token }], enabled: true });
-  });
+  if (agentStates.isOff('graduation_watch')) throw new myAgents.AgentsRefused('Graduation Watch is paused by RektBull for now; your settings are kept.', 503);
+  const [t] = myAgents.parseTokens([{ chain, token }], 1, 'Graduation Watch', CHAINS);
+  let r;
+  try { r = await checkAddable(t.chain, t.token); } catch (err) { throw new myAgents.AgentsRefused(`Its curve couldn't be read just now (${err.message}). Try again in a minute.`, 503); }
+  if (r.refused) throw new myAgents.AgentsRefused(r.refused);
+  await remember(t.chain, t.token, r.coin);
+  const item = { ...t, ...(r.coin.symbol ? { label: r.coin.symbol } : {}), added_at: new Date().toISOString() };
+  const max = myAgents.TOKEN_LISTS.graduation_watch;
+  const listed = `EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) e WHERE e->>'chain' = $3 AND e->>'token' = $4)`;
+  const { rows } = await db.query(
+    `INSERT INTO agent_settings (account_id, agent, enabled, settings, updated_at)
+     VALUES ($1, 'graduation_watch', true, jsonb_build_object('tokens', jsonb_build_array($2::jsonb)), now())
+     ON CONFLICT (account_id, agent) DO UPDATE SET enabled = true, updated_at = now(),
+       settings = jsonb_set(COALESCE(agent_settings.settings, '{}'::jsonb), '{tokens}', CASE WHEN ${listed}
+         THEN COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)
+         ELSE COALESCE(agent_settings.settings->'tokens', '[]'::jsonb) || jsonb_build_array($2::jsonb) END)
+     WHERE ${listed} OR jsonb_array_length(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) < $5
+     RETURNING settings`,
+    [accountId, JSON.stringify(item), t.chain, t.token, max]);
+  if (!rows.length) throw new myAgents.AgentsRefused(`Graduation Watch holds up to ${max} coins: remove one on the AI agents page first.`, 409);
+  return { tokens: rows[0].settings.tokens };
 }
 
 /** For a list's add: refused unless the coin is on one of the three curves now. Returns what was read. */
@@ -277,4 +314,4 @@ async function checkAddable(chain, token) {
   return { coin: c };
 }
 
-module.exports = { tick, watchers, alertFor, curveNow, checkAddable, remember, addCoin, evmCurve, pumpCurves, ABOUT_PCT, CHAINS, PADS, GRADUATED_ALERT_HOURS, NOT_CURVE_RECHECK_HOURS };
+module.exports = { CURVE_CACHE_S: 30, tick, watchers, alertFor, curveNow, checkAddable, remember, addCoin, evmCurve, pumpCurves, ABOUT_PCT, CHAINS, PADS, GRADUATED_ALERT_HOURS, NOT_CURVE_RECHECK_HOURS };

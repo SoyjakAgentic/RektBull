@@ -33,12 +33,20 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   };
   const reads = new Map();
   const lp = require('../src/services/launchpads');
-  lp.identify = async (_chain, token) => {
+  const fails = new Set(); // tokens whose read fails (an RPC error)
+  const padOf = token => {
     reads.set(token, (reads.get(token) || 0) + 1);
+    if (fails.has(token)) throw new Error('RPC down (stand-in)');
     const c = curves[token];
-    if (!c) return { launchpad: null };
+    if (!c) return null;
     return { launchpad: c.launchpad, name: c.launchpad === 'virtuals' ? 'Virtuals' : c.launchpad, ticker: c.launchpad === 'virtuals' ? 'VIRTY' : undefined, state: c.state, source: `${c.launchpad}'s contract (stand-in)`, ...(c.state === 'curve' ? { curve: { progress_pct: c.progress } } : {}), ...(c.agent ? { agent_token: c.agent } : {}) };
   };
+  // identify() for a coin not known yet: like the real one, a failed call reads as "no launchpad".
+  lp.identify = async (_chain, token) => { try { return padOf(token) || { launchpad: null }; } catch { return { launchpad: null }; } };
+  // A coin known to be on a curve is read from that curve directly: a failed read throws.
+  lp.virtualsV5Curve = async token => { const p = padOf(token); return p?.launchpad === 'virtuals' ? p : null; };
+  lp.virtualsCurve = async () => null;
+  lp.fourMemeCurve = async token => { const p = padOf(token); return p?.launchpad === 'fourmeme' ? p : null; };
   let pump = { sold: 0.92, complete: false };
   const sl = require('../src/services/solanaLaunches');
   sl.pumpGlobal = async () => ({ initial_real_token_reserves: INITIAL.toString(), fee_bps: 95 });
@@ -56,6 +64,7 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
 
   const ma = require('../src/services/myAgents');
   const gw = require('../src/services/graduationWatch');
+  gw.CURVE_CACHE_S = 0; // every pass reads the stand-ins afresh
   const acct = async w => (await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [w])).rows[0].id;
   const a = await acct(`0x${'ab'.repeat(20)}`); // holds VIRT and the pump.fun coin
   const b = await acct(`0x${'cd'.repeat(20)}`); // lists FOUR
@@ -135,6 +144,16 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   const d = await acct(`0x${'12'.repeat(20)}`);
   await Promise.all([gw.addCoin(d, 'base', V2), gw.addCoin(d, 'base', V3)]);
   assert.deepEqual((await gw.addCoin(d, 'base', V4)).tokens.map(x => x.token).sort(), [V2, V3, V4].sort(), 'no add lost another');
+  // Ten at once on another account: all ten listed (each add is one statement; no connection held while it waits), the
+  // eleventh refused at the limit.
+  const many = Array.from({ length: 11 }, (_, i) => T(0xb000 + i));
+  for (const t of many) curves[t] = { launchpad: 'virtuals', state: 'curve', progress: 5 };
+  const f = await acct(`0x${'56'.repeat(20)}`);
+  await Promise.all(many.slice(0, 10).map(t => gw.addCoin(f, 'base', t)));
+  const fl = (await db.query(`SELECT settings FROM agent_settings WHERE account_id = $1 AND agent = 'graduation_watch'`, [f])).rows[0].settings.tokens;
+  assert.deepEqual(fl.map(x => x.token).sort(), many.slice(0, 10).sort());
+  await assert.rejects(gw.addCoin(f, 'base', many[10]), err => err.status === 409 && /up to 10 coins/.test(err.message));
+  await db.query(`DELETE FROM agent_settings WHERE account_id = $1`, [f]);
 
   // A coin that graduates before the worker's first read: the add's own read is kept, so the graduation is seen and told.
   const { rows: [kept] } = await db.query(`SELECT state FROM graduation_coins WHERE chain = 'base' AND token = $1`, [V4]);
@@ -168,6 +187,37 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   assert.deepEqual((await alerts()).filter(x => x.account === Number(d) && x.dedupe_key.endsWith(`${V5C}:graduated`)).map(x => x.dedupe_key), [`meme:base:${V5C}:graduated`], 'told once, as a holder');
 
+  // A coin known to be on its curve whose read fails, or comes back as "no launchpad": it stays on its curve, and its
+  // graduation, once read, is still told.
+  const KC = T(0xa507);
+  curves[KC] = { launchpad: 'virtuals', state: 'curve', progress: 40 };
+  await gw.addCoin(d, 'base', KC);
+  fails.add(KC);
+  await gw.tick();
+  fails.delete(KC);
+  delete curves[KC]; // reads as no launchpad
+  await gw.tick();
+  assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [KC])).rows[0].state, 'curve', 'never downgraded to "not a curve coin"');
+  curves[KC] = { launchpad: 'virtuals', state: 'graduated' };
+  await gw.tick();
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${KC}:graduated`), 'its graduation told');
+
+  // An add saving the coin on its curve while a pass is under way, then the pass reading it graduated: decided against the
+  // row as stored, so its graduation is kept and told (the pass's own snapshot had no row).
+  const RC = T(0xa508);
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, RC]);
+  curves[RC] = { launchpad: 'virtuals', state: 'graduated' };
+  const realIdentify = lp.identify;
+  lp.identify = async (chain, token) => {
+    if (token === RC) await gw.remember('base', RC, { launchpad: 'virtuals', progress_pct: 99, source: 'stand-in' });
+    return realIdentify(chain, token);
+  };
+  await gw.tick();
+  lp.identify = realIdentify;
+  const { rows: [rc] } = await db.query(`SELECT state, graduated_at FROM graduation_coins WHERE token = $1`, [RC]);
+  assert.deepEqual([rc.state, !!rc.graduated_at], ['graduated', true]);
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `meme:base:${RC}:graduated`), 'told to its holder');
+
   // An alert stored but not queued (the queue failed after the insert): queued on a later pass.
   const e = await acct(`0x${'34'.repeat(20)}`);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '42', now())`, [e]);
@@ -182,4 +232,16 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.equal(await deliveries(), 0, 'but not queued');
   await gw.tick();
   assert.equal(await deliveries(), 1, 'queued on the next pass');
+
+  // The same, when the coin graduates before the next pass (its 90% alert no longer due): still queued.
+  const G2 = T(0xa509);
+  curves[G2] = { launchpad: 'virtuals', state: 'curve', progress: 95 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [e, G2]);
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  curves[G2] = { launchpad: 'virtuals', state: 'graduated' };
+  await gw.tick();
+  const g2 = (await db.query(`SELECT a.dedupe_key, count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1 AND a.dedupe_key LIKE $2 GROUP BY a.dedupe_key ORDER BY 1`, [e, `%${G2}%`])).rows;
+  assert.deepEqual(g2.map(x => [x.dedupe_key, x.n]), [[`grad:base:${G2}:about`, 1], [`meme:base:${G2}:graduated`, 1]], 'the 90% alert queued after all, and the graduation');
 });
