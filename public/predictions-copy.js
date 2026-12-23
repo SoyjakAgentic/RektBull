@@ -209,10 +209,15 @@
       $('copy-plan').replaceChildren(
         el('p', {}, `${p.summary.side === 'BUY' ? 'Buy' : 'Sell'} ${p.summary.shares} shares of "${p.market.outcome}" at ${p.summary.side === 'BUY' ? 'up to' : 'down to'} ${cents(Number(p.summary.price))} (the trader: ${cents(p.copy.trader_price)}).`),
         el('p', { class: 'small' }, `Fees: ${p.fee.how}`), el('p', { class: 'small muted' }, p.not_advice));
-      await pm().sendOrder(p, 'copy-msg');
+      // Its messages name it; its progress stops showing once another copy is started, and its result always shows.
+      const label = `Copy: ${p.summary.side === 'BUY' ? 'buy' : 'sell'} "${p.market.outcome}"`;
+      const mine = ++copying;
+      const answer = await pm().sendOrder(p, (m, k) => { if (copying === mine) msg(`${label}: ${m}`, k); }).catch(err => { throw new Error(`${label}: ${err.message}`); });
+      msg(`${label}: ${pm().answered(answer)}${answer.unrecorded ? ' ' + pm().UNRECORDED : ''}`, 'ok');
       await pm().loadPositions();
     } catch (err) { msg(err.message, 'bad'); }
   }
+  let copying = 0;
 
   $('cp-follow').addEventListener('click', follow);
   $('cp-look').addEventListener('click', look);
