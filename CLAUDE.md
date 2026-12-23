@@ -28,7 +28,11 @@
   no GMX referral code of their own, orders also carry RektBull's (`GMX_REFERRAL_CODE`, only while GMX records it as
   `GMX_REFERRAL_OWNER`'s): GMX gives the trader a discount on its own fee and RektBull a share of it. Each order pays
   only the user's own wallet, and the only approval is for exactly the order's USDC, to GMX's Router. One-tap copies of
-  a followed GMX trader (docs/GMX.md, "Following traders") are the same orders, sent by the user's wallet, never automatic. A Polymarket builder code works the same way
+  a followed GMX trader (docs/GMX.md, "Following traders") are the same orders, sent by the user's wallet. Automatic
+  orders on GMX (the exception below) name a second receiver instead, `GMX_AUTO_UI_FEE_RECEIVER`, at
+  `GMX_AUTO_UI_FEE_TENTHS_BPS` (0.05%), opens and closes alike, at a loss too (GMX fixes one rate per receiver, so it
+  can't depend on profit), with the user's own exact approvals to GMX's Router of the USDC and WETH automatic trading may
+  use. A Polymarket builder code works the same way
   (docs/POLYMARKET.md): `POLYMARKET_BUILDER_CODE` is signed into every order the
   user's wallet signs, and Polymarket charges the builder fee (0.1% by
   default, the rates set on RektBull's builder profile) on fills only and pays
@@ -67,7 +71,7 @@
   (docs/MEME_ROUTER.md; on Solana, its twin the order program,
   docs/SOLANA_ORDERS.md).
   Never to any address RektBull controls. RektBull's own keys live in Google Cloud KMS, used only by the
-  trade service, except the Hyperliquid agent keys, which only the signing service uses: kept sealed under its KMS
+  trade service, except the Hyperliquid agent keys and the GMX subaccount keys, which only the signing service uses: kept sealed under its KMS
   wrap key, or in KMS itself once the owner moves them there (below).
   **The one exception, approved by the owner: Hyperliquid perps** (docs/HYPERLIQUID.md). Hyperliquid
   has no onchain spend limits for agents, so the permission is the user's `approveAgent` of an agent wallet
@@ -108,6 +112,27 @@
   risk notice (`optIns()` in `src/aster/auto.js`, docs/ASTER.md). Copy trading onto Aster
   (`src/aster/auto.js` with `src/aster/copy.js`) copies Hyperliquid traders (Aster doesn't publish other traders'
   activity), with the same approval and limits.
+  **The same exception on GMX perps, approved by the owner (13 December 2026)** (docs/GMX.md, "Automatic trading").
+  The permission is GMX's own subaccount: the user's wallet adds, on GMX's `SubaccountRouter`, a key RektBull made for
+  that grant alone (kept as Hyperliquid's envelope keys are: sealed under the signing service's wrap key, used only by
+  the signing service, shredded when the grant ends), with an expiry (at most 30 days) and a most number of orders, and
+  signs **terms** for it (EIP-712, `public/gmx-auto-core.js`: per trade, 24 hours, leverage, markets, thin markets,
+  until when). GMX enforces that the key places, changes and cancels orders only for that account and paying only it,
+  with collateral only from it through its own approval to GMX's Router, only until the expiry and within the count;
+  the user removes the key on GMX at any time. The terms are enforced by the signing service (`src/signer/gmx.js`),
+  **not onchain and not by GMX**, and the page must say so, and that the most a user can lose is the margin in their GMX
+  positions plus the USDC and WETH they approved to GMX's Router. The signing service builds and signs only opens,
+  closes, stop-losses (cancelled by GMX once the position closes) and cancels of the account's own automatic orders, to
+  the SubaccountRouter, at the key's next nonce, with the account as receiver, no callback and no swap, USDC collateral,
+  `GMX_AUTO_UI_FEE_RECEIVER` (whose onchain rate must be at most `GMX_AUTO_UI_FEE_TENTHS_BPS`), within
+  `GMX_AUTO_PRICE_BAND_BPS` of GMX's price and within its gas caps; and a sweep of the key's own ETH back to the
+  account's wallet, nowhere else. Thin markets (under `GMX_AUTO_MIN_LIQUIDITY_USD` of liquidity on the order's side)
+  only for users who opt in, in the terms they sign, after the page shows the risk notice. **The key's gas is the
+  user's own**: the ETH their wallet sends it with the approval and GMX's top-ups from their WETH (at most the amount
+  they set, while that WETH is approved to GMX's Router), never a RektBull wallet; what's left goes back to their
+  wallet when the grant ends. Copy trading onto GMX runs on it, with the same approval and terms: followed GMX traders
+  the user chose to copy automatically (`src/gmx/auto.js`) and Hyperliquid traders (`src/gmx/hlCopy.js`); which trades
+  are copied, and when, is the trade service's rule, not GMX's, and the page must say so.
   **Referral payouts, approved by the owner (1 December 2026)** (docs/REFERRALS.md). RektBull's payout wallets are KMS
   keys (`KMS_PAYOUT_KEY_VERSION`, `KMS_SOLANA_PAYOUT_KEY_VERSION`) used only by the trade service
   (`src/rewards/payouts.js`), holding only a float the owner tops up from the fee wallet: the most that can be lost is

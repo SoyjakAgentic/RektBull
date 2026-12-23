@@ -12,7 +12,7 @@ const { cached } = require('../lib/cache');
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 const MC = new ethers.Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)']);
 
-const call = async (to, iface, fn, args = []) => iface.decodeFunctionResult(fn, await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']));
+const call = async (to, iface, fn, args = [], tag = 'latest') => iface.decodeFunctionResult(fn, await rpc.evmRpc(C.CHAIN, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, tag]));
 
 /** DataStore.getUint for each key, in one call; a key that can't be read throws (nothing is guessed). */
 async function uints(keys) {
@@ -51,9 +51,18 @@ async function wallet(owner) {
   return { usdc, allowance, eth: BigInt(eth) };
 }
 
-/** The wallet's GMX positions, through GMX's Reader. */
-async function positions(owner) {
-  const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountPositions', [C.ADDRESSES.dataStore, owner, 0, 100]);
+/** The wallet's WETH and its WETH allowance for GMX's Router (what GMX tops an automatic-trading key up from). */
+async function weth(owner) {
+  const [[balance], [allowance]] = await Promise.all([
+    call(C.ADDRESSES.weth, C.ERC20, 'balanceOf', [owner]),
+    call(C.ADDRESSES.weth, C.ERC20, 'allowance', [owner, C.ADDRESSES.router]),
+  ]);
+  return { balance, allowance };
+}
+
+/** The wallet's GMX positions, through GMX's Reader: now, or at `block` (a node that hasn't reached it throws). */
+async function positions(owner, { block = null } = {}) {
+  const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountPositions', [C.ADDRESSES.dataStore, owner, 0, 100], block === null ? 'latest' : ethers.toQuantity(block));
   return list.map(shape);
 }
 const shape = p => ({
@@ -134,4 +143,4 @@ async function traderReferralCode(account) {
   return code;
 }
 
-module.exports = { uints, settings, wallet, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3, ARBSYS };
+module.exports = { uints, settings, wallet, weth, positions, positionsMany, orders, referralCode, traderReferralCode, MULTICALL3, ARBSYS };

@@ -24,6 +24,7 @@ const { TRADE_CHAINS } = require('../trade/chains');
 const cow = require('../trade/cow');
 const crosschain = require('../trade/crosschain');
 const gmx = require('../gmx/constants');
+const gmxSubaccount = require('../gmx/subaccount');
 const polymarket = require('../polymarket/contracts');
 const yieldVenues = require('../yield/venues');
 const launchpads = require('../services/launchpads');
@@ -76,6 +77,8 @@ function build(e = env) {
   for (const chain of WALLET_EVM) contract(chainIdOf(chain), MERKL_DISTRIBUTOR, 'Merkl Distributor', 'merkl');
   // GMX v2 on Arbitrum (src/gmx/constants.js).
   contract(gmx.CHAIN_ID, gmx.ADDRESSES.exchangeRouter, 'GMX ExchangeRouter', 'gmx');
+  // GMX's SubaccountRouter: adding and removing an automatic-trading key (src/gmx/subaccount.js, auto.js approval()).
+  contract(gmx.CHAIN_ID, gmxSubaccount.SUBACCOUNT_ROUTER, 'GMX SubaccountRouter', 'gmx_subaccount');
   spender(gmx.CHAIN_ID, gmx.ADDRESSES.router, 'GMX Router');
   // Launchpads: four.meme's TokenManager on BNB Chain, Virtuals' bonding contracts on Base.
   contract(56, launchpads.FOURMEME.tokenManager, 'four.meme TokenManager', 'fourmeme');
@@ -189,7 +192,15 @@ function build(e = env) {
     xpub: publicXpub(e.depositXpub), // only a checked extended public key is ever published
     signIn: { domain: e.siweDomain, uri: e.siweUri }, // src/auth/siwe.js, siws.js
     budgets: { executor: isAddr(e.memeBudgetsExecutor) ? lower(e.memeBudgetsExecutor) : null, checker: isAddr(e.dexBudgetsChecker) ? lower(e.dexBudgetsChecker) : null },
-    gmx: { orderVault: lower(gmx.ADDRESSES.orderVault), uiFeeReceiver: e.gmxUiFeeReceiver || null },
+    gmx: {
+      orderVault: lower(gmx.ADDRESSES.orderVault), uiFeeReceiver: e.gmxUiFeeReceiver || null,
+      // What an automatic-trading key may be given at most (src/gmx/subaccount.js GRANT_CAPS): wei and seconds as strings.
+      subaccount: {
+        maxFloatWei: String(BigInt(Math.round(gmxSubaccount.GRANT_CAPS.maxFloatEth * 1e6)) * 10n ** 12n),
+        maxTopUpWei: String(BigInt(Math.round(gmxSubaccount.GRANT_CAPS.maxTopUpEth * 1e6)) * 10n ** 12n),
+        maxSeconds: gmxSubaccount.GRANT_CAPS.maxDays * 86400, maxCount: gmxSubaccount.GRANT_CAPS.maxCount,
+      },
+    },
     feeWallets: { swap: isAddr(e.swapFeeWalletEvm) ? lower(e.swapFeeWalletEvm) : null },
     typed,
     solana,

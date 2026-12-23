@@ -14,6 +14,8 @@
  *     receiver, under the terms (market, per trade, 24 hours, leverage, thin markets) and within the price band;
  *   - a close: the same with a MarketDecrease of at most the account's position (needs no terms: stopping is never
  *     blocked), within the band;
+ *   - a stop-loss: a StopLossDecrease of at most the position, triggering only on its losing side, filling at most 3% past
+ *     its trigger, cancelled by GMX once the position closes (needs no terms either: it only protects);
  *   - a cancel of one of the account's open automatic orders;
  *   - a sweep: the key's own ETH back to the account that signed its terms, and nowhere else.
  * Each with a capped execution fee, gas price and gas limit, at the key's next nonce (read here); an open only while GMX's
@@ -37,6 +39,7 @@ const ZERO32 = ethers.ZeroHash;
 const BPS = 10000n;
 const SIZE_SLACK = 1.01;
 const MAX_PRICE_AGE_MS = 2 * 60 * 1000;
+const STOP_SLIP = 300n; // a stop-loss fills at most 3% past its trigger, in basis points
 const usd30 = v => C.toNumber(v, 30);
 
 class SignRefused extends Error {
@@ -109,19 +112,21 @@ function feeFor(req) {
 }
 
 /** The order's parameters, as SubaccountRouter.createOrder takes them: only these fields, set here. */
-function orderParams({ account, receiverFee, market, increase, isLong, sizeUsd, collateral, acceptablePrice, fee }) {
+function orderParams({ account, receiverFee, market, increase, isLong, sizeUsd, collateral, acceptablePrice, fee, trigger = 0n }) {
+  const type = increase ? C.ORDER_TYPE.MarketIncrease : trigger > 0n ? C.ORDER_TYPE.StopLossDecrease : C.ORDER_TYPE.MarketDecrease;
   return {
     addresses: {
       receiver: account, cancellationReceiver: account, callbackContract: ZERO, uiFeeReceiver: receiverFee,
       market, initialCollateralToken: C.ADDRESSES.usdc, swapPath: [],
     },
     numbers: {
-      sizeDeltaUsd: sizeUsd, initialCollateralDeltaAmount: increase ? collateral : 0n, triggerPrice: 0n, acceptablePrice,
+      sizeDeltaUsd: sizeUsd, initialCollateralDeltaAmount: increase ? collateral : 0n, triggerPrice: trigger, acceptablePrice,
       executionFee: fee, callbackGasLimit: 0n, minOutputAmount: 0n, validFromTime: 0n,
     },
-    orderType: increase ? C.ORDER_TYPE.MarketIncrease : C.ORDER_TYPE.MarketDecrease,
+    orderType: type,
     decreasePositionSwapType: increase ? C.SWAP_TYPE.NoSwap : C.SWAP_TYPE.SwapPnlTokenToCollateralToken,
-    isLong, shouldUnwrapNativeToken: false, autoCancel: false, referralCode: ZERO32, dataList: [],
+    // A stop-loss is cancelled by GMX itself once the position is closed, so it can never close a later one.
+    isLong, shouldUnwrapNativeToken: false, autoCancel: type === C.ORDER_TYPE.StopLossDecrease, referralCode: ZERO32, dataList: [],
   };
 }
 
@@ -144,7 +149,7 @@ async function sign(req, { now = Date.now() } = {}) {
   if (!ADDR.test(account) || !ADDR.test(subaccount)) no('account and subaccount must be addresses.', 'bad_request', 400);
   if (account === subaccount) no('A key can\'t be its own account.', 'bad_request', 400);
   const kind = req.kind;
-  if (!['open', 'close', 'cancel', 'sweep'].includes(kind)) no(`Automatic GMX trading signs opens, closes, cancels and sweeps only, never "${kind}".`, 'action_not_signed');
+  if (!['open', 'close', 'stop', 'cancel', 'sweep'].includes(kind)) no(`Automatic GMX trading signs opens, closes, stop-losses, cancels and sweeps only, never "${kind}".`, 'action_not_signed');
   const g = gas(req);
 
   // The terms bind the key to the account: signed by that account's own wallet, naming this key. Every kind needs them
@@ -166,7 +171,7 @@ async function sign(req, { now = Date.now() } = {}) {
   }
 
   let to; let data = '0x'; let value = 0n; let open = null;
-  if (kind === 'open' || kind === 'close') {
+  if (kind === 'open' || kind === 'close' || kind === 'stop') {
     const o = req[kind] || {};
     const m = await marketNow(o.market);
     const isLong = o.is_long === true;
@@ -175,7 +180,20 @@ async function sign(req, { now = Date.now() } = {}) {
     const acceptablePrice = big(o.acceptable_price, 'acceptable_price');
     const fee = feeFor(o);
     const buying = kind === 'open' ? isLong : !isLong;
-    checkBand(m, acceptablePrice, buying);
+    let trigger = 0n;
+    if (kind === 'stop') {
+      // A stop-loss: it triggers only on the losing side of GMX's price now, and then fills no worse than STOP_SLIP of
+      // its trigger. Protective, so it needs no terms in force, as a close doesn't.
+      trigger = big(o.trigger_price, 'trigger_price');
+      // Zero would be read by GMX as no trigger at all (a long's "below the price" holds for it): only a real price.
+      if (trigger <= 0n) no('A stop-loss needs a trigger price above zero.', 'bad_trigger');
+      if (isLong ? trigger >= m.min_price : trigger <= m.max_price) no(`A ${isLong ? 'long' : 'short'}'s stop-loss must be ${isLong ? 'below' : 'above'} GMX's price now.`, 'bad_trigger');
+      const ok = isLong ? acceptablePrice <= trigger && acceptablePrice >= (trigger * (BPS - STOP_SLIP)) / BPS
+        : acceptablePrice >= trigger && acceptablePrice <= (trigger * (BPS + STOP_SLIP)) / BPS;
+      if (!ok) no(`A stop-loss's acceptable price must be at most ${Number(STOP_SLIP) / 100}% past its trigger.`, 'outside_band');
+    } else {
+      checkBand(m, acceptablePrice, buying);
+    }
     const fees = await uiFee(m.market);
     let collateral = 0n;
     if (kind === 'open') {
@@ -198,13 +216,13 @@ async function sign(req, { now = Date.now() } = {}) {
       if (sizeDollars > collateralDollars * cap * SIZE_SLACK) no(`${(sizeDollars / collateralDollars).toFixed(2)}x is over ${cap}x (the user's cap and this service's).`, 'over_leverage');
       open = { market: m.market, size: sizeDollars };
     } else {
-      // Only what the account holds in that market, on that side, with USDC collateral: a close never opens.
+      // Only what the account holds in that market, on that side, with USDC collateral: a close (or stop) never opens.
       const pos = (await chain.positions(account).catch(err => no(`The account's GMX positions couldn't be read (${err.message}).`, 'gmx_unreadable', 503)))
         .find(p => p.market === m.market && p.is_long === isLong && p.collateral_token === C.ADDRESSES.usdc);
       if (!pos || pos.size_usd <= 0n) no(`The account holds no ${isLong ? 'long' : 'short'} in ${m.symbol} with USDC collateral to close.`, 'no_position', 409);
       if (sizeUsd > pos.size_usd) no('A close can\'t be bigger than the position.', 'over_position');
     }
-    const params = orderParams({ account, receiverFee: fees.receiver, market: m.market, increase: kind === 'open', isLong, sizeUsd, collateral, acceptablePrice, fee });
+    const params = orderParams({ account, receiverFee: fees.receiver, market: m.market, increase: kind === 'open', isLong, sizeUsd, collateral, acceptablePrice, fee, trigger });
     to = S.SUBACCOUNT_ROUTER; data = orderCall(account, params, fee); value = fee;
     checks.push({ check: 'price', ok: true, source: 'GMX API (tickers)', band_bps: env.gmxAutoPriceBandBps, min_price: String(m.min_price), max_price: String(m.max_price) });
     checks.push({ check: 'ui_fee', ok: true, source: 'GMX DataStore (UI_FEE_FACTOR)', receiver: fees.receiver, rate_pct: usd30(fees.factor) * 100 });
@@ -221,7 +239,7 @@ async function sign(req, { now = Date.now() } = {}) {
     if (value <= 0n) no('A sweep sends something.', 'bad_request', 400);
     const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [subaccount, 'latest']));
     if (value + g.gasLimit * g.maxFeePerGas > balance) no('A sweep can send only what the key holds, less its gas.', 'over_balance');
-    if (g.gasLimit !== 21000n) no('A sweep is a plain transfer (21,000 gas).', 'bad_request', 400);
+    if (data !== '0x') no('A sweep is a plain transfer.', 'bad_request', 400);
     to = account; // only the account that signed the key's terms
   }
 
@@ -271,4 +289,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: gmxTerms.present(v.terms) };
 }
 
-module.exports = { sign, receiveTerms, SignRefused, orderParams };
+module.exports = { sign, receiveTerms, SignRefused, orderParams, orderCall };

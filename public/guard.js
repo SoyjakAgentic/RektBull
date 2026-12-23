@@ -33,6 +33,8 @@
 
   const ZERO = '0x0000000000000000000000000000000000000000';
   const ZERO32 = '0x' + '0'.repeat(64);
+  // GMX's Keys.SUBACCOUNT_ORDER_ACTION: keccak256(abi.encode("SUBACCOUNT_ORDER_ACTION")) (src/gmx/subaccount.js).
+  const ORDER_ACTION = '0x2a0791687fd34f2095c484a9fa4e25057d3ef79a97fcd8c61436047a7bdf4cbe';
   const UNLIMITED = 2n ** 159n; // as src/services/presign.js: anything this large is treated as "everything"
   const lower = a => (typeof a === 'string' ? a.toLowerCase() : a);
   const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
@@ -93,6 +95,16 @@
       'function sendWnt(address receiver, uint256 amount)',
       'function sendTokens(address token, address receiver, uint256 amount)',
       'function cancelOrder(bytes32 key)',
+    ],
+    // GMX's SubaccountRouter: the wallet adds or removes an automatic-trading key (src/gmx/auto.js approval(), removal()).
+    gmx_subaccount: [
+      'function multicall(bytes[] data)',
+      'function sendNativeToken(address receiver, uint256 amount)',
+      'function addSubaccount(address subaccount)',
+      'function removeSubaccount(address subaccount)',
+      'function setSubaccountExpiresAt(address subaccount, bytes32 actionType, uint256 expiresAt)',
+      'function setMaxAllowedSubaccountActionCount(address subaccount, bytes32 actionType, uint256 maxAllowedCount)',
+      'function setSubaccountAutoTopUpAmount(address subaccount, uint256 amount)',
     ],
     fourmeme: [
       'function buyTokenAMAP(address token, uint256 funds, uint256 minAmount)',
@@ -290,6 +302,30 @@
         check(p);
         return true;
       },
+      gmx_subaccount(ctx, p) {
+        if (p.name === 'removeSubaccount') return true; // taking a key away is always allowed
+        if (p.name !== 'multicall') no('GMX\'s SubaccountRouter is asked for something RektBull\'s pages don\'t send it');
+        // The approval: one key, the page's own, given ETH from this transaction only, until a date and a count within
+        // RektBull's caps, topped up from your WETH by at most the cap. Nothing else.
+        const caps = pins.gmx.subaccount || {};
+        const inner = p.args[0].map(d => parse('gmx_subaccount', d));
+        if (inner.some(q => !q || q.name === 'multicall' || q.name === 'removeSubaccount')) no('the GMX approval holds a call RektBull\'s pages don\'t make');
+        const subs = new Set(inner.map(q => lower(q.args[0])));
+        if (subs.size !== 1) no('the GMX approval names more than one key');
+        const [sub] = subs;
+        if (!ctx.isAgent(sub)) no(`this lets ${short(sub)} trade your GMX account, and it isn't the key this page was given for your approval`);
+        if (!inner.some(q => q.name === 'addSubaccount')) no('the GMX approval doesn\'t add the key it funds');
+        const sent = inner.filter(q => q.name === 'sendNativeToken').reduce((t, q) => t + q.args[1], 0n);
+        if (sent !== p.value) no('the GMX approval sends the key a different amount of ETH than the transaction carries');
+        if (!caps.maxFloatWei || sent > BigInt(caps.maxFloatWei)) no('the GMX approval sends the key more ETH than RektBull ever asks for');
+        for (const q of inner) {
+          if ((q.name === 'setSubaccountExpiresAt' || q.name === 'setMaxAllowedSubaccountActionCount') && lower(q.args[1]) !== ORDER_ACTION) no('the GMX approval sets a permission other than placing orders');
+          if (q.name === 'setSubaccountExpiresAt' && !(Number(q.args[2]) <= Date.now() / 1000 + Number(caps.maxSeconds || 0) + 3600)) no(`the GMX approval lasts past ${Math.round(Number(caps.maxSeconds || 0) / 86400)} days`);
+          if (q.name === 'setMaxAllowedSubaccountActionCount' && !(q.args[2] <= BigInt(caps.maxCount || 0))) no('the GMX approval allows more orders than RektBull ever asks for');
+          if (q.name === 'setSubaccountAutoTopUpAmount' && !(q.args[1] <= BigInt(caps.maxTopUpWei || 0))) no('the GMX approval tops the key up by more than RektBull ever asks for');
+        }
+        return true;
+      },
       fourmeme(ctx, p) {
         const a = p.args;
         if (p.signature === 'buyTokenAMAP(address,address,uint256,uint256)' && !ctx.isUser(a[1])) no(`the four.meme buy sends the coins to ${short(a[1])}, not your wallet`);
@@ -459,6 +495,11 @@
         }
         if (type === 'DelAgent' || type === 'DelBuilder') return;
         return no(`Aster's ${type} isn't something RektBull's pages ask your wallet to sign`);
+      }
+      if (name === 'RektBull GMX automatic trading') {
+        if (type !== 'GmxAutoTradingTerms' || !ctx.isUser(m.account)) no('the GMX automatic-trading terms are for another wallet');
+        if (!ctx.isAgent(m.subaccount)) no(`the GMX automatic-trading terms are for ${short(m.subaccount)}, not the key this page was given`);
+        return;
       }
       if (name === 'RektBull automatic trading') {
         if (type !== 'AutoTradingTerms' || !ctx.isUser(m.account)) no('the automatic-trading terms are for another wallet');

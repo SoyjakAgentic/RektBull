@@ -216,7 +216,7 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   own wallet; an expiry (at most 30 days); a most number of orders; collateral only up to the USDC the user approved to
   GMX's Router; execution fees topped up from the user's wrapped ETH, at most a set amount each. Revocable at any time.
 - **Not onchain:** the per-trade size, the 24-hour amount, the leverage cap and the markets, kept by the signing service
-  against terms the user's wallet signs (as on Hyperliquid); the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC they approved.
+  against terms the user's wallet signs (as on Hyperliquid); the page must say so. **The most a user can lose:** the margin in their GMX positions plus the USDC and WETH they approved to GMX's Router.
 - **The fee:** a second UI fee receiver at 0.05% for automatic orders, open and close, at a loss too (GMX's rate is
   fixed per receiver, so it can't be profit-only); manual orders keep 0.025%. Owner's setup, before it can run:
   1. Pick a second address the owner controls (another Ledger account is fine; it only sets its rate and claims), with
@@ -229,8 +229,14 @@ Hyperliquid trader (as Aster does), onto GMX automatically.
   market-risk opt-ins as the other venues.
 - **Built so far (8a):** the signing service's half (`src/signer/gmx.js`, docs/GMX.md "Automatic trading"): GMX keys
   sealed like Hyperliquid's, the terms, and the rules it signs opens, closes, cancels and sweeps by; the second fee
-  receiver's settings are `GMX_AUTO_UI_FEE_RECEIVER` and `GMX_AUTO_UI_FEE_TENTHS_BPS`. Still to build: the trade
-  service's grant flow, orders and read-back, copying (8b); the page, the CLAUDE.md exception and the browser test (8c).
+  receiver's settings are `GMX_AUTO_UI_FEE_RECEIVER` and `GMX_AUTO_UI_FEE_TENTHS_BPS`. **8b:** the trade service's half
+  (`src/gmx/auto.js`): the grant flow, automatic copies of followed GMX traders (opens, stop-losses, closes sized so the
+  user's own position is never closed, from GMX's indexer), sent and read back from GMX's events, and ended keys emptied
+  back to the user and shredded; the switch `gmx_auto` and the region list `gmx_auto`. **8c:** copying Hyperliquid
+  traders onto GMX (`src/gmx/hlCopy.js`), the page's automatic-trading card and the signing guard's rules for it, exact
+  USDC and WETH approvals to GMX's Router, the CLAUDE.md exception, and the browser test. The key's gas is the user's own:
+  the float sent from their wallet with the approval, then GMX's top-ups from their WETH; never a RektBull wallet.
+  Before it runs: the owner's fee-receiver setup above, and `GMX_AUTO_ENABLED=true`.
 
 ## 9. Automatic trading when the account's linked wallet changes; copied-share accounting
 
