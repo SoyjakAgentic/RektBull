@@ -474,7 +474,9 @@ a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GE
 - **Prices** are the live order book's best bid and ask for Up and for Down (2-second cache); the next window shows
   Gamma's last prices. The card reads again every 5 seconds while it's on screen, and not for a minute after the API's
   per-visitor limit (`API_RATE_LIMIT_PER_MINUTE`, 120 by default and at least 60, shared with the rest of the page)
-  refused a read. A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
+  refused a read. Sales, cancels, stops and result reports count in a per-visitor bucket of their own, so the card's
+  reads never use up what they need, and a provider's daily limit keeps room for them (docs/FREE_TIER.md, "Room for
+  exits"). A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
   until the chosen one's own read arrives (#217 review).
 - **Coinbase, for reference only:** the coin's price on Coinbase Exchange now, and the open of Coinbase's 1-minute
   candle when the window began, each named. The card says that Chainlink's average decides, and it can differ from

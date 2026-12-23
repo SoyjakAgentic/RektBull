@@ -31,6 +31,7 @@ const crypto = require('crypto');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { isSolanaAddress, encode: b58encode } = require('../lib/base58');
 const rpc = require('../providers/rpc');
@@ -743,7 +744,7 @@ async function tick() {
     if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
     return exec;
   };
-  const sold = await exits(cfg, execOf);
+  const sold = await usage.protective(() => exits(cfg, execOf));
   // Bookkeeping, not trading: the executor's rent back from used signatures' records.
   await closeChecks(cfg, execOf).catch(err => logger.warn('sniper: closing used-signature records failed', { error: err.message }));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
@@ -773,7 +774,7 @@ async function listen() {
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
       const cfg = config();
       let exec = null;
-      exiting = exits(cfg, async () => { exec = exec || await require('./solanaExecutor').executor(); return exec; })
+      exiting = usage.protective(() => exits(cfg, async () => { exec = exec || await require('./solanaExecutor').executor(); return exec; }))
         .catch(err => logger.error('sniper: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
