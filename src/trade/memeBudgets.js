@@ -27,6 +27,7 @@ const { ethers } = require('ethers');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
@@ -967,7 +968,7 @@ async function tick() {
   await reconcile();
   await confirmTrades();
   await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
-  const sold = await exits(cfg);
+  const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   for (const chain of Object.keys(cfg.contracts)) await watchGraduations(chain).catch(err => logger.warn('meme budgets: graduations not read', { chain, error: err.message }));
   const checked = await runChecks(cfg);

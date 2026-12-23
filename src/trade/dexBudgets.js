@@ -30,6 +30,7 @@ const { ethers } = require('ethers');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
@@ -982,7 +983,7 @@ async function tick() {
   await reconcile();
   await confirmTrades();
   await missedSales().catch(err => logger.warn('dex budgets: missed sales not checked', { error: err.message }));
-  const sold = await exits(cfg);
+  const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   const { rows: copies } = await db.query(`SELECT id FROM dex_copy_signals WHERE state = 'pending' AND fired_at IS NULL ORDER BY id LIMIT 10`);
   for (const { id } of copies) await fireCopy(id).catch(err => logger.error('dex budgets: a copy failed', { signal: id, error: err.message }));
