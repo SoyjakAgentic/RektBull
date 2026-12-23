@@ -281,6 +281,9 @@ async function load(account, id) {
 
 /** Changes a follow's settings. Turning automatic copies on needs the key (and the route's region check); off never waits. */
 const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
+// What a copied sale depends on: whether it's copied at all, its price floor and the thin-books choice; a buy's size,
+// market-time and trader-size settings don't change a sale (#216 review).
+const SALE_SETTINGS = ['automatic', 'max_over_cents', 'follow_sells', 'thin_books'];
 const SAVED = ['label', 'alerts', ...COPY_SETTINGS];
 
 /**
@@ -410,34 +413,51 @@ async function finish(id, status, x = {}) {
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
-async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {}) {
+async function send(row, built, { exit = false, lease = readLease.UNFENCED, priced = null } = {}) {
   let sent = false; // from the moment its hash is kept, the order may be on its way
   let posting = false; // past the lease's last check: it goes out
   let answer;
   try {
-    // The key as it is now: one stopped (or past its stop date) since this copy was planned signs nothing. If it can't be
-    // read, nothing is sent (a stop may have just landed); a sale says so, so the user can sell it themselves.
-    let now;
-    try { ({ rows: [now] } = await db.query('SELECT * FROM polymarket_sessions WHERE id = $1', [row.session_id])); } catch (err) {
+    // The key and the follow as they are now, held until the order is answered (OPEN_ITEMS 9): one stopped since this
+    // copy was planned, or while it's priced and sent, signs nothing, and a stop that lands meanwhile waits for this one
+    // order. If they can't be read, nothing is sent (a stop may have just landed); a sale says so, so the user can sell
+    // it themselves.
+    let read = false;
+    let blocked = null;
+    try {
+      await auto.clobCredentials(); // the key's CLOB credentials, before the hold: a stop never waits for them (#216 review)
+      await auto.withKeyHeld(row.session_id, row.follow_id, async (now, follow, alive) => {
+        read = true;
+        blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
+        if (!blocked && !(follow?.status === 'active' && follow.automatic)) blocked = 'you stopped copying this trader automatically';
+        // Priced and sized by the follow as the batch read it (`priced`): settings saved since (a smaller order, a tighter
+        // price limit, sales no longer followed) mean this one isn't the user's copy any more (#216 review).
+        if (!blocked && priced && (exit ? SALE_SETTINGS : COPY_SETTINGS).some(k => String(follow[k]) !== String(priced[k]))) blocked = 'you changed your copy settings since it was priced';
+        if (blocked) return;
+        // The read's lease, once more just before signing, then checked as the order is posted (#206 review): renewed for
+        // LEASE_S, and posted only while most of that is left (lease.held), so no other read can have taken the trader,
+        // and copied their next trade, before this one goes out. Lost or too old, nothing is sent (LeaseLost, see stalledRow).
+        answer = await auto.sendAsSession(built, async hash => {
+          await lease.fence();
+          await alive(); // the key and follow still held (#216 review): a hold lost, and so maybe a stop gone through, signs nothing
+          sent = true;
+          await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          await alive(); // and again once the hash is kept, just before signing: a hold lost during that write signs nothing
+        }, async () => {
+          // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
+          await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
+          await alive();
+          lease.held(); // last, after the hold's probe (#216 review): posted only while the lease still has its margin
+          posting = true;
+        });
+      });
+    } catch (err) {
+      if (read) throw err;
       return await finish(row.id, 'failed', { error: exit
         ? `The trader sold, but RektBull couldn't read your key just before selling (${err.message}): nothing was sold. Sell it on this page if you want to.`
         : `Not sent: RektBull couldn't read your key just before signing (${err.message}). Nothing was sent.` });
     }
-    const blocked = !now ? 'the key is gone' : await (exit ? auto.exitBlockedReason(now) : auto.blockedReason(now));
     if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
-    // The read's lease, once more just before signing, then checked as the order is posted (#206 review): renewed for
-    // LEASE_S, and posted only while most of that is left (lease.held), so no other read can have taken the trader, and
-    // copied their next trade, before this one goes out. Lost or too old, nothing is sent (LeaseLost, see stalledRow).
-    answer = await auto.sendAsSession(built, async hash => {
-      await lease.fence();
-      sent = true;
-      return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
-    }, async () => {
-      // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
-      await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
-      lease.held();
-      posting = true;
-    });
     if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
@@ -450,6 +470,12 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED } = {
     // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
     // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash. Signed and stopped before
     // posting (the lease), it was never sent.
+    // Signed but stopped before posting because the hold was lost: never sent.
+    if (err instanceof db.HoldLost && !posting) {
+      return finish(row.id, 'failed', { error: exit
+        ? `The trader sold, but ${err.message} just before selling: nothing was sold. Sell it on this page if you want to.`
+        : `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
+    }
     if (sent && !(err instanceof readLease.LeaseLost && !posting)) {
       return finish(row.id, 'unknown', { order_id: answer?.orderID, error: answer
         ? `It was sent, but its result couldn't be recorded (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.`
@@ -545,7 +571,7 @@ async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
     if (Number(built.summary.price) > limit) {
       return finish(row.id, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
     }
-    return await send(row, built, { lease });
+    return await send(row, built, { lease, priced: f });
   } catch (err) {
     if (err instanceof readLease.LeaseLost) return stalledRow(row, 'BUY', err);
     return refusedOr(row, err);
@@ -682,7 +708,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     if (Number(built.summary.price) < floor) {
       return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
-    return await send(row, built, { exit: true, lease });
+    return await send(row, built, { exit: true, lease, priced: f });
   } catch (err) {
     if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
@@ -1078,5 +1104,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _claims: claims,
+  _send: send, _claims: claims,
 };

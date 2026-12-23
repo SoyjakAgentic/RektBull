@@ -164,7 +164,15 @@ their limits.
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
   raise an earlier approval). The relay accepts those rates only from the trade service.
 - **Stopping** is never blocked: "Stop automatic trading" ends it at once (queued orders cancelled), and with the
-  wallet's `DelAgent` Aster removes the key too. Copies stop with it.
+  wallet's `DelAgent` Aster removes the key too. Copies stop with it. Each automatic opening reads the grant, and a
+  copy reads its follow too, just before it's sent. Both rows are held (`FOR SHARE`, `withGrantHeld` in
+  `src/aster/auto.js`) until the order and its stop-loss and take-profit are placed. A revoke, a follow stopped or a
+  wallet change that lands meanwhile waits for that one opening, and nothing opens after it. The grant is held before
+  the follow, the order a wallet change ends them in, so neither waits for the other. The hold's connection is checked
+  just before the opening is signed (after its key is read and its signature logged) and again just before it's sent:
+  lost, the rows are no longer held, so nothing is signed or placed after. Each check waits at most 2 seconds (no
+  answer counts as lost), and the database ends a hold left idle for 90 seconds. The opening's stop-loss
+  and take-profit stay, protecting it. Closes are never held up.
 - **Copy trading.** Aster doesn't publish other traders' positions or fills, so the traders copied are Hyperliquid's:
   a follow with venue `aster` (`POST /v1/aster/copy`) is watched by the same watcher as Hyperliquid copies
   (`src/hyperliquid/copy.js`), and its copies are placed in the user's Aster account: the trader's coin as its USDT
