@@ -31,10 +31,10 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
     [GRAD]: { launchpad: 'fourmeme', state: 'graduated' },
     [CLANK]: { launchpad: 'clanker', state: 'pool' },
   };
-  const reads = {};
+  const reads = new Map();
   const lp = require('../src/services/launchpads');
   lp.identify = async (_chain, token) => {
-    reads[token] = (reads[token] || 0) + 1;
+    reads.set(token, (reads.get(token) || 0) + 1);
     const c = curves[token];
     if (!c) return { launchpad: null };
     return { launchpad: c.launchpad, name: c.launchpad === 'virtuals' ? 'Virtuals' : c.launchpad, ticker: c.launchpad === 'virtuals' ? 'VIRTY' : undefined, state: c.state, source: `${c.launchpad}'s contract (stand-in)`, ...(c.state === 'curve' ? { curve: { progress_pct: c.progress } } : {}), ...(c.agent ? { agent_token: c.agent } : {}) };
@@ -114,9 +114,9 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.match(got[1].detail.reasons[0].text, /now trades on PumpSwap, the same token/);
 
   // Graduated: not read again.
-  const before = reads[VIRT];
+  const before = reads.get(VIRT);
   await gw.tick();
-  assert.equal(reads[VIRT], before, 'a graduated coin isn\'t read again');
+  assert.equal(reads.get(VIRT), before, 'a graduated coin isn\'t read again');
   const { rows: [v] } = await db.query(`SELECT state, agent_token, graduated_at FROM graduation_coins WHERE chain = 'base' AND token = $1`, [VIRT]);
   assert.deepEqual([v.state, v.agent_token, !!v.graduated_at], ['graduated', AGENT, true]);
 
