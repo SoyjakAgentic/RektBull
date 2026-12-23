@@ -60,7 +60,7 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/userTrades') { // the account's trades: the user's own, as the test sets them
       if (s.failTrades) return { status: 504, data: 'Gateway Timeout' };
-      return ok((s.trades || []).filter(x => x.symbol === p.symbol && x.time >= Number(p.startTime) && x.time <= Number(p.endTime)));
+      return ok((s.trades || []).filter(x => x.symbol === p.symbol && x.time >= Number(p.startTime) && x.time <= Number(p.endTime)).slice(0, Number(p.limit) || 1000)); // oldest first, at most limit
     }
     if (path === '/fapi/v3/order' && method === 'GET') {
       if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
@@ -299,6 +299,19 @@ test('Aster: what the user closed of a copy by hand counts as closing it first (
   assert.ok(reads.length >= 1 && reads.every(x => x.p.symbol === 'ETHUSDT' && Number(x.p.endTime) - Number(x.p.startTime) <= 7 * DAY));
   ({ rows: [c] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [c.id]));
   assert.equal(c.status, 'done');
+});
+
+test('Aster: trades sharing a full read\'s last millisecond are all read, once each (#215 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  const T0 = Date.now() - DAY;
+  // 1,001 trades: the 1,000th and 1,001st share one millisecond, so a first read of 1,000 ends inside that run.
+  s.trades = Array.from({ length: 1001 }, (_, i) => ({ id: i + 1, orderId: 5000 + i, symbol: 'ETHUSDT', side: 'SELL', qty: '0.001', time: T0 + Math.min(i, 999) }));
+  const got = await auto._tradesSince('ETHUSDT', T0, s.wallet, 'test');
+  assert.equal(got.length, 1001, 'every trade, the one past the first read included');
+  assert.equal(new Set(got.map(x => x.id)).size, 1001, 'none counted twice');
+  // A full read all in one millisecond can't be read past: nothing is sized from part of it.
+  s.trades = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1, orderId: i + 1, symbol: 'ETHUSDT', side: 'SELL', qty: '0.001', time: T0 }));
+  await assert.rejects(auto._tradesSince('ETHUSDT', T0, s.wallet, 'test'), /couldn't be read in full/);
 });
 
 test('Aster: a copy the user closed in full by hand closes nothing of their own position', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

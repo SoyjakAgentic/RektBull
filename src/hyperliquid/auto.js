@@ -569,13 +569,18 @@ async function copiedSize(intent, pos, wallet) {
  */
 async function fillsSince(wallet, since) {
   const all = [];
+  const seen = new Set();
   let from = since;
   for (let page = 0; page < 5; page++) {
     const got = await hl.info({ type: 'userFillsByTime', user: wallet, startTime: from, aggregateByTime: false }, { ttl: 0 });
     if (!Array.isArray(got)) throw new Error('your fills couldn\'t be read');
-    all.push(...got);
+    // The next read starts at the last one's last millisecond (startTime is inclusive), so fills that share it aren't
+    // skipped; those already read are counted once (#215 review).
+    for (const f of got) { const k = `${f.tid}:${f.oid}:${f.time}`; if (!seen.has(k)) { seen.add(k); all.push(f); } }
     if (got.length < 2000) return all;
-    from = Math.max(...got.map(f => Number(f.time))) + 1;
+    const last = Math.max(...got.map(f => Number(f.time)));
+    if (!(last > from)) throw new Error('your fills couldn\'t be read in full (a full read all in one millisecond)');
+    from = last;
   }
   throw new Error('you have more fills since the copy opened than RektBull reads at once');
 }
@@ -1371,5 +1376,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, sendNow, overview, cancel,
-  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; },
+  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; }, _fillsSince: fillsSince,
 };
