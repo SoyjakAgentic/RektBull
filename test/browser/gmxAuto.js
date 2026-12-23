@@ -117,6 +117,8 @@ Object.assign(process.env, {
     await page.getByRole('button', { name: 'Sign in with this wallet' }).click();
     await page.getByText('Signed in.').waitFor();
     await page.locator('#auto-card').waitFor();
+    // The terms come from their own read, after the card shows: wait for them, not just the card.
+    await page.locator('#auto-terms', { hasText: 'What GMX enforces' }).waitFor();
     const said = await page.textContent('#auto-terms');
     assert.match(said, /What GMX enforces: GMX's own contracts let the key place, change and cancel orders only for your account/);
     assert.match(said, /What RektBull enforces, not onchain: .*enforced by RektBull's signing service, not onchain and not by GMX/);
