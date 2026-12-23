@@ -285,9 +285,38 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   the stop; they only protect that position, and the same lock (with the stop cancelling open orders after it) closes
   this too.
 
+  **Built (22 December 2026).** The last read of the key (and the copy's follow) is now held, `FOR SHARE`, until the
+  venue answers: on Polymarket until the order is answered (`withKeyHeld`), on Aster until the opening and its
+  stop-loss and take-profit are placed (`withGrantHeld`). A stop, a follow stopped, or a wallet change that lands
+  meanwhile waits for that one order, at most Polymarket's 15-second post or Aster's order and its exits, and nothing
+  is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
+  does. A hold whose connection is lost no longer holds its rows, so it's checked (`alive`, `db.holdTx`) after every wait
+  before signing (a Polymarket order's hash write, an Aster order's key read and signature log) and again just before
+  posting, and nothing is signed or sent once it's lost (CodeRabbit, thread 5027242496); that check is bounded
+(`db.HOLD.probeMs`, 2 seconds; no answer counts as lost) and the server ends a hold left idle past `db.HOLD.idleMaxS`
+(90 seconds, `idle_in_transaction_session_timeout`), so a half-open connection can't keep a stop waiting until TCP gives
+up; a Polymarket copy's read lease is checked after it, last before the post; an Aster opening holds the grant before the
+  follow, the order a wallet change ends them in, so neither waits for the other; a Polymarket copy is sent only with the
+  follow settings it was priced by; and the key's CLOB credentials are loaded before the hold (#216 review). Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
+  the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own
+  (`db.holdTx`, at most 4 per service), while its writes (an order's hash, kept before signing) go through the main one:
+  holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). A hold only reads
+  and locks, so a COMMIT that fails after the order is answered loses nothing: the answer stands (a confirmed buy, or
+  an Aster opening and its exits, is recorded as such, not unknown). An Aster opening whose outcome Aster didn't settle
+  stays unknown, and is read back. **Still open:** where the API runs in the same process as the senders (the
+  all-in-one role; production runs them apart, docs/DEPLOY.md), requests that wait for a held row could take every
+  main-pool client, and the hold's own writes (an order's hash, Aster's signature log) would then wait for them: both
+  stall. The fix is for a hold's own writes to use a main-pool client it takes before it holds anything, passed to
+  each of them (the Polymarket hash and fence writes, Aster's `logSignature` and usage writes), never by context: work
+  a hold merely starts (a revoke it triggers) must not queue on that client (#216 review).
+
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same
   re-read before `sendAsSession`.
+
+  **Built (22 December 2026)**, with the hold above: an AI entry reads the key, and whether it takes the AI's entries,
+  just before signing. One stopped since the entry was planned signs nothing, and the entry says why. Tested in
+  `test/polymarketAuto.test.js`, which fails without the re-read.
 
 - A copied Polymarket sale that fails on a read (the positions, the key, the thin-books choice) isn't tried again: it
   sells nothing, and the user is told to sell it on the page themselves. The fix: try a failed exit again on the next
