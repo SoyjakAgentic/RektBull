@@ -285,6 +285,9 @@ async function load(account, id) {
 
 /** Changes a follow's settings. Turning automatic copies on needs the key (and the route's region check); off never waits. */
 const COPY_SETTINGS = ['automatic', 'order_usd', 'max_over_cents', 'follow_sells', 'min_hours_left', 'min_leader_usd', 'thin_books'];
+// What a copied sale depends on: whether it's copied at all, its price floor and the thin-books choice; a buy's size,
+// market-time and trader-size settings don't change a sale (#216 review).
+const SALE_SETTINGS = ['automatic', 'max_over_cents', 'follow_sells', 'thin_books'];
 const SAVED = ['label', 'alerts', ...COPY_SETTINGS];
 
 /**
@@ -446,7 +449,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         if (!blocked && !(follow?.status === 'active' && follow.automatic)) blocked = 'you stopped copying this trader automatically';
         // Priced and sized by the follow as the batch read it (`priced`): settings saved since (a smaller order, a tighter
         // price limit, sales no longer followed) mean this one isn't the user's copy any more (#216 review).
-        if (!blocked && priced && COPY_SETTINGS.some(k => String(follow[k]) !== String(priced[k]))) { blocked = 'you changed your copy settings since it was priced'; again = exit; }
+        if (!blocked && priced && (exit ? SALE_SETTINGS : COPY_SETTINGS).some(k => String(follow[k]) !== String(priced[k]))) { blocked = 'you changed your copy settings since it was priced'; again = exit; }
         // A sale that waited too long for its hold since it was sized: tried again, sized from a fresh read (#216 review).
         if (!blocked && exit && sizedAt && Date.now() - sizedAt > SALE.sizedMaxMs) {
           blocked = `it waited ${Math.round((Date.now() - sizedAt) / 1000)} seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted`;
@@ -465,8 +468,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
         }, async () => {
           // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
           await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
-          lease.held();
           await alive();
+          lease.held(); // last, after the hold's probe (#216 review): posted only while the lease still has its margin
           posting = true;
         });
       });

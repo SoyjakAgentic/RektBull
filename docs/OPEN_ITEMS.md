@@ -281,7 +281,10 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   is signed after it. An opening placed just before a stop keeps its stop-loss and take-profit, as any earlier opening
   does. A hold whose connection is lost no longer holds its rows, so it's checked (`alive`, `db.holdTx`) after every wait
   before signing (a Polymarket order's hash write, an Aster order's key read and signature log) and again just before
-  posting, and nothing is signed or sent once it's lost (CodeRabbit, thread 5027242496); an Aster opening holds the grant before the
+  posting, and nothing is signed or sent once it's lost (CodeRabbit, thread 5027242496); that check is bounded
+(`db.HOLD.probeMs`, 2 seconds; no answer counts as lost) and the server ends a hold left idle past `db.HOLD.idleMaxS`
+(90 seconds, `idle_in_transaction_session_timeout`), so a half-open connection can't keep a stop waiting until TCP gives
+up; a Polymarket copy's read lease is checked after it, last before the post; an Aster opening holds the grant before the
   follow, the order a wallet change ends them in, so neither waits for the other; a Polymarket copy is sent only with the
   follow settings it was priced by; and the key's CLOB credentials are loaded before the hold (#216 review). Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
   the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own

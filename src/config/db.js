@@ -42,6 +42,13 @@ const query = (text, params) => getPool().query(text, params);
 /** Runs fn(client) inside one transaction; rolls back if it throws. */
 const tx = fn => inTx(getPool(), fn);
 
+/**
+ * probeMs: how long alive() waits for the hold's connection to answer. idleMaxS: how long the server lets a hold sit idle
+ * before it ends it, above the longest order a hold covers (Polymarket's 15-second post; an Aster opening, its read-back
+ * and its exits, 10 seconds each).
+ */
+const HOLD = { probeMs: 2000, idleMaxS: 90 };
+
 /** The hold's connection was lost: its rows are no longer held, so nothing may be signed or sent under it. */
 class HoldLost extends Error {
   constructor(cause) { super(`the hold on its rows was lost (${cause?.message || 'connection lost'})`); this.name = 'HoldLost'; }
@@ -62,18 +69,29 @@ async function holdTx(fn) {
   let broken;
   const onError = err => { broken = err; };
   client.on('error', onError);
+  // Bounded (#216 review): a half-open connection never answers, so a probe that takes longer than HOLD.probeMs counts
+  // as lost. Its query may still be queued on the client, so nothing more is sent on it and it's discarded on release.
   const alive = async () => {
     if (broken) throw new HoldLost(broken);
-    try { await client.query('SELECT 1'); } catch (err) { broken = broken || err; throw new HoldLost(err); }
+    let timer;
+    const late = new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(`no answer within ${HOLD.probeMs} ms`)), HOLD.probeMs); });
+    try { await Promise.race([client.query('SELECT 1'), late]); } catch (err) { broken = broken || err; throw new HoldLost(err); } finally { clearTimeout(timer); }
   };
   try {
     await client.query('BEGIN');
+    // The server ends a hold left idle longer than any order takes (HOLD.idleMaxS), so a connection lost without the
+    // server seeing it can't keep its rows held (and a stop waiting) until TCP gives up on it.
+    await client.query(`SELECT set_config('idle_in_transaction_session_timeout', $1, true)`, [`${Number(HOLD.idleMaxS)}s`]);
     let out;
     try {
       out = await fn(client, alive);
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!broken) await client.query('ROLLBACK').catch(() => {});
       throw err;
+    }
+    if (broken) {
+      logger.warn('a hold ended after its connection was lost; it held rows only, so its order\'s answer stands', { error: broken.message });
+      return out;
     }
     try {
       await client.query('COMMIT');
@@ -103,4 +121,4 @@ async function inTx(p, fn) {
   }
 }
 
-module.exports = { query, tx, holdTx, getPool, getHoldPool, NoDatabaseError, HoldLost };
+module.exports = { query, tx, holdTx, getPool, getHoldPool, NoDatabaseError, HoldLost, HOLD };

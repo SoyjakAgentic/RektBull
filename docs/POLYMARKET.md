@@ -443,9 +443,13 @@ rows are held (`FOR SHARE`, `withKeyHeld` in `src/polymarket/auto.js`) until Pol
 stopped or a wallet change that lands meanwhile waits for that one order (its signing and Polymarket's post, which times
 out at 15 seconds; the key's API credentials are loaded before anything is held), and nothing is signed after it. The
 hold's connection is checked before the order's hash is kept, again once it's kept (just before signing) and just
-before it's posted: lost, its rows are no longer held (a stop may have gone through), so nothing is signed or sent after. A
-copy is sent only with the settings it was priced by: a change saved meanwhile (a smaller order, a tighter price limit,
-sales no longer followed) refuses it; a sale refused so is tried again with the settings as they are then (below). The admin panel's
+before it's posted: lost, its rows are no longer held (a stop may have gone through), so nothing is signed or sent after.
+Each check waits at most 2 seconds for an answer (no answer counts as lost), and the database itself ends a hold left
+idle for 90 seconds, so a connection that died unseen can't keep a stop waiting. A copy's read lease is checked last,
+after that check, just before the post. A copy is sent only with the settings it was priced by: a change saved meanwhile
+(a smaller order, a tighter price limit, sales no longer followed) refuses it; a sale is refused only for the settings
+a sale uses (copying on, sales followed, the price limit, thin books), not a buy's amount or market filters, and a sale
+refused so is tried again with the settings as they are then (below). The admin panel's
 `predictions_copy` switch pauses new follows and automatic copies of buys, never sales or stopping.
 
 ## Top traders, ranked by RektBull
