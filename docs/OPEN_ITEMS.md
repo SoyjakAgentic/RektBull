@@ -281,8 +281,15 @@ the Session Key), and a copy's close is sent only in the Aster account the copy 
   does. Tested in `test/polymarketAuto.test.js`, `test/polymarketCopy.test.js` and `test/asterAutoResult.test.js`; with
   the hold removed, the stop no longer waits and those tests fail. Each hold's own database client comes from a small pool of its own
   (`db.holdTx`, at most 4 per service), while its writes (an order's hash, kept before signing) go through the main one:
-  holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). An Aster opening
-  whose outcome Aster didn't settle stays unknown, and is read back, even if its hold then fails as it ends.
+  holds can't take the clients those writes need, and wait for each other (`test/holdPool.test.js`). A hold only reads
+  and locks, so a COMMIT that fails after the order is answered loses nothing: the answer stands (a confirmed buy, or
+  an Aster opening and its exits, is recorded as such, not unknown). An Aster opening whose outcome Aster didn't settle
+  stays unknown, and is read back. **Still open:** where the API runs in the same process as the senders (the
+  all-in-one role; production runs them apart, docs/DEPLOY.md), requests that wait for a held row could take every
+  main-pool client, and the hold's own writes (an order's hash, Aster's signature log) would then wait for them: both
+  stall. The fix is for a hold's own writes to use a main-pool client it takes before it holds anything, passed to
+  each of them (the Polymarket hash and fence writes, Aster's `logSignature` and usage writes), never by context: work
+  a hold merely starts (a revoke it triggers) must not queue on that client (#216 review).
 
 - Polymarket's AI entries (`place` in `src/polymarket/auto.js`) use the Session Key as read when the entry was
   planned; copies now read it again just before signing (PR #185), the AI's entries don't yet. The fix: the same

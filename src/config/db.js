@@ -1,5 +1,6 @@
 const { Pool } = require('pg');
 const env = require('./env');
+const logger = require('./logger');
 
 let pool = null;
 let holdPool = null;
@@ -42,10 +43,37 @@ const query = (text, params) => getPool().query(text, params);
 const tx = fn => inTx(getPool(), fn);
 
 /**
- * tx() on the hold pool (getHoldPool): for a transaction that holds rows (FOR SHARE) while an order is sent and
- * answered. fn's other reads and writes go through the main pool as usual.
+ * A transaction on the hold pool (getHoldPool) that holds rows (FOR SHARE) while an order is sent and answered. fn's
+ * other reads and writes go through the main pool as usual. The hold itself only reads and locks, so once fn has
+ * returned, a COMMIT that fails loses nothing: fn's result stands, and a confirmed order is never taken for an unknown
+ * one (#216 review). A connection lost while held fails the hold's next query, never the process.
  */
-const holdTx = fn => inTx(getHoldPool(), fn);
+async function holdTx(fn) {
+  const client = await getHoldPool().connect();
+  let broken;
+  const onError = err => { broken = err; };
+  client.on('error', onError);
+  try {
+    await client.query('BEGIN');
+    let out;
+    try {
+      out = await fn(client);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    try {
+      await client.query('COMMIT');
+    } catch (err) {
+      broken = err;
+      logger.warn('a hold ended without its COMMIT; it held rows only, so its order\'s answer stands', { error: err.message });
+    }
+    return out;
+  } finally {
+    client.removeListener('error', onError);
+    client.release(broken);
+  }
+}
 
 async function inTx(p, fn) {
   const client = await p.connect();

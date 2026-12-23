@@ -29,3 +29,20 @@ test('holds still finish with the main pool nearly all taken', { skip: !DB && 's
     for (const c of taken) c.release();
   }
 });
+
+// A hold only reads and locks: once fn has its answer (a venue confirmed the order), a COMMIT that fails loses nothing,
+// so the answer stands, never taken for unknown (#216 review). fn's own failure still fails it.
+test('a hold whose COMMIT fails after fn returned keeps fn\'s answer', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
+  const db = require('../src/config/db');
+  t.after(async () => { await db.getPool().end(); await db.getHoldPool().end(); });
+  const answer = await db.holdTx(async c => {
+    const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
+    await db.query('SELECT pg_terminate_backend($1)', [pid]); // the hold's connection is lost before its COMMIT
+    await new Promise(r => setTimeout(r, 100));
+    return 'filled';
+  });
+  assert.equal(answer, 'filled');
+  await assert.rejects(db.holdTx(async () => { throw new Error('refused'); }), /refused/);
+  assert.equal((await db.query('SELECT 1 AS one')).rows[0].one, 1, 'the pools still work after');
+});

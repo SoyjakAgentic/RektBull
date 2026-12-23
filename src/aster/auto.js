@@ -689,7 +689,7 @@ async function execute(row) {
         inFlight = true;
         const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
         const o = await settled(sent, intent, g.wallet, purpose);
-        // Unresolved: inFlight stays set, so a hold that then fails to end (its COMMIT) still leaves it unknown (#216 review).
+        // Unresolved: inFlight stays set, so it's recorded as unknown (#216 review).
         if (!o) return { unknown: `Aster accepted the order but didn't say what filled (${sent?.status || 'no status'}), so no stop-loss or take-profit was placed.`, sent };
         inFlight = false;
         answered = true;
