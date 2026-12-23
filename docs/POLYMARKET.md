@@ -440,7 +440,9 @@ a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GE
 - **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
   `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
   signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
-  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. After
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. A prepared
+  bet is sent at most once: it's cleared as it's sent, so a send that fails after Polymarket took it (its answer
+  couldn't be recorded) needs a new preparation, never a second click, and the result names its own market. After
   sending, the card keeps Polymarket's answer: a position shows only for what filled.
 
 ## Top traders, ranked by RektBull
@@ -525,4 +527,4 @@ latest refresh. Public facts about public traders, not about RektBull's users.
   from a ClobAuth signature, an order signed by the wallet and sent from the
   browser with correct L2 headers, and checks the server never stored the
   credentials. Up or Down: the open window with its fee and Coinbase's reference prices, and a bet on Up signed by the
-  wallet with the main builder code.
+  wallet with the main builder code, sent once even when its answer can't be recorded.

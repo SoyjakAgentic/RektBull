@@ -81,7 +81,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     const req = r.request();
     const u = new URL(req.url());
     if (u.pathname === '/auth/derive-api-key') { seen.auth = req.headers(); return r.fulfill({ json: creds }); }
-    if (u.pathname === '/order' && req.method() === 'POST') { seen.order = { headers: req.headers(), body: req.postData() }; return r.fulfill({ json: { success: true, orderID: '0x' + 'ab'.repeat(32), status: 'matched', errorMsg: '' } }); }
+    if (u.pathname === '/order' && req.method() === 'POST') { seen.order = { headers: req.headers(), body: req.postData() }; seen.orders = (seen.orders || 0) + 1; return r.fulfill({ json: { success: true, orderID: '0x' + 'ab'.repeat(32), status: 'matched', errorMsg: '' } }); }
     return r.fulfill({ status: 404, json: { error: 'not in this test' } });
   });
 
@@ -160,7 +160,8 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor().catch(async err => { throw new Error(`no plan: ${await page.textContent('#ud-msg')} (${err.message})`); });
     assert.match(await page.textContent('#ud-plan'), /"Up" shares at up to .* each share pays \$1/);
     await page.click('#ud-go');
-    await page.locator('#ud-msg', { hasText: 'Sent: filled.' }).waitFor();
+    await page.locator('#ud-msg', { hasText: 'sent, filled.' }).waitFor();
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: sent, filled\./, 'the result names its own market');
     const { rows: [bet] } = await db.query(`SELECT market_slug, outcome, side, order_type, builder, source, status FROM polymarket_orders WHERE market_slug LIKE 'btc-updown-15m-%'`);
     assert.deepEqual([bet.outcome, bet.side, bet.order_type, bet.builder, bet.source, bet.status], ['Up', 'BUY', 'FAK', BUILDER, 'user', 'submitted']);
     assert.equal(JSON.parse(seen.order.body).order.builder, BUILDER);
@@ -201,6 +202,21 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     assert.ok(await page.isVisible('#ud-bet'));
     await page.unroute('**/v1/polymarket/updown?coin=sol*', holdRead);
     console.log('✔ Up or Down: late reads and preparations for a coin no longer chosen are dropped');
+
+    // Polymarket takes the order, but its answer can't be recorded: the order isn't offered again, so a second click
+    // can't send it twice (#217 review); preparing it again is the only way to retry.
+    const failResult = r => r.fulfill({ status: 503, json: { error: 'unavailable' } });
+    await page.route('**/v1/polymarket/orders/*/result', failResult);
+    await page.click('#ud-up');
+    await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor();
+    const posts = seen.orders;
+    await page.click('#ud-go');
+    await page.locator('#ud-msg', { hasText: 'To try again, prepare it again' }).waitFor();
+    assert.equal(seen.orders, posts + 1, 'sent to Polymarket once');
+    assert.ok(await page.isHidden('#ud-go') && await page.isHidden('#ud-plan'), 'the sent order is not offered again');
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: .*check "Your positions" first/);
+    await page.unroute('**/v1/polymarket/orders/*/result', failResult);
+    console.log('✔ Up or Down: an order is sent at most once, even when its answer can\'t be recorded');
 
     // An AI proposal: shown with its reasoning and sources; reviewing it fills in a limit order the user then signs.
     const { rows: [acct] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);

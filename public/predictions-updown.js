@@ -152,7 +152,7 @@
       const p = await api('POST', '/v1/polymarket/orders', { asset_id: o.asset_id, market_slug: w.slug, side: 'BUY', order_type: 'FAK', amount_usd: $('ud-usd').value });
       // The coin, interval, window, amount or side changed while this was prepared: it's not what the card shows now.
       if (plan !== ud.plan || chosen()?.slug !== w.slug) return;
-      ud.prepared = p; ud.planSlug = w.slug;
+      ud.prepared = p; ud.planSlug = w.slug; ud.planLabel = `"${side}" in ${w.title}`;
       const s = p.summary;
       $('ud-plan').hidden = false;
       $('ud-plan').replaceChildren(
@@ -167,16 +167,21 @@
   async function go() {
     const p = ud.prepared;
     if (!p) return;
+    // A prepared order is sent at most once: cleared before it's sent, so an attempt that fails after Polymarket took it
+    // (its answer couldn't be recorded, say) can't be sent again with a click, and a send that ends after the user moved
+    // on leaves the plan they hold now alone. Its result names its own market (#217 review).
+    const label = ud.planLabel;
+    clearPlan(null);
     try {
-      $('ud-go').disabled = true;
       const answer = await pm().sendOrder(p, 'ud-msg');
-      clearPlan(null);
       // A fill-and-kill order keeps only what filled at once, so Polymarket's own answer is kept: a position shows only
       // for what filled (#217 review).
-      if (answer.status === 'matched') msg('Sent: filled. Your position is under "Your positions" once Polymarket records it.', 'ok');
-      else msg(`Sent: Polymarket answered "${answer.status || 'no status'}". Only what fills becomes a position; a fill-and-kill order's unfilled part is cancelled.`, 'ok');
+      if (answer.status === 'matched') msg(`${label}: sent, filled. Your position is under "Your positions" once Polymarket records it.`, 'ok');
+      else msg(`${label}: sent; Polymarket answered "${answer.status || 'no status'}". Only what fills becomes a position; a fill-and-kill order's unfilled part is cancelled.`, 'ok');
       pm().loadPositions?.();
-    } catch (err) { msg(err.message, 'bad'); } finally { $('ud-go').disabled = false; }
+    } catch (err) {
+      msg(`${label}: ${err.message} To try again, prepare it again; if it got as far as Polymarket, check "Your positions" first.`, 'bad');
+    }
   }
 
   async function init() {
