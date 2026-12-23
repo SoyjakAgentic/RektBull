@@ -426,7 +426,41 @@ async function copiedQty(intent, pos, wallet, purpose) {
   // Closed already by its own exits: nothing is sent, and what still rests of them (the other one, or the rest of one
   // that partly filled) is cancelled, so it can't close the user's own position later.
   if (filledExit || !(qty - byExits > copied * 1e-9)) return { none: 'the copy was already closed by its own stop-loss or take-profit', exits };
-  return { qty: Math.min(Math.abs(amt), qty - byExits), exits };
+  // Something else reduced the position since the copy opened (the user, or a liquidation): that counts as closing the
+  // copy first (OPEN_ITEMS 9), so what's left to close is only what copying opened and nothing else closed. What the
+  // user opened since is never closed, and a copy closed in full by hand closes nothing.
+  const ours = new Set([open, ...before].flatMap(r => (Array.isArray(r.result) ? r.result : []).filter(x => x.orderId).map(x => String(x.orderId))));
+  const reducing = open.side === 'long' ? 'SELL' : 'BUY';
+  // Counted from the copy's own first fill, not from when it was queued: what the user traded before it filled was their
+  // own position's, not the copy's (#215 review). Its fills are among the trades read; if they aren't, from the queue.
+  const trades = await tradesSince(intent.symbol, new Date(open.created_at).getTime(), wallet, purpose);
+  const entry = String(results.find(x => !x.exit && x.orderId)?.orderId || '');
+  const filledAt = Math.min(...trades.filter(t => entry && String(t.orderId) === entry).map(t => Number(t.time)).filter(n => n > 0));
+  const since = Number.isFinite(filledAt) ? filledAt : new Date(open.created_at).getTime();
+  const byHand = trades.filter(t => t.side === reducing && Number(t.time) >= since && !ours.has(String(t.orderId))).reduce((a, t) => a + (Number(t.qty) || 0), 0);
+  const left = qty - byExits - byHand;
+  if (!(left > copied * 1e-9)) return { none: `your ${intent.symbol} position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own: close it on the Aster page if you want to`, exits };
+  return { qty: Math.min(Math.abs(amt), left), exits };
+}
+
+/**
+ * The account's trades in symbol since `since` (ms), read with RektBull's key (Aster's userTrades: at most 7 days and
+ * 1000 trades a read), all of them: a read that can't be completed throws, so nothing is sized from part of them.
+ */
+async function tradesSince(symbol, since, wallet, purpose) {
+  const WEEK = 7 * 86400000;
+  const all = [];
+  const end = Date.now();
+  let from = since;
+  for (let reads = 0; reads < 12; reads++) {
+    if (from > end) return all;
+    const to = Math.max(from + 1, Math.min(from + WEEK, end)); // Aster wants the end after the start
+    const got = await call('userTrades', { symbol, startTime: String(from), endTime: String(to), limit: '1000' }, wallet, purpose);
+    if (!Array.isArray(got)) throw new Error('your trades couldn\'t be read');
+    all.push(...got);
+    from = got.length >= 1000 ? Math.max(...got.map(t => Number(t.time))) + 1 : to + 1;
+  }
+  throw new Error('you have more trades since the copy opened than RektBull reads at once');
 }
 
 /**

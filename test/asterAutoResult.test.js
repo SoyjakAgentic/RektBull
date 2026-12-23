@@ -58,6 +58,10 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/builder') return ok([{ builderAddress: BUILDER, maxFeeRate: '0.001' }]);
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
+    if (path === '/fapi/v3/userTrades') { // the account's trades: the user's own, as the test sets them
+      if (s.failTrades) return { status: 504, data: 'Gateway Timeout' };
+      return ok((s.trades || []).filter(x => x.symbol === p.symbol && x.time >= Number(p.startTime) && x.time <= Number(p.endTime)));
+    }
     if (path === '/fapi/v3/order' && method === 'GET') {
       if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
@@ -178,6 +182,82 @@ test('Aster: a copy\'s close is sent when the trader closes, sized to what the c
   assert.ok(after.indexOf(cancels[0]) > after.indexOf(closes[0]), 'cancelled only once the copy is closed');
   const { rows: [done] } = await s.db.query(`SELECT status, error FROM aster_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(done.status, 'done'); assert.equal(done.error, null);
+});
+
+test('Aster: what the user closed of a copy by hand counts as closing it first (OPEN_ITEMS 9)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = Number(s.positions.ETHUSDT?.positionAmt);
+  assert.ok(copied > 0.013, 'the copy opened');
+  // The user sold 0.013 ETH by hand, then bought 1 ETH of their own: 1 + copied - 0.013 held.
+  s.trades = [{ symbol: 'ETHUSDT', id: 1, orderId: 990001, side: 'SELL', qty: '0.013', price: '3000', time: Date.now() }];
+  s.positions.ETHUSDT.positionAmt = String(Math.round((copied - 0.013 + 1) * 1000) / 1000);
+  s.held[s.leader] = [];
+  // While the account's trades can't be read, the close waits: it's never sized from part of them.
+  s.failTrades = true;
+  let n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const reduce = from => s.sent.slice(from).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(reduce(n).length, 0, 'nothing sent');
+  let { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'queued'); assert.match(c.error, /Waiting: what the copy filled couldn't be read from Aster/);
+  // Read now: only what's left of the copy is closed, and the user's own 1 ETH stays.
+  s.failTrades = false;
+  await s.db.query('UPDATE aster_auto_intents SET tried_at = NULL WHERE id = $1', [c.id]);
+  n = s.sent.length;
+  await auto.tick();
+  const closes = reduce(n);
+  assert.equal(closes.length, 1);
+  assert.equal(Number(closes[0].p.quantity), Math.round((copied - 0.013) * 1000) / 1000, 'the copy less what the user closed of it');
+  assert.equal(Number(s.positions.ETHUSDT.positionAmt), 1, 'the user\'s own ETH stays');
+  const reads = s.sent.slice(n).filter(x => x.path === '/fapi/v3/userTrades');
+  assert.ok(reads.length >= 1 && reads.every(x => x.p.symbol === 'ETHUSDT' && Number(x.p.endTime) - Number(x.p.startTime) <= 7 * DAY));
+  ({ rows: [c] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [c.id]));
+  assert.equal(c.status, 'done');
+});
+
+test('Aster: a copy the user closed in full by hand closes nothing of their own position', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = s.positions.ETHUSDT.positionAmt;
+  // The user closed the copy by hand, then opened a long of their own.
+  s.trades = [{ symbol: 'ETHUSDT', id: 1, orderId: 990002, side: 'SELL', qty: copied, price: '3000', time: Date.now() }, { symbol: 'ETHUSDT', id: 2, orderId: 990003, side: 'BUY', qty: '2', price: '3000', time: Date.now() }];
+  s.positions.ETHUSDT.positionAmt = '2';
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  assert.equal(s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST').length, 0, 'the user\'s 2 ETH aren\'t touched');
+  const { rows: [c] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'close'`);
+  assert.equal(c.status, 'failed');
+  assert.match(c.error, /Nothing to close: your ETHUSDT position was reduced outside copying since the copy opened, by at least what copying opened/);
+  assert.equal(s.positions.ETHUSDT.positionAmt, '2');
+});
+
+test('Aster: what the user traded before the copy filled isn\'t counted against it (#215 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  await copy.watch(s.leader); await auto.tick();
+  const copied = s.positions.ETHUSDT.positionAmt;
+  const { rows: [open] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'long'`);
+  const entry = open.result.find(x => !x.exit).orderId;
+  const queued = new Date(open.created_at).getTime();
+  // After the copy was queued and before it filled, the user bought 1 ETH and sold it again; then the copy filled.
+  s.trades = [
+    { symbol: 'ETHUSDT', id: 1, orderId: 990011, side: 'BUY', qty: '1', price: '3000', time: queued + 1 },
+    { symbol: 'ETHUSDT', id: 2, orderId: 990012, side: 'SELL', qty: '1', price: '3000', time: queued + 2 },
+    { symbol: 'ETHUSDT', id: 3, orderId: entry, side: 'BUY', qty: copied, price: '3000', time: queued + 3 },
+  ];
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const closes = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true');
+  assert.equal(closes.length, 1, 'the copy is closed');
+  assert.equal(closes[0].p.quantity, copied, 'all of it: that sale was of the user\'s own ETH, before the copy filled');
 });
 
 test('Aster: a copy\'s close whose answer was lost cancels the copy\'s stop-loss once read back', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
