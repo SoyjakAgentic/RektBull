@@ -205,8 +205,12 @@ async function signTerms(account, body = {}) {
   try { who = G.recover(terms, C.CHAIN_ID, body.signature); } catch { no('The signature couldn\'t be read.', 400, 'bad_request'); }
   if (who !== g.wallet) no('Those terms aren\'t signed by your linked wallet.', 403, 'wrong_signer');
   await signer().gmxSendTerms({ terms, chain_id: C.CHAIN_ID, signature: body.signature });
+  // Never older terms over newer ones (two signatures sent close together, answered out of order): the signing service
+  // keeps only the newest, and so does this row, or the key's orders would name terms it no longer holds.
   const { rows: [r] } = await db.query(
-    `UPDATE gmx_auto_grants SET terms = $2, terms_issued_at = $3 WHERE id = $1 AND status = 'pending' RETURNING *`, [g.id, JSON.stringify(terms), issuedAt]);
+    `UPDATE gmx_auto_grants SET terms = $2, terms_issued_at = $3 WHERE id = $1 AND status = 'pending' AND (terms_issued_at IS NULL OR terms_issued_at < $3) RETURNING *`,
+    [g.id, JSON.stringify(terms), issuedAt]);
+  if (!r) no('Newer terms are already signed for this approval, or it ended: use those, or start again.', 409, 'older_terms');
   return { grant: present(r), approval: approval(r) };
 }
 
@@ -331,7 +335,7 @@ async function queueRecent(leaders) {
 /* ── sending ── */
 
 async function fail(row, message, status = 'failed') {
-  await db.query(`UPDATE gmx_auto_intents SET status = $2, error = $3, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending', 'sent')`, [row.id, status, message]);
+  await db.query(`UPDATE gmx_auto_intents SET status = $2, error = $3, charged = NULL, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending', 'sent')`, [row.id, status, message]);
   return { id: row.id, status, error: message };
 }
 async function later(row, why) {
@@ -385,7 +389,10 @@ async function reducedSince(wallet, market, isLong, fromBlock, { exclude = [], h
   }
   const skip = new Set(exclude.map(lower));
   const seen = new Set();
-  return { usd: changes.filter(c => !seen.has(c.id) && seen.add(c.id) && !skip.has(c.key)).reduce((a, c) => a + c.usd, 0) };
+  // One entry per executed decrease: by its order key (each GMX order executes once), so the indexer's record of one and
+  // the chain's event for it are never both counted, in this read or across copies' reads.
+  const kept = changes.map(c => ({ ...c, id: c.key || c.id })).filter(c => !seen.has(c.id) && seen.add(c.id) && !skip.has(c.key));
+  return { usd: kept.reduce((a, c) => a + c.usd, 0), changes: kept };
 }
 
 /** A PositionDecrease EventLog1's fields (GMX's PositionEventUtils), or null if it can't be read. */
@@ -454,9 +461,22 @@ async function leftOfCopy(row, g) {
   if (others.some(o => !o.order_key)) return { wait: 'another copy\'s order for this position is still being placed' };
   const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key), head });
   if (red.wait) return { wait: red.wait };
-  const left = Number(open.filled_usd) - red.usd;
-  if (!(left > 0.01)) return { none: 'what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own', open };
-  return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open };
+  // A reduction that isn't another copy's own order (by hand, a liquidation) is counted as copies' at most once in all:
+  // what other copies' closes already counted as theirs is left out here, or two copies would each take the same cut
+  // and close too little between them (and cancel their stop-losses with copied exposure still open).
+  const { rows: closes } = await db.query(
+    `SELECT charged FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'close' AND close_of <> $4 AND charged IS NOT NULL`,
+    [row.account_id, row.market, row.is_long, open.id]);
+  const taken = new Map();
+  for (const r of closes) for (const c of r.charged || []) taken.set(c.key, (taken.get(c.key) || 0) + Number(c.usd));
+  let left = Number(open.filled_usd);
+  const charged = [];
+  for (const c of red.changes) {
+    const take = Math.min(Math.max(c.usd - (taken.get(c.id) || 0), 0), Math.max(left, 0));
+    if (take > 0) { charged.push({ key: c.id, usd: take }); left -= take; }
+  }
+  if (!(left > 0.01)) return { none: 'what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own', open, charged };
+  return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open, charged };
 }
 
 /** Sends one queued row: checks what only the trade service decides, then asks the signing service and broadcasts. */
@@ -487,6 +507,15 @@ async function execute(row) {
         `SELECT 1 FROM gmx_copy_signals WHERE leader = $1 AND kind = 'close' AND market = $2 AND is_long = $3 AND collateral_token = $4 AND id > $5 LIMIT 1`,
         [sig.leader, sig.market, sig.is_long, sig.collateral_token, sig.id]);
       if (gone) return fail(row, 'Not sent: the trader closed that position before it was sent.');
+      // And the trader read now, onchain, as a one-tap copy is: a close the feed hasn't recorded yet (or missed) is never
+      // copied as an open. Unread, it waits (until the open is too old).
+      let held;
+      try {
+        held = (await chain.positions(sig.leader)).some(p => p.market === sig.market && p.collateral_token === sig.collateral_token && p.is_long === sig.is_long && p.size_usd > 0n);
+      } catch (err) {
+        return later(row, `Waiting: the trader's positions couldn't be read from GMX's contracts (${String(err.message).slice(0, 100)}).`);
+      }
+      if (!held) return fail(row, 'Not sent: the trader no longer holds that position.');
       built = await request(row, g);
       const { rows: [still] } = await db.query(`SELECT 1 FROM gmx_copy_follows WHERE id = $1 AND status = 'active' AND automatic`, [row.follow_id]);
       if (!still) return fail(row, 'Not sent: you stopped copying this trader automatically.');
@@ -501,16 +530,22 @@ async function execute(row) {
       if (w.usdc < need) return fail(row, `Not sent: your wallet has ${Number(w.usdc) / 1e6} USDC, under the copy's ${Number(need) / 1e6}.`);
       if (w.allowance < need) return fail(row, `Not sent: your wallet approved ${Number(w.allowance) / 1e6} USDC to GMX's Router, under the copy's ${Number(need) / 1e6}. Approve more on the GMX page.`);
     } else if (row.kind === 'close' || row.kind === 'stop') {
+      if (row.kind === 'stop' && await copyClosed(row.close_of)) return fail(row, 'Not placed: the copy was already closed.');
       // A close, and a stop-loss too (placed after its copy executes), only of what's left of the copy: never sized on
       // a position the user holds of their own after closing the copy by hand.
       const c = await leftOfCopy(row, g);
       if (c.wait) return later(row, `Waiting: ${c.wait}.`);
       if (c.none) {
         if (row.kind === 'stop') return fail(row, `Not placed: ${c.none}.`);
-        await cancelStopOf(c.open);
-        return fail(row, `Nothing to close: ${c.none}.`);
+        // Final, with what it counted as the copy's kept (so no other copy counts it too), and the stop-loss cancelled.
+        await db.tx(async q => {
+          await cancelStopOf(c.open, q);
+          await q.query(`UPDATE gmx_auto_intents SET status = 'failed', error = $2, charged = $3, finished_at = now() WHERE id = $1 AND status = 'queued'`,
+            [row.id, `Nothing to close: ${c.none}.`, JSON.stringify(c.charged)]);
+        });
+        return { id: row.id, status: 'failed', error: `Nothing to close: ${c.none}.` };
       }
-      await db.query('UPDATE gmx_auto_intents SET size_usd = $2 WHERE id = $1', [row.id, c.size]);
+      await db.query('UPDATE gmx_auto_intents SET size_usd = $2, charged = $3 WHERE id = $1', [row.id, c.size, row.kind === 'close' ? JSON.stringify(c.charged) : null]);
       built = await request({ ...row, size_usd: c.size }, g);
     } else if (row.kind === 'cancel') {
       // GMX cancels a stop-loss itself once the position is closed, and an executed one is gone too: nothing to do then.
@@ -606,7 +641,12 @@ async function readBack(row) {
   if (!key) return fail(row, 'Not placed: GMX logged no order for it.');
   if (!row.order_key) await db.query('UPDATE gmx_auto_intents SET order_key = $2 WHERE id = $1', [row.id, key]);
   if (row.kind === 'stop') { // resting: placed is done
-    await db.query(`UPDATE gmx_auto_intents SET status = 'done', exec_block = $2, finished_at = now() WHERE id = $1`, [row.id, block]);
+    // If its copy closed meanwhile (the close found the stop-loss still being placed, so it had nothing to cancel), its
+    // cancel is queued in the same write: never a stop-loss left on what the user holds of their own.
+    await db.tx(async c => {
+      const { rows: [r] } = await c.query(`UPDATE gmx_auto_intents SET status = 'done', exec_block = $2, finished_at = now() WHERE id = $1 AND status = 'sent' RETURNING *`, [row.id, block]);
+      if (r && await copyClosed(r.close_of, c)) await cancelStopOf({ id: r.close_of }, c);
+    });
     return { id: row.id, status: 'done' };
   }
   const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [{ address: C.ADDRESSES.eventEmitter, fromBlock: ethers.toQuantity(block), toBlock: 'latest', topics: [EVENT_LOG2, [EV.executed, EV.cancelled], key] }]);
@@ -643,6 +683,12 @@ async function afterDone(r, q = db) {
     if (open) await cancelStopOf(open, q);
   }
 }
+/** Whether a copy is closed: its close executed, or found nothing of the copy left to close. */
+async function copyClosed(openId, q = db) {
+  const { rows: [r] } = await q.query(
+    `SELECT 1 FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'close' AND (status = 'done' OR (status = 'failed' AND charged IS NOT NULL)) LIMIT 1`, [openId]);
+  return !!r;
+}
 async function cancelStopOf(open, q = db) {
   const { rows: stops } = await q.query(`SELECT * FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'stop' AND status = 'done' AND order_key IS NOT NULL`, [open.id]);
   for (const s of stops) {
@@ -669,9 +715,11 @@ async function cleanup() {
     `SELECT g.* FROM gmx_auto_grants g WHERE g.status = 'ended' AND g.shredded_at IS NULL AND g.sweep_error IS NULL
        AND NOT EXISTS (SELECT 1 FROM gmx_auto_intents i WHERE i.grant_id = g.id
                          AND (i.status = 'sending' OR (i.status = 'sent' AND (i.mined_block IS NOT NULL OR i.sent_at > now() - ($1 || ' milliseconds')::interval))))
-     ORDER BY g.ended_at LIMIT 10`, [String(NEVER_MINED_MS)]);
+     ORDER BY g.retire_tried_at NULLS FIRST, g.ended_at LIMIT 10`, [String(NEVER_MINED_MS)]);
   for (const g of rows) {
     try {
+      // The least recently tried first: one that keeps failing (a node that won't answer for it) never holds others up.
+      await db.query('UPDATE gmx_auto_grants SET retire_tried_at = now() WHERE id = $1', [g.id]);
       if (!g.subaccount) { await shred(g); continue; }
       if (g.sweep_tx && !g.swept_at) {
         const rc = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [g.sweep_tx]);
@@ -693,11 +741,19 @@ async function cleanup() {
           }
           continue;
         }
-        await db.query('UPDATE gmx_auto_grants SET swept_at = now() WHERE id = $1', [g.id]);
-        g.swept_at = new Date();
+        // Mined. What's left is read at its block (nothing else of the key's is in flight): a sweep pays less than its
+        // fee cap, so a residue over a sweep's cost is swept too, in the next pass.
+        const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [g.subaccount, rc.blockNumber]));
+        await db.query('UPDATE gmx_auto_grants SET swept_at = now(), sweep_tx = NULL, sweep_raw = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
+        if (balance > DUST_WEI) continue;
+        await shred(g);
+        continue;
       }
-      if (!g.swept_at && !g.sweep_tx && g.terms_issued_at) {
+      if (!g.sweep_tx && g.terms_issued_at) {
         const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [g.subaccount, 'latest']));
+        // Nothing worth sending back: shredded without asking the chain for a transfer's gas, which a key with nothing
+        // to pay it can't be estimated for.
+        if (balance <= DUST_WEI) { await shred(g); continue; }
         // Arbitrum's gas for a transfer is more than 21,000 (it carries the L1 data cost): GMX's chain is asked.
         const gas = await gasFor(g.subaccount, { to: g.wallet, data: '0x', value: 1n });
         const cost = BigInt(gas.gas_limit) * BigInt(gas.max_fee_per_gas);

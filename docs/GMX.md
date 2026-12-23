@@ -271,7 +271,8 @@ loses none):
   or in a blocked region (where the grant was last seen): the follow's collateral in USDC at the trader's leverage,
   capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount (never copied when
   the trader's leverage couldn't be read, rather than at the user's cap). Not sent once the trader has closed that
-  position, once the price has moved more than the follow's `max_drift_pct` against the user since the trader's entry,
+  position (as recorded, and as read from GMX's Reader just before it's sent, as a one-tap copy is: unread, it waits,
+  within those 2 minutes), once the price has moved more than the follow's `max_drift_pct` against the user since the trader's entry,
   or without the USDC in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
   the key before it's signed (with 30% headroom, at most `GMX_AUTO_MAX_GAS_LIMIT`), so what GMX would refuse is never
   signed.
@@ -285,8 +286,11 @@ loses none):
   one block, so neither has a decrease the other misses (a node that hasn't reached that block is waited for);
   while the indexer is more than 40 blocks behind the chain, it waits), but not the account's other automatic copies'
   closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
-  than the position; then the copy's stop-loss is **cancelled** if GMX still holds it. A close keeps trying for 30
-  minutes, then says to close it on the GMX page.
+  than the position. A reduction that isn't a copy's own order counts against copies at most once in all: each close
+  records how much of each decrease (by its order key) it counted as its copy's, and no other copy counts that again
+  (so two copies cut by hand once never each take the whole cut and leave copied exposure open). Then the copy's
+  stop-loss is **cancelled** if GMX still holds it, and a stop-loss still being placed when its copy closed is cancelled
+  as soon as it's recorded. A close keeps trying for 30 minutes, then says to close it on the GMX page.
 
 **Sending and reading back.** The trade service's pass (one at a time, and an account's orders under its own lock,
 which stopping takes too) asks the signing service to sign each at the key's next pending nonce and broadcasts it; it
@@ -303,8 +307,11 @@ waiting on the chain never keep newer ones from being read. A row left mid-signi
 the sweep, at the key's next nonce, lands after it or takes its place), its key's leftover ETH (less the gas, from
 Arbitrum's own estimate, which carries the L1 data cost) is sent back to the account's wallet (the signing service
 signs a sweep only to it). The signed sweep is kept before it's sent, sent again as signed until it's mined, and signed
-afresh (to the same wallet) only once its nonce is taken or it's unmined for 15 minutes; once it's mined the key is
-shredded. A sweep refused onchain keeps the key (it still holds the ETH), is logged for the owner, and isn't tried again
+afresh (to the same wallet) only once its nonce is taken or it's unmined for 15 minutes. Once it's mined, what's left is
+read at its block (a sweep pays less than its fee cap): more than dust, and it's swept again if that's worth a sweep;
+then the key is shredded. A key holding only dust is shredded straight away, with no gas estimate (a key that can't pay
+for a transfer can't be estimated for one), and each pass tries the grants it tried least recently first, so one that
+keeps failing never holds the others up. A sweep refused onchain keeps the key (it still holds the ETH), is logged for the owner, and isn't tried again
 by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows; its automatic
 copies stay as trades, and the data export lists the grants and their orders.
 

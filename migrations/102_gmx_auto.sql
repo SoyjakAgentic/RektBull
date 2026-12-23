@@ -30,10 +30,11 @@ CREATE TABLE gmx_auto_grants (
   sweep_nonce      BIGINT,
   sweep_sent_at    TIMESTAMPTZ,
   sweep_error      TEXT,                                                   -- refused onchain: the key is kept for the owner
+  retire_tried_at  TIMESTAMPTZ,                                            -- last pass that tried to retire the key (the least recent first)
   shredded_at      TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX gmx_auto_grants_one_live ON gmx_auto_grants (account_id) WHERE status IN ('pending', 'active');
-CREATE INDEX gmx_auto_grants_ended ON gmx_auto_grants (ended_at) WHERE status = 'ended' AND shredded_at IS NULL;
+CREATE INDEX gmx_auto_grants_ended ON gmx_auto_grants (retire_tried_at NULLS FIRST, ended_at) WHERE status = 'ended' AND shredded_at IS NULL;
 
 -- One automatic order: an open, a close, a copy's stop-loss, or the cancel of that stop-loss once the copy closed.
 -- Signed by the signing service, sent by the trade service; GMX's keepers execute it (all of it) or cancel it, read back from GMX's events.
@@ -61,6 +62,7 @@ CREATE TABLE gmx_auto_intents (
   read_at          TIMESTAMPTZ,                                            -- when the trade service last read it back
   filled_usd       NUMERIC,                                                -- what GMX executed (all of it, or none)
   exec_block       BIGINT,                                                 -- the Arbitrum block GMX executed (or placed) it in
+  charged          JSONB,                                                  -- a copy's close: the reductions it counted as the copy's ([{key, usd}]), so no other copy counts them too
   error            TEXT,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   tried_at         TIMESTAMPTZ,
