@@ -486,10 +486,16 @@ a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GE
 - **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
   `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
   signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
-  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. A prepared
-  bet is sent at most once: it's cleared as it's sent, so a send that fails after Polymarket took it (its answer
-  couldn't be recorded) needs a new preparation, never a second click, and the result names its own market. After
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. After
   sending, the card keeps Polymarket's answer: a position shows only for what filled.
+- **Sending, on every order the page sends** (the order form, an Up or Down bet, a one-tap copy; `sendOrder` in
+  `public/predictions.js`): a prepared order is sent at most once. It's cleared as it's sent, so a send that fails
+  after Polymarket may have it (the connection drops, say) needs a new preparation, never a second click. Polymarket's
+  answer is shown first, then reported to RektBull (`POST /v1/polymarket/orders/:id/result`, safe to repeat: an order
+  already recorded is returned as recorded), tried three times; a fill whose report never gets through is still shown
+  as a fill, with a note that RektBull couldn't record it yet, never as an error. Each message names its order, and an
+  order's progress ("Sending to Polymarket…") stops showing once the user prepares another or opens another market;
+  its result always shows, named (#217 review).
 
 ## Top traders, ranked by RektBull
 

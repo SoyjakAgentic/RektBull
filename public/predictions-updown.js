@@ -172,12 +172,17 @@
     // on leaves the plan they hold now alone. Its result names its own market (#217 review).
     const label = ud.planLabel;
     clearPlan(null);
+    // Its progress messages name it, and stop once another bet is prepared (or the window changes): they never show
+    // under a bet they don't belong to. Its result is always shown, named.
+    const mine = ud.plan;
+    const progress = (m, k) => { if (ud.plan === mine) msg(`${label}: ${m}`, k); };
     try {
-      const answer = await pm().sendOrder(p, 'ud-msg');
+      const answer = await pm().sendOrder(p, progress);
+      const unrecorded = answer.unrecorded ? ' RektBull couldn\'t record it yet, so it may be missing from RektBull\'s order list.' : '';
       // A fill-and-kill order keeps only what filled at once, so Polymarket's own answer is kept: a position shows only
       // for what filled (#217 review).
-      if (answer.status === 'matched') msg(`${label}: sent, filled. Your position is under "Your positions" once Polymarket records it.`, 'ok');
-      else msg(`${label}: sent; Polymarket answered "${answer.status || 'no status'}". Only what fills becomes a position; a fill-and-kill order's unfilled part is cancelled.`, 'ok');
+      if (answer.status === 'matched') msg(`${label}: sent, filled.${unrecorded} Your position is under "Your positions" once Polymarket records it.`, 'ok');
+      else msg(`${label}: sent; Polymarket answered "${answer.status || 'no status'}".${unrecorded} Only what fills becomes a position; a fill-and-kill order's unfilled part is cancelled.`, 'ok');
       pm().loadPositions?.();
     } catch (err) {
       msg(`${label}: ${err.message} To try again, prepare it again; if it got as far as Polymarket, check "Your positions" first.`, 'bad');
