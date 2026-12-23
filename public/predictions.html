@@ -20,6 +20,27 @@
   <main class="tool">
     <p class="notice" role="note"><strong>Not financial advice.</strong> A prediction market can lose everything you put in, and RektBull never picks an outcome. Figures are read from Polymarket's own APIs, each named where it's shown.</p>
 
+    <section class="card" id="updown-card">
+      <div class="chart-head">
+        <h2>Up or Down</h2>
+        <div class="row">
+          <label class="small">Coin <select id="ud-coin" aria-label="Coin"></select></label>
+          <label class="small">Window <select id="ud-interval" aria-label="Window length"></select></label>
+        </div>
+      </div>
+      <p class="muted">Will the coin end the window at or above where it began? Polymarket's short crypto markets, from 5 minutes to a day, back to back. A winning share pays $1; a losing one pays nothing.</p>
+      <div id="ud-window" class="stack"><p class="muted">Reading Polymarket's windows…</p></div>
+      <div id="ud-bet" class="row" hidden>
+        <label>Amount, USD <input id="ud-usd" type="number" min="1" step="1" value="10" inputmode="decimal"></label>
+        <button id="ud-up" class="primary">Buy Up</button>
+        <button id="ud-down" class="primary">Buy Down</button>
+      </div>
+      <div id="ud-plan" class="stack" hidden></div>
+      <button id="ud-go" class="primary" hidden>Sign with your wallet and send</button>
+      <p id="ud-msg" class="msg"></p>
+      <p class="small muted">Orders here are ordinary Polymarket market orders (fill what can fill now, cancel the rest), prepared by RektBull for your own Polymarket wallet to sign and sent from this browser, like every order on this page. Set up your Polymarket wallet below first.</p>
+    </section>
+
     <section class="card" id="events-card">
       <div class="chart-head">
         <h2>Markets</h2>
@@ -185,5 +206,6 @@
   <script src="/predictions-ai.js"></script>
   <script src="/predictions-auto.js"></script>
   <script src="/predictions-copy.js"></script>
+  <script src="/predictions-updown.js"></script>
 </body>
 </html>

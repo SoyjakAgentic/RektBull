@@ -21,7 +21,8 @@ const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BUILDER = '0x' + 'bb'.repeat(32);
 const AI_BUILDER = '0x' + 'ac'.repeat(32);
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+// One visitor here does in a minute what a person does in an afternoon: the API's per-visitor limit is raised to match.
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', API_RATE_LIMIT_PER_MINUTE: '600' });
 const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'polymarket', name), 'utf8'));
 
 (async () => {
@@ -40,10 +41,25 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
   const events = fx('events.json');
   const m = events[0].markets[0];
   const pm = require('../../src/providers/polymarket');
-  const routes = [['/deployed', () => ({ deployed: true })], ['/markets', () => [m]], ['/book', () => fx('book.json')], ['/v2/positions', () => fx('positions.json')], ['/events', () => events]];
-  const answer = async url => { for (const [k, fn] of routes) if (url.includes(k)) return { data: fn() }; throw Object.assign(new Error('Request failed with status code 404'), { response: { status: 404, data: {} } }); };
-  pm.http.get = url => answer(url);
-  pm.http.post = url => answer(url);
+  // Up or Down windows (polymarket/updown.js), asked for by slug: the recorded window, moved to now, on the same tokens as
+  // the recorded book. Coinbase's reference prices are stand-ins too.
+  const updownFor = slug => {
+    const hit = /^([a-z]+)-updown-15m-(\d+)$/.exec(slug || '');
+    const start = hit && Number(hit[2]);
+    if (!start || start > Date.now() / 1000 + 900) return null;
+    const e = fx('updown-event.json')[0];
+    Object.assign(e, { slug, ticker: slug });
+    Object.assign(e.markets[0], { slug, clobTokenIds: m.clobTokenIds, conditionId: m.conditionId, eventStartTime: new Date(start * 1000).toISOString(), endDate: new Date((start + 900) * 1000).toISOString() });
+    return e;
+  };
+  const exchanges = require('../../src/providers/exchanges');
+  exchanges.coinbase = async () => ({ mid: 45151, source: 'Coinbase Exchange\'s BTC-USD ticker' });
+  exchanges.coinbaseMinute = async (_b, at) => ({ open: 45000, at: new Date(at * 1000).toISOString(), source: 'Coinbase Exchange\'s BTC-USD 1-minute candles (the open of the minute)' });
+  const bySlug = (params, list) => { const u = updownFor(params?.slug); return u ? (list === 'markets' ? [u.markets[0]] : [u]) : /updown/.test(params?.slug || '') ? [] : null; };
+  const routes = [['/deployed', () => ({ deployed: true })], ['/markets', p => bySlug(p, 'markets') || [m]], ['/book', () => fx('book.json')], ['/v2/positions', () => fx('positions.json')], ['/events', p => bySlug(p, 'events') || events]];
+  const answer = async (url, opts) => { for (const [k, fn] of routes) if (url.includes(k)) return { data: fn(opts?.params) }; throw Object.assign(new Error('Request failed with status code 404'), { response: { status: 404, data: {} } }); };
+  pm.http.get = (url, opts) => answer(url, opts);
+  pm.http.post = (url, _body, opts) => answer(url, opts);
   require('../../src/providers/rpc').evmRpc = async (_c, _m, [{ data }]) => {
     const sel = data.slice(0, 10);
     if (sel === '0x70a08231') return ethers.toBeHex(250_000000n, 32); // pUSD balance
@@ -65,7 +81,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     const req = r.request();
     const u = new URL(req.url());
     if (u.pathname === '/auth/derive-api-key') { seen.auth = req.headers(); return r.fulfill({ json: creds }); }
-    if (u.pathname === '/order' && req.method() === 'POST') { seen.order = { headers: req.headers(), body: req.postData() }; return r.fulfill({ json: { success: true, orderID: '0x' + 'ab'.repeat(32), status: 'matched', errorMsg: '' } }); }
+    if (u.pathname === '/order' && req.method() === 'POST') { seen.order = { headers: req.headers(), body: req.postData() }; seen.orders = (seen.orders || 0) + 1; return r.fulfill({ json: { success: true, orderID: '0x' + 'ab'.repeat(32), status: 'matched', errorMsg: '' } }); }
     return r.fulfill({ status: 404, json: { error: 'not in this test' } });
   });
 
@@ -132,6 +148,75 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
 
     const { rows } = await db.query('SELECT prepared::text AS p FROM polymarket_orders');
     assert.ok(!rows[0].p.includes(creds.secret) && !rows[0].p.includes(creds.apiKey), 'the server never stored the credentials');
+
+    // Up or Down: the open window and the next, their prices and Polymarket's fee and rules, Coinbase only for reference;
+    // a bet is a market order the user's own wallet signs, with the main builder code, sent from the browser.
+    await page.selectOption('#ud-coin', 'btc');
+    await page.locator('#ud-window', { hasText: 'Next window' }).waitFor();
+    const shown = await page.textContent('#ud-window');
+    for (const want of [/This window: /, /ends in \d+:\d\d/, /BTC on Coinbase now: \$45,151\.00 · when the window opened: \$45,000\.00 \(\+0\.336%\)/, /can differ from Coinbase's/, /Polymarket's fee on this market: /, /never picks Up or Down/]) assert.match(shown, want);
+    await page.fill('#ud-usd', '1');
+    await page.click('#ud-up');
+    await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor().catch(async err => { throw new Error(`no plan: ${await page.textContent('#ud-msg')} (${err.message})`); });
+    assert.match(await page.textContent('#ud-plan'), /"Up" shares at up to .* each share pays \$1/);
+    await page.click('#ud-go');
+    await page.locator('#ud-msg', { hasText: 'sent, filled.' }).waitFor();
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: sent, filled\./, 'the result names its own market');
+    const { rows: [bet] } = await db.query(`SELECT market_slug, outcome, side, order_type, builder, source, status FROM polymarket_orders WHERE market_slug LIKE 'btc-updown-15m-%'`);
+    assert.deepEqual([bet.outcome, bet.side, bet.order_type, bet.builder, bet.source, bet.status], ['Up', 'BUY', 'FAK', BUILDER, 'user', 'submitted']);
+    assert.equal(JSON.parse(seen.order.body).order.builder, BUILDER);
+    console.log('✔ Up or Down: the open window shown with its fee and rules, and a bet signed by the wallet');
+
+    // A preparation answered after the coin changed is dropped: the card never offers to send an order for a coin it no
+    // longer shows (#217 review).
+    let release;
+    const held = new Promise(r => { release = r; });
+    const hold = async r => { if (r.request().method() === 'POST') await held; await r.continue(); };
+    await page.route('**/v1/polymarket/orders', hold);
+    const prepared = page.waitForResponse(r => r.url().endsWith('/v1/polymarket/orders') && r.request().method() === 'POST');
+    await page.click('#ud-up');
+    await page.selectOption('#ud-coin', 'eth');
+    await page.locator('#ud-window', { hasText: 'ETH on Coinbase now' }).waitFor();
+    release();
+    await prepared;
+    await page.waitForTimeout(200);
+    assert.ok(await page.isHidden('#ud-go') && await page.isHidden('#ud-plan'), 'a Bitcoin preparation answered late is not offered under Ethereum');
+    await page.unroute('**/v1/polymarket/orders', hold);
+
+    // A slow read of the coin left behind never replaces the one now chosen.
+    let releaseRead;
+    const heldRead = new Promise(r => { releaseRead = r; });
+    const holdRead = async r => { await heldRead; await r.continue(); };
+    await page.route('**/v1/polymarket/updown?coin=sol*', holdRead);
+    const solRead = page.waitForResponse(r => r.url().includes('/v1/polymarket/updown?coin=sol'));
+    await page.selectOption('#ud-coin', 'sol');
+    assert.ok(await page.isHidden('#ud-bet'), 'no bet while the chosen coin is still being read');
+    await page.selectOption('#ud-coin', 'btc');
+    await page.locator('#ud-window', { hasText: 'BTC on Coinbase now' }).waitFor();
+    releaseRead();
+    await solRead;
+    await page.waitForTimeout(200);
+    const after = await page.textContent('#ud-window');
+    assert.match(after, /BTC on Coinbase now/);
+    assert.doesNotMatch(after, /SOL on Coinbase now/, 'the late Solana read is dropped');
+    assert.ok(await page.isVisible('#ud-bet'));
+    await page.unroute('**/v1/polymarket/updown?coin=sol*', holdRead);
+    console.log('✔ Up or Down: late reads and preparations for a coin no longer chosen are dropped');
+
+    // Polymarket takes the order, but its answer can't be recorded: the order isn't offered again, so a second click
+    // can't send it twice (#217 review); preparing it again is the only way to retry.
+    const failResult = r => r.fulfill({ status: 503, json: { error: 'unavailable' } });
+    await page.route('**/v1/polymarket/orders/*/result', failResult);
+    await page.click('#ud-up');
+    await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor();
+    const posts = seen.orders;
+    await page.click('#ud-go');
+    await page.locator('#ud-msg', { hasText: 'To try again, prepare it again' }).waitFor();
+    assert.equal(seen.orders, posts + 1, 'sent to Polymarket once');
+    assert.ok(await page.isHidden('#ud-go') && await page.isHidden('#ud-plan'), 'the sent order is not offered again');
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: .*check "Your positions" first/);
+    await page.unroute('**/v1/polymarket/orders/*/result', failResult);
+    console.log('✔ Up or Down: an order is sent at most once, even when its answer can\'t be recorded');
 
     // An AI proposal: shown with its reasoning and sources; reviewing it fills in a limit order the user then signs.
     const { rows: [acct] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);
