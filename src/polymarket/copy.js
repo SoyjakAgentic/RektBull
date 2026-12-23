@@ -460,7 +460,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
           await lease.fence();
           await alive(); // the key and follow still held (#216 review): a hold lost, and so maybe a stop gone through, signs nothing
           sent = true;
-          return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          await alive(); // and again once the hash is kept, just before signing: a hold lost during that write signs nothing
         }, async () => {
           // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
           await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
@@ -491,7 +492,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     // posting (the lease), it was never sent.
     // Signed but stopped before posting because the hold was lost: never sent.
     if (err instanceof db.HoldLost && !posting) {
-      // Lost before it was signed: a sale is tried again (finish sets a retry only while nothing was signed).
+      // Lost before its hash was kept (`sent`): a sale is tried again. Once it's kept, it isn't (finish sets a retry only
+      // on a row with no hash and nothing signed), though nothing was signed or sold.
       return finish(row.id, 'failed', { retry: exit && !sent, error: exit
         ? `The trader sold, but ${err.message} just before selling: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}`
         : `Not sent: ${err.message} just before it was sent. Nothing was sent.` });

@@ -77,14 +77,21 @@ async function agentSigner() {
   return signer;
 }
 
-/** Signs one request for the user's account with RektBull's key (logged first), checks it against the relay's rules, sends it. */
-async function call(action, params, wallet, purpose, symbols = null) {
+/**
+ * Signs one request for the user's account with RektBull's key (logged first), checks it against the relay's rules, sends it.
+ * `beforeSign` runs once the signature is logged, just before signing; `beforeSend` once it's signed and checked, just
+ * before it's sent: an opening passes its hold's alive() to both, so a hold lost while the key is read or the signature
+ * logged signs nothing, and one lost after signing sends nothing (#216 review).
+ */
+async function call(action, params, wallet, purpose, symbols = null, { beforeSign, beforeSend } = {}) {
   const signer = await agentSigner();
   const { msg } = A.agentRequest(params, { user: wallet, signer: env.asterAgentAddress, network: aster.network() });
   const t = A.agentTypedData(msg, aster.network());
   await logSignature(env.asterAgentAddress, ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), `aster:${purpose}:${action}`);
+  if (beforeSign) await beforeSign();
   const signed = `${msg}&signature=${await signer.signTypedData(t.domain, t.types, t.message)}`;
   const c = relay.check(action, signed, { wallet, markets: symbols || new Set(), auto: true }); // the page's rules: nothing that moves money, RektBull's fees only
+  if (beforeSend) await beforeSend();
   return aster.send({ method: c.method, path: c.path, signed, kind: c.kind });
 }
 
@@ -690,12 +697,12 @@ async function execute(row) {
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
       // The last read of the grant and the follow, held until the order and its exits are placed (withGrantHeld).
       const h = await withGrantHeld(g, m, intent, async alive => {
-        // Placed only while the grant (and follow) are still held (#216 review): a hold lost, and so maybe a revoke gone
-        // through, places nothing. Its stop-loss and take-profit, once it's placed, still are: they only protect it.
-        await alive();
+        // Signed and placed only while the grant (and follow) are still held (#216 review): checked just before signing and
+        // again just before sending, so a hold lost, and so maybe a revoke gone through, signs or places nothing. Its
+        // stop-loss and take-profit, once it's placed, still are: they only protect it.
         // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
-        inFlight = true;
-        const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols);
+        const sent = await call('order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, g.wallet, purpose, symbols,
+          { beforeSign: alive, beforeSend: async () => { await alive(); inFlight = true; } });
         const o = await settled(sent, intent, g.wallet, purpose);
         // Unresolved: inFlight stays set, so it's recorded as unknown (#216 review).
         if (!o) return { unknown: `Aster accepted the order but didn't say what filled (${sent?.status || 'no status'}), so no stop-loss or take-profit was placed.`, sent };
