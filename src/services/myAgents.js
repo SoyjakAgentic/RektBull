@@ -248,6 +248,7 @@ async function update(accountId, agentId, body = {}) {
         let r;
         try { r = await gw.checkAddable(t.chain, t.token); } catch (err) { throw new AgentsRefused(`Its curve couldn't be read just now (${err.message}). Try again in a minute.`, 503); }
         if (r.refused) throw new AgentsRefused(r.refused);
+        await gw.remember(t.chain, t.token, r.coin); // seen on its curve now: a graduation before the first pass is still told
         settings.tokens[i] = { ...t, ...(!t.label && r.coin.symbol ? { label: r.coin.symbol } : {}), added_at: new Date().toISOString() };
       }
     }

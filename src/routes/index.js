@@ -754,8 +754,7 @@ const graduationList = async accountId => {
 router.get('/v1/graduation-watch', requireAuth, agentCall(req => graduationList(req.account.id)));
 router.post('/v1/graduation-watch', requireAuth, agentCall(async req => {
   const { chain, token } = req.body || {};
-  const now = await graduationList(req.account.id);
-  await myAgents.update(req.account.id, 'graduation_watch', { tokens: [...now.tokens, { chain, token }], enabled: true });
+  await require('../services/graduationWatch').addCoin(req.account.id, chain, token); // one add at a time per account
   return graduationList(req.account.id);
 }));
 

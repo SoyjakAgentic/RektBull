@@ -355,7 +355,7 @@ the worker job `graduation_watch`), on unless switched off.
   - pump.fun: its bonding-curve account on Solana (100 to a call), against pump.fun's Global account;
   - Virtuals and four.meme: `launchpads.identify()`, which keeps a curve's state two minutes, so an alert on Base or
     BNB Chain can be up to about two minutes behind.
-- **What's kept:** each coin's last read is in `graduation_coins` (migration 105; public facts, deleted 30 days
+- **What's kept:** each coin's last read is in `graduation_coins` (migration 106; public facts, deleted 30 days
   after the last read). A coin that isn't on a curve, or has graduated or closed, isn't read again.
 - **The alerts**, each once per account:
   - at 90% of what the curve sells sold ("close to graduating");

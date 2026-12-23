@@ -36,6 +36,10 @@ const PADS = {
   pumpfun: { name: 'pump.fun', dex: 'PumpSwap' },
 };
 const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBull saw it, to anyone watching it then
+// "Not a curve coin" is read again after a day: a launchpad lookup that failed reads the same (launchpads.identify keeps
+// a token's launchpad a day, and a contract call that fails there counts as "none").
+const NOT_CURVE_RECHECK_HOURS = 24;
+const ADD_LOCK_ID = 727081; // one account's list added to one request at a time (pg_advisory_xact_lock(id, account))
 const SWING = 'Prices often swing hard around graduating.';
 
 const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
@@ -170,8 +174,10 @@ async function tick() {
     `SELECT * FROM graduation_coins WHERE (chain, token) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
     [coinKeys.map(c => c.chain), coinKeys.map(c => c.token)]);
   const memory = new Map(known.map(r => [keyOf(r.chain, r.token), r]));
-  // Final states aren't read again: not a curve coin, closed, or graduated.
-  const toRead = coinKeys.filter(c => !['not_curve', 'closed', 'graduated'].includes(memory.get(keyOf(c.chain, c.token))?.state));
+  // Final states aren't read again: closed or graduated. "Not a curve coin" is, once a day.
+  const settled = m => m && (['closed', 'graduated'].includes(m.state)
+    || (m.state === 'not_curve' && Date.now() - new Date(m.checked_at).getTime() < NOT_CURVE_RECHECK_HOURS * 3600000));
+  const toRead = coinKeys.filter(c => !settled(memory.get(keyOf(c.chain, c.token))));
   const read = new Map();
   const notRead = [];
   const sol = toRead.filter(c => c.chain === 'solana').map(c => c.token);
@@ -216,6 +222,13 @@ async function tick() {
     'SELECT account_id::text, dedupe_key FROM monitor_alerts WHERE account_id = ANY($1::bigint[]) AND dedupe_key = ANY($2::text[])',
     [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
   const seen = new Set(have.map(h => `${h.account_id}|${h.dedupe_key}`));
+  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again while
+  // it's due. enqueue() adds only the deliveries missing, so an account with no channel costs nothing.
+  const { rows: unsent } = await db.query(
+    `SELECT a.id FROM monitor_alerts a WHERE a.account_id = ANY($1::bigint[]) AND a.dedupe_key = ANY($2::text[])
+       AND a.created_at > now() - interval '1 day' AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`,
+    [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
+  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
   const raise = require('./myAgents').raise;
   let raised = 0;
   for (const x of alerts) {
@@ -223,6 +236,34 @@ async function tick() {
     try { raised += await raise(x.account_id, [x.a]); } catch (err) { logger.warn('graduation watch: an alert couldn\'t be raised', { error: err.message }); }
   }
   return { coins: coinKeys.length, read: read.size, alerts: raised, not_read: notRead };
+}
+
+/**
+ * What a list's add read, kept as the coin's observation, so a graduation before the worker's first read is still seen
+ * as one (its curve state was read here). A worker's own later read replaces it; graduated_at is never cleared.
+ */
+async function remember(chain, token, c) {
+  await db.query(
+    `INSERT INTO graduation_coins (chain, token, launchpad, symbol, state, progress_pct, agent_token, source, checked_at)
+     VALUES ($1, $2, $3, $4, 'curve', $5, $6, $7, now())
+     ON CONFLICT (chain, token) DO UPDATE SET launchpad = EXCLUDED.launchpad, symbol = COALESCE(EXCLUDED.symbol, graduation_coins.symbol),
+       state = 'curve', progress_pct = EXCLUDED.progress_pct, source = EXCLUDED.source, checked_at = now()
+     WHERE graduation_coins.state <> 'graduated'`,
+    [chain, token, c.launchpad, c.symbol || null, c.progress_pct ?? null, c.agent_token || null, c.source || null]);
+}
+
+/**
+ * Adds a coin to an account's list (the Live card, the token page): the list read and written back under a lock per
+ * account, so two adds at once can't each write the list without the other's coin.
+ */
+async function addCoin(accountId, chain, token) {
+  const myAgents = require('./myAgents');
+  return db.tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock($1, $2)', [ADD_LOCK_ID, Number(accountId)]);
+    const a = (await myAgents.list(accountId)).agents.find(x => x.id === 'graduation_watch');
+    if (!a) throw new myAgents.AgentsRefused('Graduation Watch is paused by RektBull for now.', 503);
+    return myAgents.update(accountId, 'graduation_watch', { tokens: [...a.tokens, { chain, token }], enabled: true });
+  });
 }
 
 /** For a list's add: refused unless the coin is on one of the three curves now. Returns what was read. */
@@ -233,4 +274,4 @@ async function checkAddable(chain, token) {
   return { coin: c };
 }
 
-module.exports = { tick, watchers, alertFor, curveNow, checkAddable, evmCurve, pumpCurves, ABOUT_PCT, CHAINS, PADS, GRADUATED_ALERT_HOURS };
+module.exports = { tick, watchers, alertFor, curveNow, checkAddable, remember, addCoin, evmCurve, pumpCurves, ABOUT_PCT, CHAINS, PADS, GRADUATED_ALERT_HOURS, NOT_CURVE_RECHECK_HOURS };

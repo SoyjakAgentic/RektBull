@@ -127,4 +127,47 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.deepEqual(cs.map(x => x.dedupe_key), [`meme:base:${VIRT}:graduated`]);
   assert.equal(cs[0].detail.link, `/token?chain=base&token=${AGENT}`, 'a Virtuals graduate links the token it now trades as');
   assert.match(cs[0].detail.reasons[0].text, new RegExp(`now trades on Uniswap as ${AGENT}`));
+
+  // CodeRabbit's review of #230. Two adds at once: both coins end up on the list (the list is read and written under a
+  // lock per account).
+  const V2 = T(0xa502), V3 = T(0xa503), V4 = T(0xa504), NC = T(0xa505);
+  for (const t of [V2, V3, V4]) curves[t] = { launchpad: 'virtuals', state: 'curve', progress: 10 };
+  const d = await acct(`0x${'12'.repeat(20)}`);
+  await Promise.all([gw.addCoin(d, 'base', V2), gw.addCoin(d, 'base', V3)]);
+  assert.deepEqual((await gw.addCoin(d, 'base', V4)).tokens.map(x => x.token).sort(), [V2, V3, V4].sort(), 'no add lost another');
+
+  // A coin that graduates before the worker's first read: the add's own read is kept, so the graduation is seen and told.
+  const { rows: [kept] } = await db.query(`SELECT state FROM graduation_coins WHERE chain = 'base' AND token = $1`, [V4]);
+  assert.equal(kept.state, 'curve', 'the add\'s read is kept');
+  curves[V4] = { launchpad: 'virtuals', state: 'graduated' };
+  await gw.tick();
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${V4}:graduated`), 'graduated before the first pass: told');
+
+  // A lookup that failed reads as "not a curve coin": read again after a day, not given up for good.
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, NC]);
+  await gw.tick();
+  assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [NC])).rows[0].state, 'not_curve');
+  curves[NC] = { launchpad: 'virtuals', state: 'curve', progress: 95 };
+  const ncReads = reads.get(NC);
+  await gw.tick();
+  assert.equal(reads.get(NC), ncReads, 'not read again within the day');
+  await db.query(`UPDATE graduation_coins SET checked_at = now() - interval '25 hours' WHERE token = $1`, [NC]);
+  await gw.tick();
+  assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [NC])).rows[0].state, 'curve', 'read again after a day');
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${NC}:about`));
+
+  // An alert stored but not queued (the queue failed after the insert): queued on a later pass.
+  const e = await acct(`0x${'34'.repeat(20)}`);
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '42', now())`, [e]);
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'bsc', $2, 7, 1)`, [e, FOUR]);
+  const dispatch = require('../src/alerts/dispatch');
+  const realEnqueue = dispatch.enqueue;
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  const deliveries = async () => (await db.query(`SELECT count(*)::int AS n FROM alert_deliveries d JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [e])).rows[0].n;
+  assert.equal((await alerts()).filter(x => x.account === Number(e)).length, 1, 'the alert was stored');
+  assert.equal(await deliveries(), 0, 'but not queued');
+  await gw.tick();
+  assert.equal(await deliveries(), 1, 'queued on the next pass');
 });
