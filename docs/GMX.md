@@ -312,8 +312,8 @@ read at its block (a sweep pays less than its fee cap): more than dust, and it's
 then the key is shredded. A key holding only dust is shredded straight away, with no gas estimate (a key that can't pay
 for a transfer can't be estimated for one), and each pass tries the grants it tried least recently first, so one that
 keeps failing never holds the others up. A sweep refused onchain keeps the key (it still holds the ETH), is logged for the owner, and isn't tried again
-by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows; its automatic
-copies stay as trades, and the data export lists the grants and their orders.
+by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows and, from its ended grants, where the user was last
+seen; its automatic copies stay as trades, and the data export lists the grants and their orders.
 
 Still to build: copying Hyperliquid traders onto GMX, the page, the CLAUDE.md exception and the browser test (8c).
 

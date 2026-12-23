@@ -103,6 +103,8 @@ async function deleteMine(account, { confirm } = {}) {
     // GMX traders followed: deleted. The automatic copies made (trades, kept like other trades) lose only their link to the follow.
     await c.query('UPDATE gmx_auto_intents SET follow_id = NULL WHERE account_id = $1 AND follow_id IS NOT NULL', [account.id]);
     await run('gmx_copy_follows', 'DELETE FROM gmx_copy_follows WHERE account_id = $1');
+    // Ended automatic GMX approvals stay (their keys are retired from them), without where the user was last seen.
+    await run('gmx_auto_grant_locations', `UPDATE gmx_auto_grants SET country = NULL, seen_at = NULL WHERE account_id = $1 AND status = 'ended' AND (country IS NOT NULL OR seen_at IS NOT NULL)`);
     await run('ai_agents', 'DELETE FROM agent_settings WHERE account_id = $1');
     const { rows: links } = await c.query('DELETE FROM extension_tokens WHERE account_id = $1 RETURNING jti', [account.id]);
     removed.extension_links = links.length;

@@ -148,18 +148,21 @@ async function load(account, id) {
 }
 
 async function update(account, id, body = {}) {
-  const f = await load(account, id);
-  if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
-  const s = checkSettings(body, presentFollow(f));
-  // Only the settings this request names are written: another change made meanwhile (turning automatic copying off
-  // above all) is never put back from what was read here.
-  const given = SETTINGS.filter(k => body[k] !== undefined && body[k] !== '');
-  if (!given.length) return { follow: presentFollow(f) };
-  const { rows: [r] } = await db.query(
-    `UPDATE gmx_copy_follows SET ${given.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 AND status = 'active' RETURNING *`,
-    [id, ...given.map(k => s[k])]);
-  if (!r) no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
-  return { follow: presentFollow(r) };
+  await load(account, id);
+  // Read, checked and written under the row's lock: settings that limit each other (the stop-loss under 100 / leverage)
+  // are checked against the row as it is, never against a copy another change has replaced meanwhile.
+  return db.tx(async c => {
+    const { rows: [f] } = await c.query('SELECT * FROM gmx_copy_follows WHERE id = $1 AND account_id = $2 FOR UPDATE', [id, account.id]);
+    if (!f || f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+    const s = checkSettings(body, presentFollow(f));
+    // Only the settings this request names are written.
+    const given = SETTINGS.filter(k => body[k] !== undefined && body[k] !== '');
+    if (!given.length) return { follow: presentFollow(f) };
+    const { rows: [r] } = await c.query(
+      `UPDATE gmx_copy_follows SET ${given.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING *`,
+      [id, ...given.map(k => s[k])]);
+    return { follow: presentFollow(r) };
+  });
 }
 
 /** Stops following. Never blocked; positions the user opened stay theirs. */

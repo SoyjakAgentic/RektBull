@@ -554,25 +554,29 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
   assert.ok((await intent(newer)).read_at, 'read back in the next pass');
   await db.query(`UPDATE gmx_auto_intents SET status = 'failed', finished_at = now() WHERE status = 'sent' AND nonce = 999999 AND account_id = $1`, [acct.id]);
 
-  /* A settings change never puts back what another change turned off meanwhile. */
-  await db.query(`UPDATE gmx_copy_follows SET automatic = true WHERE id = $1`, [f.id]);
-  const realQuery = db.query;
-  db.query = async (sql, p) => {
-    if (/^\s*UPDATE gmx_copy_follows SET/.test(sql)) { db.query = realQuery; await realQuery(`UPDATE gmx_copy_follows SET automatic = false WHERE id = $1`, [f.id]); }
-    return realQuery(sql, p);
-  };
+  /* Settings that limit each other are checked against the row as it is: two changes at once never store a stop-loss
+     past 100 / leverage between them (#219 review). */
+  await db.query(`UPDATE gmx_copy_follows SET max_leverage = 5, stop_loss_pct = 10 WHERE id = $1`, [f.id]);
+  const both = await Promise.allSettled([copy.update(acct, f.id, { max_leverage: 8 }), copy.update(acct, f.id, { stop_loss_pct: 15 })]);
+  assert.equal(both.filter(r => r.status === 'rejected').length, 1, 'the second is checked against the first one\'s result, and refused');
+  const { rows: [fNow] } = await db.query('SELECT * FROM gmx_copy_follows WHERE id = $1', [f.id]);
+  assert.ok(Number(fNow.stop_loss_pct) < 100 / Number(fNow.max_leverage), `${fNow.stop_loss_pct}% at ${fNow.max_leverage}×`);
+  // Only what a change names is written: one that turned automatic copying off stays off.
+  await db.query(`UPDATE gmx_copy_follows SET automatic = false WHERE id = $1`, [f.id]);
   const upd = await copy.update(acct, f.id, { label: 'renamed' });
-  db.query = realQuery;
   assert.equal(upd.follow.label, 'renamed');
-  assert.equal(upd.follow.automatic, false, 'turned off meanwhile: stays off');
+  assert.equal(upd.follow.automatic, false);
 
   /* Deleting the account's data: the follows go, the automatic copies stay as trades; the export has them. */
   const privacy = require('../src/privacy/myData');
+  await db.query(`UPDATE gmx_auto_grants SET country = 'FR', seen_at = now() WHERE account_id = $1`, [acct.id]);
   const exported = await privacy.exportAll(acct);
   assert.ok(Array.isArray(exported.gmx_auto_grants) && exported.gmx_auto_grants.length >= 2, JSON.stringify(exported.gmx_auto_grants));
   assert.ok(Array.isArray(exported.gmx_auto_orders) && exported.gmx_auto_orders.length > 5);
   const { removed } = await privacy.deleteMine(acct, { confirm: 'DELETE' });
   assert.equal(removed.gmx_copy_follows, 1);
+  const { rows: located } = await db.query(`SELECT id FROM gmx_auto_grants WHERE account_id = $1 AND (country IS NOT NULL OR seen_at IS NOT NULL)`, [acct.id]);
+  assert.equal(located.length, 0, 'the ended approvals stay, without where the user was last seen');
   assert.equal((await db.query('SELECT count(*)::int AS n FROM gmx_auto_intents WHERE account_id = $1 AND follow_id IS NOT NULL', [acct.id])).rows[0].n, 0);
   assert.ok((await db.query('SELECT count(*)::int AS n FROM gmx_auto_intents WHERE account_id = $1', [acct.id])).rows[0].n > 5);
 });
