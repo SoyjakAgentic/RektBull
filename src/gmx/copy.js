@@ -76,7 +76,7 @@ function status() {
 
 const presentFollow = f => f && ({
   id: f.id, leader: f.leader, label: f.label, alerts: f.alerts, collateral_usdc: num(f.collateral_usdc), max_leverage: num(f.max_leverage),
-  stop_loss_pct: num(f.stop_loss_pct), max_drift_pct: num(f.max_drift_pct), status: f.status, stop_reason: f.stop_reason, created_at: f.created_at, stopped_at: f.stopped_at,
+  stop_loss_pct: num(f.stop_loss_pct), max_drift_pct: num(f.max_drift_pct), automatic: f.automatic === true, status: f.status, stop_reason: f.stop_reason, created_at: f.created_at, stopped_at: f.stopped_at,
 });
 const presentSignal = s => ({
   id: Number(s.id), leader: s.leader, kind: s.kind, market: s.market, symbol: s.symbol, name: s.name, side: s.is_long ? 'long' : 'short',
@@ -105,8 +105,13 @@ function checkSettings(body, prev = null) {
   if (typeof alerts !== 'boolean') no('alerts must be true or false.');
   const label = pick('label', null);
   if (label !== null && (typeof label !== 'string' || label.length > 40)) no('label must be text of at most 40 characters.');
-  return { collateral_usdc: Math.round(collateral * 100) / 100, max_leverage: Math.round(lev * 10) / 10, stop_loss_pct: sl, max_drift_pct: drift, alerts, label: label ? label.trim() || null : null };
+  // Copied automatically under the account's automatic GMX approval (gmx/auto.js), while it's on; otherwise one tap each.
+  const automatic = pick('automatic', false);
+  if (typeof automatic !== 'boolean') no('automatic must be true or false.');
+  return { collateral_usdc: Math.round(collateral * 100) / 100, max_leverage: Math.round(lev * 10) / 10, stop_loss_pct: sl, max_drift_pct: drift, alerts, label: label ? label.trim() || null : null, automatic };
 }
+
+const SETTINGS = ['label', 'alerts', 'collateral_usdc', 'max_leverage', 'stop_loss_pct', 'max_drift_pct', 'automatic'];
 
 /** Starts following a GMX trader. */
 async function follow(account, body = {}) {
@@ -128,9 +133,9 @@ async function follow(account, body = {}) {
   const f = await db.tx(async c => {
     await c.query('INSERT INTO gmx_copy_leaders (leader) VALUES ($1) ON CONFLICT (leader) DO NOTHING', [leader]);
     const { rows: [r] } = await c.query(
-      `INSERT INTO gmx_copy_follows (id, account_id, leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [crypto.randomUUID(), account.id, leader, s.label, s.alerts, s.collateral_usdc, s.max_leverage, s.stop_loss_pct, s.max_drift_pct]);
+      `INSERT INTO gmx_copy_follows (id, account_id, leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct, automatic)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [crypto.randomUUID(), account.id, leader, s.label, s.alerts, s.collateral_usdc, s.max_leverage, s.stop_loss_pct, s.max_drift_pct, s.automatic]);
     return r;
   });
   return { follow: presentFollow(f), note: 'Only what the trader opens or closes from now on is offered, never what they already hold.' };
@@ -143,13 +148,21 @@ async function load(account, id) {
 }
 
 async function update(account, id, body = {}) {
-  const f = await load(account, id);
-  if (f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
-  const s = checkSettings(body, presentFollow(f));
-  const { rows: [r] } = await db.query(
-    `UPDATE gmx_copy_follows SET label = $2, alerts = $3, collateral_usdc = $4, max_leverage = $5, stop_loss_pct = $6, max_drift_pct = $7 WHERE id = $1 RETURNING *`,
-    [id, s.label, s.alerts, s.collateral_usdc, s.max_leverage, s.stop_loss_pct, s.max_drift_pct]);
-  return { follow: presentFollow(r) };
+  await load(account, id);
+  // Read, checked and written under the row's lock: settings that limit each other (the stop-loss under 100 / leverage)
+  // are checked against the row as it is, never against a copy another change has replaced meanwhile.
+  return db.tx(async c => {
+    const { rows: [f] } = await c.query('SELECT * FROM gmx_copy_follows WHERE id = $1 AND account_id = $2 FOR UPDATE', [id, account.id]);
+    if (!f || f.status !== 'active') no('This follow has stopped: follow the trader again to start over.', 409, 'stopped');
+    const s = checkSettings(body, presentFollow(f));
+    // Only the settings this request names are written.
+    const given = SETTINGS.filter(k => body[k] !== undefined && body[k] !== '');
+    if (!given.length) return { follow: presentFollow(f) };
+    const { rows: [r] } = await c.query(
+      `UPDATE gmx_copy_follows SET ${given.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING *`,
+      [id, ...given.map(k => s[k])]);
+    return { follow: presentFollow(r) };
+  });
 }
 
 /** Stops following. Never blocked; positions the user opened stay theirs. */
@@ -286,6 +299,8 @@ async function compare(read, { via = 'poll' } = {}) {
   const { rows: pending } = await db.query(
     `SELECT * FROM gmx_copy_signals WHERE leader = ANY($1) AND alerted_at IS NULL AND seen_at > now() - interval '1 hour' ORDER BY id`, [leaders]);
   if (pending.length) await alert(pending).catch(err => logger.warn('GMX copy alerts failed; tried again next pass', { error: err.message }));
+  // The automatic copies of these traders' recent signals (each queued once, so a pass that stopped partway loses none).
+  await require('./auto').queueRecent(leaders).catch(err => logger.warn('GMX automatic copies not queued; tried again next pass', { error: err.message }));
   return fresh;
 }
 

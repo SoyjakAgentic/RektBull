@@ -20,10 +20,12 @@ const APP = 'https://app.gmx.io/#/trade';
 
 const copy = require('../gmx/copy');
 const rankings = require('../gmx/rankings');
+const auto = require('../gmx/auto');
 
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message });
+    if (err instanceof orders.OrderRefused || err instanceof regions.RegionBlocked || err instanceof copy.CopyRefused || err instanceof auto.AutoRefused) return res.status(err.status).json({ error: err.code, message: err.message });
+    if (err.refused) return res.status(err.status).json({ error: err.code, message: err.message }); // the signing service's refusal
     if (err.code === 'service_paused') return res.status(503).json({ error: 'service_paused', message: err.message });
     if (err.isGmx || err.isProviderLimit) return res.status(503).json({ error: 'gmx_unavailable', message: err.isProviderLimit ? `GMX couldn't be reached: ${err.message}.` : err.message });
     if (err instanceof RpcError) return res.status(503).json({ error: 'arbitrum_unavailable', message: `Arbitrum couldn't be read just now (${String(err.message).slice(0, 120)}). Nothing was prepared.` });
@@ -149,5 +151,21 @@ router.post('/v1/gmx/copy/signals/:id/order', requireEvmWallet, refusal(async (r
   }
   res.json(await copy.prepare(req.account, req.params.id, req.body || {}));
 }));
+
+/*
+ * Automatic GMX trading (gmx/auto.js): a key made for this approval alone, added on GMX as a subaccount of the user's
+ * account by their own wallet, trading under the terms their wallet signed. Starting is refused in a blocked region or
+ * while paused; stopping never is.
+ */
+router.get('/v1/gmx/auto', requireAuth, refusal(async (req, res) => res.json(await auto.overview(req.account, { place: regions.placeOf(req) }))));
+router.post('/v1/gmx/auto/prepare', requireEvmWallet, refusal(async (req, res) => {
+  regions.refuseIfBlocked(req, 'gmx');
+  regions.refuseIfBlocked(req, 'gmx_auto');
+  res.json(await auto.prepare(req.account, req.body || {}, { place: regions.placeOf(req) }));
+}));
+router.post('/v1/gmx/auto/terms', requireEvmWallet, refusal(async (req, res) => res.json(await auto.signTerms(req.account, req.body || {}))));
+router.post('/v1/gmx/auto/activate', requireEvmWallet, refusal(async (req, res) => res.json(await auto.activate(req.account, req.body || {}))));
+// Stopping is never blocked.
+router.post('/v1/gmx/auto/stop', requireAuth, refusal(async (req, res) => res.json(await auto.stop(req.account))));
 
 module.exports = router;
