@@ -285,7 +285,9 @@ Google Secret Manager, and rotating one is a step in the Google Cloud console.
 
 - **Switch off:** RektBull treats the service as unavailable, exactly as if its
   free plan were used up, so its fallback takes over where there is one.
-- **Limit a day:** replaces `PROVIDER_DAILY_LIMITS` for that service.
+- **Limit a day:** replaces `PROVIDER_DAILY_LIMITS` for that service. Exits are never refused by it, and other calls
+  stop `PROVIDER_EXIT_RESERVE_PCT` (10%) short of it (docs/FREE_TIER.md, "Room for exits"). Switching a service off
+  stops exits too.
 - **Claude:** a daily AI budget in dollars, and a switch. Over the budget or
   switched off, AI runs are refused before any charge.
 - **Test now:** one cheap call (counted like any other) where a service has
