@@ -91,6 +91,7 @@ const VENUES = {
   aster: { name: 'Aster perps', what: 'Aster perps trading', venue: 'aster', still: OUT },
   aster_auto: { name: 'Aster automatic and copy trading', what: 'Automatic Aster trading (RektBull trading for you)', venue: 'aster', still: AUTO_OUT },
   gmx: { name: 'GMX perps', what: 'GMX perps trading', venue: 'gmx', still: OUT },
+  gmx_auto: { name: 'GMX automatic and copy trading', what: 'Automatic GMX trading (RektBull trading for you)', venue: 'gmx', still: AUTO_OUT },
   polymarket: { name: 'Polymarket', what: 'Polymarket trading', venue: 'polymarket', still: OUT },
   polymarket_auto: { name: 'Polymarket automatic entries', what: 'Automatic Polymarket entries (RektBull trading for you)', venue: 'polymarket', still: AUTO_OUT },
   telegram: { name: 'Telegram (connecting it, and trading from it)', what: 'RektBull on Telegram', still: 'Everything on the website stays open.' },
