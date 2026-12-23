@@ -69,25 +69,32 @@ async function exportAll(account) {
 async function deleteMine(account, { confirm } = {}) {
   if (account.scope) throw new DataRefused('Sign in on rektbull.com to delete your data.', 403);
   if (confirm !== 'DELETE') throw new DataRefused('Type DELETE to confirm.');
-  const { rows: active } = await db.query(`SELECT count(*)::int AS n FROM trade_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`, [account.id]);
-  if (active[0].n) throw new DataRefused('Stop automatic trading first (on the Trade page, "Stop all automatic trading"), so no permission is left running.', 409);
-  // Automatic trading on perps and predictions: a grant or Session Key still on would keep trading for the account.
-  for (const [sql, where] of [
-    [`SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Hyperliquid (on the Perps page)'],
-    [`SELECT count(*)::int AS n FROM aster_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Aster (on the Aster page)'],
-    [`SELECT count(*)::int AS n FROM polymarket_sessions WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on Polymarket (on the Predictions page)'],
-    [`SELECT count(*)::int AS n FROM gmx_auto_grants WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on GMX (on the GMX page)'],
-  ]) {
-    const { rows: [on] } = await db.query(sql, [account.id]);
-    if (on.n) throw new DataRefused(`Stop automatic trading ${where} first, so no permission is left running.`, 409);
-  }
-  const { rows: yieldActive } = await db.query(`SELECT count(*)::int AS n FROM yield_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`, [account.id]);
-  if (yieldActive[0].n) throw new DataRefused('Stop automatic yield rebalancing first, so no permission is left running.', 409);
-  const { rows: solOrders } = await db.query(`SELECT count(*)::int AS n FROM solana_orders WHERE account_id = $1 AND state IN ('open', 'triggered')`, [account.id]);
-  if (solOrders[0].n) throw new DataRefused('Cancel your Solana orders first (on the Trade page), so none is left for RektBull to fill.', 409);
-  const { rows: evmOrders } = await db.query(`SELECT count(*)::int AS n FROM meme_orders WHERE account_id = $1 AND state IN ('open', 'triggered')`, [account.id]);
-  if (evmOrders[0].n) throw new DataRefused('Cancel your orders on BNB Chain and Base first (on the Trade page), so none is left for RektBull to fill.', 409);
   return db.tx(async c => {
+    // Checked inside the deletion's own transaction, with the account row locked (OPEN_ITEMS 10). A grant, permission,
+    // Session Key, order or follow is saved with a foreign key to it, which waits on this lock: one being saved now is
+    // either seen by the checks below (it committed first) or saved after the deletion, as something done since.
+    await c.query('SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE', [account.id]);
+    const count = async sql => (await c.query(sql, [account.id])).rows[0].n;
+    if (await count(`SELECT count(*)::int AS n FROM trade_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`)) {
+      throw new DataRefused('Stop automatic trading first (on the Trade page, "Stop all automatic trading"), so no permission is left running.', 409);
+    }
+    // Automatic trading on perps and predictions: a grant or Session Key still on would keep trading for the account.
+    for (const [sql, where] of [
+      [`SELECT count(*)::int AS n FROM hl_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Hyperliquid (on the Perps page)'],
+      [`SELECT count(*)::int AS n FROM aster_auto_grants WHERE account_id = $1 AND status = 'active' AND valid_until > now()`, 'on Aster (on the Aster page)'],
+      [`SELECT count(*)::int AS n FROM polymarket_sessions WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on Polymarket (on the Predictions page)'],
+      [`SELECT count(*)::int AS n FROM gmx_auto_grants WHERE account_id = $1 AND status IN ('pending', 'active')`, 'on GMX (on the GMX page)'],
+    ]) {
+      if (await count(sql)) throw new DataRefused(`Stop automatic trading ${where} first, so no permission is left running.`, 409);
+    }
+    if (await count(`SELECT count(*)::int AS n FROM yield_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`)) {
+      throw new DataRefused('Stop automatic yield rebalancing first, so no permission is left running.', 409);
+    }
+    // An order goes from prepared to open without touching the account row, so its rows are locked and read as they
+    // are: one opened meanwhile is seen here; one opened after waits, and finds its row deleted.
+    const live = async table => (await c.query(`SELECT state FROM ${table} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
+    if (await live('solana_orders')) throw new DataRefused('Cancel your Solana orders first (on the Trade page), so none is left for RektBull to fill.', 409);
+    if (await live('meme_orders')) throw new DataRefused('Cancel your orders on BNB Chain and Base first (on the Trade page), so none is left for RektBull to fill.', 409);
     const removed = {};
     const run = async (name, sql) => { removed[name] = (await c.query(sql, [account.id])).rowCount; };
     await run('alert_channels', 'DELETE FROM alert_channels WHERE account_id = $1'); // with their deliveries
