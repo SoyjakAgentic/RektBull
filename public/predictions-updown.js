@@ -9,7 +9,10 @@
   const $ = id => document.getElementById(id);
   if (!$('updown-card')) return;
   const pm = () => RB.state.pm;
-  const ud = { data: null, which: 'current', prepared: null, timer: null, tick: null, open: new Set() };
+  // seq numbers each read and applied is the newest one shown, so a slow read never replaces a newer one; plan numbers each
+  // preparation, so one answered after the choice changed is dropped (#217 review); paused is when polling resumes after
+  // the API's per-visitor limit refused a read.
+  const ud = { data: null, which: 'current', prepared: null, planSlug: null, plan: 0, seq: 0, applied: 0, paused: 0, timer: null, tick: null, open: new Set() };
   const cents = p => (p === null || p === undefined ? '—' : `${Math.round(p * 1000) / 10}¢`);
   const usd = (v, d = 2) => (v === null || v === undefined ? '—' : `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`);
   const price = v => usd(v, v >= 100 ? 2 : v >= 1 ? 4 : 6);
@@ -20,7 +23,9 @@
     const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); const r = String(s % 60).padStart(2, '0');
     return h ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`;
   }
-  const chosen = () => (ud.data ? ud.data[ud.which] : null);
+  /** The data read for the coin and interval the selectors show now, or null while that read is pending. */
+  const shown = () => (ud.data && ud.data.coin === $('ud-coin').value && ud.data.interval === $('ud-interval').value ? ud.data : null);
+  const chosen = () => (shown() ? ud.data[ud.which] : null);
 
   /** Polymarket's own taker fee at price p, as a share of what's paid: rate × (p × (1 − p))^exponent ÷ p. */
   const feePct = (f, p) => (f && p > 0 ? Math.round(f.rate * (p * (1 - p)) ** (f.exponent || 1) / p * 1000) / 10 : 0);
@@ -75,6 +80,14 @@
     $('ud-bet').hidden = !w?.accepting_orders;
   }
 
+  /** A new coin or interval: nothing is shown or prepared for it until its own read arrives. */
+  function choose() {
+    ud.which = 'current'; ud.data = null; clearPlan();
+    $('ud-bet').hidden = true;
+    $('ud-window').replaceChildren(el('p', { class: 'muted' }, 'Reading Polymarket\'s windows…'));
+    load();
+  }
+
   /** Counts down without reading again; a window that ends or opens is read afresh, once. */
   function countdown() {
     let reread = false;
@@ -83,7 +96,7 @@
       if (new Date(iso).getTime() <= Date.now()) { reread = true; n.removeAttribute('data-ud-left'); }
       n.textContent = n.getAttribute('data-ud-status') === 'upcoming' ? `opens in ${left(iso)}` : `ends in ${left(iso)}`;
     }
-    if (reread) load();
+    if (reread && Date.now() >= ud.paused) load();
   }
 
   /** Reads the chosen coin and interval (the first time, the link's or Bitcoin's 15 minutes), filling the choices once. */
@@ -91,20 +104,29 @@
     const q = new URLSearchParams(location.search);
     const coin = first ? q.get('coin') || 'btc' : $('ud-coin').value;
     const interval = first ? q.get('interval') || '15m' : $('ud-interval').value;
+    const seq = ++ud.seq;
+    // A read is applied only if no newer one was, and only while the selectors still show what it asked for.
+    const stale = () => seq < ud.applied || (!first && ($('ud-coin').value !== coin || $('ud-interval').value !== interval));
     try {
       const d = await api('GET', `/v1/polymarket/updown?coin=${encodeURIComponent(coin)}&interval=${encodeURIComponent(interval)}`);
+      if (stale()) return false;
+      ud.applied = seq;
       if (first) {
         $('ud-coin').replaceChildren(...d.choices.coins.map(x => el('option', { value: x.id }, `${x.name} (${x.ticker})`)));
         $('ud-interval').replaceChildren(...d.choices.intervals.map(x => el('option', { value: x.id }, x.label)));
         $('ud-coin').value = d.coin; $('ud-interval').value = d.interval;
       }
-      const was = chosen()?.slug;
       ud.data = d;
       if (!d[ud.which]?.accepting_orders) ud.which = d.current?.accepting_orders ? 'current' : 'next';
-      if (ud.prepared && chosen()?.slug !== was) clearPlan('The window changed: prepare the order again.');
+      if (ud.prepared && chosen()?.slug !== ud.planSlug) clearPlan('The window changed: prepare the order again.');
       render();
       return true;
     } catch (err) {
+      if (stale()) return false;
+      ud.applied = seq;
+      // Over the API's per-visitor limit: stop reading for a minute, so this card never takes what the rest of the page
+      // (a sale, a stop) needs from that limit.
+      if (err.status === 429) ud.paused = Date.now() + 60000;
       if (first && (q.get('coin') || q.get('interval'))) { history.replaceState(null, '', location.pathname); return load(true); } // a link's coin or interval that isn't offered
       $('ud-window').replaceChildren(el('p', { class: 'bad' }, `Polymarket's windows couldn't be read: ${err.message}`));
       $('ud-bet').hidden = true;
@@ -112,54 +134,63 @@
     }
   }
 
+  /** Drops the plan, and any preparation still being answered. why null leaves the message as it is. */
   function clearPlan(why = '') {
-    ud.prepared = null; $('ud-plan').hidden = true; $('ud-go').hidden = true;
-    msg(why);
+    ud.plan += 1; ud.prepared = null; ud.planSlug = null; $('ud-plan').hidden = true; $('ud-go').hidden = true;
+    if (why !== null) msg(why);
   }
 
   async function prepare(side) {
+    clearPlan(); // a second click, Up after Down, replaces the first
+    const plan = ud.plan;
     try {
       if (!RB.signedIn()) throw new Error('Sign in with your wallet first (the button at the top right).');
       const w = chosen();
       if (!w?.accepting_orders) throw new Error('That window isn\'t accepting orders.');
+      const name = ud.data.name;
       const o = w.outcomes.find(x => x.name === side);
-      const p = ud.prepared = await api('POST', '/v1/polymarket/orders', { asset_id: o.asset_id, market_slug: w.slug, side: 'BUY', order_type: 'FAK', amount_usd: $('ud-usd').value });
+      const p = await api('POST', '/v1/polymarket/orders', { asset_id: o.asset_id, market_slug: w.slug, side: 'BUY', order_type: 'FAK', amount_usd: $('ud-usd').value });
+      // The coin, interval, window, amount or side changed while this was prepared: it's not what the card shows now.
+      if (plan !== ud.plan || chosen()?.slug !== w.slug) return;
+      ud.prepared = p; ud.planSlug = w.slug;
       const s = p.summary;
       $('ud-plan').hidden = false;
       $('ud-plan').replaceChildren(
-        el('p', {}, `Buy ${s.shares} "${side}" shares at up to ${cents(Number(s.price))}: about ${usd(s.notional_usd)}. If ${d().name} ends this window ${side === 'Up' ? 'at or above' : 'below'} where it began (by Chainlink's average), each share pays $1.`),
+        el('p', {}, `Buy ${s.shares} "${side}" shares at up to ${cents(Number(s.price))}: about ${usd(s.notional_usd)}. If ${name} ends this window ${side === 'Up' ? 'at or above' : 'below'} where it began (by Chainlink's average), each share pays $1.`),
         el('p', { class: 'small' }, `Fees: ${p.fee.how}`),
         el('p', { class: 'small muted' }, `${p.not_advice} Signed by your wallet; sent from this browser to Polymarket (${p.send.note}).`));
       $('ud-go').hidden = false;
       msg('');
-    } catch (err) { msg(err.message, 'bad'); }
+    } catch (err) { if (plan === ud.plan) msg(err.message, 'bad'); }
   }
-  const d = () => ud.data;
 
   async function go() {
     const p = ud.prepared;
     if (!p) return;
     try {
       $('ud-go').disabled = true;
-      await pm().sendOrder(p, 'ud-msg');
-      clearPlan();
-      msg('Sent. Your position is under "Your positions" once Polymarket records it.', 'ok');
+      const answer = await pm().sendOrder(p, 'ud-msg');
+      clearPlan(null);
+      // A fill-and-kill order keeps only what filled at once, so Polymarket's own answer is kept: a position shows only
+      // for what filled (#217 review).
+      if (answer.status === 'matched') msg('Sent: filled. Your position is under "Your positions" once Polymarket records it.', 'ok');
+      else msg(`Sent: Polymarket answered "${answer.status || 'no status'}". Only what fills becomes a position; a fill-and-kill order's unfilled part is cancelled.`, 'ok');
       pm().loadPositions?.();
     } catch (err) { msg(err.message, 'bad'); } finally { $('ud-go').disabled = false; }
   }
 
   async function init() {
     await load(true);
-    for (const id of ['ud-coin', 'ud-interval']) $(id).addEventListener('change', () => { ud.which = 'current'; clearPlan(); load(); });
+    for (const id of ['ud-coin', 'ud-interval']) $(id).addEventListener('change', choose);
     $('ud-usd').addEventListener('input', () => clearPlan());
     $('ud-up').addEventListener('click', () => prepare('Up'));
     $('ud-down').addEventListener('click', () => prepare('Down'));
     $('ud-go').addEventListener('click', go);
-    // Prices are read again every 5 seconds while the card is on screen (the API's per-visitor limit is shared with the
-    // rest of the page); the clock ticks every second.
+    // Prices are read again every 5 seconds while the card is on screen, and not for a minute after the API's per-visitor
+    // limit (shared with the rest of the page) refused a read; the clock ticks every second.
     let onScreen = true;
     if ('IntersectionObserver' in window) new IntersectionObserver(es => { onScreen = es.some(e => e.isIntersecting); }).observe($('updown-card'));
-    ud.timer = setInterval(() => { if (!document.hidden && onScreen) load(!$('ud-coin').options.length); }, 5000);
+    ud.timer = setInterval(() => { if (!document.hidden && onScreen && Date.now() >= ud.paused) load(!$('ud-coin').options.length); }, 5000);
     ud.tick = setInterval(countdown, 1000);
   }
   init();

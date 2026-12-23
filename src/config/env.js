@@ -83,7 +83,8 @@ const env = {
   referralAttachDays: Math.min(30, Math.max(0, int(process.env.REFERRAL_ATTACH_DAYS, 7))),
   referralCashHoldHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_CASH_HOLD_HOURS, 24))),
   referralNewWalletHours: Math.min(720, Math.max(0, int(process.env.REFERRAL_NEW_WALLET_HOURS, 48))),
-  apiRateLimitPerMinute: Math.max(10, Math.floor(Number(process.env.API_RATE_LIMIT_PER_MINUTE || 120)) || 120),
+  // At least 60: the Predictions page's Up or Down card alone reads 12 a minute (#217 review).
+  apiRateLimitPerMinute: Math.max(60, Math.floor(Number(process.env.API_RATE_LIMIT_PER_MINUTE || 120)) || 120),
   referralWithdrawMinUsd: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD || 5)),
   referralWithdrawMinUsdEthereum: Math.max(1, Number(process.env.REFERRAL_WITHDRAW_MIN_USD_ETHEREUM || 25)),
   referralUserDailyUsd: Math.max(1, Number(process.env.REFERRAL_USER_DAILY_USD || 500)),

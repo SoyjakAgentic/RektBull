@@ -160,11 +160,47 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor().catch(async err => { throw new Error(`no plan: ${await page.textContent('#ud-msg')} (${err.message})`); });
     assert.match(await page.textContent('#ud-plan'), /"Up" shares at up to .* each share pays \$1/);
     await page.click('#ud-go');
-    await page.locator('#ud-msg', { hasText: 'Sent.' }).waitFor();
+    await page.locator('#ud-msg', { hasText: 'Sent: filled.' }).waitFor();
     const { rows: [bet] } = await db.query(`SELECT market_slug, outcome, side, order_type, builder, source, status FROM polymarket_orders WHERE market_slug LIKE 'btc-updown-15m-%'`);
     assert.deepEqual([bet.outcome, bet.side, bet.order_type, bet.builder, bet.source, bet.status], ['Up', 'BUY', 'FAK', BUILDER, 'user', 'submitted']);
     assert.equal(JSON.parse(seen.order.body).order.builder, BUILDER);
     console.log('✔ Up or Down: the open window shown with its fee and rules, and a bet signed by the wallet');
+
+    // A preparation answered after the coin changed is dropped: the card never offers to send an order for a coin it no
+    // longer shows (#217 review).
+    let release;
+    const held = new Promise(r => { release = r; });
+    const hold = async r => { if (r.request().method() === 'POST') await held; await r.continue(); };
+    await page.route('**/v1/polymarket/orders', hold);
+    const prepared = page.waitForResponse(r => r.url().endsWith('/v1/polymarket/orders') && r.request().method() === 'POST');
+    await page.click('#ud-up');
+    await page.selectOption('#ud-coin', 'eth');
+    await page.locator('#ud-window', { hasText: 'ETH on Coinbase now' }).waitFor();
+    release();
+    await prepared;
+    await page.waitForTimeout(200);
+    assert.ok(await page.isHidden('#ud-go') && await page.isHidden('#ud-plan'), 'a Bitcoin preparation answered late is not offered under Ethereum');
+    await page.unroute('**/v1/polymarket/orders', hold);
+
+    // A slow read of the coin left behind never replaces the one now chosen.
+    let releaseRead;
+    const heldRead = new Promise(r => { releaseRead = r; });
+    const holdRead = async r => { await heldRead; await r.continue(); };
+    await page.route('**/v1/polymarket/updown?coin=sol*', holdRead);
+    const solRead = page.waitForResponse(r => r.url().includes('/v1/polymarket/updown?coin=sol'));
+    await page.selectOption('#ud-coin', 'sol');
+    assert.ok(await page.isHidden('#ud-bet'), 'no bet while the chosen coin is still being read');
+    await page.selectOption('#ud-coin', 'btc');
+    await page.locator('#ud-window', { hasText: 'BTC on Coinbase now' }).waitFor();
+    releaseRead();
+    await solRead;
+    await page.waitForTimeout(200);
+    const after = await page.textContent('#ud-window');
+    assert.match(after, /BTC on Coinbase now/);
+    assert.doesNotMatch(after, /SOL on Coinbase now/, 'the late Solana read is dropped');
+    assert.ok(await page.isVisible('#ud-bet'));
+    await page.unroute('**/v1/polymarket/updown?coin=sol*', holdRead);
+    console.log('✔ Up or Down: late reads and preparations for a coin no longer chosen are dropped');
 
     // An AI proposal: shown with its reasoning and sources; reviewing it fills in a limit order the user then signs.
     const { rows: [acct] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);

@@ -426,7 +426,10 @@ a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GE
   one at the start, otherwise "Down". Polymarket's own rules text and resolution source (a Chainlink data stream) are
   shown with each window, and they decide.
 - **Prices** are the live order book's best bid and ask for Up and for Down (2-second cache); the next window shows
-  Gamma's last prices. The card reads again every 5 seconds while it's on screen.
+  Gamma's last prices. The card reads again every 5 seconds while it's on screen, and not for a minute after the API's
+  per-visitor limit (`API_RATE_LIMIT_PER_MINUTE`, 120 by default and at least 60, shared with the rest of the page)
+  refused a read. A read or a prepared order for a coin or interval no longer chosen is dropped, and nothing can be bet
+  until the chosen one's own read arrives (#217 review).
 - **Coinbase, for reference only:** the coin's price on Coinbase Exchange now, and the open of Coinbase's 1-minute
   candle when the window began, each named. The card says that Chainlink's average decides, and it can differ from
   Coinbase's, so a window can be decided the other way from what Coinbase shows. Gamma gives no "price to beat".
@@ -437,7 +440,8 @@ a card for them (`public/predictions-updown.js`, `src/polymarket/updown.js`, `GE
 - **A bet** is an ordinary market order (fill what can fill, cancel the rest; `FAK`) for Up or Down: prepared by
   `desk.prepare` for the user's own Polymarket wallet, with the main builder code and the usual price-impact check,
   signed by their wallet and sent from their browser, like any order on the page. The same region blocks and
-  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing.
+  Predictions pause apply. RektBull never picks Up or Down, and the card says a losing share pays nothing. After
+  sending, the card keeps Polymarket's answer: a position shows only for what filled.
 
 ## Top traders, ranked by RektBull
 
