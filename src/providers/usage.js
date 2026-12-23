@@ -7,12 +7,25 @@
  * The admin panel (docs/ADMIN.md) can switch a provider off, or set its own
  * daily limit in place of PROVIDER_DAILY_LIMITS (admin_settings provider:<name>).
  * Either way the caller sees the same refusal, so its fallback takes over.
+ *
+ * Room for exits (#217 review): a call made to protect money already in a position (a sale, a close, a stop-loss, a
+ * cancel: run inside protective()) is never refused by a daily limit, and every other call stops short of it, at
+ * PROVIDER_EXIT_RESERVE_PCT (10%) below, so reads can't use up what exits need. A provider switched off in the admin
+ * panel is off for every call: that switch is the owner's.
  */
+const { AsyncLocalStorage } = require('node:async_hooks');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 
 const WARN_AT = 0.8;
+const context = new AsyncLocalStorage();
+
+/** Runs fn with every provider call it makes, however deep, counted as protective. */
+const protective = fn => context.run({ protective: true }, fn);
+const isProtective = () => context.getStore()?.protective === true;
+/** The share of each daily limit kept for protective calls. */
+const reserve = () => Math.min(50, Math.max(0, Number(env.providerExitReservePct ?? 10))) / 100;
 
 class ProviderLimitError extends Error {
   constructor(provider, message = `${provider} has used today's free-plan allowance`) {
@@ -67,7 +80,14 @@ async function track(provider, fn) {
   if (adminFor(provider).off) throw new ProviderLimitError(provider, `${provider} is switched off in the admin panel`);
   const limit = limitFor(provider);
   const lvl = level(calls, limit);
-  if (lvl === 'blocked') throw new ProviderLimitError(provider);
+  if (isProtective()) {
+    if (lvl === 'blocked' && !warned.has(`${key}|over`)) {
+      warned.add(`${key}|over`);
+      logger.warn('provider over its daily limit for exits, which are never refused', { provider, calls, limit });
+    }
+  } else if (limit && calls >= Math.floor(limit * (1 - reserve()))) {
+    throw new ProviderLimitError(provider, lvl === 'blocked' ? undefined : `${provider} has used today's free-plan allowance, except what's kept for exits`);
+  }
   if (lvl === 'warn' && !warned.has(key)) {
     warned.add(key);
     logger.warn('provider near its free-plan limit', { provider, calls, limit });
@@ -109,4 +129,4 @@ async function report(days = 7) {
   return rows.map(r => ({ ...r, limit: limitFor(r.provider) || null }));
 }
 
-module.exports = { track, add, countToday, level, report, limitFor, adminFor, ProviderLimitError, _counts: counts };
+module.exports = { track, add, countToday, level, report, limitFor, adminFor, protective, isProtective, ProviderLimitError, _counts: counts };
