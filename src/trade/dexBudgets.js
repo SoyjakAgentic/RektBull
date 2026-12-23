@@ -782,13 +782,42 @@ async function noOp(t) {
       await db.query(`UPDATE dex_budget_trades SET noop_due = true WHERE id = $1 AND state = 'sent'`, [t.id]);
       return null;
     }
-    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3 WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
+    if (!(await db.query(`UPDATE dex_budget_trades SET noop_tx = $2, noop_raw = $3, noop_at = now() WHERE id = $1 AND state = 'sent' AND noop_tx IS NULL`, [t.id, n.hash, n.raw])).rowCount) return true;
     raw = n.raw;
-  }
+  } else if (!t.noop_at || Date.now() - new Date(t.noop_at).getTime() > privateSend.NOOP_REPRICE_MS) raw = (await reprice(t, p)) || raw;
   await p.broadcastTransaction(raw).catch(err => {
     if (!alreadyOut(err)) logger.warn('budgets: a no-op in a held trade\'s place wasn\'t sent; trying again', { tx: t.tx_hash, error: (err.shortMessage || err.message || String(err)).slice(0, 200) });
   });
   return true;
+}
+
+/**
+ * A no-op that hasn't been mined in NOOP_REPRICE_MS (the caller read neither it nor the trade landed): re-signed at the
+ * same nonce with a higher fee (OPEN_ITEMS 13), never above the chain's ceiling (privateSend.noOpCeiling), and recorded
+ * before it's sent, the one it replaces kept in noop_prev (either can still land, and either uses the nonce). Its raw,
+ * or null to send the current one again: it can't be raised under the ceiling (the owners are told: noOpStuck), or
+ * couldn't be signed this time. Either way tried again NOOP_REPRICE_MS on, not every pass.
+ */
+async function reprice(t, p) {
+  const later = () => db.query(`UPDATE dex_budget_trades SET noop_at = now() WHERE id = $1 AND noop_tx = $2`, [t.id, t.noop_tx]);
+  const ceiling = privateSend.noOpCeiling(t.chain);
+  let n;
+  try {
+    n = await privateSend.noOpFor(t.raw_tx, await executor(t.chain), p, `dex_budget:noop:${t.id}:${(t.noop_prev || []).length + 1}`, { over: t.noop_raw, ceiling });
+  } catch (err) {
+    await later();
+    if (err.atCeiling) {
+      await privateSend.noOpStuck({ chain: t.chain, label: `dex_budget ${t.id}`, signer: privateSend.signerOf(t.raw_tx), nonce: t.nonce, ceiling, error: err.message })
+        .catch(e => logger.warn('dex budgets: the owners weren\'t told of a stuck no-op', { tx: t.noop_tx, error: e.message }));
+    } else logger.warn('dex budgets: a no-op couldn\'t be re-signed at a higher fee; sending it again as it is', { tx: t.noop_tx, error: err.message });
+    return null;
+  }
+  const { rowCount } = await db.query(
+    `UPDATE dex_budget_trades SET noop_prev = array_append(noop_prev, noop_tx), noop_tx = $3, noop_raw = $4, noop_at = now()
+      WHERE id = $1 AND state = 'sent' AND noop_tx = $2`, [t.id, t.noop_tx, n.hash, n.raw]);
+  if (!rowCount) return null;
+  logger.warn('dex budgets: a no-op wasn\'t mined; re-signed at a higher fee', { tx: t.tx_hash, was: t.noop_tx, now: n.hash });
+  return n.raw;
 }
 
 async function confirmTrades() {
@@ -812,8 +841,13 @@ async function confirmTrades() {
     if (receipt === undefined) { down.add(t.chain); continue; }
     if (!receipt) {
       // The no-op sent at its nonce in its place has landed: it can't.
+      // Any of its no-ops: one re-signed at a higher fee replaces the last, but the last may still be the one mined.
       if (t.noop_tx) {
-        const nr = await provider(t.chain).getTransactionReceipt(t.noop_tx).catch(() => undefined);
+        let nr = null;
+        for (const h of [t.noop_tx, ...(t.noop_prev || [])]) {
+          nr = await provider(t.chain).getTransactionReceipt(h).catch(() => undefined);
+          if (nr !== null) break;
+        }
         if (nr === undefined) { down.add(t.chain); continue; }
         if (nr) {
           await failed('it didn\'t land: a no-op used its place, so the executor\'s later trades aren\'t held behind it');

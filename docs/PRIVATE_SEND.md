@@ -118,9 +118,12 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    executor's later fills on that chain, whose nonces come after it. They are
    all marked failed with the reason and filled again, with fresh nonces, in
    the same pass (only the same account's: another executor's fills have
-   nonces of their own). A later fill that still landed somehow can't harm anyone:
+   nonces of their own). A node or relay may still hold one of them and land
+   it once the fill again at its nonce fills the gap. That can't harm anyone:
    the router never fills more than the order signed, and its read-back
-   records what was filled.
+   records what was filled. For 30 minutes each such fill's receipt is read
+   again at every pass (`recheck_until`), and one that landed is recorded as
+   any fill is: its delivery, the user's alert and its Points rebate, once.
    If the chain's RPC can't be reached at all (no reply, a timeout, a server
    error), that isn't a refusal: it says nothing about the transaction, which
    the relay may have landed. It stays sent, and is sent the usual way again
@@ -149,7 +152,16 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    refuses (a first send or a retry) gets the same no-op rather than being
    failed at once: a relay may still hold it, and the executor's later
    trades may already be signed above its nonce. Once there's a no-op, it's
-   sent again at each pass until it or the trade lands, for up to 2 hours,
+   sent again at each pass until it or the trade lands. One not mined 10
+   minutes after it was signed is re-signed at the same nonce with a higher
+   fee (30% up, and at least the network's own), recorded before it's sent,
+   the one it replaces kept (`noop_prev`: either may be the one mined, so
+   each is read for a receipt). Never above the chain's ceiling
+   (`NOOP_MAX_FEE_GWEI_<CHAIN>`: 60 gwei on Ethereum, 10 on BNB Chain, 2 on
+   Base, 1 on Arbitrum and Robinhood Chain by default) and only when both fees
+   rise the 10% a node needs; at the ceiling, the owners are told (at most
+   once a day per chain and nonce) how many of the executor's trades wait
+   behind it, and the last one is sent as it is. This goes on for up to 2 hours,
    and after that until the account's mined count is past its nonce: a
    signed no-op can still land, so its nonce stays held. Even then, the
    trade's receipt is read once more before it's failed, in case the trade
@@ -413,6 +425,9 @@ None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defa
     transaction is;
   - when the usual way refuses the earlier fill, both fail and the later is
     filled again at once with a fresh nonce;
+  - a fill failed that way that lands after all, within 30 minutes, is
+    recorded once (its delivery, the router's filled amount, one alert); past
+    the 30 minutes, or reverted, it's read no more;
   - when both relays refuse, the fill is sent the usual way at once.
 - **`test/solanaOrders.test.js`, steps 3 and 7:**
   - a stop-loss goes to Jito as a bundle and to Helius Sender's staked route,

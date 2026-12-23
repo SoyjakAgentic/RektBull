@@ -54,6 +54,7 @@ class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused', extra = null) { super(message); this.status = status; this.code = code; this.extra = extra; }
 }
 const no = (m, status, code, extra) => { throw new AutoRefused(m, status, code, extra); };
+const walletChange = require('../auth/walletChange');
 const pctOf = rate => `${Number(rate) * 100}%`;
 
 /* ── RektBull's key ── */
@@ -194,6 +195,8 @@ async function grant(account, body, { before, place = null } = {}) {
   if (before) await before();
   await aster.send({ method: c.method, path: c.path, signed: body.signed, kind: 'user' });
   const g = await db.tx(async t => {
+    // The wallet that signed must still be the account's: an unlink meanwhile ended its automatic trading (#214 review).
+    if (!await walletChange.stillLinked(t, account.id, account.wallet)) no(`${walletChange.CHANGED} To remove it on Aster too, sign its removal on the Aster page with that wallet.`, 409, 'wallet_changed');
     await t.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1 AND status = 'active'`, [account.id]);
     const { rows } = await t.query(
       `INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, country, seen_at)

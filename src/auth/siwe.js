@@ -25,6 +25,7 @@ const db = require('../config/db');
 const erc6492 = require('./erc6492');
 const siws = require('./siws');
 const base58 = require('../lib/base58');
+const walletChange = require('./walletChange');
 
 const CHALLENGE_MINUTES = 10;
 const SESSION_DAYS = 7;
@@ -244,7 +245,7 @@ async function linkedAlert(me, label, wallet) {
  * Removes the account's wallet of one kind; refused when it's the only wallet the account has. No wallet signs an
  * unlink, so the token it returns keeps the caller's `sat` and expiry (`session`: { sat, exp }).
  */
-async function unlinkWallet({ accountId, kind, session = {} }) {
+async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = null }) {
   const keep = kept(session);
   if (!KINDS.includes(kind)) throw challengeError("kind must be 'evm' or 'solana'");
   return db.tx(async c => {
@@ -254,10 +255,27 @@ async function unlinkWallet({ accountId, kind, session = {} }) {
     const other = COLUMN[kind === 'evm' ? 'solana' : 'evm'];
     if (!me[col]) return { token: issueToken(me, keep), account: present(me) };
     if (!me[other]) throw Object.assign(new Error('This is the only wallet on the account, so it can\'t be unlinked: it\'s how you sign in.'), { status: 409, code: 'only_wallet' });
+    // The automatic trading the EVM wallet approved ends with it (auth/walletChange.js, OPEN_ITEMS 9): asked first.
+    let ended;
+    if (kind === 'evm') {
+      const ends = await walletChange.whatEnds(c, accountId);
+      // The answer counts only for what the page showed: this wallet, and this list (#214 review). Anything else (another
+      // wallet linked since, more turned on since) is asked again.
+      const confirm = { wallet: String(me[col]).toLowerCase(), ends };
+      const agreed = confirmEnds && typeof confirmEnds === 'object' && String(confirmEnds.wallet || '').toLowerCase() === confirm.wallet
+        && Array.isArray(confirmEnds.ends) && JSON.stringify(confirmEnds.ends) === JSON.stringify(ends);
+      if (ends.length && !agreed) {
+        throw Object.assign(new Error(`Unlinking this wallet ends ${listed(ends)}, which it approved: RektBull stops using it at once. To remove RektBull's key on those venues too, stop each one on its page first, while this wallet is still linked. Positions and orders already on those venues stay in that wallet's accounts there. Unlink anyway?`),
+          { status: 409, code: 'ends_automatic', ends, confirm });
+      }
+      if (ends.length) ended = await walletChange.end(c, accountId);
+    }
     const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = NULL${kind === 'evm' ? ', contract_chain_id = NULL' : ''} WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId]);
-    return { token: issueToken(account, keep), account: present(account) };
+    return { token: issueToken(account, keep), account: present(account), ...(ended ? { ended } : {}) };
   });
 }
+
+const listed = xs => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
 
 /** The account's wallets as stored now (a token can be older than a link or unlink). */
 async function wallets(accountId) {

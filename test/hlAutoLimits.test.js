@@ -13,7 +13,6 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { giveAiCredits } = require('./helpers/aiCredits');
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
@@ -49,7 +48,6 @@ async function setup(t) {
   const user = ethers.Wallet.createRandom();
   const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  await giveAiCredits(db, acct.id); // the agent-key fee (hyperliquid/keyFee.js)
   const s = {
     db, acct, wallet, sent: [], lost: [], loseTriggers: 0, held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
     onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
@@ -95,7 +93,7 @@ async function setup(t) {
   const action = H.approveAgentAction({ mainnet: false, signatureChainId: 42161, agentAddress: s.agent, name: auto.AGENT_NAME, validUntilMs: until, nonce: Date.now() });
   const td = H.userTypedData(action);
   const terms = await hlSigner.signedTerms(user, { agent: s.agent, validUntil: until, limits: LIMITS });
-  s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, terms, key_fee_usd: 3 });
+  s.grant = await auto.grant(acct, { approval: { action, nonce: action.nonce, signature: H.wireSignature(await user.signTypedData(td.domain, td.types, td.message)) }, terms });
   assert.equal(s.grant.terms_delivered, true, s.grant.terms_error);
   return s;
 }
