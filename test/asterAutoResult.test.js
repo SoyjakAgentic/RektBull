@@ -184,18 +184,33 @@ test('Aster: a copied opening holds the grant before the follow, as a wallet cha
   assert.equal(limitOrders(s).length, 0, 'nothing opened');
 });
 
-test('Aster: an opening whose hold is lost before it\'s placed places nothing (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('Aster: an opening whose hold is lost before it\'s signed or sent signs and places nothing after (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
-  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
-  const holdTx = s.db.holdTx;
-  s.db.holdTx = fn => holdTx(async (c, alive) => {
-    const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
-    return fn(c, async () => { await s.db.query('SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); return alive(); });
-  });
-  try { await auto.tick(); } finally { s.db.holdTx = holdTx; }
-  const { rows: [r] } = await s.db.query('SELECT status, error FROM aster_auto_intents WHERE id = $1', [i.id]);
-  assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost/);
-  assert.equal(limitOrders(s).length, 0, 'nothing placed');
+  const holdTx = s.db.holdTx; const sign0 = agentKey.signTypedData; const q0 = s.db.query;
+  // Lost while the order's signature is logged (after the last check before that wait, CodeRabbit's case), or once it's
+  // signed: the hold's own connection is ended at that point in the flow.
+  for (const when of ['logged', 'signed']) {
+    const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+    let pid = null; let lost = false; let signedAfter = 0;
+    const lose = async () => { await q0.call(s.db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
+    s.db.holdTx = fn => holdTx(async (c, alive) => { ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid')); return fn(c, alive); });
+    s.db.query = async function (sql, params) {
+      if (when === 'logged' && pid && !lost && /INSERT INTO key_signatures/.test(sql) && String(params?.[2]).endsWith(':order')) await lose();
+      return q0.call(this, sql, params);
+    };
+    agentKey.signTypedData = async function (...a) {
+      if (lost) signedAfter++;
+      const out = await sign0.apply(this, a);
+      if (when === 'signed' && pid && !lost) await lose();
+      return out;
+    };
+    try { await auto.tick(); } finally { s.db.holdTx = holdTx; s.db.query = q0; agentKey.signTypedData = sign0; }
+    const { rows: [r] } = await s.db.query('SELECT status, error FROM aster_auto_intents WHERE id = $1', [i.id]);
+    assert.ok(lost, `the hold was lost (${when})`);
+    assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost/);
+    assert.equal(limitOrders(s).length, 0, 'nothing placed');
+    assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
+  }
 });
 
 test('Aster: an order whose answer is lost is unknown, counted in full, then reconciled', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

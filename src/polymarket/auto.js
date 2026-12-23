@@ -403,8 +403,14 @@ async function place(sess, forecast, plan) {
       blocked = !key ? 'the key is gone' : (key.ai_entries ? await blockedReason(key) : 'you turned the AI\'s entries off');
       if (blocked) return null;
       // Signed and posted only while the key is still held (#216 review): a hold lost, and so maybe a stop gone through, sends nothing.
-      return sendAsSession(built, async hash => { await alive(); sent = true; return db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]); },
-        async () => { await alive(); posting = true; });
+      // Checked before the hash is kept, again once it's kept (just before signing: a hold lost during that write signs
+      // nothing), and just before posting.
+      return sendAsSession(built, async hash => {
+        await alive();
+        sent = true;
+        await db.query('UPDATE polymarket_auto_orders SET order_hash = $2 WHERE id = $1', [id, hash]);
+        await alive();
+      }, async () => { await alive(); posting = true; });
     });
     if (blocked) return finish('refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
     if (!answer.success) return finish('failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });

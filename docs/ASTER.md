@@ -166,7 +166,8 @@ their limits.
   `src/aster/auto.js`) until the order and its stop-loss and take-profit are placed. A revoke, a follow stopped or a
   wallet change that lands meanwhile waits for that one opening, and nothing opens after it. The grant is held before
   the follow, the order a wallet change ends them in, so neither waits for the other. The hold's connection is checked
-  just before the opening is placed: lost, the rows are no longer held, so nothing is placed. The opening's stop-loss
+  just before the opening is signed (after its key is read and its signature logged) and again just before it's sent:
+  lost, the rows are no longer held, so nothing is signed or placed after. The opening's stop-loss
   and take-profit stay, protecting it. Closes are never held up.
 - **Copy trading.** Aster doesn't publish other traders' positions or fills, so the traders copied are Hyperliquid's:
   a follow with venue `aster` (`POST /v1/aster/copy`) is watched by the same watcher as Hyperliquid copies

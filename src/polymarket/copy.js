@@ -438,7 +438,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
           await lease.fence();
           await alive(); // the key and follow still held (#216 review): a hold lost, and so maybe a stop gone through, signs nothing
           sent = true;
-          return db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          await alive(); // and again once the hash is kept, just before signing: a hold lost during that write signs nothing
         }, async () => {
           // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
           await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);

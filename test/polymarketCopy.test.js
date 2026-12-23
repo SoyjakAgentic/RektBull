@@ -774,30 +774,39 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     positions.set(LEADER, 0);
     const last = async () => (await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' AND created_at >= $1 ORDER BY created_at DESC LIMIT 1`, [since])).rows[0];
     const n = sent.length;
-    // The hold's connection is lost just before the sale is signed (the 1st check), or after it's signed and before it's
-    // posted (the 2nd): its rows aren't held any more (a stop may have gone through), so nothing is sent.
-    const tx0 = db.holdTx;
-    for (const at of [1, 2]) {
+    // The hold's own connection is ended at its first check (before the sale's hash is kept), while the sale's hash is written (after the check before that
+    // wait: a hold lost there must sign nothing), or once it's signed (before it's posted): its rows aren't held any more
+    // (a stop may have gone through), so nothing is sent, and nothing is signed once it's lost.
+    const tx0 = db.holdTx; const sign0 = sessionKey.signTypedData; const q0 = db.query;
+    for (const when of ['start', 'hash', 'signed']) {
+      let pid = null; let lost = false; let signedAfter = 0;
+      const lose = async () => { await q0.call(db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
       db.holdTx = fn => tx0(async (c, alive) => {
-        const { rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid');
-        let calls = 0;
-        return fn(c, async () => {
-          if (++calls === at) {
-            await db.query('SELECT pg_terminate_backend($1)', [pid]);
-            await new Promise(r => setTimeout(r, 100));
-          }
-          return alive();
-        });
+        ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid'));
+        return fn(c, async () => { if (when === 'start' && !lost) await lose(); return alive(); });
       });
+      db.query = async function (sql, params) {
+        if (when === 'hash' && pid && !lost && /SET order_hash/.test(sql)) await lose();
+        return q0.call(this, sql, params);
+      };
+      sessionKey.signTypedData = async function (...a) {
+        if (lost) signedAfter++;
+        const out = await sign0.apply(this, a);
+        if (when === 'signed' && pid && !lost) await lose();
+        return out;
+      };
       try {
         leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
         await copy.watch(LEADER);
-      } finally { db.holdTx = tx0; }
+      } finally { db.holdTx = tx0; db.query = q0; sessionKey.signTypedData = sign0; }
+      assert.ok(lost, `the hold was lost (${when})`);
       assert.equal(sent.length, n, 'nothing sent');
-      const lost = await last();
-      assert.equal(lost.status, 'failed'); assert.match(lost.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
-      if (at === 1) assert.equal(lost.order_hash, null, 'not signed');
-      else assert.ok(lost.order_hash && lost.signed_at, 'signed, never posted');
+      assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
+      const lostRow = await last();
+      assert.equal(lostRow.status, 'failed'); assert.match(lostRow.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
+      if (when === 'start') assert.equal(lostRow.order_hash, null, 'no hash kept, not signed');
+      else if (when === 'hash') assert.ok(lostRow.order_hash && !lostRow.signed_at, 'its hash kept, never signed');
+      else assert.ok(lostRow.order_hash && lostRow.signed_at, 'signed, never posted');
     }
     // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
     const ctx = desk.context;
