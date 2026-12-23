@@ -75,6 +75,12 @@ test('the relay: what it carries', async () => {
   assert.equal(relay.check('cancel', await agentSigned({ symbol: 'BTCUSDT', orderId: '123' }), ctx).opens, false);
   assert.equal(relay.check('leverage', await agentSigned({ symbol: 'BTCUSDT', leverage: '5' }), ctx).opens, true, 'leverage adds risk');
   for (const read of ['balance', 'positions', 'openOrders', 'agents', 'builders']) assert.equal(relay.check(read, await agentSigned({}), ctx).kind, 'read');
+  // The account's own trades (a copy's close counts the user's own closes first): one market, at most 7 days, 1000 trades.
+  const t0 = Date.now() - 86400000;
+  assert.deepEqual(relay.check('userTrades', await agentSigned({ symbol: 'BTCUSDT', startTime: String(t0), endTime: String(t0 + 7 * 86400000), limit: '1000' }), ctx), { action: 'userTrades', method: 'GET', path: '/fapi/v3/userTrades', kind: 'read', opens: false });
+  for (const bad of [{ startTime: String(t0), endTime: String(t0 + 7 * 86400000 + 1), limit: '1000' }, { startTime: String(t0), endTime: String(t0), limit: '10' }, { startTime: String(t0), endTime: String(t0 + 1000), limit: '1001' }, { endTime: String(t0), limit: '10' }]) {
+    await assert.rejects(async () => relay.check('userTrades', await agentSigned({ symbol: 'BTCUSDT', ...bad }), ctx), /A trades read names the market, a start and an end at most 7 days apart/);
+  }
   // The user's own wallet: a perps-only key, the fee at RektBull's rate, and revoking either.
   const approve = await userSigned('ApproveAgent', A.approveAgentParams({ agentAddress: key.address, expired: Date.now() + 30 * 86400000 }));
   assert.deepEqual(relay.check('approveAgent', approve, ctx), { action: 'approveAgent', method: 'POST', path: '/fapi/v3/approveAgent', kind: 'user', opens: true });
