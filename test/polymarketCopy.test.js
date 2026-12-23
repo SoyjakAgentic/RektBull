@@ -473,7 +473,8 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     try { await copy.watch(LEADER); } finally { db.holdTx = tx0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [unread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(unread.status, 'failed'); assert.match(unread.error, /couldn't read your key just before selling \(connection lost\): nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
+    assert.ok(unread.retry_at, 'tried again (#216 review: a hold that can\'t be started)');
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The follow can't be read just before the sale is copied: the signal is already recorded, so no later pass copies
     // it; nothing is sold, and the user is told to sell it themselves.
@@ -486,7 +487,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     try { await copy.watch(LEADER); } finally { db.query = q1; }
     assert.equal(sent.length, before1, 'nothing signed or sent');
     const { rows: [unreadSell] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold\. Sell it on this page/);
+    assert.equal(unreadSell.status, 'failed'); assert.match(unreadSell.error, /The trader sold, but RektBull couldn't read your copy settings just before selling \(connection lost\): nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
     assert.equal(await copy.copiedShares(follow.id, ASSET), 124, 'a sale never sent sells nothing');
     // The book is thin and the thin-books choice can't be read: nothing is sold, and the user is told to sell it.
     await db.query(`UPDATE polymarket_copy_follows SET thin_books = true, thin_books_by = $2 WHERE id = $1`, [follow.id, acct.wallet]);
@@ -499,7 +500,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     try { await copy.watch(LEADER); } finally { db.query = q0; }
     assert.equal(sent.length, before, 'nothing signed or sent');
     const { rows: [thinUnread] } = await db.query(`SELECT * FROM polymarket_copy_orders WHERE side = 'SELL' ORDER BY created_at DESC LIMIT 1`);
-    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold\. Sell it on this page/);
+    assert.equal(thinUnread.status, 'failed'); assert.match(thinUnread.error, /thin-books choice couldn't be read \(connection lost\) and the book is thin: nothing was sold yet\. RektBull tries again while the trader's sale is recent/);
     liquidity = 20000;
     await db.query(`UPDATE polymarket_copy_follows SET thin_books = false, thin_books_by = NULL WHERE id = $1`, [follow.id]);
     leaderTrades = [trade('SELL', 300, 0.5), ...leaderTrades];
@@ -733,6 +734,107 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     assert.equal(sent.length, n);
   });
 
+  await t.test('a copied sale that failed on a read is tried again while the trader\'s sale is recent, and only then (OPEN_ITEMS 9)', async () => {
+    const w = WALLET.toLowerCase();
+    const answer0 = answer; const positionsFor0 = markets.positionsFor;
+    answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
+    let failing = true;
+    markets.positionsFor = async (who, o) => (failing && who.toLowerCase() === w ? Promise.reject(new Error('timeout')) : positionsFor0(who, o));
+    positions.set(w, 1000);
+    positions.set(LEADER, 0); // the trader sold all theirs: copying sells all it bought
+    const row = async tx => (await db.query(`SELECT o.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id WHERE s.tx_hash = $1 AND o.follow_id = $2`, [tx, follow.id])).rows[0];
+    try {
+      const copied = await copy.copiedShares(follow.id, ASSET, sess.wallet);
+      assert.ok(copied >= 5, `copying holds ${copied}`);
+      // Positions can't be read: nothing sold, the user told it's tried again, and when.
+      const t1 = trade('SELL', 50, 0.5);
+      leaderTrades = [t1, ...leaderTrades];
+      const n = sent.length;
+      await copy.watch(LEADER);
+      const failed = await row(t1.transaction_hash);
+      assert.equal(failed.status, 'failed'); assert.match(failed.error, /couldn't be read from Polymarket \(timeout\): nothing was sold yet\. RektBull tries again/);
+      assert.ok(failed.retry_at, 'due to be tried again');
+      assert.equal(sent.length, n);
+      // Not before it's due.
+      failing = false;
+      assert.equal(await copy.retrySales(LEADER), 0);
+      assert.equal(sent.length, n, 'not tried before its time');
+      // Due: the trade pass tries it again, with the same checks, and it's sold, as the same copy order.
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [failed.id]);
+      await copy.tick();
+      assert.equal(sent.length, n + 1, 'sold on the try again');
+      const sold = await row(t1.transaction_hash);
+      assert.equal(sold.id, failed.id, 'the same copy order');
+      assert.equal(sold.status, 'filled'); assert.equal(sold.retry_at, null);
+      assert.equal(sent.at(-1).order.side, 'SELL');
+      assert.equal(await copy.retrySales(LEADER), 0, 'filled: never tried again');
+
+      // Copying holds more again. A failed sale, then the trader trades that outcome again: not tried any more (the later
+      // trade is copied in its own order, never after a sale that came before it).
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      failing = true;
+      const t2 = trade('SELL', 50, 0.5);
+      leaderTrades = [t2, ...leaderTrades];
+      await copy.watch(LEADER);
+      failing = false;
+      const f2 = await row(t2.transaction_hash);
+      assert.equal(f2.status, 'failed');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f2.id]);
+      const { rows: [later] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'poll') RETURNING id`,
+        [LEADER, ASSET, now(), '0x' + 'ee'.repeat(32)]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'the trader has traded that outcome since');
+      assert.equal(sent.length, n + 1);
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = $1', [later.id]);
+      // Nor once the trader's sale is too old to copy.
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = traded_at - 3600 WHERE id = $1`, [f2.signal_id]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'too old');
+      assert.equal(sent.length, n + 1);
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = traded_at + 3600 WHERE id = $1`, [f2.signal_id]);
+      // Within its time and with nothing since, it's tried again; a stopped follow ends the trying.
+      await db.query(`UPDATE polymarket_copy_follows SET status = 'stopped' WHERE id = $1`, [follow.id]);
+      assert.equal(await copy.retrySales(LEADER), 0);
+      assert.equal((await row(t2.transaction_hash)).retry_at, null, 'a stopped follow isn\'t tried again');
+      await db.query(`UPDATE polymarket_copy_follows SET status = 'active' WHERE id = $1`, [follow.id]);
+      // "Since" is by when the trades were made, not when RektBull found them (#220 review): an older trade of the
+      // trader's found after the failed sale doesn't stop it being tried again...
+      const { rows: [{ traded_at: at2 }] } = await db.query('SELECT traded_at FROM polymarket_copy_signals WHERE id = $1', [f2.signal_id]);
+      const { rows: [older] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'poll') RETURNING id`,
+        [LEADER, ASSET, Number(at2) - 10, '0x' + 'ef'.repeat(32)]);
+      assert.ok(Number(older.id) > Number(f2.signal_id), 'found after the sale');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f2.id]);
+      assert.equal(await copy.retrySales(LEADER), 1, 'an older trade found later doesn\'t count as since');
+      assert.equal(sent.length, n + 2, 'sold on the try again');
+      assert.equal((await row(t2.transaction_hash)).status, 'filled');
+      // ...and a failed sale found after a later trade of theirs (here, the one found first) isn't tried again, nor does
+      // it take a place in the trade pass's batch of traders to try again.
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      const { rows: [newer] } = await db.query(
+        `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, 'BUY', $2, 'alpha', 0.5, 1, 0.5, $3, $4, 'fill') RETURNING id`,
+        [LEADER, ASSET, now(), '0x' + 'f0'.repeat(32)]);
+      failing = true;
+      const t3 = trade('SELL', 50, 0.5);
+      leaderTrades = [t3, ...leaderTrades];
+      await copy.watch(LEADER);
+      failing = false;
+      const f3 = await row(t3.transaction_hash);
+      assert.equal(f3.status, 'failed');
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = $2 WHERE id = $1`, [f3.signal_id, now() - 5]);
+      assert.ok(Number(f3.signal_id) > Number(newer.id), 'found after the later trade');
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [f3.id]);
+      assert.equal(await copy.retrySales(LEADER), 0, 'a later trade found first counts as since');
+      await copy.tick();
+      assert.equal(sent.length, n + 2, 'never sold after the trade that came after it');
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = ANY($1)', [[older.id, newer.id]]);
+      await db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1`, [f3.id]);
+    } finally {
+      answer = answer0; markets.positionsFor = positionsFor0;
+    }
+  });
+
   await t.test('a stop that lands while a copy is sent waits for that one order, then holds (OPEN_ITEMS 9)', async () => {
     const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
@@ -804,9 +906,15 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       assert.equal(signedAfter, 0, 'nothing signed once the hold was lost');
       const lostRow = await last();
       assert.equal(lostRow.status, 'failed'); assert.match(lostRow.error, /the hold on its rows was lost .* just before selling: nothing was sold/);
-      if (when === 'start') assert.equal(lostRow.order_hash, null, 'no hash kept, not signed');
-      else if (when === 'hash') assert.ok(lostRow.order_hash && !lostRow.signed_at, 'its hash kept, never signed');
-      else assert.ok(lostRow.order_hash && lostRow.signed_at, 'signed, never posted');
+      if (when === 'start') {
+        assert.equal(lostRow.order_hash, null, 'no hash kept, not signed');
+        assert.ok(lostRow.retry_at, 'tried again'); assert.match(lostRow.error, /nothing was sold yet\. RektBull tries again/);
+      } else {
+        if (when === 'hash') assert.ok(lostRow.order_hash && !lostRow.signed_at, 'its hash kept, never signed');
+        else assert.ok(lostRow.order_hash && lostRow.signed_at, 'signed, never posted');
+        // Its hash kept: never tried again (finish), though nothing was sold.
+        assert.equal(lostRow.retry_at, null, 'never tried again once its hash is kept'); assert.match(lostRow.error, /Sell it on this page/);
+      }
     }
     // Settings saved while the sale was priced (here: a tighter price limit): it isn't the user's copy any more.
     const ctx = desk.context;
@@ -821,8 +929,57 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     } finally { desk.context = ctx; }
     assert.equal(sent.length, n, 'nothing signed or sent');
     const changed = await last();
-    assert.equal(changed.status, 'refused'); assert.match(changed.error, /Not sent: you changed your copy settings since it was priced\. Nothing was sent\./);
+    // A sale is tried again, priced by the settings as they are then (#220).
+    assert.equal(changed.status, 'failed'); assert.match(changed.error, /The trader sold, but you changed your copy settings since it was priced: nothing was sold yet\. RektBull tries again/);
+    assert.ok(changed.retry_at, 'tried again');
     await db.query('UPDATE polymarket_copy_follows SET max_over_cents = max_over_cents - 1 WHERE id = $1', [follow.id]);
+    // A sale that waited too long for its hold after it was sized (a hand sale meanwhile might not be counted): not sent,
+    // tried again, and then sized and sold from a fresh read (#216 review).
+    const sizedMax = copy._sale.sizedMaxMs;
+    copy._sale.sizedMaxMs = 50;
+    db.holdTx = fn => new Promise(r => setTimeout(r, 120)).then(() => tx0(fn)); // the hold pool's queue
+    try {
+      leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+      await copy.watch(LEADER);
+    } finally { db.holdTx = tx0; copy._sale.sizedMaxMs = sizedMax; }
+    assert.equal(sent.length, n, 'nothing signed or sent');
+    const waited = await last();
+    assert.equal(waited.status, 'failed'); assert.match(waited.error, /it waited \d+ seconds to be sent after it was sized, so a sale you made yourself meanwhile might not be counted: nothing was sold yet/);
+    assert.ok(waited.retry_at);
+    await db.query(`UPDATE polymarket_copy_orders SET retry_at = now() - interval '1 second' WHERE id = $1`, [waited.id]);
+    assert.equal(await copy.retrySales(LEADER), 1);
+    assert.equal(sent.length, n + 1, 'sized again and sold');
+    assert.equal((await db.query('SELECT status FROM polymarket_copy_orders WHERE id = $1', [waited.id])).rows[0].status, 'filled');
+    // The sizing's age is checked again after the waits that follow the hold (#220 review): late once the hold's probe
+    // answered, before its hash is kept, it's tried again; late once it's signed, it's never posted, and not tried again.
+    const realDate = Date.now;
+    for (const when of ['probe', 'signed']) {
+      let late = 0;
+      Date.now = () => realDate() + late;
+      const sign0 = sessionKey.signTypedData;
+      if (when === 'probe') {
+        db.holdTx = fn => tx0(async (c, alive) => fn(c, async () => { await alive(); late = copy._sale.sizedMaxMs + 1000; }));
+      } else {
+        sessionKey.signTypedData = async function (...a) { const out = await sign0.apply(this, a); late = copy._sale.sizedMaxMs + 1000; return out; };
+      }
+      try {
+        leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
+        await copy.watch(LEADER);
+      } finally { Date.now = realDate; db.holdTx = tx0; sessionKey.signTypedData = sign0; }
+      assert.ok(late > 0, `it got as far as the ${when}`);
+      assert.equal(sent.length, n + 1, `${when}: nothing posted`);
+      const tooLate = await last();
+      assert.equal(tooLate.status, 'failed', `${when}: ${tooLate.error}`);
+      assert.match(tooLate.error, /it waited \d+ seconds to be sent after it was sized/);
+      if (when === 'probe') {
+        assert.equal(tooLate.order_hash, null, 'no hash kept, not signed');
+        assert.ok(tooLate.retry_at, 'tried again'); assert.match(tooLate.error, /nothing was sold yet\. RektBull tries again/);
+      } else {
+        assert.ok(tooLate.order_hash && tooLate.signed_at, 'signed, never posted');
+        assert.equal(tooLate.retry_at, null, 'not tried again'); assert.match(tooLate.error, /nothing was sold\. Sell it on this page/);
+      }
+      await db.query('UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1', [tooLate.id]);
+    }
     // A buy-only setting saved meanwhile (here: the buy amount) doesn't change a sale: it's still sent (#216 review).
     desk.context = async (...a) => {
       desk.context = ctx;
@@ -833,7 +990,7 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       leaderTrades = [trade('SELL', 50, 0.5), ...leaderTrades];
       await copy.watch(LEADER);
     } finally { desk.context = ctx; }
-    assert.equal(sent.length, n + 1, 'the sale was sent');
+    assert.equal(sent.length, n + 2, 'the sale was sent');
     const unrelated = await last();
     assert.notEqual(unrelated.status, 'refused', String(unrelated.error));
     assert.equal(sent[sent.length - 1].order.side, 'SELL');
