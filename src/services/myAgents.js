@@ -26,8 +26,11 @@ const TOKEN_WATCH_MAX = 10;
 const MEME_WATCH_MAX = 10;
 const INSIDER_EVERY_HOURS = 6; // re-reading insider wallets' balances costs an RPC call per wallet
 const LAUNCH_SAFETY_MAX = 5;
+const GRADUATION_WATCH_MAX = 10;
 /** The agents that take a token list, and how many tokens each holds. */
-const TOKEN_LISTS = { token_watch: TOKEN_WATCH_MAX, launch_safety: LAUNCH_SAFETY_MAX };
+const TOKEN_LISTS = { token_watch: TOKEN_WATCH_MAX, launch_safety: LAUNCH_SAFETY_MAX, graduation_watch: GRADUATION_WATCH_MAX };
+/** A token list limited to some chains (Graduation Watch: the launchpads' curves RektBull reads). */
+const TOKEN_CHAINS = { graduation_watch: ['base', 'bsc', 'solana'] };
 const PER_TICK = 10;
 const RETRY_MINUTES = 60;
 /**
@@ -97,6 +100,12 @@ const AGENTS = [
     plan: 'free', every: [1, 6], default_every: 1, default_on: false, runs_here: true, wallets: 'signed_in',
   },
   {
+    id: 'graduation_watch', name: 'Graduation Watch', was: 'Graduation alerts', desk: { name: 'Launches', href: '/launches#live-card' },
+    does: `Watches coins on Virtuals' (Base), four.meme's (BNB Chain) and pump.fun's (Solana) bonding curves: the ones you hold through RektBull, and up to ${GRADUATION_WATCH_MAX} more you add. You get an alert when 90% of what a curve sells is sold, and again when the coin graduates to an exchange, each read from the launchpad itself. It never trades for you.`,
+    alerts: 'Once when a coin is close to graduating, and once when it graduates, with the source; for a coin you hold, a sale ready to sign.',
+    plan: 'free', every: [], default_every: 1 / 240, default_on: true, runs_here: false, wallets: 'signed_in',
+  },
+  {
     id: 'wallet_tracker', name: 'Wallet Tracker', was: 'Copy-trading signals', desk: { name: 'Launches', href: '/launches#follow-card' },
     does: 'Follows up to 5 wallets you choose (25 with Safety Pro) on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, and on Solana. When one buys or sells a token, you get an alert within seconds, with RektBull\'s token check (and, for a token under a week old, the bundle check) already run, and the buy ready on the Trade desk for your wallet to sign. It never buys for you.',
     alerts: 'Each buy and sell, as it happens, with what was paid and the checks\' results.',
@@ -117,7 +126,7 @@ const AGENTS = [
 ];
 const BY_ID = Object.fromEntries(AGENTS.map(a => [a.id, a]));
 
-const scheduleText = h => (h === null ? 'When a trade or exit is due' : h === 0 ? 'Within seconds of each trade' : h < 1 ? 'Every 5 minutes' : h === 1 ? 'Every hour' : h === 168 ? 'Every week' : h === 24 ? 'Every day' : `Every ${h} hours`);
+const scheduleText = h => (h === null ? 'When a trade or exit is due' : h === 0 ? 'Within seconds of each trade' : h < 1 / 12 ? `Every ${Math.round(h * 3600)} seconds` : h < 1 ? 'Every 5 minutes' : h === 1 ? 'Every hour' : h === 168 ? 'Every week' : h === 24 ? 'Every day' : `Every ${h} hours`);
 
 /**
  * The agents as the page and the API describe them (no account needed). Only
@@ -174,12 +183,12 @@ async function list(accountId) {
     else if (a.plan === 'pro' && !pro) status = { state: 'needs_pro', text: 'Part of Safety Pro' };
     else if (a.wallets === 'watched' && !watched.rows[0].n) status = { state: 'needs_wallets', text: 'Watch a wallet on the Safety page first' };
     else if (a.id === 'trading_agent' && !trading.rows[0].n) status = { state: 'needs_setup', text: 'Set limits on the Trade desk first' };
-    else if (TOKEN_LISTS[a.id] && !(r?.settings?.tokens || []).length) status = { state: 'needs_setup', text: 'Add a token to watch' };
+    else if (TOKEN_LISTS[a.id] && a.id !== 'graduation_watch' && !(r?.settings?.tokens || []).length) status = { state: 'needs_setup', text: 'Add a token to watch' };
     else if (a.id === 'wallet_tracker' && !followed.rows[0].n) status = { state: 'needs_setup', text: 'Follow a wallet on the Launches page' };
     else status = on ? { state: 'on', text: 'On' } : { state: 'off', text: 'Off' };
     return {
       ...c, enabled: on, every_hours: every, schedule: scheduleText(every), status,
-      ...(TOKEN_LISTS[a.id] ? { tokens: r?.settings?.tokens || [], max_tokens: TOKEN_LISTS[a.id] } : {}),
+      ...(TOKEN_LISTS[a.id] ? { tokens: r?.settings?.tokens || [], max_tokens: TOKEN_LISTS[a.id], ...(TOKEN_CHAINS[a.id] ? { token_chains: TOKEN_CHAINS[a.id] } : {}) } : {}),
       last_run_at: r?.last_run_at || null, last_result: r?.last_result || null, last_error: r?.last_error || null,
       next_run_at: a.runs_here && on ? r?.next_run_at || null : null,
     };
@@ -194,8 +203,8 @@ async function list(accountId) {
 
 const TOKEN_RE = { evm: /^0x[0-9a-fA-F]{40}$/, solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/ };
 
-function parseTokens(list, max = TOKEN_WATCH_MAX, name = 'Token Watch') {
-  const { SCAN_CHAINS } = require('./tokenRisk');
+function parseTokens(list, max = TOKEN_WATCH_MAX, name = 'Token Watch', chains = null) {
+  const SCAN_CHAINS = chains || require('./tokenRisk').SCAN_CHAINS;
   if (!Array.isArray(list)) throw new AgentsRefused('tokens must be a list of { chain, token }.');
   if (list.length > max) throw new AgentsRefused(`${name} holds up to ${max} tokens.`);
   const seen = new Set();
@@ -207,7 +216,7 @@ function parseTokens(list, max = TOKEN_WATCH_MAX, name = 'Token Watch') {
     const key = `${chain}:${chain === 'solana' ? token : token.toLowerCase()}`;
     if (seen.has(key)) return null;
     seen.add(key);
-    return { chain, token: chain === 'solana' ? token : token.toLowerCase(), ...(t.label ? { label: String(t.label).slice(0, 40) } : {}) };
+    return { chain, token: chain === 'solana' ? token : token.toLowerCase(), ...(t.label ? { label: String(t.label).slice(0, 40) } : {}), ...(t.added_at ? { added_at: String(t.added_at).slice(0, 30) } : {}) };
   }).filter(Boolean);
 }
 
@@ -227,8 +236,21 @@ async function update(accountId, agentId, body = {}) {
   }
   const settings = { ...(current?.settings || {}) };
   if (body.tokens !== undefined) {
-    if (!TOKEN_LISTS[agentId]) throw new AgentsRefused('Only Token Watch and Launch Safety take a token list.');
-    settings.tokens = parseTokens(body.tokens, TOKEN_LISTS[agentId], a.name);
+    if (!TOKEN_LISTS[agentId]) throw new AgentsRefused('Only Token Watch, Launch Safety and Graduation Watch take a token list.');
+    settings.tokens = parseTokens(body.tokens, TOKEN_LISTS[agentId], a.name, TOKEN_CHAINS[agentId]);
+    // Graduation Watch: a coin added must be on a launchpad's curve now (read from the launchpad); it keeps its symbol.
+    if (agentId === 'graduation_watch') {
+      const had = new Map((current?.settings?.tokens || []).map(t => [`${t.chain}:${t.token}`, t]));
+      const gw = require('./graduationWatch');
+      for (const [i, t] of settings.tokens.entries()) {
+        const old = had.get(`${t.chain}:${t.token}`);
+        if (old) { settings.tokens[i] = { ...old, ...t, added_at: old.added_at }; continue; }
+        let r;
+        try { r = await gw.checkAddable(t.chain, t.token); } catch (err) { throw new AgentsRefused(`Its curve couldn't be read just now (${err.message}). Try again in a minute.`, 503); }
+        if (r.refused) throw new AgentsRefused(r.refused);
+        settings.tokens[i] = { ...t, ...(!t.label && r.coin.symbol ? { label: r.coin.symbol } : {}), added_at: new Date().toISOString() };
+      }
+    }
   }
   // Switching on a Safety Pro agent needs Safety Pro; switching off never does.
   if (body.enabled === true && a.plan === 'pro' && !(await passes.covering(accountId, 'risk_monitor'))) {
@@ -653,4 +675,4 @@ async function tick({ limit, fast = false } = {}) {
   return rows.length;
 }
 
-module.exports = { MEME_WATCH_MAX, sellLink, AGENTS, catalog, list, update, isOn, everyHours, tick, runOne, raise, parseTokens, scheduleText, AgentsRefused, TOKEN_WATCH_MAX, LAUNCH_SAFETY_MAX, TOKEN_LISTS, RUNNERS };
+module.exports = { GRADUATION_WATCH_MAX, TOKEN_CHAINS, MEME_WATCH_MAX, sellLink, AGENTS, catalog, list, update, isOn, everyHours, tick, runOne, raise, parseTokens, scheduleText, AgentsRefused, TOKEN_WATCH_MAX, LAUNCH_SAFETY_MAX, TOKEN_LISTS, RUNNERS };

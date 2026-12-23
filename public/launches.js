@@ -127,6 +127,32 @@
     el('a', { class: 'btn small-btn', href: tokenLink(chain, i.agent_token || i.token) }, 'Look closer'),
     buy ? el('a', { class: 'btn small-btn primary', href: tradeLink(chain, i.agent_token || i.token, 'buy') }, i.agent_token ? 'Buy the new token' : 'Buy') : '');
 
+  /* Graduation Watch: "Alert me at graduation" on a curve close to graduating (the account's list, the agent switched on). */
+  const gradWatched = new Set();
+  const gradKey = (chain, token) => `${chain}:${chain === 'solana' ? token : String(token).toLowerCase()}`;
+  const gradOn = () => el('span', { class: 'small muted grad-on' }, 'Graduation alert on');
+  const keepGrad = r => { gradWatched.clear(); for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
+  async function loadGradWatch() {
+    if (!window.RB.signedIn()) return;
+    try { keepGrad(await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
+  }
+  function gradButton(chain, i) {
+    if (!['virtuals', 'fourmeme', 'pumpfun'].includes(i.launchpad)) return null;
+    if (gradWatched.has(gradKey(chain, i.token))) return gradOn();
+    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'An alert when 90% of its curve is sold, and when it graduates' }, 'Alert me at graduation');
+    b.addEventListener('click', async () => {
+      if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
+      b.disabled = true;
+      try {
+        keepGrad(await api('POST', '/v1/graduation-watch', { chain, token: i.token }));
+        b.replaceWith(gradOn());
+        say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'}: an alert at 90% sold, and when it graduates.`, 'ok');
+      } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
+    });
+    return b;
+  }
+  window.RB.onSignedIn(loadGradWatch);
+
   function liveItem(chain, i, kind, first) {
     const fresh = !first && !known.has(`${kind}:${i.token}`);
     known.add(`${kind}:${i.token}`);
@@ -151,6 +177,7 @@
       body.push(el('div', { class: 'small muted' }, `Graduated ${ago(i.at)}`, i.agent_token ? '; it now trades as ' : '', i.agent_token ? el('a', { href: tokenLink(chain, i.agent_token) }, el('code', {}, `${i.agent_token.slice(0, 6)}…`)) : ''));
     }
     body.push(actions(chain, i, kind !== 'near' || i.tradable !== false));
+    if (kind === 'near') { const g = gradButton(chain, i); if (g) body.push(el('div', {}, g)); }
     // Snipe now (Solana's newest coins): the buy goes before RektBull's checks finish, after a warning the user confirms.
     if (kind === 'new' && chain === 'solana') {
       body.push(el('div', {}, el('a', { class: 'btn small-btn', href: `/trade?chain=solana&token=${i.token}&side=buy&snipe=1#trade-card`, title: 'Buy before RektBull\'s checks finish: you confirm a warning first, and the checks\' result comes as an alert' }, 'Snipe now (unchecked)')));

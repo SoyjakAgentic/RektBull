@@ -91,7 +91,8 @@ gt.trades = async () => [
 
     assert.match(await page.textContent('#tp-pad'), /To graduating.*62\.5%/s);
     assert.equal(await page.getAttribute('#tp-pad [role=progressbar]', 'aria-valuenow'), '62.5');
-    console.log('✔ launchpad: how close the curve is to graduating');
+    assert.equal(await page.textContent('#tp-grad button'), 'Alert me when it graduates', 'a coin on a curve offers Graduation Watch');
+    console.log('✔ launchpad: how close the curve is to graduating, with a graduation alert to switch on');
 
     assert.equal(await page.locator('#tp-links a[href="https://test.example/"]').count(), 1);
     assert.equal(await page.locator('#tp-links a[href*="claim-test"]').count(), 0, 'a phishing site is never linked');

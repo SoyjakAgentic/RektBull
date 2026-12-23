@@ -1,0 +1,236 @@
+/**
+ * Graduation Watch: an alert when a coin on a launchpad's bonding curve is
+ * about to graduate (ABOUT_PCT of what its curve sells is sold) and when it
+ * graduates, for coins on Virtuals (Base), four.meme (BNB Chain) and pump.fun
+ * (Solana) that the user either holds through RektBull's Trade or Launches desk
+ * or added to its list (up to TOKEN_LISTS.graduation_watch, from the agents
+ * page, the Live card's "Nearest to graduating" column or a token's page).
+ *
+ * Every 15 seconds (the worker job `graduation_watch`), each coin anyone
+ * watches is read from the launchpad itself, once for everyone:
+ *   - Virtuals and four.meme: launchpads.identify(), their own contracts (a
+ *     curve's state is kept two minutes there, so an alert can be up to about
+ *     two minutes behind on Base and BNB Chain);
+ *   - pump.fun: the coin's bonding-curve account, read from Solana (100 to a
+ *     call): how much of the tokens for sale is sold, and `complete` when it
+ *     graduates to PumpSwap.
+ * What was read is kept in graduation_coins, so a coin that isn't on a curve
+ * (or already graduated) isn't read again. Each alert goes once per account
+ * (its dedupe key); a coin's graduation is the same alert Meme Watch sends a
+ * holder (the same key), so a holder gets one, from whichever sees it first.
+ *
+ * Never trades: an alert links the token, or for a holder a sale of all of it
+ * ready on the Trade desk for their wallet to sign.
+ */
+const db = require('../config/db');
+const logger = require('../config/logger');
+const rpc = require('../providers/rpc');
+const agentStates = require('../admin/agentStates');
+
+const ABOUT_PCT = 90;
+const CHAINS = ['base', 'bsc', 'solana'];
+const CHAIN_NAMES = { base: 'Base', bsc: 'BNB Chain', solana: 'Solana' };
+const PADS = {
+  virtuals: { name: 'Virtuals', dex: 'Uniswap' },
+  fourmeme: { name: 'four.meme', dex: 'PancakeSwap' },
+  pumpfun: { name: 'pump.fun', dex: 'PumpSwap' },
+};
+const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBull saw it, to anyone watching it then
+const SWING = 'Prices often swing hard around graduating.';
+
+const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
+const keyOf = (chain, token) => `${chain}:${chain === 'solana' ? token : token.toLowerCase()}`;
+// Solana coins have no token page yet: the token check is their page, as on the Live card.
+const tokenLink = (chain, token) => (chain === 'solana' ? `/safety?chain=solana&token=${token}#check-card` : `/token?chain=${chain}&token=${token}`);
+const sellLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=sell&fraction=100#trade-card`;
+const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy#trade-card`;
+
+/* ── reading the curves ── */
+
+/** A Virtuals or four.meme coin, from the launchpad's own contracts: { launchpad, state, progress_pct, symbol, source, agent_token }. */
+async function evmCurve(chain, token) {
+  const pad = await require('./launchpads').identify(chain, token);
+  if (!pad || !['virtuals', 'fourmeme'].includes(pad.launchpad)) return { state: 'not_curve' };
+  const state = pad.state === 'graduated' ? 'graduated' : pad.state === 'curve' || pad.state === 'prelaunch' ? 'curve' : 'closed';
+  return {
+    launchpad: pad.launchpad, state, symbol: pad.ticker || null, source: pad.source,
+    progress_pct: state === 'curve' ? Number(pad.curve?.progress_pct ?? 0) : state === 'graduated' ? 100 : null,
+    agent_token: pad.agent_token && pad.agent_token !== token ? pad.agent_token : null,
+  };
+}
+
+/** pump.fun coins, many at once: their bonding-curve accounts read from Solana. A mint with no such account isn't a pump.fun coin. */
+async function pumpCurves(mints) {
+  const sl = require('./solanaLaunches');
+  const out = {};
+  if (!mints.length) return out;
+  const g = await sl.pumpGlobal();
+  const initial = BigInt(g.initial_real_token_reserves);
+  const curves = await Promise.all(mints.map(m => sl.curveOf(m)));
+  for (let i = 0; i < mints.length; i += 100) {
+    const r = await rpc.solanaRpc('getMultipleAccounts', [curves.slice(i, i + 100), { encoding: 'base64' }]);
+    (r?.value || []).forEach((v, n) => {
+      const mint = mints[i + n];
+      const c = sl.decodeCurve(v);
+      if (!c) { out[mint] = { state: 'not_curve' }; return; }
+      const sold = initial > c.real_token ? initial - c.real_token : 0n;
+      out[mint] = {
+        launchpad: 'pumpfun', state: c.complete ? 'graduated' : 'curve', symbol: null,
+        progress_pct: c.complete ? 100 : initial ? Math.min(100, Number(sold * 1000n / initial) / 10) : 0,
+        source: 'Solana RPC (its pump.fun bonding curve, against pump.fun\'s Global account)',
+      };
+    });
+  }
+  return out;
+}
+
+/** A coin read now, for checking one before it's added to a list. */
+async function curveNow(chain, token) {
+  if (chain === 'solana') return (await pumpCurves([token]))[token] || { state: 'not_curve' };
+  return evmCurve(chain, token);
+}
+
+/* ── who watches what ── */
+
+/**
+ * Every (account, coin) watched now: coins added to an account's list, and coins
+ * it holds through RektBull on Base, BNB Chain or Solana, for accounts with the
+ * agent on (it's on unless switched off).
+ */
+async function watchers() {
+  const { TRADE_CHAINS } = require('../trade/chains');
+  const bases = new Set(Object.values(TRADE_CHAINS).flatMap(c => Object.values(c.bases).map(b => b.address.toLowerCase())));
+  const { rows: listed } = await db.query(
+    `SELECT s.account_id, t->>'chain' AS chain, t->>'token' AS token, t->>'label' AS label
+       FROM agent_settings s, jsonb_array_elements(COALESCE(s.settings->'tokens', '[]'::jsonb)) t
+      WHERE s.agent = 'graduation_watch' AND s.enabled`);
+  const { rows: held } = await db.query(
+    `SELECT p.account_id, p.chain, p.token FROM positions p
+       LEFT JOIN agent_settings s ON s.account_id = p.account_id AND s.agent = 'graduation_watch'
+      WHERE p.amount_raw > 0 AND p.chain = ANY($1::text[]) AND COALESCE(s.enabled, true)`, [CHAINS]);
+  const out = new Map();
+  for (const r of held) {
+    if (bases.has(r.token.toLowerCase()) || r.token === 'So11111111111111111111111111111111111111112') continue;
+    out.set(`${r.account_id}|${keyOf(r.chain, r.token)}`, { account_id: String(r.account_id), chain: r.chain, token: r.chain === 'solana' ? r.token : r.token.toLowerCase(), held: true });
+  }
+  for (const r of listed) {
+    if (!CHAINS.includes(r.chain)) continue;
+    const k = `${r.account_id}|${keyOf(r.chain, r.token)}`;
+    if (out.has(k)) out.get(k).label = r.label || null;
+    else out.set(k, { account_id: String(r.account_id), chain: r.chain, token: r.token, held: false, label: r.label || null });
+  }
+  return [...out.values()];
+}
+
+/* ── alerts ── */
+
+function alertFor(w, coin, kind, wallet) {
+  const pad = PADS[coin.launchpad];
+  const name = coin.symbol || w.label || short(w.token);
+  const where = CHAIN_NAMES[w.chain];
+  const link = w.held ? sellLink(w.chain, w.token) : tokenLink(w.chain, w.token);
+  if (kind === 'about') {
+    return {
+      kind: 'graduation_watch', severity: 'medium', wallet, dedupe: `grad:${keyOf(w.chain, w.token)}:about`,
+      title: `${name} on ${where}: ${coin.progress_pct}% of its curve sold, close to graduating`,
+      detail: {
+        reasons: [{ text: `${coin.progress_pct}% of what ${pad.name}'s bonding curve sells is sold. At 100% it graduates and trades on ${pad.dex} instead. ${SWING}${w.held ? ' You hold it: a sale of all of it is ready to review and sign.' : ''}`, source: coin.source }],
+        token: { chain: w.chain, token: w.token }, launchpad: coin.launchpad, progress_pct: coin.progress_pct, link,
+        ...(w.held ? { sell: link } : { buy: buyLink(w.chain, w.token) }),
+      },
+    };
+  }
+  const text = coin.launchpad === 'virtuals'
+    ? `It now trades on Uniswap${coin.agent_token ? ` as ${coin.agent_token}` : ''}, and Virtuals swaps holders of the curve token for it. Until that happens, the curve token can't be sold on the curve.`
+    : coin.launchpad === 'fourmeme'
+      ? 'It raised its target and now trades on PancakeSwap, the same token, so it trades through 0x like any other token.'
+      : 'Its curve sold out and it now trades on PumpSwap, the same token, through Jupiter.';
+  return {
+    // A holder's is the same alert as Meme Watch's (the same key): one, from whichever sees it first.
+    kind: 'graduation_watch', severity: 'medium', wallet,
+    dedupe: w.held ? `meme:${keyOf(w.chain, w.token)}:graduated` : `grad:${keyOf(w.chain, w.token)}:graduated`,
+    title: `${name} on ${where}: it graduated from ${pad.name}'s bonding curve`,
+    detail: {
+      reasons: [{ text: `${text} ${SWING}`, source: coin.source }],
+      token: { chain: w.chain, token: w.token }, launchpad: coin.launchpad, link: coin.agent_token ? tokenLink(w.chain, coin.agent_token) : link,
+      ...(w.held ? { sell: link } : {}),
+    },
+  };
+}
+
+/* ── the loop ── */
+
+/** One pass: the coins read, what changed kept, and the alerts that are due raised. */
+async function tick() {
+  if (agentStates.isOff('graduation_watch')) return { skipped: 'off' };
+  const ws = await watchers();
+  if (!ws.length) return { coins: 0, alerts: 0 };
+  const coinKeys = [...new Map(ws.map(w => [keyOf(w.chain, w.token), { chain: w.chain, token: w.token }])).values()];
+  const { rows: known } = await db.query(
+    `SELECT * FROM graduation_coins WHERE (chain, token) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
+    [coinKeys.map(c => c.chain), coinKeys.map(c => c.token)]);
+  const memory = new Map(known.map(r => [keyOf(r.chain, r.token), r]));
+  // Final states aren't read again: not a curve coin, closed, or graduated.
+  const toRead = coinKeys.filter(c => !['not_curve', 'closed', 'graduated'].includes(memory.get(keyOf(c.chain, c.token))?.state));
+  const read = new Map();
+  const notRead = [];
+  const sol = toRead.filter(c => c.chain === 'solana').map(c => c.token);
+  if (sol.length) {
+    try { for (const [m, v] of Object.entries(await pumpCurves(sol))) read.set(keyOf('solana', m), v); } catch (err) { notRead.push(`pump.fun curves: ${err.message}`); }
+  }
+  await Promise.all(toRead.filter(c => c.chain !== 'solana').map(async c => {
+    try { read.set(keyOf(c.chain, c.token), await evmCurve(c.chain, c.token)); } catch (err) { notRead.push(`${c.chain} ${c.token}: ${err.message}`); }
+  }));
+  for (const c of toRead) {
+    const now = read.get(keyOf(c.chain, c.token));
+    if (!now) continue;
+    const before = memory.get(keyOf(c.chain, c.token));
+    // Graduated while RektBull watched it on its curve: the moment is kept, and told.
+    const graduatedAt = now.state === 'graduated' && before?.state === 'curve' ? new Date() : before?.graduated_at || null;
+    const { rows: [row] } = await db.query(
+      `INSERT INTO graduation_coins (chain, token, launchpad, symbol, state, progress_pct, agent_token, source, graduated_at, checked_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+       ON CONFLICT (chain, token) DO UPDATE SET launchpad = EXCLUDED.launchpad, symbol = COALESCE(EXCLUDED.symbol, graduation_coins.symbol),
+         state = EXCLUDED.state, progress_pct = EXCLUDED.progress_pct, agent_token = COALESCE(EXCLUDED.agent_token, graduation_coins.agent_token),
+         source = EXCLUDED.source, graduated_at = COALESCE(graduation_coins.graduated_at, EXCLUDED.graduated_at), checked_at = now()
+       RETURNING *`,
+      [c.chain, c.token, now.launchpad || null, now.symbol || null, now.state, now.progress_pct ?? null, now.agent_token || null, now.source || null, graduatedAt]);
+    memory.set(keyOf(c.chain, c.token), row);
+  }
+
+  // Which alerts are due, and which of those each account already has.
+  const due = [];
+  for (const w of ws) {
+    const coin = memory.get(keyOf(w.chain, w.token));
+    if (!coin || !PADS[coin.launchpad]) continue;
+    const c = { ...coin, progress_pct: coin.progress_pct === null ? null : Number(coin.progress_pct) };
+    if (c.state === 'curve' && c.progress_pct >= ABOUT_PCT) due.push([w, c, 'about']);
+    if (c.state === 'graduated' && c.graduated_at && Date.now() - new Date(c.graduated_at).getTime() < GRADUATED_ALERT_HOURS * 3600000) due.push([w, c, 'graduated']);
+  }
+  if (!due.length) return { coins: coinKeys.length, read: read.size, alerts: 0, not_read: notRead };
+  const accounts = [...new Set(due.map(([w]) => w.account_id))];
+  const { rows: accts } = await db.query('SELECT id::text, COALESCE(wallet, solana_wallet) AS wallet FROM accounts WHERE id = ANY($1::bigint[])', [accounts]);
+  const walletOf = Object.fromEntries(accts.map(a => [a.id, a.wallet]));
+  const alerts = due.map(([w, c, kind]) => ({ account_id: w.account_id, a: alertFor(w, c, kind, walletOf[w.account_id] || '') }));
+  const { rows: have } = await db.query(
+    'SELECT account_id::text, dedupe_key FROM monitor_alerts WHERE account_id = ANY($1::bigint[]) AND dedupe_key = ANY($2::text[])',
+    [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
+  const seen = new Set(have.map(h => `${h.account_id}|${h.dedupe_key}`));
+  const raise = require('./myAgents').raise;
+  let raised = 0;
+  for (const x of alerts) {
+    if (seen.has(`${x.account_id}|${x.a.dedupe}`)) continue;
+    try { raised += await raise(x.account_id, [x.a]); } catch (err) { logger.warn('graduation watch: an alert couldn\'t be raised', { error: err.message }); }
+  }
+  return { coins: coinKeys.length, read: read.size, alerts: raised, not_read: notRead };
+}
+
+/** For a list's add: refused unless the coin is on one of the three curves now. Returns what was read. */
+async function checkAddable(chain, token) {
+  const c = await curveNow(chain, token);
+  if (c.state === 'graduated') return { refused: 'It has already graduated from its bonding curve.' };
+  if (c.state !== 'curve') return { refused: chain === 'solana' ? 'That isn\'t a coin on pump.fun\'s bonding curve.' : `That isn't a coin on ${chain === 'base' ? 'Virtuals\'' : 'four.meme\'s'} bonding curve.` };
+  return { coin: c };
+}
+
+module.exports = { tick, watchers, alertFor, curveNow, checkAddable, evmCurve, pumpCurves, ABOUT_PCT, CHAINS, PADS, GRADUATED_ALERT_HOURS };

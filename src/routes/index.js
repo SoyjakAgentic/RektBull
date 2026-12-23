@@ -745,6 +745,19 @@ const agentCall = fn => async (req, res) => {
 router.get('/v1/my-agents/catalog', (_req, res) => res.json({ agents: myAgents.catalog() }));
 router.get('/v1/my-agents', requireAuth, agentCall(req => myAgents.list(req.account.id)));
 router.patch('/v1/my-agents/:id', requireAuth, agentCall(req => myAgents.update(req.account.id, req.params.id, req.body || {})));
+// Graduation Watch from a coin's card or page: the coins on this account's list, and one added (the agent switched on).
+const graduationList = async accountId => {
+  const a = (await myAgents.list(accountId)).agents.find(x => x.id === 'graduation_watch');
+  if (!a) throw new myAgents.AgentsRefused('Graduation Watch is paused by RektBull for now.', 503);
+  return { enabled: a.enabled, tokens: a.tokens, max_tokens: a.max_tokens, about_pct: require('../services/graduationWatch').ABOUT_PCT };
+};
+router.get('/v1/graduation-watch', requireAuth, agentCall(req => graduationList(req.account.id)));
+router.post('/v1/graduation-watch', requireAuth, agentCall(async req => {
+  const { chain, token } = req.body || {};
+  const now = await graduationList(req.account.id);
+  await myAgents.update(req.account.id, 'graduation_watch', { tokens: [...now.tokens, { chain, token }], enabled: true });
+  return graduationList(req.account.id);
+}));
 
 // ── The wallet tracker: wallets an account follows, and their trades (alerts come from the worker) ──
 const walletTracker = require('../services/walletTracker');

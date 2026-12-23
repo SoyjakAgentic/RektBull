@@ -338,6 +338,39 @@ provider; switching is two settings.
   the insiders get the room left. Their buys and sells are read from each
   transaction's balances and alerted within seconds.
 
+## Graduation Watch: built (Trade desk, stage 3)
+
+An alert when a coin on a bonding curve is close to graduating, and when it
+graduates: on Virtuals (Base), four.meme (BNB Chain) and pump.fun (Solana).
+It's a free agent (`/agents/graduation-watch`, `src/services/graduationWatch.js`,
+the worker job `graduation_watch`), on unless switched off.
+
+- **Which coins:**
+  - the ones the user holds through RektBull's Trade or Launches desk on those three chains;
+  - up to 10 more they add: from "Alert me at graduation" on the Live card's "Nearest to graduating" column, from
+    "Alert me when it graduates" on a Virtuals or four.meme coin's token page, or from the agent's card on `/agents`.
+- **Only coins on a curve can be added.** Each is read from its launchpad when it's added: a coin that already
+  graduated, or isn't on one of the three curves, is refused, saying why.
+- **How often:** every 15 seconds, each watched coin is read from the launchpad itself, once for everyone:
+  - pump.fun: its bonding-curve account on Solana (100 to a call), against pump.fun's Global account;
+  - Virtuals and four.meme: `launchpads.identify()`, which keeps a curve's state two minutes, so an alert on Base or
+    BNB Chain can be up to about two minutes behind.
+- **What's kept:** each coin's last read is in `graduation_coins` (migration 105; public facts, deleted 30 days
+  after the last read). A coin that isn't on a curve, or has graduated or closed, isn't read again.
+- **The alerts**, each once per account:
+  - at 90% of what the curve sells sold ("close to graduating");
+  - at graduation, to anyone watching then, for a day after RektBull saw it (a graduation it didn't see, such as a
+    coin first read already graduated, isn't alerted);
+  - a holder's graduation alert is the same as Meme Watch's (the same key), so they get one, from whichever sees it
+    first;
+  - a holder's alerts come with a sale of all of it ready on the Trade desk; a listed coin's link its page (for
+    Solana coins, the token check).
+- **Checked on the real chains (23 December 2026):**
+  - Virtuals curves read the same progress as the Live card;
+  - four.meme's newest coins read as on the curve, and a graduated one as graduated;
+  - eight busy pump.fun curves read in one call (0% to 70.2% sold), four coins on PumpSwap as graduated, and USDC
+    as not a curve coin.
+
 ## AI picks: built (meme coin proposals)
 
 Coins RektBull's rules pick from the busiest pools on Base, BNB Chain and
