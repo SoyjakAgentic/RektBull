@@ -21,13 +21,25 @@ function createApp() {
   app.use(helmet({ contentSecurityPolicy: { useDefaults: false, directives: apiCsp } }));
   app.use(require('compression')()); // gzip: about half the bytes on a first visit
   app.use(express.json({ limit: '100kb' }));
-  // The API is rate-limited per IP; pages and their files aren't (one page load makes many requests).
+  // The API is rate-limited per IP; pages and their files aren't (one page load makes many requests). A request that
+  // protects money already in a position (a sale, a close, a stop-loss, a cancel, a stop, a venue's answer reported:
+  // lib/protective.js) counts in a bucket of its own, so reads from the same address (a busy page, a household behind
+  // one IP) never use up what it needs; and the provider calls it makes are protective, so a provider's daily
+  // allowance never refuses them (providers/usage.js) (#217 review).
+  const { isProtective } = require('./lib/protective');
+  const perMinute = require('./config/env').apiRateLimitPerMinute;
   app.use(rateLimit({
-    windowMs: 60 * 1000, limit: require('./config/env').apiRateLimitPerMinute, standardHeaders: 'draft-7', legacyHeaders: false,
+    windowMs: 60 * 1000, limit: perMinute, standardHeaders: 'draft-7', legacyHeaders: false,
     // Every page load reads /v1/site and a data page /v1/glance (in memory, or memoized for minutes), so they're left out
     // of the limit, like the pages themselves were when the server rendered those bits into them.
-    skip: req => (!req.path.startsWith('/v1/') && req.path !== '/mcp') || req.path === '/v1/site' || req.path === '/v1/glance',
+    skip: req => (!req.path.startsWith('/v1/') && req.path !== '/mcp') || req.path === '/v1/site' || req.path === '/v1/glance' || isProtective(req),
   }));
+  app.use(rateLimit({
+    windowMs: 60 * 1000, limit: perMinute, standardHeaders: 'draft-7', legacyHeaders: false,
+    // Its own limiter, so its own count per address: what reads use never counts here.
+    skip: req => !isProtective(req),
+  }));
+  app.use((req, res, next) => (isProtective(req) ? require('./providers/usage').protective(next) : next()));
   // What the owners set in the admin panel (prices, agents, switches): read again at most once a minute, and put into
   // the server-rendered pages and text files as they're sent (today's prices: {{price:...}}, payments/catalog fill()).
   // The built pages get the same from /v1/site in the browser (src/pages/siteState.js).

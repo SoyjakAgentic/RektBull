@@ -203,20 +203,95 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.unroute('**/v1/polymarket/updown?coin=sol*', holdRead);
     console.log('✔ Up or Down: late reads and preparations for a coin no longer chosen are dropped');
 
-    // Polymarket takes the order, but its answer can't be recorded: the order isn't offered again, so a second click
-    // can't send it twice (#217 review); preparing it again is the only way to retry.
-    const failResult = r => r.fulfill({ status: 503, json: { error: 'unavailable' } });
+    // Polymarket takes the order, but its answer can't be recorded: the fill is still shown as a fill, not an error, and
+    // the order isn't offered again, so a second click can't send it twice (#217 review).
+    let reports = 0;
+    const failResult = r => { reports += 1; return r.fulfill({ status: 503, json: { error: 'unavailable' } }); };
     await page.route('**/v1/polymarket/orders/*/result', failResult);
     await page.click('#ud-up');
     await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor();
     const posts = seen.orders;
     await page.click('#ud-go');
-    await page.locator('#ud-msg', { hasText: 'To try again, prepare it again' }).waitFor();
+    await page.locator('#ud-msg', { hasText: 'sent, filled.' }).waitFor({ timeout: 15000 });
     assert.equal(seen.orders, posts + 1, 'sent to Polymarket once');
+    assert.equal(reports, 3, 'the report is tried three times');
     assert.ok(await page.isHidden('#ud-go') && await page.isHidden('#ud-plan'), 'the sent order is not offered again');
-    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: .*check "Your positions" first/);
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: sent, filled\. RektBull couldn't record it yet/);
     await page.unroute('**/v1/polymarket/orders/*/result', failResult);
-    console.log('✔ Up or Down: an order is sent at most once, even when its answer can\'t be recorded');
+    console.log('✔ Up or Down: an order is sent at most once, and a fill shows as a fill even when it can\'t be recorded');
+
+    // The main form, the same way: a sent order is never offered again, and a fill whose answer can't be recorded is
+    // still shown as a fill.
+    await page.route('**/v1/polymarket/orders/*/result', failResult);
+    await page.fill('#o-usd', '1');
+    await page.click('#o-prepare');
+    await page.locator('#o-plan', { hasText: 'Fees:' }).waitFor();
+    const formPosts = seen.orders;
+    await page.click('#o-go');
+    await page.locator('#order-msg', { hasText: 'couldn\'t record it yet' }).waitFor({ timeout: 15000 });
+    assert.equal(seen.orders, formPosts + 1, 'sent to Polymarket once');
+    assert.ok(await page.isHidden('#o-go'), 'the sent order is not offered again');
+    assert.match(await page.textContent('#order-msg'), /^Buy ".*" in .*: Sent: filled\. Polymarket has it/);
+    await page.unroute('**/v1/polymarket/orders/*/result', failResult);
+
+    // A report refused once is tried again, and recorded.
+    let refusedOnce = false;
+    const failOnce = r => { if (refusedOnce) return r.fallback(); refusedOnce = true; return r.fulfill({ status: 503, json: { error: 'unavailable' } }); };
+    await page.route('**/v1/polymarket/orders/*/result', failOnce);
+    await page.click('#o-prepare');
+    await page.locator('#o-plan', { hasText: 'Fees:' }).waitFor();
+    await page.click('#o-go');
+    await page.locator('#order-msg', { hasText: /: Sent: filled\.$/ }).waitFor({ timeout: 15000 });
+    const { rows: [lastForm] } = await db.query(`SELECT status, clob_status FROM polymarket_orders WHERE market_slug NOT LIKE '%-updown-%' ORDER BY created_at DESC LIMIT 1`);
+    assert.deepEqual([lastForm.status, lastForm.clob_status], ['submitted', 'matched'], 'recorded on the second try');
+    await page.unroute('**/v1/polymarket/orders/*/result', failOnce);
+
+    // The connection drops while the order is with Polymarket, which may have it: it isn't offered again.
+    const dropSend = r => { if (new URL(r.request().url()).pathname !== '/order') return r.fallback(); seen.orders += 1; return r.abort('connectionreset'); };
+    await page.route('https://clob.polymarket.com/**', dropSend);
+    await page.click('#o-prepare');
+    await page.locator('#o-plan', { hasText: 'Fees:' }).waitFor();
+    const dropPosts = seen.orders;
+    await page.click('#o-go');
+    await page.locator('#order-msg', { hasText: 'To try again, check the order again' }).waitFor();
+    assert.equal(seen.orders, dropPosts + 1);
+    assert.ok(await page.isHidden('#o-go'), 'an order that may have reached Polymarket is not offered again');
+    await page.unroute('https://clob.polymarket.com/**', dropSend);
+    console.log('✔ the main form: an order is sent at most once, and its answer is reported again until it\'s recorded');
+
+    // A bet still being sent when the next one is prepared: its progress ("Sending to Polymarket…") never shows under the
+    // new one, and its result, when it comes, names its own market (#217 review).
+    // The first bet waits at Polymarket's region check while the second is prepared, then goes on: what it says next
+    // ("Your wallet will show…", "Sending to Polymarket…") arrives under the second bet's plan.
+    let releaseGeo;
+    const heldGeo = new Promise(r => { releaseGeo = r; });
+    let atGeo;
+    const geoStarted = new Promise(r => { atGeo = r; });
+    const holdGeo = async r => { atGeo(); await heldGeo; return r.fallback(); };
+    let releaseSend;
+    const heldSend = new Promise(r => { releaseSend = r; });
+    let sending;
+    const sendStarted = new Promise(r => { sending = r; });
+    const holdSend = async r => { if (new URL(r.request().url()).pathname === '/order') { sending(); await heldSend; } return r.fallback(); };
+    await page.route('https://polymarket.com/api/geoblock', holdGeo);
+    await page.route('https://clob.polymarket.com/**', holdSend);
+    await page.click('#ud-up');
+    await page.locator('#ud-plan', { hasText: 'Fees:' }).waitFor();
+    await page.click('#ud-go');
+    await geoStarted;
+    await page.click('#ud-down');
+    await page.locator('#ud-plan', { hasText: '"Down" shares' }).waitFor();
+    releaseGeo();
+    await sendStarted;
+    await page.waitForTimeout(100);
+    assert.doesNotMatch(await page.textContent('#ud-msg'), /Sending to Polymarket|will show the order/, 'the first bet\'s progress is not shown under the second');
+    releaseSend();
+    await page.locator('#ud-msg', { hasText: 'sent, filled.' }).waitFor();
+    assert.match(await page.textContent('#ud-msg'), /^"Up" in .*: sent, filled\./, 'the first bet\'s result names it');
+    assert.ok(await page.isVisible('#ud-go'), 'the second bet is still offered');
+    await page.unroute('https://clob.polymarket.com/**', holdSend);
+    await page.unroute('https://polymarket.com/api/geoblock', holdGeo);
+    console.log('✔ Up or Down: a bet\'s progress never shows under the next one, and its result names it');
 
     // An AI proposal: shown with its reasoning and sources; reviewing it fills in a limit order the user then signs.
     const { rows: [acct] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);
