@@ -39,6 +39,18 @@ function install({ U, RECEIVER }) {
         { tokenAddress: ethers.getAddress(C.ADDRESSES.usdc), tokenSymbol: 'USDC', minPrice: (10n ** 24n).toString(), maxPrice: (10n ** 24n).toString(), updatedAt: api.pricedAt() },
       ] };
     }
+    if (path === '/prices/candles') {
+      // The chart's candles (GMX's oracle prices, newest first, no volume): around $2,000 for ETH, $60,000 for BTC.
+      const q = new URL(url).searchParams;
+      const base = q.get('tokenSymbol') === 'BTC' ? 60000 : 2000;
+      const sec = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }[q.get('period')];
+      if (!sec) return { status: 400, data: { error: 'unsupported period' } };
+      const now = Math.floor(Date.now() / 1000 / sec) * sec;
+      return { status: 200, data: { period: q.get('period'), candles: Array.from({ length: Number(q.get('limit') || 100) }, (_, i) => {
+        const o = base * (1 + 0.004 * Math.sin(i / 6)); const c = base * (1 + 0.004 * Math.sin((i + 1) / 6));
+        return [now - i * sec, o, Math.max(o, c) * 1.001, Math.min(o, c) * 0.999, c];
+      }) } };
+    }
     return { status: 404, data: null };
   });
 

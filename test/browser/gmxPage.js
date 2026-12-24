@@ -108,6 +108,17 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await page.locator('#positions', { hasText: 'long' }).waitFor({ timeout: 15000 });
     assert.match(await page.textContent('#positions'), /\$100/);
     await page.locator('#orders', { hasText: 'StopLossDecrease' }).waitFor();
+    // The chart: ETH's candles at GMX's oracle prices, with the position's entry on them and its stop-loss (below
+    // them) on the bottom edge.
+    await page.locator('#gmx-chart .plot rect.body').first().waitFor();
+    assert.ok(await page.locator('#gmx-chart .plot rect.body').count() >= 100);
+    assert.match(await page.textContent('#gmx-chart h3'), /ETH on GMX/);
+    assert.match(await page.textContent('#gmx-chart .source'), /GMX's oracle prices/);
+    await page.locator('#gmx-chart .lvl.entry', { hasText: 'Your long entry 2,000' }).waitFor({ timeout: 40000 });
+    assert.equal(await page.textContent('#gmx-chart .lvl.stop.off'), 'Stop-loss (long) 1,800 ↓');
+    await page.hover('#gmx-chart .plot');
+    assert.doesNotMatch(await page.textContent('#gmx-chart .tip'), /traded/, 'GMX gives no volume');
+    console.log('✔ chart drawn at GMX\'s oracle prices, with the position\'s entry and stop-loss');
     await page.getByRole('button', { name: 'Cancel' }).click();
     await page.locator('#account-msg', { hasText: 'Cancelled' }).waitFor();
     const cancel = C.EXCHANGE_ROUTER.parseTransaction({ data: bundles.at(-1).calls[0].data });

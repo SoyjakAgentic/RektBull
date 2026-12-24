@@ -97,4 +97,4 @@ async function squid(query, variables = {}) {
 
 const _reset = () => recent.clear();
 
-module.exports = { markets, marketsInfo, tokens, tickers, squid, setTransport, setSquidTransport, GmxError, SOURCE, SQUID_SOURCE, HOSTS, _reset };
+module.exports = { markets, marketsInfo, tokens, tickers, get, squid, setTransport, setSquidTransport, GmxError, SOURCE, SQUID_SOURCE, HOSTS, _reset };

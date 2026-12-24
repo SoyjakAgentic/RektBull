@@ -11,6 +11,35 @@
   const price = v => (v === null || v === undefined ? '–' : Number(v).toLocaleString('en-US', { maximumSignificantDigits: 6 }));
   const signed = v => (v === null || v === undefined ? '–' : `${v >= 0 ? '+' : '−'}${usdFmt(Math.abs(v))}`);
 
+  /* ── the chart (public/chart.js): the market picked for an order, by its token, with the user's positions and orders on it ── */
+
+  const KIND = { StopLossDecrease: ['stop', 'Stop-loss'], LimitDecrease: ['tp', 'Take-profit'], LimitIncrease: ['order', 'Limit order'], StopIncrease: ['order', 'Stop order'] };
+  function chartLines(symbol) {
+    const a = st.account;
+    if (!a || !symbol) return [];
+    const lines = a.positions.filter(p => p.symbol === symbol && p.entry_price).map(p => ({ price: p.entry_price, kind: 'entry', label: `Your ${p.side} entry` }));
+    for (const o of a.orders) {
+      if (o.symbol !== symbol || !o.trigger_price || !KIND[o.type]) continue;
+      const [kind, label] = KIND[o.type];
+      lines.push({ price: o.trigger_price, kind, label: `${label} (${o.side})` });
+    }
+    return lines;
+  }
+  let chartFor = null;
+  const chart = window.RBChart.mount($('gmx-chart'), {
+    venue: 'gmx', api,
+    market: () => chartFor,
+    title: () => (chartFor ? `${chartFor} on GMX` : 'Price'),
+    lines: () => chartLines(chartFor),
+  });
+  /** The chart follows the market picked for an order: GMX's candles are by its token, the same in each of its pools. */
+  function chartMarket() {
+    const symbol = st.byMarket.get($('o-market').value)?.symbol || null;
+    if (symbol === chartFor) return;
+    chartFor = symbol;
+    chart.load();
+  }
+
   /* ── markets ── */
 
   async function loadMarkets() {
@@ -55,6 +84,7 @@
   async function loadAccount() {
     try {
       const a = await api('GET', '/v1/gmx/account');
+      st.account = a;
       $('balance').textContent = `${a.balances.usdc.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDC and ${a.balances.eth.toLocaleString('en-US', { maximumFractionDigits: 5 })} ETH on Arbitrum.`;
       $('positions').replaceChildren(...(a.positions.length ? a.positions.map(p => el('tr', {},
         el('td', {}, `${p.symbol || short(p.market)} `, el('span', { class: p.side === 'long' ? 'ok' : 'bad' }, p.side), p.leverage ? el('span', { class: 'muted small' }, ` ${p.leverage.toFixed(1)}×`) : ''),
@@ -74,6 +104,7 @@
         : [el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'No open orders.'))]));
       $('account-note').textContent = a.note;
       say('account-msg', `Read from ${a.source} at ${new Date(a.read_at).toLocaleTimeString()}.`);
+      chart.redraw();
     } catch (err) { say('account-msg', err.message, 'bad'); }
   }
   // GMX's keepers fill an order within seconds of it confirming: read the account again shortly after.
@@ -108,6 +139,7 @@
   /* ── opening a position ── */
 
   function showPlan() {
+    chartMarket();
     const m = st.byMarket.get($('o-market').value);
     const c = Number($('o-collateral').value);
     const lev = Number($('o-lev').value);
