@@ -218,6 +218,17 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   curves[KC] = { launchpad: 'virtuals', state: 'graduated' };
   await gw.tick();
   assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `meme:base:${KC}:graduated`), 'its graduation told');
+  // Bought since: Meme Watch's graduation alert for it isn't a second one, but its sale is added to the one told.
+  const kcAlert = async () => (await db.query(`SELECT id, kind, detail FROM monitor_alerts WHERE account_id = $1 AND dedupe_key = $2`, [d, `meme:base:${KC}:graduated`])).rows;
+  const [kcBefore] = await kcAlert();
+  assert.equal(kcBefore.detail.sell, undefined, 'a listed coin\'s alert has no sale');
+  const kcSell = `/trade?chain=base&token=${KC}&side=sell&fraction=100#trade-card`;
+  assert.equal(await ma.raise(d, [{ kind: 'meme_watch', severity: 'medium', wallet: '', title: 'KC on base: it graduated', detail: { sell: kcSell }, dedupe: `meme:base:${KC}:graduated` }]), 0, 'not raised again');
+  assert.deepEqual((await kcAlert()).map(x => [x.id, x.kind, x.detail.sell]), [[kcBefore.id, 'graduation_watch', kcSell]], 'the same alert, now with the sale');
+  assert.equal(require('../src/alerts/format').message({ ...kcBefore, detail: { ...kcBefore.detail, sell: kcSell }, wallet: '', severity: 'medium', title: 'x' }).action, 'Review the sell');
+  // Any other repeat changes nothing.
+  assert.equal(await ma.raise(d, [{ kind: 'meme_watch', severity: 'medium', wallet: '', title: 'KC on base: it graduated', detail: { sell: '/elsewhere' }, dedupe: `meme:base:${KC}:graduated` }]), 0);
+  assert.equal((await kcAlert())[0].detail.sell, kcSell);
 
   // An add saving the coin on its curve while a pass is under way, then the pass reading it graduated: decided against the
   // row as stored, so its graduation is kept and told (the pass's own snapshot had no row).
@@ -294,6 +305,27 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.deepEqual(h2d, ['45'], 'queued to the channel it had, not the one linked since');
   const hd = (await db.query(`SELECT count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1`, [h])).rows[0].n;
   assert.equal(hd, 0, 'an older alert isn\'t sent to a channel linked after it');
+  // A channel linked again while active (Telegram re-linked, email confirmed again) keeps when it was first verified, so
+  // the retry still sends it an alert from before; one switched off and on again counts as verified now.
+  const channels = require('../src/alerts/channels');
+  const H3 = T(0xa512);
+  const h3 = await acct(`0x${'9c'.repeat(20)}`);
+  const first = await channels.upsertVerified(h3, 'telegram', '47', null);
+  const offOn = await channels.upsertVerified(h3, 'telegram', '48', null);
+  await db.query(`UPDATE alert_channels SET verified_at = now() - interval '1 minute' WHERE id = ANY($1::bigint[])`, [[first.id, offOn.id]]);
+  curves[H3] = { launchpad: 'virtuals', state: 'curve', progress: 97 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [h3, H3]);
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  await db.query(`UPDATE alert_channels SET disabled_at = now() WHERE id = $1`, [offOn.id]);
+  const relinked = await channels.upsertVerified(h3, 'telegram', '47', null);
+  const back = await channels.upsertVerified(h3, 'telegram', '48', null);
+  assert.equal(relinked.verified_at.getTime(), (await db.query('SELECT verified_at FROM alert_channels WHERE id = $1', [first.id])).rows[0].verified_at.getTime());
+  assert.ok(Date.now() - back.verified_at.getTime() < 30000 && !back.disabled_at, 'switched on again: verified now');
+  await gw.tick();
+  const h3d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [h3])).rows.map(r => r.target);
+  assert.deepEqual(h3d, ['47'], 'sent to the channel linked again, not to the one switched back on since');
 
   // Listed, not held: its graduation goes under Meme Watch's key too, so a later buy can't bring a second one.
   const LO = T(0xa50c);

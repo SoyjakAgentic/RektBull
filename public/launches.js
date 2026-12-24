@@ -133,11 +133,14 @@
   const gradOn = () => el('span', { class: 'small muted grad-on' }, 'Graduation alert on');
   // Shown as on only while the agent is: switched off, a listed coin offers the button again (an add switches it on).
   const keepGrad = r => { gradWatched.clear(); if (r.enabled) for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
+  // Each sign-in state's read takes a number: an answer that arrives after a sign-out or a switch of account is dropped.
+  let gradSeq = 0;
   async function loadGradWatch() {
     // Signed out (or another account): nothing shows as on; the Live card's next redraw (every 10 seconds) shows the buttons.
+    const seq = ++gradSeq;
     gradWatched.clear();
     if (!window.RB.signedIn()) return;
-    try { keepGrad(await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
+    try { const r = await api('GET', '/v1/graduation-watch'); if (seq === gradSeq) keepGrad(r); } catch { /* the buttons still work */ }
   }
   function gradButton(chain, i) {
     if (!['virtuals', 'fourmeme', 'pumpfun'].includes(i.launchpad)) return null;
@@ -146,8 +149,10 @@
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
       b.disabled = true;
+      const seq = gradSeq;
       try {
-        keepGrad(await api('POST', '/v1/graduation-watch', { chain, token: i.token }));
+        const r = await api('POST', '/v1/graduation-watch', { chain, token: i.token });
+        if (seq === gradSeq) keepGrad(r);
         b.replaceWith(gradOn());
         say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'} and the curve coins you hold: an alert at 90% sold, and when each graduates.`, 'ok');
       } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }

@@ -299,12 +299,17 @@ async function update(accountId, agentId, body = {}) {
 async function raise(accountId, alerts) {
   const ids = [];
   for (const a of alerts) {
+    // A coin's graduation is one alert, whichever agent saw it first (Meme Watch's key). If Graduation Watch told it for
+    // a listed coin the account has bought since, Meme Watch's sale is added to it (it isn't sent again).
     const { rows } = await db.query(
       `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (account_id, dedupe_key) DO UPDATE SET detail = monitor_alerts.detail || jsonb_build_object('sell', EXCLUDED.detail->'sell')
+         WHERE monitor_alerts.kind = 'graduation_watch' AND EXCLUDED.kind = 'meme_watch' AND EXCLUDED.detail ? 'sell' AND NOT monitor_alerts.detail ? 'sell'
+       RETURNING id, (xmax = 0) AS inserted`,
       [accountId, a.wallet, a.kind, a.severity, a.title.slice(0, 200), JSON.stringify(a.detail || {}), a.dedupe],
     );
-    if (rows.length) ids.push(rows[0].id);
+    if (rows[0]?.inserted) ids.push(rows[0].id);
   }
   if (ids.length) await require('../alerts/dispatch').enqueue(ids);
   return ids.length;
