@@ -133,26 +133,76 @@
   const gradOn = () => el('span', { class: 'small muted grad-on' }, 'Graduation alert on');
   // Shown as on only while the agent is: switched off, a listed coin offers the button again (an add switches it on).
   const keepGrad = r => { gradWatched.clear(); if (r.enabled) for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
+  // Answers that arrive late are dropped: one from before a sign-out or a switch of account (gradGen counts sign-in
+  // states), or one sent before an answer already shown (gradReq numbers each request; gradShown is the latest shown).
+  let gradGen = 0, gradReq = 0, gradShown = 0;
+  const showGrad = (gen, req, r) => { if (gen === gradGen && req > gradShown) { gradShown = req; keepGrad(r); } };
   async function loadGradWatch() {
+    // Signed out (or another account): nothing shows as on; the Live card's next redraw (every 10 seconds) shows the buttons.
+    const gen = ++gradGen;
+    const req = ++gradReq;
+    gradWatched.clear();
     if (!window.RB.signedIn()) return;
-    try { keepGrad(await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
+    try { showGrad(gen, req, await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
   }
   function gradButton(chain, i) {
     if (!['virtuals', 'fourmeme', 'pumpfun'].includes(i.launchpad)) return null;
     if (gradWatched.has(gradKey(chain, i.token))) return gradOn();
-    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'An alert when 90% of its curve is sold, and when it graduates' }, 'Alert me at graduation');
+    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'Switches Graduation Watch on: an alert when 90% of its curve is sold, and when it graduates, for this coin and the ones you hold' }, 'Alert me at graduation');
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
       b.disabled = true;
+      const gen = gradGen;
+      const req = ++gradReq;
       try {
-        keepGrad(await api('POST', '/v1/graduation-watch', { chain, token: i.token }));
+        const r = await api('POST', '/v1/graduation-watch', { chain, token: i.token });
+        if (gen !== gradGen) return; // signed out or switched account meanwhile: the next redraw shows that state
+        showGrad(gen, req, r);
+        gradWatched.add(gradKey(chain, i.token)); // added and switched on, whichever answer is shown
         b.replaceWith(gradOn());
-        say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'}: an alert at 90% sold, and when it graduates.`, 'ok');
-      } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
+        say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'} and the curve coins you hold: an alert at 90% sold, and when each graduates.`, 'ok');
+      } catch (err) { if (gen !== gradGen) return; b.disabled = false; say('v-msg', err.message, 'bad'); }
     });
     return b;
   }
   window.RB.onSignedIn(loadGradWatch);
+
+  /* New Graduations: one tap above "Just graduated" switches the agent on (alerts for coins that graduate and pass the checks). */
+  const ngBox = el('p', { class: 'small', id: 'v-newgrad' });
+  $('v-grad')?.before(ngBox);
+  const ngOn = () => ngBox.replaceChildren(el('span', { class: 'small muted' }, 'Alerts on for new graduations that pass RektBull\'s checks. '), el('a', { class: 'small', href: '/agents#agent-new_graduations' }, 'Change it'));
+  function ngOff() {
+    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'An alert when a coin graduates and passes RektBull\'s token, bundle and mint checks; at most 10 a day' }, 'Tell me about new graduations');
+    b.addEventListener('click', async () => {
+      if (!window.RB.signedIn()) { $('hdr-connect')?.click(); return; }
+      b.disabled = true;
+      const seq = ngSeq;
+      try {
+        await api('PATCH', '/v1/my-agents/new_graduations', { enabled: true });
+        if (seq !== ngSeq) return; // signed out or switched account meanwhile: the reload shows the new state
+        ngSeq++; // a read sent before this answer is older: it's dropped
+        ngOn();
+        say('v-msg', 'New Graduations is on: an alert when a coin graduates and passes RektBull\'s checks, at most 10 a day. Most new coins fall soon after they graduate; nothing here is financial advice.', 'ok');
+      } catch (err) { if (seq !== ngSeq) return; b.disabled = false; say('v-msg', err.message, 'bad'); }
+    });
+    ngBox.replaceChildren(b);
+  }
+  // Each sign-in state's read takes a number, and so does a switch-on: an answer that arrives after a sign-out, a switch
+  // of account or a newer answer is dropped.
+  let ngSeq = 0;
+  async function loadNewGrad() {
+    const seq = ++ngSeq;
+    if (!window.RB.signedIn()) return ngOff();
+    try {
+      const agents = (await api('GET', '/v1/my-agents')).agents || [];
+      if (seq !== ngSeq) return;
+      const a = agents.find(x => x.id === 'new_graduations');
+      if (!a) return ngBox.replaceChildren(); // hidden by RektBull for now
+      if (a.enabled) ngOn(); else ngOff();
+    } catch { if (seq === ngSeq) ngOff(); }
+  }
+  window.RB.onSignedIn(loadNewGrad);
+  loadNewGrad();
 
   function liveItem(chain, i, kind, first) {
     const fresh = !first && !known.has(`${kind}:${i.token}`);

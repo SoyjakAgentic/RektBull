@@ -246,14 +246,19 @@ async function solanaData(token) {
 
 /* ── the analysis (pure apart from the funding and busy lookups) ─────── */
 
-/** Walks addr's funding chain back up to HOPS steps; the path to the deployer, or null. */
-async function traceToDeployer(d, addr) {
+/**
+ * Walks addr's funding chain back up to HOPS steps: the path to the deployer, null when it doesn't lead there, or
+ * { unread: { address, reason } } when a funding read on the way failed, so the link is unknown (#236 review). An early
+ * buyer's own funding is already reported when it fails (reported: true), so only the hops after it are.
+ */
+async function traceToDeployer(d, addr, { reported = false } = {}) {
   if (!d.deployer) return null;
   const path = [addr];
   let cur = addr;
   for (let hop = 1; hop <= HOPS; hop++) {
     const f = await d.funding(cur);
-    if (!f || f.old || f.error || !f.funder) return null;
+    if (f?.error) return hop > 1 || !reported ? { unread: { address: cur, reason: f.error } } : null;
+    if (!f || f.old || !f.funder) return null;
     path.push(f.funder);
     if (f.funder.toLowerCase() === d.deployer.toLowerCase()) return { hops: hop, path };
     cur = f.funder;
@@ -275,6 +280,13 @@ async function analyse(d) {
   }
   const bought = buyers.reduce((t, b) => t + b.bought, 0n);
 
+  // A funding read that failed further back on a trace: whether that wallet links to the deployer isn't known.
+  const traced = new Set();
+  const traceGap = u => {
+    if (traced.has(u.address)) return;
+    traced.add(u.address);
+    notChecked.push({ check: `the funding of ${short(u.address)}, on the way back to the deployer`, reason: u.reason });
+  };
   // Group by funder; a funder that is busy (an exchange or a service) is named, not counted.
   const byFunder = new Map();
   for (const b of buyers) {
@@ -300,7 +312,10 @@ async function analyse(d) {
       const ts = ws.map(w => w.funding.at).filter(Boolean);
       return ts.length ? Math.round((Math.max(...ts) - Math.min(...ts)) / 360000) / 10 : null;
     })();
-    g.linked_to_deployer = d.deployer && funder.toLowerCase() === d.deployer.toLowerCase() ? { hops: 1, path: [ws[0].address, funder] } : await traceToDeployer(d, funder).then(t => (t ? { hops: t.hops + 1, path: [ws[0].address, ...t.path] } : null));
+    const t = d.deployer && funder.toLowerCase() === d.deployer.toLowerCase() ? null : await traceToDeployer(d, funder);
+    if (t?.unread) traceGap(t.unread);
+    g.linked_to_deployer = d.deployer && funder.toLowerCase() === d.deployer.toLowerCase() ? { hops: 1, path: [ws[0].address, funder] }
+      : t && !t.unread ? { hops: t.hops + 1, path: [ws[0].address, ...t.path] } : null;
     groups.push(g);
   }
   groups.sort((a, b) => (b.bought_pct || 0) - (a.bought_pct || 0));
@@ -309,7 +324,8 @@ async function analyse(d) {
   const linked = [];
   for (const b of buyers) {
     if (b.from_deployer) { linked.push({ wallet: b.address, how: 'received the token straight from the deployer', hops: 0, bought_pct: pct(b.bought, d.supply) }); continue; }
-    const t = await traceToDeployer(d, b.address);
+    const t = await traceToDeployer(d, b.address, { reported: true });
+    if (t?.unread) { traceGap(t.unread); continue; }
     if (t) linked.push({ wallet: b.address, how: `funded from the deployer in ${t.hops} step${t.hops === 1 ? '' : 's'}`, hops: t.hops, path: t.path, bought_pct: pct(b.bought, d.supply) });
   }
 

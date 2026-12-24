@@ -53,13 +53,13 @@
     const form = el('form', { class: 'row tokens-add' }, chain, addr, add);
     form.addEventListener('submit', e => {
       e.preventDefault();
-      save(a, { tokens: [...a.tokens, { chain: chain.value, token: addr.value.trim() }], enabled: true }, add);
+      save(a, { tokens: [...a.tokens, { chain: chain.value, token: addr.value.trim() }], tokens_from: a.tokens, enabled: true }, add);
     });
     return el('div', { class: 'tokens' },
       a.tokens.length ? el('ul', { class: 'plain' }, ...a.tokens.map((t, i) => el('li', {},
         el('a', { href: a.id === 'graduation_watch' ? (t.chain === 'solana' ? `/safety?chain=solana&token=${encodeURIComponent(t.token)}#check-card` : `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}`) : `/safety?chain=${t.chain}&token=${encodeURIComponent(t.token)}#check-card`, class: 'mono' }, `${t.label || short(t.token)}`),
         ` on ${CHAINS[t.chain] || t.chain} `,
-        el('button', { class: 'link', type: 'button', onclick: e => save(a, { tokens: a.tokens.filter((_, j) => j !== i) }, e.target) }, 'Remove')))) : null,
+        el('button', { class: 'link', type: 'button', onclick: e => save(a, { tokens: a.tokens.filter((_, j) => j !== i), tokens_from: a.tokens }, e.target) }, 'Remove')))) : null,
       el('p', { class: 'small muted' }, `${a.tokens.length} of ${a.max_tokens} tokens.`),
       form);
   }

@@ -65,12 +65,18 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   const ma = require('../src/services/myAgents');
   const gw = require('../src/services/graduationWatch');
   gw.CURVE_CACHE_S = 0; // every pass reads the stand-ins afresh
-  const acct = async w => (await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [w])).rows[0].id;
+  // Graduation Watch is opt-in: each account here switches it on, as the agent's card or "Alert me at graduation" does.
+  const acct = async (w, { on = true } = {}) => {
+    const id = (await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [w])).rows[0].id;
+    if (on) await ma.update(id, 'graduation_watch', { enabled: true });
+    return id;
+  };
+  const z = await acct(`0x${'21'.repeat(20)}`, { on: false }); // holds VIRT, never switched it on: not watched
   const a = await acct(`0x${'ab'.repeat(20)}`); // holds VIRT and the pump.fun coin
   const b = await acct(`0x${'cd'.repeat(20)}`); // lists FOUR
   const c = await acct(`0x${'ef'.repeat(20)}`); // holds VIRT, switched it off
   await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 1000, 10), ($1, 'solana', $3, 1000, 10), ($4, 'base', $2, 5, 1),
-    ($1, 'base', '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 1000000, 1)`, [a, VIRT, PUMP_COIN, c]);
+    ($1, 'base', '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 1000000, 1), ($5, 'base', $2, 5, 1)`, [a, VIRT, PUMP_COIN, c, z]);
   await ma.update(c, 'graduation_watch', { enabled: false });
 
   // The list: only coins on a curve now, only on Base, BNB Chain and Solana.
@@ -160,7 +166,7 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.equal(kept.state, 'curve', 'the add\'s read is kept');
   curves[V4] = { launchpad: 'virtuals', state: 'graduated' };
   await gw.tick();
-  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${V4}:graduated`), 'graduated before the first pass: told');
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `meme:base:${V4}:graduated`), 'graduated before the first pass: told');
 
   // A new coin's first read failing: nothing is recorded, and it's read again on the next pass (not "not a curve coin").
   const FR = T(0xa50a);
@@ -211,7 +217,18 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [KC])).rows[0].state, 'curve', 'never downgraded to "not a curve coin"');
   curves[KC] = { launchpad: 'virtuals', state: 'graduated' };
   await gw.tick();
-  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${KC}:graduated`), 'its graduation told');
+  assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `meme:base:${KC}:graduated`), 'its graduation told');
+  // Bought since: Meme Watch's graduation alert for it isn't a second one, but its sale is added to the one told.
+  const kcAlert = async () => (await db.query(`SELECT id, kind, detail FROM monitor_alerts WHERE account_id = $1 AND dedupe_key = $2`, [d, `meme:base:${KC}:graduated`])).rows;
+  const [kcBefore] = await kcAlert();
+  assert.equal(kcBefore.detail.sell, undefined, 'a listed coin\'s alert has no sale');
+  const kcSell = `/trade?chain=base&token=${KC}&side=sell&fraction=100#trade-card`;
+  assert.equal(await ma.raise(d, [{ kind: 'meme_watch', severity: 'medium', wallet: '', title: 'KC on base: it graduated', detail: { sell: kcSell }, dedupe: `meme:base:${KC}:graduated` }]), 0, 'not raised again');
+  assert.deepEqual((await kcAlert()).map(x => [x.id, x.kind, x.detail.sell]), [[kcBefore.id, 'graduation_watch', kcSell]], 'the same alert, now with the sale');
+  assert.equal(require('../src/alerts/format').message({ ...kcBefore, detail: { ...kcBefore.detail, sell: kcSell }, wallet: '', severity: 'medium', title: 'x' }).action, 'Review the sell');
+  // Any other repeat changes nothing.
+  assert.equal(await ma.raise(d, [{ kind: 'meme_watch', severity: 'medium', wallet: '', title: 'KC on base: it graduated', detail: { sell: '/elsewhere' }, dedupe: `meme:base:${KC}:graduated` }]), 0);
+  assert.equal((await kcAlert())[0].detail.sell, kcSell);
 
   // An add saving the coin on its curve while a pass is under way, then the pass reading it graduated: decided against the
   // row as stored, so its graduation is kept and told (the pass's own snapshot had no row).
@@ -261,4 +278,102 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   const g2 = (await db.query(`SELECT a.dedupe_key, count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1 AND a.dedupe_key LIKE $2 GROUP BY a.dedupe_key ORDER BY 1`, [e, `%${G2}%`])).rows;
   assert.deepEqual(g2.map(x => [x.dedupe_key, x.n]), [[`grad:base:${G2}:about`, 1], [`meme:base:${G2}:graduated`, 1]], 'the 90% alert queued after all, and the graduation');
+
+  assert.equal((await alerts()).filter(x => x.account === Number(z)).length, 0, 'a holder who never switched it on is told nothing');
+
+  // A channel verified after an alert was raised isn't sent it by the retry (it had no channel then).
+  const h = await acct(`0x${'9a'.repeat(20)}`);
+  const H1 = T(0xa50b);
+  curves[H1] = { launchpad: 'virtuals', state: 'curve', progress: 96 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [h, H1]);
+  await gw.tick();
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '44', now())`, [h]);
+  await gw.tick();
+  // Nor when the account had another channel then, which wanted only critical alerts (the retry picks the alert for that
+  // one; the queue sends it only to channels from before it).
+  const H2 = T(0xa511);
+  const h2 = await acct(`0x${'9b'.repeat(20)}`);
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '45', now())`, [h2]);
+  curves[H2] = { launchpad: 'virtuals', state: 'curve', progress: 97 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [h2, H2]);
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '46', now())`, [h2]);
+  await gw.tick();
+  const h2d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [h2])).rows.map(r => r.target);
+  assert.deepEqual(h2d, ['45'], 'queued to the channel it had, not the one linked since');
+  const hd = (await db.query(`SELECT count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1`, [h])).rows[0].n;
+  assert.equal(hd, 0, 'an older alert isn\'t sent to a channel linked after it');
+  // A channel linked again while active (Telegram re-linked, email confirmed again) keeps when it was first verified, so
+  // the retry still sends it an alert from before; one switched off and on again counts as verified now.
+  const channels = require('../src/alerts/channels');
+  const H3 = T(0xa512);
+  const h3 = await acct(`0x${'9c'.repeat(20)}`);
+  const first = await channels.upsertVerified(h3, 'telegram', '47', null);
+  const offOn = await channels.upsertVerified(h3, 'telegram', '48', null);
+  await db.query(`UPDATE alert_channels SET verified_at = now() - interval '1 minute' WHERE id = ANY($1::bigint[])`, [[first.id, offOn.id]]);
+  curves[H3] = { launchpad: 'virtuals', state: 'curve', progress: 97 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [h3, H3]);
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  await db.query(`UPDATE alert_channels SET disabled_at = now() WHERE id = $1`, [offOn.id]);
+  const relinked = await channels.upsertVerified(h3, 'telegram', '47', null);
+  const back = await channels.upsertVerified(h3, 'telegram', '48', null);
+  assert.equal(relinked.verified_at.getTime(), (await db.query('SELECT verified_at FROM alert_channels WHERE id = $1', [first.id])).rows[0].verified_at.getTime());
+  assert.ok(Date.now() - back.verified_at.getTime() < 30000 && !back.disabled_at, 'switched on again: verified now');
+  await gw.tick();
+  const h3d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [h3])).rows.map(r => r.target);
+  assert.deepEqual(h3d, ['47'], 'sent to the channel linked again, not to the one switched back on since');
+
+  // Listed, not held: its graduation goes under Meme Watch's key too, so a later buy can't bring a second one.
+  const LO = T(0xa50c);
+  curves[LO] = { launchpad: 'virtuals', state: 'curve', progress: 50 };
+  await gw.addCoin(h, 'base', LO);
+  curves[LO] = { launchpad: 'virtuals', state: 'graduated' };
+  await gw.tick(); await gw.tick();
+  assert.ok((await alerts()).some(x => x.account === Number(h) && x.dedupe_key === `meme:base:${LO}:graduated`), 'one key for listed and held');
+
+  // The worker storing a coin graduated (no time: it hadn't seen its curve) while an add was reading it on its curve: the
+  // add gives it the time, so its graduation is told.
+  const RG = T(0xa50d);
+  curves[RG] = { launchpad: 'virtuals', state: 'curve', progress: 40 };
+  const realV5b = lp.virtualsV5Curve;
+  lp.virtualsV5Curve = async token => {
+    const r = await realV5b(token);
+    if (token === RG) await db.query(`INSERT INTO graduation_coins (chain, token, launchpad, state, checked_at) VALUES ('base', $1, 'virtuals', 'graduated', now())`, [RG]);
+    return r;
+  };
+  await gw.addCoin(h, 'base', RG);
+  lp.virtualsV5Curve = realV5b;
+  curves[RG] = { launchpad: 'virtuals', state: 'graduated' };
+  const { rows: [rg] } = await db.query(`SELECT state, graduated_at FROM graduation_coins WHERE token = $1`, [RG]);
+  assert.deepEqual([rg.state, !!rg.graduated_at], ['graduated', true], 'given its graduation time');
+  await gw.tick();
+  assert.ok((await alerts()).some(x => x.account === Number(h) && x.dedupe_key === `meme:base:${RG}:graduated`), 'and told');
+
+  // The agents page's edits write only what they set: a switch leaves the list as stored, and a list edit whose read
+  // was overtaken (a coin added from the Live card while its new coin was being read) is refused, not saved over it.
+  const LA = T(0xa50e), LN = T(0xa50f);
+  curves[LA] = { launchpad: 'virtuals', state: 'curve', progress: 20 };
+  curves[LN] = { launchpad: 'virtuals', state: 'curve', progress: 25 };
+  const listed = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens;
+  const realCheck = gw.checkAddable;
+  gw.checkAddable = async (chain, token) => { if (token === LN) await gw.addCoin(h, 'base', LA); return realCheck(chain, token); };
+  await assert.rejects(ma.update(h, 'graduation_watch', { tokens: [...listed, { chain: 'base', token: LN }] }), err => err.status === 409 && /changed since it was loaded/.test(err.message));
+  gw.checkAddable = realCheck;
+  await ma.update(h, 'graduation_watch', { enabled: true });
+  const keptNow = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens.map(x => x.token);
+  assert.ok(keptNow.includes(LA) && !keptNow.includes(LN), 'the coin added meanwhile kept, through the refused edit and a switch');
+  // A page showing the list from before a coin was added (another tab, the Live card): its removal is refused.
+  const shown = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens;
+  const LB = T(0xa510);
+  curves[LB] = { launchpad: 'virtuals', state: 'curve', progress: 30 };
+  await gw.addCoin(h, 'base', LB);
+  await assert.rejects(ma.update(h, 'graduation_watch', { tokens: shown.slice(1), tokens_from: shown }), err => err.status === 409);
+  const fresh = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens;
+  assert.ok(fresh.some(x => x.token === LB), 'the added coin kept');
+  const after = await ma.update(h, 'graduation_watch', { tokens: fresh.filter(x => x.token !== LB), tokens_from: fresh });
+  assert.ok(!after.tokens.some(x => x.token === LB), 'an edit from the list as stored is saved');
 });

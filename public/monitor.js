@@ -134,7 +134,8 @@
       el('div', {}, el('span', { class: 'sev-badge ' + a.severity }, a.severity), el('span', { class: 'title' }, a.title)),
       el('div', { class: 'when' }, `${short(a.wallet)} · ${ago(a.created_at)}`),
       a.detail?.reasons?.length ? el('ul', { class: 'reasons' }, a.detail.reasons.map(r => el('li', {}, r.text, ' ', el('span', { class: 'source' }, `(${r.source})`)))) : null,
-      a.kind !== 'depeg' && !(a.kind === 'watching_started' && !a.detail?.risky?.length) ? el('button', { class: 'link', onclick: () => review(a.wallet) }, 'Review and revoke') : null)));
+      a.links ? el('div', { class: 'links' }, ...a.links.flatMap((l, n) => [n ? ' · ' : '', el('a', { href: l.path }, l.label)]))
+        : a.kind !== 'depeg' && !(a.kind === 'watching_started' && !a.detail?.risky?.length) ? el('button', { class: 'link', onclick: () => review(a.wallet) }, 'Review and revoke') : null)));
   }
 
   // Opens the approval cleanup for that wallet (covered by Safety Pro).

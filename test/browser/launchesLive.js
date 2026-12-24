@@ -14,7 +14,9 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
+// One user's page makes more reads a minute here than a person would (each step reloads it, the clock runs fast): the
+// limit per address is raised, as for the predictions page's script.
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMIT_PER_MINUTE: '600' });
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 const ago = s => new Date(Date.now() - s * 1000).toISOString();
 
@@ -106,7 +108,7 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.reload();
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).click();
     await page.locator('#v-near li:first-child .grad-on').waitFor();
-    assert.match(await page.textContent('#v-msg'), /Graduation Watch is on for CURVE: an alert at 90% sold, and when it graduates/);
+    assert.match(await page.textContent('#v-msg'), /Graduation Watch is on for CURVE and the curve coins you hold: an alert at 90% sold, and when each graduates/);
     const { rows: [gs] } = await db.query(`SELECT enabled, settings FROM agent_settings WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
     assert.deepEqual([gs.enabled, gs.settings.tokens.map(t => [t.chain, t.token, t.label])], [true, [['base', addr(0x507), 'CURVE']]]);
     await page.reload();
@@ -117,6 +119,37 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.reload();
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
     console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
+
+    // New Graduations: one tap above "Just graduated" switches the agent on; shown as on after a reload.
+    await page.locator('#v-newgrad button', { hasText: 'Tell me about new graduations' }).click();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    assert.match(await page.textContent('#v-msg'), /New Graduations is on: an alert when a coin graduates and passes RektBull's checks, at most 10 a day/);
+    const { rows: [ng] } = await db.query(`SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = 'new_graduations'`, [acct.id]);
+    assert.equal(ng.enabled, true);
+    await page.reload();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    console.log('✔ "Tell me about new graduations": New Graduations switched on with one tap');
+
+    // A read still on its way when the session ends (here a 401; connecting another wallet is the same) is dropped: the
+    // card doesn't show the earlier session's coins as on.
+    await db.query(`UPDATE agent_settings SET enabled = true WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
+    let hold;
+    const heldRead = new Promise(r => { hold = r; });
+    await page.route('**/v1/graduation-watch', route => hold(route));
+    await page.reload();
+    const held = await heldRead;
+    await page.route('**/v1/my-agents', route => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"unauthorized"}' }));
+    await page.evaluate(() => window.RB.api('GET', '/v1/my-agents').catch(() => null));
+    assert.equal(await page.evaluate(() => window.RB.signedIn()), false, 'the 401 ended the session');
+    await page.unroute('**/v1/my-agents');
+    const answered = page.waitForResponse('**/v1/graduation-watch');
+    await held.continue();
+    await answered;
+    await page.clock.runFor(10500);
+    await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
+    assert.equal(await page.locator('#v-near .grad-on').count(), 0, 'nothing shown as on for the session that ended');
+    await page.unroute('**/v1/graduation-watch');
+    console.log('✔ a read answered after the session ended isn\'t shown');
 
     await page.selectOption('#v-chain', 'bsc');
     await page.locator('#v-new .live-top strong', { hasText: 'FOUR' }).waitFor();

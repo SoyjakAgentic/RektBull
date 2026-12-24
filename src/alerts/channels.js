@@ -44,7 +44,11 @@ async function useCode(c, kind) {
 async function upsertVerified(accountId, kind, target, label) {
   const { rows } = await db.query(
     `INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, $2, $3, $4, now())
-     ON CONFLICT (account_id, kind, target) DO UPDATE SET verified_at = now(), disabled_at = NULL, disabled_reason = NULL, label = COALESCE(EXCLUDED.label, alert_channels.label)
+     ON CONFLICT (account_id, kind, target) DO UPDATE SET
+       -- linked again while active: it keeps the time it was first verified (an unsent alert from before still goes to it);
+       -- re-enabled after it was switched off: verified now, so alerts from while it was off aren't sent to it
+       verified_at = CASE WHEN alert_channels.disabled_at IS NULL AND alert_channels.verified_at IS NOT NULL THEN alert_channels.verified_at ELSE now() END,
+       disabled_at = NULL, disabled_reason = NULL, label = COALESCE(EXCLUDED.label, alert_channels.label)
      RETURNING *`,
     [accountId, kind, target, label],
   );
@@ -207,6 +211,6 @@ async function remove(accountId, id) {
 }
 
 module.exports = {
-  list, startTelegram, telegramUpdate, startEmail, confirmEmail, unsubscribe, unsubscribeUrl, unsubscribeToken,
+  list, upsertVerified, startTelegram, telegramUpdate, startEmail, confirmEmail, unsubscribe, unsubscribeUrl, unsubscribeToken,
   addPush, update, remove, ChannelRefused, SEVERITIES,
 };
