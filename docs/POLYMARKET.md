@@ -239,7 +239,8 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
 **When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
 acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks
 (the answer names that wallet and that list; if either has changed by the time it arrives, the page asks again); then it
-ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its follows
+ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled, and so are
+copied sales queued to try again, for good: below). Its follows
 stop copying automatically (copying by hand, which the user's own wallet signs, carries on). Positions and orders already on the venue stay in that wallet's account there. To remove
 RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking. A Session Key being
 recorded at that moment (`auto.start`) checks, in its own transaction and with the account row locked as the unlink
@@ -404,7 +405,9 @@ never waits.
   of theirs there is copied in its own order, never after a sale that came before it. A sale that can't be tried again
   for that reason doesn't take a place in the pass's batch of traders to try. The try takes over the same copy order, so a trade is still copied at most once. A try that
   fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
-  The page says so, and that the user can sell it themselves to get out now. Under each such sale the page shows
+  So does a revoke: a try belongs to the automatic trading it was recorded under, so once the account's key was revoked
+  after it (automatic trading stopped, or the wallet unlinked), it's never made, even under a key authorized since
+  (#240 review). The page says so, and that the user can sell it themselves to get out now. Under each such sale the page shows
   whether another try is coming (about when, and the last moment one is made) or that there are no more tries, by the
   same rule the pass goes by (`retry` in the overview's copy orders): a try due only once the trader's sale is too old
   to copy is never made, so it isn't announced (#228 review).
@@ -420,7 +423,9 @@ never waits.
   stopped sender that ever got going again, even before the try again starts, signs nothing (its hash isn't kept),
   changes nothing, and can't end the try again. `auto.reconcile`'s own sweep of rows left `sending` ten minutes on,
   which runs before the pass, does the same with a sale never signed: marked failed and due, its stopped try retired,
-  so with a copy window longer than ten minutes it's still tried again while the trader's sale is recent.
+  so with a copy window longer than ten minutes it's still tried again while the trader's sale is recent. A read that
+  stalled records a trade it didn't get to copy as skipped only if the trade has no copy order yet: one the recovery
+  queued to try again stays due (#240 review).
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this

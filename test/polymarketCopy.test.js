@@ -1044,6 +1044,53 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
       assert.equal((await shown()).retry, undefined, 'due as the window ends: no try');
       await db.query('UPDATE polymarket_copy_orders SET retry_at = to_timestamp($2 + 25) WHERE id = $1', [failed.id, until]);
       assert.equal((await shown()).retry, undefined, 'due after it: no try');
+      await db.query('DELETE FROM polymarket_copy_orders WHERE id = $1', [failed.id]);
+
+      // #240 review: a stalled read's 'skipped' for a trade is only recorded if the trade has no copy order yet. A sale the
+      // recovery queued to try again (its sender, stopped, handed it over) stays due.
+      await bought();
+      const hsig = await signal();
+      const { rows: [handed] } = await db.query(
+        `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, shares, status, error, retry_at, attempt)
+         VALUES ($1, $2, $3, $4, $5, 'SELL', 'alpha', $6, 'Yes', 20, 'failed', 'nothing was sold yet. RektBull tries again', now(), $7) RETURNING *`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, hsig.id, ASSET, crypto.randomUUID()]);
+      const { rows: [live] } = await db.query('SELECT * FROM polymarket_copy_follows WHERE id = $1', [follow.id]);
+      assert.equal(await copy._stalled(live, hsig), null, 'nothing recorded over it');
+      const kept = await get(handed.id);
+      assert.equal(kept.status, 'failed'); assert.ok(kept.retry_at, 'still due'); assert.equal(kept.attempt, handed.attempt);
+      n = sent.length;
+      await copy.tick();
+      assert.equal(sent.length, n + 1, 'and sold on the try again');
+      assert.equal((await get(handed.id)).status, 'filled');
+
+      // #240 review: a retry belongs to the automatic trading it was recorded under. Once the account's key is revoked
+      // after it (automatic trading stopped, or the wallet unlinked), it's never tried, even under a key authorized since.
+      await bought();
+      const ksig = await signal();
+      const { rows: [queued] } = await db.query(
+        `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, shares, status, error, retry_at, attempt, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'SELL', 'alpha', $6, 'Yes', 20, 'failed', 'nothing was sold yet. RektBull tries again', now(), $7, now() - interval '1 minute') RETURNING *`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ksig.id, ASSET, crypto.randomUUID()]);
+      const oldKey = crypto.randomUUID();
+      await db.query(
+        `INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, status, created_at, ended_at)
+         SELECT $1, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd, 'revoked', now() - interval '1 hour', now() - interval '30 seconds' FROM polymarket_sessions WHERE id = $2`,
+        [oldKey, sess.id]);
+      try {
+        n = sent.length;
+        await copy.tick();
+        assert.equal(sent.length, n, 'not tried under the key authorized since');
+        const ended = await get(queued.id);
+        assert.equal(ended.status, 'failed'); assert.equal(ended.retry_at, null, 'and never again');
+        assert.match(ended.error, /automatic trading was stopped before RektBull could try again: nothing was sold/);
+        assert.equal((await copy.overview(acct)).copies.find(c => c.id === queued.id).retry, undefined, 'the page says no try is coming');
+        // One recorded after that revoke is tried as usual.
+        await db.query(`UPDATE polymarket_copy_orders SET retry_at = now(), created_at = now() WHERE id = $1`, [queued.id]);
+        await copy.tick();
+        assert.equal(sent.length, n + 1, 'a retry recorded after the revoke is tried');
+      } finally {
+        await db.query('DELETE FROM polymarket_sessions WHERE id = $1', [oldKey]);
+      }
     } finally {
       answer = answer0; markets.positionsFor = positionsFor0; desk.context = context0; env.polymarketCopyMaxAgeS = maxAge0;
       chainShares.delete(LEADER.toLowerCase()); positions.set(LEADER, 0);
