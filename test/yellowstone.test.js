@@ -7,7 +7,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 
-Object.assign(process.env, { DATABASE_URL: process.env.TEST_DATABASE_URL || '', JWT_SECRET: 'test-secret' });
+// No database: these tests need none, and one hung the whole run (CI, 24 December 2026). The first mocks setTimeout, and
+// a usage write (usage.track) that finished while it was mocked left the pool's idle timer for that connection a mocked
+// one, discarded when the test ended: the connection was never closed and the process never exited.
+Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test-secret' });
 const env = require('../src/config/env');
 const yellowstone = require('../src/providers/yellowstone');
 
