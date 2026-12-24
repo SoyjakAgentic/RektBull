@@ -23,6 +23,8 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
 | 18 | Up or Down: short crypto rounds on Polymarket | Code | Approved 22 Dec 2026; to build after items 12, 13, 10 and 9 |
+| 19 | Trading bots (as 3Commas offers them) | Owner (when, the exceptions, the fee); code | Explored 23 Dec 2026; when to build: to be decided |
+| 20 | Live trading charts | Owner (when); code | Explored 23 Dec 2026; when to build: to be decided |
 
 ## 1. Key storage for the agent keys
 
@@ -598,3 +600,55 @@ audit, and likely a gambling licence; not planned.
   its fees on them.
 - **Order (decided 22 December 2026):** after items 12, 13, 10 and 9 (smaller fixes about recording and permissions),
   before items 8, 1, 2, 7, 15 and 16. It adds no new kind of risk, so launch doesn't wait on it.
+
+## 19. Trading bots (as 3Commas offers them)
+
+Asked by the owner, 23 December 2026: could the terminal offer 3Commas-style bots? **Yes for most of them, but not
+3Commas' way**: 3Commas holds users' exchange API keys and trades their CEX accounts, which CLAUDE.md forbids (and in
+late 2022 a large set of its users' keys leaked). Built on RektBull's own rails instead, from a read of
+docs/MEME_ROUTER.md, docs/SOLANA_ORDERS.md and docs/HYPERLIQUID.md on 23 December 2026. **When to build each is to be
+decided.**
+
+| Bot | How it fits | What it needs |
+|---|---|---|
+| SmartTrade (take-profits in steps, stop-loss, trailing) | Mostly built: the Meme Router's and the Solana order program's exits, and the perps pages' stop-losses and take-profits | Polish only |
+| Spot DCA (a first buy, more buys as the price drops, a take-profit on the average) | Orders the user signs up front on the Meme Router (Base, BNB Chain) and the Solana order program: each further buy a limit order at its level; each level's size is fixed, so the average after each fill is known when signing, and the user signs one take-profit per fill state. Worst case stays "filled at the user's own price" | No new exception, no contract change |
+| DCA over time ("$50 of X every day") | The same: N signed orders with staggered `validAfter`, each with the user's highest price | No new exception |
+| DCA on perps (Hyperliquid, Aster, GMX) | The same agent keys, terms and limits; the orders are the immediate-or-cancel kind those keys already place | Owner: widen those exceptions (they name the AI's and copy trading's trades) to bots the user sets up |
+| Signal bots (a TradingView alert opens or closes) | On perps: a webhook with a secret per bot, idempotent and rate-limited, into the automatic order path, checked against the user's signed terms. On spot it would need the budget contracts | Owner: the same widening; the fee below |
+| Grid | Hard. A router order counts its fills up to `amountIn` and can't be refilled, so a running spot grid needs re-signing or a contract change (refillable orders, then an audit). On Hyperliquid it needs resting orders, which its exception doesn't allow (every automatic order is immediate-or-cancel within `HL_AUTO_PRICE_BAND_BPS`) | A contract change and audit, or a wider Hyperliquid exception |
+| CEX API keys, options bots | Not compatible with CLAUDE.md | Not planned |
+
+- **Fees:** no subscriptions (no recurring pulls). The fees on fills already there: the routers' 1% on spot, the
+  builder and UI fees on perps. **Owner to decide:** is a bot the user sets up a trade "the user decides" (0.025% on
+  perps) or one "RektBull decides" (0.05% to open, 0.10% to close at a profit)? A prepaid "Bots pass" is another way.
+- **Before building spot DCA:** check that the Meme Router fills an order between two of its base assets (USDC to
+  WETH, for "buy ETH every day"), and how many signatures a long ladder asks of the user.
+- **Recommended order:** spot DCA (by price steps and over time) first; then perps DCA and signal bots, once the owner
+  has widened the exceptions and chosen the fee; grid only if users ask for it.
+- **When:** to be decided with the owner, with item 20, once the open PRs (#224, #225, #226, #228) are merged.
+
+## 20. Live trading charts
+
+Asked by the owner, 23 December 2026: are there live trading charts on the terminal? **Only on the token page**, from
+a read of the pages on main that day:
+
+- **The token page (`/token`)**: candles RektBull draws itself (no third-party frame or script) from GeckoTerminal's
+  figures for the token's most liquid pool, the source named under the chart; 1-minute, 5-minute, hourly and daily
+  candles; refreshed, not streamed (1-minute ones redrawn every 30 seconds, 5-minute ones every minute, while the page
+  is in view), live trades every 15 seconds. Base, Ethereum, Arbitrum and BNB Chain only: **no Solana**.
+- **No price chart** on the Trade desk (it links to the token page for EVM tokens), the perps pages (Hyperliquid, Aster,
+  GMX), Polymarket or Up or Down. No indicators or drawing tools anywhere.
+
+**What adding them would take:**
+
+- **The chart:** TradingView's Lightweight Charts (open source, Apache 2.0, its attribution notice shown), one script
+  served from our own bucket, so it fits the strict CSP and the signing guard. TradingView's Advanced Charts (indicators,
+  drawing tools) is licensed on application to TradingView: later, if users ask.
+- **Live data, mostly free:** Hyperliquid's candles and its WebSocket (candles and trades as they happen), Aster's
+  Binance-style candles and WebSocket, GMX's candles from its oracle prices, and GeckoTerminal's Solana pools for the
+  token page. Every call through `providers/usage.track()` and, where it can be reused, `lib/cache.cached()`; each chart
+  names its source.
+- **Where, recommended order:** the perps pages first (live candles, with the user's entry, liquidation price and
+  stop-loss drawn on them), then a chart on the Trade desk itself, then Solana on the token page.
+- **When:** to be decided with the owner, with item 19, once the open PRs (#224, #225, #226, #228) are merged.
