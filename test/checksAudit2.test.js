@@ -405,6 +405,45 @@ test('CK2-4: the checks service signs a buy only on a scan at most CHECKS_COIN_S
   assert.equal(ahead.accept({ coins: [{ chain: 'base', coin: addr() }] }).queued, 1, 'hints keep their own runs');
 });
 
+test('#238 review: a Solana buy too is checked on a scan at most CHECKS_COIN_SCAN_TTL_SECONDS old, while the sniper\'s own runs keep the scan\'s usual age', async t => {
+  Object.assign(env, { serviceRole: 'checks', checksCoinScanTtlSeconds: 300 });
+  const dd = require('../src/services/dueDiligence'); const launches = require('../src/services/launches');
+  const solLaunches = require('../src/services/solanaLaunches'); const ahead = require('../src/checks/ahead');
+  const orig = { quick: dd.quickCheck, forTrade: launches.forTrade, flags: solLaunches.mintFlags, symbol: ahead.symbolOf };
+  t.after(() => { dd.quickCheck = orig.quick; launches.forTrade = orig.forTrade; solLaunches.mintFlags = orig.flags; ahead.symbolOf = orig.symbol; });
+  const asked = [];
+  dd.quickCheck = async q => { asked.push(q); return { incomplete: 'stood in' }; };
+  launches.forTrade = async () => ({ risk: 'low', flags: [] });
+  solLaunches.mintFlags = async mints => Object.fromEntries(mints.map(m => [m, {}]));
+  ahead.symbolOf = async () => 'COIN';
+  const mint = 'So1anaMint1111111111111111111111111111111111';
+  const r = await service.coinChecks('solana', mint);
+  assert.equal(r.passed, false);
+  assert.deepEqual(asked.pop(), { chain: 'solana', token: mint, ttl: 300 }, 'the checks service\'s age');
+  await require('../src/trade/sniper').checkCoin(mint);
+  assert.deepEqual(asked.pop(), { chain: 'solana', token: mint }, 'the sniper\'s own run: the scan\'s usual age');
+});
+
+test('#238 review: only a trade\'s sale is protective in the checks service; a hint saying side: sell isn\'t', async t => {
+  const TRADE = 'rektbull-trade@rektbull.iam.gserviceaccount.com';
+  Object.assign(env, { serviceRole: 'checks', checksCaller: TRADE });
+  const ahead = require('../src/checks/ahead');
+  const origAccept = ahead.accept; const origEvm = service.checkEvm;
+  t.after(() => { ahead.accept = origAccept; service.checkEvm = origEvm; });
+  const seen = [];
+  ahead.accept = () => { seen.push(['ahead', usage.isProtective()]); return { queued: 0 }; };
+  service.checkEvm = async b => { seen.push([`evm ${b.side}`, usage.isProtective()]); return {}; };
+  const server = await new Promise(resolve => { const s = require('../src/routes/checks').app().listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => server.close());
+  const token = jwt.sign({ email: TRADE, email_verified: true }, 'stands for Google\'s signature');
+  const post = (path, body) => fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) })
+    .then(res => assert.equal(res.status, 200));
+  await post('/internal/checks/ahead', { coins: [], side: 'sell' });
+  await post('/internal/checks/evm', { side: 'sell' });
+  await post('/internal/checks/evm', { side: 'buy' });
+  assert.deepEqual(seen, [['ahead', false], ['evm sell', true], ['evm buy', false]]);
+});
+
 /** DexScreener's pairs for a coin (the pools finder's list), restored afterwards. */
 function listedPairs(t, list) {
   const orig = dexs.tokenPairs;

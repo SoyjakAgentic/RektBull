@@ -64,7 +64,8 @@ const MUST_RUN = { goplus: 'GoPlus', source: 'the explorer (its source)', owners
 
 /** The coin's checks (the sniper's, each naming its source), run here: { passed, checks, reason }. */
 async function coinChecks(chain, coin) {
-  if (chain === 'solana') return require('../trade/sniper').checkCoin(coin);
+  // A Solana buy too is signed only on a scan at most CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4, #238 review).
+  if (chain === 'solana') return require('../trade/sniper').checkCoin(coin, { ttl: env.checksCoinScanTtlSeconds });
   const checks = [];
   // Both reads start at once; they're judged in order, and the first that fails is the reason. The scan is at most
   // CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4).

@@ -31,11 +31,12 @@ function caller(req, res, next) {
 
 // A sale protects money already in a position: its reads here (its price, 0x's quote) are protective, as the trade
 // service's own exit pass is (usage.protective, #217/#225), so a day's ordinary reads never leave a sale unpriced. The
-// mark is per process, so it is set here, where the reads run (CK2-9).
-const answer = fn => async (req, res) => {
+// mark is per process, so it is set here, where the reads run (CK2-9). Only on the routes that check a trade, where
+// `side` is the trade's: a hint's background scans are never a sale's, whatever its body says (#238 review).
+const answer = (fn, { trade = false } = {}) => async (req, res) => {
   try {
     const b = req.body || {};
-    res.json(await (b.side === 'sell' ? usage.protective(() => fn(b)) : fn(b)));
+    res.json(await (trade && b.side === 'sell' ? usage.protective(() => fn(b)) : fn(b)));
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message, checks: err.checks || [] });
   }
@@ -45,8 +46,8 @@ function router() {
   const r = express.Router();
   r.use(express.json({ limit: '64kb' }));
   r.use(caller);
-  r.post('/internal/checks/solana', answer(service.checkSolana));
-  r.post('/internal/checks/evm', answer(service.checkEvm));
+  r.post('/internal/checks/solana', answer(service.checkSolana, { trade: true }));
+  r.post('/internal/checks/evm', answer(service.checkEvm, { trade: true }));
   // Coins the trade service expects copies of: checked here ahead of time, with this service's own reads (checks/ahead.js).
   r.post('/internal/checks/ahead', answer(async b => require('../checks/ahead').accept(b)));
   return r;

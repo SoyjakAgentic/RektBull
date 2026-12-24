@@ -108,13 +108,17 @@ async function onEvent(e) {
 
 /* ── The checks, before graduation (the trade service) ── */
 
-/** One candidate's checks: { passed, checks, reason, groups, symbol }. Each check names its source; one that couldn't run fails. */
-async function checkCoin(mint) {
+/**
+ * One candidate's checks: { passed, checks, reason, groups, symbol }. Each check names its source; one that couldn't run
+ * fails. `ttl`: the oldest token scan that counts, in seconds (the checks service's CHECKS_COIN_SCAN_TTL_SECONDS; the
+ * sniper's own runs keep the scan's usual six hours).
+ */
+async function checkCoin(mint, { ttl } = {}) {
   const checks = [];
   const fail = reason => ({ passed: false, checks, reason });
   // Every read starts at once (docs/SNIPER.md, "Checked ahead of time"); they're judged in the same order as ever, and
   // the first that fails is the reason.
-  const riskP = require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint }).catch(err => ({ incomplete: err.message }));
+  const riskP = require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint, ...(ttl ? { ttl } : {}) }).catch(err => ({ incomplete: err.message }));
   const launchP = require('../services/launches').forTrade({ chain: 'solana', token: mint })
     .catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
   const flagsP = require('../services/solanaLaunches').mintFlags([mint]).catch(err => ({ [mint]: { not_checked: err.message } }));
