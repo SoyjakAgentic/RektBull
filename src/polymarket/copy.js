@@ -65,6 +65,9 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 const MIN_COPY_USD = 5;
 const LOOKBACK_S = 120;
 const RETRY_AFTER_S = 30; // a copied sale that failed on a read is tried again this long after (retrySales)
+// A sale still 'sending' with nothing signed this long after it was recorded, found under the trader's lease, was left
+// by a stopped service: past one lease, so its sender can't post it (retrySales).
+const STOPPED_AFTER_S = readLease.LEASE_S;
 // A copied sale is sent only this soon after its claim was read (#216 review): one that waited longer for its hold (the
 // hold pool's queue) could be sized from before a sale the user made by hand, so it's sized again on a retry instead.
 const SALE = { sizedMaxMs: 5000 };
@@ -155,6 +158,8 @@ const presentSignal = s => ({
 const presentOrder = o => ({
   id: o.id, follow_id: o.follow_id, signal_id: num(o.signal_id), side: o.side, market: o.market, outcome: o.outcome, amount_usd: num(o.amount_usd), shares: num(o.shares),
   price_limit: num(o.price_limit), status: o.status, filled_usd: num(o.filled_usd), filled_shares: num(o.filled_shares), error: o.error, created_at: o.created_at,
+  // A failed sale RektBull will try again: the next try (about), and the last moment one is made. Absent: no more tries.
+  ...(o.retry_until ? { retry: { next_at: o.retry_at, until: o.retry_until } } : {}),
 });
 
 /* ── traders ── */
@@ -414,28 +419,37 @@ async function signalSide(id) {
  */
 async function record(f, sess, sig, fields, client = db) {
   const { rows: [r] } = await client.query(
-    `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, amount_usd, shares, price_limit, status, error, retry_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, CASE WHEN $15::boolean THEN now() + make_interval(secs => ${RETRY_AFTER_S}) END)
+    `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, amount_usd, shares, price_limit, status, error, retry_at, attempt)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, CASE WHEN $15::boolean THEN now() + make_interval(secs => ${RETRY_AFTER_S}) END, $16)
      ON CONFLICT (follow_id, signal_id) DO UPDATE SET session_id = EXCLUDED.session_id, amount_usd = EXCLUDED.amount_usd, shares = EXCLUDED.shares,
-       price_limit = EXCLUDED.price_limit, status = EXCLUDED.status, error = EXCLUDED.error, retry_at = EXCLUDED.retry_at, created_at = now()
+       price_limit = EXCLUDED.price_limit, status = EXCLUDED.status, error = EXCLUDED.error, retry_at = EXCLUDED.retry_at, created_at = now(), attempt = EXCLUDED.attempt
        WHERE polymarket_copy_orders.retry_at IS NOT NULL AND polymarket_copy_orders.status = 'failed' AND polymarket_copy_orders.side = 'SELL'
          AND polymarket_copy_orders.order_hash IS NULL AND polymarket_copy_orders.signed_at IS NULL
      RETURNING *`,
     [crypto.randomUUID(), f.account_id, f.id, sess?.id || null, sig.id, sig.side, sig.slug, sig.token_id, sig.outcome,
       fields.amount_usd ?? null, fields.shares ?? null, fields.price_limit ?? null, fields.status || 'sending', fields.error ? String(fields.error).slice(0, 300) : null,
-      fields.retry === true && sig.side === 'SELL']);
+      fields.retry === true && sig.side === 'SELL', crypto.randomUUID()]);
   return r || null;
 }
 const skip = (f, sess, sig, why) => record(f, sess, sig, { status: 'skipped', error: why });
 
-async function finish(id, status, x = {}) {
+/**
+ * Records how a copy order ended. Given the row its try recorded, it lands only while the row is still that try's: a
+ * try a later one took over (retrySales, after a stop mid-send) changes nothing. Resolves to the row, or { superseded: true } then.
+ */
+async function finish(row, status, x = {}) {
+  const { id, attempt = null } = row;
   const { rows: [u] } = await db.query(
     `UPDATE polymarket_copy_orders SET status = $2, clob_order_id = $3, filled_usd = $4, filled_shares = $5, error = $6,
        unknown_at = CASE WHEN $2 = 'unknown' THEN now() END,
        retry_at = CASE WHEN $7::boolean AND $2 = 'failed' AND side = 'SELL' AND order_hash IS NULL AND signed_at IS NULL THEN now() + make_interval(secs => ${RETRY_AFTER_S}) END
-     WHERE id = $1 RETURNING *`,
-    [id, status, x.order_id || null, x.filled_usd ?? null, x.filled_shares ?? null, x.error ? String(x.error).slice(0, 300) : null, x.retry === true]);
-  return u;
+     WHERE id = $1 AND ($8::uuid IS NULL OR attempt = $8) RETURNING *`,
+    [id, status, x.order_id || null, x.filled_usd ?? null, x.filled_shares ?? null, x.error ? String(x.error).slice(0, 300) : null, x.retry === true, attempt]);
+  return u || { superseded: true };
+}
+/** A copy order's try that a later one took over: it writes nothing more and sends nothing. */
+class Superseded extends Error {
+  constructor() { super('a later try took this copy order over'); this.name = 'Superseded'; }
 }
 
 /** Signs and sends `built` with the key, then records what filled. A matched BUY pays makingAmount pUSD for takingAmount shares; a SELL the reverse. */
@@ -475,11 +489,12 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
           await alive(); // the key and follow still held (#216 review): a hold lost, and so maybe a stop gone through, signs nothing
           if (sizedLate()) throw new SizedTooLong(Date.now() - sizedAt); // checked again after those waits (#220 review)
           sent = true;
-          await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1', [row.id, hash]);
+          const kept = await db.query('UPDATE polymarket_copy_orders SET order_hash = $2 WHERE id = $1 AND attempt = $3', [row.id, hash, row.attempt]);
+          if (!kept.rowCount) { sent = false; throw new Superseded(); } // taken over by a later try: nothing signed, nothing sent
           await alive(); // and again once the hash is kept, just before signing: a hold lost during that write signs nothing
         }, async () => {
           // Signed (its hash was kept before signing, so that alone doesn't say so): what the Health tab counts (#206 review).
-          await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1', [row.id]);
+          await db.query('UPDATE polymarket_copy_orders SET signed_at = now() WHERE id = $1 AND attempt = $2', [row.id, row.attempt]);
           await alive();
           if (sizedLate()) throw new SizedTooLong(Date.now() - sizedAt); // and once signed, before it's posted (#220 review)
           lease.held(); // last, after the hold's probe (#216 review): posted only while the lease still has its margin
@@ -488,39 +503,40 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
       });
     } catch (err) {
       if (read) throw err;
-      return await finish(row.id, 'failed', { retry: exit, error: exit
+      return await finish(row, 'failed', { retry: exit, error: exit
         ? `The trader sold, but RektBull couldn't read your key just before selling (${err.message}): nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.`
         : `Not sent: RektBull couldn't read your key just before signing (${err.message}). Nothing was sent.` });
     }
-    if (blocked && again) return await finish(row.id, 'failed', { retry: true, error: `The trader sold, but ${blocked}: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
-    if (blocked) return await finish(row.id, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
-    if (!answer.success) return await finish(row.id, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
+    if (blocked && again) return await finish(row, 'failed', { retry: true, error: `The trader sold, but ${blocked}: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
+    if (blocked) return await finish(row, 'refused', { error: `Not sent: ${blocked}. Nothing was sent.` });
+    if (!answer.success) return await finish(row, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
-    if (!auto.finalAnswer(answer)) return await finish(row.id, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
+    if (!auto.finalAnswer(answer)) return await finish(row, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
     const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
     const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
     const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
-    if (!(usd > 0)) return await finish(row.id, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
-    return await finish(row.id, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
+    if (!(usd > 0)) return await finish(row, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
+    return await finish(row, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
   } catch (err) {
+    if (err instanceof Superseded) return { superseded: true }; // the row is the later try's now: it isn't touched
     // Once it may be on its way, it's never taken as failed: a lost answer, or one that couldn't be recorded, leaves it
     // unknown (counted in full, its sale's shares held), read back from Polymarket by its hash. Signed and stopped before
     // posting (the lease), it was never sent.
     // Sized too long before it would have gone out: never posted. Before its hash was kept it's tried again, sized
     // afresh; once kept (it may have been signed), it isn't, as for a lost hold below (#220 review).
     if (err instanceof SizedTooLong && !posting) {
-      return finish(row.id, 'failed', { retry: !sent, error: `The trader sold, but ${err.message}: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}` });
+      return finish(row, 'failed', { retry: !sent, error: `The trader sold, but ${err.message}: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}` });
     }
     // Signed but stopped before posting because the hold was lost: never sent.
     if (err instanceof db.HoldLost && !posting) {
       // Lost before its hash was kept (`sent`): a sale is tried again. Once it's kept, it isn't (finish sets a retry only
       // on a row with no hash and nothing signed), though nothing was signed or sold.
-      return finish(row.id, 'failed', { retry: exit && !sent, error: exit
+      return finish(row, 'failed', { retry: exit && !sent, error: exit
         ? `The trader sold, but ${err.message} just before selling: ${sent ? 'nothing was sold. Sell it on this page if you want to.' : "nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now."}`
         : `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
     }
     if (sent && !(err instanceof readLease.LeaseLost && !posting)) {
-      return finish(row.id, 'unknown', { order_id: answer?.orderID, error: answer
+      return finish(row, 'unknown', { order_id: answer?.orderID, error: answer
         ? `It was sent, but its result couldn't be recorded (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.`
         : `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
     }
@@ -528,7 +544,7 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
   }
 }
 
-const refusedOr = (row, err) => finish(row.id, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
+const refusedOr = (row, err) => finish(row, err?.isOrderRefused ? 'refused' : 'failed', { error: err.message });
 
 /** Why a copy a stalled read recorded wasn't sent (see stalled()). */
 const STALLED = {
@@ -537,7 +553,7 @@ const STALLED = {
 };
 /** A copy order recorded, then its read's lease lost before it was sent: skipped, saying why, and the read ends. */
 async function stalledRow(row, side, err) {
-  await finish(row.id, 'skipped', { error: STALLED[side] });
+  await finish(row, 'skipped', { error: STALLED[side] });
   throw err;
 }
 
@@ -604,15 +620,15 @@ async function copyBuy(f, sess, sig, lease = readLease.UNFENCED) {
   try {
     const { book, market } = await desk.context(sig.token_id, sig.slug);
     const left = market.end_date ? (new Date(market.end_date) - Date.now()) / 3600000 : null;
-    if (left !== null && left < Number(f.min_hours_left)) return finish(row.id, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
+    if (left !== null && left < Number(f.min_hours_left)) return finish(row, 'refused', { error: `The market closes in ${Math.max(0, Math.round(left))} hours, under your ${Number(f.min_hours_left)}: not copied.` });
     const thin = await thinRefusal(book, market, f, sess);
-    if (thin) return finish(row.id, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
+    if (thin) return finish(row, 'refused', { error: `Not copied: ${thin}, so the trader's price may not be a fair one. Nothing was sent.` });
     const b = builders.ai(); // copies are trades RektBull places: the AI builder code
     const built = orders.build({ asset_id: sig.token_id, side: 'BUY', order_type: 'FAK', amount_usd: String(amount), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
       book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) > limit) {
-      return finish(row.id, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
+      return finish(row, 'refused', { error: `Buying $${amount} now would pay up to ${cents(built.summary.price)}, past the trader's ${cents(sig.price)} plus your ${Number(f.max_over_cents)}¢: not chased. Nothing was sent.` });
     }
     return await send(row, built, { lease, priced: f });
   } catch (err) {
@@ -742,15 +758,15 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
     let thin;
     try { thin = await thinRefusal(book, market, f, sess); } catch (err) {
-      return finish(row.id, 'failed', { retry: true, error: `The trader sold, but your thin-books choice couldn't be read (${err.message}) and the book is thin: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
+      return finish(row, 'failed', { retry: true, error: `The trader sold, but your thin-books choice couldn't be read (${err.message}) and the book is thin: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
     }
-    if (thin) return finish(row.id, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
+    if (thin) return finish(row, 'refused', { error: `The trader sold, but ${thin}, so the price may not be a fair one: nothing was sold. Sell it on this page if you want out.` });
     const b = builders.ai();
     const built = orders.build({ asset_id: sig.token_id, side: 'SELL', order_type: 'FAK', size: String(shares), max_slippage_pct: env.polymarketCopyMaxSlippagePct }, {
       book, platformFee: market.platform_fee, builder: b.code, takerBps: b.takerBps, makerBps: b.makerBps, walletType: 'deposit', wallet: sess.wallet, signer: sess.wallet,
     });
     if (Number(built.summary.price) < floor) {
-      return finish(row.id, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
+      return finish(row, 'refused', { error: `Selling ${shares} shares now would take bids down to ${cents(built.summary.price)}, under the trader's ${cents(sig.price)} minus your ${Number(f.max_over_cents)}¢: nothing was sold. Sell it on this page if you want out.` });
     }
     return await send(row, built, { exit: true, lease, priced: f, sizedAt });
   } catch (err) {
@@ -1006,6 +1022,19 @@ async function fromFills(leader, fills, lease = readLease.UNFENCED) {
  * fails on a read again is tried again; one with nothing left to sell stops trying. Returns how many were tried.
  */
 async function retrySales(leader, lease = readLease.UNFENCED) {
+  // A sale a stopped (or stalled) service left 'sending' with nothing signed (#220 review). Its sender held this trader's
+  // lease to record it; this pass holds it now, so that lease has lapsed, and a sender whose lease lapsed never posts
+  // (its next lease.fence() fails, and lease.held() refuses once LEASE_S - POST_MARGIN_S has passed since its last
+  // fence). With no hash kept, nothing was signed, so it was never sent: tried again now, as one that failed on a read
+  // is. One with its hash kept may have gone out, and is read back instead (auto.reconcile). Only under a real lease.
+  if (lease !== readLease.UNFENCED) {
+    await db.query(
+      `UPDATE polymarket_copy_orders o SET status = 'failed', retry_at = now(),
+         error = 'The trader sold, but RektBull stopped before selling it: nothing was sold yet. RektBull tries again while the trader''s sale is recent; sell it on this page if you want out now.'
+       FROM polymarket_copy_signals s
+       WHERE s.id = o.signal_id AND s.leader = $1 AND o.side = 'SELL' AND o.status = 'sending' AND o.order_hash IS NULL AND o.signed_at IS NULL
+         AND o.created_at < now() - make_interval(secs => $2)`, [leader, STOPPED_AFTER_S]);
+  }
   const { rows } = await db.query(
     `SELECT o.id AS copy_order_id, o.follow_id AS copy_follow_id, s.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
      WHERE s.leader = $1 AND o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
@@ -1104,10 +1133,12 @@ async function tick() {
       // One being read by the feed just now is skipped: that read is newer.
       for (const r of rows) n += await watchOne(r.leader).then(x => x || 0, err => { logger.error('Polymarket copy read failed', { leader: r.leader, error: err.message }); return 0; });
       // Copied sales that failed on a read, tried again (retrySales): each trader's under their lease, after their read.
+      // And sales a stopped service left mid-send with nothing signed (#220 review).
       const { rows: again } = await db.query(
         `SELECT DISTINCT s.leader FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
-         WHERE o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
-           AND s.traded_at > extract(epoch from now()) - $1 AND NOT ${LATER_TRADE} LIMIT 50`, [env.polymarketCopyMaxAgeS]);
+         WHERE o.side = 'SELL' AND o.order_hash IS NULL AND o.signed_at IS NULL
+           AND ((o.status = 'failed' AND o.retry_at <= now()) OR (o.status = 'sending' AND o.created_at < now() - make_interval(secs => $2)))
+           AND s.traded_at > extract(epoch from now()) - $1 AND NOT ${LATER_TRADE} LIMIT 50`, [env.polymarketCopyMaxAgeS, STOPPED_AFTER_S]);
       for (const r of again) await asLeader(r.leader, lease => usage.protective(() => retrySales(r.leader, lease))).catch(err => logger.error('Polymarket copy: failed sales not tried again', { leader: r.leader, error: err.message }));
       return n;
     } finally {
@@ -1125,7 +1156,11 @@ async function overview(account) {
     db.query(`SELECT s.* FROM polymarket_copy_signals s
       WHERE s.leader IN (SELECT leader FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active')
         AND s.created_at > now() - interval '7 days' ORDER BY s.traded_at DESC LIMIT 60`, [account.id]),
-    db.query(`SELECT * FROM polymarket_copy_orders WHERE account_id = $1 ORDER BY created_at DESC LIMIT 50`, [account.id]),
+    // Whether a failed sale will be tried again, and until when (#220 review): the same rule retrySales goes by.
+    db.query(`SELECT o.*, CASE WHEN o.side = 'SELL' AND o.status = 'failed' AND o.retry_at IS NOT NULL AND o.order_hash IS NULL AND o.signed_at IS NULL
+                 AND s.traded_at > extract(epoch from now()) - $2 AND NOT ${LATER_TRADE} THEN to_timestamp(s.traded_at + $2) END AS retry_until
+      FROM polymarket_copy_orders o LEFT JOIN polymarket_copy_signals s ON s.id = o.signal_id
+      WHERE o.account_id = $1 ORDER BY o.created_at DESC LIMIT 50`, [account.id, env.polymarketCopyMaxAgeS]),
   ]);
   const sess = await auto.current(account.id);
   return {
@@ -1186,5 +1221,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _send: send, _claims: claims, _sale: SALE, retrySales,
+  _send: send, _finish: finish, _claims: claims, _sale: SALE, retrySales,
 };
