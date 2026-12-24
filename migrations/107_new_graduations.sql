@@ -8,6 +8,7 @@ CREATE TABLE graduation_feed (
   symbol       text,
   graduated_at timestamptz NOT NULL,
   seen_at      timestamptz NOT NULL DEFAULT now(),
+  check_started_at timestamptz, -- a check started: counted in the hour's allowance even if it never finished
   checked_at   timestamptz,
   passed       boolean,
   checks       jsonb,

@@ -160,6 +160,30 @@ test('Solana: the curve and program accounts set aside, a shared funder traced t
   assert.ok(r.flags.some(f => f.title === 'Wallets with a shared funder bought 12% at launch' && f.source === 'Solana RPC'));
 });
 
+test('a funding read that failed further back on a trace is a part not checked, never "no link to the deployer" (#236 review)', async () => {
+  const ls = require('../src/services/launchSafety');
+  const W = n => '0x' + String(n).repeat(40).slice(0, 40);
+  const DEPLOYER = W('d'); const F = W('f'); const X = W('9'); const Y = W('8');
+  // W1 and W2 share a funder F, whose own funding can't be read; W3's funder X can't be read (its second hop); W4's
+  // own funding can't be read (reported once, as before); W5's chain ends at an old busy wallet Y (not a gap).
+  const fund = { [W(1)]: F, [W(2)]: F, [W(3)]: X, [W(5)]: Y };
+  const failing = new Set([F, X, W(4)]);
+  const funding = async a => (failing.has(a) ? { error: 'the explorer timed out' } : a === Y ? { old: true } : fund[a] ? { funder: fund[a], at: Date.now() - 3600_000 } : null);
+  const buyers = await Promise.all([1, 2, 3, 4, 5].map(async n => ({ address: W(n), bought: 10n, holds: 10n, from_deployer: false, funding: await funding(W(n)) })));
+  const r = await ls.analyse({
+    chain: 'base', token: W('c'), deployer: DEPLOYER, launch: { at: Date.now() - 7200_000, tx: '0x' + '1'.repeat(64) }, supply: 1_000_000n,
+    buyers, contracts: [], coverage: { read: 5, of: 5, what: 'transfers' }, complete: true, sources: ['stand-in'],
+    funding, busy: async () => ({ contract: false, sends: 3 }),
+  });
+  const gaps = r.not_checked.map(n => n.check);
+  assert.ok(gaps.some(g => g.includes(F.slice(0, 6)) && /way back to the deployer/.test(g)), 'the group funder\'s own funding');
+  assert.ok(gaps.some(g => g.includes(X.slice(0, 6)) && /way back to the deployer/.test(g)), 'a later hop');
+  assert.equal(gaps.filter(g => g.includes(W(4).slice(0, 6))).length, 1, 'an early buyer\'s own funding, once');
+  assert.ok(!gaps.some(g => g.includes(Y.slice(0, 6))), 'an old wallet ends the trace, as before');
+  assert.equal(r.verdict, 'no_bundle_found');
+  assert.equal(r.deployer_linked.length, 0);
+});
+
 test('the paid route: validated before any charge; needs a way to pay', async () => {
   const server = require('../src/app').createApp().listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;

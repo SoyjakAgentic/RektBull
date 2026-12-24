@@ -394,17 +394,21 @@ holds or lists. A free agent (`/agents/new-graduations`, `src/services/newGradua
   - RektBull's token check (`dueDiligence.quickCheck`): every part of it ran, and no critical or high risk;
   - Launch Safety's bundle check (`launchSafety.check`, whatever the coin's age): no bundle, possible bundle, or early
     buyers linked to the deployer (a medium finding fails it too, though the Trade desk would allow it), and every part
-    of it read (a buyer's funding or the deployer it couldn't read fails the coin);
+    of it read (a buyer's funding or the deployer it couldn't read fails the coin, and so does a funding read that
+    failed further back on the way to the deployer: Launch Safety reports it as a part not checked);
   - on Solana, the mint (Solana RPC): no mint or freeze authority left.
   The first that found something, or couldn't run in full, is kept as the reason, and the coin isn't told: nothing is
   told on a guess.
-  At most 60 coins are checked an hour (the checks use free data plans); over it, a coin waits while it's fresh.
+  At most 60 coins are checked an hour (the checks use free data plans), counting checks started, so one cut off
+  halfway still counts; over it, a coin waits while it's fresh. One pass runs at a time (a Postgres advisory lock): a
+  second worker, such as a deployment's old revision, skips its pass rather than check the same coins again.
 - **The alerts:** each passing coin once per account, with each check and its source, the coin's page (for Solana
   coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign (both in the inbox; the
   buy as a line in Telegram and email messages, and a button of its own on a browser notification, where the browser
-  shows them); at most 10 to an account in any 24 hours. Each alert is saved only while the account has it on, checked
-  as it's saved with the setting held until it is (a switch-off either comes first or waits), and saved with its sending
-  queued in one transaction, so an alert is never saved unsent. While a coin is fresh, every pass tells the accounts not
+  shows them); at most 10 to an account in any 24 hours. Each alert is saved only while the account has it on and
+  RektBull hasn't paused it in the admin panel, both checked as it's saved and held until it is (a switch-off or a
+  pause either comes first or waits), and saved with its sending queued in one transaction, so an alert is never saved
+  unsent, and none is saved after a pause, even by a pass that started before it. While a coin is fresh, every pass tells the accounts not
   told yet. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
   financial advice. It never trades; to buy at graduation automatically, within a budget the wallet signs, there's
   the graduation sniper ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).

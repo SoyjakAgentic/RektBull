@@ -304,8 +304,10 @@ async function update(accountId, agentId, body = {}) {
 
 /**
  * Saves alerts and queues their sending. With whileOn (an agent's id), each alert is saved only while the account has
- * that agent on, the setting held (FOR SHARE) until the alert is saved and queued in the same transaction: a switch-off
- * either comes first, and nothing is saved, or waits for it; and an alert whose queueing fails isn't saved at all.
+ * that agent on and RektBull hasn't paused it (the admin panel), both held until the alert is saved and queued in the
+ * same transaction: the account's setting FOR SHARE, the pause by the setting's own lock (admin/settings.js set() takes
+ * it to save one), so a switch-off or a pause either comes first, and nothing is saved, or waits for it (#236 review);
+ * and an alert whose queueing fails isn't saved at all.
  */
 async function raise(accountId, alerts, { whileOn } = {}) {
   if (whileOn) {
@@ -314,6 +316,10 @@ async function raise(accountId, alerts, { whileOn } = {}) {
       n += await db.tx(async client => {
         const { rows: [on] } = await client.query('SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = $2 FOR SHARE', [accountId, whileOn]);
         if (!on?.enabled) return 0;
+        const key = `agent:${whileOn}`;
+        await client.query('SELECT pg_advisory_xact_lock_shared(727050, hashtext($1))', [key]);
+        const { rows: [paused] } = await client.query('SELECT value FROM admin_settings WHERE key = $1', [key]);
+        if (paused?.value?.state === 'off') return 0;
         const ids = await insertAlerts(client, accountId, [a]);
         if (ids.length) await require('../alerts/dispatch').enqueue(ids, { client });
         return ids.length;

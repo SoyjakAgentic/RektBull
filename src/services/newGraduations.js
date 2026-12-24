@@ -34,6 +34,7 @@ const FRESH_MINUTES = 30;
 const MAX_CHECKS_PER_HOUR = 60;
 const MAX_CHECKS_PER_PASS = 6;
 const MAX_PER_DAY = 10;
+const LOCK_ID = 727081; // one pass at a time, across overlapping revisions too (each lock's number is its own: test/advisoryLocks.test.js)
 const NOTE = 'Most new coins fall soon after they graduate. Nothing here is a recommendation or financial advice.';
 
 const keyOf = (chain, token) => (chain === 'solana' ? token : String(token).toLowerCase());
@@ -115,14 +116,20 @@ async function collect() {
   return notRead;
 }
 
-/** Fresh coins not yet checked, within the hour's allowance. */
+/**
+ * Fresh coins not yet checked, within the hour's allowance. The allowance counts checks started, not finished: a check
+ * stamped before it reads anything, so one cut off halfway (the worker stopped) still counts, and its coin is checked
+ * again on a later pass while it's fresh (#236 review).
+ */
 async function runChecks() {
-  const { rows: [{ n }] } = await db.query(`SELECT count(*)::int AS n FROM graduation_feed WHERE checked_at > now() - interval '1 hour'`);
+  const { rows: [{ n }] } = await db.query(`SELECT count(*)::int AS n FROM graduation_feed WHERE check_started_at > now() - interval '1 hour'`);
   const room = Math.min(MAX_CHECKS_PER_PASS, Math.max(0, module.exports.MAX_CHECKS_PER_HOUR - n));
   if (!room) return 0;
   const { rows } = await db.query(
-    `SELECT chain, token FROM graduation_feed WHERE checked_at IS NULL AND graduated_at > now() - make_interval(mins => $1)
-     ORDER BY graduated_at DESC LIMIT $2`, [FRESH_MINUTES, room]);
+    `UPDATE graduation_feed SET check_started_at = now() WHERE (chain, token) IN (
+       SELECT chain, token FROM graduation_feed WHERE checked_at IS NULL AND graduated_at > now() - make_interval(mins => $1)
+       ORDER BY graduated_at DESC LIMIT $2)
+     RETURNING chain, token`, [FRESH_MINUTES, room]);
   await Promise.all(rows.map(async r => {
     let c;
     try { c = await module.exports.checkCoin(r.chain, r.token); } catch (err) { c = { passed: false, checks: [], reason: `The checks couldn't run (${err.message}).` }; }
@@ -177,15 +184,31 @@ async function tell() {
   return raised;
 }
 
-/** One pass: graduations collected, checked, and told to the accounts that switched it on. */
+/**
+ * One pass: graduations collected, checked, and told to the accounts that switched it on. One pass at a time, held on
+ * its own connection (LOCK_ID) while it runs: a second worker (a deployment's old and new revisions overlap) skips its
+ * pass rather than check the same coins again, over the hour's allowance (#236 review). Rows aren't marked beforehand,
+ * so a pass that stops halfway leaves its coins to the next.
+ */
 async function tick() {
   if (agentStates.isOff(AGENT)) return { skipped: 'off' };
   const { rows } = await db.query(`SELECT account_id::text AS id FROM agent_settings WHERE agent = $1 AND enabled`, [AGENT]);
   if (!rows.length) return { accounts: 0 }; // nobody to tell: nothing read or checked
-  const notRead = await collect();
-  const checked = await runChecks();
-  const alerts = await tell();
-  return { accounts: rows.length, checked, alerts, ...(notRead.length ? { not_read: notRead } : {}) };
+  const client = await db.getPool().connect();
+  try {
+    const { rows: [l] } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID]);
+    if (!l.ok) return { skipped: 'another pass is running' };
+    try {
+      const notRead = await collect();
+      const checked = await runChecks();
+      const alerts = await tell();
+      return { accounts: rows.length, checked, alerts, ...(notRead.length ? { not_read: notRead } : {}) };
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
+    }
+  } finally {
+    client.release();
+  }
 }
 
-module.exports = { tick, collect, runChecks, tell, checkCoin, alertFor, MAX_CHECKS_PER_HOUR, MAX_PER_DAY, FRESH_MINUTES, CHAINS };
+module.exports = { LOCK_ID, tick, collect, runChecks, tell, checkCoin, alertFor, MAX_CHECKS_PER_HOUR, MAX_PER_DAY, FRESH_MINUTES, CHAINS };

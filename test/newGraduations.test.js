@@ -117,6 +117,24 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.equal((await ng.tick()).checked, 0, 'the hour\'s checks used: it waits');
   ng.MAX_CHECKS_PER_HOUR = 60;
   assert.equal((await ng.tick()).checked, 1, 'checked once there\'s room');
+  // A check cut off halfway (the worker stopped after it started reading) counts in the hour's allowance, and its coin
+  // is checked again on a later pass while it's fresh (#236 review). A check that never returns stands in for the stop.
+  const CUT = T(0xc2);
+  feed.base = [{ token: CUT, launchpad: 'virtuals', symbol: 'CUT', at: minutesAgo(1) }];
+  const checkBefore = ng.checkCoin;
+  let started;
+  const reached = new Promise(r => { started = r; });
+  ng.checkCoin = async () => { started(); return new Promise(() => {}); };
+  await ng.collect();
+  ng.runChecks(); // never finishes, as a worker that stopped mid-check
+  await reached;
+  ng.checkCoin = checkBefore;
+  assert.equal((await db.query('SELECT checked_at FROM graduation_feed WHERE chain = $1 AND token = $2', ['base', CUT])).rows[0].checked_at, null);
+  ng.MAX_CHECKS_PER_HOUR = (await db.query(`SELECT count(*)::int AS n FROM graduation_feed WHERE checked_at > now() - interval '1 hour'`)).rows[0].n + 1;
+  assert.equal((await ng.tick()).checked, 0, 'a check that never finished still counts');
+  ng.MAX_CHECKS_PER_HOUR = 60;
+  assert.equal((await ng.tick()).checked, 1, 'and its coin is checked again while it\'s fresh');
+  feed.base = [];
 
   // Switched off: no longer told.
   await ma.update(b, 'new_graduations', { enabled: false });
@@ -255,6 +273,46 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   transports.push.send = realPush;
   assert.equal(sent[0].url, `https://rektbull.test/token?chain=base&token=${GOOD}`);
   assert.deepEqual(sent[0].actions, [{ action: 'link1', title: 'Review a buy', url: `https://rektbull.test/trade?chain=base&token=${GOOD}&side=buy#trade-card` }]);
+
+  // One pass at a time (#236 review): while another worker's pass holds the lock, a pass skips, reading and checking nothing.
+  require('../src/services/liveLaunches').live = async ({ chain }) => { feedReads++; return { ...(chain === 'solana' ? { streamed } : {}), columns: { graduated: { items: feed[chain] } } }; };
+  const other = await db.getPool().connect();
+  try {
+    await other.query('SELECT pg_advisory_lock($1)', [ng.LOCK_ID]);
+    const reads = feedReads;
+    assert.deepEqual(await ng.tick(), { skipped: 'another pass is running' });
+    assert.equal(feedReads, reads, 'nothing read');
+    await other.query('SELECT pg_advisory_unlock($1)', [ng.LOCK_ID]);
+  } finally { other.release(); }
+  assert.equal((await ng.tick()).skipped, undefined, 'and runs once it\'s free');
+
+  // RektBull's pause (the admin panel) holds at the moment each alert is saved (#236 review): an alert after the pause
+  // is saved isn't, and one saved while a pause is being saved waits for it, then isn't either.
+  const settingsMod = require('../src/admin/settings');
+  const paused = { wallet: 'admin', action: 'agent_state', reason: 'test' };
+  const PAUSED = T(0xf9);
+  const pausedAlert = { kind: 'new_graduations', severity: 'medium', wallet: '', dedupe: `newgrad:base:${PAUSED}`, title: 'paused', detail: {} };
+  await settingsMod.set('agent:new_graduations', { state: 'off' }, paused);
+  assert.equal(await ma.raise(a, [pausedAlert], { whileOn: 'new_graduations' }), 0, 'paused: not saved');
+  await settingsMod.set('agent:new_graduations', null, paused);
+  // A pause on its way: its transaction holds the setting's lock; the alert waits for it, then sees it.
+  const pausing = await db.getPool().connect();
+  let raisedWhilePausing;
+  try {
+    await pausing.query('BEGIN');
+    await pausing.query('SELECT pg_advisory_xact_lock(727050, hashtext($1))', ['agent:new_graduations']);
+    await pausing.query(`INSERT INTO admin_settings (key, value, updated_by) VALUES ('agent:new_graduations', '{"state":"off"}', 'admin')`);
+    let done = false;
+    const raising = ma.raise(a, [pausedAlert], { whileOn: 'new_graduations' }).then(n => { done = true; return n; });
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(done, false, 'waits for the pause');
+    await pausing.query('COMMIT');
+    raisedWhilePausing = await raising;
+  } finally { pausing.release(); }
+  assert.equal(raisedWhilePausing, 0, 'then isn\'t saved');
+  assert.ok(!(await alerts()).some(x => x.dedupe_key === pausedAlert.dedupe), 'nothing saved while paused');
+  await settingsMod.set('agent:new_graduations', null, paused);
+  assert.equal(await ma.raise(a, [pausedAlert], { whileOn: 'new_graduations' }), 1, 'back on: saved');
 });
 
 test('New Graduations\' checks: each names its source; a pass means every check ran and found nothing', async () => {
