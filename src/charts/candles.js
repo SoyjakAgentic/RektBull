@@ -94,16 +94,16 @@ const VENUES = {
 };
 
 /* Chart reads this minute, per venue, in this process; and the last candles read, to show again when over the cap. */
-let reads = { }; // venue -> [time]
+const reads = new Map(); // venue -> [time]
 const last = new Map(); // `${venue}:${market}:${size}` -> { candles, as_of }
 function allow(venue, now) {
-  const list = (reads[venue] || []).filter(t => now - t < 60000);
-  reads[venue] = list;
+  const list = (reads.get(venue) || []).filter(t => now - t < 60000);
+  reads.set(venue, list);
   if (list.length >= VENUES[venue].cap()) return false;
   list.push(now);
   return true;
 }
-const reset = () => { reads = {}; last.clear(); };
+const reset = () => { reads.clear(); last.clear(); };
 
 const clean = rows => rows.filter(r => Number.isFinite(r[0]) && [1, 2, 3, 4].every(i => Number.isFinite(r[i]) && r[i] > 0))
   .map(r => (Number.isFinite(r[5]) ? r : [...r.slice(0, 5), null]))
@@ -111,7 +111,8 @@ const clean = rows => rows.filter(r => Number.isFinite(r[0]) && [1, 2, 3, 4].eve
 
 /** { venue, market, size, candles: [[time (s), open, high, low, close, volume]], volume, source, as_of, stale?, not_checked? } */
 async function candles({ venue, market, size }, now = Date.now()) {
-  const v = VENUES[venue];
+  // Own names only: the venue comes from the URL, and `__proto__` or `constructor` must be refused like any other.
+  const v = Object.hasOwn(VENUES, String(venue)) ? VENUES[venue] : null;
   if (!v) throw new ChartRefused('Charts are drawn for hyperliquid, aster or gmx', 404);
   if (v.off?.()) throw new ChartRefused(v.off(), 503);
   size = String(size || '1h');

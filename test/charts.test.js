@@ -77,6 +77,10 @@ test('the market is checked against the venue\'s own list before anything is rea
   await assert.rejects(charts.candles({ venue: 'hyperliquid', market: 'BTC"};', size: '1h' }, NOW), e => e instanceof charts.ChartRefused && e.status === 400);
   await assert.rejects(charts.candles({ venue: 'hyperliquid', market: 'BTC', size: '2h' }, NOW), /Candles come in 1m, 5m, 15m, 1h, 4h, 1d/);
   await assert.rejects(charts.candles({ venue: 'binance', market: 'BTC', size: '1h' }, NOW), e => e.status === 404);
+  // CodeQL #34: the venue comes from the URL; names an object has by inheritance are refused like any other.
+  for (const venue of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    await assert.rejects(charts.candles({ venue, market: 'BTC', size: '1h' }, NOW), e => e instanceof charts.ChartRefused && e.status === 404, venue);
+  }
   await assert.rejects(charts.candles({ venue: 'aster', market: 'OLDUSDT', size: '1h' }, NOW), /Aster lists no perp called OLDUSDT/, 'not trading');
   await assert.rejects(charts.candles({ venue: 'gmx', market: 'DOGE', size: '1h' }, NOW), /GMX's API lists no token called DOGE/);
   assert.equal(asked.filter(a => a.type === 'candleSnapshot' || String(a).includes('klines') || String(a).includes('candles')).length, 0, 'no candles read');
