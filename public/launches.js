@@ -154,6 +154,34 @@
   }
   window.RB.onSignedIn(loadGradWatch);
 
+  /* New Graduations: one tap above "Just graduated" switches the agent on (alerts for coins that graduate and pass the checks). */
+  const ngBox = el('p', { class: 'small', id: 'v-newgrad' });
+  $('v-grad')?.before(ngBox);
+  const ngOn = () => ngBox.replaceChildren(el('span', { class: 'small muted' }, 'Alerts on for new graduations that pass RektBull\'s checks. '), el('a', { class: 'small', href: '/agents#agent-new_graduations' }, 'Change it'));
+  function ngOff() {
+    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'An alert when a coin graduates and passes RektBull\'s token, bundle and mint checks; at most 10 a day' }, 'Tell me about new graduations');
+    b.addEventListener('click', async () => {
+      if (!window.RB.signedIn()) { $('hdr-connect')?.click(); return; }
+      b.disabled = true;
+      try {
+        await api('PATCH', '/v1/my-agents/new_graduations', { enabled: true });
+        ngOn();
+        say('v-msg', 'New Graduations is on: an alert when a coin graduates and passes RektBull\'s checks, at most 10 a day. Most new coins fall soon after they graduate; nothing here is financial advice.', 'ok');
+      } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
+    });
+    ngBox.replaceChildren(b);
+  }
+  async function loadNewGrad() {
+    if (!window.RB.signedIn()) return ngOff();
+    try {
+      const a = ((await api('GET', '/v1/my-agents')).agents || []).find(x => x.id === 'new_graduations');
+      if (!a) return ngBox.replaceChildren(); // hidden by RektBull for now
+      if (a.enabled) ngOn(); else ngOff();
+    } catch { ngOff(); }
+  }
+  window.RB.onSignedIn(loadNewGrad);
+  loadNewGrad();
+
   function liveItem(chain, i, kind, first) {
     const fresh = !first && !known.has(`${kind}:${i.token}`);
     known.add(`${kind}:${i.token}`);

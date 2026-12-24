@@ -373,6 +373,31 @@ the worker job `graduation_watch`), on unless switched off.
   - eight busy pump.fun curves read in one call (0% to 70.2% sold), four coins on PumpSwap as graduated, and USDC
     as not a curve coin.
 
+## New Graduations: built (Trade desk, stage 3)
+
+An alert when any coin graduates from Virtuals' (Base), four.meme's (BNB Chain) or pump.fun's (Solana) bonding curve
+and passes RektBull's checks, for anyone who switched it on: unlike Graduation Watch, it isn't about coins the user
+holds or lists. A free agent (`/agents/new-graduations`, `src/services/newGraduations.js`, the worker job
+`new_graduations`), off until the user switches it on: one tap on "Tell me about new graduations" above the Live card's
+"Just graduated" column, or on its card on `/agents` (owner's choice, 24 December 2026).
+
+- **Where graduations come from:** the Live card's own feed (`liveLaunches.live`): Virtuals' and four.meme's
+  graduation events, and pump.fun's stream on Solana, every 30 seconds. Nothing is read or checked while no account
+  has it on.
+- **Only fresh ones:** a coin seen more than 30 minutes after it graduated isn't stored, checked or told.
+- **The checks,** each once per coin, in `graduation_feed` (migration 107; public facts, deleted 30 days after the
+  coin was seen):
+  - RektBull's token check (`dueDiligence.quickCheck`): no critical or high risk;
+  - Launch Safety's bundle check (`launches.forTrade`): no launch bundle or insiders flagged;
+  - on Solana, the mint (Solana RPC): no mint or freeze authority left.
+  The first that fails, or couldn't run, is kept as the reason, and the coin isn't told: nothing is told on a guess.
+  At most 60 coins are checked an hour (the checks use free data plans); over it, a coin waits while it's fresh.
+- **The alerts:** each passing coin once per account, with each check and its source, the coin's page (for Solana
+  coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign; at most 10 to an account
+  in any 24 hours. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
+  financial advice. It never trades; to buy at graduation automatically, within a budget the wallet signs, there's
+  the graduation sniper ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).
+
 ## AI picks: built (meme coin proposals)
 
 Coins RektBull's rules pick from the busiest pools on Base, BNB Chain and

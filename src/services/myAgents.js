@@ -106,6 +106,12 @@ const AGENTS = [
     plan: 'free', every: [], default_every: 1 / 240, default_on: true, runs_here: false, wallets: 'signed_in',
   },
   {
+    id: 'new_graduations', name: 'New Graduations', was: 'Graduated coins worth a look', desk: { name: 'Launches', href: '/launches#live-card' },
+    does: 'Tells you when a coin graduates from Virtuals\' (Base), four.meme\'s (BNB Chain) or pump.fun\'s (Solana) bonding curve and passes RektBull\'s checks: the token check, the launch-bundle check and, on Solana, no mint or freeze authority. A coin whose check couldn\'t run isn\'t told. At most 10 alerts a day. It never trades for you.',
+    alerts: 'Within a minute or so of a graduation, with each check and its source, the coin\'s page and a buy ready to review.',
+    plan: 'free', every: [], default_every: 1 / 120, default_on: false, runs_here: false, wallets: 'none',
+  },
+  {
     id: 'wallet_tracker', name: 'Wallet Tracker', was: 'Copy-trading signals', desk: { name: 'Launches', href: '/launches#follow-card' },
     does: 'Follows up to 5 wallets you choose (25 with Safety Pro) on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, and on Solana. When one buys or sells a token, you get an alert within seconds, with RektBull\'s token check (and, for a token under a week old, the bundle check) already run, and the buy ready on the Trade desk for your wallet to sign. It never buys for you.',
     alerts: 'Each buy and sell, as it happens, with what was paid and the checks\' results.',

@@ -118,6 +118,16 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
     console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
 
+    // New Graduations: one tap above "Just graduated" switches the agent on; shown as on after a reload.
+    await page.locator('#v-newgrad button', { hasText: 'Tell me about new graduations' }).click();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    assert.match(await page.textContent('#v-msg'), /New Graduations is on: an alert when a coin graduates and passes RektBull's checks, at most 10 a day/);
+    const { rows: [ng] } = await db.query(`SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = 'new_graduations'`, [acct.id]);
+    assert.equal(ng.enabled, true);
+    await page.reload();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    console.log('✔ "Tell me about new graduations": New Graduations switched on with one tap');
+
     await page.selectOption('#v-chain', 'bsc');
     await page.locator('#v-new .live-top strong', { hasText: 'FOUR' }).waitFor();
     assert.equal(await page.locator('#v-new li.fresh').count(), 0, 'switching network isn\'t "new"');
