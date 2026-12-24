@@ -110,7 +110,7 @@
   /* Graduation Watch: an alert when 90% of the curve is sold, and when it graduates (the account's list; the agent switched on). */
   function gradWatch() {
     const box = el('p', { id: 'tp-grad' });
-    const on = () => box.replaceChildren(el('span', { class: 'small up' }, 'Graduation alert on: at 90% sold, and when it graduates. '), el('a', { class: 'small', href: '/agents#agent-graduation_watch' }, 'Change it'));
+    const on = () => box.replaceChildren(el('span', { class: 'small up' }, 'Graduation Watch on: an alert at 90% sold, and when it graduates (and for the curve coins you hold). '), el('a', { class: 'small', href: '/agents#agent-graduation_watch' }, 'Change it'));
     const b = el('button', { class: 'btn', type: 'button' }, 'Alert me when it graduates');
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }

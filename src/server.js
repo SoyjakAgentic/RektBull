@@ -82,6 +82,8 @@ async function main() {
     job('wallet_tracker', 5 * 1000, () => require('./services/walletTracker').tick());
     // Graduation Watch: watched and held coins' bonding curves, every 15 seconds (src/services/graduationWatch.js).
     job('graduation_watch', 15 * 1000, () => require('./services/graduationWatch').tick());
+    // New Graduations: coins that just graduated and passed RektBull's checks, every 30 seconds (src/services/newGraduations.js).
+    job('new_graduations', 30 * 1000, () => require('./services/newGraduations').tick());
     // Alerts out to Telegram, email and browser push, every 5 seconds (a followed wallet's trade is only a signal while it's fresh).
     job('alerts', 5 * 1000, () => require('./alerts/dispatch').tick());
     // Cross-chain swaps on their way: their status from Relay or LI.FI, every 30 seconds (the fee counts once one succeeds).
