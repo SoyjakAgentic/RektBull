@@ -103,7 +103,35 @@
     if (pad.agent_token && pad.agent_token !== token) out.push(el('p', {}, `It now trades as `, el('a', { href: `/token?chain=${chain}&token=${pad.agent_token}` }, el('code', {}, short(pad.agent_token))), '.'));
     for (const f of pad.facts || []) out.push(el('p', { class: 'small' }, f));
     out.push(el('p', {}, el('a', { href: pad.link, rel: 'noopener', target: '_blank' }, `Its page on ${pad.name}`), el('span', { class: 'source' }, ` (${pad.source})`)));
+    if (pad.state === 'curve' && ['virtuals', 'fourmeme'].includes(pad.id)) out.push(gradWatch());
     $('tp-pad').replaceChildren(...out);
+  }
+
+  /* Graduation Watch: an alert when 90% of the curve is sold, and when it graduates (the account's list; the agent switched on). */
+  function gradWatch() {
+    const box = el('p', { id: 'tp-grad' });
+    const on = () => box.replaceChildren(el('span', { class: 'small up' }, 'Graduation alert on: at 90% sold, and when it graduates. '), el('a', { class: 'small', href: '/agents#agent-graduation_watch' }, 'Change it'));
+    const b = el('button', { class: 'btn', type: 'button' }, 'Alert me when it graduates');
+    b.addEventListener('click', async () => {
+      if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
+      b.disabled = true;
+      try { await api('POST', '/v1/graduation-watch', { chain, token }); on(); } catch (err) { b.disabled = false; box.append(el('span', { class: 'small bad' }, ` ${err.message}`)); }
+    });
+    // Its state for whoever is signed in now (read again on a sign-in or account change; an older answer is dropped).
+    let asked = 0;
+    const refresh = () => {
+      const n = ++asked;
+      b.disabled = false;
+      box.replaceChildren(b);
+      if (!window.RB.signedIn()) return;
+      api('GET', '/v1/graduation-watch').then(r => {
+        if (n === asked && r.enabled && (r.tokens || []).some(t => t.chain === chain && t.token === String(token).toLowerCase())) on();
+      }).catch(() => {});
+    };
+    refresh();
+    window.RB.onSignedIn(refresh);
+    document.addEventListener('rb:account-changed', refresh);
+    return box;
   }
 
   const KIND = { pool: 'Its main pool', locked: 'Locked', burn: 'Burned (no one can sell it)', creator: 'The creator', contract: 'A contract', wallet: 'A wallet' };

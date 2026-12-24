@@ -835,6 +835,95 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
     }
   });
 
+  await t.test('a copied sale a stopped service left mid-send, nothing signed, is tried again under the trader\'s lease; the stopped try writes nothing; the page says whether it\'s tried again (#220 review)', async () => {
+    const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
+    const answer0 = answer; const sendAsSession0 = auto.sendAsSession;
+    answer = b => ({ status: 'matched', making: Number(b.order.makerAmount), taking: Math.round(Number(b.order.makerAmount) * 0.5) });
+    const sigs = [];
+    try {
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      positions.set(WALLET.toLowerCase(), 20);
+      positions.set(LEADER, 0);
+      const signal = async (side, ago = 0) => {
+        const { rows: [g] } = await db.query(
+          `INSERT INTO polymarket_copy_signals (leader, side, token_id, slug, outcome, price, shares, usd, traded_at, tx_hash, via) VALUES ($1, $2, $3, 'alpha', 'Yes', 0.5, 50, 25, $4, $5, 'poll') RETURNING *`,
+          [LEADER, side, ASSET, now() - ago, '0x' + crypto.randomBytes(32).toString('hex')]);
+        sigs.push(g.id); return g;
+      };
+      const get = async id => (await db.query('SELECT * FROM polymarket_copy_orders WHERE id = $1', [id])).rows[0];
+      // The trader sold; the copy was recorded, then the service stopped before its hash was kept (nothing signed).
+      const sig = await signal('SELL');
+      const { rows: [stale] } = await db.query(
+        `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, shares, status, attempt, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'SELL', 'alpha', $6, 'Yes', 20, 'sending', $7, now() - interval '20 seconds') RETURNING *`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, sig.id, ASSET, crypto.randomUUID()]);
+      const n = sent.length;
+      // Within one lease, its sender may still be at it: left alone.
+      await copy.tick();
+      assert.equal((await get(stale.id)).status, 'sending', 'not taken from a sender that may still hold the lease');
+      assert.equal(sent.length, n);
+      // Past one lease: taken from no sender that could still post. Not by a pass without the trader's lease.
+      await db.query(`UPDATE polymarket_copy_orders SET created_at = now() - interval '2 minutes' WHERE id = $1`, [stale.id]);
+      assert.equal(await copy.retrySales(LEADER), 0);
+      assert.equal((await get(stale.id)).status, 'sending', 'only under the trader\'s lease');
+      // The trade pass, under it: tried again at once, as the same copy order, and sold.
+      await copy.tick();
+      assert.equal(sent.length, n + 1, 'sold on the try again');
+      assert.equal(sent.at(-1).order.side, 'SELL');
+      const sold = await get(stale.id);
+      assert.equal(sold.status, 'filled'); assert.equal(sold.retry_at, null); assert.ok(sold.order_hash);
+      assert.notEqual(sold.attempt, stale.attempt, 'a new try');
+      // The stopped try, if it ever got going again: what it records lands nowhere.
+      assert.deepEqual(await copy._finish(stale, 'failed', { error: 'late' }), { superseded: true });
+      assert.equal((await get(stale.id)).status, 'filled');
+      assert.equal(await copy.retrySales(LEADER), 0, 'filled: never tried again');
+
+      // One taken over while it's sent (just before its hash is kept): the older try signs nothing and writes nothing.
+      await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, ASSET]);
+      let later = null;
+      auto.sendAsSession = async (built, onHash, ...rest) => sendAsSession0(built, async hash => {
+        const { rows: [r] } = await db.query(`UPDATE polymarket_copy_orders SET attempt = $1 WHERE order_hash IS NULL AND status = 'sending' AND side = 'SELL' AND created_at >= $2 RETURNING *`, [crypto.randomUUID(), since]);
+        later = r;
+        return onHash(hash);
+      }, ...rest);
+      const t3 = trade('SELL', 50, 0.5);
+      leaderTrades = [t3, ...leaderTrades];
+      await copy.watch(LEADER);
+      auto.sendAsSession = sendAsSession0;
+      assert.ok(later, 'taken over mid-send');
+      assert.equal(sent.length, n + 1, 'the older try sent nothing');
+      const left = await get(later.id);
+      assert.equal(left.status, 'sending'); assert.equal(left.attempt, later.attempt); assert.equal(left.order_hash, null); assert.equal(left.signed_at, null);
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE id = $1`, [later.id]);
+
+      // The page: a failed sale RektBull will try again says until when; one it won't (too old, or the trader traded since) doesn't.
+      const fsig = await signal('SELL');
+      const { rows: [failed] } = await db.query(
+        `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, asset_id, status, error, retry_at)
+         VALUES ($1, $2, $3, $4, $5, 'SELL', $6, 'failed', 'nothing was sold yet. RektBull tries again', now() + interval '30 seconds') RETURNING *`,
+        [crypto.randomUUID(), acct.id, follow.id, sess.id, fsig.id, ASSET]);
+      const shown = async () => (await copy.overview(acct)).copies.find(c => c.id === failed.id);
+      const c1 = await shown();
+      assert.ok(c1.retry, 'a try is coming');
+      assert.equal(new Date(c1.retry.next_at).getTime(), new Date(failed.retry_at).getTime());
+      assert.equal(new Date(c1.retry.until).getTime(), (Number(fsig.traded_at) + require('../src/config/env').polymarketCopyMaxAgeS) * 1000);
+      const sinceSig = await signal('BUY');
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = $2 WHERE id = $1`, [sinceSig.id, Number(fsig.traded_at) + 1]);
+      assert.equal((await shown()).retry, undefined, 'the trader traded that outcome since: no more tries');
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = $1', [sinceSig.id]);
+      assert.ok((await shown()).retry);
+      await db.query(`UPDATE polymarket_copy_signals SET traded_at = traded_at - 3600 WHERE id = $1`, [fsig.id]);
+      assert.equal((await shown()).retry, undefined, 'too old: no more tries');
+    } finally {
+      answer = answer0; auto.sendAsSession = sendAsSession0;
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE follow_id = $1 AND created_at >= $2`, [follow.id, since]);
+      await db.query(`DELETE FROM polymarket_copy_orders WHERE signal_id = ANY($1)`, [sigs]);
+      await db.query('DELETE FROM polymarket_copy_signals WHERE id = ANY($1)', [sigs]);
+    }
+  });
+
   await t.test('a stop that lands while a copy is sent waits for that one order, then holds (OPEN_ITEMS 9)', async () => {
     const { rows: [{ since }] } = await db.query('SELECT clock_timestamp() AS since');
     await db.query(`INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, side, asset_id, status, filled_usd, filled_shares) VALUES ($1, $2, $3, $4, 'BUY', $5, 'filled', 10, 20)`,
