@@ -88,7 +88,7 @@ function evmWorld(t) {
           return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, s.budget.maxImpactBps, 5, ethers.ZeroAddress, 86400, checker.address, WETH,
             s.budget.perTradeMax, s.budget.perTradeMax, s.budget.perTradeMax * 10n, s.budget.totalUsed, s.budget.minLiquidity, 10n ** 40n]);
         }
-        if (p.name === 'positions') return iface.encodeFunctionResult('positions', [s.position.budgetId, s.position.executor || ethers.ZeroAddress, checker.address, s.position.openedAt, 5000, WETH, 2_000_000_000, E18 / 10n, s.position.amount]);
+        if (p.name === 'positions') return iface.encodeFunctionResult('positions', [s.position.budgetId, s.position.executor || ethers.ZeroAddress, checker.address, s.position.openedAt, 5000, WETH, 2_000_000_000, s.position.trades ?? 0, E18 / 10n, s.position.amount]);
         if (p.name === 'holdOf') return iface.encodeFunctionResult('holdOf', [hold]);
         if (p.name === 'poolOf') return iface.encodeFunctionResult('poolOf', [s.pools[rkey(p.args[2])] || ethers.ZeroAddress]);
       }
@@ -221,6 +221,8 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
   w.s.pools[rkey(route300)] = attackerPool;
   const executor = addr();
   w.s.position.executor = executor;
+  w.s.position.trades = 3; // three trades before: each signature's sequence is (trades << 128) | amount (DB2-1)
+  const SEQ = (3n << 128n) | (1000n * E18);
   // The pools the finder reports (the checks service's own reads), deepest first: the real market and the attacker's.
   const listed = { pools: [{ ...routeAero, name: 'Aerodrome', pool: deepPool, depth: String(200n * E18) }, { ...route300, name: 'Uniswap v3', pool: attackerPool, depth: String(E18) }], unread: [] };
   const poolsAsked = [];
@@ -260,13 +262,13 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
     assert.equal(String(from).toLowerCase(), executor, 'from the position\'s executor');
     assert.deepEqual([call.args[0], call.args[1].toLowerCase(), call.args[3], call.args[4], call.args[7]], [w.owner, w.coin, 1000n * E18, ethers.MaxUint256, '0x']);
     const route = { venue: Number(call.args[2].venue), fee: Number(call.args[2].fee), tickSpacing: Number(call.args[2].tickSpacing), native: call.args[2].native };
-    assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: w.contract, budgetId: 7n, token: w.coin, route, sell: true, amount: 1000n * E18, minOut: ethers.MaxUint256, seq: 1000n * E18, deadline: Number(call.args[5]), swapData: '0x' }), call.args[6]).toLowerCase(),
+    assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: w.contract, budgetId: 7n, token: w.coin, route, sell: true, amount: 1000n * E18, minOut: ethers.MaxUint256, seq: SEQ, deadline: Number(call.args[5]), swapData: '0x' }), call.args[6]).toLowerCase(),
       w.checker.address.toLowerCase(), 'a simulation\'s signature: a least out no sale meets');
   }
   // In the deep pool, or in any pool at the market's price, at 1.5% under (the trade service's own ask): signed.
   const saleOut = fairSale * 9850n / 10_000n;
   const sale = await service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps);
-  assert.equal(w.signer(sale, { sell: true, route: routeAero, amount: 1000n * E18, minOut: saleOut, seq: 1000n * E18 }), w.checker.address.toLowerCase());
+  assert.equal(w.signer(sale, { sell: true, route: routeAero, amount: 1000n * E18, minOut: saleOut, seq: SEQ }), w.checker.address.toLowerCase());
   assert.match(sale.checks.at(-1).detail, /the best in its pools 396000000000000000/);
   assert.match(sale.checks.at(-1).source, /base RPC \(the contract's simulation of this sale in each of the coin's 2 deepest pools on its venues; 0x couldn't price it: Request failed with status code 429\)/);
   // A pool priced above the market can only raise the bar: the same ask is then refused against it.
