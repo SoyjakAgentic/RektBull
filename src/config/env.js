@@ -349,6 +349,12 @@ const env = {
   hlNetwork: process.env.HL_NETWORK === 'testnet' ? 'testnet' : 'mainnet',
   // RektBull's share of Hyperliquid's 1,200 weight a minute per IP; reads are refused past it.
   hlWeightPerMinute: int(process.env.HL_WEIGHT_PER_MINUTE, 1000),
+  // The perps pages' charts (src/charts/candles.js, docs/CHARTS.md): candle reads a minute, per venue and process, kept
+  // well under each venue's budget so charts never take the reads trading needs. Hyperliquid's weigh 20 each (15 is 300
+  // of HL_WEIGHT_PER_MINUTE's 1,000), Aster's 2 (60 is 120 of ASTER_WEIGHT_PER_MINUTE's 1,800); GMX's API has no weights.
+  chartHlReadsPerMinute: int(process.env.CHART_HL_READS_PER_MINUTE, 15),
+  chartAsterReadsPerMinute: int(process.env.CHART_ASTER_READS_PER_MINUTE, 60),
+  chartGmxReadsPerMinute: int(process.env.CHART_GMX_READS_PER_MINUTE, 60),
   // The builder code: RektBull's PUBLIC address that Hyperliquid pays the fee to on each fill, and the fee in
   // tenths of a basis point (25 = 0.025%, the owner, 6 December 2026). Unset address: orders carry no builder field and no RektBull fee.
   hlBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_BUILDER_ADDRESS || '') ? process.env.HL_BUILDER_ADDRESS.toLowerCase() : '',

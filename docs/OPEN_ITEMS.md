@@ -630,25 +630,19 @@ decided.**
 
 ## 20. Live trading charts
 
-Asked by the owner, 23 December 2026: are there live trading charts on the terminal? **Only on the token page**, from
-a read of the pages on main that day:
+Asked by the owner, 23 December 2026: are there live trading charts on the terminal? Then only on the token page
+(GeckoTerminal's candles, drawn by RektBull, refreshed while in view). The owner chose charts before trading bots
+(item 19), 24 December 2026.
 
-- **The token page (`/token`)**: candles RektBull draws itself (no third-party frame or script) from GeckoTerminal's
-  figures for the token's most liquid pool, the source named under the chart; 1-minute, 5-minute, hourly and daily
-  candles; refreshed, not streamed (1-minute ones redrawn every 30 seconds, 5-minute ones every minute, while the page
-  is in view), live trades every 15 seconds. Base, Ethereum, Arbitrum and BNB Chain only: **no Solana**.
-- **No price chart** on the Trade desk (it links to the token page for EVM tokens), the perps pages (Hyperliquid, Aster,
-  GMX), Polymarket or Up or Down. No indicators or drawing tools anywhere.
+**Built, 24 December 2026: the perps pages** (docs/CHARTS.md). Hyperliquid, Aster and GMX each have a candle chart of
+the market picked (1 minute to 1 day), from the venue's own API, with the user's entry, liquidation price (not on GMX),
+stop-losses, take-profits and open orders drawn on it; refreshed while the page is in view, and on Hyperliquid the last
+candle follows the mark price between reads. Drawn by RektBull's own `public/chart.js` (the token page's drawer, shared),
+not TradingView's library: no third-party chart code beside the signing guard.
 
-**What adding them would take:**
+**Still to build, in this order:**
 
-- **The chart:** TradingView's Lightweight Charts (open source, Apache 2.0, its attribution notice shown), one script
-  served from our own bucket, so it fits the strict CSP and the signing guard. TradingView's Advanced Charts (indicators,
-  drawing tools) is licensed on application to TradingView: later, if users ask.
-- **Live data, mostly free:** Hyperliquid's candles and its WebSocket (candles and trades as they happen), Aster's
-  Binance-style candles and WebSocket, GMX's candles from its oracle prices, and GeckoTerminal's Solana pools for the
-  token page. Every call through `providers/usage.track()` and, where it can be reused, `lib/cache.cached()`; each chart
-  names its source.
-- **Where, recommended order:** the perps pages first (live candles, with the user's entry, liquidation price and
-  stop-loss drawn on them), then a chart on the Trade desk itself, then Solana on the token page.
-- **When:** to be decided with the owner, with item 19, once the open PRs (#224, #225, #226, #228) are merged.
+- **A chart on the Trade desk itself** (it links to the token page for EVM tokens today).
+- **Solana on the token page**: GeckoTerminal's Solana pools.
+- Indicators or drawing tools, only if users ask: TradingView's Lightweight Charts as one vendored file, or Advanced
+  Charts (licensed on application).

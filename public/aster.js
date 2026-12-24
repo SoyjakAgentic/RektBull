@@ -12,6 +12,38 @@
   const pct = v => (v === null || v === undefined ? '–' : `${v > 0 ? '+' : ''}${Number(v).toFixed(2)}%`);
   const needWallet = () => { if (!RB.state.provider) throw new Error('Connect your wallet first (the button at the top right), so it can sign.'); };
 
+  /* ── the chart (public/chart.js): the market picked for an order, with the user's position and orders on it ── */
+
+  function chartLines(symbol) {
+    const lines = [];
+    const p = st.positions.find(x => x.symbol === symbol);
+    if (p) {
+      lines.push({ price: Number(p.entryPrice), kind: 'entry', label: `Your ${Number(p.positionAmt) > 0 ? 'long' : 'short'} entry` });
+      if (Number(p.liquidationPrice)) lines.push({ price: Number(p.liquidationPrice), kind: 'liq', label: 'Liquidation' });
+    }
+    for (const o of st.orders || []) {
+      if (o.symbol !== symbol) continue;
+      if (/^TAKE_PROFIT/.test(o.type)) lines.push({ price: Number(o.stopPrice), kind: 'tp', label: 'Take-profit' });
+      else if (/^STOP/.test(o.type)) lines.push({ price: Number(o.stopPrice), kind: 'stop', label: o.reduceOnly || o.closePosition ? 'Stop-loss' : 'Stop order' });
+      else if (o.type === 'LIMIT') lines.push({ price: Number(o.price), kind: 'order', label: `Limit ${String(o.side).toLowerCase()}` });
+    }
+    return lines;
+  }
+  let chartFor = null;
+  const chart = window.RBChart.mount($('aster-chart'), {
+    venue: 'aster', api,
+    market: () => chartFor,
+    title: () => (chartFor ? `${st.bySymbol.get(chartFor)?.base || chartFor} on Aster` : 'Price'),
+    lines: () => chartLines(chartFor),
+  });
+  /** The chart follows the market picked for an order. */
+  function chartMarket() {
+    const symbol = $('o-market').value || null;
+    if (symbol === chartFor) return;
+    chartFor = symbol;
+    chart.load();
+  }
+
   /* ── markets ── */
 
   async function loadMarkets() {
@@ -172,6 +204,7 @@
       const usdt = (bal || []).find(b => b.asset === 'USDT') || (bal || [])[0];
       $('balance').textContent = usdt ? `${usdt.asset}: ${Number(usdt.balance).toFixed(2)} in the account, ${Number(usdt.availableBalance).toFixed(2)} available. Unrealised: ${Number(usdt.crossUnPnl || 0).toFixed(2)}.` : 'No balance yet: deposit on Aster.';
       st.positions = (pos || []).filter(p => Number(p.positionAmt) !== 0);
+      st.orders = orders || [];
       $('positions').replaceChildren(...(st.positions.length ? st.positions.map(p => el('tr', {},
         el('td', {}, p.symbol, el('span', { class: 'muted small' }, ` ${p.leverage}x ${String(p.marginType || '').toLowerCase()}`)),
         el('td', { class: 'num' }, p.positionAmt), el('td', { class: 'num' }, price(p.entryPrice)), el('td', { class: 'num' }, price(p.markPrice)),
@@ -182,6 +215,7 @@
         el('td', { class: 'num' }, price(o.price !== '0' ? o.price : o.stopPrice)),
         el('td', {}, el('button', { class: 'link', type: 'button', onclick: () => cancel(o) }, 'Cancel')))) : [el('tr', {}, el('td', { colspan: '6', class: 'muted' }, 'No open orders.'))]));
       say('account-msg', `Read from ${st.config.source} at ${new Date().toLocaleTimeString()}.`);
+      chart.redraw();
     } catch (err) { say('account-msg', err.message, 'bad'); }
   }
 
@@ -199,6 +233,7 @@
     return { m, type, qty, px, notional: Number(qty) * px };
   }
   function showPlan() {
+    chartMarket();
     $('o-price-label').hidden = $('o-type').value !== 'LIMIT';
     const p = plan();
     const b = st.config?.builder;

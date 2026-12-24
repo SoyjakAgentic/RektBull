@@ -31,6 +31,11 @@
       <p id="markets-msg" class="msg small muted"></p>
     </section>
 
+    <section class="card" id="chart-card" aria-label="Price chart">
+      <div id="aster-chart"></div>
+      <p class="small muted">The market picked for an order below. With your trading key here, your entry, liquidation price, stop-losses, take-profits and open orders for it are drawn on it.</p>
+    </section>
+
     <section class="card" id="connect-card">
       <h2>Your Aster account</h2>
       <p class="muted">Sign in with the wallet that owns your Aster account. Aster needs a first deposit before an account can trade: deposit and withdraw on <a id="aster-link" href="https://www.asterdex.com/en/futures" rel="noopener" target="_blank">Aster itself</a>.</p>
@@ -132,6 +137,7 @@
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
+  <script src="/chart.js"></script>
   <script src="/aster-core.js"></script>
   <script src="/aster.js"></script>
   <script src="/aster-auto.js"></script>

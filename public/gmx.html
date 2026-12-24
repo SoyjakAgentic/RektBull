@@ -31,6 +31,11 @@
       <p id="markets-msg" class="msg small muted"></p>
     </section>
 
+    <section class="card" id="chart-card" aria-label="Price chart">
+      <div id="gmx-chart"></div>
+      <p class="small muted">The market picked for an order below, at GMX's oracle prices. Signed in, your entries, stop-losses, take-profits and limit orders for it are drawn on it; GMX's own page shows each position's liquidation price.</p>
+    </section>
+
     <section class="card" id="traders-card">
       <h2>Top GMX traders</h2>
       <p class="muted small">RektBull's board of GMX accounts, by profit after GMX's fees as GMX's own leaderboard counts it. Follow one to be told when they open or close a position, and copy it in one tap from your own wallet.</p>
@@ -186,6 +191,7 @@
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
+  <script src="/chart.js"></script>
   <script src="/gmx-auto-core.js"></script>
   <script src="/gmx.js"></script>
   <script src="/gmx-auto.js"></script>

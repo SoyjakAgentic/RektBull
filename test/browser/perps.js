@@ -40,8 +40,22 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
   const sent = [];
   const agents = [];
   let feeApproved = 0;
+  const candleReads = [];
+  // Candles for the chart: 120 of the size asked, around BTC's price in the fixtures.
+  const candles = ({ coin, interval, startTime }) => {
+    candleReads.push(`${coin}:${interval}`);
+    const sec = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }[interval] * 1000;
+    return Array.from({ length: 120 }, (_, i) => {
+      const o = 65000 + 300 * Math.sin(i / 9); const c = 65000 + 300 * Math.sin((i + 1) / 9);
+      return { t: startTime + i * sec, T: startTime + (i + 1) * sec - 1, s: coin, i: interval, o: String(o), c: String(c), h: String(Math.max(o, c) + 40), l: String(Math.min(o, c) - 40), v: '12.5', n: 30 };
+    });
+  };
   const hl = require('../../src/providers/hyperliquid');
   hl.setTransport(async (p, body) => {
+    // Only the chart's reads (120 candles) get candles: the protection steps below check what happens with none, and
+    // their own reads ask for a day or so.
+    const SIZE_MS = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3 };
+    if (body.type === 'candleSnapshot' && body.req.endTime - body.req.startTime >= 100 * SIZE_MS[body.req.interval]) return candles(body.req);
     if (p === '/exchange') {
       sent.push(body);
       const a = body.action;
@@ -114,6 +128,29 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
     await page.getByRole('button', { name: 'Sign in with this wallet' }).click();
     await page.getByText('Signed in.').waitFor();
     console.log('✔ markets shown; signed in');
+
+    // The chart: BTC's candles from Hyperliquid's info API, with the user's entry on it and their liquidation price
+    // (far above these candles) on the top edge.
+    await page.locator('#hl-chart .plot rect.body').first().waitFor();
+    assert.ok(await page.locator('#hl-chart .plot rect.body').count() >= 100);
+    assert.match(await page.textContent('#hl-chart h3'), /BTC on Hyperliquid/);
+    assert.match(await page.textContent('#hl-chart .source'), /Hyperliquid's info API \(candleSnapshot/);
+    await page.locator('#hl-chart .lvl.entry', { hasText: 'Your short entry 65,045.3' }).waitFor();
+    assert.match(await page.textContent('#hl-chart .lvl.liq'), /^Liquidation 30,557,000 ↑$/);
+    assert.equal(await page.locator('#hl-chart .lvl.liq.off').count(), 1, 'a line beyond the candles sits on the edge');
+    assert.match(await page.getAttribute('#hl-chart .plot', 'aria-label'), /Marked: Your short entry at 65,045\.3, Liquidation at 30,557,000/);
+    await page.click('#hl-chart [data-size="5m"]');
+    await page.waitForFunction(() => document.querySelector('#hl-chart [data-size="5m"]').getAttribute('aria-pressed') === 'true');
+    await page.locator('#hl-chart .axis-x span').first().waitFor();
+    await page.waitForFunction(() => /min|:/.test(document.querySelector('#hl-chart .axis-x span').textContent));
+    assert.ok(candleReads.includes('BTC:5m'), 'a size picked reads that size');
+    // Another market: its own candles and the user's own entry there; then back to BTC for the order below.
+    await page.locator('#markets button', { hasText: /^ETH$/ }).first().click();
+    await page.locator('#hl-chart .lvl.entry', { hasText: 'Your short entry 1,820.8' }).waitFor();
+    assert.ok(candleReads.includes('ETH:5m'));
+    await page.locator('#markets button', { hasText: /^BTC$/ }).first().click();
+    await page.locator('#hl-chart .lvl.entry', { hasText: 'Your short entry 65,045.3' }).waitFor();
+    console.log('✔ chart drawn with the user\'s entry and liquidation price; sizes switch');
 
     // The trading key: made in the browser, approved by the wallet, kept only in this browser.
     await page.locator('#setup-card').waitFor();

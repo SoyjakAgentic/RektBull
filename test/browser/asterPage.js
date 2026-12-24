@@ -37,12 +37,24 @@ Object.assign(process.env, {
   // The wallet approved RektBull's builder before, at a lower rate than this server's: raising it is UpdateBuilder.
   const agents = []; const builders = [{ builderAddress: BUILDER, maxFeeRate: '0.00005' }];
   let position = null;
+  const klineReads = [];
   const form = s => Object.fromEntries(s.split('&').map(p => p.split('=')));
   require('../../src/providers/aster').setTransport(async ({ method, path, query, body }) => {
     const ok = data => ({ status: 200, data });
     if (path === '/fapi/v3/exchangeInfo') return ok({ symbols: [{ symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', contractType: 'PERPETUAL', status: 'TRADING', filters: [{ filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' }, { filterType: 'MARKET_LOT_SIZE', stepSize: '0.001' }, { filterType: 'PRICE_FILTER', tickSize: '0.1' }, { filterType: 'MIN_NOTIONAL', notional: '5' }] }] });
     if (path === '/fapi/v3/ticker/24hr') return ok([{ symbol: 'BTCUSDT', lastPrice: '65000', priceChangePercent: '1.2', quoteVolume: '900000000' }]);
     if (path === '/fapi/v3/premiumIndex') return ok([{ symbol: 'BTCUSDT', markPrice: '65000', lastFundingRate: '0.0001' }]);
+    if (path.startsWith('/fapi/v3/klines?')) {
+      // The chart's candles: 120 of the size asked, around 65,000; [open time, o, h, l, c, volume, close time, quote volume, …].
+      const q = new URLSearchParams(path.split('?')[1]);
+      klineReads.push(`${q.get('symbol')}:${q.get('interval')}:${q.get('limit')}`);
+      const sec = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }[q.get('interval')] * 1000;
+      const start = Math.floor(Date.now() / sec) * sec - 119 * sec;
+      return ok(Array.from({ length: 120 }, (_, i) => {
+        const o = 65000 + 200 * Math.sin(i / 7); const c = 65000 + 200 * Math.sin((i + 1) / 7);
+        return [start + i * sec, String(o), String(Math.max(o, c) + 30), String(Math.min(o, c) - 30), String(c), '3.1', start + (i + 1) * sec - 1, '201500.5', 40, '1.5', '97500', '0'];
+      }));
+    }
     const p = form(query || body);
     sent.push({ method, path, p, signed: query || body });
     if (path === '/fapi/v3/approveAgent') { agents.push({ agentAddress: p.agentAddress, agentName: p.agentName, canWithdraw: false }); return ok({ code: 200, msg: 'success' }); }
@@ -53,7 +65,8 @@ Object.assign(process.env, {
     if (path === '/fapi/v3/builder') return ok(builders);
     if (path === '/fapi/v3/balance') return ok([{ asset: 'USDT', balance: '500', availableBalance: '450', crossUnPnl: '0' }]);
     if (path === '/fapi/v3/positionRisk') return ok(position ? [position] : []);
-    if (path === '/fapi/v3/openOrders') return ok([]);
+    // With a position, its stop-loss (placed on Aster itself): the chart draws it.
+    if (path === '/fapi/v3/openOrders') return ok(position ? [{ symbol: 'BTCUSDT', orderId: 9, side: 'SELL', type: 'STOP_MARKET', price: '0', stopPrice: '64900', origQty: position.positionAmt, reduceOnly: true, closePosition: false }] : []);
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/leverage') return ok({ leverage: Number(p.leverage), symbol: p.symbol });
     if (path === '/fapi/v3/order') {
@@ -147,6 +160,21 @@ Object.assign(process.env, {
     assert.equal(ethers.verifyTypedData(t.domain, t.types, t.message, sig).toLowerCase(), agentAddr, 'signed by the browser\'s key');
     assert.ok(sent.some(s => s.path === '/fapi/v3/leverage' && s.p.leverage === '3'), 'leverage set first');
     console.log('✔ market order signed in the browser and sent with the fee');
+
+    // The chart: the market picked for the order, from Aster's klines, with the new position's entry and stop-loss
+    // on the candles and its liquidation price (below them) on the bottom edge.
+    await page.locator('#aster-chart .plot rect.body').first().waitFor();
+    assert.ok(await page.locator('#aster-chart .plot rect.body').count() >= 100);
+    assert.match(await page.textContent('#aster-chart h3'), /BTC on Aster/);
+    assert.match(await page.textContent('#aster-chart .source'), /Aster's futures API \(klines/);
+    assert.ok(klineReads.includes('BTCUSDT:1h:120'), 'one read of 120 hourly candles');
+    await page.locator('#aster-chart .lvl.entry', { hasText: 'Your long entry 65,000' }).waitFor({ timeout: 40000 });
+    assert.equal(await page.textContent('#aster-chart .lvl.stop'), 'Stop-loss 64,900');
+    assert.equal(await page.locator('#aster-chart .lvl.stop.off').count(), 0, 'the stop-loss is within the candles: drawn on them');
+    assert.equal(await page.textContent('#aster-chart .lvl.liq.off'), 'Liquidation 50,000 ↓');
+    await page.hover('#aster-chart .plot');
+    assert.match(await page.textContent('#aster-chart .tip'), /close [\d,.]+ · \$201,501 traded/);
+    console.log('✔ chart drawn with the position\'s entry, stop-loss and liquidation price');
 
     // The position, closed reduce-only.
     await page.locator('#positions button', { hasText: 'Close' }).click();
