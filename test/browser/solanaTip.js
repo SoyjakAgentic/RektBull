@@ -153,7 +153,11 @@ const PUMP = '3QkTHofooopp7XkBDqjRDC2k1mbkG1d1QTdU8NDRpump';
     for (let i = 0; i < 50 && !usual.length; i++) await new Promise(r => setTimeout(r, 100));
     assert.equal(usual.length, 1, 'sent the usual way after the grace period');
     assert.equal(usual[0], jito[0].body.params[0], 'the same signed transaction');
-    const { rows: [row] } = await db.query('SELECT status, tx_hash, wallet, sent_via FROM trade_proposals');
+    // The server records it as sent the usual way too only once that send has answered, just after the stand-in RPC saw
+    // it (src/trade/proposals.js, usualLate), so it's waited for, not read once: on a busy machine the read can come first.
+    const sentVia = async () => (await db.query('SELECT status, tx_hash, wallet, sent_via FROM trade_proposals')).rows[0];
+    let row = await sentVia();
+    for (let i = 0; i < 50 && row.sent_via !== 'jito+public'; i++) { await new Promise(r => setTimeout(r, 100)); row = await sentVia(); }
     assert.deepEqual([row.status, row.wallet, row.sent_via], ['submitted', USER, 'jito+public']);
     assert.equal(row.tx_hash, base58.encode(Buffer.from(usual[0], 'base64').subarray(1, 65)));
 
