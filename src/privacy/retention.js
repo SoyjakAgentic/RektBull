@@ -13,6 +13,7 @@ const RULES = [
   ['alert delivery records, after 90 days', `DELETE FROM alert_deliveries WHERE COALESCE(sent_at, next_attempt_at) < now() - interval '90 days'`],
   ['risk monitor alerts, after a year', `DELETE FROM monitor_alerts WHERE created_at < now() - interval '1 year'`],
   ['trades read from the chain for followed wallets (public facts, not tied to an account), after 35 days', `DELETE FROM wallet_trades WHERE seen_at < now() - interval '35 days'`],
+  ['bonding curves read for Graduation Watch (public facts, not tied to an account), 30 days after the last read', `DELETE FROM graduation_coins WHERE checked_at < now() - interval '30 days'`],
   ['wallets\' daily results on pump.fun and four.meme (public facts, not tied to an account), after 100 days', `DELETE FROM wallet_pnl_daily WHERE day < current_date - 100`],
   ['wallets\' hourly results on pump.fun and four.meme (public facts, for the 24-hour board), after 2 days', `DELETE FROM wallet_pnl_hourly WHERE hour < now() - interval '2 days'`],
   ['Polymarket trades of followed traders (public facts, not tied to an account), after 35 days', `DELETE FROM polymarket_copy_signals WHERE created_at < now() - interval '35 days'`],
