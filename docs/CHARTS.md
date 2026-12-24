@@ -2,7 +2,8 @@
 
 Built 24 December 2026 (OPEN_ITEMS item 20, the owner's choice of charts before trading bots). Code: `public/chart.js`
 (the drawing, in the browser), `src/charts/candles.js` and `src/routes/charts.js` (the candles). Tests:
-`test/charts.test.js`, and the chart steps in `test/browser/perps.js`, `asterPage.js`, `gmxPage.js` and `tokenPage.js`.
+`test/charts.test.js`, and the chart steps in `test/browser/perps.js`, `asterPage.js`, `gmxPage.js`, `tokenPage.js`,
+`tradePage.js` and `evmBuyWithExits.js`. The Trade desk's chart was added the same day (`public/trade.js`).
 
 ## What's drawn, where
 
@@ -12,13 +13,16 @@ Built 24 December 2026 (OPEN_ITEMS item 20, the owner's choice of charts before 
 | Aster (`/aster`) | The market picked for an order | Aster's futures API, `klines`: its trade prices, volume in USDT | The same, read with the trading key in the browser |
 | GMX (`/gmx`) | The market picked for an order, by its index token (each of GMX's pools for a token has the same price) | GMX's API, `/prices/candles`: GMX's oracle prices, which its orders execute at; no volume | Entries, stop-losses, take-profits, limit and stop orders. No liquidation price: RektBull doesn't work out GMX's (fees, borrowing and funding move it), and the page says GMX's own page shows it |
 | Token (`/token`) | The token | GeckoTerminal, its most liquid pool (`services/tokenPage.js`) | None |
+| Trade desk (`/trade`) | The token entered, on Base, Ethereum, Arbitrum or BNB Chain (the token page's networks; on others the chart says so) | The token page's candles: GeckoTerminal, its most liquid pool, read once the address stops changing | On a buy with exits offered (Base and BNB Chain), the stop-loss and take-profit ticked, where they'd be if the buy filled at the last price ("if bought now"): the order itself is set from the fill, so the line is a guide |
 
 Candle sizes: 1 minute, 5 minutes, 15 minutes, 1 hour, 4 hours and 1 day on the perps pages (all three venues offer the
-same six), 120 candles each, the one still forming last; the size picked is remembered in the browser. Each chart names
+same six), 120 candles each, the one still forming last; 1 minute, 5 minutes, 1 hour and 1 day on the token page and
+the Trade desk (GeckoTerminal's sizes there); the size picked is remembered in the browser. Each chart names
 its source and when it was read, under it.
 
 **Live:** a chart is read again as often as the server keeps a read (below) while the page is in view, and not at all
-while it's hidden. On the Perps page, the last candle also follows the mark price the page already reads every 5 seconds,
+while it's hidden (on the Trade desk, as often as GeckoTerminal's candles are kept: 20 seconds for 1-minute candles
+up to 30 minutes for daily ones). On the Perps page, the last candle also follows the mark price the page already reads every 5 seconds,
 and a new candle starts when its time comes; the chart says so. Aster and GMX charts move only with each read.
 
 **Lines:** a line inside the candles' range is drawn across the chart with its label at the right; one beyond it sits on

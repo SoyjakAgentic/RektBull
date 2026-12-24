@@ -3,8 +3,10 @@
  *
  *   RBChart.draw(plot, rows, opts)   draws candles [[time (s), open, high, low, close, volume]] into a .plot element,
  *                                    with the user's lines (entry, liquidation, stop-loss, take-profit, orders).
- *   RBChart.mount(box, opts)         a perps chart: candle sizes, refreshed while the page is in view, the last
- *                                    candle moved by the page's own live price between reads, and its source. */
+ *   RBChart.mount(box, opts)         a live chart: candle sizes, refreshed while the page is in view, the last
+ *                                    candle moved by the page's own live price between reads, and its source. The
+ *                                    perps pages read /v1/charts/:venue/candles; the Trade desk names its own path
+ *                                    (the token page's candles) and sizes. */
 (function (root) {
   'use strict';
   const NS = 'http://www.w3.org/2000/svg';
@@ -105,10 +107,13 @@
    * (new lines), tick() moves the last candle to live() (after the page's own price refresh).
    */
   function mount(box, opts) {
-    let size = SIZES.some(([s]) => s === localStorage.getItem(SIZE_KEY)) ? localStorage.getItem(SIZE_KEY) : '1h';
+    const sizes = opts.sizes ? SIZES.filter(([s]) => opts.sizes.includes(s)) : SIZES;
+    const every = { ...EVERY, ...(opts.every || {}) };
+    const path = opts.path || ((market, s) => `/v1/charts/${opts.venue}/candles?market=${encodeURIComponent(market)}&size=${s}`);
+    let size = sizes.some(([s]) => s === localStorage.getItem(SIZE_KEY)) ? localStorage.getItem(SIZE_KEY) : '1h';
     let rows = []; let meta = null; let shownFor = null; let seq = 0; let timer = null;
     const title = node('h3', {});
-    const buttons = SIZES.map(([s, label]) => node('button', { type: 'button', 'data-size': s, 'aria-pressed': String(s === size), onclick: () => {
+    const buttons = sizes.map(([s, label]) => node('button', { type: 'button', 'data-size': s, 'aria-pressed': String(s === size), onclick: () => {
       size = s; localStorage.setItem(SIZE_KEY, s);
       for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.size === s));
       load(); schedule();
@@ -121,15 +126,15 @@
       plot, node('div', { class: 'axis-x small muted' }, from, range, to), msg, src);
     const say = (text, cls) => { msg.textContent = text || ''; msg.className = `msg${cls ? ' ' + cls : ''}`; };
     const when = t => new Date(t * 1000).toLocaleString(undefined, size === '1d' ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    const volume = v => (v === null || v === undefined ? '' : meta?.volume === 'usd' ? ` · $${Math.round(v).toLocaleString('en-US')} traded`
-      : meta?.volume === 'base' ? ` · ${Number(v).toLocaleString('en-US', { maximumSignificantDigits: 5 })} traded` : '');
+    const volume = v => (v === null || v === undefined ? '' : (meta?.volume || opts.volume) === 'usd' ? ` · $${Math.round(v).toLocaleString('en-US')} traded`
+      : (meta?.volume || opts.volume) === 'base' ? ` · ${Number(v).toLocaleString('en-US', { maximumSignificantDigits: 5 })} traded` : '');
 
     function redraw() {
       const market = opts.market();
       title.textContent = opts.title ? opts.title() : market ? `${market} price` : 'Price';
       if (!rows.length || shownFor !== `${market}:${size}`) return;
       draw(plot, rows, {
-        when, label: `${market}'s price`, lines: opts.lines ? opts.lines() : [],
+        when, label: `${market}'s price`, lines: opts.lines ? opts.lines(rows[rows.length - 1][4]) : [],
         tip: ([t, o, h, l, c, v]) => `${when(t)} · open ${plainPrice(o)} · high ${plainPrice(h)} · low ${plainPrice(l)} · close ${plainPrice(c)}${volume(v)}`,
       });
       from.textContent = when(rows[0][0]);
@@ -139,10 +144,13 @@
     async function load({ quiet = false } = {}) {
       const market = opts.market();
       const mine = ++seq;
-      if (!market) { rows = []; plot.replaceChildren(); return say('Pick a market to see its chart.'); }
+      if (!market) {
+        rows = []; shownFor = null; plot.replaceChildren(); from.textContent = ''; to.textContent = ''; range.textContent = ''; src.textContent = '';
+        return say(opts.empty ? opts.empty() : 'Pick a market to see its chart.');
+      }
       if (!quiet || shownFor !== `${market}:${size}`) say('Reading its price history…');
       try {
-        const out = await opts.api('GET', `/v1/charts/${opts.venue}/candles?market=${encodeURIComponent(market)}&size=${size}`);
+        const out = await opts.api('GET', path(market, size));
         if (mine !== seq) return; // a newer read (another market or size) has started
         meta = out;
         src.textContent = `Source: ${out.source}${out.as_of ? `, read ${new Date(out.as_of).toLocaleTimeString()}` : ''}.${opts.live ? ' Between reads, the last candle follows the price this page shows.' : ''}`;
@@ -174,7 +182,7 @@
     }
     function schedule() {
       clearInterval(timer);
-      if (document.visibilityState === 'visible') timer = setInterval(() => load({ quiet: true }), EVERY[size]);
+      if (document.visibilityState === 'visible') timer = setInterval(() => load({ quiet: true }), every[size]);
     }
     document.addEventListener('visibilitychange', () => { schedule(); if (document.visibilityState === 'visible') load({ quiet: true }); });
     schedule();

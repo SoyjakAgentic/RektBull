@@ -60,6 +60,7 @@
         <label class="inline" id="x-copy-wrap" hidden><input type="checkbox" id="x-copy"> and the stop-loss also sells when <span id="x-copy-who"></span> sells (at the market, never below its floor)</label>
         <label class="inline"><input type="checkbox" id="x-take"> a take-profit at up <input id="x-take-pct" type="number" min="1" max="10000" step="1" value="50" style="width:5.5em">%</label>
       </div>
+      <div id="t-chart" hidden></div>
       <div id="presets" class="row presets" aria-label="One-click amounts"></div>
       <div id="plan" class="plan" hidden></div>
       <div class="row"><button id="go" class="primary" disabled>Buy</button></div>
@@ -326,6 +327,7 @@
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
+  <script src="/chart.js"></script>
   <script src="/trade.js"></script>
   <script src="/solana-orders.js"></script>
   <script src="/evm-orders.js"></script>

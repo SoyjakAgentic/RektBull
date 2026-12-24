@@ -32,6 +32,16 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
+  // The token's chart (docs/CHARTS.md): its main pool from DexScreener, 48 hourly candles from GeckoTerminal, the last closing at 2.
+  const dexscreener = require('../../src/providers/dexscreener');
+  const realMarket = dexscreener.market;
+  dexscreener.market = async (c, t) => (t.toLowerCase() === TOKEN.toLowerCase() ? { source: 'DexScreener', main_pair: { dex: 'uniswap', address: '0x' + '9e'.repeat(20), quote: 'WETH' } } : realMarket(c, t));
+  const chartReads = [];
+  require('../../src/providers/geckoterminal').candles = async (c, pool, token, size) => {
+    chartReads.push({ c, pool, token, size });
+    const now = Math.floor(Date.now() / 1000);
+    return Array.from({ length: 48 }, (_, i) => { const o = 2 * (1 + Math.sin(i / 6) * 0.05); const cl = i === 47 ? 2 : o * (1 + (i % 3 - 1) * 0.01); return [now - (48 - i) * 3600, o, Math.max(o, cl) * 1.002, Math.min(o, cl) * 0.998, cl, 5000 + i]; });
+  };
   require('../../src/services/launches').forTrade = async () => ({ young: false, risk: 'ok', detail: 'its first pool opened 30 days ago (test)' });
   // The chain's fees, as a stand-in: Fast offers 1 gwei on top of a 5 gwei base fee.
   require('../../src/trade/fees').suggest = async (chain, speed) => (speed === 'standard' ? { speed, none: 'Your wallet chooses the fee.' } : chain === 'arbitrum'
@@ -120,6 +130,16 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(await page.textContent('#go'), 'Buy $100');
     assert.equal(sent.length, 0, 'nothing is sent before the click');
     console.log('✔ preview: the checks run as soon as the token is in; high risks must be confirmed; the plan shows the checks and the 1% fee');
+    // The token's chart, under the token: its main pool's candles, read once the address is in, with its source.
+    await page.locator('#t-chart .plot svg').waitFor();
+    assert.equal(await page.textContent('#t-chart h3'), 'Its price on Base');
+    assert.ok(await page.locator('#t-chart .plot svg rect').count() >= 40, 'the candles are drawn');
+    assert.match(await page.textContent('#t-chart .source'), /GeckoTerminal \(its most liquid pool, in US dollars\)/);
+    assert.match(await page.textContent('#t-chart .axis-x'), /: 2$/, 'the last close');
+    assert.deepEqual(await page.$$eval('#t-chart [data-size]', b => b.map(x => x.dataset.size)), ['1m', '5m', '1h', '1d']);
+    assert.deepEqual(chartReads.at(-1), { c: 'base', pool: '0x' + '9e'.repeat(20), token: TOKEN, size: '1h' });
+    assert.equal(await page.locator('#t-chart .lvl').count(), 0, 'no lines where exits aren\'t offered');
+    console.log('✔ chart: the token\'s candles from its main pool, with their source, once the address is in');
 
     await page.click('#go');
     await sentNow(2);
@@ -156,10 +176,15 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.selectOption('#base', 'USDC');
     await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a.* with USDC on Monad/ }).waitFor();
     await page.locator('#p-note', { hasText: 'hasn\'t reviewed a private network for Monad' }).waitFor();
+    await page.locator('#t-chart .msg', { hasText: 'Charts here cover Base, Ethereum, Arbitrum, BNB Chain so far.' }).waitFor();
+    assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'no chart drawn from another network\'s candles');
     assert.equal(sent.length, 4, 'nothing sent by looking');
     await page.selectOption('#chain', 'bsc');
     await page.selectOption('#base', 'USDT');
     await page.locator('#plan', { hasText: /with USDT on BNB Chain/ }).waitFor();
+    await page.locator('#t-chart h3', { hasText: 'Its price on BNB Chain' }).waitFor();
+    await page.locator('#t-chart .plot svg').waitFor();
+    assert.equal(chartReads.at(-1).c, 'bsc', 'read again for BNB Chain');
     console.log('✔ Monad: USDC, USDT0, MON and WMON; the checked plan; what protected sending there is and isn\'t');
 
     // A preset is one click too: the amount is set and the trade goes to the wallet on the preview just shown.
