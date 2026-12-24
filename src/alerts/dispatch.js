@@ -18,18 +18,21 @@ const RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 const BACKOFF_MINUTES = [1, 5, 30, 120, 360];
 const PER_TICK = 50;
 
-/** Queues the alerts for every active channel of their accounts that wants them. */
-async function enqueue(alertIds) {
+/**
+ * Queues the alerts for every active channel of their accounts that wants them. With channelsThen, only channels
+ * already verified when each alert was raised (a late retry doesn't send an older alert to a channel linked since).
+ */
+async function enqueue(alertIds, { channelsThen = false } = {}) {
   if (!alertIds?.length) return 0;
   const { rowCount } = await db.query(
     `INSERT INTO alert_deliveries (alert_id, channel_id)
      SELECT a.id, c.id FROM monitor_alerts a
      JOIN alert_channels c ON c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
-     WHERE a.id = ANY($1::bigint[])
+     WHERE a.id = ANY($1::bigint[]) AND (NOT $2 OR c.verified_at <= a.created_at)
        AND (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
         >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
      ON CONFLICT (alert_id, channel_id) DO NOTHING`,
-    [alertIds.map(Number)],
+    [alertIds.map(Number), channelsThen],
   );
   return rowCount;
 }

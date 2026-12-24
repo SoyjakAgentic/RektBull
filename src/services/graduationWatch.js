@@ -189,7 +189,7 @@ async function tick() {
        AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
          AND ${RANK_SQL('a.severity')} >= ${RANK_SQL('c.min_severity')})
      ORDER BY a.id DESC LIMIT 200`);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
+  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id), { channelsThen: true }).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
 
   const ws = await watchers();
   if (!ws.length) return { coins: 0, alerts: 0 };

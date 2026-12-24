@@ -270,6 +270,20 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '44', now())`, [h]);
   await gw.tick();
+  // Nor when the account had another channel then, which wanted only critical alerts (the retry picks the alert for that
+  // one; the queue sends it only to channels from before it).
+  const H2 = T(0xa511);
+  const h2 = await acct(`0x${'9b'.repeat(20)}`);
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '45', now())`, [h2]);
+  curves[H2] = { launchpad: 'virtuals', state: 'curve', progress: 97 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [h2, H2]);
+  dispatch.enqueue = async () => { throw new Error('the database blinked'); };
+  await gw.tick();
+  dispatch.enqueue = realEnqueue;
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '46', now())`, [h2]);
+  await gw.tick();
+  const h2d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [h2])).rows.map(r => r.target);
+  assert.deepEqual(h2d, ['45'], 'queued to the channel it had, not the one linked since');
   const hd = (await db.query(`SELECT count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1`, [h])).rows[0].n;
   assert.equal(hd, 0, 'an older alert isn\'t sent to a channel linked after it');
 
@@ -312,4 +326,14 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await ma.update(h, 'graduation_watch', { enabled: true });
   const keptNow = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens.map(x => x.token);
   assert.ok(keptNow.includes(LA) && !keptNow.includes(LN), 'the coin added meanwhile kept, through the refused edit and a switch');
+  // A page showing the list from before a coin was added (another tab, the Live card): its removal is refused.
+  const shown = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens;
+  const LB = T(0xa510);
+  curves[LB] = { launchpad: 'virtuals', state: 'curve', progress: 30 };
+  await gw.addCoin(h, 'base', LB);
+  await assert.rejects(ma.update(h, 'graduation_watch', { tokens: shown.slice(1), tokens_from: shown }), err => err.status === 409);
+  const fresh = (await ma.list(h)).agents.find(x => x.id === 'graduation_watch').tokens;
+  assert.ok(fresh.some(x => x.token === LB), 'the added coin kept');
+  const after = await ma.update(h, 'graduation_watch', { tokens: fresh.filter(x => x.token !== LB), tokens_from: fresh });
+  assert.ok(!after.tokens.some(x => x.token === LB), 'an edit from the list as stored is saved');
 });

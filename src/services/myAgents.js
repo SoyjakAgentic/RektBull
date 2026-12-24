@@ -220,6 +220,8 @@ function parseTokens(list, max = TOKEN_WATCH_MAX, name = 'Token Watch', chains =
   }).filter(Boolean);
 }
 
+const STALE_LIST = a => `${a.name}'s list changed since it was loaded (in another tab, or from the Live card): reload and try again.`;
+
 /** Switches an agent on or off, sets its schedule, or (Token Watch) its tokens. */
 async function update(accountId, agentId, body = {}) {
   const a = BY_ID[agentId];
@@ -238,6 +240,12 @@ async function update(accountId, agentId, body = {}) {
   if (body.tokens !== undefined) {
     if (!TOKEN_LISTS[agentId]) throw new AgentsRefused('Only Token Watch, Launch Safety and Graduation Watch take a token list.');
     settings.tokens = parseTokens(body.tokens, TOKEN_LISTS[agentId], a.name, TOKEN_CHAINS[agentId]);
+    // The page sends the list it showed (tokens_from): if the stored list isn't that one (a coin added from the Live card
+    // or another tab since), the edit is refused rather than saved over it.
+    if (body.tokens_from !== undefined) {
+      const keys = list => (Array.isArray(list) ? list : []).map(t => `${t?.chain}:${t?.chain === 'solana' ? t?.token : String(t?.token || '').toLowerCase()}`).sort().join(',');
+      if (keys(body.tokens_from) !== keys(current?.settings?.tokens)) throw new AgentsRefused(STALE_LIST(a), 409);
+    }
     // Graduation Watch: a coin added must be on a launchpad's curve now (read from the launchpad); it keeps its symbol.
     if (agentId === 'graduation_watch') {
       const had = new Map((current?.settings?.tokens || []).map(t => [`${t.chain}:${t.token}`, t]));
@@ -276,7 +284,7 @@ async function update(accountId, agentId, body = {}) {
       body.enabled !== undefined, body.every_hours !== undefined, body.tokens !== undefined,
       current?.settings?.tokens === undefined ? null : JSON.stringify(current.settings.tokens)],
   );
-  if (!rowCount) throw new AgentsRefused(`${a.name}'s list changed since it was loaded (in another tab, or from the Live card): reload and try again.`, 409);
+  if (!rowCount) throw new AgentsRefused(STALE_LIST(a), 409);
   if (agentId === 'wallet_guardian' && enabled && current && !current.enabled) {
     await db.query(`UPDATE monitored_wallets SET next_check_at = now(), last_error = NULL WHERE account_id = $1`, [accountId]);
   } else if (agentId === 'wallet_guardian' && body.every_hours !== undefined) {
