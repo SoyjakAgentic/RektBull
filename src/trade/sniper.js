@@ -31,6 +31,7 @@ const crypto = require('crypto');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { isSolanaAddress, encode: b58encode } = require('../lib/base58');
 const rpc = require('../providers/rpc');
@@ -43,6 +44,7 @@ const privateSend = require('./privateSend');
 const pc = require('./pumpCurve');
 const dex = require('./solanaDex');
 const { TradeBlocked } = require('./zeroex');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 const SOL = 1_000_000_000n;
 const CHANNEL = 'rektbull_snipe'; // a checked candidate migrated (payload: its mint)
@@ -743,7 +745,7 @@ async function tick() {
     if (exec.address !== cfg.executor) throw new Error('the executor key isn\'t the one budgets name');
     return exec;
   };
-  const sold = await exits(cfg, execOf);
+  const sold = await usage.protective(() => exits(cfg, execOf));
   // Bookkeeping, not trading: the executor's rent back from used signatures' records.
   await closeChecks(cfg, execOf).catch(err => logger.warn('sniper: closing used-signature records failed', { error: err.message }));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
@@ -773,7 +775,7 @@ async function listen() {
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
       const cfg = config();
       let exec = null;
-      exiting = exits(cfg, async () => { exec = exec || await require('./solanaExecutor').executor(); return exec; })
+      exiting = usage.protective(() => exits(cfg, async () => { exec = exec || await require('./solanaExecutor').executor(); return exec; }))
         .catch(err => logger.error('sniper: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
@@ -823,7 +825,7 @@ async function defaults() {
 function disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind = 'snipe', dex: onDex = false, minPoolSol = DEFAULTS.min_pool_sol }) {
   const usd = s => (solUsd ? ` (about $${Math.round(s * solUsd).toLocaleString('en-US')})` : '');
   return {
-    worst_case: `The most you can lose is your budget: ${totalSol} SOL${usd(totalSol)} in all, at most ${daySol} SOL${usd(daySol)} in any 24 hours, ${buySol} SOL a buy.`,
+    worst_case: `The most you can lose is your budget: ${totalSol} SOL${usd(totalSol)} in all, at most ${daySol} SOL${usd(daySol)} in any 24 hours, ${buySol} SOL a buy. ${RISK_LINE}`,
     checks_rule: kind === 'copy'
       ? 'Automatic copies only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), run the moment the wallet you follow buys. That rule is RektBull\'s service, not the contract. A copy also sells when that wallet sells.'
       : 'Automatic buys only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), checked again at graduation for insider sales and the pool\'s liquidity. That rule is RektBull\'s service, not the contract.',

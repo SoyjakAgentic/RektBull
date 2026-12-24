@@ -41,6 +41,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const stops = require('../admin/stops');
 const services = require('../admin/services');
 const hl = require('../providers/hyperliquid');
@@ -77,6 +78,7 @@ class AutoRefused extends Error {
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
 const walletChange = require('../auth/walletChange');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 /* ── the grant's agent key (agentKeys.js) ── */
 
@@ -177,7 +179,7 @@ function status() {
     opt_ins: rules.OPT_INS, // the market risks a user may choose to take, each with its notice
     enforced_by_hyperliquid: 'The agent can place and cancel orders and change leverage, and can never withdraw or transfer funds. It ends when you revoke it or at the expiry you signed.',
     enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets and the market risks you opted into are in terms your wallet signs. RektBull\'s signing service, the only part of RektBull allowed to sign with your agent key, checks every order against them before it signs it, along with isolated margin, the market rules, and prices within a small band of the mark price. These are checked by RektBull\'s services, not onchain.',
-    most_you_can_lose: 'The margin in your Hyperliquid account. Keep there only what you are willing to let the agent trade.',
+    most_you_can_lose: `The margin in your Hyperliquid account. Keep there only what you are willing to let the agent trade. ${RISK_LINE}`,
   };
 }
 
@@ -1316,7 +1318,7 @@ async function tick() {
       }
       // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
     } finally {
       await retiring;
       // Keys accounts asked for are made after protection and queued orders, so a slow make never holds those up.
@@ -1347,7 +1349,7 @@ async function sendNow({ waitMs = 2000 } = {}) {
     try {
       if (await stops.isStopped('auto_trading')) return { stopped: true };
       const { rows } = await db.query(`SELECT * FROM hl_auto_intents WHERE status = 'queued' AND tried_at IS NULL ORDER BY created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic perps order failed', { intent: i.id, error: err.message }));
       return { sent: rows.length };
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);

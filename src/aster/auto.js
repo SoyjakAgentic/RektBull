@@ -27,6 +27,7 @@ const { ethers } = require('ethers');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const stops = require('../admin/stops');
 const services = require('../admin/services');
 const aster = require('../providers/aster');
@@ -55,6 +56,7 @@ class AutoRefused extends Error {
 }
 const no = (m, status, code, extra) => { throw new AutoRefused(m, status, code, extra); };
 const walletChange = require('../auth/walletChange');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 const pctOf = rate => `${Number(rate) * 100}%`;
 
 /* ── RektBull's key ── */
@@ -132,7 +134,7 @@ function status() {
     opt_ins: optIns(),
     enforced_by_aster: `RektBull's key can trade perps for your account and can never withdraw or trade spot. Aster accepts it only from RektBull's trade service's own addresses (${env.asterAgentIpWhitelist || 'not set'}), and it ends when you revoke it or at the expiry you signed.`,
     enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets, isolated margin, deep markets only (unless you opt into thin markets), and prices within a small band of the mark price. These are checked by RektBull\'s trade service, not onchain and not by Aster.',
-    most_you_can_lose: 'The margin in your Aster account. Keep there only what you are willing to let RektBull\'s key trade.',
+    most_you_can_lose: `The margin in your Aster account. Keep there only what you are willing to let RektBull's key trade. ${RISK_LINE}`,
   };
 }
 
@@ -808,7 +810,7 @@ async function tick() {
       }
       // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
       const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);
     }
@@ -836,7 +838,7 @@ async function sendNow({ waitMs = 2000 } = {}) {
     try {
       if (await stops.isStopped('auto_trading')) return { stopped: true };
       const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' AND tried_at IS NULL ORDER BY created_at LIMIT 10`);
-      for (const i of rows) await execute(i).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
       return { sent: rows.length };
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]);

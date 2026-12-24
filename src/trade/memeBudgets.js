@@ -27,6 +27,7 @@ const { ethers } = require('ethers');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
@@ -34,6 +35,7 @@ const tx = require('./memeBudgetTx');
 const params = require('./memeBudgetParams');
 const { CHAINS } = require('./memeOrders');
 const { TradeBlocked } = require('./zeroex');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 const COPY_CHANNEL = 'rektbull_meme_copy'; // a followed wallet bought, and someone copies it (payload: the signal's id)
 const EXIT_CHANNEL = 'rektbull_meme_exit'; // a followed wallet sold: its copies sell now
@@ -966,7 +968,7 @@ async function tick() {
   await reconcile();
   await confirmTrades();
   await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
-  const sold = await exits(cfg);
+  const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   for (const chain of Object.keys(cfg.contracts)) await watchGraduations(chain).catch(err => logger.warn('meme budgets: graduations not read', { chain, error: err.message }));
   const checked = await runChecks(cfg);
@@ -1048,7 +1050,7 @@ function disclosure({ chain, kind, symbol, total, day, buy, maxLossPct, usd }) {
   const d = n => (usd ? ` (about $${Math.round(n * usd).toLocaleString('en-US')})` : '');
   const pads = chain === 'bsc' ? 'four.meme\'s curve and its PancakeSwap pool' : 'Virtuals\' curve and its Uniswap pool, and Clanker coins\' Uniswap v4 pools';
   return {
-    worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy.`,
+    worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy. ${RISK_LINE}`,
     checks_rule: kind === 'copy'
       ? 'Automatic copies only buy coins that passed RektBull\'s checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys. That rule is RektBull\'s service, not the contract. A copy also sells when that wallet sells.'
       : 'Automatic buys only buy coins that passed RektBull\'s checks (the token check, and the bundle and insider check), checked again at graduation for insider sales and the pool\'s liquidity. That rule is RektBull\'s service, not the contract.',

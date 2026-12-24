@@ -101,38 +101,70 @@
     return p.signature_suffix ? sig + p.signature_suffix : sig;
   }
 
+  /** Polymarket's answer in words: what became of the order. */
+  const answered = answer => `Sent: ${answer.status === 'matched' ? 'filled' : answer.status === 'live' ? 'resting on the book' : answer.status || 'no status given'}.`;
+
+  /**
+   * Tells RektBull what Polymarket answered, trying three times: the report is safe to repeat (once an order is
+   * recorded, RektBull returns it as recorded). Resolves true once it's recorded, false if it couldn't be.
+   */
+  async function report(p, answer) {
+    const body = { success: !!answer.success, order_id: answer.orderID, status: answer.status, error: answer.errorMsg || answer.error || null };
+    for (const wait of [0, 1000, 3000]) {
+      if (wait) await RB.sleep(wait);
+      try { await api('POST', `/v1/polymarket/orders/${p.id}/result`, body); return true; } catch { /* tried again below */ }
+    }
+    return false;
+  }
+
   /**
    * Signs a prepared order with the wallet and sends it from this browser to Polymarket, after Polymarket's own
-   * geoblock check; tells RektBull what Polymarket answered. Used here and by one-tap copies (predictions-copy.js).
+   * geoblock check; shows Polymarket's answer, then tells RektBull what it was. Used here, by the Up or Down card
+   * (predictions-updown.js) and by one-tap copies (predictions-copy.js). progress is the message box's id, or a
+   * function given each progress message, so a caller can name the order they belong to and drop them once the user
+   * has moved on. A filled order is never reported as an error: if RektBull can't record the answer, the answer is
+   * still shown, and answer.unrecorded says so.
    */
-  async function sendOrder(p, msgId) {
+  async function sendOrder(p, progress) {
+    const tell = typeof progress === 'function' ? progress : (m, k) => say(progress, m, k);
     const geo = await fetch(pm.config.geoblock_url).then(r => r.json()).catch(() => null);
     if (geo?.blocked) throw new Error(`Polymarket doesn't accept orders from where you're connecting (${geo.country || 'your country'}).`);
     const creds = await credentials();
-    say(msgId, 'Your wallet will show the order to sign…');
+    tell('Your wallet will show the order to sign…');
     const body = JSON.parse(JSON.stringify(p.body));
     body.order.signature = await signOrder(p);
     body.owner = creds.key;
-    say(msgId, 'Sending to Polymarket…');
+    tell('Sending to Polymarket…');
     const answer = await clob('POST', '/order', body, creds);
-    await api('POST', `/v1/polymarket/orders/${p.id}/result`, { success: !!answer.success, order_id: answer.orderID, status: answer.status, error: answer.errorMsg || answer.error || null });
-    if (!answer.success) throw new Error(`Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}`);
-    say(msgId, `Sent: ${answer.status === 'matched' ? 'filled' : answer.status === 'live' ? 'resting on the book' : answer.status}.`, 'ok');
+    if (!answer.success) {
+      await report(p, answer);
+      throw new Error(`Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}`);
+    }
+    tell(`${answered(answer)} Recording it at RektBull…`, 'ok');
+    answer.unrecorded = !(await report(p, answer));
+    tell(answer.unrecorded ? `${answered(answer)} ${UNRECORDED}` : answered(answer), 'ok');
     return answer;
   }
+  const UNRECORDED = 'Polymarket has it; RektBull couldn\'t record it yet, so it may be missing from RektBull\'s order list. It shows under "Your positions" once Polymarket records what filled.';
 
   async function go() {
     const btn = $('o-go');
-    btn.disabled = true;
+    const p = pm.prepared;
+    if (!p) return say('order-msg', 'Check the order first.', 'bad');
+    // A prepared order is sent at most once: cleared before it's sent, so an attempt that fails after Polymarket took it
+    // can't be sent again with a click. Its messages name it; its progress stops showing once the user opens another
+    // market, and its result always shows.
+    pm.prepared = null; btn.hidden = true;
+    const label = `${p.summary.side === 'BUY' ? 'Buy' : 'Sell'} "${p.market.outcome}" in ${p.market.question}`;
+    const market = pm.market;
+    const progress = (m, k) => { if (pm.market === market) say('order-msg', `${label}: ${m}`, k); };
     try {
-      const p = pm.prepared;
-      if (!p) throw new Error('Check the order first.');
-      await sendOrder(p, 'order-msg');
-      pm.prepared = null; btn.hidden = true;
+      const answer = await sendOrder(p, progress);
+      say('order-msg', `${label}: ${answered(answer)}${answer.unrecorded ? ' ' + UNRECORDED : ''}`, 'ok');
       await Promise.all([loadPositions(), loadBook()]);
     } catch (err) {
-      say('order-msg', err.message, 'bad');
-    } finally { btn.disabled = false; }
+      say('order-msg', `${label}: ${err.message} To try again, check the order again; if it got as far as Polymarket, look under "Your positions" first.`, 'bad');
+    }
   }
 
   async function cancelOrder(o, btn) {
@@ -323,7 +355,7 @@
   $('w-approve').addEventListener('click', () => walletTransaction('approvals').then(loadWallet).catch(err => say('wallet-msg', err.message, 'bad')));
   $('w-creds').addEventListener('click', () => credentials(true).then(() => say('wallet-msg', 'Connected to Polymarket\'s order book. The credentials are kept in this tab only.', 'ok')).catch(err => say('wallet-msg', err.message, 'bad')));
   $('w-fund').addEventListener('click', fund);
-  Object.assign(pm, { signTyped, openMarket, showForm, prepare, sendPrepared, sendOrder, loadPositions });
+  Object.assign(pm, { signTyped, openMarket, showForm, prepare, sendPrepared, sendOrder, answered, UNRECORDED, loadPositions });
   RB.state.pm = pm;
   init();
 })();

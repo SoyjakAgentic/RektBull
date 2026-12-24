@@ -69,10 +69,20 @@
         el('td', {}, when(c.created_at)), el('td', {}, `${c.side === 'BUY' ? `Buy $${c.amount_usd ?? '—'}` : `Sell ${c.shares ?? '—'} shares`} of ${c.outcome || ''}`, el('div', { class: 'sub' }, c.market || '')),
         el('td', { class: 'num' }, c.price_limit === null ? '—' : cents(c.price_limit)),
         el('td', { class: 'num' }, c.filled_usd === null ? '—' : `$${c.filled_usd.toFixed(2)}`),
-        el('td', {}, c.status, c.error ? el('div', { class: 'sub' }, c.error) : ''))));
+        el('td', {}, c.status, c.error ? el('div', { class: 'sub' }, c.error) : '', retryNote(c)))));
       if (signalId) { const s = o.signals.find(x => x.id === signalId); if (s) $('copy-card').scrollIntoView(); }
     } catch (err) { msg(err.message, 'bad'); }
     await loadLeaders();
+  }
+
+  /** Whether a failed copied sale will be tried again (#220 review): its last message alone doesn't say. */
+  function retryNote(c) {
+    if (c.retry) {
+      const at = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      return el('div', { class: 'sub' }, `Trying again: next try about ${at(c.retry.next_at)}, the last by ${at(c.retry.until)}.`);
+    }
+    if (c.side === 'SELL' && c.status === 'failed' && /RektBull tries again/.test(c.error || '')) return el('div', { class: 'sub' }, 'No more tries: sell it on this page if you want out.');
+    return '';
   }
 
   async function loadLeaders() {
@@ -199,10 +209,15 @@
       $('copy-plan').replaceChildren(
         el('p', {}, `${p.summary.side === 'BUY' ? 'Buy' : 'Sell'} ${p.summary.shares} shares of "${p.market.outcome}" at ${p.summary.side === 'BUY' ? 'up to' : 'down to'} ${cents(Number(p.summary.price))} (the trader: ${cents(p.copy.trader_price)}).`),
         el('p', { class: 'small' }, `Fees: ${p.fee.how}`), el('p', { class: 'small muted' }, p.not_advice));
-      await pm().sendOrder(p, 'copy-msg');
+      // Its messages name it; its progress stops showing once another copy is started, and its result always shows.
+      const label = `Copy: ${p.summary.side === 'BUY' ? 'buy' : 'sell'} "${p.market.outcome}"`;
+      const mine = ++copying;
+      const answer = await pm().sendOrder(p, (m, k) => { if (copying === mine) msg(`${label}: ${m}`, k); }).catch(err => { throw new Error(`${label}: ${err.message}`); });
+      msg(`${label}: ${pm().answered(answer)}${answer.unrecorded ? ' ' + pm().UNRECORDED : ''}`, 'ok');
       await pm().loadPositions();
     } catch (err) { msg(err.message, 'bad'); }
   }
+  let copying = 0;
 
   $('cp-follow').addEventListener('click', follow);
   $('cp-look').addEventListener('click', look);

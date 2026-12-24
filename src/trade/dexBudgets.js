@@ -30,6 +30,7 @@ const { ethers } = require('ethers');
 const env = require('../config/env');
 const db = require('../config/db');
 const logger = require('../config/logger');
+const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
@@ -38,6 +39,7 @@ const zx = require('./dexBudgetZeroEx');
 const params = require('./dexBudgetParams');
 const { TRADE_CHAINS } = require('./chains');
 const { TradeBlocked } = require('./zeroex');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 const COPY_CHANNEL = 'rektbull_dex_copy';
 const EXIT_CHANNEL = 'rektbull_dex_exit';
@@ -981,7 +983,7 @@ async function tick() {
   await reconcile();
   await confirmTrades();
   await missedSales().catch(err => logger.warn('dex budgets: missed sales not checked', { error: err.message }));
-  const sold = await exits(cfg);
+  const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   const { rows: copies } = await db.query(`SELECT id FROM dex_copy_signals WHERE state = 'pending' AND fired_at IS NULL ORDER BY id LIMIT 10`);
   for (const { id } of copies) await fireCopy(id).catch(err => logger.error('dex budgets: a copy failed', { signal: id, error: err.message }));
@@ -1041,7 +1043,7 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
   const d = n => (usd ? ` (about $${Math.round(n * usd).toLocaleString('en-US')})` : '');
   const venues = params.PARAMS[chain].venues.map(v => v.name).filter((n, i, a) => a.indexOf(n) === i).join(', ');
   return {
-    worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy.`,
+    worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy. ${RISK_LINE}`,
     dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,

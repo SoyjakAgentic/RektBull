@@ -1,7 +1,8 @@
 /**
  * Drives the Launches desk's Live card in a real browser (Playwright's
  * Chromium) with the live feed as a stand-in: the three columns, a launch
- * arriving 10 seconds later and marked new, the network switch, and phone width.
+ * arriving 10 seconds later and marked new, the network switch, "Alert me at
+ * graduation" on a curve (Graduation Watch), and phone width.
  * The page's other cards (the sniper, the AI picks, the top wallets) read the
  * database, so it needs one; their prices are a stand-in:
  *
@@ -20,6 +21,13 @@ const ago = s => new Date(Date.now() - s * 1000).toISOString();
 const launches = require('../../src/services/launches');
 launches.feed = async ({ chain }) => ({ chain, chain_name: chain, tokens: [], sources: ['stand-in'], note: '' });
 launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], source: 'stand-in', note: '' });
+
+// Graduation Watch reads a coin's curve before it's added to the list: the stand-in Virtuals curve.
+const lps = require('../../src/services/launchpads');
+const standInCurve = token => (token === addr(0x507) ? { launchpad: 'virtuals', name: 'Virtuals', ticker: 'CURVE', state: 'curve', curve: { progress_pct: 91.5 }, source: 'stand-in' } : null);
+lps.identify = async (_chain, token) => standInCurve(token) || { launchpad: null };
+lps.virtualsV5Curve = async token => standInCurve(token);
+lps.virtualsCurve = async () => null;
 
 let reads = 0;
 const items = [
@@ -91,6 +99,24 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     assert.equal(await page.locator('#v-new li.fresh').count(), 1, 'only the one that just arrived is marked');
     assert.match(await page.textContent('#v-status'), /Updated .* · 1 new/);
     console.log('✔ 10 seconds later, a new launch appears by itself, marked new');
+
+    // Graduation Watch: signed out, the button asks to sign in; signed in, it adds the coin and switches the agent on.
+    const { rows: [acct] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'ab'.repeat(20)}') RETURNING id, wallet`);
+    await page.evaluate(([t, a]) => { sessionStorage.setItem('rb_token', t); sessionStorage.setItem('rb_wallet', a); }, [require('../../src/auth/siwe').issueToken(acct), acct.wallet]);
+    await page.reload();
+    await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).click();
+    await page.locator('#v-near li:first-child .grad-on').waitFor();
+    assert.match(await page.textContent('#v-msg'), /Graduation Watch is on for CURVE: an alert at 90% sold, and when it graduates/);
+    const { rows: [gs] } = await db.query(`SELECT enabled, settings FROM agent_settings WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
+    assert.deepEqual([gs.enabled, gs.settings.tokens.map(t => [t.chain, t.token, t.label])], [true, [['base', addr(0x507), 'CURVE']]]);
+    await page.reload();
+    await page.locator('#v-near li:first-child .grad-on').waitFor();
+    assert.equal(await page.locator('#v-near li:nth-child(2) button', { hasText: 'Alert me at graduation' }).count(), 1, 'the other curve still offers it');
+    // Switched off on the agents page: the coin stays listed, and its card offers the button again.
+    await db.query(`UPDATE agent_settings SET enabled = false WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
+    await page.reload();
+    await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
+    console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
 
     await page.selectOption('#v-chain', 'bsc');
     await page.locator('#v-new .live-top strong', { hasText: 'FOUR' }).waitFor();
