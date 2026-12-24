@@ -163,21 +163,28 @@
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { $('hdr-connect')?.click(); return; }
       b.disabled = true;
+      const seq = ngSeq;
       try {
         await api('PATCH', '/v1/my-agents/new_graduations', { enabled: true });
+        if (seq !== ngSeq) return; // signed out or switched account meanwhile: the reload shows the new state
         ngOn();
         say('v-msg', 'New Graduations is on: an alert when a coin graduates and passes RektBull\'s checks, at most 10 a day. Most new coins fall soon after they graduate; nothing here is financial advice.', 'ok');
       } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
     });
     ngBox.replaceChildren(b);
   }
+  // Each sign-in state's read takes a number: an answer that arrives after a sign-out or a switch of account is dropped.
+  let ngSeq = 0;
   async function loadNewGrad() {
+    const seq = ++ngSeq;
     if (!window.RB.signedIn()) return ngOff();
     try {
-      const a = ((await api('GET', '/v1/my-agents')).agents || []).find(x => x.id === 'new_graduations');
+      const agents = (await api('GET', '/v1/my-agents')).agents || [];
+      if (seq !== ngSeq) return;
+      const a = agents.find(x => x.id === 'new_graduations');
       if (!a) return ngBox.replaceChildren(); // hidden by RektBull for now
       if (a.enabled) ngOn(); else ngOff();
-    } catch { ngOff(); }
+    } catch { if (seq === ngSeq) ngOff(); }
   }
   window.RB.onSignedIn(loadNewGrad);
   loadNewGrad();
