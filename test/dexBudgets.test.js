@@ -1121,7 +1121,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
   const gross = delivered / 900n;
   assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
-  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
+  assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: (1n << 128n) | delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
 
   // ── 4b. A coin no venue the contract has holds a pool of: through 0x once a 0x API key is set (above, with none, no
@@ -1228,7 +1228,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       assert.deepEqual([zsale.name, zo.toLowerCase(), zt.toLowerCase(), Number(zsr.venue), zsa], ['sell', owner, LONELY, 255, zDelivered]);
       assert.deepEqual([zxm.readSettlerCall(zsData).recipient, zxm.readSettlerCall(zsData).buyToken], [CONTRACT, WETH], 'the proceeds to the contract');
       assert.deepEqual([asked.at(-1).sellToken, asked.at(-1).buyToken, asked.at(-1).sellAmount, asked.at(-1).recipient], [LONELY, WETH, String(zDelivered), undefined]);
-      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: true, amount: zDelivered, minOut: zsm, seq: zDelivered, deadline: zsd, swapData: zsData }), zss).toLowerCase(), checker.address.toLowerCase());
+      assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: LONELY, route: zxm.ROUTE, sell: true, amount: zDelivered, minOut: zsm, seq: (1n << 128n) | zDelivered, deadline: zsd, swapData: zsData }), zss).toLowerCase(), checker.address.toLowerCase());
       const listed0x = await budgets.list(account);
       assert.equal(listed0x.positions.find(x => x.token === LONELY).venue, '0x');
       await db.query('DELETE FROM dex_budget_trades WHERE token = $1', [LONELY]);

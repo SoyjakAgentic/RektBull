@@ -16,6 +16,8 @@ import { network } from 'hardhat';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+// A sale's seq, as the contract computes it: the position's trades (they only grow), then its amount (DB2-1).
+const saleSeqOf = p => (BigInt(p.trades) << 128n) | BigInt(p.amount);
 const P = require('../../src/trade/dexBudgetParams.js');
 const { evmCheckDigest } = require('../../src/checks/evmCheck.js');
 
@@ -86,7 +88,7 @@ describe('DEX Budgets through 0x on a copy of Base', function () {
   };
   // The checker signs the exact calldata: its keccak256 is in the digest (the same digest the checks service makes).
   const sign = async (b, { id, token, sell, amount, minOut, data, seq = null, d }) => {
-    const s = seq ?? (sell ? (await b.positions(user.address, token)).amount : (await b.budgets(id)).totalUsed);
+    const s = seq ?? (sell ? saleSeqOf(await b.positions(user.address, token)) : (await b.budgets(id)).totalUsed);
     return checker.signingKey.sign(await b.checkDigest(id, token, ZX, sell, amount, minOut, s, d, ethers.keccak256(data))).serialized;
   };
   // Settler calldata: pull `amount` of `tokenIn` from the taker (this contract) through AllowanceHolder, swap it all in

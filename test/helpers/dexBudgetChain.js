@@ -37,13 +37,15 @@ function standIn(chain = 'base') {
   const bal = (token, who) => s.tokens.get(token.toLowerCase())?.get(who.toLowerCase()) ?? 0n;
   const routeKey = (token, quote, r) => k(token, quote, r[0], r[1], r[2], r[3]);
   const emptyBudget = [ethers.ZeroAddress, 0n, 0, 0, 0, ethers.ZeroAddress, 0, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0n, 0n, 0n, 0n, 0n];
-  const emptyPos = [0n, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n, 0n];
+  const emptyPos = [0n, ethers.ZeroAddress, ethers.ZeroAddress, 0n, 0, ethers.ZeroAddress, 0n, 0n, 0n, 0n];
   s.holdOf = owner => ethers.getAddress('0x' + ethers.keccak256(ethers.toUtf8Bytes(`dexhold:${owner.toLowerCase()}`)).slice(-40)).toLowerCase();
   s.usedChecks = new Set();
   s.settler = '0x' + '5e'.repeat(20);
   const REGISTRY = new ethers.Interface(['function ownerOf(uint256) view returns (address)']);
   // Through 0x: the calldata's recipient gets it; anyone but `to` means nothing reached the hold or the contract.
   const zeroExPays = (r, swapData, to) => Number(r[0]) !== params.ZEROEX.venue || zx.readSettlerCall(swapData).recipient === to.toLowerCase();
+  // A sale's seq, as the contract computes it: the owner's trades of the coin, then the position's amount.
+  const saleSeq = (owner, token) => { const x = s.positions.get(k(owner, token)); return x ? (BigInt(x[7]) << 128n) | x[9] : 0n; };
   const signedBy = (id, token, r, sell, amount, minOut, seq, deadline, sig, checker, swapData) => {
     if (BigInt(deadline) < BigInt(Math.floor(Date.now() / 1000))) return false;
     const digest = evmCheckDigest({ chainId: params.PARAMS[chain].chainId, contract: CONTRACT, budgetId: BigInt(id), token, route: { venue: Number(r[0]), fee: Number(r[1]), tickSpacing: Number(r[2]), native: r[3] }, sell, amount, minOut, seq, deadline: BigInt(deadline), swapData });
@@ -87,11 +89,11 @@ function standIn(chain = 'base') {
           const pos = s.positions.get(k(owner, token));
           if (!pos || pos[0] === 0n) throw revert('OverPosition');
           if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
-          if (!signedBy(pos[0], token, r, true, amount, minOut, pos[8], deadline, sig, pos[2], swapData)) throw revert('NotChecked');
-          if (amount > pos[8]) throw revert('OverPosition');
+          if (!signedBy(pos[0], token, r, true, amount, minOut, saleSeq(owner, token), deadline, sig, pos[2], swapData)) throw revert('NotChecked');
+          if (amount > pos[9]) throw revert('OverPosition');
           const gross = zeroExPays(r, swapData, CONTRACT) ? amount / (s.sellRate.get(token.toLowerCase()) ?? 1n) : 0n;
           const delivered = gross - gross / 100n;
-          const floor = tx.floorOf({ cost: pos[7], amount: pos[8], maxLossBps: pos[4] }, amount);
+          const floor = tx.floorOf({ cost: pos[8], amount: pos[9], maxLossBps: pos[4] }, amount);
           if (delivered < floor) throw revert('BelowFloor', [delivered, floor]);
           if (delivered < minOut) throw revert('BelowMinimum', [delivered, minOut]);
           return out(delivered);
@@ -163,7 +165,7 @@ function standIn(chain = 'base') {
     }
   };
   s.setBudget = (id, b) => s.budgets.set(k(id), [b.owner, b.validUntil, b.maxLossBps, b.maxImpactBps, b.maxBuys, b.executor, b.periodSecs, b.checker, b.quote, b.perTradeMax, b.periodMax, b.totalMax, b.totalUsed || 0n, b.minLiquidity, b.maxMcap]);
-  s.setPosition = (owner, token, x) => s.positions.set(k(owner, token), x ? [x.budgetId, x.executor, x.checker, x.openedAt ?? BigInt(Math.floor(Date.now() / 1000)), x.maxLossBps, x.quote, x.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), x.cost, x.amount] : null);
+  s.setPosition = (owner, token, x) => s.positions.set(k(owner, token), x ? [x.budgetId, x.executor, x.checker, x.openedAt ?? BigInt(Math.floor(Date.now() / 1000)), x.maxLossBps, x.quote, x.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), x.trades ?? 1n, x.cost, x.amount] : null);
   s.land = (hash, events, status = 1, extra = []) => s.receipts.set(hash, {
     status, logs: [...extra, ...events.map(([name, values]) => ({ address: CONTRACT, ...tx.BUDGETS.encodeEventLog(name, values) }))],
   });

@@ -14,6 +14,8 @@ import { network } from 'hardhat';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+// A sale's seq, as the contract computes it: the position's trades (they only grow), then its amount (DB2-1).
+const saleSeqOf = p => (BigInt(p.trades) << 128n) | BigInt(p.amount);
 const P = require('../../src/trade/dexBudgetParams.js');
 
 const E18 = 10n ** 18n;
@@ -74,7 +76,7 @@ async function ethereumSetup() {
   const now = async () => BigInt((await ethers.provider.getBlock('latest')).timestamp);
   // The checker signs one exact trade at the budget's spend so far (a buy) or the position's coins (a sale).
   const sign = async (id, token, route, sell, amount, minOut, deadline, owner = null) => {
-    const seq = sell ? (await budgets.positions(owner, token)).amount : (await budgets.budgets(id)).totalUsed;
+    const seq = sell ? saleSeqOf(await budgets.positions(owner, token)) : (await budgets.budgets(id)).totalUsed;
     return checker.signingKey.sign(await budgets.checkDigest(id, token, route, sell, amount, minOut, seq, deadline, NO_DATA)).serialized;
   };
   // The service's way to price a trade: simulated with a least out no trade meets (its signature can never fill).
