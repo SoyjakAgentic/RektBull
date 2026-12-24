@@ -404,7 +404,18 @@ never waits.
   of theirs there is copied in its own order, never after a sale that came before it. A sale that can't be tried again
   for that reason doesn't take a place in the pass's batch of traders to try. The try takes over the same copy order, so a trade is still copied at most once. A try that
   fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
-  The page says so, and that the user can sell it themselves to get out now.
+  The page says so, and that the user can sell it themselves to get out now. Under each such sale the page shows
+  whether another try is coming (about when, and the last moment one is made) or that there are no more tries, by the
+  same rule the pass goes by (`retry` in the overview's copy orders).
+- **A copied sale a stopped service left mid-send is tried again too** (#220 review): one still `sending` with no hash
+  kept and nothing signed, more than one lease (`LEASE_S`, 60 seconds) after it was recorded, found by the pass while
+  it holds the trader's lease. Its sender held that lease to record it, so that lease has lapsed, and a sender whose
+  lease lapsed never posts (its next check of the lease fails, and the last one before posting refuses once most of a
+  lease has passed since it was renewed). With no hash kept nothing was signed, so it was never sent: it's marked failed
+  and tried again at once, within the same time and rules. One with its hash kept may have gone out, and is read back
+  instead (`auto.reconcile`). Each try of a copy order has its own `attempt` (migration 105), set when it's recorded or
+  taken over; a sender writes its hash, its signing and its result only on its own try, so a stopped sender that ever
+  got going again signs nothing (its hash isn't kept) and changes nothing.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this

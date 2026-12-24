@@ -119,7 +119,9 @@ test('direct top-ups: tagged, matched by the wallet, credited once', { skip: !DB
   assert.deepEqual(await dt.listUnmatched(), [], 'an x402 payment or any other transfer is not a top-up');
 
   // ── Someone reports another account's transfer: never credited to them ──
-  const bobs = await dt.create(B, { chain: 'base', token: 'USDC', amount_cents: 2500 });
+  // A different amount from Alice's: tags are unique only among waiting top-ups, so the same $25 could draw her
+  // credited top-up's tag (1 in 9,999), and her transfer would then be the amount asked, from another wallet.
+  const bobs = await dt.create(B, { chain: 'base', token: 'USDC', amount_cents: 2600 });
   const r = await dt.reportSent(B, bobs.id, h2);
   assert.equal(r.status, 'sent');
   await dt.tick();
@@ -135,13 +137,13 @@ test('direct top-ups: tagged, matched by the wallet, credited once', { skip: !DB
   await dt.tick();
   assert.equal((await dt.read(B, bobs.id)).status, 'open', 'not credited by itself');
   const [u] = await dt.listUnmatched();
-  assert.deepEqual([u.chain, u.tx_hash, u.from, u.amount_cents, u.topup.account_id, u.topup.wallet], ['base', h3, stranger, 2500, Number(B), bob]);
+  assert.deepEqual([u.chain, u.tx_hash, u.from, u.amount_cents, u.topup.account_id, u.topup.wallet], ['base', h3, stranger, 2600, Number(B), bob]);
   assert.match(u.reason, /from a wallet that isn't the account's/);
   await dt.tick();
   assert.equal((await dt.listUnmatched()).length, 1, 'listed once');
   const done = await dt.resolveUnmatched(u.id, 'credit', { wallet: '0xadmin', reason: 'Bob paid from his exchange account' });
-  assert.deepEqual(done, { id: u.id, resolution: 'credited', credited_cents: 2500 });
-  assert.equal(await credits.balance(B), 2500);
+  assert.deepEqual(done, { id: u.id, resolution: 'credited', credited_cents: 2600 });
+  assert.equal(await credits.balance(B), 2600);
   await assert.rejects(dt.resolveUnmatched(u.id, 'credit', { wallet: '0xadmin', reason: 'again' }), /Already credited/);
   assert.equal((await dt.read(B, bobs.id)).status, 'credited');
   assert.deepEqual(await dt.listUnmatched(), []);
