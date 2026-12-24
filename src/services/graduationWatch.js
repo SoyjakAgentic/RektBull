@@ -118,8 +118,8 @@ async function watchers() {
       WHERE s.agent = 'graduation_watch' AND s.enabled`);
   const { rows: held } = await db.query(
     `SELECT p.account_id, p.chain, p.token FROM positions p
-       LEFT JOIN agent_settings s ON s.account_id = p.account_id AND s.agent = 'graduation_watch'
-      WHERE p.amount_raw > 0 AND p.chain = ANY($1::text[]) AND COALESCE(s.enabled, true)`, [CHAINS]);
+       JOIN agent_settings s ON s.account_id = p.account_id AND s.agent = 'graduation_watch' AND s.enabled
+      WHERE p.amount_raw > 0 AND p.chain = ANY($1::text[])`, [CHAINS]); // opt-in: only accounts that switched it on
   const out = new Map();
   for (const r of held) {
     if (bases.has(r.token.toLowerCase()) || r.token === 'So11111111111111111111111111111111111111112') continue;

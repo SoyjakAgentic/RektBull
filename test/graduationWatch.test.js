@@ -65,12 +65,18 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   const ma = require('../src/services/myAgents');
   const gw = require('../src/services/graduationWatch');
   gw.CURVE_CACHE_S = 0; // every pass reads the stand-ins afresh
-  const acct = async w => (await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [w])).rows[0].id;
+  // Graduation Watch is opt-in: each account here switches it on, as the agent's card or "Alert me at graduation" does.
+  const acct = async (w, { on = true } = {}) => {
+    const id = (await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id', [w])).rows[0].id;
+    if (on) await ma.update(id, 'graduation_watch', { enabled: true });
+    return id;
+  };
+  const z = await acct(`0x${'21'.repeat(20)}`, { on: false }); // holds VIRT, never switched it on: not watched
   const a = await acct(`0x${'ab'.repeat(20)}`); // holds VIRT and the pump.fun coin
   const b = await acct(`0x${'cd'.repeat(20)}`); // lists FOUR
   const c = await acct(`0x${'ef'.repeat(20)}`); // holds VIRT, switched it off
   await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 1000, 10), ($1, 'solana', $3, 1000, 10), ($4, 'base', $2, 5, 1),
-    ($1, 'base', '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 1000000, 1)`, [a, VIRT, PUMP_COIN, c]);
+    ($1, 'base', '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 1000000, 1), ($5, 'base', $2, 5, 1)`, [a, VIRT, PUMP_COIN, c, z]);
   await ma.update(c, 'graduation_watch', { enabled: false });
 
   // The list: only coins on a curve now, only on Base, BNB Chain and Solana.
@@ -261,6 +267,8 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   const g2 = (await db.query(`SELECT a.dedupe_key, count(d.id)::int AS n FROM monitor_alerts a LEFT JOIN alert_deliveries d ON d.alert_id = a.id WHERE a.account_id = $1 AND a.dedupe_key LIKE $2 GROUP BY a.dedupe_key ORDER BY 1`, [e, `%${G2}%`])).rows;
   assert.deepEqual(g2.map(x => [x.dedupe_key, x.n]), [[`grad:base:${G2}:about`, 1], [`meme:base:${G2}:graduated`, 1]], 'the 90% alert queued after all, and the graduation');
+
+  assert.equal((await alerts()).filter(x => x.account === Number(z)).length, 0, 'a holder who never switched it on is told nothing');
 
   // A channel verified after an alert was raised isn't sent it by the retry (it had no channel then).
   const h = await acct(`0x${'9a'.repeat(20)}`);

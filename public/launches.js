@@ -142,14 +142,14 @@
   function gradButton(chain, i) {
     if (!['virtuals', 'fourmeme', 'pumpfun'].includes(i.launchpad)) return null;
     if (gradWatched.has(gradKey(chain, i.token))) return gradOn();
-    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'An alert when 90% of its curve is sold, and when it graduates' }, 'Alert me at graduation');
+    const b = el('button', { class: 'btn small-btn', type: 'button', title: 'Switches Graduation Watch on: an alert when 90% of its curve is sold, and when it graduates, for this coin and the ones you hold' }, 'Alert me at graduation');
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
       b.disabled = true;
       try {
         keepGrad(await api('POST', '/v1/graduation-watch', { chain, token: i.token }));
         b.replaceWith(gradOn());
-        say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'}: an alert at 90% sold, and when it graduates.`, 'ok');
+        say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'} and the curve coins you hold: an alert at 90% sold, and when each graduates.`, 'ok');
       } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
     });
     return b;

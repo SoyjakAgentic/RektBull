@@ -101,9 +101,9 @@ const AGENTS = [
   },
   {
     id: 'graduation_watch', name: 'Graduation Watch', was: 'Graduation alerts', desk: { name: 'Launches', href: '/launches#live-card' },
-    does: `Watches coins on Virtuals' (Base), four.meme's (BNB Chain) and pump.fun's (Solana) bonding curves: the ones you hold through RektBull, and up to ${GRADUATION_WATCH_MAX} more you add. You get an alert when 90% of what a curve sells is sold, and again when the coin graduates to an exchange, each read from the launchpad itself. It never trades for you.`,
+    does: `Watches coins on Virtuals' (Base), four.meme's (BNB Chain) and pump.fun's (Solana) bonding curves: the ones you hold through RektBull, and up to ${GRADUATION_WATCH_MAX} more you add. It's off until you switch it on (here, or with “Alert me at graduation” on a coin), and then covers the coins you hold too. You get an alert when 90% of what a curve sells is sold, and again when the coin graduates to an exchange, each read from the launchpad itself. It never trades for you.`,
     alerts: 'Once when a coin is close to graduating, and once when it graduates, with the source; for a coin you hold, a sale ready to sign.',
-    plan: 'free', every: [], default_every: 1 / 240, default_on: true, runs_here: false, wallets: 'signed_in',
+    plan: 'free', every: [], default_every: 1 / 240, default_on: false, runs_here: false, wallets: 'signed_in',
   },
   {
     id: 'wallet_tracker', name: 'Wallet Tracker', was: 'Copy-trading signals', desk: { name: 'Launches', href: '/launches#follow-card' },

@@ -106,7 +106,7 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.reload();
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).click();
     await page.locator('#v-near li:first-child .grad-on').waitFor();
-    assert.match(await page.textContent('#v-msg'), /Graduation Watch is on for CURVE: an alert at 90% sold, and when it graduates/);
+    assert.match(await page.textContent('#v-msg'), /Graduation Watch is on for CURVE and the curve coins you hold: an alert at 90% sold, and when each graduates/);
     const { rows: [gs] } = await db.query(`SELECT enabled, settings FROM agent_settings WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
     assert.deepEqual([gs.enabled, gs.settings.tokens.map(t => [t.chain, t.token, t.label])], [true, [['base', addr(0x507), 'CURVE']]]);
     await page.reload();
