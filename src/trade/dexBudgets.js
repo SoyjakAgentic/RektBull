@@ -34,6 +34,7 @@ const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
+const { scrubUrls } = require('../lib/scrubUrls');
 const tx = require('./dexBudgetTx');
 const zx = require('./dexBudgetZeroEx');
 const params = require('./dexBudgetParams');
@@ -392,21 +393,21 @@ async function send(chain, contract, exec, data, record) {
     return true;
   }).catch(err => { if (err === late) return false; throw err; });
   if (!recorded) return null;
-  let unsure = false;
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
-    unsure = sent.unsure;
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
-    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, but not a buy under
-    // RektBull's emergency stop (read again now, after the wait on the relays) or past a copy's deadline. Such a buy,
-    // if every relay plainly refused it, is marked failed (its nonce is free again: nextNonce counts only trades still
-    // sent, and none was signed after it under the lock) and its position read back from the chain; not if
-    // confirmTrades has already sent it publicly or put a no-op at its nonce (that no-op may still land). One a relay
-    // didn't answer plainly about may be held there: kept as sent (its nonce kept), not sent publicly, and
-    // confirmTrades puts a no-op at its nonce after the grace period.
+    // No relay took it, but one didn't answer plainly (a timeout, a lost connection, a 5xx): that relay may hold it, so
+    // it isn't sent the usual way now, which would show it to the public mempool the relays are there to keep it from
+    // (#238 review). It stays sent (its nonce kept), and confirmTrades sends it the usual way after the grace period
+    // (PRIVATE_SEND_GRACE_MS_ETHEREUM on Ethereum), or puts a no-op at its nonce if it may no longer be sent.
+    if (sent.unsure) return hash;
+    // Every relay plainly refused it: sent publicly, its first send that can land, but not a buy under RektBull's
+    // emergency stop (read again now, after the wait on the relays) or past a copy's deadline. Such a buy is marked
+    // failed (its nonce is free again: nextNonce counts only trades still sent, and none was signed after it under the
+    // lock) and its position read back from the chain; not if confirmTrades has already sent it publicly or put a no-op
+    // at its nonce (that no-op may still land).
     const held = record.side === 'buy' && ((await pastDeadline(record.notAfter)) ? 'its deadline had passed' : (await require('../admin/stops').isStopped('auto_trading')) ? 'RektBull\'s emergency stop is on' : null);
     if (held) {
-      if (sent.unsure) return hash;
       const marked = await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL AND noop_tx IS NULL`, [hash, `not sent: every private relay refused it, and ${held}`]);
       if (!marked.rowCount) return hash;
       if (positionId) await syncPosition(positionId).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
@@ -433,15 +434,8 @@ async function send(chain, contract, exec, data, record) {
   // The RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry still set), and sent the
   // usual way again by confirmTrades while it's under 30 minutes old.
   if (privateSend.unreachable(err)) { logger.warn('dex budgets: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) }); return hash; }
-  // Refused, after a relay that didn't answer plainly: that relay may still hold it, so its nonce may still be used. Kept
-  // as sent, with a no-op decided in its place (noop_due), which confirmTrades signs and sends at its next pass.
-  if (unsure) {
-    await db.query(`UPDATE dex_budget_trades SET noop_due = true WHERE tx_hash = $1 AND state = 'sent'`, [hash]);
-    await done();
-    logger.warn('dex budgets: the usual way refused a trade a relay may hold; a no-op in its place', { tx: hash, error: m.slice(0, 200) });
-    return hash;
-  }
-  // Any other refusal fails it, as before: keeping it would hold its nonce, and every later trade and exit behind it,
+  // A refusal here fails it (only every relay's plain refusal, or no relay at all, comes this far: one a relay may hold
+  // is left to confirmTrades, above): keeping it would hold its nonce, and every later trade and exit behind it,
   // for up to 30 minutes on a transaction nothing may hold. Never while a no-op is out at its nonce (confirmTrades may
   // have put one there meanwhile): it may still land.
   await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND noop_tx IS NULL`, [hash, `not sent: ${m}`.slice(0, 500)]);
@@ -457,6 +451,11 @@ const routeOnly = r => ({ venue: Number(r.venue), fee: Number(r.fee || 0), tickS
 async function buyInto(b, m, contract, exec) {
   const id = BigInt(b.budget_id);
   const chain = b.chain;
+  // One copy of a coin on its way at a time (#238 review): a copy records the wallet it copied, and the buy it copied, on
+  // the position, which its exits follow. A later copy recorded while an earlier buy is still sent (not landed, or a
+  // relay holding it) would take that over, and if only the earlier one landed, the position would follow the wrong
+  // wallet. Read under the sender's lock (withSender), so no other copy is recorded meanwhile.
+  if (await buyOnItsWay(chain, b.owner, m.token)) return { budget: b.id, skipped: 'a buy of this coin for this budget is still on its way: one copy of a coin at a time, so its exits follow the wallet that buy copied' };
   const q = quoteBy(chain, b.quote);
   const [ob, recent, pos, held, allowed, decimals, supply] = await Promise.all([
     read(chain, contract, B, 'budgets', [id]), read(chain, contract, B, 'recentOf', [id]), read(chain, contract, B, 'positions', [b.owner, m.token]),
@@ -493,7 +492,9 @@ async function buyInto(b, m, contract, exec) {
   // (a fresh quote). Its least out is within the budget's price impact of DexScreener's price and within
   // CHECKS_ZEROEX_PRICE_GAP_BPS of the checks service's fresh quote, so it allows half of the smaller of those for the
   // price moving.
-  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2), Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+  // In a pool, the same within CHECKS_POOL_PRICE_GAP_BPS of the checks service's own 0x quote (CK2-1).
+  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2), Math.floor(env.checksZeroExGapBps / 2))
+    : Math.min(env.sniperSlippageBps, Math.floor(env.checksPoolGapBps / 2));
   const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString() };
   const s0 = await checked({ ...req, simulate: true });
   if (s0.refused) return { budget: b.id, skipped: s0.refused };
@@ -713,7 +714,8 @@ async function exits(cfg) {
         AND b.contract = ($2::jsonb ->> p.chain)
       ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK, JSON.stringify(cfg.contracts)]); // only this deployment's: others can't fill the batch
   let sold = 0;
-  const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, String(why).slice(0, 500), wait]);
+  // Shown on the user's budget screen: never a URL (an RPC provider's carries its key, CK2-8).
+  const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, scrubUrls(why).slice(0, 500), wait]);
   for (const p of rows) {
     try {
       if (cfg.contracts[p.chain] !== p.contract) continue;
@@ -742,8 +744,8 @@ async function exits(cfg) {
         await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(sim.delivered, q.decimals))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor, q.decimals))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page.`);
         continue;
       }
-      // Through 0x within half the checks service's gap from its fresh quote; elsewhere the sniper's slippage.
-      const slip = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+      // Within half the checks service's gap from its own fresh quote: 0x's calldata through 0x, 0x's price in a pool.
+      const slip = Math.min(env.sniperSlippageBps, Math.floor((zx.isZeroEx(route) ? env.checksZeroExGapBps : env.checksPoolGapBps) / 2));
       const slipped = sim.delivered * BigInt(10_000 - slip) / 10_000n;
       let minOut = slipped > floor ? slipped : floor;
       if (minOut <= 0n) minOut = 1n;
@@ -863,7 +865,7 @@ async function confirmTrades() {
       // have been sent the usual way, which its sender reads before marking a buy not sent.
       // Followed this way: sent privately, or sent the usual way (public_at, marked before that send).
       const tracked = t.raw_tx && (t.sent_via === 'private' || !!t.public_at);
-      const due = tracked && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
+      const due = tracked && age > privateSend.graceMs(t.chain, t.sent_via) && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
       if (tracked && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
         // trade lands (above). After 2 hours, it's failed only once the account's mined count is past its nonce; until
@@ -934,6 +936,20 @@ async function confirmTrades() {
   }
 }
 
+/**
+ * Whether a budget's buy of this coin is still on its way (#238 review): sent and not settled, and one that may be out,
+ * as confirmTrades follows it (sent privately, which a relay may hold and confirmTrades sends the usual way after the
+ * grace period, or marked as sent the usual way before that send). One recorded but never sent (no relay, and the
+ * worker stopped before the usual send) holds no nonce and is never sent, so it doesn't keep a later copy out.
+ */
+async function buyOnItsWay(chain, owner, token) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM dex_budget_trades t JOIN dex_budget_positions p ON p.id = t.position_id
+     WHERE p.chain = $1 AND p.owner = $2 AND p.token = $3 AND t.side = 'buy' AND t.state = 'sent'
+       AND t.raw_tx IS NOT NULL AND (t.sent_via = 'private' OR t.public_at IS NOT NULL) LIMIT 1`, [chain, owner, token]);
+  return rows.length > 0;
+}
+
 async function syncPosition(id, soldFor = null) {
   const { rows: [p] } = await db.query('SELECT p.*, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id WHERE p.id = $1', [id]);
   if (!p) return;
@@ -945,7 +961,10 @@ async function syncPosition(id, soldFor = null) {
   if (BigInt(pos.budgetId) !== 0n && BigInt(pos.amount) > 0n) {
     await db.query(`UPDATE dex_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
   } else if (p.state === 'open' && BigInt(p.amount) === 0n) {
-    await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [id]);
+    // Never while a buy of it is still on its way (one recorded after the trade this read follows, under the sender's
+    // lock): deleting it would unlink that buy's record, and its exits wouldn't follow the copied wallet once it landed
+    // (#238 review). It's read back again once that buy is settled.
+    await db.query(`DELETE FROM dex_budget_positions p WHERE p.id = $1 AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent')`, [id]);
   } else if (p.state === 'open') {
     await db.query(`UPDATE dex_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1`, [id, soldFor ? 'closed' : 'withdrawn', soldFor]);
   }
@@ -1000,7 +1019,8 @@ async function listen() {
     if (msg.channel === COPY_CHANNEL && /^\d+$/.test(msg.payload)) {
       fireCopy(Number(msg.payload)).catch(err => logger.error('dex budgets: a copy failed', { signal: msg.payload, error: err.message }));
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
-      exiting = exits(config()).catch(err => logger.error('dex budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
+      // Protective, as the tick's exits are: a sale's reads are never refused by a day's limit (CK2-9).
+      exiting = usage.protective(() => exits(config())).catch(err => logger.error('dex budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
   client.on('error', err => { logger.warn('dex budgets: the listener\'s connection failed; the trade tick does what it missed', { error: err.message }); listener = null; client.release(err); setTimeout(() => listen().catch(() => {}), 5000).unref(); });
@@ -1044,7 +1064,8 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
   const venues = params.PARAMS[chain].venues.map(v => v.name).filter((n, i, a) => a.indexOf(n) === i).join(', ');
   return {
     worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy. ${RISK_LINE}`,
-    dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
+    dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.' +
+      ` With only one of those keys, a trade in a pool can't be more than ${env.checksPoolGapBps / 100}% off the market: the checks service signs a pool trade only within ${env.checksPoolGapBps / 100}% of the best price 0x finds for it across the chain's pools.`,
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
     zero_ex: `A coin none of those venues has a pool of in ${symbol} at least your pool depth is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service got from 0x itself and signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A buy's or a sale's price is checked by the checks service, not the contract: within ${env.checksZeroExGapBps / 100}% of its own 0x quote, moments before, and within ${env.checksMaxPriceGapBps / 100}% of DexScreener's price. Only coins bought through 0x are sold through 0x. Your limits, the ceiling and the floor are still the contract's.`,
@@ -1223,7 +1244,7 @@ async function list(account) {
 
 module.exports = {
   DEFAULTS, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, LOCK_ID, CHAINS,
-  config, ready, contractCheck, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, missedSales, fireCopy,
+  config, ready, contractCheck, _buyOnItsWay: buyOnItsWay, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, missedSales, fireCopy,
   exitReason, valueOf, exits, confirmTrades, syncPosition, reconcile, tick, listen, unlisten,
   prepare, confirm, cancel, withdraw, setSettings, list, defaults, disclosure, nextNonce,
   _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },

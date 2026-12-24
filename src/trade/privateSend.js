@@ -15,8 +15,13 @@
  *     soonest. And at the same time, when HELIUS_SENDER_URL is set, Helius
  *     Sender's staked route (swqos_only, mev-protect), with Helius's own tip in
  *     the same transaction: the same signed transaction, so it lands once.
- *   - Base: none by default. Its sequencer orders transactions and there is no
- *     public mempool to watch.
+ *   - Ethereum: Flashbots Protect, sharing only the transaction's hash
+ *     (hint=hash: its own builder, reverts never land), and MEV Blocker's
+ *     full-privacy endpoint (no rebates), at once. Sent the usual way only
+ *     after PRIVATE_SEND_GRACE_MS_ETHEREUM (five blocks), not the 12 seconds
+ *     of the other chains.
+ *   - Base, Arbitrum and Robinhood Chain: none by default. Their sequencers
+ *     order transactions and there is no public mempool to watch.
  *
  * Never a reason for an exit to wait: if every relay refuses, the order
  * services send the same transaction the usual way at once, and one that
@@ -35,7 +40,7 @@ let transport = async (url, body, timeout) => (await axios.post(url, body, { tim
 let get = async (url, timeout) => (await axios.get(url, { timeout })).data;
 
 const host = url => { try { return new URL(url).hostname; } catch { return 'relay'; } };
-const NAMES = { 'rpc.48.club': '48 Club', 'bsc.blockrazor.xyz': 'BlockRazor' };
+const NAMES = { 'rpc.48.club': '48 Club', 'bsc.blockrazor.xyz': 'BlockRazor', 'rpc.flashbots.net': 'Flashbots Protect', 'rpc.mevblocker.io': 'MEV Blocker' };
 /** A relay's name for users and logs ("48 Club"), from its URL. */
 const relayName = url => NAMES[host(url)] || host(url);
 
@@ -44,7 +49,10 @@ function relays(chain) {
   return [].concat(env.memePrivateSend?.[chain] || []).filter(u => /^https:\/\//.test(u));
 }
 
-const graceMs = () => env.privateSendGraceMs;
+/** How long a privately sent transaction is given before it goes the usual way too: longer on Ethereum. */
+// Ethereum's longer grace is for a relay holding the transaction: one sent only the usual way (no relay configured, so
+// recorded 'public') waits the usual grace before it's sent again, as on any chain (#238 review).
+const graceMs = (chain, via = 'private') => (chain === 'ethereum' && via !== 'public' ? env.privateSendGraceMsEthereum : env.privateSendGraceMs);
 
 /**
  * A signed EVM transaction to every privacy relay for its chain, at once:
