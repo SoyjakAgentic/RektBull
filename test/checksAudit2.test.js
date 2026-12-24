@@ -202,10 +202,14 @@ test('CK2-1: a pool trade\'s least out must be within 3% of the checks service\'
  * The coin checks' sources, stood in at the HTTP layer (axios), as the checks service reads them: GoPlus, the explorer
  * (Etherscan, then Blockscout's public explorer), 0x's price endpoint (the sell-back probe), DexScreener's market (the
  * coin's age) and the RPC (owner() and the ERC-1967 implementation slot). `coins` maps a coin to its profile:
- * { goplus: 'clean' | 'honeypot' | 'down', verified, proxyImpl, rpcDown }. `asked` counts each source's calls.
+ * { goplus: 'clean' | 'honeypot' | 'down', verified, proxyImpl, rpcDown, owner, mint, ownerDown, slotDown }: `owner` a live
+ * owner (otherwise 0x…dead), `mint` a mint function in its source and GoPlus reporting it mintable, `ownerDown` and
+ * `slotDown` the RPC not answering owner() or the proxy slot alone. `asked` counts each source's calls.
  */
-const ERC20_ABI = JSON.stringify(['function transfer(address,uint256) returns (bool)', 'function approve(address,uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)']
-  .map(f => JSON.parse(ethers.Fragment.from(f).format('json'))));
+const abiOf = fns => JSON.stringify(fns.map(f => JSON.parse(ethers.Fragment.from(f).format('json'))));
+const ERC20_FNS = ['function transfer(address,uint256) returns (bool)', 'function approve(address,uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)'];
+const ERC20_ABI = abiOf(ERC20_FNS);
+const MINT_ABI = abiOf([...ERC20_FNS, 'function mint(address,uint256)']);
 function coinSources(t, coins) {
   const saved = { get: axios.get, post: axios.post };
   t.after(() => { axios.get = saved.get; axios.post = saved.post; });
@@ -220,7 +224,7 @@ function coinSources(t, coins) {
       const bad = c.goplus === 'honeypot';
       return { data: { code: 1, result: { [token]: {
         is_honeypot: bad ? '1' : '0', owner_change_balance: bad ? '1' : '0', hidden_owner: bad ? '1' : '0', cannot_sell_all: '0', buy_tax: '0', sell_tax: '0',
-        is_mintable: '0', is_proxy: c.proxyImpl ? '1' : '0', is_blacklisted: '0', holders: [], lp_holders: [],
+        is_mintable: c.mint ? '1' : '0', is_proxy: c.proxyImpl ? '1' : '0', is_blacklisted: '0', holders: [], lp_holders: [],
       } } } };
     }
     if (url === 'https://api.etherscan.io/v2/api' || url === 'https://base.blockscout.com/api') {
@@ -228,7 +232,7 @@ function coinSources(t, coins) {
       const c = coins.get(String(q.address || '').toLowerCase());
       if (q.action !== 'getsourcecode' || !c) return { data: { status: '0', message: 'No records found', result: [] } };
       return { data: { status: '1', message: 'OK', result: [c.verified
-        ? { SourceCode: 'contract Coin {}', ABI: ERC20_ABI, ContractName: 'Coin', Proxy: '0', Implementation: '' }
+        ? { SourceCode: 'contract Coin {}', ABI: c.mint ? MINT_ABI : ERC20_ABI, ContractName: 'Coin', Proxy: '0', Implementation: '' }
         : { SourceCode: '', ABI: 'Contract source code not verified', ContractName: '', Proxy: '0', Implementation: '' }] } };
     }
     if (url === 'https://api.0x.org/swap/allowance-holder/price') {
@@ -251,12 +255,52 @@ function coinSources(t, coins) {
     const word = a => '0x' + String(a).replace(/^0x/, '').toLowerCase().padStart(64, '0');
     const c = coins.get(String(body.params?.[0]?.to || body.params?.[0] || '').toLowerCase());
     if (c?.rpcDown) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
-    if (body.method === 'eth_call' && body.params[0].data === '0x8da5cb5b') return { data: { jsonrpc: '2.0', id: 1, result: word('000000000000000000000000000000000000dead') } };
+    if (body.method === 'eth_call' && body.params[0].data === '0x8da5cb5b') {
+      if (c?.ownerDown) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      return { data: { jsonrpc: '2.0', id: 1, result: word(c?.owner || '000000000000000000000000000000000000dead') } };
+    }
+    if (body.method === 'eth_getStorageAt' && c?.slotDown) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
     if (body.method === 'eth_getStorageAt') return { data: { jsonrpc: '2.0', id: 1, result: word(c?.proxyImpl || '0') } };
     return { data: { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'execution reverted' } } };
   };
   return asked;
 }
+
+test('#238 review: ownership the RPC couldn\'t read is unknown, never renounced: a power the owner may hold keeps its severity, and an owner read is kept when only the proxy slot fails', async t => {
+  evmWorld(t);
+  Object.assign(env, { serviceRole: 'checks', zeroExApiKey: 'stand-in', etherscanApiKey: 'stand-in' });
+  const live = '0x' + '0e'.repeat(20);
+  const slotDown = addr(); const ownerDown = addr(); const allDown = addr(); const renounced = addr();
+  coinSources(t, new Map([
+    [slotDown, { goplus: 'clean', verified: true, mint: true, owner: live, slotDown: true }],
+    [ownerDown, { goplus: 'clean', verified: true, mint: true, ownerDown: true }],
+    [allDown, { goplus: 'clean', verified: true, mint: true, rpcDown: true }],
+    [renounced, { goplus: 'clean', verified: true, mint: true }], // owner() is 0x…dead: answered
+  ]));
+  const scan = token => require('../src/services/tokenRisk').scanToken({ chain: 'base', token_address: token });
+  const mintSev = r => r.flags.find(f => f.id === 'power_mint')?.severity;
+
+  // The owner answered, the proxy slot didn't: the live owner stands (mint stays high), and the scan is still incomplete.
+  const a = await scan(slotDown);
+  assert.equal(a.checks.ownership.owner, live); assert.equal(a.checks.ownership.renounced, false);
+  assert.match(a.checks.ownership.not_checked, /^RPC: /);
+  assert.equal(mintSev(a), 'high', 'a live owner\'s mint is high');
+  // owner() unread (on its own, or with every read): unknown, so the power is taken as the owner's, high.
+  for (const token of [ownerDown, allDown]) {
+    const r = await scan(token);
+    assert.equal(r.checks.ownership.renounced, null, 'unknown, not renounced');
+    assert.match(r.checks.ownership.not_checked, /^RPC: /);
+    assert.equal(mintSev(r), 'high');
+  }
+  // Answered as renounced, with GoPlus still reporting it mintable: lowered to medium (unchanged).
+  assert.equal(mintSev(await scan(renounced)), 'medium');
+  // And the checks service still refuses each scan the RPC didn't finish.
+  for (const token of [slotDown, ownerDown]) {
+    const c = await service.coinChecks('base', token);
+    assert.equal(c.passed, false);
+    assert.match(c.reason, /couldn't run in full \(the RPC \(its owner and whether it can be replaced\): RPC: /);
+  }
+});
 
 test('CK2-2 (a): the checks service\'s coin check refuses a coin GoPlus couldn\'t check (it no longer passes on 0x\'s probe alone), and an RPC failure is a check that didn\'t run, not "not upgradeable"', async t => {
   const w = evmWorld(t);

@@ -148,17 +148,25 @@ async function evmSource(chain, token) {
 }
 
 async function evmOwnerAndProxy(chain, token) {
+  // A node's own answer (owner() reverting: the coin has no owner) is an answer; no answer is a check that didn't run,
+  // never "no owner" or "not upgradeable" (the checks audit, CK2-2). Nor "an owner who renounced": ownership unread is
+  // unknown (`renounced: null`), which the powers' severities treat as a live owner, and an owner read is kept when only
+  // the proxy slot can't be (#238 review).
+  let owner = null;
   try {
-    // A node's own answer (owner() reverting: the coin has no owner) is an answer; no answer is a check that didn't
-    // run, never "no owner" or "not upgradeable" (the checks audit, CK2-2).
     const ownerRaw = await evmRpc(chain, 'eth_call', [{ to: token, data: '0x8da5cb5b' }, 'latest']).catch(err => { if (err.fromNode) return null; throw err; });
-    if (ownerRaw === undefined) return { not_checked: 'no RPC for this chain' };
-    const slot = await evmRpc(chain, 'eth_getStorageAt', [token, IMPLEMENTATION_SLOT, 'latest']);
-    const owner = ownerRaw && ownerRaw.length >= 66 ? ('0x' + ownerRaw.slice(-40)).toLowerCase() : null;
-    const impl = slot && !/^0x0*$/.test(slot) ? ('0x' + slot.slice(-40)).toLowerCase() : null;
-    return { owner, renounced: owner ? DEAD.has(owner) : null, upgradeable: !!impl, implementation: impl, source: 'RPC' };
+    if (ownerRaw === undefined) return { renounced: null, not_checked: 'no RPC for this chain' };
+    owner = ownerRaw && ownerRaw.length >= 66 ? ('0x' + ownerRaw.slice(-40)).toLowerCase() : null;
   } catch (err) {
-    return { not_checked: `RPC: ${err.message}` };
+    return { renounced: null, not_checked: `RPC: ${err.message}` };
+  }
+  const ownership = { owner, renounced: owner ? DEAD.has(owner) : null, source: 'RPC' };
+  try {
+    const slot = await evmRpc(chain, 'eth_getStorageAt', [token, IMPLEMENTATION_SLOT, 'latest']);
+    const impl = slot && !/^0x0*$/.test(slot) ? ('0x' + slot.slice(-40)).toLowerCase() : null;
+    return { ...ownership, upgradeable: !!impl, implementation: impl };
+  } catch (err) {
+    return { ...ownership, upgradeable: null, implementation: null, not_checked: `RPC: ${err.message}` };
   }
 }
 
