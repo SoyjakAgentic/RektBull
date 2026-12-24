@@ -383,18 +383,23 @@ holds or lists. A free agent (`/agents/new-graduations`, `src/services/newGradua
 
 - **Where graduations come from:** the Live card's own feed (`liveLaunches.live`): Virtuals' and four.meme's
   graduation events, and pump.fun's stream on Solana, every 30 seconds. Nothing is read or checked while no account
-  has it on.
+  has it on. A Virtuals graduation replaces the curve's token with a new one: that's the coin checked and told. Without
+  pump.fun's stream, Solana isn't read (the fallback feed's PumpSwap pool times aren't proof of when a coin graduated).
 - **Only fresh ones:** a coin seen more than 30 minutes after it graduated isn't stored, checked or told.
 - **The checks,** each once per coin, in `graduation_feed` (migration 107; public facts, deleted 30 days after the
   coin was seen):
-  - RektBull's token check (`dueDiligence.quickCheck`): no critical or high risk;
-  - Launch Safety's bundle check (`launches.forTrade`): no launch bundle or insiders flagged;
+  - RektBull's token check (`dueDiligence.quickCheck`): every part of it ran, and no critical or high risk;
+  - Launch Safety's bundle check (`launchSafety.check`, whatever the coin's age): no bundle, possible bundle, or early
+    buyers linked to the deployer (a medium finding fails it too, though the Trade desk would allow it);
   - on Solana, the mint (Solana RPC): no mint or freeze authority left.
-  The first that fails, or couldn't run, is kept as the reason, and the coin isn't told: nothing is told on a guess.
+  The first that found something, or couldn't run in full, is kept as the reason, and the coin isn't told: nothing is
+  told on a guess.
   At most 60 coins are checked an hour (the checks use free data plans); over it, a coin waits while it's fresh.
 - **The alerts:** each passing coin once per account, with each check and its source, the coin's page (for Solana
-  coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign; at most 10 to an account
-  in any 24 hours. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
+  coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign (both in the inbox; the
+  buy as a line in Telegram, email and push messages); at most 10 to an account in any 24 hours. Whether an account has
+  it on is read when each alert is made. While a coin is fresh, every pass tells the accounts not told yet, and queues
+  again an alert whose sending couldn't be queued. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
   financial advice. It never trades; to buy at graduation automatically, within a budget the wallet signs, there's
   the graduation sniper ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).
 

@@ -2,8 +2,10 @@
  * New Graduations against a real Postgres, with the live feed and the checks as stand-ins: nothing read while nobody
  * switched it on; a coin told only if every check passed, and only if it was seen within 30 minutes of graduating;
  * a check that couldn't run fails it; once per account, within the day's limit and the hour's checks; never to an
- * account that didn't switch it on. Also the checks themselves: each names its source, the first failing one is the
- * reason. Runs only when TEST_DATABASE_URL is set.
+ * account that didn't switch it on, or switched it off mid-pass; a Virtuals graduation's new token; Solana only from
+ * pump.fun's stream; an alert that couldn't be raised or queued, done on the next pass; its links in the inbox and the
+ * message. Also the checks themselves: each names its source, and a pass means each ran in full and found nothing.
+ * Runs only when TEST_DATABASE_URL is set.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -23,7 +25,8 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   const minutesAgo = m => new Date(Date.now() - m * 60000).toISOString();
   const feed = { base: [], bsc: [], solana: [] };
   let feedReads = 0;
-  require('../src/services/liveLaunches').live = async ({ chain }) => { feedReads++; return { columns: { graduated: { items: feed[chain] } } }; };
+  let streamed = true; // pump.fun's stream running (Solana's graduations are read only from it)
+  require('../src/services/liveLaunches').live = async ({ chain }) => { feedReads++; return { ...(chain === 'solana' ? { streamed } : {}), columns: { graduated: { items: feed[chain] } } }; };
   // The checks: what each coin's would find.
   const verdicts = {};
   const checked = [];
@@ -75,8 +78,12 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.deepEqual([good[0].detail.link, good[0].detail.buy], [`/token?chain=base&token=${GOOD}`, `/trade?chain=base&token=${GOOD}&side=buy#trade-card`]);
   const sol = got.find(x => x.dedupe_key.startsWith('newgrad:solana:'));
   assert.equal(sol.detail.link, '/safety?chain=solana&token=So1anaMint1111111111111111111111111111111111#check-card', 'a Solana coin links its token check');
-  const { rows: [rug] } = await db.query(`SELECT passed, reason, told_at FROM graduation_feed WHERE token = $1`, [RUG]);
-  assert.deepEqual([rug.passed, rug.reason, rug.told_at], [false, verdicts[RUG], null], 'the reason kept; EVM tokens stored lowercase');
+  const { rows: [rug] } = await db.query(`SELECT passed, reason FROM graduation_feed WHERE token = $1`, [RUG]);
+  assert.deepEqual([rug.passed, rug.reason], [false, verdicts[RUG]], 'the reason kept; EVM tokens stored lowercase');
+  // In the inbox: the coin and the buy, not the approval cleanup.
+  const inbox = await require('../src/services/monitor').alerts(a);
+  assert.deepEqual(inbox.find(x => x.title === good[0].title).links,
+    [{ label: 'See the coin', path: `/token?chain=base&token=${GOOD}` }, { label: 'Review a buy', path: `/trade?chain=base&token=${GOOD}&side=buy#trade-card` }]);
 
   // The next pass: nothing checked or told twice.
   const before = got.length;
@@ -120,8 +127,64 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.ok(got.some(x => x.account === Number(a) && x.dedupe_key === `newgrad:base:${D}`));
   assert.ok(!got.some(x => x.account === Number(b) && x.dedupe_key === `newgrad:base:${D}`), 'switched off: not told');
 
+  // A Virtuals graduation replaces the curve's token: the new token is the one checked and linked.
+  const CURVE = T(0xe1), NEWT = T(0xe2);
+  feed.base = [{ token: CURVE, agent_token: NEWT, launchpad: 'virtuals', symbol: 'AGENT', at: minutesAgo(1) }];
+  await ng.tick();
+  assert.ok(checked.includes(NEWT) && !checked.includes(CURVE), 'the new token checked');
+  assert.ok((await alerts()).some(x => x.account === Number(a) && x.dedupe_key === `newgrad:base:${NEWT}` && x.detail.buy.includes(NEWT)));
+
+  // Without pump.fun's stream, Solana isn't read: a pool's creation time isn't when a coin graduated.
+  streamed = false;
+  feed.solana = [{ token: 'So1anaMint2222222222222222222222222222222222', launchpad: 'pumpfun', symbol: 'OLD', at: minutesAgo(1) }];
+  feed.base = [];
+  assert.deepEqual((await ng.tick()).not_read, ['solana: pump.fun\'s stream isn\'t running, and only it says when a curve completed']);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM graduation_feed WHERE token = 'So1anaMint2222222222222222222222222222222222'`)).rows[0].n, 0);
+  streamed = true;
+  feed.solana = [];
+
+  // Switched off while a pass is under way (here, during the checks): not told; the setting is read when alerts are made.
+  const c = await acct(`0x${'aa'.repeat(20)}`);
+  await ma.update(c, 'new_graduations', { enabled: true });
+  const MID = T(0xe3);
+  feed.base = [{ token: MID, launchpad: 'virtuals', symbol: 'MID', at: minutesAgo(1) }];
+  const realCheck = ng.checkCoin;
+  ng.checkCoin = async (...args) => { await ma.update(c, 'new_graduations', { enabled: false }); return realCheck(...args); };
+  await ng.tick();
+  ng.checkCoin = realCheck;
+  got = await alerts();
+  assert.ok(got.some(x => x.account === Number(a) && x.dedupe_key === `newgrad:base:${MID}`));
+  assert.ok(!got.some(x => x.account === Number(c)), 'switched off mid-pass: not told');
+
+  // An alert that couldn't be raised for one account is raised on the next pass, while the coin is fresh.
+  await ma.update(c, 'new_graduations', { enabled: true });
+  const RETRY = T(0xe4);
+  feed.base = [{ token: RETRY, launchpad: 'virtuals', symbol: 'RETRY', at: minutesAgo(1) }];
+  const realRaise = ma.raise;
+  ma.raise = async (id, list) => { if (Number(id) === Number(c)) throw new Error('the database blinked'); return realRaise(id, list); };
+  await ng.tick();
+  ma.raise = realRaise;
+  assert.ok(!(await alerts()).some(x => x.account === Number(c) && x.dedupe_key === `newgrad:base:${RETRY}`));
+  await ng.tick();
+  assert.ok((await alerts()).some(x => x.account === Number(c) && x.dedupe_key === `newgrad:base:${RETRY}`), 'told on the next pass');
+
+  // Raised, but its sending couldn't be queued: queued on the next pass.
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '77', now())`, [c]);
+  const dispatch = require('../src/alerts/dispatch');
+  const realEnqueue = dispatch.enqueue;
+  dispatch.enqueue = async () => { throw new Error('the queue blinked'); };
+  const QUEUE = T(0xe5);
+  feed.base = [{ token: QUEUE, launchpad: 'virtuals', symbol: 'QUEUE', at: minutesAgo(1) }];
+  await ng.tick();
+  dispatch.enqueue = realEnqueue;
+  const queued = () => db.query(`SELECT count(*)::int AS n FROM alert_deliveries d JOIN monitor_alerts m ON m.id = d.alert_id WHERE m.account_id = $1 AND m.dedupe_key = $2`, [c, `newgrad:base:${QUEUE}`]).then(x => x.rows[0].n);
+  assert.equal(await queued(), 0, 'saved, nothing queued');
+  await ng.tick();
+  assert.equal(await queued(), 1, 'queued on the next pass');
+  feed.base = [];
+
   // A feed that can't be read is named, and the rest still runs.
-  require('../src/services/liveLaunches').live = async ({ chain }) => { if (chain === 'bsc') throw new Error('the RPC refused'); return { columns: { graduated: { items: [] } } }; };
+  require('../src/services/liveLaunches').live = async ({ chain }) => { if (chain === 'bsc') throw new Error('the RPC refused'); return { streamed: true, columns: { graduated: { items: [] } } }; };
   assert.deepEqual((await ng.tick()).not_read, ['bsc: the RPC refused']);
 
   // The alert as sent: plain (no severity in the subject), "See the coin".
@@ -130,46 +193,58 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.match(m.subject, /^RektBull: GOOD on Base graduated/);
   assert.equal(m.action, 'See the coin');
   assert.equal(m.url, `https://rektbull.test/token?chain=base&token=${GOOD}`);
+  assert.match(m.text, new RegExp(`\\nReview a buy: https://rektbull\\.test/trade\\?chain=base&token=${GOOD}&side=buy#trade-card`), 'the buy in the message too');
 });
 
-test('New Graduations\' checks: each names its source; the first that fails, or couldn\'t run, is the reason', async () => {
+test('New Graduations\' checks: each names its source; a pass means every check ran and found nothing', async () => {
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
   const dd = require('../src/services/dueDiligence');
-  const launches = require('../src/services/launches');
+  const ls = require('../src/services/launchSafety');
   const sl = require('../src/services/solanaLaunches');
   const ng = require('../src/services/newGraduations');
   const set = ({ risk, launch, mint }) => {
     dd.quickCheck = async () => { if (risk instanceof Error) throw risk; return risk; };
-    launches.forTrade = async () => { if (launch instanceof Error) throw launch; return launch; };
+    ls.check = async () => { if (launch instanceof Error) throw launch; return launch; };
     sl.mintFlags = async ([t]) => ({ [t]: mint });
   };
-  const okRisk = { verdict: 'low', flags: [{ severity: 'medium', title: 'a young pool' }] };
-  const okLaunch = { risk: 'ok', detail: 'no launch bundle found' };
+  const okRisk = { verdict: 'low', flags: [{ severity: 'medium', title: 'a young pool' }], not_checked: [] };
+  const okLaunch = { verdict: 'no_bundle_found', summary: 'No bundle found among the 20 largest buyers in the first hour.', flags: [{ severity: 'info', title: '3 early buyers were funded from a busy wallet, not counted' }] };
 
   set({ risk: okRisk, launch: okLaunch });
   let r = await ng.checkCoin('base', T(1));
   assert.equal(r.passed, true);
   assert.deepEqual(r.checks.map(c => [c.check, c.ok, c.source]), [['token_risk', true, 'RektBull\'s token check'], ['bundle', true, 'Launch Safety (bundles and insiders)']], 'no mint check off Solana');
+  assert.equal(r.checks[1].detail, okLaunch.summary);
 
   set({ risk: okRisk, launch: okLaunch, mint: { flags: [{ level: 'ok', text: 'no mint authority' }] } });
   r = await ng.checkCoin('solana', 'Mint1');
   assert.deepEqual([r.passed, r.checks.at(-1).source], [true, 'Solana RPC (the mint)']);
 
-  set({ risk: { verdict: 'high', flags: [{ severity: 'high', title: 'it can\'t be sold (a honeypot)' }] }, launch: okLaunch });
+  set({ risk: { verdict: 'high', flags: [{ severity: 'high', title: 'it can\'t be sold (a honeypot)' }], not_checked: [] }, launch: okLaunch });
   r = await ng.checkCoin('bsc', T(2));
   assert.deepEqual([r.passed, r.reason], [false, 'The token check found a high risk: it can\'t be sold (a honeypot).']);
 
   set({ risk: new Error('GoPlus is down'), launch: okLaunch });
   r = await ng.checkCoin('bsc', T(3));
-  assert.deepEqual([r.passed, r.reason], [false, 'The token check couldn\'t run (GoPlus is down).']);
+  assert.deepEqual([r.passed, r.reason], [false, 'The token check couldn\'t run in full (GoPlus is down).']);
 
-  set({ risk: okRisk, launch: { risk: 'confirm', detail: 'a group of 6 wallets', flags: [{ title: 'a launch bundle holds 22%' }] } });
+  // A part of the token check that couldn't run fails the coin, even with nothing found by the rest.
+  set({ risk: { ...okRisk, not_checked: [{ check: 'goplus', reason: 'GoPlus timed out' }] }, launch: okLaunch });
+  r = await ng.checkCoin('base', T(6));
+  assert.deepEqual([r.passed, r.reason], [false, 'The token check couldn\'t run in full (goplus: GoPlus timed out).']);
+
+  // A possible bundle (a medium finding) fails it too; the Trade desk would let it through.
+  set({ risk: okRisk, launch: { verdict: 'possible_bundle', summary: 'Wallets with a shared funder bought 4% at launch.', flags: [{ severity: 'medium', title: 'Wallets with a shared funder bought 4% at launch' }] } });
   r = await ng.checkCoin('base', T(4));
-  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check found a risk: a launch bundle holds 22%.']);
+  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check found a possible risk: Wallets with a shared funder bought 4% at launch.']);
 
-  set({ risk: okRisk, launch: new Error('the explorer timed out') });
+  set({ risk: okRisk, launch: { verdict: 'bundle_found', summary: 'x', flags: [{ severity: 'high', title: '2 early buyers are linked to the deployer' }] } });
+  r = await ng.checkCoin('base', T(7));
+  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check found a risk: 2 early buyers are linked to the deployer.']);
+
+  set({ risk: okRisk, launch: new Error('Too little of the launch could be read to say whether it was bundled') });
   r = await ng.checkCoin('base', T(5));
-  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check couldn\'t run (the bundle check couldn\'t run: the explorer timed out).']);
+  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check couldn\'t run (Too little of the launch could be read to say whether it was bundled).']);
 
   set({ risk: okRisk, launch: okLaunch, mint: { flags: [{ level: 'bad', text: 'a freeze authority is set' }] } });
   r = await ng.checkCoin('solana', 'Mint2');

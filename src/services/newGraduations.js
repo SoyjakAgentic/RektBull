@@ -4,15 +4,15 @@
  * on the Live card's "Just graduated" column or the agent's card).
  *
  * Graduating only means a curve sold out: it says nothing about whether a coin is safe or will hold its price, and
- * insiders and launch bundles often sell into the new pool. So a coin is told only if every check passed:
- *   - RektBull's token check (dueDiligence.quickCheck): no critical or high risk;
- *   - Launch Safety's bundle check (launches.forTrade): no launch bundle or insiders flagged;
+ * insiders and launch bundles often sell into the new pool. So a coin is told only if every check ran and found nothing:
+ *   - RektBull's token check (dueDiligence.quickCheck): every part ran, and no critical or high risk;
+ *   - Launch Safety's bundle check (launchSafety.check): no bundle, possible bundle or insiders linked to the deployer;
  *   - on Solana, the mint itself (Solana RPC): no mint or freeze authority left.
- * A check that couldn't run fails the coin (the reason is kept), so nothing is told on a guess.
+ * A check that couldn't run, or ran only in part, fails the coin (the reason is kept), so nothing is told on a guess.
  *
  * Where graduations come from: the Launches page's live feed (liveLaunches.live), the launchpads' own events on Base
- * and BNB Chain and pump.fun's stream on Solana. Only coins seen within FRESH_MINUTES of graduating are checked and
- * told: an alert after that is too late to be news.
+ * and BNB Chain and pump.fun's stream on Solana (without the stream, Solana isn't read). Only coins seen within
+ * FRESH_MINUTES of graduating are checked and told: an alert after that is too late to be news.
  *
  * Limits: at most MAX_CHECKS_PER_HOUR coins checked (the checks use free data plans), and at most MAX_PER_DAY alerts
  * to an account in any 24 hours. Never trades: an alert links the coin's page and a buy on the Trade desk for the
@@ -43,30 +43,36 @@ const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
 
 /**
  * One coin's checks: { passed, checks: [{ check, ok, detail, source }], reason }. Every read starts at once; they're
- * judged in order, and the first that fails (or couldn't run) is the reason.
+ * judged in order, and the first that found something, or couldn't run in full, is the reason. A pass means each check
+ * ran and found nothing: a part that couldn't run fails the coin, and so does a possible bundle (a medium finding).
  */
 async function checkCoin(chain, token) {
   const checks = [];
   const fail = reason => ({ passed: false, checks, reason });
   const riskP = require('./dueDiligence').quickCheck({ chain, token }).catch(err => ({ incomplete: err.message }));
-  const launchP = require('./launches').forTrade({ chain, token })
-    .catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
+  // Launch Safety itself, whatever the coin's age (the Trade desk's forTrade skips coins whose first pool is a week old,
+  // and lets a medium finding through).
+  const launchP = require('./launchSafety').check({ chain, token }).then(r => (r.error ? { error: r.error } : r)).catch(err => ({ error: err.message }));
   const flagsP = chain === 'solana' ? require('./solanaLaunches').mintFlags([token]).catch(err => ({ [token]: { not_checked: err.message } })) : null;
 
   const risk = await riskP;
-  if (risk.incomplete) {
-    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' });
-    return fail(`The token check couldn't run (${risk.incomplete}).`);
+  const gap = risk.incomplete || (risk.not_checked || []).map(n => `${n.check}: ${n.reason}`)[0];
+  if (gap) {
+    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run in full: ${gap}`, source: 'RektBull\'s token check' });
+    return fail(`The token check couldn't run in full (${gap}).`);
   }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
   checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
   if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
 
   const launch = await launchP;
-  checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
-  if (launch.risk !== 'ok') {
-    return fail(launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.`);
+  if (launch.error) {
+    checks.push({ check: 'bundle', ok: false, detail: `couldn't run: ${launch.error}`, source: 'Launch Safety (bundles and insiders)' });
+    return fail(`The bundle check couldn't run (${launch.error}).`);
   }
+  const found = (launch.flags || []).filter(f => f.severity !== 'info');
+  checks.push({ check: 'bundle', ok: !found.length, detail: launch.summary, source: 'Launch Safety (bundles and insiders)' });
+  if (found.length) return fail(`The bundle check found ${found[0].severity === 'medium' ? 'a possible' : 'a'} risk: ${found[0].title}.`);
 
   if (flagsP) {
     const flags = (await flagsP)[token];
@@ -77,13 +83,20 @@ async function checkCoin(chain, token) {
   return { passed: true, checks, reason: null };
 }
 
-/** The live feed's graduations, newly seen ones stored. Returns the chains that couldn't be read, and why. */
+/**
+ * The live feed's graduations, newly seen ones stored. Returns the chains that couldn't be read, and why.
+ *   - A Virtuals graduation replaces the curve's token with a new one (agent_token): that's the coin checked and told.
+ *   - On Solana, only pump.fun's own stream says when a curve completed; without it the feed shows PumpSwap pools of
+ *     coins whose curve is complete, at the pool's creation time, which isn't proof of when the coin graduated.
+ */
 async function collect() {
   const notRead = [];
   const live = require('./liveLaunches');
   for (const chain of CHAINS) {
-    let items;
-    try { items = (await live.live({ chain })).columns.graduated.items || []; } catch (err) { notRead.push(`${chain}: ${err.message}`); continue; }
+    let view;
+    try { view = await live.live({ chain }); } catch (err) { notRead.push(`${chain}: ${err.message}`); continue; }
+    if (chain === 'solana' && !view.streamed) { notRead.push('solana: pump.fun\'s stream isn\'t running, and only it says when a curve completed'); continue; }
+    const items = (view.columns?.graduated?.items || []).map(i => ({ ...i, token: i.agent_token || i.token }));
     const fresh = items.filter(i => i.token && i.at && Date.now() - Date.parse(i.at) < FRESH_MINUTES * 60000);
     if (!fresh.length) continue;
     await db.query(
@@ -125,28 +138,43 @@ function alertFor(coin, wallet) {
         { text: NOTE, source: 'RektBull' },
       ],
       token: { chain: coin.chain, token: coin.token }, link: tokenLink(coin.chain, coin.token), buy: buyLink(coin.chain, coin.token),
+      links: [{ label: 'See the coin', path: tokenLink(coin.chain, coin.token) }, { label: 'Review a buy', path: buyLink(coin.chain, coin.token) }],
     },
   };
 }
 
-/** Coins that passed and haven't been told: each account on, within its day's limit. */
-async function tell(accounts) {
+/**
+ * Each fresh coin that passed, to each account that has the agent on now (read here, not at the start of the pass) and
+ * hasn't been told it, within its day's limit. A coin is offered again on every pass while it's fresh, so an account
+ * whose alert couldn't be raised is told on the next one; and an alert raised whose sending couldn't be queued is
+ * queued again (the dispatcher only sends what's queued).
+ */
+async function tell() {
   const { rows: coins } = await db.query(
-    `SELECT * FROM graduation_feed WHERE passed AND told_at IS NULL AND graduated_at > now() - make_interval(mins => $1)
-     ORDER BY graduated_at`, [FRESH_MINUTES]);
-  if (!coins.length) return 0;
+    `SELECT * FROM graduation_feed WHERE passed AND graduated_at > now() - make_interval(mins => $1) ORDER BY graduated_at`, [FRESH_MINUTES]);
   const raise = require('./myAgents').raise;
   let raised = 0;
   for (const coin of coins) {
-    const { rows: room } = await db.query(
-      `SELECT a.id, a.wallet FROM accounts a WHERE a.id = ANY($1::bigint[])
-         AND (SELECT count(*) FROM monitor_alerts m WHERE m.account_id = a.id AND m.kind = $2 AND m.created_at > now() - interval '1 day') < $3`,
-      [accounts, AGENT, module.exports.MAX_PER_DAY]);
-    for (const a of room) {
+    const a0 = alertFor(coin, '');
+    const { rows: due } = await db.query(
+      `SELECT a.id, a.wallet FROM agent_settings s JOIN accounts a ON a.id = s.account_id
+       WHERE s.agent = $1 AND s.enabled
+         AND NOT EXISTS (SELECT 1 FROM monitor_alerts m WHERE m.account_id = a.id AND m.dedupe_key = $2)
+         AND (SELECT count(*) FROM monitor_alerts m WHERE m.account_id = a.id AND m.kind = $1 AND m.created_at > now() - interval '1 day') < $3`,
+      [AGENT, a0.dedupe, module.exports.MAX_PER_DAY]);
+    for (const a of due) {
       try { raised += await raise(a.id, [alertFor(coin, a.wallet || '')]); } catch (err) { logger.warn('new graduations: an alert couldn\'t be raised', { error: err.message }); }
     }
-    await db.query('UPDATE graduation_feed SET told_at = now() WHERE chain = $1 AND token = $2', [coin.chain, coin.token]);
   }
+  // Raised, but nothing queued for a channel that wants it (the queue failed after the alert was saved).
+  const { rows: unsent } = await db.query(
+    `SELECT m.id FROM monitor_alerts m
+     WHERE m.kind = $1 AND m.created_at > now() - make_interval(mins => $2)
+       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = m.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
+                     AND c.min_severity IN ('medium', 'low', 'info'))
+       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = m.id)
+     ORDER BY m.id LIMIT 200`, [AGENT, FRESH_MINUTES]);
+  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('new graduations: alerts couldn\'t be queued', { error: err.message }));
   return raised;
 }
 
@@ -157,7 +185,7 @@ async function tick() {
   if (!rows.length) return { accounts: 0 }; // nobody to tell: nothing read or checked
   const notRead = await collect();
   const checked = await runChecks();
-  const alerts = await tell(rows.map(r => r.id));
+  const alerts = await tell();
   return { accounts: rows.length, checked, alerts, ...(notRead.length ? { not_read: notRead } : {}) };
 }
 

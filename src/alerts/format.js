@@ -52,6 +52,8 @@ function message(alert) {
     ...reasons(alert),
   ];
   const agent = AGENT_LINKS[alert.kind];
+  // A second action the alert offers (New Graduations' buy) goes in the text: a channel's message has one button.
+  for (const l of (alert.detail?.links || []).slice(1)) lines.push(`${l.label}: ${env.publicUrl}${l.path}`);
   if (agent) {
     return {
       subject: (plain ? `RektBull: ${alert.title}` : `RektBull ${alert.severity === 'info' || alert.severity === 'low' ? '' : `${SEVERITY[alert.severity]} `}alert: ${alert.title}`).slice(0, 150),
@@ -82,4 +84,15 @@ function emailHtml(m, unsubscribeUrl) {
     + `<a href="${escapeHtml(unsubscribeUrl)}" style="color:#5d6673">Stop these emails</a>.</p></div>`;
 }
 
-module.exports = { message, emailHtml, escapeHtml, reviewUrl };
+/**
+ * What an agent's alert offers in the inbox, [{ label, path }]: the alert's own links if it has them, else its agent's
+ * action. Null for the risk monitor's own alerts (the inbox offers their approval cleanup).
+ */
+function links(alert) {
+  if (Array.isArray(alert.detail?.links) && alert.detail.links.length) return alert.detail.links.filter(l => typeof l.path === 'string' && l.path.startsWith('/'));
+  const agent = AGENT_LINKS[alert.kind];
+  if (!agent) return null;
+  return [{ label: typeof agent.action === 'function' ? agent.action(alert) : agent.action, path: agent.path(alert) }];
+}
+
+module.exports = { message, emailHtml, escapeHtml, reviewUrl, links };
