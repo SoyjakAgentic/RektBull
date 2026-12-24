@@ -40,7 +40,7 @@ launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], sou
     await page.waitForFunction(() => document.getElementById('eb-buy')?.value !== '');
     // BNB Chain: WBNB, the worst case in dollars, four.meme's control.
     assert.equal(await page.inputValue('#eb-buy'), String(15 / 600));
-    assert.match(await page.textContent('#eb-worst'), /0\.25 WBNB \(about \$150\) in all/);
+    assert.match(await page.textContent('#eb-worst'), /0\.25 WBNB \(about \$150\) in all.* a buy\. Trading is risky: only use money you can afford to lose\.$/);
     assert.match(await page.textContent('#eb-pads'), /four\.meme controls how it can be transferred/);
     assert.match(await page.textContent('#eb-buy-label, label:has(#eb-buy)'), /Each buy \(WBNB\)/);
     assert.match(await page.textContent('#eb-recent'), /Bought at graduation/);
