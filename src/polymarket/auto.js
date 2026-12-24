@@ -157,8 +157,17 @@ function outcomeOf(o) {
  */
 async function reconcile() {
   // A copy left 'sending' (the service stopped mid-send) holds its sale's shares until it's known: one never signed was
-  // never sent; one signed may have been, and is read back like any other.
-  await db.query(`UPDATE polymarket_copy_orders SET status = 'failed', error = 'Never sent: RektBull stopped before sending it.' WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
+  // never sent; one signed may have been, and is read back like any other. A sale never signed is left due for a try
+  // again (copy.retrySales, which tries it only while the trader's sale is recent), its stopped try retired (a new
+  // attempt), as the copy pass's own recovery does: this sweep runs first, so it mustn't end one that can still be sold
+  // (#228 review). A buy never signed isn't tried again.
+  await db.query(
+    `UPDATE polymarket_copy_orders SET status = 'failed', attempt = gen_random_uuid(),
+       retry_at = CASE WHEN side = 'SELL' AND signed_at IS NULL THEN now() END,
+       error = CASE WHEN side = 'SELL' AND signed_at IS NULL
+         THEN 'The trader sold, but RektBull stopped before selling it: nothing was sold yet. RektBull tries again while the trader''s sale is recent; sell it on this page if you want out now.'
+         ELSE 'Never sent: RektBull stopped before sending it.' END
+     WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
   await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 minutes', error = 'RektBull stopped while sending it: it may have filled. RektBull is checking.' WHERE status = 'sending' AND order_hash IS NOT NULL AND created_at < now() - interval '10 minutes'`);
   for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
     // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
