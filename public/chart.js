@@ -161,7 +161,7 @@
       if (!quiet || shownFor !== key) say('Reading its price history…');
       try {
         const out = await opts.api('GET', path(market, size));
-        if (mine !== seq) return; // a newer read (another market or size) has started
+        if (mine !== seq || key !== selected()) return; // a newer read has started, or the selection has moved on
         meta = out;
         src.textContent = `Source: ${out.source}${out.as_of ? `, read ${new Date(out.as_of).toLocaleTimeString()}` : ''}.${opts.live ? ' Between reads, the last candle follows the price this page shows.' : ''}`;
         if (out.not_checked || out.candles.length < 2) {
@@ -174,7 +174,7 @@
         say(out.stale ? `These are the last candles read: ${out.stale_why}.` : '');
         tick();
       } catch (err) {
-        if (mine !== seq) return;
+        if (mine !== seq || key !== selected()) return;
         if (shownFor !== key) clear(); // a failed read for a new selection leaves no old chart behind it
         say(err.message, 'bad');
       }

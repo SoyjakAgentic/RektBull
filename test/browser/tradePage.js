@@ -191,10 +191,22 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     // nothing of it behind (the same address there is another token).
     const tokenPageSvc = require('../../src/services/tokenPage');
     const realCandles = tokenPageSvc.candles;
-    tokenPageSvc.candles = async input => { if (input.chain === 'ethereum') throw new Error('stand-in outage'); return realCandles(input); };
-    await page.selectOption('#chain', 'ethereum');
+    // First a read for Arbitrum that answers (no chart, with a note) only after the network has changed again, before
+    // the next read starts: its note and source never show under Ethereum.
+    let arbStarted; const arbRead = new Promise(r => { arbStarted = r; });
+    tokenPageSvc.candles = async input => {
+      if (input.chain === 'ethereum') throw new Error('stand-in outage');
+      if (input.chain === 'arbitrum') { arbStarted(); await new Promise(r => setTimeout(r, 150)); return { ...input, candles: [], not_checked: 'stand-in Arbitrum note', source: 'stand-in Arbitrum source' }; }
+      return realCandles(input);
+    };
+    await page.selectOption('#chain', 'arbitrum');
     assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'BNB Chain\'s candles are gone at once');
     assert.equal(await page.textContent('#t-chart .source'), '', 'and their source');
+    await arbRead;
+    await page.selectOption('#chain', 'ethereum');
+    await page.waitForTimeout(300); // Arbitrum's answer arrives (at about 150 ms), before Ethereum's read starts (400 ms)
+    assert.doesNotMatch(await page.textContent('#t-chart .msg'), /Arbitrum/, 'no note from the last network');
+    assert.equal(await page.textContent('#t-chart .source'), '', 'no source from the last network');
     await page.locator('#t-chart h3', { hasText: 'Its price on Ethereum' }).waitFor();
     await page.locator('#t-chart .msg.bad').waitFor();
     assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'a failed read shows no other network\'s chart');
