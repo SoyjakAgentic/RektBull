@@ -16,7 +16,9 @@ if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const AH = '0x0000000000001ff3684f28c67538d4d072c22734';
 const TOKEN = '0x' + '7a'.repeat(20);
 
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABLED: 'true', SWAP_FEE_WALLET_EVM: '0x' + 'fe'.repeat(20), ZEROEX_API_KEY: 'test', SESSION_KEY_ADDRESS: '0x' + '5e'.repeat(20) });
+// One visitor here does in a minute what a person does in an afternoon (each network switch re-checks the trade and reads
+// its chart): the API's per-visitor limit is raised to match, as for the predictions page's script.
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMIT_PER_MINUTE: '600', TRADING_ENABLED: 'true', SWAP_FEE_WALLET_EVM: '0x' + 'fe'.repeat(20), ZEROEX_API_KEY: 'test', SESSION_KEY_ADDRESS: '0x' + '5e'.repeat(20) });
 
 (async () => {
   const db = require('../../src/config/db');
