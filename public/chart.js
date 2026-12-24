@@ -112,6 +112,9 @@
     const path = opts.path || ((market, s) => `/v1/charts/${opts.venue}/candles?market=${encodeURIComponent(market)}&size=${s}`);
     let size = sizes.some(([s]) => s === localStorage.getItem(SIZE_KEY)) ? localStorage.getItem(SIZE_KEY) : '1h';
     let rows = []; let meta = null; let shownFor = null; let seq = 0; let timer = null;
+    // What's selected, as one key: the market and the size, and whatever else opts.key() adds (the Trade desk's network:
+    // the same address on two networks is two tokens). A chart is only ever shown under the key it was read for.
+    const selected = () => `${opts.key ? opts.key() : opts.market()}:${size}`;
     const title = node('h3', {});
     const buttons = sizes.map(([s, label]) => node('button', { type: 'button', 'data-size': s, 'aria-pressed': String(s === size), onclick: () => {
       size = s; localStorage.setItem(SIZE_KEY, s);
@@ -129,10 +132,15 @@
     const volume = v => (v === null || v === undefined ? '' : (meta?.volume || opts.volume) === 'usd' ? ` · $${Math.round(v).toLocaleString('en-US')} traded`
       : (meta?.volume || opts.volume) === 'base' ? ` · ${Number(v).toLocaleString('en-US', { maximumSignificantDigits: 5 })} traded` : '');
 
+    /** Takes the candles, their axis and source off the page (and out of memory), so nothing read for another selection stays. */
+    function clear() {
+      rows = []; shownFor = null; plot.replaceChildren(); from.textContent = ''; to.textContent = ''; range.textContent = ''; src.textContent = '';
+    }
     function redraw() {
       const market = opts.market();
       title.textContent = opts.title ? opts.title() : market ? `${market} price` : 'Price';
-      if (!rows.length || shownFor !== `${market}:${size}`) return;
+      if (shownFor !== null && shownFor !== selected()) { clear(); say(''); } // the selection changed: its candles aren't these
+      if (!rows.length) return;
       draw(plot, rows, {
         when, label: `${market}'s price`, lines: opts.lines ? opts.lines(rows[rows.length - 1][4]) : [],
         tip: ([t, o, h, l, c, v]) => `${when(t)} · open ${plainPrice(o)} · high ${plainPrice(h)} · low ${plainPrice(l)} · close ${plainPrice(c)}${volume(v)}`,
@@ -143,31 +151,38 @@
     }
     async function load({ quiet = false } = {}) {
       const market = opts.market();
+      const key = selected();
       const mine = ++seq;
+      if (shownFor !== key) clear(); // another selection's candles never wait beside this one
       if (!market) {
-        rows = []; shownFor = null; plot.replaceChildren(); from.textContent = ''; to.textContent = ''; range.textContent = ''; src.textContent = '';
+        clear();
         return say(opts.empty ? opts.empty() : 'Pick a market to see its chart.');
       }
-      if (!quiet || shownFor !== `${market}:${size}`) say('Reading its price history…');
+      if (!quiet || shownFor !== key) say('Reading its price history…');
       try {
         const out = await opts.api('GET', path(market, size));
         if (mine !== seq) return; // a newer read (another market or size) has started
         meta = out;
         src.textContent = `Source: ${out.source}${out.as_of ? `, read ${new Date(out.as_of).toLocaleTimeString()}` : ''}.${opts.live ? ' Between reads, the last candle follows the price this page shows.' : ''}`;
         if (out.not_checked || out.candles.length < 2) {
-          rows = []; shownFor = null; plot.replaceChildren(); from.textContent = ''; to.textContent = ''; range.textContent = '';
+          const source = src.textContent;
+          clear(); src.textContent = source;
           return say(out.not_checked ? `No chart: ${out.not_checked}` : 'Not enough trading yet to draw a chart.');
         }
         rows = out.candles.map(r => r.slice());
-        shownFor = `${market}:${size}`;
+        shownFor = key;
         say(out.stale ? `These are the last candles read: ${out.stale_why}.` : '');
         tick();
-      } catch (err) { if (mine === seq) say(err.message, 'bad'); }
+      } catch (err) {
+        if (mine !== seq) return;
+        if (shownFor !== key) clear(); // a failed read for a new selection leaves no old chart behind it
+        say(err.message, 'bad');
+      }
     }
     /** Moves the last candle to the page's latest price, or starts the next one once its time has come. */
     function tick() {
       const p = opts.live ? Number(opts.live()) : NaN;
-      if (rows.length && Number.isFinite(p) && p > 0 && shownFor === `${opts.market()}:${size}`) {
+      if (rows.length && Number.isFinite(p) && p > 0 && shownFor === selected()) {
         const sec = SECONDS[size];
         const now = Math.floor(Date.now() / 1000);
         let lastRow = rows[rows.length - 1];
