@@ -17,7 +17,7 @@ const POOL = '0x' + 'cd'.repeat(20);
 const CREATOR = '0x' + 'c0'.repeat(20);
 const MINT = 'So1anaMintAbCdEfGhJkLmNpQrStUvWxYz123456789';
 const SOLPOOL = 'PooLAbCdEfGhJkLmNpQrStUvWxYz123456789abcdef';
-const WALLET = 'WaLLetAbCdEfGhJkLmNpQrStUvWxYz123456789abcd';
+const WALLET = 'DE5ce6CFBcaqGnRwmSNs8NCzCRBgCmuBNU6hKwgpkfnG'; // a real key: wallets are told from program addresses by the curve
 
 require('../../src/providers/dexscreener').market = async chain => (chain === 'solana' ? {
   source: 'DexScreener', pairs: 1, price_usd: 0.0021, change_24h_pct: 12, liquidity_usd_total: 50000, volume_24h_usd: 9000, market_cap_usd: 2100000,
@@ -29,10 +29,11 @@ require('../../src/providers/dexscreener').market = async chain => (chain === 's
   links: [{ label: 'Website', url: 'https://test.example/' }, { label: 'Claim', url: 'https://claim-test.example/airdrop' }],
 });
 require('../../src/providers/rpc').solanaRpc = async (method, params) => {
-  if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '600' }, { address: 'acct2', amount: '100' }] };
+  if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '600' }, { address: 'acct2', amount: '100' }, { address: 'acct3', amount: '25' }] };
   if (method === 'getTokenSupply') return { value: { amount: '1000', decimals: 6 } };
-  if (method === 'getMultipleAccounts' && params[0][0] === 'acct1') return { value: [{ data: { parsed: { info: { owner: SOLPOOL } } } }, { data: { parsed: { info: { owner: WALLET } } } }] };
-  if (method === 'getMultipleAccounts') return { value: [{ owner: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA' }, { owner: '11111111111111111111111111111111' }] };
+  // acct3's owner can't be read: shown as unknown, its share given beside the wallets'.
+  if (method === 'getMultipleAccounts' && params[0][0] === 'acct1') return { value: [{ data: { parsed: { info: { owner: SOLPOOL } } } }, { data: { parsed: { info: { owner: WALLET } } } }, null] };
+  if (method === 'getMultipleAccounts') return { value: params[0].map(a => (a === WALLET ? { owner: '11111111111111111111111111111111' } : null)) };
   throw new Error(`unexpected ${method}`);
 };
 require('../../src/services/discover').goplusReport = async () => ({
@@ -134,9 +135,9 @@ gt.trades = async () => [
     assert.equal(await page.getAttribute('a[href^="https://solscan.io/token/"]', 'href'), `https://solscan.io/token/${MINT}`);
     await page.locator('#tp-trades tbody tr').first().waitFor();
     assert.equal(await page.getAttribute('#tp-trades tbody tr:first-child a', 'href'), 'https://solscan.io/tx/0x' + '1'.repeat(64));
-    assert.deepEqual(await page.$$eval('#tp-holders tbody tr', r => r.map(x => x.children[1].textContent)), ['Its main pool', 'A wallet']);
+    assert.deepEqual(await page.$$eval('#tp-holders tbody tr', r => r.map(x => x.children[1].textContent.split(' · ')[0])), ['Its main pool', 'A wallet', 'Unknown']);
     assert.equal(await page.getAttribute('#tp-holders tbody tr:first-child a', 'href'), `https://solscan.io/account/${SOLPOOL}`);
-    assert.match(await page.textContent('#tp-holders-sum'), /The wallets among its 10 largest holders .* hold 10%/);
+    assert.match(await page.textContent('#tp-holders-sum'), /The wallets among its 10 largest holders .* hold 10%\. Another 2\.5% is in accounts whose owner couldn't be read/);
     assert.match(await page.textContent('#tp-holders-src'), /Solana RPC/);
     assert.match(await page.textContent('#tp-creator'), /The creator: not checked \(not read for Solana tokens yet/);
     assert.equal(new URL(await page.getAttribute('#tp-buys a', 'href'), url).searchParams.get('token'), MINT, 'the buy keeps the mint as given');
