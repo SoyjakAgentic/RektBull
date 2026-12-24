@@ -376,6 +376,43 @@ at graduation" on a coin, which switches it on. Once on, it covers both kinds of
   - eight busy pump.fun curves read in one call (0% to 70.2% sold), four coins on PumpSwap as graduated, and USDC
     as not a curve coin.
 
+## New Graduations: built (Trade desk, stage 3)
+
+An alert when any coin graduates from Virtuals' (Base), four.meme's (BNB Chain) or pump.fun's (Solana) bonding curve
+and passes RektBull's checks, for anyone who switched it on: unlike Graduation Watch, it isn't about coins the user
+holds or lists. A free agent (`/agents/new-graduations`, `src/services/newGraduations.js`, the worker job
+`new_graduations`), off until the user switches it on: one tap on "Tell me about new graduations" above the Live card's
+"Just graduated" column, or on its card on `/agents` (owner's choice, 24 December 2026).
+
+- **Where graduations come from:** the Live card's own feed (`liveLaunches.live`): Virtuals' and four.meme's
+  graduation events, and pump.fun's stream on Solana, every 30 seconds. Nothing is read or checked while no account
+  has it on. A Virtuals graduation replaces the curve's token with a new one: that's the coin checked and told. Without
+  pump.fun's stream, Solana isn't read (the fallback feed's PumpSwap pool times aren't proof of when a coin graduated).
+- **Only fresh ones:** a coin seen more than 30 minutes after it graduated isn't stored, checked or told.
+- **The checks,** each once per coin, in `graduation_feed` (migration 107; public facts, deleted 30 days after the
+  coin was seen):
+  - RektBull's token check (`dueDiligence.quickCheck`): every part of it ran, and no critical or high risk;
+  - Launch Safety's bundle check (`launchSafety.check`, whatever the coin's age): no bundle, possible bundle, or early
+    buyers linked to the deployer (a medium finding fails it too, though the Trade desk would allow it), and every part
+    of it read (a buyer's funding or the deployer it couldn't read fails the coin, and so does a funding read that
+    failed further back on the way to the deployer: Launch Safety reports it as a part not checked);
+  - on Solana, the mint (Solana RPC): no mint or freeze authority left.
+  The first that found something, or couldn't run in full, is kept as the reason, and the coin isn't told: nothing is
+  told on a guess.
+  At most 60 coins are checked an hour (the checks use free data plans), counting checks started, so one cut off
+  halfway still counts; over it, a coin waits while it's fresh. One pass runs at a time (a Postgres advisory lock): a
+  second worker, such as a deployment's old revision, skips its pass rather than check the same coins again.
+- **The alerts:** each passing coin once per account, with each check and its source, the coin's page (for Solana
+  coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign (both in the inbox; the
+  buy as a line in Telegram and email messages, and a button of its own on a browser notification, where the browser
+  shows them); at most 10 to an account in any 24 hours. Each alert is saved only while the account has it on and
+  RektBull hasn't paused it in the admin panel, both checked as it's saved and held until it is (a switch-off or a
+  pause either comes first or waits), and saved with its sending queued in one transaction, so an alert is never saved
+  unsent, and none is saved after a pause, even by a pass that started before it. While a coin is fresh, every pass tells the accounts not
+  told yet. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
+  financial advice. It never trades; to buy at graduation automatically, within a budget the wallet signs, there's
+  the graduation sniper ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).
+
 ## AI picks: built (meme coin proposals)
 
 Coins RektBull's rules pick from the busiest pools on Base, BNB Chain and

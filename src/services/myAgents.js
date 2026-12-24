@@ -106,6 +106,12 @@ const AGENTS = [
     plan: 'free', every: [], default_every: 1 / 240, default_on: false, runs_here: false, wallets: 'signed_in',
   },
   {
+    id: 'new_graduations', name: 'New Graduations', was: 'Graduated coins worth a look', desk: { name: 'Launches', href: '/launches#live-card' },
+    does: 'Tells you when a coin graduates from Virtuals\' (Base), four.meme\'s (BNB Chain) or pump.fun\'s (Solana) bonding curve and passes RektBull\'s checks: the token check, the launch-bundle check and, on Solana, no mint or freeze authority. A coin whose check couldn\'t run isn\'t told. At most 10 alerts a day. It never trades for you.',
+    alerts: 'Within a minute or so of a graduation, with each check and its source, the coin\'s page and a buy ready to review.',
+    plan: 'free', every: [], default_every: 1 / 120, default_on: false, runs_here: false, wallets: 'none',
+  },
+  {
     id: 'wallet_tracker', name: 'Wallet Tracker', was: 'Copy-trading signals', desk: { name: 'Launches', href: '/launches#follow-card' },
     does: 'Follows up to 5 wallets you choose (25 with Safety Pro) on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, and on Solana. When one buys or sells a token, you get an alert within seconds, with RektBull\'s token check (and, for a token under a week old, the bundle check) already run, and the buy ready on the Trade desk for your wallet to sign. It never buys for you.',
     alerts: 'Each buy and sell, as it happens, with what was paid and the checks\' results.',
@@ -296,12 +302,42 @@ async function update(accountId, agentId, body = {}) {
 
 /* ── raising alerts ── */
 
-async function raise(accountId, alerts) {
+/**
+ * Saves alerts and queues their sending. With whileOn (an agent's id), each alert is saved only while the account has
+ * that agent on and RektBull hasn't paused it (the admin panel), both held until the alert is saved and queued in the
+ * same transaction: the account's setting FOR SHARE, the pause by the setting's own lock (admin/settings.js set() takes
+ * it to save one), so a switch-off or a pause either comes first, and nothing is saved, or waits for it (#236 review);
+ * and an alert whose queueing fails isn't saved at all.
+ */
+async function raise(accountId, alerts, { whileOn } = {}) {
+  if (whileOn) {
+    let n = 0;
+    for (const a of alerts) {
+      n += await db.tx(async client => {
+        const { rows: [on] } = await client.query('SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = $2 FOR SHARE', [accountId, whileOn]);
+        if (!on?.enabled) return 0;
+        const key = `agent:${whileOn}`;
+        await client.query('SELECT pg_advisory_xact_lock_shared(727050, hashtext($1))', [key]);
+        const { rows: [paused] } = await client.query('SELECT value FROM admin_settings WHERE key = $1', [key]);
+        if (paused?.value?.state === 'off') return 0;
+        const ids = await insertAlerts(client, accountId, [a]);
+        if (ids.length) await require('../alerts/dispatch').enqueue(ids, { client });
+        return ids.length;
+      });
+    }
+    return n;
+  }
+  const ids = await insertAlerts(db, accountId, alerts);
+  if (ids.length) await require('../alerts/dispatch').enqueue(ids);
+  return ids.length;
+}
+
+async function insertAlerts(q, accountId, alerts) {
   const ids = [];
   for (const a of alerts) {
     // A coin's graduation is one alert, whichever agent saw it first (Meme Watch's key). If Graduation Watch told it for
     // a listed coin the account has bought since, Meme Watch's sale is added to it (it isn't sent again).
-    const { rows } = await db.query(
+    const { rows } = await q.query(
       `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (account_id, dedupe_key) DO UPDATE SET detail = monitor_alerts.detail || jsonb_build_object('sell', EXCLUDED.detail->'sell')
@@ -311,8 +347,7 @@ async function raise(accountId, alerts) {
     );
     if (rows[0]?.inserted) ids.push(rows[0].id);
   }
-  if (ids.length) await require('../alerts/dispatch').enqueue(ids);
-  return ids.length;
+  return ids;
 }
 
 /* ── the agents that run here ── */
