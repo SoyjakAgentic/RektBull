@@ -343,7 +343,9 @@ provider; switching is two settings.
 An alert when a coin on a bonding curve is close to graduating, and when it
 graduates: on Virtuals (Base), four.meme (BNB Chain) and pump.fun (Solana).
 It's a free agent (`/agents/graduation-watch`, `src/services/graduationWatch.js`,
-the worker job `graduation_watch`), on unless switched off.
+the worker job `graduation_watch`), off until the user switches it on (owner's choice, 24 December 2026:
+its alerts are about the user's own coins, so it's opt-in, like Meme Watch): on the agent's card, or with "Alert me
+at graduation" on a coin, which switches it on. Once on, it covers both kinds of coin below.
 
 - **Which coins:**
   - the ones the user holds through RektBull's Trade or Launches desk on those three chains;
@@ -353,8 +355,9 @@ the worker job `graduation_watch`), on unless switched off.
   graduated, or isn't on one of the three curves, is refused, saying why.
 - **How often:** every 15 seconds, each watched coin is read from the launchpad itself, once for everyone:
   - pump.fun: its bonding-curve account on Solana (100 to a call), against pump.fun's Global account;
-  - Virtuals and four.meme: `launchpads.identify()`, which keeps a curve's state two minutes, so an alert on Base or
-    BNB Chain can be up to about two minutes behind.
+  - Virtuals and four.meme: their own curve contracts (BondingV5, then the old Bonding, on Base; four.meme's helper on
+    BNB Chain), read directly, not through `launchpads.identify()` (which turns a failed call into "no launchpad"), each
+    read kept at most 30 seconds.
 - **What's kept:** each coin's last read is in `graduation_coins` (migration 106; public facts, deleted 30 days
   after the last read). A coin that isn't on a curve, or has graduated or closed, isn't read again.
 - **The alerts**, each once per account:

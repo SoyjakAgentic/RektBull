@@ -90,7 +90,8 @@ const PAGES = {
       ['Which coins: the ones you hold through RektBull, and up to 10 you add', 'Your positions on the Trade and Launches desks, and your list'],
     ],
     faq: [
-      ['How quickly does an alert come?', 'pump.fun curves are read every 15 seconds. Virtuals\' and four.meme\'s are read from their contracts and kept for two minutes, so an alert there can be up to about two minutes behind.'],
+      ['Is it on already?', 'No: it\'s off until you switch it on, here or with “Alert me at graduation” on a coin. Once on, it also covers the coins you hold through RektBull.'],
+      ['How quickly does an alert come?', 'Each curve is read every 15 seconds: pump.fun\'s account on Solana, and Virtuals\' and four.meme\'s contracts, each read kept at most 30 seconds.'],
       ['Does it buy or sell for me?', 'No. An alert links the coin, or, for a coin you hold, a sale of all of it on the Trade desk for your wallet to review and sign.'],
       ['What does it cost?', 'Nothing: it\'s free for any signed-in wallet. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
     ],
