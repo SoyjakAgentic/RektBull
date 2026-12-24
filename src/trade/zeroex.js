@@ -26,16 +26,38 @@ let transport = async (path, params) => {
 };
 const setTransport = fn => { const was = transport; transport = fn; return was; };
 
+// 0x's plan allows about 5 requests a second, counted in one-second windows (docs.0x.org, "Rate Limits"): a "too many
+// requests" answer is asked again, at most RETRIES times, after the wait 0x names (at most 2 seconds) or a second, so a
+// moment's burst doesn't hold up a sale's price check for the minute until its next attempt (#238). Any other error,
+// and RektBull's own daily allowance (ProviderLimitError), isn't asked again.
+const RETRIES = 2;
+let sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const setSleep = fn => { const was = sleep; sleep = fn; return was; };
+const waitMs = err => {
+  const s = Number(err.response?.headers?.['retry-after']);
+  return Number.isFinite(s) && s > 0 ? Math.min(2000, s * 1000) : 1000;
+};
+async function send(path, params) {
+  for (let i = 0; ; i++) {
+    try {
+      return await transport(path, params);
+    } catch (err) {
+      if (err.response?.status !== 429 || i >= RETRIES) throw err;
+      await sleep(waitMs(err));
+    }
+  }
+}
+
 const feeParams = fee => (fee ? { swapFeeBps: fee.bps, swapFeeRecipient: fee.recipient, swapFeeToken: fee.token } : {});
 
 async function withFee(path, params, fee) {
-  if (!fee) return { data: await transport(path, params), fee: null };
+  if (!fee) return { data: await send(path, params), fee: null };
   try {
-    return { data: await transport(path, { ...params, ...feeParams(fee) }), fee };
+    return { data: await send(path, { ...params, ...feeParams(fee) }), fee };
   } catch (err) {
     if (err.response?.status !== 400) throw err;
     logger.warn('0x refused the swap fee; quoting without it', { detail: JSON.stringify(err.response.data || {}).slice(0, 300) });
-    return { data: await transport(path, params), fee: null };
+    return { data: await send(path, params), fee: null };
   }
 }
 
@@ -81,4 +103,4 @@ function feeAmount(fee, { sellToken, sellAmount, buyAmount, reported }) {
     : buyAmount * bps / (10000n - bps);
 }
 
-module.exports = { quote, feeAmount, setTransport, TradeBlocked };
+module.exports = { quote, feeAmount, setTransport, setSleep, TradeBlocked, RETRIES };

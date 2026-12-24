@@ -204,7 +204,10 @@ asset.
 **Exits.** The same rules as the other budgets (the wallet selling, take-profit, a stop-loss above the floor, a time
 limit). A position is valued from DexScreener's price (kept a minute) and sold only when an exit is due. At that point
 the checks service signs that sale, the contract simulates it with an impossible minimum to say what it would bring,
-and it's sent with that less the slippage, never below the floor.
+and it's sent with that less the slippage, never below the floor. The checks service holds a sale in a pool to 3% of
+its own 0x price for it; 0x saying "too many requests" is asked again twice, a second apart, and if 0x still can't price
+the sale, it's held to 3% of the best the same sale brings in the coin's own pools on the contract's venues, each one
+simulated by the contract (#238). An exit doesn't wait on 0x alone; a buy does (missing a copy costs the user nothing).
 
 The executor is the meme budgets' key. Both services send under the same lock and count each other's nonces. It needs
 a little ETH on Ethereum, Arbitrum and Base, and BNB on BNB Chain.

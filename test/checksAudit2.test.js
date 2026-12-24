@@ -82,12 +82,13 @@ function evmWorld(t) {
       const to = String(c.to).toLowerCase();
       s.calls.push(to);
       if (to === contract) {
-        const p = iface.parseTransaction({ data: c.data });
+        // Only the reads the ABI names; anything else (a sale simulated, #238) goes to s.extra.
+        const p = iface.parseTransaction({ data: c.data }) || { name: null };
         if (p.name === 'budgets') {
           return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, s.budget.maxImpactBps, 5, ethers.ZeroAddress, 86400, checker.address, WETH,
             s.budget.perTradeMax, s.budget.perTradeMax, s.budget.perTradeMax * 10n, s.budget.totalUsed, s.budget.minLiquidity, 10n ** 40n]);
         }
-        if (p.name === 'positions') return iface.encodeFunctionResult('positions', [s.position.budgetId, ethers.ZeroAddress, checker.address, s.position.openedAt, 5000, WETH, 2_000_000_000, E18 / 10n, s.position.amount]);
+        if (p.name === 'positions') return iface.encodeFunctionResult('positions', [s.position.budgetId, s.position.executor || ethers.ZeroAddress, checker.address, s.position.openedAt, 5000, WETH, 2_000_000_000, E18 / 10n, s.position.amount]);
         if (p.name === 'holdOf') return iface.encodeFunctionResult('holdOf', [hold]);
         if (p.name === 'poolOf') return iface.encodeFunctionResult('poolOf', [s.pools[rkey(p.args[2])] || ethers.ZeroAddress]);
       }
@@ -182,10 +183,12 @@ test('CK2-1: a pool trade\'s least out must be within 3% of the checks service\'
   const buy = await service.checkEvm({ ...BUY, minOut: String(buyOut) }, deps);
   assert.equal(w.signer(buy, { sell: false, route: route300, amount: E18, minOut: buyOut, seq: 0n }), w.checker.address.toLowerCase(), 'signed at the market\'s price');
 
-  // 0x can't price it: refused, never signed on DexScreener's 20% alone.
+  // 0x can't price it: refused, never signed on DexScreener's 20% alone. A sale then looks at the coin's pools on the
+  // contract's venues (#238; the next test), and with none to simulate it is refused too.
   zeroExPrices(t, () => null);
   await assert.rejects(service.checkEvm({ ...BUY, minOut: String(buyOut) }, deps), /The price couldn't be checked against 0x: 0x found no liquidity for this trade\./);
-  await assert.rejects(service.checkEvm({ ...SELL, minOut: String(saleOut) }, deps), /The price couldn't be checked against 0x/);
+  await assert.rejects(service.checkEvm({ ...SELL, minOut: String(saleOut) }, { ...deps, poolsOf: async () => ({ pools: [], unread: [] }) }),
+    /The price couldn't be checked against 0x \(0x found no liquidity for this trade\) or in the coin's pools on the contract's venues \(it has no pool on the contract's venues\)\./);
 
   // Through 0x, as before: the gap there is the budget's impact (5%) against DexScreener and 1.5% against its own quote.
   const zxDeps = {
@@ -196,6 +199,131 @@ test('CK2-1: a pool trade\'s least out must be within 3% of the checks service\'
     /more than 5% under DexScreener's price for the same trade .*over the budget's price impact through 0x/);
   await assert.rejects(service.checkEvm({ ...SELL, minOut: String(fairSale * 8005n / 10_000n), route: zx.ROUTE }, { ...zxDeps, quoteZeroEx: zeroExQuote(4n * 10n ** 17n) }),
     /more than 1.5% under 0x's quote for the same trade/);
+});
+
+test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, down, or no route), the sale is held to 3% of the best the same sale brings in the coin\'s own pools on the contract\'s venues, each simulated by the contract with a signature that can never fill; a buy still waits for 0x', async t => {
+  const w = evmWorld(t);
+  marketPrices(t); // the coin at $1, WETH at $2,500
+  const zeroex = require('../src/trade/zeroex');
+  const slept = [];
+  const wasSleep = zeroex.setSleep(async ms => { slept.push(ms); });
+  t.after(() => zeroex.setSleep(wasSleep));
+  // 0x rate-limits every request: asked again twice (its plan counts in one-second windows), then given up.
+  let asked0x = 0;
+  const wasTransport = zeroex.setTransport(async () => { asked0x++; throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429, headers: {} } }); });
+  t.after(() => zeroex.setTransport(wasTransport));
+
+  const deepPool = '0x' + 'de'.repeat(20); // the coin's real market: Aerodrome's classic pool
+  const attackerPool = '0x' + 'ad'.repeat(20); // a Uniswap v3 pool the attacker opened at an unused fee tier
+  const routeAero = { venue: AERO, fee: 0, tickSpacing: 0, native: false };
+  const route300 = { venue: UNI3, fee: 300, tickSpacing: 0, native: false };
+  w.s.pools[rkey(routeAero)] = deepPool;
+  w.s.pools[rkey(route300)] = attackerPool;
+  const executor = addr();
+  w.s.position.executor = executor;
+  // The pools the finder reports (the checks service's own reads), deepest first: the real market and the attacker's.
+  const listed = { pools: [{ ...routeAero, name: 'Aerodrome', pool: deepPool, depth: String(200n * E18) }, { ...route300, name: 'Uniswap v3', pool: attackerPool, depth: String(E18) }], unread: [] };
+  const poolsAsked = [];
+  // The contract's sale, simulated: 0.396 WETH to the owner in the deep pool (after RektBull's 1%), 80% of it in the
+  // attacker's; an impossible minimum, so BelowMinimum names what it would deliver.
+  const BUD = new ethers.Interface(['function sell(address owner, address token, (uint8 venue, uint24 fee, int24 tickSpacing, bool native) r, uint256 amount, uint256 minOut, uint64 deadline, bytes checkerSig, bytes swapData)',
+    'error BelowMinimum(uint256 delivered, uint256 minimum)', 'error NotChecked()']);
+  const fairSale = 396n * 10n ** 15n;
+  const brings = { [rkey(routeAero)]: fairSale, [rkey(route300)]: fairSale * 80n / 100n };
+  const sims = [];
+  w.s.extra = async (c, to) => {
+    if (to !== w.contract) return undefined;
+    const call = BUD.parseTransaction({ data: c.data });
+    assert.equal(call.name, 'sell');
+    sims.push({ from: c.from, call });
+    const got = brings[rkey(call.args[2])];
+    throw Object.assign(new Error('execution reverted'), { data: got === undefined ? BUD.encodeErrorResult('NotChecked', []) : BUD.encodeErrorResult('BelowMinimum', [got, call.args[4]]) });
+  };
+  const deps = {
+    provider: w.provider, now: () => NOW, coinCheck: async () => ({ passed: true, checks: [] }),
+    boughtViaZeroEx: async () => { throw new Error('a pool sale asked the record'); },
+    poolsOf: async q => { poolsAsked.push(q); return listed; },
+  };
+  const SELL = { chain: 'base', budgetId: '7', token: w.coin, route: route300, side: 'sell', owner: w.owner, amount: String(1000n * E18) };
+
+  // The attacker's pool at 80% of the market: refused, against the deep pool's own price for the same sale.
+  await assert.rejects(service.checkEvm({ ...SELL, minOut: String(fairSale * 8005n / 10_000n) }, deps),
+    /more than 3% under the best the same sale brings in the coin's pools on the contract's venues \(Aerodrome\)/);
+  assert.equal(asked0x, 3, '0x asked once and again twice');
+  assert.deepEqual(slept, [1000, 1000], 'a second apart, 0x counting requests in one-second windows');
+  assert.equal(poolsAsked[0].provider, w.provider, 'the pools read on the checks service\'s own connection');
+  assert.equal(poolsAsked[0].quote, WETH);
+  // Each simulation: from the position's executor, the contract's sale of exactly these coins, with a least out no
+  // trade can meet, signed by the checker for that route alone.
+  assert.equal(sims.length, 2);
+  for (const { from, call } of sims) {
+    assert.equal(String(from).toLowerCase(), executor, 'from the position\'s executor');
+    assert.deepEqual([call.args[0], call.args[1].toLowerCase(), call.args[3], call.args[4], call.args[7]], [w.owner, w.coin, 1000n * E18, ethers.MaxUint256, '0x']);
+    const route = { venue: Number(call.args[2].venue), fee: Number(call.args[2].fee), tickSpacing: Number(call.args[2].tickSpacing), native: call.args[2].native };
+    assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: w.contract, budgetId: 7n, token: w.coin, route, sell: true, amount: 1000n * E18, minOut: ethers.MaxUint256, seq: 1000n * E18, deadline: Number(call.args[5]), swapData: '0x' }), call.args[6]).toLowerCase(),
+      w.checker.address.toLowerCase(), 'a simulation\'s signature: a least out no sale meets');
+  }
+  // In the deep pool, or in any pool at the market's price, at 1.5% under (the trade service's own ask): signed.
+  const saleOut = fairSale * 9850n / 10_000n;
+  const sale = await service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps);
+  assert.equal(w.signer(sale, { sell: true, route: routeAero, amount: 1000n * E18, minOut: saleOut, seq: 1000n * E18 }), w.checker.address.toLowerCase());
+  assert.match(sale.checks.at(-1).detail, /the best in its pools 396000000000000000/);
+  assert.match(sale.checks.at(-1).source, /base RPC \(the contract's simulation of this sale in each of the coin's 2 deepest pools on its venues; 0x couldn't price it: Request failed with status code 429\)/);
+  // A pool priced above the market can only raise the bar: the same ask is then refused against it.
+  brings[rkey(route300)] = fairSale * 2n;
+  await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps), /more than 3% under the best the same sale brings in the coin's pools on the contract's venues \(Uniswap v3\)/);
+  brings[rkey(route300)] = fairSale * 80n / 100n;
+
+  // A buy still waits for 0x: missing a copy costs the user nothing.
+  const BUY = { chain: 'base', budgetId: '7', token: w.coin, route: routeAero, side: 'buy', amount: String(E18) };
+  const before = sims.length;
+  await assert.rejects(service.checkEvm({ ...BUY, minOut: String(2475n * E18 * 9850n / 10_000n) }, deps), /The price couldn't be checked against 0x: Request failed with status code 429\./);
+  assert.equal(sims.length, before, 'no pool simulated for a buy');
+
+  // No pool's sale could be simulated (each refused), or no pool could be read: refused, saying why.
+  brings[rkey(routeAero)] = undefined; brings[rkey(route300)] = undefined;
+  await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps),
+    /couldn't be checked against 0x \(Request failed with status code 429\) or in the coin's pools on the contract's venues \(no pool's sale could be simulated \(Aerodrome: NotChecked\)\)\./);
+  await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, { ...deps, poolsOf: async () => ({ pools: [], unread: ['DexScreener\'s pair 0xab: timeout'] }) }),
+    /\(no pool of it could be read: DexScreener's pair 0xab: timeout\)/);
+
+  // 0x answering again: its price is the reference once more, and no pool is simulated.
+  zeroex.setTransport(async (_path, q) => ({ liquidityAvailable: true, buyAmount: String(BigInt(q.sellAmount) / 2500n), sellAmount: String(q.sellAmount) }));
+  const n = sims.length;
+  const again = await service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps);
+  assert.match(again.checks.at(-1).source, /0x \(price\)/);
+  assert.equal(sims.length, n);
+});
+
+test('#238: 0x\'s "too many requests" is asked again at most twice, after the wait 0x names (at most 2 seconds); any other error, and the day\'s own allowance, isn\'t', async t => {
+  const zeroex = require('../src/trade/zeroex');
+  const slept = [];
+  const wasSleep = zeroex.setSleep(async ms => { slept.push(ms); });
+  t.after(() => zeroex.setSleep(wasSleep));
+  const answers = [];
+  let asked = 0;
+  const wasTransport = zeroex.setTransport(async () => { asked++; const a = answers.shift(); if (a instanceof Error) throw a; return a; });
+  t.after(() => zeroex.setTransport(wasTransport));
+  const busy = (after) => Object.assign(new Error('429'), { response: { status: 429, headers: after === undefined ? {} : { 'retry-after': String(after) } } });
+  const ok = { liquidityAvailable: true, buyAmount: '7', sellAmount: '1' };
+  const q = { chainId: 8453, sellToken: addr(), buyToken: addr(), sellAmount: 1n, indicative: true };
+
+  answers.push(busy(1), busy(5), ok);
+  assert.equal((await zeroex.quote(q)).buyAmount, 7n, 'answered on the third ask');
+  assert.deepEqual([asked, slept], [3, [1000, 2000]], 'the wait 0x names, at most 2 seconds');
+
+  asked = 0; slept.length = 0;
+  answers.push(busy(), busy(), busy(), ok);
+  await assert.rejects(zeroex.quote(q), /429/);
+  assert.deepEqual([asked, slept], [3, [1000, 1000]], 'given up after two more asks');
+  answers.length = 0;
+
+  asked = 0; slept.length = 0;
+  answers.push(Object.assign(new Error('500'), { response: { status: 500 } }));
+  await assert.rejects(zeroex.quote(q), /500/);
+  answers.push(new usage.ProviderLimitError('0x'));
+  await assert.rejects(zeroex.quote(q), /0x/);
+  assert.deepEqual([asked, slept], [2, []], 'neither asked again');
 });
 
 /**

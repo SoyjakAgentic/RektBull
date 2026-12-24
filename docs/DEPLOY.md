@@ -452,7 +452,9 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 
   every 0x trade is refused. `CHECKS_ZEROEX_PRICE_GAP_BPS` (150)
   is how far under its own 0x quote a least out may be; set the same value on the trade service, which asks for half of
   it. `CHECKS_POOL_PRICE_GAP_BPS` (300) is the same for a trade in a pool, against the checks service's own 0x price
-  (EVM) or Jupiter's (Solana); set it on both too. With no 0x key here, no pool trade on EVM is signed either.
+  (EVM) or Jupiter's (Solana); set it on both too. With no 0x key here (or 0x not answering), no pool buy on EVM is
+  signed either; a pool sale is then held to the best the same sale brings in the coin's own pools on the contract's
+  venues, each simulated by the contract (#238), so exits don't wait on 0x.
 - **Its provider switches and limits are its own:** the checks service ignores the admin panel's provider switches and
   daily limits (`admin_settings`, which every service can write) and reads only its own `PROVIDER_DAILY_LIMITS`. A
   sale's reads there are never refused by a daily limit. It doesn't run the main schema's migrations.

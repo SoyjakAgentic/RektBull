@@ -179,7 +179,9 @@ test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the
   // And its own 0x price for the same trade, across the chain's pools (the checks audit, CK2-1): 9 out.
   const zx0 = { out: 9n, asked: [] };
   const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result, fairOut: async a => { fair.asked.push(a); return fair.out; },
-    priceZeroEx: async a => { zx0.asked.push(a); if (zx0.out instanceof Error) throw zx0.out; return zx0.out; } };
+    priceZeroEx: async a => { zx0.asked.push(a); if (zx0.out instanceof Error) throw zx0.out; return zx0.out; },
+    // A sale's fallback when 0x can't price it (#238, test/checksAudit2.test.js): here, no pool to simulate.
+    poolsOf: async () => ({ pools: [], unread: [] }) };
   const route = { venue: 2, fee: 3000, tickSpacing: 0, native: false };
   const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '1', minOut: '9' };
   const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '9' };
