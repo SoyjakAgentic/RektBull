@@ -187,6 +187,24 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(chartReads.at(-1).c, 'bsc', 'read again for BNB Chain');
     console.log('✔ Monad: USDC, USDT0, MON and WMON; the checked plan; what protected sending there is and isn\'t');
 
+    // Another network whose read fails: BNB Chain's chart goes as soon as the network changes, and the failure leaves
+    // nothing of it behind (the same address there is another token).
+    const tokenPageSvc = require('../../src/services/tokenPage');
+    const realCandles = tokenPageSvc.candles;
+    tokenPageSvc.candles = async input => { if (input.chain === 'ethereum') throw new Error('stand-in outage'); return realCandles(input); };
+    await page.selectOption('#chain', 'ethereum');
+    assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'BNB Chain\'s candles are gone at once');
+    assert.equal(await page.textContent('#t-chart .source'), '', 'and their source');
+    await page.locator('#t-chart h3', { hasText: 'Its price on Ethereum' }).waitFor();
+    await page.locator('#t-chart .msg.bad').waitFor();
+    assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'a failed read shows no other network\'s chart');
+    tokenPageSvc.candles = realCandles;
+    await page.selectOption('#chain', 'bsc');
+    await page.selectOption('#base', 'USDT');
+    await page.locator('#plan', { hasText: /with USDT on BNB Chain/ }).waitFor();
+    await page.locator('#t-chart .plot svg').waitFor();
+    console.log('✔ chart: a change of network takes the old chart off at once, and a failed read leaves none');
+
     // A preset is one click too: the amount is set and the trade goes to the wallet on the preview just shown.
     await page.locator('#presets button', { hasText: 'Buy $50' }).click();
     await sentNow(6);

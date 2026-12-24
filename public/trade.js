@@ -209,6 +209,7 @@
     // GeckoTerminal's own cache times for each size (providers/geckoterminal.js), so a read is never wasted.
     every: { '1m': 20000, '5m': 60000, '1h': 300000, '1d': 1800000 },
     market: chartToken,
+    key: () => `${$('chain').value}:${chartToken()}`, // the same address on two networks is two tokens
     path: (token, size) => `/v1/tokens/${encodeURIComponent($('chain').value)}/${encodeURIComponent(token)}/candles?size=${size}`,
     title: () => (Object.hasOwn(CHART_CHAINS, $('chain').value) ? `Its price on ${CHART_CHAINS[$('chain').value]}` : 'Its price'),
     empty: () => (tokenOk() ? `Charts here cover ${Object.values(CHART_CHAINS).join(', ')} so far.` : 'Enter a token to see its chart.'),
@@ -227,6 +228,7 @@
     $('t-chart').hidden = !tokenOk();
     if (key === chartFor) return chart.redraw();
     chartFor = key;
+    chart.redraw(); // takes the last selection's chart off at once (public/chart.js); only the read waits
     clearTimeout(chartWait);
     chartWait = setTimeout(() => chart.load(), 400); // once the address stops changing
   }

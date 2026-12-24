@@ -54,7 +54,11 @@ GMX charts are off while those venues are (`ASTER_ENABLED`, `GMX_ENABLED`).
 
 Every read goes through the venue's provider, so through `usage.track()` and the provider's weight budget, and through
 `lib/cache`, kept per market and size: 15 seconds for 1-minute candles, 30 for 5-minute, 60 for 15-minute, 2 minutes for
-hourly, 5 for 4-hour and 10 for daily (`CACHE_SECONDS`). Everyone watching one chart shares one read.
+hourly, 5 for 4-hour and 10 for daily (`CACHE_SECONDS`). Everyone watching one chart shares one read. A browser keeps a
+candles response at most 10 seconds (these and the tokens' `GET /v1/tokens/:chain/:token/candles`), under every chart's
+quickest refresh (1-minute candles: every 20 seconds), so each refresh reads again. Each chart is shown only under the
+selection it was read for (the venue's market and size; on the Trade desk, the network and token too): when that changes,
+the old candles, exit lines and source come off at once, and a read that fails leaves no other selection's chart behind.
 
 **Charts never take the reads trading needs.** Copying and automatic orders run on the trade service, which sends from
 its own reserved address (docs/DEPLOY.md, "A fixed outbound address for the trade service"); the charts are served by
