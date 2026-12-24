@@ -45,9 +45,9 @@
       last);
   }
 
-  /* Token Watch's list: add and remove tokens. */
+  /* Token Watch's, Launch Safety's and Graduation Watch's lists: add and remove tokens. */
   function tokens(a) {
-    const chain = el('select', { 'aria-label': 'Chain' }, ...chains.map(c => el('option', { value: c }, CHAINS[c] || c)));
+    const chain = el('select', { 'aria-label': 'Chain' }, ...(a.token_chains || chains).map(c => el('option', { value: c }, CHAINS[c] || c)));
     const addr = el('input', { placeholder: '0x… or a Solana mint', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Token address' });
     const add = el('button', { type: 'submit', ...(a.tokens.length >= a.max_tokens ? { disabled: '' } : {}) }, 'Watch');
     const form = el('form', { class: 'row tokens-add' }, chain, addr, add);
@@ -57,7 +57,7 @@
     });
     return el('div', { class: 'tokens' },
       a.tokens.length ? el('ul', { class: 'plain' }, ...a.tokens.map((t, i) => el('li', {},
-        el('a', { href: `/safety?chain=${t.chain}&token=${encodeURIComponent(t.token)}#check-card`, class: 'mono' }, `${t.label || short(t.token)}`),
+        el('a', { href: a.id === 'graduation_watch' ? (t.chain === 'solana' ? `/safety?chain=solana&token=${encodeURIComponent(t.token)}#check-card` : `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}`) : `/safety?chain=${t.chain}&token=${encodeURIComponent(t.token)}#check-card`, class: 'mono' }, `${t.label || short(t.token)}`),
         ` on ${CHAINS[t.chain] || t.chain} `,
         el('button', { class: 'link', type: 'button', onclick: e => save(a, { tokens: a.tokens.filter((_, j) => j !== i) }, e.target) }, 'Remove')))) : null,
       el('p', { class: 'small muted' }, `${a.tokens.length} of ${a.max_tokens} tokens.`),

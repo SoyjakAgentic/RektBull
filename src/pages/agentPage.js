@@ -81,6 +81,20 @@ const PAGES = {
       ['What does it cost?', 'It\'s part of Safety Pro ({{price:pro_30d}} for 30 days). A single check without it is {{points:token_quick_check}} free point or {{price:token_quick_check}} on the Safety page.'],
     ],
   },
+  graduation_watch: {
+    title: 'Bonding Curve Graduation Alerts for Meme Coins | RektBull',
+    description: 'An alert when a pump.fun, four.meme or Virtuals coin you hold or watch is 90% of the way through its bonding curve, and when it graduates.',
+    lead: 'an alert before a coin graduates, and when it does',
+    checks: [
+      ['How much of what its curve sells is sold, and has it graduated?', 'The launchpad itself: Virtuals\' and four.meme\'s contracts, and pump.fun\'s bonding-curve account on Solana'],
+      ['Which coins: the ones you hold through RektBull, and up to 10 you add', 'Your positions on the Trade and Launches desks, and your list'],
+    ],
+    faq: [
+      ['How quickly does an alert come?', 'pump.fun curves are read every 15 seconds. Virtuals\' and four.meme\'s are read from their contracts and kept for two minutes, so an alert there can be up to about two minutes behind.'],
+      ['Does it buy or sell for me?', 'No. An alert links the coin, or, for a coin you hold, a sale of all of it on the Trade desk for your wallet to review and sign.'],
+      ['What does it cost?', 'Nothing: it\'s free for any signed-in wallet. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
+    ],
+  },
   meme_watch: {
     title: 'Meme Coin Alerts: Insider Sells and Rugs | RektBull',
     description: 'An AI agent that watches the meme coins you bought for insiders selling, honeypot flags, pulled liquidity and your stop-loss, with a sell ready to sign.',
