@@ -25,7 +25,7 @@
     if (!d) return;
     const s = d.quote_symbol;
     const total = val('eb-total') || 0; const day = val('eb-day') || 0; const buy = val('eb-buy') || 0;
-    $('eb-worst').textContent = `The most you can lose is your budget: ${total} ${s}${usd(total)} in all, at most ${day} ${s}${usd(day)} in any 24 hours, ${buy} ${s} a buy.`;
+    $('eb-worst').textContent = `The most you can lose is your budget: ${total} ${s}${usd(total)} in all, at most ${day} ${s}${usd(day)} in any 24 hours, ${buy} ${s} a buy. Trading is risky: only use money you can afford to lose.`;
     $('eb-any').hidden = $('eb-loss').value !== '100';
     $('eb-pads').textContent = $('eb-chain').value === 'bsc'
       ? 'Before a coin graduates, four.meme controls how it can be transferred, for every holder, yours included: coins on its curve move only as four.meme allows.'

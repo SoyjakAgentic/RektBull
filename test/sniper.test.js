@@ -135,7 +135,7 @@ test('the graduation sniper: a budget, a candidate checked, bought at migration 
   assert.equal(d.ceiling_sol, null);
   await assert.rejects(sniper.prepare(account, {}), /Enter a market-cap ceiling/);
   const p = await sniper.prepare(account, { ceiling_sol: 600 });
-  assert.match(p.disclosure.worst_case, /The most you can lose is your budget: 1 SOL \(about \$150\) in all, at most 0\.5 SOL \(about \$75\) in any 24 hours, 0\.1 SOL a buy\./);
+  assert.match(p.disclosure.worst_case, /The most you can lose is your budget: 1 SOL \(about \$150\) in all, at most 0\.5 SOL \(about \$75\) in any 24 hours, 0\.1 SOL a buy\. Trading is risky: only use money you can afford to lose\.$/);
   assert.match(p.disclosure.checks_rule, /only buy coins that passed RektBull's checks.*That rule is RektBull's service, not the contract/s);
   assert.match(p.disclosure.contract, /no sale for less than what the coins cost less 50%/);
   const placed = decodeTx(p.solana.transaction);

@@ -22,7 +22,7 @@
     if (!d) return;
     const s = d.quote_symbol;
     const total = val('db-total') || 0; const day = val('db-day') || 0; const buy = val('db-buy') || 0;
-    $('db-worst').textContent = `The most you can lose is your budget: ${total} ${s}${usd(total)} in all, at most ${day} ${s}${usd(day)} in any 24 hours, ${buy} ${s} a buy.`;
+    $('db-worst').textContent = `The most you can lose is your budget: ${total} ${s}${usd(total)} in all, at most ${day} ${s}${usd(day)} in any 24 hours, ${buy} ${s} a buy. Trading is risky: only use money you can afford to lose.`;
   }
 
   async function refresh() {

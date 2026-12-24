@@ -53,6 +53,7 @@ class AutoRefused extends Error {
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
 const walletChange = require('../auth/walletChange');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 const fsettings = () => require('../forecasts/settings').get();
 
 /* ── RektBull's Session Key ── */
@@ -208,7 +209,7 @@ function disclosures() {
     fee: `RektBull's AI builder fee of ${require('./builders').pct(require('./builders').ai().takerBps)} of what fills, on every automated order (the AI's entries and copies, buys and sales), charged by Polymarket on the fill. The AI's entries also carry RektBull's automation fee of ${s.auto_fee_pct}% of what fills, at least $${s.auto_fee_min_usd}, from your Safety Pro AI credits; copies don't. Nothing is charged for an order that doesn't fill. Polymarket's own fee and the profit share on winnings redeemed through RektBull apply as usual.`,
     revoking: 'Ending the key stops RektBull at once, and Polymarket cancels any open orders it placed (this can take a few minutes).',
     servers: 'Automated orders are sent from RektBull\'s servers, not your browser, so RektBull checks your country when you turn this on and each time you come back, and stops if you\'re in a place where Polymarket isn\'t offered.',
-    most_you_can_lose: 'What\'s in your Polymarket wallet. Keep there only what you are willing to let it trade.',
+    most_you_can_lose: `What's in your Polymarket wallet. Keep there only what you are willing to let it trade. ${RISK_LINE}`,
     not_advice: 'The AI can be wrong, and so can the traders you copy: past results don\'t predict future ones. Check the AI\'s public track record, and a trader\'s, before turning this on. Not financial advice.',
   };
 }

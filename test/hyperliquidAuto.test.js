@@ -53,7 +53,7 @@ test('the settings a user may choose, and the approval RektBull accepts', () => 
   assert.equal(s.enabled, true);
   assert.match(s.enforced_by_rektbull, /not onchain/);
   assert.match(s.enforced_by_hyperliquid, /never withdraw or transfer/);
-  assert.match(s.most_you_can_lose, /margin in your Hyperliquid account/);
+  assert.match(s.most_you_can_lose, /margin in your Hyperliquid account\..* Trading is risky: only use money you can afford to lose\.$/);
 });
 
 test('granting, queueing, sending and revoking', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

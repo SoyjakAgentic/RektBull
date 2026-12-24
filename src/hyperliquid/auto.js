@@ -78,6 +78,7 @@ class AutoRefused extends Error {
 }
 const no = (m, status, code) => { throw new AutoRefused(m, status, code); };
 const walletChange = require('../auth/walletChange');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 /* ── the grant's agent key (agentKeys.js) ── */
 
@@ -178,7 +179,7 @@ function status() {
     opt_ins: rules.OPT_INS, // the market risks a user may choose to take, each with its notice
     enforced_by_hyperliquid: 'The agent can place and cancel orders and change leverage, and can never withdraw or transfer funds. It ends when you revoke it or at the expiry you signed.',
     enforced_by_rektbull: 'Your per-trade and 24-hour amounts, the leverage cap, the markets and the market risks you opted into are in terms your wallet signs. RektBull\'s signing service, the only part of RektBull allowed to sign with your agent key, checks every order against them before it signs it, along with isolated margin, the market rules, and prices within a small band of the mark price. These are checked by RektBull\'s services, not onchain.',
-    most_you_can_lose: 'The margin in your Hyperliquid account. Keep there only what you are willing to let the agent trade.',
+    most_you_can_lose: `The margin in your Hyperliquid account. Keep there only what you are willing to let the agent trade. ${RISK_LINE}`,
   };
 }
 

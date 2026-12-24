@@ -36,6 +36,7 @@ const rpc = require('../providers/rpc');
 const gmx = require('../providers/gmx');
 const G = require('../../public/gmx-auto-core.js');
 const C = require('./constants');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 const S = require('./subaccount');
 const chain = require('./chain');
 const markets = require('./markets');
@@ -88,7 +89,7 @@ function status() {
     how: 'RektBull makes a key for this approval alone. Your wallet signs your limits for it, then adds it on GMX as a subaccount of your account, until the end date you choose, with a most number of orders. The key then places your copies on GMX: opens, closes and stop-losses, and nothing else.',
     gmx_enforces: 'GMX\'s own contracts let the key place, change and cancel orders only for your account, paying only your wallet; take collateral only from your wallet, up to the USDC you approved to GMX\'s Router; only until the end date; and at most the number of orders you set. You can remove the key on GMX at any time.',
     not_onchain: 'Your per-trade amount, your 24-hour amount, your leverage cap and your markets are enforced by RektBull\'s signing service, not onchain and not by GMX.',
-    most_you_can_lose: 'The most you can lose is the margin in your GMX positions plus the USDC and WETH you approved to GMX\'s Router.',
+    most_you_can_lose: `The most you can lose is the margin in your GMX positions plus the USDC and WETH you approved to GMX's Router. ${RISK_LINE}`,
     fee: `Automatic orders carry RektBull's automatic-order fee on GMX, ${env.gmxAutoUiFeeTenthsBps / 1000}% of each order's size, opens and closes, taken by GMX when the order executes (it can't depend on profit: GMX fixes it per receiver).`,
     gas: 'The approval sends the key a little ETH for gas and GMX\'s execution fees (GMX refunds what an order doesn\'t use to your wallet). GMX tops the key up from your WETH after each order, up to the amount you set, while you approve that WETH to GMX\'s Router. When the approval ends, the key\'s leftover ETH is sent back to your wallet.',
     copies: 'Only traders you follow and chose to copy automatically are copied: which trades are copied, and when, is RektBull\'s rule, not GMX\'s.',
