@@ -198,47 +198,13 @@
   const when = s => new Date(s * 1000).toLocaleString(undefined, size === '1d' ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
   function draw(rows) {
-    const plot = $('tp-plot');
-    const W = 1000; const H = 260; const PAD = 10;
-    const lo = Math.min(...rows.map(r => r[3])); const hi = Math.max(...rows.map(r => r[2])); const span = hi - lo || hi || 1;
-    const step = (W - 2 * PAD) / rows.length;
-    const x = i => PAD + (i + 0.5) * step;
-    const y = v => PAD + (1 - (v - lo) / span) * (H - 2 * PAD);
-    const NS = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('aria-hidden', 'true');
-    const mk = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); svg.append(e); return e; };
-    for (const f of [0, 0.5, 1]) mk('line', { x1: 0, x2: W, y1: PAD + f * (H - 2 * PAD), y2: PAD + f * (H - 2 * PAD), class: 'grid' });
-    const body = Math.max(1, step * 0.6);
-    rows.forEach(([, o, h, l, c], i) => {
-      const cls = c >= o ? 'up' : 'down';
-      mk('line', { x1: x(i), x2: x(i), y1: y(h), y2: y(l), class: `wick ${cls}` });
-      const top = y(Math.max(o, c)); const bottom = y(Math.min(o, c));
-      mk('rect', { x: x(i) - body / 2, y: top, width: body, height: Math.max(1, bottom - top), class: `body ${cls}` });
+    window.RBChart.draw($('tp-plot'), rows, {
+      when, price, label: 'The token\'s price',
+      tip: ([t, o, h, l, c, v]) => `${when(t)} · open ${price(o)} · high ${price(h)} · low ${price(l)} · close ${price(c)} · ${money(v)} traded`,
     });
-    const cross = mk('line', { y1: 0, y2: H, class: 'cross', visibility: 'hidden' });
-    plot.replaceChildren(svg);
-    for (const f of [0, 0.5, 1]) plot.append(el('span', { class: 'ylab', style: `top:${((PAD + f * (H - 2 * PAD)) / H) * 100}%` }, price(hi - f * span)));
-    const tip = el('div', { class: 'tip', hidden: true }); plot.append(tip);
     $('tp-from').textContent = when(rows[0][0]);
     $('tp-to').textContent = `${when(rows[rows.length - 1][0])}: ${price(rows[rows.length - 1][4])}`;
     $('tp-range').textContent = 'Scale: the period\'s low to high, not from zero';
-    let at = rows.length - 1;
-    const show = i => {
-      at = Math.max(0, Math.min(rows.length - 1, i));
-      const [t, o, h, l, c, v] = rows[at];
-      cross.setAttribute('x1', x(at)); cross.setAttribute('x2', x(at)); cross.setAttribute('visibility', 'visible');
-      tip.textContent = `${when(t)} · open ${price(o)} · high ${price(h)} · low ${price(l)} · close ${price(c)} · ${money(v)} traded`;
-      tip.style.left = `${Math.min(55, Math.max(0, (x(at) / W) * 100 - 20))}%`; tip.hidden = false;
-    };
-    const hide = () => { cross.setAttribute('visibility', 'hidden'); tip.hidden = true; };
-    plot.onpointermove = e => { const r = plot.getBoundingClientRect(); show(Math.floor(((e.clientX - r.left) / r.width * W - PAD) / step)); };
-    plot.onpointerleave = hide;
-    plot.onblur = hide;
-    plot.onkeydown = e => {
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); show(at + (e.key === 'ArrowLeft' ? -1 : 1)); }
-    };
-    plot.setAttribute('aria-label', `The token's price from ${when(rows[0][0])} to ${when(rows[rows.length - 1][0])}: from ${price(rows[0][1])} to ${price(rows[rows.length - 1][4])}, between ${price(lo)} and ${price(hi)}. Arrow keys step through the candles.`);
   }
 
   /* Live trades: every 15 seconds while the page is in view (and short candles, as above). */

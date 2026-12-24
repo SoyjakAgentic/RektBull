@@ -17,6 +17,35 @@
   const mainnet = () => hl.config.network === 'mainnet';
   const needWallet = () => { if (!RB.state.provider) throw new Error('Connect your wallet first (the button at the top right), so it can sign.'); };
 
+  /* ── the chart (public/chart.js): the market picked, with the user's position and orders on it ── */
+
+  /** The user's lines for a coin: their entry and liquidation price, and their open orders (a trigger at its trigger price). */
+  function chartLines(coin) {
+    const a = hl.account;
+    if (!a) return [];
+    const lines = [];
+    const p = a.positions?.find(x => x.coin === coin);
+    if (p) {
+      lines.push({ price: p.entry_px, kind: 'entry', label: `Your ${p.side} entry` });
+      if (p.liquidation_px !== null) lines.push({ price: p.liquidation_px, kind: 'liq', label: 'Liquidation' });
+    }
+    for (const o of a.open_orders || []) {
+      if (o.coin !== coin) continue;
+      if (o.trigger) {
+        const tp = /take profit/i.test(o.type);
+        lines.push({ price: o.trigger_px, kind: tp ? 'tp' : 'stop', label: tp ? 'Take-profit' : o.reduce_only ? 'Stop-loss' : 'Stop order' });
+      } else lines.push({ price: o.px, kind: 'order', label: `Limit ${o.side}` });
+    }
+    return lines;
+  }
+  const chart = window.RBChart.mount($('hl-chart'), {
+    venue: 'hyperliquid', api,
+    market: () => hl.coin,
+    title: () => (hl.coin ? `${hl.coin} on Hyperliquid` : 'Price'),
+    lines: () => chartLines(hl.coin),
+    live: () => market(hl.coin)?.mark_px ?? null,
+  });
+
   /* ── markets: open to everyone, signed in or not ── */
 
   async function loadMarkets() {
@@ -28,6 +57,7 @@
       $('m-hip3-note').hidden = !listed.length && !hl.hip3.error;
       $('m-hip3-note').textContent = hl.hip3.error || `HIP-3 markets (${listed.map(d => d.full_name).join(', ')}) are run by their deployer, who sets their prices, not by Hyperliquid's validators. Each has its own margin, and its fees carry the deployer's share. RektBull's automatic trading stays on Hyperliquid's own markets.`;
       showMarkets();
+      chart.tick();
       say('markets-msg', `Source: ${out.source} (${out.network}), read at ${new Date(out.as_of).toLocaleTimeString()}. Funding is paid every hour; a positive rate is paid by longs.`);
       if (!hl.coin) pick(new URLSearchParams(location.search).get('coin') || 'BTC');
       else showFacts();
@@ -71,6 +101,7 @@
     if (pos?.leverage) { $('l-lev').value = pos.leverage; $('l-mode').value = pos.margin_mode === 'isolated' ? 'isolated' : 'cross'; }
     if (m.only_isolated) $('l-mode').value = 'isolated';
     showMarkets(); showFacts(); showPlan();
+    chart.load();
   }
   function showFacts() {
     const m = market(hl.coin);
@@ -113,6 +144,7 @@
         el('td', {}, el('button', { onclick: e => cancelOrder(o, e.target) }, 'Cancel')))) : [el('tr', {}, el('td', { colspan: 5, class: 'muted' }, a.open_orders_error ? '—' : 'No open orders.'))]));
       $('account-source').textContent = `Source: ${a.source} (${a.network})${a.as_of ? ', as of ' + new Date(a.as_of).toLocaleTimeString() : ''}.`;
       showDexMargins(a);
+      chart.redraw();
     } catch (err) {
       say('positions-msg', `Your account couldn't be read: ${err.message}`, 'bad');
     }
