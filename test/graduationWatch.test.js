@@ -233,6 +233,12 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   assert.equal(await deliveries(), 1, 'queued on the next pass');
 
+  // Only alerts a channel would take are tried again: 200 unsent alerts for a channel that wants only critical ones don't
+  // keep e's from being queued.
+  const g = await acct(`0x${'78'.repeat(20)}`);
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at, min_severity) VALUES ($1, 'telegram', '43', now(), 'critical')`, [g]);
+  await db.query(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, dedupe_key) SELECT $1, 'w', 'graduation_watch', 'medium', 't', 'filler:' || i FROM generate_series(1, 200) i`, [g]);
+
   // The same, when the coin graduates before the next pass (its 90% alert no longer due): still queued.
   const G2 = T(0xa509);
   curves[G2] = { launchpad: 'virtuals', state: 'curve', progress: 95 };
