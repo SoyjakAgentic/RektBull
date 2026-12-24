@@ -101,9 +101,9 @@ const AGENTS = [
   },
   {
     id: 'graduation_watch', name: 'Graduation Watch', was: 'Graduation alerts', desk: { name: 'Launches', href: '/launches#live-card' },
-    does: `Watches coins on Virtuals' (Base), four.meme's (BNB Chain) and pump.fun's (Solana) bonding curves: the ones you hold through RektBull, and up to ${GRADUATION_WATCH_MAX} more you add. You get an alert when 90% of what a curve sells is sold, and again when the coin graduates to an exchange, each read from the launchpad itself. It never trades for you.`,
+    does: `Watches coins on Virtuals' (Base), four.meme's (BNB Chain) and pump.fun's (Solana) bonding curves: the ones you hold through RektBull, and up to ${GRADUATION_WATCH_MAX} more you add. It's off until you switch it on (here, or with “Alert me at graduation” on a coin), and then covers the coins you hold too. You get an alert when 90% of what a curve sells is sold, and again when the coin graduates to an exchange, each read from the launchpad itself. It never trades for you.`,
     alerts: 'Once when a coin is close to graduating, and once when it graduates, with the source; for a coin you hold, a sale ready to sign.',
-    plan: 'free', every: [], default_every: 1 / 240, default_on: true, runs_here: false, wallets: 'signed_in',
+    plan: 'free', every: [], default_every: 1 / 240, default_on: false, runs_here: false, wallets: 'signed_in',
   },
   {
     id: 'new_graduations', name: 'New Graduations', was: 'Graduated coins worth a look', desk: { name: 'Launches', href: '/launches#live-card' },
@@ -226,6 +226,8 @@ function parseTokens(list, max = TOKEN_WATCH_MAX, name = 'Token Watch', chains =
   }).filter(Boolean);
 }
 
+const STALE_LIST = a => `${a.name}'s list changed since it was loaded (in another tab, or from the Live card): reload and try again.`;
+
 /** Switches an agent on or off, sets its schedule, or (Token Watch) its tokens. */
 async function update(accountId, agentId, body = {}) {
   const a = BY_ID[agentId];
@@ -244,6 +246,12 @@ async function update(accountId, agentId, body = {}) {
   if (body.tokens !== undefined) {
     if (!TOKEN_LISTS[agentId]) throw new AgentsRefused('Only Token Watch, Launch Safety and Graduation Watch take a token list.');
     settings.tokens = parseTokens(body.tokens, TOKEN_LISTS[agentId], a.name, TOKEN_CHAINS[agentId]);
+    // The page sends the list it showed (tokens_from): if the stored list isn't that one (a coin added from the Live card
+    // or another tab since), the edit is refused rather than saved over it.
+    if (body.tokens_from !== undefined) {
+      const keys = list => (Array.isArray(list) ? list : []).map(t => `${t?.chain}:${t?.chain === 'solana' ? t?.token : String(t?.token || '').toLowerCase()}`).sort().join(',');
+      if (keys(body.tokens_from) !== keys(current?.settings?.tokens)) throw new AgentsRefused(STALE_LIST(a), 409);
+    }
     // Graduation Watch: a coin added must be on a launchpad's curve now (read from the launchpad); it keeps its symbol.
     if (agentId === 'graduation_watch') {
       const had = new Map((current?.settings?.tokens || []).map(t => [`${t.chain}:${t.token}`, t]));
@@ -265,13 +273,24 @@ async function update(accountId, agentId, body = {}) {
   }
   // Switched on (or its schedule changed): runs-here agents run on the next tick.
   const runSoon = a.runs_here && enabled && (!current?.enabled || body.every_hours !== undefined || body.tokens !== undefined);
-  await db.query(
+  // Only what this request sets is written over the stored row, so a change made meanwhile elsewhere (a coin added from
+  // the Live card, a switch in another tab) isn't undone by values read before it. A new token list replaces the one it
+  // was edited from, and only that one: if the list changed meanwhile, it's refused (reload and edit again).
+  const { rowCount } = await db.query(
     `INSERT INTO agent_settings (account_id, agent, enabled, every_hours, settings, next_run_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, now(), now())
-     ON CONFLICT (account_id, agent) DO UPDATE SET enabled = $3, every_hours = $4, settings = $5, updated_at = now(),
-       next_run_at = CASE WHEN $6 THEN now() ELSE agent_settings.next_run_at END`,
-    [accountId, agentId, enabled, every, JSON.stringify(settings), runSoon],
+     ON CONFLICT (account_id, agent) DO UPDATE SET
+       enabled = CASE WHEN $7 THEN $3 ELSE agent_settings.enabled END,
+       every_hours = CASE WHEN $8 THEN $4 ELSE agent_settings.every_hours END,
+       settings = CASE WHEN $9 THEN jsonb_set(COALESCE(agent_settings.settings, '{}'::jsonb), '{tokens}', $5::jsonb->'tokens') ELSE agent_settings.settings END,
+       updated_at = now(),
+       next_run_at = CASE WHEN $6 THEN now() ELSE agent_settings.next_run_at END
+     WHERE NOT $9 OR (agent_settings.settings->'tokens') IS NOT DISTINCT FROM $10::jsonb`,
+    [accountId, agentId, enabled, every, JSON.stringify(settings), runSoon,
+      body.enabled !== undefined, body.every_hours !== undefined, body.tokens !== undefined,
+      current?.settings?.tokens === undefined ? null : JSON.stringify(current.settings.tokens)],
   );
+  if (!rowCount) throw new AgentsRefused(STALE_LIST(a), 409);
   if (agentId === 'wallet_guardian' && enabled && current && !current.enabled) {
     await db.query(`UPDATE monitored_wallets SET next_check_at = now(), last_error = NULL WHERE account_id = $1`, [accountId]);
   } else if (agentId === 'wallet_guardian' && body.every_hours !== undefined) {
@@ -283,18 +302,46 @@ async function update(accountId, agentId, body = {}) {
 
 /* ── raising alerts ── */
 
-async function raise(accountId, alerts) {
-  const ids = [];
-  for (const a of alerts) {
-    const { rows } = await db.query(
-      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
-      [accountId, a.wallet, a.kind, a.severity, a.title.slice(0, 200), JSON.stringify(a.detail || {}), a.dedupe],
-    );
-    if (rows.length) ids.push(rows[0].id);
+/**
+ * Saves alerts and queues their sending. With whileOn (an agent's id), each alert is saved only while the account has
+ * that agent on, the setting held (FOR SHARE) until the alert is saved and queued in the same transaction: a switch-off
+ * either comes first, and nothing is saved, or waits for it; and an alert whose queueing fails isn't saved at all.
+ */
+async function raise(accountId, alerts, { whileOn } = {}) {
+  if (whileOn) {
+    let n = 0;
+    for (const a of alerts) {
+      n += await db.tx(async client => {
+        const { rows: [on] } = await client.query('SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = $2 FOR SHARE', [accountId, whileOn]);
+        if (!on?.enabled) return 0;
+        const ids = await insertAlerts(client, accountId, [a]);
+        if (ids.length) await require('../alerts/dispatch').enqueue(ids, { client });
+        return ids.length;
+      });
+    }
+    return n;
   }
+  const ids = await insertAlerts(db, accountId, alerts);
   if (ids.length) await require('../alerts/dispatch').enqueue(ids);
   return ids.length;
+}
+
+async function insertAlerts(q, accountId, alerts) {
+  const ids = [];
+  for (const a of alerts) {
+    // A coin's graduation is one alert, whichever agent saw it first (Meme Watch's key). If Graduation Watch told it for
+    // a listed coin the account has bought since, Meme Watch's sale is added to it (it isn't sent again).
+    const { rows } = await q.query(
+      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (account_id, dedupe_key) DO UPDATE SET detail = monitor_alerts.detail || jsonb_build_object('sell', EXCLUDED.detail->'sell')
+         WHERE monitor_alerts.kind = 'graduation_watch' AND EXCLUDED.kind = 'meme_watch' AND EXCLUDED.detail ? 'sell' AND NOT monitor_alerts.detail ? 'sell'
+       RETURNING id, (xmax = 0) AS inserted`,
+      [accountId, a.wallet, a.kind, a.severity, a.title.slice(0, 200), JSON.stringify(a.detail || {}), a.dedupe],
+    );
+    if (rows[0]?.inserted) ids.push(rows[0].id);
+  }
+  return ids;
 }
 
 /* ── the agents that run here ── */

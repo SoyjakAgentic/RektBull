@@ -70,6 +70,13 @@ async function checkCoin(chain, token) {
     checks.push({ check: 'bundle', ok: false, detail: `couldn't run: ${launch.error}`, source: 'Launch Safety (bundles and insiders)' });
     return fail(`The bundle check couldn't run (${launch.error}).`);
   }
+  // Launch Safety answers with what it read and what it couldn't (a buyer's funding, the deployer): a part it couldn't
+  // read fails the coin, as the token check's does.
+  const launchGap = (launch.not_checked || []).map(n => `${n.check}: ${n.reason}`)[0];
+  if (launchGap) {
+    checks.push({ check: 'bundle', ok: false, detail: `couldn't run in full: ${launchGap}`, source: 'Launch Safety (bundles and insiders)' });
+    return fail(`The bundle check couldn't run in full (${launchGap}).`);
+  }
   const found = (launch.flags || []).filter(f => f.severity !== 'info');
   checks.push({ check: 'bundle', ok: !found.length, detail: launch.summary, source: 'Launch Safety (bundles and insiders)' });
   if (found.length) return fail(`The bundle check found ${found[0].severity === 'medium' ? 'a possible' : 'a'} risk: ${found[0].title}.`);
@@ -144,10 +151,11 @@ function alertFor(coin, wallet) {
 }
 
 /**
- * Each fresh coin that passed, to each account that has the agent on now (read here, not at the start of the pass) and
- * hasn't been told it, within its day's limit. A coin is offered again on every pass while it's fresh, so an account
- * whose alert couldn't be raised is told on the next one; and an alert raised whose sending couldn't be queued is
- * queued again (the dispatcher only sends what's queued).
+ * Each fresh coin that passed, to each account that has the agent on and hasn't been told it, within its day's limit.
+ * Each alert is saved only while the account still has the agent on (checked as it's saved, with the setting held until
+ * it's done, so a switch-off can't slip in between), and saved with its sending queued, in one transaction: if the
+ * queueing fails, nothing is saved. A coin is offered again on every pass while it's fresh, so an account whose alert
+ * couldn't be raised, or queued, is told on the next one.
  */
 async function tell() {
   const { rows: coins } = await db.query(
@@ -163,18 +171,9 @@ async function tell() {
          AND (SELECT count(*) FROM monitor_alerts m WHERE m.account_id = a.id AND m.kind = $1 AND m.created_at > now() - interval '1 day') < $3`,
       [AGENT, a0.dedupe, module.exports.MAX_PER_DAY]);
     for (const a of due) {
-      try { raised += await raise(a.id, [alertFor(coin, a.wallet || '')]); } catch (err) { logger.warn('new graduations: an alert couldn\'t be raised', { error: err.message }); }
+      try { raised += await raise(a.id, [alertFor(coin, a.wallet || '')], { whileOn: AGENT }); } catch (err) { logger.warn('new graduations: an alert couldn\'t be raised', { error: err.message }); }
     }
   }
-  // Raised, but nothing queued for a channel that wants it (the queue failed after the alert was saved).
-  const { rows: unsent } = await db.query(
-    `SELECT m.id FROM monitor_alerts m
-     WHERE m.kind = $1 AND m.created_at > now() - make_interval(mins => $2)
-       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = m.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
-                     AND c.min_severity IN ('medium', 'low', 'info'))
-       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = m.id)
-     ORDER BY m.id LIMIT 200`, [AGENT, FRESH_MINUTES]);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('new graduations: alerts couldn\'t be queued', { error: err.message }));
   return raised;
 }
 

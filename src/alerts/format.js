@@ -52,12 +52,15 @@ function message(alert) {
     ...reasons(alert),
   ];
   const agent = AGENT_LINKS[alert.kind];
-  // A second action the alert offers (New Graduations' buy) goes in the text: a channel's message has one button.
-  for (const l of (alert.detail?.links || []).slice(1)) lines.push(`${l.label}: ${env.publicUrl}${l.path}`);
+  // A second action the alert offers (New Graduations' buy) goes in the text, since most channels' messages have one
+  // button; a browser notification also shows it as a button of its own (more).
+  const more = (alert.detail?.links || []).slice(1).map(l => ({ label: l.label, url: `${env.publicUrl}${l.path}` }));
+  for (const l of more) lines.push(`${l.label}: ${l.url}`);
   if (agent) {
     return {
       subject: (plain ? `RektBull: ${alert.title}` : `RektBull ${alert.severity === 'info' || alert.severity === 'low' ? '' : `${SEVERITY[alert.severity]} `}alert: ${alert.title}`).slice(0, 150),
       text: lines.join('\n'), url: `${env.publicUrl}${agent.path(alert)}`, action: typeof agent.action === 'function' ? agent.action(alert) : agent.action,
+      ...(more.length ? { more } : {}),
     };
   }
   const yieldRisk = alert.kind === 'yield_risk';

@@ -156,6 +156,50 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.ok(got.some(x => x.account === Number(a) && x.dedupe_key === `newgrad:base:${MID}`));
   assert.ok(!got.some(x => x.account === Number(c)), 'switched off mid-pass: not told');
 
+  // (The day's limit is tested above. From here c, switched on again, is also told the earlier coins still fresh.)
+  ng.MAX_PER_DAY = 100;
+
+  // Switched off after the pass read who has it on, just before the alert is saved: not told (it's checked as it's saved).
+  await ma.update(c, 'new_graduations', { enabled: true });
+  const LATER = T(0xe6);
+  feed.base = [{ token: LATER, launchpad: 'virtuals', symbol: 'LATER', at: minutesAgo(1) }];
+  const raiseBefore = ma.raise;
+  ma.raise = async (id, list, opts) => {
+    if (Number(id) === Number(c) && list[0].dedupe.endsWith(LATER)) await ma.update(c, 'new_graduations', { enabled: false });
+    return raiseBefore(id, list, opts);
+  };
+  await ng.tick();
+  ma.raise = raiseBefore;
+  got = await alerts();
+  assert.ok(got.some(x => x.account === Number(a) && x.dedupe_key === `newgrad:base:${LATER}`));
+  assert.ok(!got.some(x => x.account === Number(c) && x.dedupe_key.endsWith(LATER)), 'switched off just before it was saved: not told');
+
+  // A switch-off sent while an alert is being saved waits for it: the setting is held until the alert is saved.
+  await ma.update(c, 'new_graduations', { enabled: true });
+  const HELD = T(0xe7);
+  const holdingDb = require('../src/config/db');
+  let switched, forC = false, waited = null;
+  const realTx = holdingDb.tx;
+  const raiseHeld = ma.raise;
+  ma.raise = async (id, list, opts) => { forC = Number(id) === Number(c) && list[0].dedupe.endsWith(HELD); try { return await raiseHeld(id, list, opts); } finally { forC = false; } };
+  holdingDb.tx = fn => realTx(async client => {
+    const out = await fn(client);
+    if (!forC || switched) return out;
+    let done = false;
+    switched = ma.update(c, 'new_graduations', { enabled: false }).then(() => { done = true; }); // another connection
+    await new Promise(r => setTimeout(r, 300));
+    waited = !done; // still waiting for this transaction to end
+    return out;
+  });
+  feed.base = [{ token: HELD, launchpad: 'virtuals', symbol: 'HELD', at: minutesAgo(1) }];
+  await ng.tick();
+  holdingDb.tx = realTx;
+  ma.raise = raiseHeld;
+  await switched;
+  assert.equal(waited, true, 'the switch-off waited for the alert to be saved');
+  assert.ok((await alerts()).some(x => x.account === Number(c) && x.dedupe_key === `newgrad:base:${HELD}`), 'saved while it was on');
+  assert.equal((await db.query(`SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = 'new_graduations'`, [c])).rows[0].enabled, false, 'and the switch-off then went through');
+
   // An alert that couldn't be raised for one account is raised on the next pass, while the coin is fresh.
   await ma.update(c, 'new_graduations', { enabled: true });
   const RETRY = T(0xe4);
@@ -168,7 +212,8 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   await ng.tick();
   assert.ok((await alerts()).some(x => x.account === Number(c) && x.dedupe_key === `newgrad:base:${RETRY}`), 'told on the next pass');
 
-  // Raised, but its sending couldn't be queued: queued on the next pass.
+  // Its sending couldn't be queued: nothing saved (the alert and its queueing are one transaction), so the next pass
+  // raises and queues it.
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '77', now())`, [c]);
   const dispatch = require('../src/alerts/dispatch');
   const realEnqueue = dispatch.enqueue;
@@ -178,9 +223,14 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   await ng.tick();
   dispatch.enqueue = realEnqueue;
   const queued = () => db.query(`SELECT count(*)::int AS n FROM alert_deliveries d JOIN monitor_alerts m ON m.id = d.alert_id WHERE m.account_id = $1 AND m.dedupe_key = $2`, [c, `newgrad:base:${QUEUE}`]).then(x => x.rows[0].n);
-  assert.equal(await queued(), 0, 'saved, nothing queued');
+  assert.equal(await queued(), 0, 'nothing queued');
+  assert.ok(!(await alerts()).some(x => x.account === Number(c) && x.dedupe_key === `newgrad:base:${QUEUE}`), 'and nothing saved');
   await ng.tick();
-  assert.equal(await queued(), 1, 'queued on the next pass');
+  assert.equal(await queued(), 1, 'raised and queued on the next pass');
+  ng.MAX_PER_DAY = 10;
+  // No alert saved since the channel was linked is left unqueued (so nothing needs a time-limited requeue).
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM monitor_alerts m JOIN alert_channels ch ON ch.account_id = m.account_id
+    WHERE m.kind = 'new_graduations' AND m.created_at >= ch.verified_at AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = m.id)`)).rows[0].n, 0);
   feed.base = [];
 
   // A feed that can't be read is named, and the rest still runs.
@@ -194,6 +244,17 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.equal(m.action, 'See the coin');
   assert.equal(m.url, `https://rektbull.test/token?chain=base&token=${GOOD}`);
   assert.match(m.text, new RegExp(`\\nReview a buy: https://rektbull\\.test/trade\\?chain=base&token=${GOOD}&side=buy#trade-card`), 'the buy in the message too');
+  assert.deepEqual(m.more, [{ label: 'Review a buy', url: `https://rektbull.test/trade?chain=base&token=${GOOD}&side=buy#trade-card` }]);
+
+  // A browser notification: the buy is a button of its own.
+  const transports = require('../src/alerts/transports');
+  const sent = [];
+  const realPush = transports.push.send;
+  transports.push.send = async (sub, payload) => { sent.push(payload); };
+  await require('../src/alerts/dispatch').sendOne({ kind: 'push', target: JSON.stringify({ endpoint: 'https://push.example/1' }) }, { ...good[0], id: 9, wallet: `0x${'ab'.repeat(20)}`, severity: 'medium' });
+  transports.push.send = realPush;
+  assert.equal(sent[0].url, `https://rektbull.test/token?chain=base&token=${GOOD}`);
+  assert.deepEqual(sent[0].actions, [{ action: 'link1', title: 'Review a buy', url: `https://rektbull.test/trade?chain=base&token=${GOOD}&side=buy#trade-card` }]);
 });
 
 test('New Graduations\' checks: each names its source; a pass means every check ran and found nothing', async () => {
@@ -245,6 +306,14 @@ test('New Graduations\' checks: each names its source; a pass means every check 
   set({ risk: okRisk, launch: new Error('Too little of the launch could be read to say whether it was bundled') });
   r = await ng.checkCoin('base', T(5));
   assert.deepEqual([r.passed, r.reason], [false, 'The bundle check couldn\'t run (Too little of the launch could be read to say whether it was bundled).']);
+
+  // A part of the bundle check that couldn't be read (a buyer's funding, the deployer) fails it too.
+  set({ risk: okRisk, launch: { ...okLaunch, not_checked: [{ check: 'the funding of 0xab12…cd34', reason: 'the explorer didn\'t answer' }] } });
+  r = await ng.checkCoin('base', T(8));
+  assert.deepEqual([r.passed, r.reason], [false, 'The bundle check couldn\'t run in full (the funding of 0xab12…cd34: the explorer didn\'t answer).']);
+  assert.deepEqual(r.checks.at(-1), { check: 'bundle', ok: false, detail: 'couldn\'t run in full: the funding of 0xab12…cd34: the explorer didn\'t answer', source: 'Launch Safety (bundles and insiders)' });
+  set({ risk: okRisk, launch: { ...okLaunch, not_checked: [] } });
+  assert.equal((await ng.checkCoin('base', T(9))).passed, true, 'an empty list: everything was read');
 
   set({ risk: okRisk, launch: okLaunch, mint: { flags: [{ level: 'bad', text: 'a freeze authority is set' }] } });
   r = await ng.checkCoin('solana', 'Mint2');

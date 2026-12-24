@@ -343,7 +343,9 @@ provider; switching is two settings.
 An alert when a coin on a bonding curve is close to graduating, and when it
 graduates: on Virtuals (Base), four.meme (BNB Chain) and pump.fun (Solana).
 It's a free agent (`/agents/graduation-watch`, `src/services/graduationWatch.js`,
-the worker job `graduation_watch`), on unless switched off.
+the worker job `graduation_watch`), off until the user switches it on (owner's choice, 24 December 2026:
+its alerts are about the user's own coins, so it's opt-in, like Meme Watch): on the agent's card, or with "Alert me
+at graduation" on a coin, which switches it on. Once on, it covers both kinds of coin below.
 
 - **Which coins:**
   - the ones the user holds through RektBull's Trade or Launches desk on those three chains;
@@ -353,8 +355,9 @@ the worker job `graduation_watch`), on unless switched off.
   graduated, or isn't on one of the three curves, is refused, saying why.
 - **How often:** every 15 seconds, each watched coin is read from the launchpad itself, once for everyone:
   - pump.fun: its bonding-curve account on Solana (100 to a call), against pump.fun's Global account;
-  - Virtuals and four.meme: `launchpads.identify()`, which keeps a curve's state two minutes, so an alert on Base or
-    BNB Chain can be up to about two minutes behind.
+  - Virtuals and four.meme: their own curve contracts (BondingV5, then the old Bonding, on Base; four.meme's helper on
+    BNB Chain), read directly, not through `launchpads.identify()` (which turns a failed call into "no launchpad"), each
+    read kept at most 30 seconds.
 - **What's kept:** each coin's last read is in `graduation_coins` (migration 106; public facts, deleted 30 days
   after the last read). A coin that isn't on a curve, or has graduated or closed, isn't read again.
 - **The alerts**, each once per account:
@@ -390,16 +393,19 @@ holds or lists. A free agent (`/agents/new-graduations`, `src/services/newGradua
   coin was seen):
   - RektBull's token check (`dueDiligence.quickCheck`): every part of it ran, and no critical or high risk;
   - Launch Safety's bundle check (`launchSafety.check`, whatever the coin's age): no bundle, possible bundle, or early
-    buyers linked to the deployer (a medium finding fails it too, though the Trade desk would allow it);
+    buyers linked to the deployer (a medium finding fails it too, though the Trade desk would allow it), and every part
+    of it read (a buyer's funding or the deployer it couldn't read fails the coin);
   - on Solana, the mint (Solana RPC): no mint or freeze authority left.
   The first that found something, or couldn't run in full, is kept as the reason, and the coin isn't told: nothing is
   told on a guess.
   At most 60 coins are checked an hour (the checks use free data plans); over it, a coin waits while it's fresh.
 - **The alerts:** each passing coin once per account, with each check and its source, the coin's page (for Solana
   coins, the token check) and a buy ready on the Trade desk for the wallet to review and sign (both in the inbox; the
-  buy as a line in Telegram, email and push messages); at most 10 to an account in any 24 hours. Whether an account has
-  it on is read when each alert is made. While a coin is fresh, every pass tells the accounts not told yet, and queues
-  again an alert whose sending couldn't be queued. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
+  buy as a line in Telegram and email messages, and a button of its own on a browser notification, where the browser
+  shows them); at most 10 to an account in any 24 hours. Each alert is saved only while the account has it on, checked
+  as it's saved with the setting held until it is (a switch-off either comes first or waits), and saved with its sending
+  queued in one transaction, so an alert is never saved unsent. While a coin is fresh, every pass tells the accounts not
+  told yet. Each says that most new coins fall soon after they graduate, and that it isn't a recommendation or
   financial advice. It never trades; to buy at graduation automatically, within a budget the wallet signs, there's
   the graduation sniper ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)).
 
