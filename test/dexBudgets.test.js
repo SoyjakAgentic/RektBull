@@ -263,6 +263,23 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     assert.equal(chain.sent.length, before, 'nothing sent');
     const { rows: [kept] } = await db.query('SELECT copy_wallet, copied_tx FROM dex_budget_positions WHERE token = $1', [COIN]);
     assert.deepEqual([kept.copy_wallet, kept.copied_tx], [FOLLOWED, leaderTx], 'the position still follows the buy on its way');
+    // The position read back (as the confirmation pass does once an earlier buy of it failed, a no-op having used its
+    // nonce) while this buy is still on its way, the chain showing nothing yet: not deleted, which would unlink this
+    // buy's record from it, so that its exits wouldn't follow the copied wallet once it landed (#238 review).
+    await budgets.syncPosition(pos.id);
+    const { rows: still } = await db.query('SELECT state, copy_wallet FROM dex_budget_positions WHERE id = $1', [pos.id]);
+    assert.deepEqual(still.map(r => [r.state, r.copy_wallet]), [['open', FOLLOWED]], 'kept while a buy of it is on its way');
+    const { rows: [onItsWay] } = await db.query(`SELECT position_id FROM dex_budget_trades WHERE token = $1 AND side = 'buy' AND state = 'sent'`, [COIN]);
+    assert.equal(onItsWay.position_id, pos.id, 'that buy still names its position');
+    // One recorded but never sent (no relay, and the worker stopped before the usual send): it holds no nonce and is
+    // never sent, so it doesn't keep a later copy out, as nextNonce doesn't count it either (#238 review).
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), true);
+    const { rows: [was] } = await db.query(`SELECT id, sent_via, public_at FROM dex_budget_trades WHERE token = $1 AND side = 'buy' AND state = 'sent'`, [COIN]);
+    await db.query(`UPDATE dex_budget_trades SET sent_via = 'public', public_at = NULL WHERE id = $1`, [was.id]);
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), false, 'never sent: not on its way');
+    await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1`, [was.id]);
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), true, 'marked as sent the usual way: it may be out');
+    await db.query(`UPDATE dex_budget_trades SET sent_via = $2, public_at = $3 WHERE id = $1`, [was.id, was.sent_via, was.public_at]);
   }
 
   // ── 3. Refusals: far over the wallet's price; a coin with no pool; a budget whose checker isn't the service's ──
@@ -441,8 +458,8 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     }
     // The public send errs after the relays: kept as sent when the node already has it or its nonce is used. Any other
     // error fails it when every relay plainly refused it (so an exit isn't held for 30 minutes behind a nonce nothing
-    // holds); after a relay that didn't answer plainly (it may hold it), it's kept as sent with a no-op decided in its place.
-    const publicErr = async (relay, error, state, what, hh, noopDue = false) => {
+    // holds). After a relay that didn't answer plainly it isn't sent the usual way here at all (the block after these).
+    const publicErr = async (relay, error, state, what, hh) => {
       relayAt = soon(); relayAsked = 0;
       privateSend._setTransport(relay);
       // The error as ethers makes it from the node's reply ("already known" becomes "could not coalesce error").
@@ -452,15 +469,28 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       let r; try { r = await budgets.fireCopy(await signal('0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
       assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
       assert.equal((await last()).state, state, what);
-      assert.equal((await last()).noop_due, noopDue, `${what}: a no-op decided in its place only when a relay may hold it`);
+      assert.equal((await last()).noop_due, false, `${what}: no no-op decided (every relay plainly refused it)`);
       await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
     };
     const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
     const timesOut = async () => { relayAsked++; throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); };
     await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
     await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
-    await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
-    await publicErr(timesOut, 'insufficient funds for gas', 'sent', 'refused after a relay timed out: the relay may hold it', 'e5', true);
+    // No relay took it but one timed out (it may hold it): not sent the usual way at once, which would show it to the
+    // public mempool (#238 review). Kept as sent privately, its nonce kept, for confirmTrades to send the usual way after
+    // the grace period (below) or put a no-op in its place.
+    {
+      relayAsked = 0;
+      privateSend._setTransport(timesOut);
+      const sentNow = chain.sent.length;
+      const r = await budgets.fireCopy(await signal('0x' + 'e3'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.ok(!r.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r)}`);
+      assert.equal(chain.sent.length, sentNow, 'not sent the usual way at once');
+      const t3 = (await db.query(`SELECT state, sent_via, public_at, noop_due FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+      assert.deepEqual([t3.state, t3.sent_via, t3.public_at, t3.noop_due], ['sent', 'private', null, false], 'left to confirmTrades after the grace period');
+      await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
+    }
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
     // The usual way can't be reached after the relays refused it: a relay or the node may have it. Kept as sent and due
     // a retry (confirmTrades sends it again while it's under 30 minutes old), not failed.

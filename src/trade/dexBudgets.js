@@ -393,21 +393,21 @@ async function send(chain, contract, exec, data, record) {
     return true;
   }).catch(err => { if (err === late) return false; throw err; });
   if (!recorded) return null;
-  let unsure = false;
   if (relays.length) {
     const sent = await privateSend.sendEvm(chain, raw);
-    unsure = sent.unsure;
     if (sent.accepted.length) { await db.query('UPDATE dex_budget_trades SET relays = $2 WHERE tx_hash = $1', [hash, JSON.stringify(sent.accepted)]); return hash; }
-    // Every relay refused it (or didn't answer): sent publicly, its first send that can land, but not a buy under
-    // RektBull's emergency stop (read again now, after the wait on the relays) or past a copy's deadline. Such a buy,
-    // if every relay plainly refused it, is marked failed (its nonce is free again: nextNonce counts only trades still
-    // sent, and none was signed after it under the lock) and its position read back from the chain; not if
-    // confirmTrades has already sent it publicly or put a no-op at its nonce (that no-op may still land). One a relay
-    // didn't answer plainly about may be held there: kept as sent (its nonce kept), not sent publicly, and
-    // confirmTrades puts a no-op at its nonce after the grace period.
+    // No relay took it, but one didn't answer plainly (a timeout, a lost connection, a 5xx): that relay may hold it, so
+    // it isn't sent the usual way now, which would show it to the public mempool the relays are there to keep it from
+    // (#238 review). It stays sent (its nonce kept), and confirmTrades sends it the usual way after the grace period
+    // (PRIVATE_SEND_GRACE_MS_ETHEREUM on Ethereum), or puts a no-op at its nonce if it may no longer be sent.
+    if (sent.unsure) return hash;
+    // Every relay plainly refused it: sent publicly, its first send that can land, but not a buy under RektBull's
+    // emergency stop (read again now, after the wait on the relays) or past a copy's deadline. Such a buy is marked
+    // failed (its nonce is free again: nextNonce counts only trades still sent, and none was signed after it under the
+    // lock) and its position read back from the chain; not if confirmTrades has already sent it publicly or put a no-op
+    // at its nonce (that no-op may still land).
     const held = record.side === 'buy' && ((await pastDeadline(record.notAfter)) ? 'its deadline had passed' : (await require('../admin/stops').isStopped('auto_trading')) ? 'RektBull\'s emergency stop is on' : null);
     if (held) {
-      if (sent.unsure) return hash;
       const marked = await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND public_at IS NULL AND noop_tx IS NULL`, [hash, `not sent: every private relay refused it, and ${held}`]);
       if (!marked.rowCount) return hash;
       if (positionId) await syncPosition(positionId).catch(err => logger.warn('dex budgets: a position wasn\'t read back', { position: positionId, error: err.message }));
@@ -434,15 +434,8 @@ async function send(chain, contract, exec, data, record) {
   // The RPC couldn't be reached: a relay or the node may have it. Kept as sent (public_retry still set), and sent the
   // usual way again by confirmTrades while it's under 30 minutes old.
   if (privateSend.unreachable(err)) { logger.warn('dex budgets: the usual way couldn\'t be reached after the relays; trying again', { tx: hash, error: m.slice(0, 200) }); return hash; }
-  // Refused, after a relay that didn't answer plainly: that relay may still hold it, so its nonce may still be used. Kept
-  // as sent, with a no-op decided in its place (noop_due), which confirmTrades signs and sends at its next pass.
-  if (unsure) {
-    await db.query(`UPDATE dex_budget_trades SET noop_due = true WHERE tx_hash = $1 AND state = 'sent'`, [hash]);
-    await done();
-    logger.warn('dex budgets: the usual way refused a trade a relay may hold; a no-op in its place', { tx: hash, error: m.slice(0, 200) });
-    return hash;
-  }
-  // Any other refusal fails it, as before: keeping it would hold its nonce, and every later trade and exit behind it,
+  // A refusal here fails it (only every relay's plain refusal, or no relay at all, comes this far: one a relay may hold
+  // is left to confirmTrades, above): keeping it would hold its nonce, and every later trade and exit behind it,
   // for up to 30 minutes on a transaction nothing may hold. Never while a no-op is out at its nonce (confirmTrades may
   // have put one there meanwhile): it may still land.
   await db.query(`UPDATE dex_budget_trades SET state = 'failed', error = $2 WHERE tx_hash = $1 AND state = 'sent' AND noop_tx IS NULL`, [hash, `not sent: ${m}`.slice(0, 500)]);
@@ -462,10 +455,7 @@ async function buyInto(b, m, contract, exec) {
   // the position, which its exits follow. A later copy recorded while an earlier buy is still sent (not landed, or a
   // relay holding it) would take that over, and if only the earlier one landed, the position would follow the wrong
   // wallet. Read under the sender's lock (withSender), so no other copy is recorded meanwhile.
-  const { rows: [onItsWay] } = await db.query(
-    `SELECT 1 FROM dex_budget_trades t JOIN dex_budget_positions p ON p.id = t.position_id
-     WHERE p.chain = $1 AND p.owner = $2 AND p.token = $3 AND t.side = 'buy' AND t.state = 'sent' LIMIT 1`, [chain, b.owner, m.token]);
-  if (onItsWay) return { budget: b.id, skipped: 'a buy of this coin for this budget is still on its way: one copy of a coin at a time, so its exits follow the wallet that buy copied' };
+  if (await buyOnItsWay(chain, b.owner, m.token)) return { budget: b.id, skipped: 'a buy of this coin for this budget is still on its way: one copy of a coin at a time, so its exits follow the wallet that buy copied' };
   const q = quoteBy(chain, b.quote);
   const [ob, recent, pos, held, allowed, decimals, supply] = await Promise.all([
     read(chain, contract, B, 'budgets', [id]), read(chain, contract, B, 'recentOf', [id]), read(chain, contract, B, 'positions', [b.owner, m.token]),
@@ -946,6 +936,20 @@ async function confirmTrades() {
   }
 }
 
+/**
+ * Whether a budget's buy of this coin is still on its way (#238 review): sent and not settled, and one that may be out,
+ * as confirmTrades follows it (sent privately, which a relay may hold and confirmTrades sends the usual way after the
+ * grace period, or marked as sent the usual way before that send). One recorded but never sent (no relay, and the
+ * worker stopped before the usual send) holds no nonce and is never sent, so it doesn't keep a later copy out.
+ */
+async function buyOnItsWay(chain, owner, token) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM dex_budget_trades t JOIN dex_budget_positions p ON p.id = t.position_id
+     WHERE p.chain = $1 AND p.owner = $2 AND p.token = $3 AND t.side = 'buy' AND t.state = 'sent'
+       AND t.raw_tx IS NOT NULL AND (t.sent_via = 'private' OR t.public_at IS NOT NULL) LIMIT 1`, [chain, owner, token]);
+  return rows.length > 0;
+}
+
 async function syncPosition(id, soldFor = null) {
   const { rows: [p] } = await db.query('SELECT p.*, b.contract, b.budget_id AS onchain_budget FROM dex_budget_positions p JOIN dex_budgets b ON b.id = p.budget_id WHERE p.id = $1', [id]);
   if (!p) return;
@@ -957,7 +961,10 @@ async function syncPosition(id, soldFor = null) {
   if (BigInt(pos.budgetId) !== 0n && BigInt(pos.amount) > 0n) {
     await db.query(`UPDATE dex_budget_positions SET amount = $2, cost = $3, state = 'open' WHERE id = $1`, [id, pos.amount.toString(), pos.cost.toString()]);
   } else if (p.state === 'open' && BigInt(p.amount) === 0n) {
-    await db.query('DELETE FROM dex_budget_positions WHERE id = $1', [id]);
+    // Never while a buy of it is still on its way (one recorded after the trade this read follows, under the sender's
+    // lock): deleting it would unlink that buy's record, and its exits wouldn't follow the copied wallet once it landed
+    // (#238 review). It's read back again once that buy is settled.
+    await db.query(`DELETE FROM dex_budget_positions p WHERE p.id = $1 AND NOT EXISTS (SELECT 1 FROM dex_budget_trades t WHERE t.position_id = p.id AND t.state = 'sent')`, [id]);
   } else if (p.state === 'open') {
     await db.query(`UPDATE dex_budget_positions SET state = $2, exit_reason = COALESCE($3, exit_reason), closed_at = now() WHERE id = $1`, [id, soldFor ? 'closed' : 'withdrawn', soldFor]);
   }
@@ -1237,7 +1244,7 @@ async function list(account) {
 
 module.exports = {
   DEFAULTS, COPY_CHANNEL, EXIT_CHANNEL, COPY_MAX_AGE_S, LOCK_ID, CHAINS,
-  config, ready, contractCheck, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, missedSales, fireCopy,
+  config, ready, contractCheck, _buyOnItsWay: buyOnItsWay, quotesOf, routesOf, routeFor, simulateBuy, simulateSale, onFollowedBuy, copySellSignal, missedSales, fireCopy,
   exitReason, valueOf, exits, confirmTrades, syncPosition, reconcile, tick, listen, unlisten,
   prepare, confirm, cancel, withdraw, setSettings, list, defaults, disclosure, nextNonce,
   _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },

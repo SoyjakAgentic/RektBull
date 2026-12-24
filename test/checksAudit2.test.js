@@ -209,8 +209,8 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
   const wasSleep = zeroex.setSleep(async ms => { slept.push(ms); });
   t.after(() => zeroex.setSleep(wasSleep));
   // 0x rate-limits every request: asked again twice (its plan counts in one-second windows), then given up.
-  let asked0x = 0;
-  const wasTransport = zeroex.setTransport(async () => { asked0x++; throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429, headers: {} } }); });
+  let asked0x = 0; const waits = [];
+  const wasTransport = zeroex.setTransport(async (_path, _q, timeout) => { asked0x++; waits.push(timeout); throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429, headers: {} } }); });
   t.after(() => zeroex.setTransport(wasTransport));
 
   const deepPool = '0x' + 'de'.repeat(20); // the coin's real market: Aerodrome's classic pool
@@ -252,9 +252,11 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
   await assert.rejects(service.checkEvm({ ...SELL, minOut: String(fairSale * 8005n / 10_000n) }, deps),
     /more than 3% under the best the same sale brings in the coin's pools on the contract's venues \(Aerodrome\)/);
   assert.equal(asked0x, 3, '0x asked once and again twice');
+  assert.deepEqual(waits, [5000, 5000, 5000], 'each ask waits at most 5 seconds, so the fallback fits in the trade service\'s 30 (#238 review)');
   assert.deepEqual(slept, [1000, 1000], 'a second apart, 0x counting requests in one-second windows');
   assert.equal(poolsAsked[0].provider, w.provider, 'the pools read on the checks service\'s own connection');
   assert.equal(poolsAsked[0].quote, WETH);
+  assert.deepEqual(poolsAsked[0].known, [route300], 'the sale\'s own route always among them');
   // Each simulation: from the position's executor, the contract's sale of exactly these coins, with a least out no
   // trade can meet, signed by the checker for that route alone.
   assert.equal(sims.length, 2);
@@ -270,7 +272,7 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
   const sale = await service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps);
   assert.equal(w.signer(sale, { sell: true, route: routeAero, amount: 1000n * E18, minOut: saleOut, seq: SEQ }), w.checker.address.toLowerCase());
   assert.match(sale.checks.at(-1).detail, /the best in its pools 396000000000000000/);
-  assert.match(sale.checks.at(-1).source, /base RPC \(the contract's simulation of this sale in each of the coin's 2 deepest pools on its venues; 0x couldn't price it: Request failed with status code 429\)/);
+  assert.match(sale.checks.at(-1).source, /base RPC \(the contract's simulation of this sale in each of the coin's 2 pools on its venues; 0x couldn't price it: Request failed with status code 429\)/);
   // A pool priced above the market can only raise the bar: the same ask is then refused against it.
   brings[rkey(route300)] = fairSale * 2n;
   await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps), /more than 3% under the best the same sale brings in the coin's pools on the contract's venues \(Uniswap v3\)/);
@@ -287,7 +289,34 @@ test('#238: when 0x can\'t price a pool sale (rate-limited past its retries, dow
   await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, deps),
     /couldn't be checked against 0x \(Request failed with status code 429\) or in the coin's pools on the contract's venues \(no pool's sale could be simulated \(Aerodrome: NotChecked\)\)\./);
   await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: String(saleOut) }, { ...deps, poolsOf: async () => ({ pools: [], unread: ['DexScreener\'s pair 0xab: timeout'] }) }),
-    /\(no pool of it could be read: DexScreener's pair 0xab: timeout\)/);
+    /\(not every pool of it could be read, and the one left out could be the best: DexScreener's pair 0xab: timeout\)/);
+
+  // #238 review (CodeRabbit's proof): six pools, the shallowest paying the most (100 against 82). A seventh, deeper pool
+  // paying 82 must not push it out of the reference: every pool found is simulated, so an ask of 81 is refused.
+  brings[rkey(routeAero)] = 82n; brings[rkey(route300)] = 82n;
+  const more = [];
+  for (const fee of [100, 500, 2500]) more.push({ venue: UNI3, fee, tickSpacing: 0, native: false, name: `Uniswap v3 ${fee}` });
+  const best = { venue: UNI3, fee: 200, tickSpacing: 0, native: false, name: 'Uniswap v3 200' };
+  for (const r of more) brings[rkey(r)] = 82n;
+  brings[rkey(best)] = 100n;
+  const seventh = { venue: UNI3, fee: 400, tickSpacing: 0, native: false, name: 'Uniswap v3 400' };
+  brings[rkey(seventh)] = 82n;
+  const six = [...listed.pools, ...more.map((r, i) => ({ ...r, depth: String(BigInt(50 - i) * E18) })), { ...best, depth: '1' }];
+  const seven = [{ ...seventh, depth: String(1000n * E18) }, ...six];
+  const asked = { route: routeAero };
+  await assert.rejects(service.checkEvm({ ...SELL, route: routeAero, minOut: '81' }, { ...deps, poolsOf: async () => ({ pools: six, unread: [] }), fairOut: async () => 90n }),
+    /more than 3% under the best the same sale brings in the coin's pools on the contract's venues \(Uniswap v3 200\) \(81 against 100\)/);
+  const n7 = sims.length;
+  await assert.rejects(service.checkEvm({ ...SELL, ...asked, minOut: '81' }, { ...deps, poolsOf: async () => ({ pools: seven, unread: [] }), fairOut: async () => 90n }),
+    /\(Uniswap v3 200\) \(81 against 100\)/, 'the deeper pool paying less doesn\'t lower the bar');
+  assert.equal(sims.length - n7, 7, 'all seven pools simulated');
+  // A simulation the node didn't answer refuses it: the pool left out could be the best.
+  const was = w.s.extra;
+  w.s.extra = async (c, to) => { if (to === w.contract && BUD.parseTransaction({ data: c.data }).args[2].fee === 200n) throw new Error('socket hang up'); return was(c, to); };
+  await assert.rejects(service.checkEvm({ ...SELL, ...asked, minOut: '81' }, { ...deps, poolsOf: async () => ({ pools: seven, unread: [] }), fairOut: async () => 90n }),
+    /\(Uniswap v3 200's sale couldn't be simulated: socket hang up\)/);
+  w.s.extra = was;
+  brings[rkey(routeAero)] = fairSale; brings[rkey(route300)] = fairSale * 80n / 100n;
 
   // 0x answering again: its price is the reference once more, and no pool is simulated.
   zeroex.setTransport(async (_path, q) => ({ liquidityAvailable: true, buyAmount: String(BigInt(q.sellAmount) / 2500n), sellAmount: String(q.sellAmount) }));

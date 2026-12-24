@@ -268,11 +268,14 @@ async function zeroExDepth({ chain, params, provider, coin, quote, minLiquidity 
  * routes through, less RektBull's 1% on a sale (a buy's fee is taken first) and any transfer tax 0x reports on the
  * coin. 0x is asked for a price only, no transaction (its /price, AllowanceHolder). Throws when 0x can't price it.
  */
+const ZEROEX_REFERENCE_TIMEOUT_MS = 5000;
 async function zeroExPrice({ params, side, coin, quote, amount, zeroex = require('../trade/zeroex') }) {
   const zx = require('../trade/dexBudgetZeroEx');
   const { FEE_BPS } = require('../trade/dexBudgetParams');
   const buy = side === 'buy';
-  const q = await zeroex.quote({ chainId: params.chainId, sellToken: buy ? quote : coin, buyToken: buy ? coin : quote, sellAmount: buy ? zx.buyToTrade(amount) : BigInt(amount), slippageBps: env.checksPoolGapBps, indicative: true });
+  // At most ZEROEX_REFERENCE_TIMEOUT_MS an ask: 0x hanging leaves a sale's fallback (every pool simulated) the rest of
+  // the trade service's 30 seconds, rather than a late answer each attempt (#238 review).
+  const q = await zeroex.quote({ chainId: params.chainId, sellToken: buy ? quote : coin, buyToken: buy ? coin : quote, sellAmount: buy ? zx.buyToTrade(amount) : BigInt(amount), slippageBps: env.checksPoolGapBps, indicative: true, timeoutMs: ZEROEX_REFERENCE_TIMEOUT_MS });
   let out = BigInt(q.buyAmount);
   if (q.taxBps > 0) out -= out * BigInt(Math.min(10_000, q.taxBps)) / 10_000n;
   if (!buy) out -= out * BigInt(FEE_BPS) / 10_000n;
@@ -286,33 +289,41 @@ async function zeroExPrice({ params, side, coin, quote, amount, zeroex = require
  * the position's executor, with this service's signature for a least out no trade can meet (it can never fill, as a
  * simulation's). The same rule as 0x's price then holds: the least out within CHECKS_POOL_PRICE_GAP_BPS of the best.
  * It sees only those venues' single pools (no split routes, no other DEX), so it can sit a little under 0x's price,
- * never above what the market pays there; a pool someone set up can only raise it. Only exits use it: a buy waits for
- * 0x. Throws when no pool's sale could be simulated. → { out, name, tried }
+ * never above what the market pays there. Every pool found is simulated, the sale's own route among them, so a pool
+ * someone adds can only raise the reference, never push a better one out (#238 review); and a pool that couldn't be
+ * read, or a simulation the node didn't answer, refuses it, since the one left out could be the best. A pool whose
+ * sale the contract or the pool refuses can't take the sale, so it isn't a reference. Only exits use it: a buy waits
+ * for 0x. → { out, name, tried }
  */
-const ONCHAIN_POOLS = 6; // the deepest pools of the coin simulated, at most
-async function onchainSaleBest({ chain, params, provider, contract, me, budgetId, coin, quote, owner, amount, seq, executor, deadline, poolsOf }) {
+const SIMULATE_AT_ONCE = 8; // simulations in flight at a time, so every pool fits in the trade service's 30 seconds
+// A call the node answered with a revert (the contract's error, or the pool's), as against no answer at all.
+const reverted = err => err?.code === 'CALL_EXCEPTION' || /^0x[0-9a-fA-F]*$/.test(String(err?.data ?? err?.info?.error?.data ?? err?.error?.data ?? ''));
+async function onchainSaleBest({ chain, params, provider, contract, me, budgetId, coin, quote, owner, amount, seq, executor, deadline, route, poolsOf }) {
   const tx = require('../trade/dexBudgetTx');
-  const listed = await poolsOf({ chain, provider, contract, token: coin, quote: String(quote).toLowerCase() });
-  const pools = listed.pools.filter(x => BigInt(x.depth) > 0n).slice(0, ONCHAIN_POOLS);
-  if (!pools.length) throw new Error(listed.unread.length ? `no pool of it could be read: ${listed.unread[0]}` : 'it has no pool on the contract\'s venues');
-  let best = null; let name = null; let why = null;
-  for (const x of pools) {
-    const route = { venue: Number(x.venue), fee: Number(x.fee || 0), tickSpacing: Number(x.tickSpacing || 0), native: !!x.native };
-    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: coin, route, sell: true, amount, minOut: MAX_UINT, seq, deadline, swapData: '0x' });
+  const listed = await poolsOf({ chain, provider, contract, token: coin, quote: String(quote).toLowerCase(), known: route ? [route] : [] });
+  if (listed.unread.length) throw new Error(`not every pool of it could be read, and the one left out could be the best: ${listed.unread[0]}`);
+  const pools = listed.pools.filter(x => BigInt(x.depth) > 0n);
+  if (!pools.length) throw new Error('it has no pool on the contract\'s venues');
+  const one = async x => {
+    const r = { venue: Number(x.venue), fee: Number(x.fee || 0), tickSpacing: Number(x.tickSpacing || 0), native: !!x.native };
+    const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: coin, route: r, sell: true, amount, minOut: MAX_UINT, seq, deadline, swapData: '0x' });
     const sig = await me.signDigest(digest, `dex_check:${chain}:sell:${budgetId}:reference`);
     try {
-      await provider.call({ from: executor, to: contract, data: tx.sellData(owner, coin, route, amount, MAX_UINT, deadline, sig, '0x') });
-      why = why || `${x.name}'s simulation didn't stop at its impossible minimum`;
+      await provider.call({ from: executor, to: contract, data: tx.sellData(owner, coin, r, amount, MAX_UINT, deadline, sig, '0x') });
+      return { why: `${x.name}'s simulation didn't stop at its impossible minimum` };
     } catch (err) {
+      if (!reverted(err)) throw new Error(`${x.name}'s sale couldn't be simulated: ${err.shortMessage || err.message}`);
       const e = tx.budgetError(tx.revertData(err));
-      if (e?.name === 'BelowMinimum' || e?.name === 'BelowFloor') {
-        const got = BigInt(e.args[0]);
-        if (best === null || got > best) { best = got; name = x.name; }
-      } else why = why || `${x.name}: ${e?.name || err.shortMessage || err.message}`;
+      if (e?.name === 'BelowMinimum' || e?.name === 'BelowFloor') return { got: BigInt(e.args[0]), name: x.name };
+      return { why: `${x.name}: ${e?.name || 'the pool refused it'}` };
     }
-  }
-  if (best === null || best <= 0n) throw new Error(`no pool's sale could be simulated (${why || 'each brought nothing'})`);
-  return { out: best, name, tried: pools.length };
+  };
+  const results = [];
+  for (let i = 0; i < pools.length; i += SIMULATE_AT_ONCE) results.push(...await Promise.all(pools.slice(i, i + SIMULATE_AT_ONCE).map(one)));
+  let best = null;
+  for (const r of results) if (r.got !== undefined && (best === null || r.got > best.got)) best = r;
+  if (!best || best.got <= 0n) throw new Error(`no pool's sale could be simulated (${results.find(r => r.why)?.why || 'each brought nothing'})`);
+  return { out: best.got, name: best.name, tried: pools.length };
 }
 
 // The checks service's own connection to each chain (its own RPC reads, never the trade service's).
@@ -461,11 +472,11 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
           if (side === 'buy') throw new CheckRefused(`The price couldn't be checked against 0x: ${why0x}.`, checks);
           // A sale (an exit) isn't held up by 0x alone (#238): its reference is then the best the same sale brings in the
           // coin's pools on the contract's venues, simulated by the contract on this service's own connection.
-          const best = await onchainBest({ chain, params, provider: p, contract, me, budgetId, coin: d.coin, quote, owner: String(req.owner), amount, seq, executor: position.executor, deadline: now() + env.checksTtlSeconds, poolsOf })
+          const best = await onchainBest({ chain, params, provider: p, contract, me, budgetId, coin: d.coin, quote, owner: String(req.owner), amount, seq, executor: position.executor, deadline: now() + env.checksTtlSeconds, route, poolsOf })
             .catch(e => { throw new CheckRefused(`The price couldn't be checked against 0x (${why0x}) or in the coin's pools on the contract's venues (${String(e.shortMessage || e.message).replace(/\.$/, '')}).`, checks); });
           poolRef = best.out;
           against = `the best the same sale brings in the coin's pools on the contract's venues (${best.name})`;
-          poolFrom = `${chain} RPC (the contract's simulation of this sale in each of the coin's ${best.tried} deepest pools on its venues; 0x couldn't price it: ${why0x})`;
+          poolFrom = `${chain} RPC (the contract's simulation of this sale in each of the coin's ${best.tried} pools on its venues; 0x couldn't price it: ${why0x})`;
         }
         const near = poolRef * BigInt(10_000 - env.checksPoolGapBps) / 10_000n;
         if (minOut < near) throw new CheckRefused(`Its least out is more than ${env.checksPoolGapBps / 100}% under ${against} (${minOut} against ${poolRef}).`, checks);

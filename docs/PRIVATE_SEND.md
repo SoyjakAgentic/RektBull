@@ -120,9 +120,14 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    fill: failed if every relay plainly refused it, kept otherwise. If the
    usual way can't be reached here, the trade or fill stays tracked and due
    a retry (`public_retry`), as in the confirmation pass. A trade the usual
-   way refuses is never failed while a no-op is out at its nonce. A budget
-   trade the usual way refuses here after a relay that didn't answer plainly
-   isn't failed either (that relay may hold it): a no-op is decided in its
+   way refuses is never failed while a no-op is out at its nonce. A DEX
+   budget trade (Ethereum's private route among them) that no relay took but
+   one didn't answer plainly about isn't sent the usual way here at all: that
+   relay may hold it, and the public mempool is what the relays keep it from.
+   It stays tracked, and the confirmation pass sends it the usual way after
+   the grace period, or puts a no-op at its nonce (#238 review). A meme
+   budget trade the usual way refuses here after a relay that didn't answer
+   plainly isn't failed (that relay may hold it): a no-op is decided in its
    place (`noop_due`), signed and sent by the confirmation pass. Nor is a
    budget trade sent the usual way here once the confirmation pass has
    decided a no-op in its place meanwhile, nor by the confirmation pass
