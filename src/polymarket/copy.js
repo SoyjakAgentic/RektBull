@@ -417,14 +417,14 @@ async function signalSide(id) {
  * One copy order per follow and signal. A copied sale that failed on a read, never signed (`retry_at` set), is the one
  * row a later try records over (retrySales): taken over in place, so the order is still the follow's one for that trade.
  */
-async function record(f, sess, sig, fields, client = db) {
+async function record(f, sess, sig, fields, client = db, { insertOnly = false } = {}) {
   const { rows: [r] } = await client.query(
     `INSERT INTO polymarket_copy_orders (id, account_id, follow_id, session_id, signal_id, side, market, asset_id, outcome, amount_usd, shares, price_limit, status, error, retry_at, attempt)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, CASE WHEN $15::boolean THEN now() + make_interval(secs => ${RETRY_AFTER_S}) END, $16)
-     ON CONFLICT (follow_id, signal_id) DO UPDATE SET session_id = EXCLUDED.session_id, amount_usd = EXCLUDED.amount_usd, shares = EXCLUDED.shares,
+     ON CONFLICT (follow_id, signal_id) DO ${insertOnly ? 'NOTHING' : `UPDATE SET session_id = EXCLUDED.session_id, amount_usd = EXCLUDED.amount_usd, shares = EXCLUDED.shares,
        price_limit = EXCLUDED.price_limit, status = EXCLUDED.status, error = EXCLUDED.error, retry_at = EXCLUDED.retry_at, created_at = now(), attempt = EXCLUDED.attempt
        WHERE polymarket_copy_orders.retry_at IS NOT NULL AND polymarket_copy_orders.status = 'failed' AND polymarket_copy_orders.side = 'SELL'
-         AND polymarket_copy_orders.order_hash IS NULL AND polymarket_copy_orders.signed_at IS NULL
+         AND polymarket_copy_orders.order_hash IS NULL AND polymarket_copy_orders.signed_at IS NULL`}
      RETURNING *`,
     [crypto.randomUUID(), f.account_id, f.id, sess?.id || null, sig.id, sig.side, sig.slug, sig.token_id, sig.outcome,
       fields.amount_usd ?? null, fields.shares ?? null, fields.price_limit ?? null, fields.status || 'sending', fields.error ? String(fields.error).slice(0, 300) : null,
@@ -755,7 +755,11 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
       logger.warn('Polymarket copy: the trader\'s shares couldn\'t be read from Polygon (the Data API\'s figure is used)', { leader: sig.leader, token: sig.token_id, error: err.message });
     }
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
-    if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
+    // Only while the row is still this try's: one a later try took over keeps that try's size (#228 review).
+    if (shares !== Number(row.shares)) {
+      const kept = await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1 AND attempt = $3', [row.id, shares, row.attempt]);
+      if (!kept.rowCount) throw new Superseded();
+    }
     let thin;
     try { thin = await thinRefusal(book, market, f, sess); } catch (err) {
       return finish(row, 'failed', { retry: true, error: `The trader sold, but your thin-books choice couldn't be read (${err.message}) and the book is thin: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
@@ -770,6 +774,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     }
     return await send(row, built, { exit: true, lease, priced: f, sizedAt });
   } catch (err) {
+    if (err instanceof Superseded) return { superseded: true }; // the row is the later try's now: it isn't touched
     if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
   }
@@ -835,11 +840,13 @@ async function wouldCopy(f, sig) {
  * A trade this read recorded but stopped before copying, its lease another read's by then (#206 review): only this read
  * would have copied it (the signal is recorded, so no other read takes it as new), and copying it now could land after
  * that read's later trades. Its alert, as for any trade, and a skipped copy that says why, if it would have copied it.
+ * Recorded only if the trade has no copy order yet: one it has is left as it is, such as a sale the copy pass's recovery
+ * queued to try again (retrySales), which this read's sender, stopped, handed over (#240 review).
  */
 async function stalled(f, sig) {
   await alert(f, sig);
   if (!(await wouldCopy(f, sig))) return null;
-  return record(f, null, sig, { status: 'skipped', error: STALLED[sig.side] });
+  return record(f, null, sig, { status: 'skipped', error: STALLED[sig.side] }, db, { insertOnly: true });
 }
 
 /**
@@ -1021,30 +1028,38 @@ async function fromFills(leader, fills, lease = readLease.UNFENCED) {
  * since: a later trade of theirs there is copied in its own order, never after a sale that came before it. A try that
  * fails on a read again is tried again; one with nothing left to sell stops trying. Returns how many were tried.
  */
+const KEY_ENDED = 'The trader sold, but automatic trading was stopped before RektBull could try again: nothing was sold, and it won\'t be tried again. Sell it on this page if you want out.';
 async function retrySales(leader, lease = readLease.UNFENCED) {
   // A sale a stopped (or stalled) service left 'sending' with nothing signed (#220 review). Its sender held this trader's
   // lease to record it; this pass holds it now, so that lease has lapsed, and a sender whose lease lapsed never posts
   // (its next lease.fence() fails, and lease.held() refuses once LEASE_S - POST_MARGIN_S has passed since its last
   // fence). With no hash kept, nothing was signed, so it was never sent: tried again now, as one that failed on a read
   // is. One with its hash kept may have gone out, and is read back instead (auto.reconcile). Only under a real lease.
+  // Its try is retired in the same write (a new attempt): should its sender ever go on, what it writes after (its hash,
+  // its shares, a result, or 'skipped' for a lost lease) lands nowhere, and the retry stays due (#228 review).
   if (lease !== readLease.UNFENCED) {
     await db.query(
-      `UPDATE polymarket_copy_orders o SET status = 'failed', retry_at = now(),
+      `UPDATE polymarket_copy_orders o SET status = 'failed', retry_at = now(), attempt = gen_random_uuid(),
          error = 'The trader sold, but RektBull stopped before selling it: nothing was sold yet. RektBull tries again while the trader''s sale is recent; sell it on this page if you want out now.'
        FROM polymarket_copy_signals s
        WHERE s.id = o.signal_id AND s.leader = $1 AND o.side = 'SELL' AND o.status = 'sending' AND o.order_hash IS NULL AND o.signed_at IS NULL
          AND o.created_at < now() - make_interval(secs => $2)`, [leader, STOPPED_AFTER_S]);
   }
+  // A retry belongs to the automatic trading it was recorded under: once the account's key was revoked after it (the user
+  // stopped automatic trading, or unlinked the wallet), it's never tried, even under a key authorized since (#240 review).
   const { rows } = await db.query(
-    `SELECT o.id AS copy_order_id, o.follow_id AS copy_follow_id, s.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
+    `SELECT o.id AS copy_order_id, o.follow_id AS copy_follow_id,
+       EXISTS (SELECT 1 FROM polymarket_sessions ps WHERE ps.account_id = o.account_id AND ps.status = 'revoked' AND ps.ended_at >= o.created_at) AS copy_key_ended,
+       s.* FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
      WHERE s.leader = $1 AND o.side = 'SELL' AND o.status = 'failed' AND o.retry_at <= now() AND o.order_hash IS NULL AND o.signed_at IS NULL
        AND s.traded_at > extract(epoch from now()) - $2
        AND NOT ${LATER_TRADE}
      ORDER BY s.traded_at, s.id LIMIT 20`, [leader, env.polymarketCopyMaxAgeS]);
   let n = 0;
-  for (const { copy_order_id: id, copy_follow_id: followId, ...sig } of rows) {
+  for (const { copy_order_id: id, copy_follow_id: followId, copy_key_ended: keyEnded, ...sig } of rows) {
     // Only the schedule this pass found due: one a later pass set since (it took the trader over) is left for it.
-    const stopTrying = () => db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL WHERE id = $1 AND status = 'failed' AND retry_at <= now()`, [id]);
+    const stopTrying = (error = null) => db.query(`UPDATE polymarket_copy_orders SET retry_at = NULL, error = COALESCE($2, error) WHERE id = $1 AND status = 'failed' AND retry_at <= now()`, [id, error]);
+    if (keyEnded) { await stopTrying(KEY_ENDED); continue; }
     const { rows: [f] } = await db.query(`SELECT * FROM polymarket_copy_follows WHERE id = $1 AND status = 'active'`, [followId]);
     if (!f) { await stopTrying(); continue; }
     n += 1;
@@ -1156,9 +1171,11 @@ async function overview(account) {
     db.query(`SELECT s.* FROM polymarket_copy_signals s
       WHERE s.leader IN (SELECT leader FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active')
         AND s.created_at > now() - interval '7 days' ORDER BY s.traded_at DESC LIMIT 60`, [account.id]),
-    // Whether a failed sale will be tried again, and until when (#220 review): the same rule retrySales goes by.
+    // Whether a failed sale will be tried again, and until when (#220 review): the same rule retrySales goes by, which
+    // needs the try due while the trader's sale is still recent, so one due only after that isn't announced (#228 review).
     db.query(`SELECT o.*, CASE WHEN o.side = 'SELL' AND o.status = 'failed' AND o.retry_at IS NOT NULL AND o.order_hash IS NULL AND o.signed_at IS NULL
-                 AND s.traded_at > extract(epoch from now()) - $2 AND NOT ${LATER_TRADE} THEN to_timestamp(s.traded_at + $2) END AS retry_until
+                 AND s.traded_at > extract(epoch from now()) - $2 AND o.retry_at < to_timestamp(s.traded_at + $2) AND NOT ${LATER_TRADE}
+                 THEN to_timestamp(s.traded_at + $2) END AS retry_until
       FROM polymarket_copy_orders o LEFT JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.account_id = $1 ORDER BY o.created_at DESC LIMIT 50`, [account.id, env.polymarketCopyMaxAgeS]),
   ]);
@@ -1221,5 +1238,5 @@ async function delays(days = 7) {
 module.exports = {
   CopyRefused, MAX_FOLLOWS, MIN_COPY_USD, status, leaders, trader, follow, update, stop, prepareCopy, signalSide, watch, watchOne, readNow, delays, tick, overview, adminSummary,
   groupTrades, groupFills, fromFills, leaderFrom, copiedShares, whyOff, autoWhyOff,
-  _send: send, _finish: finish, _claims: claims, _sale: SALE, retrySales,
+  _send: send, _finish: finish, _stalled: stalled, _claims: claims, _sale: SALE, retrySales,
 };
