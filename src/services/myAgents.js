@@ -259,13 +259,24 @@ async function update(accountId, agentId, body = {}) {
   }
   // Switched on (or its schedule changed): runs-here agents run on the next tick.
   const runSoon = a.runs_here && enabled && (!current?.enabled || body.every_hours !== undefined || body.tokens !== undefined);
-  await db.query(
+  // Only what this request sets is written over the stored row, so a change made meanwhile elsewhere (a coin added from
+  // the Live card, a switch in another tab) isn't undone by values read before it. A new token list replaces the one it
+  // was edited from, and only that one: if the list changed meanwhile, it's refused (reload and edit again).
+  const { rowCount } = await db.query(
     `INSERT INTO agent_settings (account_id, agent, enabled, every_hours, settings, next_run_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, now(), now())
-     ON CONFLICT (account_id, agent) DO UPDATE SET enabled = $3, every_hours = $4, settings = $5, updated_at = now(),
-       next_run_at = CASE WHEN $6 THEN now() ELSE agent_settings.next_run_at END`,
-    [accountId, agentId, enabled, every, JSON.stringify(settings), runSoon],
+     ON CONFLICT (account_id, agent) DO UPDATE SET
+       enabled = CASE WHEN $7 THEN $3 ELSE agent_settings.enabled END,
+       every_hours = CASE WHEN $8 THEN $4 ELSE agent_settings.every_hours END,
+       settings = CASE WHEN $9 THEN jsonb_set(COALESCE(agent_settings.settings, '{}'::jsonb), '{tokens}', $5::jsonb->'tokens') ELSE agent_settings.settings END,
+       updated_at = now(),
+       next_run_at = CASE WHEN $6 THEN now() ELSE agent_settings.next_run_at END
+     WHERE NOT $9 OR (agent_settings.settings->'tokens') IS NOT DISTINCT FROM $10::jsonb`,
+    [accountId, agentId, enabled, every, JSON.stringify(settings), runSoon,
+      body.enabled !== undefined, body.every_hours !== undefined, body.tokens !== undefined,
+      current?.settings?.tokens === undefined ? null : JSON.stringify(current.settings.tokens)],
   );
+  if (!rowCount) throw new AgentsRefused(`${a.name}'s list changed since it was loaded (in another tab, or from the Live card): reload and try again.`, 409);
   if (agentId === 'wallet_guardian' && enabled && current && !current.enabled) {
     await db.query(`UPDATE monitored_wallets SET next_check_at = now(), last_error = NULL WHERE account_id = $1`, [accountId]);
   } else if (agentId === 'wallet_guardian' && body.every_hours !== undefined) {

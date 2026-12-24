@@ -134,6 +134,8 @@
   // Shown as on only while the agent is: switched off, a listed coin offers the button again (an add switches it on).
   const keepGrad = r => { gradWatched.clear(); if (r.enabled) for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
   async function loadGradWatch() {
+    // Signed out (or another account): nothing shows as on; the Live card's next redraw (every 10 seconds) shows the buttons.
+    gradWatched.clear();
     if (!window.RB.signedIn()) return;
     try { keepGrad(await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
   }
