@@ -563,9 +563,10 @@ impossible:
 |---|---|
 | Per trade, per rolling period (amount and count), total, at most 30 days; the market-cap ceiling on what was paid; the coins only to the user's hold; exits only to the user, never below cost less `maxLossBps` | The contract, as for launchpads |
 | Only a pool a pinned factory records for the coin and the quote asset (a v4 pool: one with no hook, initialised); every call built by the contract, never a pool or calldata a caller names | The contract (fixed at deployment) |
-| **A second key's signature on every buy and every sale, of that exact trade, once:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, the side, the exact amount, the least it must deliver (which the checks service prices itself), and a sequence number (the budget's `totalUsed` for a buy, the position's amount for a sale), good for at most 15 minutes and used once (`checkUsed`; Opus 5.5 audit, OP-1). A stolen executor key alone can't buy a coin the checks didn't pass, reuse a published signature for another amount or a lower least out, or sell a position into a pool someone set up. The position keeps its checker, so its sales still work after the budget is cancelled. The user's own withdrawal needs neither key | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
+| **A second key's signature on every buy and every sale, of that exact trade, once:** the budget names a `checker` (RektBull's checks key, KMS, in a service apart from the executor's), which signs an EIP-712 `Check` for this budget, coin, venue and pool, the side, the exact amount, the least it must deliver (which the checks service prices itself), and a sequence number (the budget's `totalUsed` for a buy; for a sale, the position's `trades`, a count of its buys and sales that only grows and outlives the position, and its amount), good for at most 15 minutes and used once (`checkUsed`; Opus 5.5 audit, OP-1; second audit, DB2-1). A signature with the most there is as its least out is a simulation's, which the checks service signs to price a trade: the contract never fills it (DB2-2). A stolen executor key alone can't buy a coin the checks didn't pass, reuse a published signature for another amount or a lower least out, or sell a position into a pool someone set up. The position keeps its checker, so its sales still work after the budget is cancelled. The user's own withdrawal needs neither key | The contract (`ECDSA`, the checker the user's budget names; it must differ from the executor) |
 | The pool's depth on the quote side, at its current price, at least the budget's `minLiquidity` (v4 and Slipstream pools that exist with nothing in them are refused) | The contract |
-| At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included. Not proof against manipulation: it reads the pool as it is, so a trade earlier in the same block moves its baseline (Opus 5.5 audit, OP-2); the signed least out is what holds the price | The contract |
+| At most `maxImpactBps` (at most 20%) between what the pool took and the coins' worth at the pool's price before the buy, the pool's own fee included. Not proof against manipulation: it reads the pool as it is, so a trade earlier in the same block moves its baseline (Opus 5.5 audit, OP-2); the signed least out is what holds the price | The contract, **on buys only** |
+| A sale's price: no price-impact check. A sale is bounded only by its floor and the checker's signed least out, which the checks service prices (second audit, DB2-4) | The checks service's least out; the contract's floor |
 | Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the contract**: the page must say so |
 
 **The worst case,** which the page must state: with both RektBull keys, someone could spend a budget, within its
@@ -576,7 +577,9 @@ quote asset and dollars). There is no owner, admin or upgrade path.
 - The depth of a v3 or v4 pool is virtual (in-range liquidity at the current price), not the tokens in it, so the same
   `minLiquidity` means less there than in a v2 pool (OP-5).
 - A signature made ahead of time works later only if the budget (or position) hasn't traded since: its sequence number
-  is the state it was signed for. The checks service signs only for a trade it is asked for now (OP-3).
+  is the state it was signed for, and it only grows, so a signature never works again once that state has passed, even
+  when a position trades back to the amount it was signed at, or closes and reopens there (DB2-1). The checks service
+  signs only for a trade it is asked for now (OP-3).
   Coins may be *checked* ahead of time (docs/SNIPER.md, "Checked ahead of time"): the trade service can tell the checks
   service which coins copies are likely to buy, so its sources are read early. It never signs ahead, and it runs the
   coin's checks again, on its own reads, for every trade it signs. A copy's followers are read while the coin is
@@ -650,7 +653,8 @@ pool on the venues above (a smaller DEX, or a pool in another quote asset). For 
   recipient and token still the hold's, passing a least out 20% under DexScreener's price. So the calldata is now 0x's
   own answer to the checks service, and the least out must be within `CHECKS_ZEROEX_PRICE_GAP_BPS` (1.5%) of that
   quote.
-- **What the contract no longer checks there:** the pool's depth and the price impact (it can't see where 0x routes).
+- **What the contract no longer checks there:** a buy's pool depth and price impact (it can't see where 0x routes; a
+  sale's price impact it never checks, on any venue).
   **The checks service checks them instead**, and the page says so: a buy needs DexScreener's liquidity for the coin,
   summed across all its pairs (not only the pool 0x routes through), the quote side (half of it), at least the budget's
   depth, and its least out within the budget's `maxImpactBps` of DexScreener's price (as well as within

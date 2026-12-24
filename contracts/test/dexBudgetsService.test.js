@@ -14,6 +14,8 @@ import { createRequire } from 'node:module';
 import { network } from 'hardhat';
 
 const require = createRequire(import.meta.url);
+// A sale's seq, as the contract computes it: the position's trades (they only grow), then its amount (DB2-1).
+const saleSeqOf = p => (BigInt(p.trades) << 128n) | BigInt(p.amount);
 const tx = require('../../src/trade/dexBudgetTx.js');
 const P = require('../../src/trade/dexBudgetParams.js');
 const { evmCheckDigest } = require('../../src/checks/evmCheck.js');
@@ -35,7 +37,7 @@ describe('the DEX budget service\'s calls, against the DEX Budgets contract on a
   // it can never fill.
   const signed = async (budgetId, r, sell, amount, minOut) => {
     const deadline = BigInt((await now()) + 120);
-    const seq = sell ? (await read('positions', [user.address, AERO])).amount : (await read('budgets', [budgetId])).totalUsed;
+    const seq = sell ? saleSeqOf(await read('positions', [user.address, AERO])) : (await read('budgets', [budgetId])).totalUsed;
     const digest = evmCheckDigest({ chainId: (await ethers.provider.getNetwork()).chainId, contract, budgetId, token: AERO, route: r, sell, amount, minOut, seq, deadline });
     return { deadline, sig: checker.signingKey.sign(digest).serialized };
   };

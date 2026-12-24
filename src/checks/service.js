@@ -165,7 +165,7 @@ async function checkSolana(req, { now = () => Math.floor(Date.now() / 1000), ord
 
 const DEX_BUDGETS_ABI = [
   'function budgets(uint256) view returns (address owner, uint64 validUntil, uint16 maxLossBps, uint16 maxImpactBps, uint8 maxBuys, address executor, uint32 periodSecs, address checker, address quote, uint128 perTradeMax, uint128 periodMax, uint128 totalMax, uint128 totalUsed, uint128 minLiquidity, uint256 maxMcap)',
-  'function positions(address, address) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
+  'function positions(address, address) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint32 trades, uint128 cost, uint128 amount)',
   'function poolOf(address token, address quote, (uint8 venue, uint24 fee, int24 tickSpacing, bool native) r) view returns (address)',
   'function holdOf(address owner) view returns (address)',
 ];
@@ -316,7 +316,8 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
       if (pos.budgetId !== budgetId) throw new CheckRefused('the position is another budget\'s');
       if (pos.checker.toLowerCase() !== me.address) throw new CheckRefused('the position doesn\'t name this service as its checker');
       if (amount > BigInt(pos.amount)) throw new CheckRefused('it sells more than the position holds');
-      quote = pos.quote; seq = BigInt(pos.amount); position = pos;
+      // Its seq, as the contract computes it: the position's trades (they only grow, DB2-1), then its amount.
+      quote = pos.quote; seq = (BigInt(pos.trades) << 128n) | BigInt(pos.amount); position = pos;
     }
     checks.push({ check: side === 'buy' ? 'budget' : 'position', ok: true, detail: 'names this service as its checker', source: `${chain} RPC (the contract)` });
     if (viaZeroEx) {
