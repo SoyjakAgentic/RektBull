@@ -90,9 +90,28 @@ const PAGES = {
       ['Which coins: the ones you hold through RektBull, and up to 10 you add', 'Your positions on the Trade and Launches desks, and your list'],
     ],
     faq: [
-      ['How quickly does an alert come?', 'pump.fun curves are read every 15 seconds. Virtuals\' and four.meme\'s are read from their contracts and kept for two minutes, so an alert there can be up to about two minutes behind.'],
+      ['Is it on already?', 'No: it\'s off until you switch it on, here or with “Alert me at graduation” on a coin. Once on, it also covers the coins you hold through RektBull.'],
+      ['How quickly does an alert come?', 'Each curve is read every 15 seconds: pump.fun\'s account on Solana, and Virtuals\' and four.meme\'s contracts, each read kept at most 30 seconds.'],
       ['Does it buy or sell for me?', 'No. An alert links the coin, or, for a coin you hold, a sale of all of it on the Trade desk for your wallet to review and sign.'],
       ['What does it cost?', 'Nothing: it\'s free for any signed-in wallet. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
+    ],
+  },
+  new_graduations: {
+    title: 'New Meme Coin Graduations, Checked | RektBull',
+    description: 'An alert when a pump.fun, four.meme or Virtuals coin graduates from its bonding curve and passes RektBull\'s token, bundle and mint checks.',
+    lead: 'an alert when a coin graduates and passes RektBull\'s checks',
+    checks: [
+      ['Which coins just graduated?', 'The launchpads themselves: Virtuals\' and four.meme\'s graduation events, and pump.fun\'s stream on Solana'],
+      ['Any critical or high risk in the token?', 'RektBull\'s token check'],
+      ['Was its launch bundled, or are insiders selling?', 'Launch Safety: the first hour\'s buyers and where their funds came from'],
+      ['On Solana, is a mint or freeze authority left?', 'Solana RPC (the mint)'],
+    ],
+    faq: [
+      ['Is it on already?', 'No: it\'s off until you switch it on, with one tap on the Launches page\'s “Just graduated” column or on its card on the AI agents page.'],
+      ['Does passing mean a coin is a good buy?', 'No. Graduating only means its curve sold out, and most new coins fall soon after. Passing means none of the checks found a risk; a coin whose check couldn\'t run isn\'t told. Nothing here is a recommendation or financial advice.'],
+      ['How many alerts?', 'At most 10 in any 24 hours, within a minute or so of each graduation. A coin seen more than 30 minutes after it graduated isn\'t told.'],
+      ['Does it buy for me?', 'No. An alert links the coin and a buy on the Trade desk for your wallet to review and sign. To buy at graduation automatically, within a budget your wallet signs, there\'s the graduation sniper.'],
+      ['What does it cost?', 'Nothing: it\'s free for any signed-in wallet. Trades carry RektBull\'s 1% fee.'],
     ],
   },
   meme_watch: {
