@@ -195,6 +195,10 @@ asset.
    own depth and price-impact checks. The copy is refused over the budget's ceiling, or more than the budget's
    **`max_slip_pct`** (10% by default) over what the copied wallet paid. That one setting is the "one tap": the user
    changes it, with the exits, without signing.
+   One copy of a coin is on its way at a time: while a budget's buy of it is still sent (not landed yet), another copy
+   of it is skipped. The position records the wallet and the buy it copied, and its exits follow that wallet; a later
+   copy recorded over an earlier one still on its way could leave it following the wrong one if only the earlier
+   landed (#238 review).
 5. **Sent** by the executor, with the least out that simulation less `SNIPER_SLIPPAGE_BPS`.
 
 **Exits.** The same rules as the other budgets (the wallet selling, take-profit, a stop-loss above the floor, a time

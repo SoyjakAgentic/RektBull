@@ -254,6 +254,17 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual([pos.route.venue, pos.pool, pos.copy_wallet], [AERO.venue, AERO_POOL, FOLLOWED]);
   assert.match((await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [s1])).rows[0].checks.find(c => c.check === 'pool').detail, /Aerodrome, the pool the wallet bought in/);
 
+  // While that buy is still on its way, another copy of the coin isn't made: it would take over the position's copied
+  // wallet and buy, and if only the first one landed, its exits would follow the wrong one (#238 review).
+  {
+    const before = chain.sent.length;
+    const again = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'a9'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 60 });
+    assert.match((await budgets.fireCopy(again)).results[0].skipped, /a buy of this coin for this budget is still on its way/);
+    assert.equal(chain.sent.length, before, 'nothing sent');
+    const { rows: [kept] } = await db.query('SELECT copy_wallet, copied_tx FROM dex_budget_positions WHERE token = $1', [COIN]);
+    assert.deepEqual([kept.copy_wallet, kept.copied_tx], [FOLLOWED, leaderTx], 'the position still follows the buy on its way');
+  }
+
   // ── 3. Refusals: far over the wallet's price; a coin with no pool; a budget whose checker isn't the service's ──
   const sent = chain.sent.length;
   await db.query(`UPDATE dex_budget_trades SET state = 'landed'`);
@@ -509,7 +520,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, not_after = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
     const row = async () => (await db.query(`SELECT state, public_at, public_retry, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
     chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
-    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    // The grace it waits is the one for how it was sent (#238 review: Ethereum's longer grace is only for a relay holding it).
+    const ps = require('../src/trade/privateSend'), grace0 = ps.graceMs, graces = [];
+    ps.graceMs = (...a) => { graces.push(a); return grace0(...a); };
+    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; ps.graceMs = grace0; }
+    assert.deepEqual(graces, [['base', 'private']], 'the grace for a trade sent privately on its chain');
     let tr = await row();
     assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
     // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
@@ -1006,6 +1021,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const laterBuy = await signal('0x' + 'c7'.repeat(32));
   await tradeRow('0x' + 'c7'.repeat(32), 'buy', 920);
   await tradeRow('0x' + 'c8'.repeat(32), 'sell', 919);
+  await db.query(`UPDATE dex_budget_trades SET state = 'landed' WHERE state = 'sent' AND side = 'buy'`); // the copy before it landed (one copy of a coin at a time)
   const copied = await budgets.fireCopy(laterBuy);
   assert.equal(copied.sent, 1, `an earlier sale recorded late: copied (${JSON.stringify(copied)})`);
   assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null, 'and no sale requested');
@@ -1051,6 +1067,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.receipts.set('0x' + 'd1'.repeat(32), { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
   const otherSig = await budgets.onFollowedBuy('base', { wallet: OTHER, token: COIN, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
   await db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, 960, 'buy', $3)`, [OTHER, '0x' + 'd1'.repeat(32), COIN]);
+  await db.query(`UPDATE dex_budget_trades SET state = 'landed' WHERE state = 'sent' AND side = 'buy'`); // the copy before it landed (one copy of a coin at a time)
   const otherR = await budgets.fireCopy(otherSig);
   assert.equal(otherR.sent, 1, JSON.stringify(otherR));
   const afterOther = (await db.query('SELECT copy_wallet, sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];

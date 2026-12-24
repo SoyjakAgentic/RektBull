@@ -422,6 +422,11 @@ test('#238 review: a Solana buy too is checked on a scan at most CHECKS_COIN_SCA
   assert.deepEqual(asked.pop(), { chain: 'solana', token: mint, ttl: 300 }, 'the checks service\'s age');
   await require('../src/trade/sniper').checkCoin(mint);
   assert.deepEqual(asked.pop(), { chain: 'solana', token: mint }, 'the sniper\'s own run: the scan\'s usual age');
+  // A setting of 0 (a fresh scan for every buy) holds on Solana too, as on EVM (#238 review).
+  env.checksCoinScanTtlSeconds = 0;
+  await service.coinChecks('solana', mint);
+  assert.deepEqual(asked.pop(), { chain: 'solana', token: mint, ttl: 0 }, 'a zero age is kept');
+  env.checksCoinScanTtlSeconds = 300;
 });
 
 test('#238 review: only a trade\'s sale is protective in the checks service; a hint saying side: sell isn\'t', async t => {

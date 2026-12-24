@@ -50,7 +50,9 @@ function relays(chain) {
 }
 
 /** How long a privately sent transaction is given before it goes the usual way too: longer on Ethereum. */
-const graceMs = chain => (chain === 'ethereum' ? env.privateSendGraceMsEthereum : env.privateSendGraceMs);
+// Ethereum's longer grace is for a relay holding the transaction: one sent only the usual way (no relay configured, so
+// recorded 'public') waits the usual grace before it's sent again, as on any chain (#238 review).
+const graceMs = (chain, via = 'private') => (chain === 'ethereum' && via !== 'public' ? env.privateSendGraceMsEthereum : env.privateSendGraceMs);
 
 /**
  * A signed EVM transaction to every privacy relay for its chain, at once:

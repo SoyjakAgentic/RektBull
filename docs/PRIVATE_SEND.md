@@ -86,7 +86,9 @@ broadcasting it, so there's nothing to watch.
   docs moved there from docs.cow.fi after it was acquired.
 - On Ethereum the grace before the usual way is `PRIVATE_SEND_GRACE_MS_ETHEREUM` (60 seconds, five blocks), not 12
   seconds. Each relay's builders win only some of the blocks, and the usual way is the public mempool the relays are
-  there to avoid. It is on for DEX budgets, the only automatic trades RektBull sends on Ethereum.
+  there to avoid. It is on for DEX budgets, the only automatic trades RektBull sends on Ethereum. It is the wait for a
+  relay holding the transaction: one sent only the usual way (no relay configured, so recorded as sent publicly) that
+  has to be sent again waits the usual 12 seconds, as on any chain (#238 review).
 
 PancakeSwap's and Merkle's pages didn't load when checked, so neither is a
 default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.

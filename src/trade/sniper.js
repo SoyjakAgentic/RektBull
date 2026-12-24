@@ -118,7 +118,7 @@ async function checkCoin(mint, { ttl } = {}) {
   const fail = reason => ({ passed: false, checks, reason });
   // Every read starts at once (docs/SNIPER.md, "Checked ahead of time"); they're judged in the same order as ever, and
   // the first that fails is the reason.
-  const riskP = require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint, ...(ttl ? { ttl } : {}) }).catch(err => ({ incomplete: err.message }));
+  const riskP = require('../services/dueDiligence').quickCheck({ chain: 'solana', token: mint, ...(ttl != null ? { ttl } : {}) }).catch(err => ({ incomplete: err.message }));
   const launchP = require('../services/launches').forTrade({ chain: 'solana', token: mint })
     .catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
   const flagsP = require('../services/solanaLaunches').mintFlags([mint]).catch(err => ({ [mint]: { not_checked: err.message } }));

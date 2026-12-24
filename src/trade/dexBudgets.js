@@ -458,6 +458,14 @@ const routeOnly = r => ({ venue: Number(r.venue), fee: Number(r.fee || 0), tickS
 async function buyInto(b, m, contract, exec) {
   const id = BigInt(b.budget_id);
   const chain = b.chain;
+  // One copy of a coin on its way at a time (#238 review): a copy records the wallet it copied, and the buy it copied, on
+  // the position, which its exits follow. A later copy recorded while an earlier buy is still sent (not landed, or a
+  // relay holding it) would take that over, and if only the earlier one landed, the position would follow the wrong
+  // wallet. Read under the sender's lock (withSender), so no other copy is recorded meanwhile.
+  const { rows: [onItsWay] } = await db.query(
+    `SELECT 1 FROM dex_budget_trades t JOIN dex_budget_positions p ON p.id = t.position_id
+     WHERE p.chain = $1 AND p.owner = $2 AND p.token = $3 AND t.side = 'buy' AND t.state = 'sent' LIMIT 1`, [chain, b.owner, m.token]);
+  if (onItsWay) return { budget: b.id, skipped: 'a buy of this coin for this budget is still on its way: one copy of a coin at a time, so its exits follow the wallet that buy copied' };
   const q = quoteBy(chain, b.quote);
   const [ob, recent, pos, held, allowed, decimals, supply] = await Promise.all([
     read(chain, contract, B, 'budgets', [id]), read(chain, contract, B, 'recentOf', [id]), read(chain, contract, B, 'positions', [b.owner, m.token]),
@@ -867,7 +875,7 @@ async function confirmTrades() {
       // have been sent the usual way, which its sender reads before marking a buy not sent.
       // Followed this way: sent privately, or sent the usual way (public_at, marked before that send).
       const tracked = t.raw_tx && (t.sent_via === 'private' || !!t.public_at);
-      const due = tracked && age > privateSend.graceMs(t.chain) && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
+      const due = tracked && age > privateSend.graceMs(t.chain, t.sent_via) && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
       if (tracked && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
         // trade lands (above). After 2 hours, it's failed only once the account's mined count is past its nonce; until

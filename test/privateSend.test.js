@@ -46,6 +46,9 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   assert.equal(env.privateSendGraceMsEthereum >= 60_000, true);
   assert.equal(ps.graceMs('bsc'), env.privateSendGraceMs);
   assert.equal(ps.graceMs(), env.privateSendGraceMs);
+  // Ethereum's longer grace is for a relay holding it: a trade sent only the usual way waits the usual grace (#238 review).
+  assert.equal(ps.graceMs('ethereum', 'private'), env.privateSendGraceMsEthereum);
+  assert.equal(ps.graceMs('ethereum', 'public'), env.privateSendGraceMs);
   assert.equal(defaults({ KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION: 'projects/p/k/1' })[0].bsc.length, 2, 'the budgets\' executor key too (Meme and DEX Budgets)');
   const regions = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'].map(r => `https://${r}.mainnet.block-engine.jito.wtf`);
   assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, regions.join(',')], 'Jito\'s 8 regions, nearest us-central1 first');
