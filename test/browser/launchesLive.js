@@ -118,6 +118,27 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
     console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
 
+    // A read still on its way when the session ends (here a 401; connecting another wallet is the same) is dropped: the
+    // card doesn't show the earlier session's coins as on.
+    await db.query(`UPDATE agent_settings SET enabled = true WHERE account_id = $1 AND agent = 'graduation_watch'`, [acct.id]);
+    let hold;
+    const heldRead = new Promise(r => { hold = r; });
+    await page.route('**/v1/graduation-watch', route => hold(route));
+    await page.reload();
+    const held = await heldRead;
+    await page.route('**/v1/my-agents', route => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"unauthorized"}' }));
+    await page.evaluate(() => window.RB.api('GET', '/v1/my-agents').catch(() => null));
+    assert.equal(await page.evaluate(() => window.RB.signedIn()), false, 'the 401 ended the session');
+    await page.unroute('**/v1/my-agents');
+    const answered = page.waitForResponse('**/v1/graduation-watch');
+    await held.continue();
+    await answered;
+    await page.clock.runFor(10500);
+    await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
+    assert.equal(await page.locator('#v-near .grad-on').count(), 0, 'nothing shown as on for the session that ended');
+    await page.unroute('**/v1/graduation-watch');
+    console.log('✔ a read answered after the session ended isn\'t shown');
+
     await page.selectOption('#v-chain', 'bsc');
     await page.locator('#v-new .live-top strong', { hasText: 'FOUR' }).waitFor();
     assert.equal(await page.locator('#v-new li.fresh').count(), 0, 'switching network isn\'t "new"');

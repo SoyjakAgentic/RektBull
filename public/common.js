@@ -43,7 +43,7 @@
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && state.token && !path.startsWith('/v1/auth/')) { forget(); render(); }
+    if (res.status === 401 && state.token && !path.startsWith('/v1/auth/')) { forget(); render(); notify(); } // signed out: the listeners hear it
     if (!res.ok) throw Object.assign(new Error(data.message || data.error || res.statusText), { status: res.status, data });
     return data;
   }
@@ -262,6 +262,7 @@
   }
 
   async function connect(w) {
+    let dropped = false; // another wallet than the one signed in: the session ends, and the listeners hear it
     try {
       if (w.kind === 'solana') {
         const res = await w.wallet.features['standard:connect'].connect();
@@ -269,17 +270,18 @@
         const account = accts.find(x => (x.chains || []).includes(SOL_CHAIN)) || accts[0];
         if (!account) throw new Error('The wallet didn\'t share a Solana account.');
         state.sol = { wallet: w.wallet, account, address: account.address };
-        if (state.kind === 'solana' && state.signedAs && state.signedAs !== account.address) forget();
+        if (state.kind === 'solana' && state.signedAs && state.signedAs !== account.address) { dropped = !!state.token; forget(); }
       } else {
         state.wallet = w; state.provider = w.provider;
         const [addr] = await request('eth_requestAccounts');
-        if (state.kind === 'evm' && state.signedAs && state.signedAs.toLowerCase() !== addr.toLowerCase()) forget();
+        if (state.kind === 'evm' && state.signedAs && state.signedAs.toLowerCase() !== addr.toLowerCase()) { dropped = !!state.token; forget(); }
         state.address = addr;
       }
       render();
       if ($('connect-msg')) say('connect-msg', state.token ? 'Signed in.' : 'Connected. Now sign in: it only proves you own this wallet, and costs nothing.');
-      if (state.token) notify();
+      if (state.token || dropped) notify();
     } catch (err) {
+      if (dropped) notify();
       if (w.kind === 'solana') state.sol = null; else { state.provider = null; state.wallet = null; }
       render(); tell(cancelled(err) ? 'You cancelled in your wallet.' : err.message, 'bad');
     }
