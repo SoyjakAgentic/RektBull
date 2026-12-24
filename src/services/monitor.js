@@ -233,7 +233,9 @@ async function alerts(accountId, { unreadOnly = false } = {}) {
   const { rows } = await db.query(
     `SELECT id, wallet, kind, severity, title, detail, created_at, read_at FROM monitor_alerts
      WHERE account_id = $1 ${unreadOnly ? 'AND read_at IS NULL' : ''} ORDER BY created_at DESC, id DESC LIMIT 100`, [accountId]);
-  return rows;
+  // An agent's alert links what it offers (its coin, a sale or buy to review); the risk monitor's own, the approval cleanup.
+  const { links } = require('../alerts/format');
+  return rows.map(r => { const l = links(r); return l ? { ...r, links: l } : r; });
 }
 
 async function markRead(accountId, ids) {

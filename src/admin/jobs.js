@@ -23,6 +23,7 @@ const JOBS = {
   channel_poster: { every_ms: 30 * 60 * 1000, role: 'worker', what: 'Channel Poster drafts' },
   wallet_tracker: { every_ms: 5 * 1000, role: 'worker', what: 'Reads followed wallets\' trades (Wallet Tracker): due chains only, once a minute where they\'re pushed' },
   graduation_watch: { every_ms: 15 * 1000, role: 'worker', what: 'Watched and held coins\' bonding curves (Graduation Watch)' },
+  new_graduations: { every_ms: 30 * 1000, role: 'worker', what: 'Coins that just graduated, checked, and told (New Graduations)' },
   alerts: { every_ms: 5 * 1000, role: 'worker', what: 'Sends alerts (Telegram, email, push)' },
   trade: { every_ms: null, role: 'trade', what: 'Trades, exits and automatic yield moves' },
   hl_telegram_cancelled: { every_ms: null, role: 'trade', what: 'Tells Telegram chats their queued perps order was cancelled' },

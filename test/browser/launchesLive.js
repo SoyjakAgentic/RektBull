@@ -14,7 +14,9 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
+// One user's page makes more reads a minute here than a person would (each step reloads it, the clock runs fast): the
+// limit per address is raised, as for the predictions page's script.
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMIT_PER_MINUTE: '600' });
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 const ago = s => new Date(Date.now() - s * 1000).toISOString();
 
@@ -117,6 +119,16 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.reload();
     await page.locator('#v-near li:first-child button', { hasText: 'Alert me at graduation' }).waitFor();
     console.log('✔ "Alert me at graduation": the coin added to Graduation Watch, shown as on after a reload');
+
+    // New Graduations: one tap above "Just graduated" switches the agent on; shown as on after a reload.
+    await page.locator('#v-newgrad button', { hasText: 'Tell me about new graduations' }).click();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    assert.match(await page.textContent('#v-msg'), /New Graduations is on: an alert when a coin graduates and passes RektBull's checks, at most 10 a day/);
+    const { rows: [ng] } = await db.query(`SELECT enabled FROM agent_settings WHERE account_id = $1 AND agent = 'new_graduations'`, [acct.id]);
+    assert.equal(ng.enabled, true);
+    await page.reload();
+    await page.locator('#v-newgrad a', { hasText: 'Change it' }).waitFor();
+    console.log('✔ "Tell me about new graduations": New Graduations switched on with one tap');
 
     // A read still on its way when the session ends (here a 401; connecting another wallet is the same) is dropped: the
     // card doesn't show the earlier session's coins as on.

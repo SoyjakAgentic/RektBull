@@ -27,6 +27,7 @@ const AGENT_LINKS = {
   agent_paused: { action: 'See your agents', path: () => '/agents#yours' },
   meme_watch: { action: 'Review the sell', path: a => a.detail?.sell || '/trade' },
   graduation_watch: { action: a => (a.detail?.sell ? 'Review the sell' : 'See the token'), path: a => a.detail?.sell || a.detail?.link || '/launches#live-card' },
+  new_graduations: { action: 'See the coin', path: a => a.detail?.link || '/launches#live-card' },
   perps_guard: { action: a => (a.detail?.has_fix ? 'Review the fix' : 'See your position'), path: () => '/perps#protect-card' },
   gmx_copy: { action: a => (a.detail?.kind === 'close' ? 'Review and close yours' : 'Review and copy'), path: a => a.detail?.link || '/gmx#copy-card' },
   polymarket_copy: { action: a => (a.detail?.automatic ? 'See what was copied' : 'Review and copy'), path: a => a.detail?.link || '/predictions#copy-card' },
@@ -44,17 +45,22 @@ function message(alert) {
     return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/research#review`, action: 'Review and publish' };
   }
   // A followed wallet's trade is a signal, not a risk: its severity is only named when the token check found a critical risk.
-  const plain = ['wallet_trade', 'polymarket_copy', 'gmx_copy', 'graduation_watch'].includes(alert.kind) && alert.severity === 'medium';
+  const plain = ['wallet_trade', 'polymarket_copy', 'gmx_copy', 'graduation_watch', 'new_graduations'].includes(alert.kind) && alert.severity === 'medium';
   const lines = [
     plain ? alert.title : `${SEVERITY[alert.severity] || alert.severity}: ${alert.title}`,
     `Wallet ${short(alert.wallet)}`,
     ...reasons(alert),
   ];
   const agent = AGENT_LINKS[alert.kind];
+  // A second action the alert offers (New Graduations' buy) goes in the text, since most channels' messages have one
+  // button; a browser notification also shows it as a button of its own (more).
+  const more = (alert.detail?.links || []).slice(1).map(l => ({ label: l.label, url: `${env.publicUrl}${l.path}` }));
+  for (const l of more) lines.push(`${l.label}: ${l.url}`);
   if (agent) {
     return {
       subject: (plain ? `RektBull: ${alert.title}` : `RektBull ${alert.severity === 'info' || alert.severity === 'low' ? '' : `${SEVERITY[alert.severity]} `}alert: ${alert.title}`).slice(0, 150),
       text: lines.join('\n'), url: `${env.publicUrl}${agent.path(alert)}`, action: typeof agent.action === 'function' ? agent.action(alert) : agent.action,
+      ...(more.length ? { more } : {}),
     };
   }
   const yieldRisk = alert.kind === 'yield_risk';
@@ -81,4 +87,15 @@ function emailHtml(m, unsubscribeUrl) {
     + `<a href="${escapeHtml(unsubscribeUrl)}" style="color:#5d6673">Stop these emails</a>.</p></div>`;
 }
 
-module.exports = { message, emailHtml, escapeHtml, reviewUrl };
+/**
+ * What an agent's alert offers in the inbox, [{ label, path }]: the alert's own links if it has them, else its agent's
+ * action. Null for the risk monitor's own alerts (the inbox offers their approval cleanup).
+ */
+function links(alert) {
+  if (Array.isArray(alert.detail?.links) && alert.detail.links.length) return alert.detail.links.filter(l => typeof l.path === 'string' && l.path.startsWith('/'));
+  const agent = AGENT_LINKS[alert.kind];
+  if (!agent) return null;
+  return [{ label: typeof agent.action === 'function' ? agent.action(alert) : agent.action, path: agent.path(alert) }];
+}
+
+module.exports = { message, emailHtml, escapeHtml, reviewUrl, links };

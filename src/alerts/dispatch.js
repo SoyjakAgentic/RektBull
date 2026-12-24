@@ -22,9 +22,9 @@ const PER_TICK = 50;
  * Queues the alerts for every active channel of their accounts that wants them. With channelsThen, only channels
  * already verified when each alert was raised (a late retry doesn't send an older alert to a channel linked since).
  */
-async function enqueue(alertIds, { channelsThen = false } = {}) {
+async function enqueue(alertIds, { channelsThen = false, client = db } = {}) {
   if (!alertIds?.length) return 0;
-  const { rowCount } = await db.query(
+  const { rowCount } = await client.query(
     `INSERT INTO alert_deliveries (alert_id, channel_id)
      SELECT a.id, c.id FROM monitor_alerts a
      JOIN alert_channels c ON c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
@@ -45,7 +45,11 @@ async function sendOne(channel, alert) {
     const unsub = channels.unsubscribeUrl(channel.id);
     return transports.email.send({ to: channel.target, subject: m.subject, text: `${m.text}\n\n${m.action}: ${m.url}\n\nStop these emails: ${unsub}`, html: emailHtml(m, unsub), unsubscribeUrl: unsub });
   }
-  if (channel.kind === 'push') return transports.push.send(JSON.parse(channel.target), { title: m.subject, body: m.text.split('\n').slice(1).join('\n'), url: m.url, tag: `rektbull-${alert.id}` });
+  if (channel.kind === 'push') {
+    // A second action (New Graduations' buy) is a button on the notification, where the browser shows buttons.
+    const actions = (m.more || []).map((l, i) => ({ action: `link${i + 1}`, title: l.label, url: l.url }));
+    return transports.push.send(JSON.parse(channel.target), { title: m.subject, body: m.text.split('\n').slice(1).join('\n'), url: m.url, tag: `rektbull-${alert.id}`, ...(actions.length ? { actions } : {}) });
+  }
   throw new Error(`unknown channel kind ${channel.kind}`);
 }
 
