@@ -25,9 +25,11 @@ export default defineConfig({
   plugins: [hardhatEthers, hardhatNodeTestRunner],
   solidity: {
     compilers: [{ version: '0.8.24', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } }],
-    // DEX Budgets is optimized for size: at 200 runs it is over the 24,576-byte limit on contract code.
+    // DEX Budgets is optimized for size: at 200 runs it is over the 24,576-byte limit on contract code. It's built with
+    // solc 0.8.39, past two via-IR optimizer bugs listed for 0.8.24 (SOL-2026-7, fixed in 0.8.38; SOL-2026-10, fixed
+    // in 0.9.1: re-check it when that ships), with the RektBullMemeHold it creates (second Opus audit, DB2-3).
     overrides: {
-      'contracts/RektBullDexBudgets.sol': { version: '0.8.24', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
+      'contracts/RektBullDexBudgets.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
     },
   },
   networks: {
