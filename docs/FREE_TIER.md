@@ -10,7 +10,9 @@ price refreshes) can't use up what exits need. Protective calls are the ones mad
 API request `lib/protective.js` counts as protective (a sale, a close, a stop-loss or take-profit, a cancel, stopping
 automatic trading or a copy, withdrawing from a hold, revoking a permission, the browser's report of what a venue
 answered), and the trade service's exits (budget sales in `trade/sniper.js`, `dexBudgets.js` and `memeBudgets.js`,
-copied Polymarket sales and their retries, Hyperliquid and Aster close orders). Over the limit, an exit goes ahead
+copied Polymarket sales and their retries, Hyperliquid and Aster close orders), and in the checks service, whose
+reads for a sale run in its own process, each sale it's asked to sign. The checks service takes no switch or limit from
+the admin panel: its own `PROVIDER_DAILY_LIMITS` only. Over the limit, an exit goes ahead
 and a warning is logged once a day. A provider switched off in the admin panel is off for every call, exits included:
 that switch is the owner's. The per-IP request limit gives protective requests a bucket of their own, the same size,
 so reads from one address never use it up (`src/app.js`).

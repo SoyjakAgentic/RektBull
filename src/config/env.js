@@ -166,8 +166,17 @@ const env = {
   signerCallers: (process.env.SIGNER_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   signerTermsCallers: (process.env.SIGNER_TERMS_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   signerDatabaseUrl: process.env.SIGNER_DATABASE_URL || '',
-  // The least out a trade may ask for, below the checks service's own quote (Jupiter's best price), at most.
+  // EVM: the least out a trade may ask for, below DexScreener's price for it, at most (a second source: its pairs' price,
+  // before price impact). A buy is also held to the budget's own price impact.
   checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
+  // A trade in a pool (the checks audit, CK2-1): the least out a trade may ask for, below the checks service's own
+  // executable quote for the same trade, at most: 0x's (EVM) or Jupiter's (Solana), each the best price across the
+  // chain's pools, so a pool off the market by more than this can't be traded in. The trade service asks for half of
+  // it below what it simulated or was quoted.
+  checksPoolGapBps: int(process.env.CHECKS_POOL_PRICE_GAP_BPS, 300),
+  // How old a coin's token scan may be when the checks service signs a buy of it (CK2-4: a coin can turn into a
+  // honeypot after a clean scan). Everywhere else a scan is kept 6 hours.
+  checksCoinScanTtlSeconds: int(process.env.CHECKS_COIN_SCAN_TTL_SECONDS, 300),
   // Through 0x: the least out a trade may ask for, below the checks service's own 0x quote for it, at most (and the
   // slippage that quote's calldata allows). The trade service asks for half of it below what it simulated.
   checksZeroExGapBps: int(process.env.CHECKS_ZEROEX_PRICE_GAP_BPS, 150),
@@ -212,7 +221,13 @@ const env = {
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION || process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION);
-    return live ? { bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] } : {};
+    // Ethereum (checks audit, the contract reviewer's note: its public mempool is watched, and a DEX budget's least out
+    // leaves room under its simulation): Flashbots Protect sharing only the hash (its builder; reverts never land) and
+    // MEV Blocker's full-privacy endpoint (no rebates), docs/PRIVATE_SEND.md.
+    return live ? {
+      bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'],
+      ethereum: ['https://rpc.flashbots.net?hint=hash', 'https://rpc.mevblocker.io/fullprivacy'],
+    } : {};
   })(),
   solanaJitoUrl: (() => {
     const v = (process.env.SOLANA_JITO_URL || '').trim();
@@ -228,6 +243,9 @@ const env = {
   solanaSenderTipLamports: int(process.env.SOLANA_SENDER_TIP_LAMPORTS, 5000),
   // A privately sent fill not seen onchain after this is sent the usual way too (the same signed transaction).
   privateSendGraceMs: int(process.env.PRIVATE_SEND_GRACE_MS, 12_000),
+  // On Ethereum, longer: a relay's builders win only some of its blocks (12 seconds each), and the usual way is the
+  // public mempool the relays are there to avoid. Five blocks.
+  privateSendGraceMsEthereum: int(process.env.PRIVATE_SEND_GRACE_MS_ETHEREUM, 60_000),
   // KMS only: these orders run on mainnets, so there is no stand-in key (tests inject a signer).
   kmsMemeExecutorKeyVersion: process.env.KMS_MEME_EXECUTOR_KEY_VERSION || '',
   // The session key's PUBLIC address. Its private key is in KMS, used only by the trade service.

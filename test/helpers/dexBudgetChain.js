@@ -29,6 +29,7 @@ function standIn(chain = 'base') {
     buyRate: new Map(), sellRate: new Map(), receipts: new Map(), sent: [], nextId: 7n,
     poolInfo: new Map(), v4Slots: new Map(), // a pool's { token, quote, depth, v3 }; a v4 pool's state slots -> words
   };
+  const TICKS = new ethers.Interface(['function tickSpacings() view returns (int24[])']);
   const POOL = new ethers.Interface(['function token0() view returns (address)', 'function getReserves() view returns (uint256, uint256)', 'function slot0() view returns (uint160)', 'function liquidity() view returns (uint128)', 'function globalState() view returns (uint160)', 'function factory() view returns (address)', 'function fee() view returns (uint24)', 'function tickSpacing() view returns (int24)']);
   const MANAGER = new ethers.Interface(['function extsload(bytes32) view returns (bytes32)']);
   const Q96 = 1n << 96n;
@@ -102,6 +103,10 @@ function standIn(chain = 'base') {
       }
     }
     if (to === params.ZEROEX.registry) return REGISTRY.encodeFunctionResult('ownerOf', [s.settler]);
+    // A Slipstream factory's tick spacings (the pools finder asks for every one, CK2-7): the usual ones.
+    if (p.venues.some(v => v.lookup === params.LOOKUP.getPoolTick && v.factory.toLowerCase() === to)) {
+      return TICKS.encodeFunctionResult('tickSpacings', [tx.SLIPSTREAM_TICKS]);
+    }
     if (p.venues.some(v => v.lookup === params.LOOKUP.v4 && v.factory.toLowerCase() === to)) {
       const slot = MANAGER.decodeFunctionData('extsload', data)[0].toLowerCase();
       return MANAGER.encodeFunctionResult('extsload', [ethers.toBeHex(s.v4Slots.get(slot) ?? 0n, 32)]);
@@ -136,6 +141,17 @@ function standIn(chain = 'base') {
       }
     }
     throw new Error(`unexpected call to ${to}`);
+  };
+  // 0x's price for a trade on this chain (its /price, as the checks service asks it for a pool trade's reference, CK2-1):
+  // what the stand-in's pools give, before RektBull's fee on a sale (a buy is priced on the amount less the fee).
+  s.zeroExPrice = (path, q) => {
+    if (!/\/price$/.test(path)) throw new Error(`unexpected 0x call ${path}`);
+    const quote = s.quoteOf?.(q) ?? null;
+    if (quote) return quote;
+    const coinIsBuy = s.buyRate.has(String(q.buyToken).toLowerCase());
+    const amount = BigInt(q.sellAmount);
+    const out = coinIsBuy ? amount * s.buyRate.get(String(q.buyToken).toLowerCase()) : amount / (s.sellRate.get(String(q.sellToken).toLowerCase()) ?? 1n);
+    return { liquidityAvailable: true, buyAmount: String(out), sellAmount: String(amount) };
   };
   s.provider = () => ({
     getCode: async a => (a.toLowerCase() === CONTRACT ? '0x6080' : '0x'),

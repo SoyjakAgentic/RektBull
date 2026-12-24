@@ -11,13 +11,7 @@ const env = require('../config/env');
 const policy = require('../signer/policy');
 const keystore = require('../signer/keystore');
 const gmx = require('../signer/gmx');
-
-/** The claims of a JWT, read without checking its signature (Cloud Run has checked it), or null. */
-function claimsOf(raw) {
-  const part = String(raw || '').replace(/^Bearer\s+/i, '').split('.')[1];
-  if (!part) return null;
-  try { return JSON.parse(Buffer.from(part, 'base64url').toString('utf8')); } catch { return null; }
-}
+const { claimsOf } = require('../lib/idToken');
 
 /**
  * The caller must be one of the accounts `allowed()` lists, by the one token Cloud Run checked: X-Serverless-Authorization
