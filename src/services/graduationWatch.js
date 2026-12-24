@@ -160,7 +160,7 @@ function alertFor(w, coin, kind, wallet) {
   return {
     // A holder's is the same alert as Meme Watch's (the same key): one, from whichever sees it first.
     kind: 'graduation_watch', severity: 'medium', wallet,
-    dedupe: w.held ? `meme:${keyOf(w.chain, w.token)}:graduated` : `grad:${keyOf(w.chain, w.token)}:graduated`,
+    dedupe: `meme:${keyOf(w.chain, w.token)}:graduated`, // Meme Watch's key: a coin's graduation is told once, by either agent
     title: `${name} on ${where}: it graduated from ${pad.name}'s bonding curve`,
     detail: {
       reasons: [{ text: `${text} ${SWING}`, source: coin.source }],
@@ -178,6 +178,19 @@ const RANK_SQL = col => `(CASE ${col} WHEN 'critical' THEN 4 WHEN 'high' THEN 3 
 /** One pass: the coins read, what changed kept, and the alerts that are due raised. */
 async function tick() {
   if (agentStates.isOff('graduation_watch')) return { skipped: 'off' };
+  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again on a
+  // later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates). Only those
+  // a channel would take (on, and its severity at least the channel's, as dispatch.enqueue() decides) and that was
+  // already verified when the alert was raised (a channel linked later isn't sent older alerts), newest first; enqueue()
+  // adds only the deliveries missing. First, so it runs even while nobody watches a coin.
+  const { rows: unsent } = await db.query(
+    `SELECT a.id FROM monitor_alerts a WHERE a.kind = 'graduation_watch' AND a.created_at > now() - interval '1 day'
+       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
+       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
+         AND ${RANK_SQL('a.severity')} >= ${RANK_SQL('c.min_severity')})
+     ORDER BY a.id DESC LIMIT 200`);
+  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
+
   const ws = await watchers();
   if (!ws.length) return { coins: 0, alerts: 0 };
   const coinKeys = [...new Map(ws.map(w => [keyOf(w.chain, w.token), { chain: w.chain, token: w.token }])).values()];
@@ -222,18 +235,6 @@ async function tick() {
     memory.set(keyOf(c.chain, c.token), row);
   }
 
-  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again on a
-  // later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates). Only those
-  // a channel would take (on, and its severity at least the channel's, as dispatch.enqueue() decides), newest first;
-  // enqueue() adds only the deliveries missing.
-  const { rows: unsent } = await db.query(
-    `SELECT a.id FROM monitor_alerts a WHERE a.kind = 'graduation_watch' AND a.created_at > now() - interval '1 day'
-       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
-       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
-         AND ${RANK_SQL('a.severity')} >= ${RANK_SQL('c.min_severity')})
-     ORDER BY a.id DESC LIMIT 200`);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id)).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
-
   // Which alerts are due, and which of those each account already has.
   const due = [];
   for (const w of ws) {
@@ -248,13 +249,11 @@ async function tick() {
   const { rows: accts } = await db.query('SELECT id::text, COALESCE(wallet, solana_wallet) AS wallet FROM accounts WHERE id = ANY($1::bigint[])', [accounts]);
   const walletOf = Object.fromEntries(accts.map(a => [a.id, a.wallet]));
   const alerts = due.map(([w, c, kind]) => ({ account_id: w.account_id, a: alertFor(w, c, kind, walletOf[w.account_id] || '') }));
-  // A graduation goes under the holder's key (Meme Watch's) or the list's: either one already sent counts, so a holder
-  // who sells but still lists the coin isn't told twice.
-  const twin = k => (k.startsWith('meme:') ? k.replace(/^meme:/, 'grad:') : k.startsWith('grad:') && k.endsWith(':graduated') ? k.replace(/^grad:/, 'meme:') : k);
+  // A graduation is told under Meme Watch's key whether the coin is held or listed: one already sent by either agent counts.
   const { rows: have } = await db.query(
     'SELECT account_id::text, dedupe_key FROM monitor_alerts WHERE account_id = ANY($1::bigint[]) AND dedupe_key = ANY($2::text[])',
-    [accounts, [...new Set(alerts.flatMap(x => [x.a.dedupe, twin(x.a.dedupe)]))]]);
-  const seen = new Set(have.flatMap(h => [`${h.account_id}|${h.dedupe_key}`, `${h.account_id}|${twin(h.dedupe_key)}`]));
+    [accounts, [...new Set(alerts.map(x => x.a.dedupe))]]);
+  const seen = new Set(have.map(h => `${h.account_id}|${h.dedupe_key}`));
   const raise = require('./myAgents').raise;
   let raised = 0;
   for (const x of alerts) {
@@ -276,6 +275,11 @@ async function remember(chain, token, c) {
        state = 'curve', progress_pct = EXCLUDED.progress_pct, source = EXCLUDED.source, checked_at = now()
      WHERE graduation_coins.state <> 'graduated'`,
     [chain, token, c.launchpad, c.symbol || null, c.progress_pct ?? null, c.agent_token || null, c.source || null]);
+  // The worker stored it graduated while this add was reading it, with no time (it hadn't seen it on its curve). This
+  // read saw it on its curve at most CURVE_CACHE_S ago, so it graduated just now: given the time, its graduation is told.
+  await db.query(
+    `UPDATE graduation_coins SET graduated_at = now() WHERE chain = $1 AND token = $2 AND state = 'graduated' AND graduated_at IS NULL`,
+    [chain, token]);
 }
 
 /**
