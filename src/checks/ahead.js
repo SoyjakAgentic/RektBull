@@ -13,7 +13,9 @@
  *
  * The checks service (the second key on DEX budget trades) is told the same coins, and when a copy signal arrives, the
  * signal's coin. It runs its own checks, with its own reads, into its own memory (lib/cache.js): it never takes a
- * result from the trade service, and a hint can only make it spend its own hourly runs.
+ * result from the trade service, and a hint can only make it spend its own hourly runs (a signal's coin, runs of its
+ * own, as many an hour). A hint doesn't fix what it signs on: the scan it signs a buy on is at most
+ * CHECKS_COIN_SCAN_TTL_SECONDS (5 minutes) old, however recently a hint had it checked (the checks audit, CK2-4).
  */
 const db = require('../config/db');
 const env = require('../config/env');
@@ -75,10 +77,15 @@ async function candidates(limit = 50) {
 
 const warmed = new Map(); // `${chain}:${coin}` → ms
 let runs = []; // ms of each run in the last hour
+let signalRuns = []; // the same for signals' coins (the checks service), counted on their own (CK2-4)
 
 function roomNow(now = Date.now()) {
   runs = runs.filter(t => t > now - 3600_000);
   return Math.max(0, env.coinChecksAheadPerHour - runs.length);
+}
+function signalRoom(now = Date.now()) {
+  signalRuns = signalRuns.filter(t => t > now - 3600_000);
+  return Math.max(0, env.coinChecksAheadPerHour - signalRuns.length);
 }
 
 function due(c, now = Date.now()) {
@@ -137,8 +144,8 @@ function hint(coins, { signal = false } = {}) {
 /**
  * The checks service's side: coins the trade service expects copies of. Checked here in the background, with this
  * service's own reads, within its own COIN_CHECKS_AHEAD_PER_HOUR; a signal's one coin (a copy about to ask this service
- * to sign) doesn't count, since that signature's own check would read the same sources moments later. Off (0), none is
- * taken, a signal's neither. → { queued }.
+ * to sign) counts against as many runs an hour of its own, since that signature's own check would read the same sources
+ * moments later. Off (0), none is taken, a signal's neither. → { queued }.
  */
 function accept(body = {}) {
   const list = Array.isArray(body.coins) ? body.coins : [];
@@ -156,10 +163,14 @@ function accept(body = {}) {
   }
   const now = Date.now();
   let todo = coins.filter(c => due(c, now));
-  // Off (0) is off for a signal's coin too (#205 review); on, a signal's one coin doesn't count against the hour's runs.
+  // Off (0) is off for a signal's coin too (#205 review); on, a signal's one coin counts against signals' own runs.
   if (!env.coinChecksAheadPerHour) todo = [];
-  else if (!signal) todo = todo.slice(0, roomNow(now));
-  for (const c of todo) signal ? warmed.set(`${c.chain}:${c.coin}`, now) : mark(c, now);
+  else todo = todo.slice(0, signal ? signalRoom(now) : roomNow(now));
+  for (const c of todo) {
+    if (!signal) { mark(c, now); continue; }
+    warmed.set(`${c.chain}:${c.coin}`, now);
+    signalRuns.push(now);
+  }
   if (todo.length) {
     pool(todo, warmOne).then(done => {
       const failed = done.filter(d => d.error);
@@ -177,6 +188,6 @@ function start() {
   timer = setInterval(() => jobs.run('coin_checks_ahead', () => tick()), EVERY_MS);
 }
 
-function _reset() { warmed.clear(); runs = []; }
+function _reset() { warmed.clear(); runs = []; signalRuns = []; }
 
 module.exports = { symbolOf, copyChains, candidates, tick, hint, accept, start, EVERY_MS, _reset, _warmed: warmed };

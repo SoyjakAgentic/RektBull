@@ -151,8 +151,9 @@ reads and checks for itself:
 - the coin's checks (`checkCoin`, the same checks as the sniper's, each naming its source);
 - the pool: owned by the venue, of the coin and wrapped SOL, its wrapped-SOL vault in the swap, and at least the
   budget's `min_liquidity` deep (a DEX pool);
-- the price: the least out no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under its own Jupiter quote (for a sale,
-  after the 1% fee).
+- the price: the least out no more than `CHECKS_POOL_PRICE_GAP_BPS` (3%) under its own Jupiter quote (for a sale,
+  after the 1% fee), so a pool off the market by more than that can't be traded in (the checks audit, CK2-1). The trade
+  service asks for half of it below Jupiter's quote.
 
 The signature is good for `CHECKS_TTL_SECONDS` (two minutes). Each decision is kept in `check_decisions` and each
 signature in `key_signatures` before it's made. Its cache is memory only, so nothing the trade service writes reaches

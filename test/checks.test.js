@@ -76,12 +76,12 @@ test('the checks service signs a Solana trade that passes, with its own key, the
   t.after(() => { rpc.solanaRpc = orig; });
   const deps = { orders: w.orders, jupiter: w.jupiter, coinCheck: w.coinCheck, now: () => 1_800_000_000 };
 
-  const buy = { side: 'buy', target: w.budget, coin: w.p.coin, pool: w.p.pool, amount: String(SOL / 10n), minOut: '900000', swap: w.swap };
+  const buy = { side: 'buy', target: w.budget, coin: w.p.coin, pool: w.p.pool, amount: String(SOL / 10n), minOut: '985000', swap: w.swap }; // 1.5% under Jupiter's 1,000,000: what the trade service asks
   const r = await service.checkSolana(buy, deps);
   assert.equal(r.checker, w.checker.address);
   assert.equal(r.deadline, 1_800_000_120);
   assert.equal(r.seq, String(3n * SOL), 'a buy\'s sequence is the budget\'s spend so far, read from the chain');
-  const expected = op.checkMessage({ program: PROGRAM, target: w.budget, coin: w.p.coin, venue: w.p.venue, pool: w.p.pool, sell: false, amount: SOL / 10n, minOut: 900_000n, seq: 3n * SOL, deadline: 1_800_000_120 });
+  const expected = op.checkMessage({ program: PROGRAM, target: w.budget, coin: w.p.coin, venue: w.p.venue, pool: w.p.pool, sell: false, amount: SOL / 10n, minOut: 985_000n, seq: 3n * SOL, deadline: 1_800_000_120 });
   assert.deepEqual(Buffer.from(r.message, 'base64'), expected);
   const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key(w.checker.address)]), format: 'der', type: 'spki' });
   assert.ok(crypto.verify(null, expected, pub, Buffer.from(r.signature, 'base64')), 'the signature is the checker\'s, of exactly that message');
@@ -92,7 +92,7 @@ test('the checks service signs a Solana trade that passes, with its own key, the
   assert.equal(ix.programAddress, op.P.ed25519);
 
   // A sale: the position's coins are its sequence; no coin checks.
-  const sale = { side: 'sell', target: w.position, coin: w.p.coin, pool: w.p.pool, amount: '1000000', minOut: String(SOL / 6n), swap: w.swap };
+  const sale = { side: 'sell', target: w.position, coin: w.p.coin, pool: w.p.pool, amount: '1000000', minOut: String(SOL / 5n * 99n / 100n * 985n / 1000n), swap: w.swap };
   const s = await service.checkSolana(sale, deps);
   assert.equal(s.seq, '1000000');
   assert.equal(w.passed.n, 1, 'a sale doesn\'t run the coin\'s checks');
@@ -126,10 +126,12 @@ test('the checks service signs a Solana trade that passes, with its own key, the
   w.passed.result = { passed: false, checks: [{ check: 'token_risk', ok: false, detail: 'honeypot', source: 'stand-in' }], reason: 'The token check found a critical risk: honeypot.' };
   await refused(buy, /critical risk: honeypot/);
   w.passed.result = { passed: true, checks: [] };
-  // A least out too far under Jupiter's price (more than 20%), and no price at all.
-  await refused({ ...buy, minOut: '700000' }, /more than 20% under Jupiter's price/);
+  // A least out too far under Jupiter's price (more than CHECKS_POOL_PRICE_GAP_BPS, 3%: the checks audit, CK2-1; it was
+  // 20%), and no price at all.
+  await refused({ ...buy, minOut: '969999' }, /more than 3% under Jupiter's price/);
+  await refused({ ...buy, minOut: '800000' }, /more than 3% under Jupiter's price/);
   await refused(buy, /no price/, { ...deps, jupiter: { quote: async () => null } });
-  await refused({ ...sale, minOut: String(SOL / 10n) }, /more than 20% under Jupiter's price/);
+  await refused({ ...sale, minOut: String(SOL / 6n) }, /more than 3% under Jupiter's price/);
   // A sale of more than the position holds, or of another coin.
   await refused({ ...sale, amount: '1000001' }, /more than the position holds/);
   await refused({ ...sale, coin: addr() }, /another coin/);
@@ -174,7 +176,10 @@ test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the
   const passed = { result: { passed: true, checks: [] } };
   // The service's own price for the trade: 10 out (the stand-in for DexScreener's price against the quote's).
   const fair = { out: 10n, asked: [] };
-  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result, fairOut: async a => { fair.asked.push(a); return fair.out; } };
+  // And its own 0x price for the same trade, across the chain's pools (the checks audit, CK2-1): 9 out.
+  const zx0 = { out: 9n, asked: [] };
+  const deps = { provider, now: () => 1_800_000_000, coinCheck: async () => passed.result, fairOut: async a => { fair.asked.push(a); return fair.out; },
+    priceZeroEx: async a => { zx0.asked.push(a); if (zx0.out instanceof Error) throw zx0.out; return zx0.out; } };
   const route = { venue: 2, fee: 3000, tickSpacing: 0, native: false };
   const BUY = { chain: 'base', budgetId: '7', token, route, side: 'buy', amount: '1', minOut: '9' };
   const SELL = { chain: 'base', budgetId: '7', token, route, side: 'sell', owner, amount: '5', minOut: '9' };
@@ -189,6 +194,16 @@ test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the
   // A least out more than CHECKS_MAX_PRICE_GAP_BPS (20%) under the service's price: refused, either side.
   await assert.rejects(service.checkEvm({ ...BUY, minOut: '7' }, deps), /more than 20% under DexScreener's price for the same trade \(7 against 10\)/);
   await assert.rejects(service.checkEvm({ ...SELL, minOut: '7' }, deps), /more than 20% under DexScreener's price/);
+  // In a pool, a least out more than CHECKS_POOL_PRICE_GAP_BPS (3%) under the service's own 0x price: refused, either
+  // side, whichever pool the route names; and 0x not pricing it refuses it too.
+  assert.deepEqual([zx0.asked[0].side, zx0.asked[0].amount, zx0.asked[0].quote], ['buy', 1n, weth]);
+  zx0.out = 11n;
+  await assert.rejects(service.checkEvm(BUY, deps), /more than 3% under 0x's price for the same trade, across the chain's pools \(9 against 11\)/);
+  await assert.rejects(service.checkEvm(SELL, deps), /more than 3% under 0x's price/);
+  zx0.out = new Error('0x found no liquidity for this trade.');
+  await assert.rejects(service.checkEvm(BUY, deps), /The price couldn't be checked against 0x: 0x found no liquidity for this trade\./);
+  await assert.rejects(service.checkEvm(SELL, deps), /The price couldn't be checked against 0x/);
+  zx0.out = 9n;
   fair.out = null;
   deps.fairOut = async () => { throw new Error('DexScreener has no price for the coin'); };
   await assert.rejects(service.checkEvm(BUY, deps), /The price couldn't be checked: DexScreener has no price for the coin/);
@@ -233,7 +248,7 @@ test('the checks route answers only the trade service, and the trade service rea
   const jwt = require('jsonwebtoken');
   const run = (auth) => new Promise(resolve => {
     const res = { status: code => ({ json: body => resolve({ code, body }) }) };
-    caller({ get: () => auth }, res, () => resolve({ code: 'next' }));
+    caller({ get: h => (h.toLowerCase() === 'authorization' ? auth : undefined) }, res, () => resolve({ code: 'next' }));
   });
   Object.assign(env, { checksCaller: '', nodeEnv: 'production' });
   assert.equal((await run('')).code, 503, 'in production, no CHECKS_CALLER answers no one');

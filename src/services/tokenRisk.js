@@ -149,9 +149,11 @@ async function evmSource(chain, token) {
 
 async function evmOwnerAndProxy(chain, token) {
   try {
-    const ownerRaw = await evmRpc(chain, 'eth_call', [{ to: token, data: '0x8da5cb5b' }, 'latest']).catch(() => null);
+    // A node's own answer (owner() reverting: the coin has no owner) is an answer; no answer is a check that didn't
+    // run, never "no owner" or "not upgradeable" (the checks audit, CK2-2).
+    const ownerRaw = await evmRpc(chain, 'eth_call', [{ to: token, data: '0x8da5cb5b' }, 'latest']).catch(err => { if (err.fromNode) return null; throw err; });
     if (ownerRaw === undefined) return { not_checked: 'no RPC for this chain' };
-    const slot = await evmRpc(chain, 'eth_getStorageAt', [token, IMPLEMENTATION_SLOT, 'latest']).catch(() => null);
+    const slot = await evmRpc(chain, 'eth_getStorageAt', [token, IMPLEMENTATION_SLOT, 'latest']);
     const owner = ownerRaw && ownerRaw.length >= 66 ? ('0x' + ownerRaw.slice(-40)).toLowerCase() : null;
     const impl = slot && !/^0x0*$/.test(slot) ? ('0x' + slot.slice(-40)).toLowerCase() : null;
     return { owner, renounced: owner ? DEAD.has(owner) : null, upgradeable: !!impl, implementation: impl, source: 'RPC' };

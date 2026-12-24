@@ -5,25 +5,37 @@
  * too. Never mounted in the public web service.
  */
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const service = require('../checks/service');
+const usage = require('../providers/usage');
+const { claimsOf } = require('../lib/idToken');
 
-/** The caller must be the trade service's account (Cloud Run has already verified the token's signature). */
+/**
+ * The caller must be the trade service's account, by the one token Cloud Run checked: X-Serverless-Authorization when
+ * it's sent (Cloud Run then checks only that one and passes Authorization on unchecked), Authorization otherwise. A
+ * request with both is refused, so no unchecked token is ever read (the signing service's rule, src/routes/signer.js;
+ * the checks audit, CK2-3).
+ */
 function caller(req, res, next) {
   if (!env.checksCaller) {
     if (env.nodeEnv === 'production') return res.status(503).json({ error: 'CHECKS_CALLER isn\'t set: the checks service answers no one' });
     return next();
   }
-  const raw = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  const claims = raw ? jwt.decode(raw) : null;
+  const serverless = req.get('x-serverless-authorization');
+  const plain = req.get('authorization');
+  if (serverless && plain) return res.status(403).json({ error: 'send one identity token, not two' });
+  const claims = claimsOf(serverless || plain);
   if (!claims || String(claims.email || '').toLowerCase() !== env.checksCaller || claims.email_verified === false) return res.status(403).json({ error: 'not the trade service' });
   return next();
 }
 
+// A sale protects money already in a position: its reads here (its price, 0x's quote) are protective, as the trade
+// service's own exit pass is (usage.protective, #217/#225), so a day's ordinary reads never leave a sale unpriced. The
+// mark is per process, so it is set here, where the reads run (CK2-9).
 const answer = fn => async (req, res) => {
   try {
-    res.json(await fn(req.body || {}));
+    const b = req.body || {};
+    res.json(await (b.side === 'sell' ? usage.protective(() => fn(b)) : fn(b)));
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message, checks: err.checks || [] });
   }

@@ -302,7 +302,8 @@ async function buyInto(b, m, cfg, exec) {
   if (m.venue === 'dex') {
     // The wallet's own swap, with the budget's accounts, and the checks service's signature of exactly this trade.
     const spend = btx.buySwapAmount(amount);
-    minOut = m.quoteOut * slip / 10_000n;
+    // Within half the checks service's gap from Jupiter's price (CK2-1).
+    minOut = m.quoteOut * BigInt(10_000 - Math.min(env.sniperSlippageBps, Math.floor(env.checksPoolGapBps / 2))) / 10_000n;
     if (minOut <= 0n) return { budget: b.id, skipped: 'too small to buy any' };
     const [transitWsol, transitCoin] = await Promise.all([op.ataOf(transit, op.P.token, op.WSOL), op.ataOf(transit, m.tokenProgram, m.mint)]);
     swap = dex.rebuild(m.template, { side: 'buy', transit, transitCoin, transitWsol, amount: spend, minOut });
@@ -404,7 +405,9 @@ async function exits(cfg, execOf) {
       if (!why) continue;
       const floor = op.sellFloor({ cost: BigInt(p.cost), amount, maxLossBps: p.max_loss_bps }, amount);
       // The least to take: the price now less the slippage, and never under the rule's floor (the program checks it too).
-      const slipped = valueNet * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
+      // On a DEX pool or launchpad, within half the checks service's gap from Jupiter's price (CK2-1).
+      const slipBps = market.venue === 'dex' ? Math.min(env.sniperSlippageBps, Math.floor(env.checksPoolGapBps / 2)) : env.sniperSlippageBps;
+      const slipped = valueNet * BigInt(10_000 - slipBps) / 10_000n;
       const minOut = slipped > floor ? slipped : floor;
       if (valueNet < floor) {
         await db.query(`UPDATE sol_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `below the exit rule's floor: ${sol(valueNet)} SOL now, ${sol(floor)} SOL needed`]);

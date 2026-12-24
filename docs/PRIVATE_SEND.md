@@ -26,7 +26,8 @@ broadcasting it, so there's nothing to watch.
 |---|---|---|
 | BNB Chain | Privacy RPCs: the same signed transaction to each at once | 48 Club (`https://rpc.48.club`) and BlockRazor's full-privacy mode (`https://bsc.blockrazor.xyz/fullprivacy`) |
 | Solana | Jito's `sendTransaction` with `bundleOnly=true`: a single-transaction bundle, to the region free soonest; and, at the same time, Helius Sender's staked route | Jito's 8 regional block engines; Sender off until `HELIUS_SENDER_URL` is set |
-| Base | The usual way | None: its sequencer orders transactions, and it has no public mempool to watch |
+| Ethereum | Privacy RPCs: the same signed transaction to each at once, sent the usual way only after five blocks | Flashbots Protect sharing only the hash (`https://rpc.flashbots.net?hint=hash`) and MEV Blocker's full-privacy endpoint (`https://rpc.mevblocker.io/fullprivacy`) |
+| Base, Arbitrum, Robinhood Chain | The usual way | None: their sequencers order transactions, and they have no public mempool to watch |
 
 **Sources (read 25 November 2026):**
 - BNB Chain's MEV user guide (docs.bnbchain.org, "BSC MEV, User Guide",
@@ -69,6 +70,24 @@ broadcasting it, so there's nothing to watch.
     paid in the last 7 days (25 a second from 3 SOL).
   - `maxRetries: 0`: the sender resends; a 200 doesn't mean it landed.
 
+- Flashbots Protect's settings guide (docs.flashbots.net/flashbots-protect/settings-guide, updated 23 November 2026, read
+  24 December 2026):
+  - By default, transactions are "only forwarded to the Flashbots block builder", are "retried for 25 blocks", and
+    "Reverted transactions are not included on chain".
+  - The `hash` hint alone is full privacy: "To use full privacy mode, share this hint and this hint alone". Without it,
+    the default shares the `hash` and `default_logs` hints with MEV-Share searchers and pays 90% of the refunds to
+    `tx.origin`. Here that would be RektBull's executor, not the user, so only the hash is shared.
+  - Its `/fast` mode shares with every registered builder and gives full transaction details to searchers inside TEEs,
+    so it isn't used.
+  - Its rate-limit page lists no limit for `eth_sendRawTransaction`, and none of its pages asks for a key.
+- MEV Blocker's transaction endpoints (docs.mevblocker.io/reference/api/transaction-endpoints, updated 18 November
+  2026, read 24 December 2026): `/fullprivacy` is "Maximum privacy, no rebates. Transactions are simulated in a pending
+  block." Its other endpoints pay rebates (by default to `tx.origin`) or share for backruns, so they aren't used. Its
+  docs moved there from docs.cow.fi after it was acquired.
+- On Ethereum the grace before the usual way is `PRIVATE_SEND_GRACE_MS_ETHEREUM` (60 seconds, five blocks), not 12
+  seconds. Each relay's builders win only some of the blocks, and the usual way is the public mempool the relays are
+  there to avoid. It is on for DEX budgets, the only automatic trades RektBull sends on Ethereum.
+
 PancakeSwap's and Merkle's pages didn't load when checked, so neither is a
 default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
 
@@ -109,7 +128,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    low" count wherever the node's reply puts them (ethers often reports it
    inside the error), and only the send's own error counts as a refusal: a
    database write after a send that worked never fails the trade.
-4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds),** the same
+4. **If it hasn't landed after `PRIVATE_SEND_GRACE_MS` (12 seconds; on Ethereum
+   `PRIVATE_SEND_GRACE_MS_ETHEREUM`, 60 seconds),** the same
    signed transaction is sent the usual way as well. It has the same hash and
    nonce, so it still lands once at most. The trade service runs every 15
    seconds, so in practice that's the next pass.
@@ -360,7 +380,8 @@ and through which route; RektBull never tips for them and never takes any of it.
 ## Settings
 
 - **`MEME_PRIVATE_SEND`:** JSON, chain to privacy RPC URLs, e.g.
-  `{"bsc":["https://rpc.48.club","https://bsc.blockrazor.xyz/fullprivacy"]}`.
+  `{"bsc":["https://rpc.48.club","https://bsc.blockrazor.xyz/fullprivacy"],"ethereum":["https://rpc.flashbots.net?hint=hash","https://rpc.mevblocker.io/fullprivacy"]}`
+  (the default).
   Use `{}` for none. Only `https://` URLs count.
 - **`SOLANA_JITO_URL`:** Jito's block engines, comma-separated. By default all
   8 regions, nearest the trade service (us-central1) first: New York, Salt Lake
@@ -376,6 +397,7 @@ and through which route; RektBull never tips for them and never takes any of it.
 - **`SOLANA_SENDER_TIP_LAMPORTS`:** Sender's tip (default 5,000, never less).
 - **`PRIVATE_SEND_GRACE_MS`:** how long a private fill has to land before it's
   also sent the usual way (default 12,000).
+- **`PRIVATE_SEND_GRACE_MS_ETHEREUM`:** the same on Ethereum (default 60,000).
 
 Unset, they're on wherever real fills can be sent: production
 (`NODE_ENV=production`, as the Dockerfile sets it), or a KMS executor key for
@@ -386,7 +408,7 @@ with real fills would have (the budgets' executor key,
 else uses none, so tests and development never reach these services. Anyone
 running real fills outside production who wants them sent the ordinary way
 sets `MEME_PRIVATE_SEND` to `{}` and `SOLANA_JITO_URL` to `off`: otherwise the
-signed fills go to 48 Club and BlockRazor (BNB Chain) or to Jito, with a tip
+signed fills go to 48 Club and BlockRazor (BNB Chain), Flashbots Protect and MEV Blocker (Ethereum), or to Jito, with a tip
 of at most `SOLANA_JITO_TIP_MAX_LAMPORTS` (Solana), first.
 
 None of these is a secret but `HELIUS_SENDER_URL`. No key is needed for the defaults.

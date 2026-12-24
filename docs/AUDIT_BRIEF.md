@@ -589,6 +589,30 @@ The service follows: `src/trade/solanaOrderProgram.js` (the record, `close_check
 price), `src/trade/dexBudgets.js` (simulate, then sign). `tests/budget_client.rs` now also compares the service's
 `dex_buy`, `dex_sell` and `close_check` with the program's own account lists and encoding.
 
+### Second Opus audit: the checks service (23 December 2026)
+
+One reviewer on the checks service (`src/checks/`, `src/routes/checks.js`) and the DEX-budget trade-service code
+around it, and one on `RektBullDexBudgets.sol` (its findings, DB2-1 to DB2-4, are fixed in a PR of their own). The
+trade service and its executor key were assumed compromised. Every proof was re-run here before anything changed. Each
+is now a regression test in `test/checksAudit2.test.js`, asserting the fixed behaviour; CK2-1's is also on a copy of
+Base in `contracts/test/checksAudit2.fork.test.js`. There was no Critical or High finding.
+
+| Finding | What changed | Regression test |
+|---|---|---|
+| **CK2-1** (Medium) A pool trade was priced only within 20% of DexScreener, in any pool a listed factory records. A trade service that opened a pool at an unused fee tier took about a fifth of each buy and each sale, and a followed wallet could lead copies into its own pool for about 6% each way. Solana had the same 20% against Jupiter | A pool trade's least out must be within `CHECKS_POOL_PRICE_GAP_BPS` (3%) of the checks service's own 0x price for the same trade (EVM, the best across the chain's pools) or Jupiter's quote (Solana). The trade service asks for half of it below what it simulated. DexScreener's 20% stays as a second source | CK2-1, both files |
+| **CK2-2** (Medium) The coin checks failed open: without GoPlus a coin passed on 0x's probe alone, and an RPC failure read as "not upgradeable". Rows in the shared `admin_settings` switched those sources off for the checks service | A coin is refused unless GoPlus, the explorer, the RPC's ownership read and 0x's probe each ran, and the refusal names which one didn't. An RPC failure is a check that didn't run. The checks service ignores the admin panel's provider switches and limits. Its own database role is documented (docs/DEPLOY.md), for the owner to set up | CK2-2 (a), (b) |
+| CK2-3 (Low) `CHECKS_CALLER` was read from `Authorization`, which Cloud Run passes on unchecked when `X-Serverless-Authorization` is sent | The signing service's rule: the one token Cloud Run checked, and a request with both is refused (`src/lib/idToken.js`) | CK2-3 |
+| CK2-4 (Low) A hint fixed the coin's verdict for six hours | The checks service signs a buy only on a scan at most `CHECKS_COIN_SCAN_TTL_SECONDS` (5 minutes) old. Signals count against an hourly budget of their own | CK2-4 |
+| CK2-5 (Low) Any unreadable pair (13 dust pairs on another DEX, an empty v4 pool the PositionManager doesn't know) kept a coin off 0x | Each pair's factory is read, so another DEX's pairs are dropped. An unknown v4 pool's depth is read from its id alone, and below the budget's depth it doesn't count. Up to 40 pairs are read | CK2-5 |
+| CK2-6 (Info) The 0x-sale rule rests on `check_decisions`, which every service can write | It holds once the checks service has its own role and schema (docs/DEPLOY.md). A 0x sale's price is held to 1.5% of the service's own quote either way | CK2-6 (still shows the gap) |
+| CK2-7 (Info) A pool at an unusual fee tier that DexScreener doesn't list wasn't seen | Every v3 tier a factory may enable is looked up, and every tick spacing a Slipstream factory lists | CK2-7 |
+| CK2-8 (Low) The checks service's RPC URL, with its key in it, reached the user's budget screen | URLs and keys are taken out of what the checks service returns and records, and of a DEX position's `last_error` (`src/lib/scrubUrls.js`) | CK2-8 |
+| CK2-9 (Low) The room kept for exits in daily limits didn't reach the checks service | A sale's request runs inside `usage.protective` there, and so does the trade service's exit pass from its listener | CK2-9 |
+
+The contract reviewer's note on pool trades: the trade service asked for 85% of its own simulation, and private
+sending was on only on BNB Chain, so on Ethereum any searcher could take up to about 15% of a trade. Both are fixed:
+the 3% gap above, and private sending on Ethereum by default (docs/PRIVATE_SEND.md).
+
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.

@@ -34,6 +34,7 @@ const usage = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const { rpcUrls } = require('../providers/chains');
 const privateSend = require('./privateSend');
+const { scrubUrls } = require('../lib/scrubUrls');
 const tx = require('./dexBudgetTx');
 const zx = require('./dexBudgetZeroEx');
 const params = require('./dexBudgetParams');
@@ -493,7 +494,9 @@ async function buyInto(b, m, contract, exec) {
   // (a fresh quote). Its least out is within the budget's price impact of DexScreener's price and within
   // CHECKS_ZEROEX_PRICE_GAP_BPS of the checks service's fresh quote, so it allows half of the smaller of those for the
   // price moving.
-  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2), Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+  // In a pool, the same within CHECKS_POOL_PRICE_GAP_BPS of the checks service's own 0x quote (CK2-1).
+  const slippageBps = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(Number(b.max_impact_bps) / 2), Math.floor(env.checksZeroExGapBps / 2))
+    : Math.min(env.sniperSlippageBps, Math.floor(env.checksPoolGapBps / 2));
   const req = { chain, budgetId: id.toString(), token: m.token, route, side: 'buy', amount: amount.toString() };
   const s0 = await checked({ ...req, simulate: true });
   if (s0.refused) return { budget: b.id, skipped: s0.refused };
@@ -713,7 +716,8 @@ async function exits(cfg) {
         AND b.contract = ($2::jsonb ->> p.chain)
       ORDER BY p.opened_at LIMIT $1`, [EXITS_PER_TICK, JSON.stringify(cfg.contracts)]); // only this deployment's: others can't fill the batch
   let sold = 0;
-  const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, String(why).slice(0, 500), wait]);
+  // Shown on the user's budget screen: never a URL (an RPC provider's carries its key, CK2-8).
+  const later = (p, why, wait = '1 minute') => db.query(`UPDATE dex_budget_positions SET last_error = $2, next_attempt_at = now() + $3::interval WHERE id = $1`, [p.id, scrubUrls(why).slice(0, 500), wait]);
   for (const p of rows) {
     try {
       if (cfg.contracts[p.chain] !== p.contract) continue;
@@ -742,8 +746,8 @@ async function exits(cfg) {
         await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(sim.delivered, q.decimals))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor, q.decimals))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page.`);
         continue;
       }
-      // Through 0x within half the checks service's gap from its fresh quote; elsewhere the sniper's slippage.
-      const slip = zx.isZeroEx(route) ? Math.min(env.sniperSlippageBps, Math.floor(env.checksZeroExGapBps / 2)) : env.sniperSlippageBps;
+      // Within half the checks service's gap from its own fresh quote: 0x's calldata through 0x, 0x's price in a pool.
+      const slip = Math.min(env.sniperSlippageBps, Math.floor((zx.isZeroEx(route) ? env.checksZeroExGapBps : env.checksPoolGapBps) / 2));
       const slipped = sim.delivered * BigInt(10_000 - slip) / 10_000n;
       let minOut = slipped > floor ? slipped : floor;
       if (minOut <= 0n) minOut = 1n;
@@ -863,7 +867,7 @@ async function confirmTrades() {
       // have been sent the usual way, which its sender reads before marking a buy not sent.
       // Followed this way: sent privately, or sent the usual way (public_at, marked before that send).
       const tracked = t.raw_tx && (t.sent_via === 'private' || !!t.public_at);
-      const due = tracked && age > privateSend.graceMs() && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
+      const due = tracked && age > privateSend.graceMs(t.chain) && (!t.public_at || (t.public_retry && age < NOT_SEEN_MS));
       if (tracked && (t.noop_tx || t.noop_due)) {
         // A no-op is decided in its place: signed (if it couldn't be yet) and sent again each pass until it or the
         // trade lands (above). After 2 hours, it's failed only once the account's mined count is past its nonce; until
@@ -1000,7 +1004,8 @@ async function listen() {
     if (msg.channel === COPY_CHANNEL && /^\d+$/.test(msg.payload)) {
       fireCopy(Number(msg.payload)).catch(err => logger.error('dex budgets: a copy failed', { signal: msg.payload, error: err.message }));
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
-      exiting = exits(config()).catch(err => logger.error('dex budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
+      // Protective, as the tick's exits are: a sale's reads are never refused by a day's limit (CK2-9).
+      exiting = usage.protective(() => exits(config())).catch(err => logger.error('dex budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
   client.on('error', err => { logger.warn('dex budgets: the listener\'s connection failed; the trade tick does what it missed', { error: err.message }); listener = null; client.release(err); setTimeout(() => listen().catch(() => {}), 5000).unref(); });
@@ -1044,7 +1049,8 @@ function disclosure({ chain, symbol, total, day, buy, maxLossPct, minPool, maxIm
   const venues = params.PARAMS[chain].venues.map(v => v.name).filter((n, i, a) => a.indexOf(n) === i).join(', ');
   return {
     worst_case: `The most you can lose is your budget: ${total} ${symbol}${d(total)} in all, at most ${day} ${symbol}${d(day)} in any 24 hours, ${buy} ${symbol} a buy. ${RISK_LINE}`,
-    dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.',
+    dex: 'Anyone can open a pool for any coin at any price on a DEX. Someone with both of RektBull\'s keys (the executor\'s and the checks service\'s) could spend your budget, within its limits, in pools they set up, and sell your coins at your floor. The most you can lose is still your budget.' +
+      ` With only one of those keys, a trade in a pool can't be more than ${env.checksPoolGapBps / 100}% off the market: the checks service signs a pool trade only within ${env.checksPoolGapBps / 100}% of the best price 0x finds for it across the chain's pools.`,
     checks_rule: `Automatic copies only buy coins that passed RektBull's checks (the token check, and the bundle and insider check), run the moment the wallet you follow buys, and only at most ${maxSlipPct}% over what that wallet paid. Which coins pass, which wallets are copied and when to sell are RektBull's service, not the contract. A copy also sells when that wallet sells.`,
     contract: `The contract (RektBull's DEX Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, only pools the venues' own factories record for the coin (${venues}) with at least ${minPool} ${symbol} on your side, at most ${maxImpactPct}% price impact, a second key's signature (RektBull's checks service) on every buy and sale, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
     zero_ex: `A coin none of those venues has a pool of in ${symbol} at least your pool depth is bought and sold through 0x instead: only through 0x's AllowanceHolder, to the Settler 0x's own registry names, with the exact trade RektBull's checks service got from 0x itself and signed; the coins still go only to your hold, and a sale's proceeds to the contract, which pays you. There the contract doesn't check pool depth or price impact: before a buy, RektBull's checks service checks them from DexScreener, the depth (${minPool} ${symbol}) as the coin's liquidity summed across all its pairs, not only the pool 0x uses, and the price impact (${maxImpactPct}%) against DexScreener's price. A buy's or a sale's price is checked by the checks service, not the contract: within ${env.checksZeroExGapBps / 100}% of its own 0x quote, moments before, and within ${env.checksMaxPriceGapBps / 100}% of DexScreener's price. Only coins bought through 0x are sold through 0x. Your limits, the ceiling and the floor are still the contract's.`,

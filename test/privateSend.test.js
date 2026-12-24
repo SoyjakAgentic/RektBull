@@ -33,7 +33,19 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   assert.equal(ps.unreachable(new Error('insufficient funds for gas')), false, 'a bare error is a refusal');
   rpc.destroy();
   assert.equal(defaults({ NODE_ENV: 'production' })[0].bsc.length, 2);
-  assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'] }, '']);
+  // Ethereum too, by default (the checks audit's contract reviewer: its public mempool is watched): Flashbots Protect
+  // sharing only the hash, and MEV Blocker's full-privacy endpoint. None on Base, Arbitrum or Robinhood Chain.
+  const ETH = ['https://rpc.flashbots.net?hint=hash', 'https://rpc.mevblocker.io/fullprivacy'];
+  assert.deepEqual(defaults({ KMS_MEME_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{ bsc: ['https://rpc.48.club', 'https://bsc.blockrazor.xyz/fullprivacy'], ethereum: ETH }, '']);
+  assert.deepEqual(defaults({ NODE_ENV: 'production' })[0].ethereum, ETH);
+  assert.equal(['base', 'arbitrum', 'robinhood'].some(c => defaults({ NODE_ENV: 'production' })[0][c]), false);
+  assert.deepEqual(defaults({})[0], {}, 'none in development and tests');
+  assert.deepEqual(ETH.map(ps.relayName), ['Flashbots Protect', 'MEV Blocker']);
+  // Sent the usual way only after five blocks on Ethereum, 12 seconds elsewhere.
+  assert.equal(ps.graceMs('ethereum'), env.privateSendGraceMsEthereum);
+  assert.equal(env.privateSendGraceMsEthereum >= 60_000, true);
+  assert.equal(ps.graceMs('bsc'), env.privateSendGraceMs);
+  assert.equal(ps.graceMs(), env.privateSendGraceMs);
   assert.equal(defaults({ KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION: 'projects/p/k/1' })[0].bsc.length, 2, 'the budgets\' executor key too (Meme and DEX Budgets)');
   const regions = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'].map(r => `https://${r}.mainnet.block-engine.jito.wtf`);
   assert.deepEqual(defaults({ KMS_SOLANA_EXECUTOR_KEY_VERSION: 'projects/p/k/1' }), [{}, regions.join(',')], 'Jito\'s 8 regions, nearest us-central1 first');

@@ -127,6 +127,10 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
+  // The checks service's own 0x price for each pool trade (CK2-1), from the stand-in's pools.
+  const zeroex = require('../src/trade/zeroex');
+  const was0x = zeroex.setTransport(async (path, q) => chain.zeroExPrice(path, q));
+  t.after(() => zeroex.setTransport(was0x));
   let signDown = false; // the executor's key can't sign (KMS down)
   let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
   let populateWaits = 0, signed = 0;
@@ -237,7 +241,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual([id, token.toLowerCase(), Number(route.venue)], [7n, COIN, AERO.venue], 'in the pool the wallet bought in');
   assert.equal(amountIn, 5n * E18 / 1000n);
   const delivered = (amountIn - amountIn / 100n) * 1000n;
-  assert.equal(minOut, delivered * 8500n / 10000n, 'the contract\'s own price less the slippage');
+  assert.equal(minOut, delivered * 9850n / 10000n, 'the contract\'s own price less half the checks service\'s 3% gap in a pool (CK2-1)');
   // The checks service signed this exact buy: its amount, its least out, at the budget's spend so far (Opus 5.5 audit,
   // OP-1); first a simulation's signature (a least out no trade meets), which priced it.
   const digest = service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: false, amount: amountIn, minOut, seq: 0n, deadline });
@@ -1120,7 +1124,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const [sOwner, sToken, sRoute, sAmount, sMin, sDeadline, sSig] = sale.args;
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
   const gross = delivered / 900n;
-  assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
+  assert.equal(sMin, (gross - gross / 100n) * 9850n / 10000n);
   assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
 

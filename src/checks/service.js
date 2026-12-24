@@ -2,20 +2,22 @@
  * The checks service (SERVICE_ROLE=checks): the second key on every DEX budget trade (docs/BUDGET_ORDERS.md, "Solana DEX
  * pools and launchpads" and "DEX pools"). The trade service proposes a trade; this service checks it on its own, from
  * the chain and its own sources, and signs only what passes. A stolen executor key alone can't buy a coin that didn't
- * pass, or trade in a pool someone set up at a price of their own: the program and the contract refuse a trade without
- * this signature.
+ * pass, or trade in a pool someone set up at more than 3% off the market's price: the program and the contract refuse
+ * a trade without this signature.
  *
  * What it checks before signing, each naming its source (a check that can't run refuses):
  *   - the budget (a buy) or the position (a sale) names this service's key as its checker (the chain);
  *   - a buy: the coin passes RektBull's checks (the token check, the bundle and insider check, its mint), run here;
  *   - the pool is the venue's, between the coin and wrapped SOL (a launchpad's: the coin's own curve), its wrapped-SOL
  *     vault is in the swap, and a DEX pool holds at least the budget's depth (the chain, as the program reads it);
- *   - Solana: the least out is no more than CHECKS_MAX_PRICE_GAP_BPS under its own quote, Jupiter's best price for the
- *     same trade (the program can't measure price impact on these venues, so this signature vouches for it);
- *   - EVM: the pool is the one the contract finds for the coin on that venue (the contract checks depth and impact),
- *     and the least out is no more than CHECKS_MAX_PRICE_GAP_BPS under its own price for the trade: DexScreener's price
- *     of the coin against the quote asset's (Opus 5.5 audit, OP-1 and OP-2). A simulation's signature (the least out at
- *     the most there is, which can never fill) needs neither the coin's checks nor the price;
+ *   - Solana: the least out is no more than CHECKS_POOL_PRICE_GAP_BPS (3%) under its own quote, Jupiter's best price
+ *     for the same trade (the program can't measure price impact on these venues, so this signature vouches for it);
+ *   - EVM: the pool is the one the contract finds for the coin on that venue (the contract checks a buy's depth and
+ *     impact; a sale's price only against its floor and this signature's least out),
+ *     and the least out is no more than CHECKS_POOL_PRICE_GAP_BPS (3%) under its own 0x price for the same trade, the
+ *     best across the chain's pools (the checks audit, CK2-1), and no more than CHECKS_MAX_PRICE_GAP_BPS under
+ *     DexScreener's price of the coin against the quote asset's (OP-1 and OP-2). A simulation's signature (the least
+ *     out at the most there is, which can never fill) needs neither the coin's checks nor the price;
  *   - EVM through 0x: the calldata is this service's own, from its own 0x quote (the trade service sends none, and gets
  *     back what was signed), the least out within CHECKS_ZEROEX_PRICE_GAP_BPS of that quote; a buy only while no pool on
  *     the contract's venues holds the budget's depth (src/trade/dexBudgetPools.js), a sale only of a position this
@@ -32,6 +34,7 @@ const logger = require('../config/logger');
 const keys = require('./keys');
 const op = require('../trade/solanaOrderProgram');
 const dex = require('../trade/solanaDex');
+const { scrubUrls, safeMessage } = require('../lib/scrubUrls');
 
 class CheckRefused extends Error {
   constructor(message, checks = []) { super(message); this.checks = checks; this.status = 422; }
@@ -55,20 +58,31 @@ async function recordOrRefuse(d) {
   );
 }
 
+// The parts of the token scan the checks service signs only once they've run: a coin GoPlus, the explorer, the RPC's
+// ownership read or 0x's sell-back probe couldn't check is refused, not passed on what's left (the checks audit, CK2-2).
+const MUST_RUN = { goplus: 'GoPlus', source: 'the explorer (its source)', ownership: 'the RPC (its owner and whether it can be replaced)', trading: '0x (buying it and selling it back)' };
+
 /** The coin's checks (the sniper's, each naming its source), run here: { passed, checks, reason }. */
 async function coinChecks(chain, coin) {
   if (chain === 'solana') return require('../trade/sniper').checkCoin(coin);
   const checks = [];
-  // Both reads start at once; they're judged in order, and the first that fails is the reason.
-  const riskP = require('../services/dueDiligence').quickCheck({ chain, token: coin }).catch(err => ({ incomplete: err.message }));
+  // Both reads start at once; they're judged in order, and the first that fails is the reason. The scan is at most
+  // CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4).
+  const riskP = require('../services/dueDiligence').quickCheck({ chain, token: coin, ttl: env.checksCoinScanTtlSeconds }).catch(err => ({ incomplete: err.message }));
   const launchP = require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
   const risk = await riskP;
   if (risk.incomplete) {
     checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' });
     return { passed: false, checks, reason: `The token check couldn't run (${risk.incomplete}).` };
   }
+  const gaps = (risk.not_checked || []).filter(n => MUST_RUN[String(n.check).split('.')[0]]);
+  if (gaps.length) {
+    const named = gaps.map(n => `${MUST_RUN[String(n.check).split('.')[0]]}: ${n.reason}`);
+    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run in full: ${named.join('; ')}`, source: 'RektBull\'s token check' });
+    return { passed: false, checks, reason: `The token check couldn't run in full (${named[0]}).` };
+  }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
-  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
+  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk (GoPlus, the explorer, the RPC and 0x each answered)`, source: 'RektBull\'s token check' });
   if (bad.length) return { passed: false, checks, reason: `The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.` };
   const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
@@ -145,8 +159,10 @@ async function checkSolana(req, { now = () => Math.floor(Date.now() / 1000), ord
     if (!best) throw new CheckRefused('Jupiter has no price for this trade, so it can\'t be checked.', checks);
     // A sale's least out is what reaches the user, after RektBull's 1%.
     const fair = side === 'buy' ? best : best - op.feeOf(best);
-    const floor = fair * BigInt(10_000 - env.checksMaxPriceGapBps) / 10_000n;
-    if (minOut < floor) throw new CheckRefused(`Its least out is more than ${env.checksMaxPriceGapBps / 100}% under Jupiter's price for the same trade (${minOut} against ${fair}).`, checks);
+    // Within CHECKS_POOL_PRICE_GAP_BPS (3%): Jupiter's is an executable price across the chain's pools, so a pool the
+    // trade service chose, priced its own way, is held to the market (CK2-1).
+    const floor = fair * BigInt(10_000 - env.checksPoolGapBps) / 10_000n;
+    if (minOut < floor) throw new CheckRefused(`Its least out is more than ${env.checksPoolGapBps / 100}% under Jupiter's price for the same trade (${minOut} against ${fair}).`, checks);
     checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, Jupiter's price ${fair}`, source: 'Jupiter (quote)' });
 
     const deadline = now() + env.checksTtlSeconds;
@@ -155,9 +171,11 @@ async function checkSolana(req, { now = () => Math.floor(Date.now() / 1000), ord
     await record({ ...d, verdict: 'signed', checks, deadline });
     return { checker: me.address, signature: Buffer.from(signature).toString('base64'), message: message.toString('base64'), deadline, seq: seq.toString(), checks };
   } catch (err) {
-    await record({ ...d, verdict: 'refused', reason: err.message, checks: err.checks || checks });
-    if (err instanceof CheckRefused) throw err;
-    throw Object.assign(new CheckRefused(`The checks couldn't run: ${err.message}`, checks), { status: 503 });
+    // Never a URL (an RPC provider's has its key in it) in what's returned or recorded (CK2-8).
+    const why = err instanceof CheckRefused ? scrubUrls(err.message) : `The checks couldn't run: ${safeMessage(err)}`;
+    await record({ ...d, verdict: 'refused', reason: why, checks: err.checks || checks });
+    if (err instanceof CheckRefused) { err.message = why; throw err; }
+    throw Object.assign(new CheckRefused(why, checks), { status: 503 });
   }
 }
 
@@ -244,6 +262,23 @@ async function zeroExDepth({ chain, params, provider, coin, quote, minLiquidity 
   return { ok: haveUsd >= wantUsd, haveUsd, wantUsd };
 }
 
+/**
+ * A pool trade's reference (CK2-1): what 0x's price, moments ago, gives for exactly this trade, across every pool it
+ * routes through, less RektBull's 1% on a sale (a buy's fee is taken first) and any transfer tax 0x reports on the
+ * coin. 0x is asked for a price only, no transaction (its /price, AllowanceHolder). Throws when 0x can't price it.
+ */
+async function zeroExPrice({ params, side, coin, quote, amount, zeroex = require('../trade/zeroex') }) {
+  const zx = require('../trade/dexBudgetZeroEx');
+  const { FEE_BPS } = require('../trade/dexBudgetParams');
+  const buy = side === 'buy';
+  const q = await zeroex.quote({ chainId: params.chainId, sellToken: buy ? quote : coin, buyToken: buy ? coin : quote, sellAmount: buy ? zx.buyToTrade(amount) : BigInt(amount), slippageBps: env.checksPoolGapBps, indicative: true });
+  let out = BigInt(q.buyAmount);
+  if (q.taxBps > 0) out -= out * BigInt(Math.min(10_000, q.taxBps)) / 10_000n;
+  if (!buy) out -= out * BigInt(FEE_BPS) / 10_000n;
+  if (out <= 0n) throw new Error('0x priced it at nothing');
+  return out;
+}
+
 // The checks service's own connection to each chain (its own RPC reads, never the trade service's).
 const evmProviders = new Map();
 const rpcEvmProvider = (chain, chainId) => {
@@ -271,7 +306,7 @@ const evmProvider = (chain, chainId) => evmProviderFor(chain, chainId);
  * budget's depth (ZX-2, ZX-3). A sale goes through 0x only for a position this service signed a 0x buy for.
  */
 async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provider = null, coinCheck = coinChecks, fairOut = evmFairOut, depthOf = zeroExDepth,
-  quoteZeroEx = q => require('../trade/dexBudgetZeroEx').quoteTrade(q), poolsOf = q => require('../trade/dexBudgetPools').listedPools(q), boughtViaZeroEx = boughtThroughZeroEx, keep = recordOrRefuse } = {}) {
+  quoteZeroEx = q => require('../trade/dexBudgetZeroEx').quoteTrade(q), priceZeroEx = zeroExPrice, poolsOf = q => require('../trade/dexBudgetPools').listedPools(q), boughtViaZeroEx = boughtThroughZeroEx, keep = recordOrRefuse } = {}) {
   const checks = [];
   const side = req.side === 'sell' ? 'sell' : req.side === 'buy' ? 'buy' : null;
   const chain = String(req.chain || '');
@@ -289,7 +324,7 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     if (!viaZeroEx && (!Number.isInteger(route.venue) || route.venue < 1 || route.venue > params.venues.length)) throw new CheckRefused('the route names no venue the contract has');
     // Through 0x this service gets the calldata itself: a request carries none (ZX-1).
     if (req.swapData != null && req.swapData !== '0x') throw new CheckRefused(viaZeroEx ? 'a trade through 0x carries no calldata: this service asks 0x for it itself' : 'only a trade through 0x carries calldata, and this service makes it');
-    let swapData = '0x'; let zeroExOut = null;
+    let swapData = '0x'; let zeroExOut = null; let poolRef = null;
     if (viaZeroEx) d.venue = '0x';
     const budgetId = big(req.budgetId, 'budgetId');
     const simulate = req.simulate === true;
@@ -327,7 +362,7 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
         // DexScreener lists read onchain), measured as the contract measures it. A pool that can't be read refuses it.
         // (A sale isn't refused for a pool that appeared since the buy: anyone can open one, and a position must never
         // be kept from selling by it.)
-        const listed = await poolsOf({ chain, provider: p, contract, token: d.coin, quote: q })
+        const listed = await poolsOf({ chain, provider: p, contract, token: d.coin, quote: q, minDepth: BigInt(budget.minLiquidity) })
           .catch(err => { throw new CheckRefused(`The venues' pools couldn't be read to allow 0x: ${err.shortMessage || err.message}.`, checks); });
         const min = BigInt(budget.minLiquidity);
         const deep = listed.pools.find(x => BigInt(x.depth) >= min);
@@ -336,7 +371,8 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
         checks.push({ check: 'venues', ok: true, detail: listed.pools.length ? `${listed.pools.length} pool${listed.pools.length > 1 ? 's' : ''} on the contract's venues, each under the budget's depth` : 'no pool on the contract\'s venues', source: `${chain} RPC (the contract's lookup and the pools) and DexScreener (the coin's pairs)` });
       } else {
         // A sale goes through 0x only for a position this service bought through 0x: a position bought in a pool sells
-        // there, where the contract checks the price itself.
+        // there, at no less than its floor and this signature's least out (held to 3% of 0x's price, above; the contract
+        // checks no price impact on a sale).
         const ok = await boughtViaZeroEx({ chain, budgetId, coin: d.coin, openedAt: Number(position.openedAt) })
           .catch(err => { throw new CheckRefused(`Its buy through 0x couldn't be confirmed: ${err.message}.`, checks); });
         if (!ok) throw new CheckRefused('Only a position bought through 0x sells through 0x: this one wasn\'t (by this service\'s record of what it signed).', checks);
@@ -375,6 +411,16 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
       const gap = viaZeroEx && side === 'buy' ? Math.min(env.checksMaxPriceGapBps, Number(budget.maxImpactBps)) : env.checksMaxPriceGapBps;
       const floor = fair * BigInt(10_000 - gap) / 10_000n;
       if (minOut < floor) throw new CheckRefused(`Its least out is more than ${gap / 100}% under DexScreener's price for the same trade (${minOut} against ${fair})${gap < env.checksMaxPriceGapBps ? ': over the budget\'s price impact through 0x' : ''}.`, checks);
+      // In a pool, also within CHECKS_POOL_PRICE_GAP_BPS of this service's own 0x price for the same trade, moments ago:
+      // the best price across the chain's pools, whichever pool the route names (CK2-1). DexScreener's price is the
+      // market's before price impact, so 20% from it is all it rules out; a pool the trade service chose, priced its
+      // own way, is held to the market by this.
+      if (!viaZeroEx) {
+        poolRef = await priceZeroEx({ chain, params, side, coin: d.coin, quote, amount })
+          .catch(err => { throw new CheckRefused(`The price couldn't be checked against 0x: ${String(err.message).replace(/\.$/, '')}.`, checks); });
+        const near = poolRef * BigInt(10_000 - env.checksPoolGapBps) / 10_000n;
+        if (minOut < near) throw new CheckRefused(`Its least out is more than ${env.checksPoolGapBps / 100}% under 0x's price for the same trade, across the chain's pools (${minOut} against ${poolRef}).`, checks);
+      }
       // Through 0x, also within a narrow gap of this service's own quote for the same trade, moments ago (ZX-1).
       if (viaZeroEx) {
         const near = zeroExOut * BigInt(10_000 - env.checksZeroExGapBps) / 10_000n;
@@ -386,7 +432,7 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
         if (!depth.ok) throw new CheckRefused(`Its markets hold about $${Math.round(depth.haveUsd)} on the quote side, under the budget's depth of $${Math.round(depth.wantUsd)}.`, checks);
         checks.push({ check: 'depth', ok: true, detail: `about $${Math.round(depth.haveUsd)} on the quote side across its pairs, at least the budget's $${Math.round(depth.wantUsd)}`, source: 'DexScreener (liquidity), RektBull\'s prices (the quote asset)' });
       }
-      checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, at DexScreener's price ${fair}${viaZeroEx ? `, 0x's quote ${zeroExOut}` : ''}`, source: `DexScreener (the coin), RektBull's prices (the quote asset)${viaZeroEx ? ', 0x (quote)' : ''}` });
+      checks.push({ check: 'price', ok: true, detail: `least out ${minOut}, at DexScreener's price ${fair}${viaZeroEx ? `, 0x's quote ${zeroExOut}` : `, 0x's price ${poolRef}`}`, source: `DexScreener (the coin), RektBull's prices (the quote asset), 0x (${viaZeroEx ? 'quote' : 'price'})` });
     }
     const deadline = now() + env.checksTtlSeconds;
     const digest = evmCheckDigest({ chainId: params.chainId, contract, budgetId, token: d.coin, route, sell: side === 'sell', amount, minOut, seq, deadline, swapData });
@@ -396,13 +442,15 @@ async function checkEvm(req, { now = () => Math.floor(Date.now() / 1000), provid
     else await record({ ...d, verdict: 'signed', checks, deadline });
     return { checker: me.address, signature, deadline, seq: seq.toString(), checks, ...(viaZeroEx ? { swapData } : {}) };
   } catch (err) {
-    await record({ ...d, verdict: 'refused', reason: err.message, checks: err.checks || checks });
-    if (err instanceof CheckRefused) throw err;
-    throw Object.assign(new CheckRefused(`The checks couldn't run: ${err.message}`, checks), { status: 503 });
+    // Never a URL (an RPC provider's has its key in it) in what's returned or recorded (CK2-8).
+    const why = err instanceof CheckRefused ? scrubUrls(err.message) : `The checks couldn't run: ${safeMessage(err)}`;
+    await record({ ...d, verdict: 'refused', reason: why, checks: err.checks || checks });
+    if (err instanceof CheckRefused) { err.message = why; throw err; }
+    throw Object.assign(new CheckRefused(why, checks), { status: 503 });
   }
 }
 
 module.exports = {
-  checkSolana, checkEvm, evmCheckDigest, evmFairOut, zeroExDepth, coinChecks, boughtThroughZeroEx, CheckRefused, DEX_BUDGETS_ABI,
+  checkSolana, checkEvm, evmCheckDigest, evmFairOut, zeroExDepth, zeroExPrice, coinChecks, boughtThroughZeroEx, CheckRefused, DEX_BUDGETS_ABI,
   _setEvmProvider: fn => { evmProviders.clear(); evmProviderFor = fn || rpcEvmProvider; },
 };
