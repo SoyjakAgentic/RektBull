@@ -99,12 +99,21 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     assert.equal(await page.isVisible('#fraction-wrap'), false, 'the sell share is hidden on a buy');
     assert.deepEqual(await page.$$eval('#presets button', b => b.map(x => x.textContent)), ['Buy $25', 'Buy $50', 'Buy $100']);
     const sentNow = async n => { for (let i = 0; i < 100 && sent.length < n; i++) await page.waitForTimeout(100); assert.equal(sent.length, n); };
+    // Ticking the risks box previews again with the risks confirmed, and the plan that comes back replaces the box. So
+    // it's clicked, not check()ed: check() looks at the box once more after its click, and when that preview is quicker
+    // than the look, finds the box gone and waits for it until it times out. What shows the tick took is the preview it
+    // sends, with the risks confirmed (and then the plan each caller waits for).
+    const confirmRisks = async () => {
+      const confirmed = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/preview' && r.postDataJSON()?.acknowledge_risks === true);
+      await page.click('#ack');
+      await confirmed;
+    };
     await page.fill('#amount', '100');
     await page.fill('#token', TOKEN);
     // The checks run as soon as the token is in; high risks must be read and confirmed before anything can be bought.
     await page.getByText('high risk').first().waitFor();
     assert.equal(await page.isDisabled('#go'), true, 'nothing to click until the risks are confirmed');
-    await page.check('#ack');
+    await confirmRisks();
     await page.getByText('RektBull fee:').waitFor();
     assert.match(await page.textContent('#plan'), /Buy \$100\.00 of 0x7a7a/);
     assert.match(await page.textContent('#plan-age'), /Checked \d+ s ago/);
@@ -201,7 +210,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.locator('#p-chain', { hasText: 'Base' }).waitFor();
     await page.fill('#amount', '20');
     await page.locator('#ack').waitFor(); // the stand-in token check's high risk, confirmed again after the side switch above
-    await page.check('#ack');
+    await confirmRisks();
     await page.locator('#plan', { hasText: 'Buy $20.00' }).waitFor();
     // Sent one step at a time (as with a fee), the trade is checked whole first: a swap the guard refuses stops it
     // before the approval goes out.
