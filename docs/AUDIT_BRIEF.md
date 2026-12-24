@@ -19,7 +19,9 @@ fixed or explicitly accepted.*
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
   freeze when the audit is booked).
-- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`.
+- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. `RektBullDexBudgets.sol`, with
+  the `RektBullMemeHold.sol` it creates: solc 0.8.39, optimizer on (1 run, for size), `viaIR: true`, `cancun` (second
+  Opus audit, DB2-3).
 - **Dependencies:** OpenZeppelin Contracts 5.6.1 (`SafeERC20`, `ReentrancyGuard`,
   `IERC20Metadata`).
 - **Out of scope** (but their integration with ours is in scope):
@@ -588,6 +590,25 @@ The service follows: `src/trade/solanaOrderProgram.js` (the record, `close_check
 `src/trade/sniper.js` (closing records), `src/checks/service.js` and `src/checks/evmCheck.js` (the exact trade and its
 price), `src/trade/dexBudgets.js` (simulate, then sign). `tests/budget_client.rs` now also compares the service's
 `dex_buy`, `dex_sell` and `close_check` with the program's own account lists and encoding.
+
+### Second Opus audit: DEX Budgets (23 December 2026)
+
+A second review of `RektBullDexBudgets.sol` (with the `RektBullMemeHold.sol` it creates), the 0x route included, assuming
+a stolen executor key, a stolen checker key, both, a hostile coin, a hostile pool from a listed factory, and a hostile
+or re-pointed 0x Settler. 0 Critical, 0 High, 0 Medium, 1 Low, 3 Info: every limit, the hold-only delivery on pool
+routes, the floor, the sale window and "the most a user can lose is the budget" held. Each proof is now a regression
+test (`contracts/test/dexBudgetsAudit2.test.js`, with `contracts/contracts/test/Audit2Mocks.sol`). Please review each fix.
+
+| Finding | What changed | Regression test |
+|---|---|---|
+| **DB2-1** (Low) A sale's sequence number was the position's amount, which moves both ways: an unused sale signature (dropped, or reverted at its least out, and public) worked again once the position traded back to that amount | A position counts its buys and sales (`trades`, a `uint32` beside `quote` and `sellUntil`), and a closed position keeps the count (only its budget, cost and amount are cleared), so it only grows. A sale is signed at `(trades << 128) \| amount` | DB2-1 |
+| DB2-2 (Info) A simulation's signature (least out 2^256 − 1) never filled only because a position's amount is 128 bits: a coin reporting the most there is as delivered passed every check before the cast | Stated as a rule: a least out of 2^256 − 1 is refused (`BelowMinimum`) on buys and sales; the service's pricing still reads `BelowMinimum`'s first argument | DB2-2 (buy and sale) |
+| DB2-3 (Info) solc 0.8.24 via-IR has two optimizer bugs published in 2026 (SOL-2026-7, fixed in 0.8.38; SOL-2026-10, fixed in 0.9.1, unreleased), and 47 bytes of code were left | Built with 0.8.39 (24,391 bytes, 185 to spare); the hold's pragma allows both builds. Re-check SOL-2026-10 when 0.9.1 ships | DB2-3 (the version, from the code's metadata, and the size) |
+| DB2-4 (Info) Docs and comments overstated what the contract checks: sale signatures, a sale's price, "only" on 0x routes, the both-keys worst case, the hold's comments, "nothing can stop that" | Corrected in the contract's and the hold's comments, `BUDGET_ORDERS.md` and the checks service's comments; the page's exits text names a coin's own transfer controls | DB2-4 (a sale isn't checked for impact) |
+
+The checks service and the trade service follow: a sale is signed at the position's `trades` and amount
+(`src/checks/service.js`, `src/trade/dexBudgetTx.js`). CLAUDE.md's DEX-pools sentence on 0x ("the coins go only to the
+user's hold") and its both-keys worst case are the owner's to correct (DB2-4).
 
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new

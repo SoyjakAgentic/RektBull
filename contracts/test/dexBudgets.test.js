@@ -15,6 +15,8 @@ import { network } from 'hardhat';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+// A sale's seq, as the contract computes it: the position's trades (they only grow), then its amount (DB2-1).
+const saleSeqOf = p => (BigInt(p.trades) << 128n) | BigInt(p.amount);
 const P = require('../../src/trade/dexBudgetParams.js');
 const { evmCheckDigest } = require('../../src/checks/evmCheck.js');
 
@@ -107,9 +109,10 @@ for (const [chain, spec] of Object.entries(ROUTES)) {
     });
 
     // The checker signs one exact trade: its amount, its least out, and the budget's totalUsed (a buy) or the
-    // position's amount (a sale) as its sequence (Opus 5.5 audit, OP-1).
+    // position's trades and amount (a sale: trades in the high 128 bits) as its sequence (Opus 5.5 audit, OP-1; second
+    // audit, DB2-1).
     const sign = async (id, token, r, deadline, key = checker, sell = false, amount = E18 / 100n, minOut = 1n, seq = null) => {
-      const s = seq ?? (sell ? (await budgets.positions(user.address, token)).amount : (await budgets.budgets(id)).totalUsed);
+      const s = seq ?? (sell ? saleSeqOf(await budgets.positions(user.address, token)) : (await budgets.budgets(id)).totalUsed);
       return key.signingKey.sign(await budgets.checkDigest(id, token, r, sell, amount, minOut, s, deadline, NO_DATA)).serialized;
     };
     const sellSigned = async (id, token, r, amount) => { const d = await deadline(); return [d, await sign(id, token, r, d, checker, true, amount)]; };
@@ -336,7 +339,7 @@ for (const c of V4) {
       assert.equal(await ethers.provider.getBalance(budgets.target), 0n, 'no native left in the contract');
       assert.equal(await weth.balanceOf(budgets.target), 0n, 'no WETH left in the contract');
       const ds = BigInt((await ethers.provider.getBlock('latest')).timestamp + 300);
-      await (await budgets.connect(executor).sell(user.address, c.coin, r, got, 1n, ds, checker.signingKey.sign(await budgets.checkDigest(id, c.coin, r, true, got, 1n, (await budgets.positions(user.address, c.coin)).amount, ds, NO_DATA)).serialized, '0x')).wait();
+      await (await budgets.connect(executor).sell(user.address, c.coin, r, got, 1n, ds, checker.signingKey.sign(await budgets.checkDigest(id, c.coin, r, true, got, 1n, saleSeqOf(await budgets.positions(user.address, c.coin)), ds, NO_DATA)).serialized, '0x')).wait();
       const back = (await weth.balanceOf(user.address)) - (userBefore - E18 / 100n);
       assert.ok(back > E18 / 100n * 9n / 10n, `most of it back in WETH (${back})`);
       assert.equal(await ethers.provider.getBalance(budgets.target), 0n);
@@ -418,7 +421,7 @@ describe('DEX Budgets on a copy of Robinhood Chain: Uniswap v4 with USDG', funct
     assert.equal(await usdg.balanceOf(budgets.target), 0n, 'no USDG left in the contract');
     d = BigInt((await ethers.provider.getBlock('latest')).timestamp + 300);
     await (await budgets.connect(executor).sell(user.address, VIRTUAL, r, got, 1n, d,
-      checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, true, got, 1n, (await budgets.positions(user.address, VIRTUAL)).amount, d, NO_DATA)).serialized, '0x')).wait();
+      checker.signingKey.sign(await budgets.checkDigest(id, VIRTUAL, r, true, got, 1n, saleSeqOf(await budgets.positions(user.address, VIRTUAL)), d, NO_DATA)).serialized, '0x')).wait();
     const back = (await usdg.balanceOf(user.address)) - (userBefore - amount);
     assert.ok(back > amount * 9n / 10n, `most of it back in USDG (${back})`);
     assert.equal((await budgets.positions(user.address, VIRTUAL)).budgetId, 0n, 'the position closed');

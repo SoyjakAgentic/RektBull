@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -99,12 +99,16 @@ interface ISettlerRegistryD {
  *             `maxImpactBps` from the pool's price before the buy (the pool's own fee included);
  *           - at a price no higher than the budget's market-cap ceiling: what left the user (the fee included), divided
  *             by the coins delivered, times the coin's supply, is at most `maxMcap`;
- *           - the coins only to the user's hold (RektBullMemeHold, a clone at an address derived from the user's address,
- *             created by this contract), never to an address RektBull controls.
+ *           - in a pool, the coins only to the user's hold (RektBullMemeHold, a clone at an address derived from the
+ *             user's address, created by this contract), never to an address RektBull controls. Through 0x, this
+ *             contract doesn't limit where the signed calldata pays: it measures that at least the least out reached the
+ *             hold (a buy), or itself (a sale, which it then pays to the user), and refuses the trade otherwise.
  *         Each coin bought becomes a position. The position's executor can sell it, in a pool found the same way, for
  *         the quote asset to the user only, never for less than what those coins cost less the budget's `maxLossBps`
- *         (the exit rule), until SELL_GRACE after the budget's end or until the user ends the position. The user
- *         withdraws any coin from their hold at any time, here or on the hold itself, and nothing can stop that.
+ *         (the exit rule), until SELL_GRACE after the budget's end or until the user ends the position. A sale isn't
+ *         checked for price impact here: its price is bounded only by that floor and the checker's signed least out.
+ *         The user withdraws any coin from their hold at any time, here or on the hold itself, and nothing RektBull
+ *         does can stop that (a coin's own code can still block its own transfers, if it can pause or blacklist).
  *
  *         The fee is FEE_BPS (at most 1%), paid only to FEE_WALLET, in the quote asset: on what a buy used, and on what
  *         a sale brought.
@@ -246,6 +250,10 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint16 maxLossBps;
         address quote;
         uint64 sellUntil;
+        // How many buys and sales of the owner's coin there have been, ever: a closed position keeps it (only its budget,
+        // cost and amount are cleared), so it only grows. A sale's checker signature names it, with the amount, as its
+        // `seq`: good only until the position next trades, and never again, even back at the same amount (DB2-1).
+        uint32 trades;
         uint128 cost;
         uint128 amount;
     }
@@ -376,10 +384,12 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
 
     /// @notice The EIP-712 digest a budget's checker signs for one buy or sale of a coin in one pool (for the service and
     ///         tests): its side, its exact amount (a buy's amountIn, a sale's coins), the least it must deliver (the
-    ///         checker prices it), and `seq` (the budget's totalUsed for a buy, the position's amount for a sale), so a
-    ///         signature is good for that one trade only, and not once the budget or position has traded since
-    ///         (Opus 5.5 audit, OP-1 and OP-3). `data` is the keccak256 of the trade's swap calldata: through 0x, the
-    ///         exact Settler calldata it runs; in a pool, of nothing (this contract builds the call).
+    ///         checker prices it), and `seq` (the budget's totalUsed for a buy; for a sale, the position's trades in
+    ///         the high 128 bits and its amount in the low 128), so a signature is good for that one trade only, and not
+    ///         once the budget or position has traded since: both only grow (Opus 5.5 audit, OP-1 and OP-3; second
+    ///         audit, DB2-1). A least out of the most there is (2^256 - 1) is a simulation's, which the checker signs to
+    ///         price a trade: no trade ever fills with it (DB2-2). `data` is the keccak256 of the trade's swap calldata:
+    ///         through 0x, the exact Settler calldata it runs; in a pool, of nothing (this contract builds the call).
     function checkDigest(
         uint256 id,
         address token,
@@ -464,7 +474,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
 
     function endPosition(address token) external nonReentrant {
         if (positions[msg.sender][token].budgetId == 0) revert OverPosition();
-        delete positions[msg.sender][token];
+        _close(positions[msg.sender][token]);
         emit PositionEnded(msg.sender, token);
     }
 
@@ -474,7 +484,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         address hold = holdOf(msg.sender);
         uint256 amount = hold.code.length == 0 ? 0 : IERC20(token).balanceOf(hold);
         if (amount > 0) RektBullMemeHold(hold).send(token, msg.sender, amount);
-        delete positions[msg.sender][token];
+        _close(positions[msg.sender][token]);
         emit PositionWithdrawn(msg.sender, token, amount);
     }
 
@@ -531,7 +541,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (p.budgetId != 0) {
             _sync(p, heldBefore);
             if (p.amount == 0 || block.timestamp > p.sellUntil || budgets[p.budgetId].owner == address(0)) {
-                delete positions[owner][token];
+                _close(p);
                 emit PositionEnded(owner, token);
             }
         }
@@ -570,8 +580,9 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         // paid / delivered * supply, rounded up, with no overflow (Opus 5.5 audit, OP-6).
         if (Math.mulDiv(paid, supply, delivered, Math.Rounding.Ceil) > b.maxMcap) revert AboveMcap();
         // The least out last: a simulation with a least out no trade meets (the service's way of pricing a buy) still
-        // reports the impact and the ceiling first.
-        if (delivered < minOut) revert BelowMinimum(delivered, minOut);
+        // reports the impact and the ceiling first. A simulation's least out (the most there is) never fills, whatever
+        // a coin reports it delivered (DB2-2).
+        if (delivered < minOut || minOut == type(uint256).max) revert BelowMinimum(delivered, minOut);
 
         b.totalUsed = uint128(total);
         _recent[id][slot] = Mark({at: uint64(block.timestamp), amount: uint192(amountIn)});
@@ -586,6 +597,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         p.sellUntil = SafeCast.toUint64(uint256(b.validUntil) + SELL_GRACE);
         p.cost = SafeCast.toUint128(uint256(p.cost) + paid);
         p.amount = SafeCast.toUint128(uint256(p.amount) + delivered);
+        ++p.trades;
         emit BudgetBought(id, owner, token, r.venue, pool, amountIn, paid, fee, delivered, supply);
     }
 
@@ -611,7 +623,7 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         if (minOut == 0) revert NoMinimum();
         // The position as last recorded (what the checker read), before the hold is looked at.
         _checked(
-            checkDigest(p.budgetId, token, r, true, amount, minOut, p.amount, deadline, keccak256(swapData)), deadline, checkerSig, p.checker
+            checkDigest(p.budgetId, token, r, true, amount, minOut, (uint256(p.trades) << 128) | p.amount, deadline, keccak256(swapData)), deadline, checkerSig, p.checker
         );
         address quote = p.quote;
         bool viaZeroEx = r.venue == ZEROEX;
@@ -652,10 +664,11 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
         uint256 costShare = Math.mulDiv(p.cost, sold, p.amount);
         uint256 floor = Math.mulDiv(costShare, 10_000 - p.maxLossBps, 10_000, Math.Rounding.Ceil);
         if (delivered < floor) revert BelowFloor(delivered, floor);
-        if (delivered < minOut) revert BelowMinimum(delivered, minOut);
+        if (delivered < minOut || minOut == type(uint256).max) revert BelowMinimum(delivered, minOut);
+        ++p.trades;
 
         if (sold == p.amount) {
-            delete positions[owner][token];
+            _close(p);
         } else {
             p.amount -= SafeCast.toUint128(sold);
             p.cost -= SafeCast.toUint128(costShare);
@@ -692,6 +705,13 @@ contract RektBullDexBudgets is ReentrancyGuard, EIP712 {
     function _venue(uint8 id) internal view returns (Venue memory) {
         if (id == 0 || id > venueCount) revert VenueNotAllowed();
         return _venues[id - 1];
+    }
+
+    /// @dev A position ends: its budget, cost and amount cleared (the rest is set again by the next buy); its trades kept.
+    function _close(Position storage p) internal {
+        p.budgetId = 0;
+        p.cost = 0;
+        p.amount = 0;
     }
 
     function _sync(Position storage p, uint256 held) internal {

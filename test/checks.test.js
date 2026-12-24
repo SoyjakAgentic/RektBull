@@ -162,7 +162,7 @@ test('the checks service signs the DEX Budgets contract\'s EIP-712 check for the
     call: async tx => {
       const p = iface.parseTransaction({ data: tx.data });
       if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [state.budgetOwner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, state.budgetChecker, weth, 1, 1, 1, 0, 0, 1]);
-      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [state.posBudget, ethers.ZeroAddress, state.posChecker, 1, 5000, weth, 2_000_000_000, 1, state.posAmount]);
+      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [state.posBudget, ethers.ZeroAddress, state.posChecker, 1, 5000, weth, 2_000_000_000, 0, 1, state.posAmount]);
       return iface.encodeFunctionResult('poolOf', [state.pool]);
     },
   };
@@ -289,7 +289,7 @@ test('through 0x: the checks service quotes the trade itself and signs only its 
       const p = iface.parseTransaction({ data: tx.data });
       // maxImpactBps 300 (3%), minLiquidity 2 WETH; the position opened at 1,799,999,000.
       if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 300, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 2n * 10n ** 18n, 1]);
-      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1_799_999_000, 5000, weth, 2_000_000_000, 1, 5n]);
+      if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1_799_999_000, 5000, weth, 2_000_000_000, 0, 1, 5n]);
       if (p.name === 'holdOf') { assert.equal(p.args[0], owner, 'the budget owner\'s hold'); return iface.encodeFunctionResult('holdOf', [hold]); }
       throw new Error(`unexpected ${p.name}`);
     },
@@ -422,7 +422,7 @@ test('the 0x audit\'s proofs, now refused: calldata of the trade service\'s choo
     if (to === manager) { const slot = BigInt(MANAGER.decodeFunctionData('extsload', c.data)[0]); const base = BigInt(ethers.keccak256(ethers.concat([id, ethers.toBeHex(6n, 32)]))); return MANAGER.encodeFunctionResult('extsload', [ethers.toBeHex(slot === base ? 1n << 96n : slot === base + 3n ? 10n ** 19n : 0n, 32)]); }
     const p = iface.parseTransaction({ data: c.data });
     if (p.name === 'budgets') return iface.encodeFunctionResult('budgets', [owner, 2_000_000_000, 5000, 2000, 5, ethers.ZeroAddress, 86400, checker.address, weth, 100, 100, 100, 0, 1n, 1]);
-    if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 1, 5n]);
+    if (p.name === 'positions') return iface.encodeFunctionResult('positions', [7n, ethers.ZeroAddress, checker.address, 1, 5000, weth, 2_000_000_000, 0, 1, 5n]);
     if (p.name === 'holdOf') return iface.encodeFunctionResult('holdOf', [hold]);
     if (p.name === 'poolOf') {
       const r = p.args[2];

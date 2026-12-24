@@ -18,7 +18,7 @@ const BUDGETS = new ethers.Interface([
   `function buy(uint256 id, address token, ${ROUTE} r, uint256 amountIn, uint256 minOut, uint64 deadline, bytes checkerSig, bytes swapData) returns (uint256 delivered)`,
   `function sell(address owner, address token, ${ROUTE} r, uint256 amount, uint256 minOut, uint64 deadline, bytes checkerSig, bytes swapData) returns (uint256 delivered)`,
   'function budgets(uint256 id) view returns (address owner, uint64 validUntil, uint16 maxLossBps, uint16 maxImpactBps, uint8 maxBuys, address executor, uint32 periodSecs, address checker, address quote, uint128 perTradeMax, uint128 periodMax, uint128 totalMax, uint128 totalUsed, uint128 minLiquidity, uint256 maxMcap)',
-  'function positions(address owner, address token) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint128 cost, uint128 amount)',
+  'function positions(address owner, address token) view returns (uint256 budgetId, address executor, address checker, uint64 openedAt, uint16 maxLossBps, address quote, uint64 sellUntil, uint32 trades, uint128 cost, uint128 amount)',
   'function recentOf(uint256 id) view returns ((uint64 at, uint192 amount)[32])',
   'function holdOf(address owner) view returns (address)',
   `function poolOf(address token, address quote, ${ROUTE} r) view returns (address)`,
