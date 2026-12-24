@@ -106,6 +106,7 @@ test('copying a Hyperliquid trader onto GMX: opens, closes, drift, a close seen 
   assert.match(st.enforced_by_rektbull, /not onchain and not by GMX/);
   assert.match(st.enforced_by_gmx, /only for your account/);
   assert.match(st.most_you_can_lose, /margin in your GMX positions plus the USDC and WETH you approved to GMX's Router/);
+  assert.ok(st.most_you_can_lose.endsWith('Trading is risky: only use money you can afford to lose.'), 'the risk line ends it');
   assert.match(st.markets, /HIP-3 markets aren't copied/);
 
   // Only under an active grant.

@@ -35,7 +35,7 @@ test('the disclosures name the duration, who keeps the limits, what it does, the
   assert.match(d.fee, /copies don't/);
   assert.match(d.fee, /AI builder fee of 1% of what fills/); assert.match(d.fee, /automation fee of 1% of what fills, at least \$0\.25/);
   assert.match(d.fee, /Nothing is charged for an order that doesn't fill/);
-  assert.match(d.most_you_can_lose, /Polymarket wallet/);
+  assert.match(d.most_you_can_lose, /Polymarket wallet\..* Trading is risky: only use money you can afford to lose\.$/);
   assert.match(d.servers, /checks your country/);
 });
 

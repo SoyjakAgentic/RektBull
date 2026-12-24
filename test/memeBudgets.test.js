@@ -126,7 +126,7 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   assert.equal(p.perTradeMax, 25n * E18 / 1000n);
   assert.equal(p.maxMcap, 500n * E18);
   assert.equal(Number(p.maxLossBps), 5000);
-  assert.match(prep.disclosure.worst_case, /0\.25 WBNB \(about \$150\) in all/);
+  assert.match(prep.disclosure.worst_case, /0\.25 WBNB \(about \$150\) in all.* a buy\. Trading is risky: only use money you can afford to lose\.$/);
   assert.match(prep.disclosure.launchpads, /four\.meme controls how it can be transferred/);
   assert.match(prep.disclosure.checks_rule, /RektBull's service, not the contract/);
 

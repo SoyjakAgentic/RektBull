@@ -44,6 +44,7 @@ const privateSend = require('./privateSend');
 const pc = require('./pumpCurve');
 const dex = require('./solanaDex');
 const { TradeBlocked } = require('./zeroex');
+const { RISK_LINE } = require('../lib/risk'); // the line after every "most you can lose"
 
 const SOL = 1_000_000_000n;
 const CHANNEL = 'rektbull_snipe'; // a checked candidate migrated (payload: its mint)
@@ -824,7 +825,7 @@ async function defaults() {
 function disclosure({ totalSol, daySol, buySol, maxLossPct, solUsd, kind = 'snipe', dex: onDex = false, minPoolSol = DEFAULTS.min_pool_sol }) {
   const usd = s => (solUsd ? ` (about $${Math.round(s * solUsd).toLocaleString('en-US')})` : '');
   return {
-    worst_case: `The most you can lose is your budget: ${totalSol} SOL${usd(totalSol)} in all, at most ${daySol} SOL${usd(daySol)} in any 24 hours, ${buySol} SOL a buy.`,
+    worst_case: `The most you can lose is your budget: ${totalSol} SOL${usd(totalSol)} in all, at most ${daySol} SOL${usd(daySol)} in any 24 hours, ${buySol} SOL a buy. ${RISK_LINE}`,
     checks_rule: kind === 'copy'
       ? 'Automatic copies only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), run the moment the wallet you follow buys. That rule is RektBull\'s service, not the contract. A copy also sells when that wallet sells.'
       : 'Automatic buys only buy coins that passed RektBull\'s checks (the token check, the bundle and insider check, the mint), checked again at graduation for insider sales and the pool\'s liquidity. That rule is RektBull\'s service, not the contract.',

@@ -110,7 +110,7 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   assert.deepEqual([ov.enabled, ov.agent_address, ov.ip_whitelist, ov.max_days], [true, agentKey.address.toLowerCase(), IPS, 30]);
   assert.match(ov.enforced_by_aster, /never withdraw.*only from RektBull's trade service's own addresses \(203\.0\.113\.7,198\.51\.100\.0\/24\)/);
   assert.match(ov.enforced_by_rektbull, /not onchain and not by Aster/);
-  assert.match(ov.most_you_can_lose, /margin in your Aster account/);
+  assert.match(ov.most_you_can_lose, /margin in your Aster account\..* Trading is risky: only use money you can afford to lose\.$/);
   assert.deepEqual([ov.fee.decided.open_rate, ov.fee.decided.profit_close_rate, ov.fee.own_orders_rate], ['0.0005', '0.001', '0.0001']);
 
   // The grant: RektBull's key only through it, locked to the trade service's addresses, at most 30 days.
