@@ -151,8 +151,9 @@ reads and checks for itself:
 - the coin's checks (`checkCoin`, the same checks as the sniper's, each naming its source);
 - the pool: owned by the venue, of the coin and wrapped SOL, its wrapped-SOL vault in the swap, and at least the
   budget's `min_liquidity` deep (a DEX pool);
-- the price: the least out no more than `CHECKS_MAX_PRICE_GAP_BPS` (20%) under its own Jupiter quote (for a sale,
-  after the 1% fee).
+- the price: the least out no more than `CHECKS_POOL_PRICE_GAP_BPS` (3%) under its own Jupiter quote (for a sale,
+  after the 1% fee), so a pool off the market by more than that can't be traded in (the checks audit, CK2-1). The trade
+  service asks for half of it below Jupiter's quote.
 
 The signature is good for `CHECKS_TTL_SECONDS` (two minutes). Each decision is kept in `check_decisions` and each
 signature in `key_signatures` before it's made. Its cache is memory only, so nothing the trade service writes reaches
@@ -194,12 +195,19 @@ asset.
    own depth and price-impact checks. The copy is refused over the budget's ceiling, or more than the budget's
    **`max_slip_pct`** (10% by default) over what the copied wallet paid. That one setting is the "one tap": the user
    changes it, with the exits, without signing.
+   One copy of a coin is on its way at a time: while a budget's buy of it is still sent (not landed yet), another copy
+   of it is skipped. The position records the wallet and the buy it copied, and its exits follow that wallet; a later
+   copy recorded over an earlier one still on its way could leave it following the wrong one if only the earlier
+   landed (#238 review).
 5. **Sent** by the executor, with the least out that simulation less `SNIPER_SLIPPAGE_BPS`.
 
 **Exits.** The same rules as the other budgets (the wallet selling, take-profit, a stop-loss above the floor, a time
 limit). A position is valued from DexScreener's price (kept a minute) and sold only when an exit is due. At that point
 the checks service signs that sale, the contract simulates it with an impossible minimum to say what it would bring,
-and it's sent with that less the slippage, never below the floor.
+and it's sent with that less the slippage, never below the floor. The checks service holds a sale in a pool to 3% of
+its own 0x price for it; 0x saying "too many requests" is asked again twice, a second apart, and if 0x still can't price
+the sale, it's held to 3% of the best the same sale brings in the coin's own pools on the contract's venues, each one
+simulated by the contract (#238). An exit doesn't wait on 0x alone; a buy does (missing a copy costs the user nothing).
 
 The executor is the meme budgets' key. Both services send under the same lock and count each other's nonces. It needs
 a little ETH on Ethereum, Arbitrum and Base, and BNB on BNB Chain.

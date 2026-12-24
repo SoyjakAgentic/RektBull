@@ -127,6 +127,10 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const chain = standIn('base');
   budgets._setProvider(() => chain.provider());
   service._setEvmProvider(() => chain.provider());
+  // The checks service's own 0x price for each pool trade (CK2-1), from the stand-in's pools.
+  const zeroex = require('../src/trade/zeroex');
+  const was0x = zeroex.setTransport(async (path, q) => chain.zeroExPrice(path, q));
+  t.after(() => zeroex.setTransport(was0x));
   let signDown = false; // the executor's key can't sign (KMS down)
   let slowPopulate = 0; // ms the executor's transaction takes to prepare (a slow node), or a function giving them
   let populateWaits = 0, signed = 0;
@@ -237,7 +241,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   assert.deepEqual([id, token.toLowerCase(), Number(route.venue)], [7n, COIN, AERO.venue], 'in the pool the wallet bought in');
   assert.equal(amountIn, 5n * E18 / 1000n);
   const delivered = (amountIn - amountIn / 100n) * 1000n;
-  assert.equal(minOut, delivered * 8500n / 10000n, 'the contract\'s own price less the slippage');
+  assert.equal(minOut, delivered * 9850n / 10000n, 'the contract\'s own price less half the checks service\'s 3% gap in a pool (CK2-1)');
   // The checks service signed this exact buy: its amount, its least out, at the budget's spend so far (Opus 5.5 audit,
   // OP-1); first a simulation's signature (a least out no trade meets), which priced it.
   const digest = service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: false, amount: amountIn, minOut, seq: 0n, deadline });
@@ -249,6 +253,34 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const { rows: [pos] } = await db.query('SELECT * FROM dex_budget_positions WHERE token = $1', [COIN]);
   assert.deepEqual([pos.route.venue, pos.pool, pos.copy_wallet], [AERO.venue, AERO_POOL, FOLLOWED]);
   assert.match((await db.query('SELECT checks FROM dex_copy_signals WHERE id = $1', [s1])).rows[0].checks.find(c => c.check === 'pool').detail, /Aerodrome, the pool the wallet bought in/);
+
+  // While that buy is still on its way, another copy of the coin isn't made: it would take over the position's copied
+  // wallet and buy, and if only the first one landed, its exits would follow the wrong one (#238 review).
+  {
+    const before = chain.sent.length;
+    const again = await budgets.onFollowedBuy('base', { wallet: FOLLOWED, token: COIN, tx: '0x' + 'a9'.repeat(32), usd: 300, amount_whole: 100 }, { notAfter: Date.now() / 1000 + 60 });
+    assert.match((await budgets.fireCopy(again)).results[0].skipped, /a buy of this coin for this budget is still on its way/);
+    assert.equal(chain.sent.length, before, 'nothing sent');
+    const { rows: [kept] } = await db.query('SELECT copy_wallet, copied_tx FROM dex_budget_positions WHERE token = $1', [COIN]);
+    assert.deepEqual([kept.copy_wallet, kept.copied_tx], [FOLLOWED, leaderTx], 'the position still follows the buy on its way');
+    // The position read back (as the confirmation pass does once an earlier buy of it failed, a no-op having used its
+    // nonce) while this buy is still on its way, the chain showing nothing yet: not deleted, which would unlink this
+    // buy's record from it, so that its exits wouldn't follow the copied wallet once it landed (#238 review).
+    await budgets.syncPosition(pos.id);
+    const { rows: still } = await db.query('SELECT state, copy_wallet FROM dex_budget_positions WHERE id = $1', [pos.id]);
+    assert.deepEqual(still.map(r => [r.state, r.copy_wallet]), [['open', FOLLOWED]], 'kept while a buy of it is on its way');
+    const { rows: [onItsWay] } = await db.query(`SELECT position_id FROM dex_budget_trades WHERE token = $1 AND side = 'buy' AND state = 'sent'`, [COIN]);
+    assert.equal(onItsWay.position_id, pos.id, 'that buy still names its position');
+    // One recorded but never sent (no relay, and the worker stopped before the usual send): it holds no nonce and is
+    // never sent, so it doesn't keep a later copy out, as nextNonce doesn't count it either (#238 review).
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), true);
+    const { rows: [was] } = await db.query(`SELECT id, sent_via, public_at FROM dex_budget_trades WHERE token = $1 AND side = 'buy' AND state = 'sent'`, [COIN]);
+    await db.query(`UPDATE dex_budget_trades SET sent_via = 'public', public_at = NULL WHERE id = $1`, [was.id]);
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), false, 'never sent: not on its way');
+    await db.query(`UPDATE dex_budget_trades SET public_at = now() WHERE id = $1`, [was.id]);
+    assert.equal(await budgets._buyOnItsWay('base', owner, COIN), true, 'marked as sent the usual way: it may be out');
+    await db.query(`UPDATE dex_budget_trades SET sent_via = $2, public_at = $3 WHERE id = $1`, [was.id, was.sent_via, was.public_at]);
+  }
 
   // ── 3. Refusals: far over the wallet's price; a coin with no pool; a budget whose checker isn't the service's ──
   const sent = chain.sent.length;
@@ -426,8 +458,8 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     }
     // The public send errs after the relays: kept as sent when the node already has it or its nonce is used. Any other
     // error fails it when every relay plainly refused it (so an exit isn't held for 30 minutes behind a nonce nothing
-    // holds); after a relay that didn't answer plainly (it may hold it), it's kept as sent with a no-op decided in its place.
-    const publicErr = async (relay, error, state, what, hh, noopDue = false) => {
+    // holds). After a relay that didn't answer plainly it isn't sent the usual way here at all (the block after these).
+    const publicErr = async (relay, error, state, what, hh) => {
       relayAt = soon(); relayAsked = 0;
       privateSend._setTransport(relay);
       // The error as ethers makes it from the node's reply ("already known" becomes "could not coalesce error").
@@ -437,15 +469,28 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
       let r; try { r = await budgets.fireCopy(await signal('0x' + hh.repeat(32), { notAfter: Date.now() / 1000 + 60 })); } finally { delete chain.broadcastError; }
       assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
       assert.equal((await last()).state, state, what);
-      assert.equal((await last()).noop_due, noopDue, `${what}: a no-op decided in its place only when a relay may hold it`);
+      assert.equal((await last()).noop_due, false, `${what}: no no-op decided (every relay plainly refused it)`);
       await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
     };
     const refuses = async () => { relayAsked++; return { error: { message: 'refused' } }; };
     const timesOut = async () => { relayAsked++; throw Object.assign(new Error('timeout of 5000ms exceeded'), { code: 'ECONNABORTED', request: {} }); };
     await publicErr(refuses, 'nonce too low', 'sent', 'its nonce is used: most likely it landed', 'e1');
     await publicErr(refuses, 'already known', 'sent', 'the node already has it', 'e2');
-    await publicErr(timesOut, 'nonce too low', 'sent', 'its nonce is used, after a relay timed out', 'e3');
-    await publicErr(timesOut, 'insufficient funds for gas', 'sent', 'refused after a relay timed out: the relay may hold it', 'e5', true);
+    // No relay took it but one timed out (it may hold it): not sent the usual way at once, which would show it to the
+    // public mempool (#238 review). Kept as sent privately, its nonce kept, for confirmTrades to send the usual way after
+    // the grace period (below) or put a no-op in its place.
+    {
+      relayAsked = 0;
+      privateSend._setTransport(timesOut);
+      const sentNow = chain.sent.length;
+      const r = await budgets.fireCopy(await signal('0x' + 'e3'.repeat(32), { notAfter: Date.now() / 1000 + 60 }));
+      assert.ok(relayAsked, `the relay was asked: ${JSON.stringify(r)}`);
+      assert.ok(!r.results?.[0]?.skipped, `a relay that timed out may hold it: ${JSON.stringify(r)}`);
+      assert.equal(chain.sent.length, sentNow, 'not sent the usual way at once');
+      const t3 = (await db.query(`SELECT state, sent_via, public_at, noop_due FROM dex_budget_trades ORDER BY id DESC LIMIT 1`)).rows[0];
+      assert.deepEqual([t3.state, t3.sent_via, t3.public_at, t3.noop_due], ['sent', 'private', null, false], 'left to confirmTrades after the grace period');
+      await db.query(`DELETE FROM dex_budget_trades WHERE id = (SELECT max(id) FROM dex_budget_trades)`); // (out of the way: the next is the same buy)
+    }
     await publicErr(refuses, 'insufficient funds for gas', 'failed', 'nothing may hold it', 'e4');
     // The usual way can't be reached after the relays refused it: a relay or the node may have it. Kept as sent and due
     // a retry (confirmTrades sends it again while it's under 30 minutes old), not failed.
@@ -505,7 +550,11 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
     await db.query(`UPDATE dex_budget_trades SET state = 'sent', sent_via = 'private', public_at = NULL, not_after = NULL, tx_hash = $2, created_at = now() - interval '20 seconds' WHERE id = $1`, [old.id, unseen]);
     const row = async () => (await db.query(`SELECT state, public_at, public_retry, error FROM dex_budget_trades WHERE id = $1`, [old.id])).rows[0];
     chain.broadcastError = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' });
-    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; }
+    // The grace it waits is the one for how it was sent (#238 review: Ethereum's longer grace is only for a relay holding it).
+    const ps = require('../src/trade/privateSend'), grace0 = ps.graceMs, graces = [];
+    ps.graceMs = (...a) => { graces.push(a); return grace0(...a); };
+    try { await budgets.confirmTrades(); } finally { delete chain.broadcastError; ps.graceMs = grace0; }
+    assert.deepEqual(graces, [['base', 'private']], 'the grace for a trade sent privately on its chain');
     let tr = await row();
     assert.ok(tr.state === 'sent' && tr.public_at && tr.public_retry, 'kept, still marked as maybe sent the usual way, and due a retry');
     // Its sender, finding every relay refused it past the deadline, doesn't mark it not sent: it may be out there.
@@ -1002,6 +1051,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const laterBuy = await signal('0x' + 'c7'.repeat(32));
   await tradeRow('0x' + 'c7'.repeat(32), 'buy', 920);
   await tradeRow('0x' + 'c8'.repeat(32), 'sell', 919);
+  await db.query(`UPDATE dex_budget_trades SET state = 'landed' WHERE state = 'sent' AND side = 'buy'`); // the copy before it landed (one copy of a coin at a time)
   const copied = await budgets.fireCopy(laterBuy);
   assert.equal(copied.sent, 1, `an earlier sale recorded late: copied (${JSON.stringify(copied)})`);
   assert.equal((await db.query('SELECT sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].sell_requested, null, 'and no sale requested');
@@ -1047,6 +1097,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   chain.receipts.set('0x' + 'd1'.repeat(32), { status: 1, logs: [{ address: AERO_POOL, topics: [] }, { address: COIN, topics: [] }] });
   const otherSig = await budgets.onFollowedBuy('base', { wallet: OTHER, token: COIN, tx: '0x' + 'd1'.repeat(32), usd: 300, amount_whole: 100 });
   await db.query(`INSERT INTO wallet_trades (chain, wallet, tx_hash, block, side, token) VALUES ('base', $1, $2, 960, 'buy', $3)`, [OTHER, '0x' + 'd1'.repeat(32), COIN]);
+  await db.query(`UPDATE dex_budget_trades SET state = 'landed' WHERE state = 'sent' AND side = 'buy'`); // the copy before it landed (one copy of a coin at a time)
   const otherR = await budgets.fireCopy(otherSig);
   assert.equal(otherR.sent, 1, JSON.stringify(otherR));
   const afterOther = (await db.query('SELECT copy_wallet, sell_requested FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0];
@@ -1120,7 +1171,7 @@ test('copy budgets in DEX pools, end to end: opened, a copy in the wallet\'s poo
   const [sOwner, sToken, sRoute, sAmount, sMin, sDeadline, sSig] = sale.args;
   assert.deepEqual([sOwner.toLowerCase(), sToken.toLowerCase(), Number(sRoute.venue), sAmount], [owner, COIN, AERO.venue, delivered]);
   const gross = delivered / 900n;
-  assert.equal(sMin, (gross - gross / 100n) * 8500n / 10000n);
+  assert.equal(sMin, (gross - gross / 100n) * 9850n / 10000n);
   assert.equal(ethers.recoverAddress(service.evmCheckDigest({ chainId: 84532, contract: CONTRACT, budgetId: 7n, token: COIN, route: AERO, sell: true, amount: delivered, minOut: sMin, seq: (1n << 128n) | delivered, deadline: sDeadline }), sSig).toLowerCase(), checker.address.toLowerCase());
   assert.equal((await db.query('SELECT exit_reason FROM dex_budget_positions WHERE id = $1', [pos.id])).rows[0].exit_reason, 'copy_sell');
 

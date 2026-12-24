@@ -121,7 +121,9 @@ test('found at any fee tier or tick spacing from DexScreener\'s pairs, each conf
   // DexScreener not answering: reported, and the venues' usual settings still asked.
   const bad = await pools.listedPools({ chain: 'base', provider, contract: CONTRACT, token: coin, quote: WETH, pairsOf: async () => { throw new Error('HTTP 429'); } });
   assert.match(bad.unread[0], /DexScreener couldn't list its pairs \(HTTP 429\)/);
-  assert.equal(bad.pools.length, 0, 'none at the usual settings');
+  // Every fee tier a v3 factory may have enabled is asked too (the checks audit, CK2-7): the 0.02% pool is found without
+  // DexScreener; the others, at unusual tick spacings and v4 keys, aren't.
+  assert.deepEqual(bad.pools.map(r => `${r.name}:${r.fee}`), ['Uniswap v3:200']);
   // A pool DexScreener lists whose reads fail (an RPC error, not a revert): reported.
   at[v3].fails = true;
   const flaky = await pools.listedPools({ chain: 'base', provider, contract: CONTRACT, token: coin, quote: WETH, pairs: pairs.slice(0, 1) });
