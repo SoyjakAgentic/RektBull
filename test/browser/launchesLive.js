@@ -23,8 +23,11 @@ launches.feed = async ({ chain }) => ({ chain, chain_name: chain, tokens: [], so
 launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], source: 'stand-in', note: '' });
 
 // Graduation Watch reads a coin's curve before it's added to the list: the stand-in Virtuals curve.
-require('../../src/services/launchpads').identify = async (_chain, token) => (token === addr(0x507)
-  ? { launchpad: 'virtuals', name: 'Virtuals', ticker: 'CURVE', state: 'curve', curve: { progress_pct: 91.5 }, source: 'stand-in' } : { launchpad: null });
+const lps = require('../../src/services/launchpads');
+const standInCurve = token => (token === addr(0x507) ? { launchpad: 'virtuals', name: 'Virtuals', ticker: 'CURVE', state: 'curve', curve: { progress_pct: 91.5 }, source: 'stand-in' } : null);
+lps.identify = async (_chain, token) => standInCurve(token) || { launchpad: null };
+lps.virtualsV5Curve = async token => standInCurve(token);
+lps.virtualsCurve = async () => null;
 
 let reads = 0;
 const items = [

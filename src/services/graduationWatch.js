@@ -8,9 +8,9 @@
  *
  * Every 15 seconds (the worker job `graduation_watch`), each coin anyone
  * watches is read from the launchpad itself, once for everyone:
- *   - Virtuals and four.meme: launchpads.identify(), their own contracts (a
- *     curve's state is kept two minutes there, so an alert can be up to about
- *     two minutes behind on Base and BNB Chain);
+ *   - Virtuals and four.meme: their own curve contracts (BondingV5 and the old
+ *     Bonding on Base, four.meme's helper on BNB Chain), each coin's read kept
+ *     30 seconds;
  *   - pump.fun: the coin's bonding-curve account, read from Solana (100 to a
  *     call): how much of the tokens for sale is sold, and `complete` when it
  *     graduates to PumpSwap.
@@ -52,18 +52,16 @@ const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy
 /* ── reading the curves ── */
 
 /**
- * A Virtuals or four.meme coin, from the launchpad's own contracts: { launchpad, state, progress_pct, symbol, source,
- * agent_token }. A coin already known to be on one's curve is read from that curve directly, kept 30 seconds: a failed
- * read throws, so the coin keeps its state. identify() is only for a coin not known yet: it reads a failed call as "no
- * launchpad" and keeps that a day, which the worker never lets replace a known curve (tick()).
+ * A Virtuals (Base) or four.meme (BNB Chain) coin, from that launchpad's own curve contracts, kept 30 seconds:
+ * { launchpad, state, progress_pct, symbol, source, agent_token }. Read directly, not through identify(), which turns a
+ * failed call into "no launchpad" (and keeps that a day): here a failed read throws, so the coin is read again next
+ * pass, and only a launchpad's own answer that the coin isn't its own makes it "not a curve coin".
  */
-async function evmCurve(chain, token, known = null) {
+async function evmCurve(chain, token) {
   const lp = require('./launchpads');
-  const pad = known === 'virtuals' || known === 'fourmeme'
-    ? await cached(`graduation:curve:${chain}:${token}`, module.exports.CURVE_CACHE_S, async () => (known === 'fourmeme'
-      ? await lp.fourMemeCurve(token)
-      : (await lp.virtualsV5Curve(token)) || (await lp.virtualsCurve(token))) || { launchpad: null })
-    : await lp.identify(chain, token);
+  const pad = await cached(`graduation:curve:${chain}:${token}`, module.exports.CURVE_CACHE_S, async () => (chain === 'bsc'
+    ? await lp.fourMemeCurve(token)
+    : (await lp.virtualsV5Curve(token)) || (await lp.virtualsCurve(token))) || { launchpad: null });
   if (!pad || !['virtuals', 'fourmeme'].includes(pad.launchpad)) return { state: 'not_curve' };
   const state = pad.state === 'graduated' ? 'graduated' : pad.state === 'curve' || pad.state === 'prelaunch' ? 'curve' : 'closed';
   return {
@@ -198,8 +196,7 @@ async function tick() {
     try { for (const [m, v] of Object.entries(await pumpCurves(sol))) read.set(keyOf('solana', m), v); } catch (err) { notRead.push(`pump.fun curves: ${err.message}`); }
   }
   await Promise.all(toRead.filter(c => c.chain !== 'solana').map(async c => {
-    const before = memory.get(keyOf(c.chain, c.token));
-    try { read.set(keyOf(c.chain, c.token), await evmCurve(c.chain, c.token, before?.state === 'curve' ? before.launchpad : null)); } catch (err) { notRead.push(`${c.chain} ${c.token}: ${err.message}`); }
+    try { read.set(keyOf(c.chain, c.token), await evmCurve(c.chain, c.token)); } catch (err) { notRead.push(`${c.chain} ${c.token}: ${err.message}`); }
   }));
   for (const c of toRead) {
     const now = read.get(keyOf(c.chain, c.token));

@@ -162,7 +162,18 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   await gw.tick();
   assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `grad:base:${V4}:graduated`), 'graduated before the first pass: told');
 
-  // A lookup that failed reads as "not a curve coin": read again after a day, not given up for good.
+  // A new coin's first read failing: nothing is recorded, and it's read again on the next pass (not "not a curve coin").
+  const FR = T(0xa50a);
+  curves[FR] = { launchpad: 'virtuals', state: 'curve', progress: 30 };
+  await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, FR]);
+  fails.add(FR);
+  await gw.tick();
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM graduation_coins WHERE token = $1`, [FR])).rows[0].n, 0, 'a failed first read records nothing');
+  fails.delete(FR);
+  await gw.tick();
+  assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [FR])).rows[0].state, 'curve', 'read on the next pass');
+
+  // A launchpad's own answer that a coin isn't its own: "not a curve coin", read again after a day, not given up for good.
   await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, NC]);
   await gw.tick();
   assert.equal((await db.query(`SELECT state FROM graduation_coins WHERE token = $1`, [NC])).rows[0].state, 'not_curve');
@@ -207,13 +218,13 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   const RC = T(0xa508);
   await db.query(`INSERT INTO positions (account_id, chain, token, amount_raw, cost_usd) VALUES ($1, 'base', $2, 7, 1)`, [d, RC]);
   curves[RC] = { launchpad: 'virtuals', state: 'graduated' };
-  const realIdentify = lp.identify;
-  lp.identify = async (chain, token) => {
+  const realV5 = lp.virtualsV5Curve;
+  lp.virtualsV5Curve = async token => {
     if (token === RC) await gw.remember('base', RC, { launchpad: 'virtuals', progress_pct: 99, source: 'stand-in' });
-    return realIdentify(chain, token);
+    return realV5(token);
   };
   await gw.tick();
-  lp.identify = realIdentify;
+  lp.virtualsV5Curve = realV5;
   const { rows: [rc] } = await db.query(`SELECT state, graduated_at FROM graduation_coins WHERE token = $1`, [RC]);
   assert.deepEqual([rc.state, !!rc.graduated_at], ['graduated', true]);
   assert.ok((await alerts()).some(x => x.account === Number(d) && x.dedupe_key === `meme:base:${RC}:graduated`), 'told to its holder');
