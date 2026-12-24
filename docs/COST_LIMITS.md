@@ -86,6 +86,15 @@ Costs, polling against pushing, are in [WALLET_TRACKER.md](WALLET_TRACKER.md#how
 | Followed wallets' own subscription | 20 filters of 200: 4,000 wallets, at "processed" | Beyond them, a wallet is seen only on the shared one, about half a second later (if it has room) | A third stream ($149 tier) |
 | `max_amm_pools`: PumpSwap pools followed for the wallet rankings | 200, the most recently graduated first | A position on a coin over the cap is dropped (the Health tab counts them) | `RULES.max_amm_pools` in `services/walletRankings.js` (a code change) |
 
+## Price charts (`charts/candles.js`, docs/CHARTS.md)
+
+The perps pages' candles, read from Hyperliquid, Aster and GMX by the web service (not the trade service, which sends
+from its own address), shared through the cache per market and size (15 seconds to 10 minutes, by size).
+
+| Limit | Default | What it costs users | To lift |
+|---|---|---|---|
+| Chart reads a minute, per venue and process | Hyperliquid 15 (`CHART_HL_READS_PER_MINUTE`, 300 weight), Aster 60 (`CHART_ASTER_READS_PER_MINUTE`, 120 weight), GMX 60 (`CHART_GMX_READS_PER_MINUTE`) | Past it, a chart shows its last candles again, saying so, or says why there's none: with many different charts open at once, some refresh later | Raise them, within the weight the web service's other reads leave |
+
 ## Hyperliquid copy trading (`hyperliquid/copy.js`)
 
 Hyperliquid's info API is free, limited to 1,200 request weight a minute per

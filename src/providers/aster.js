@@ -104,4 +104,4 @@ async function send({ method, path, signed, kind }) {
 
 const _reset = () => { spent = []; recent.clear(); };
 
-module.exports = { exchangeInfo, tickers, premium, send, setTransport, network, baseUrl, AsterError, SOURCE, _reset };
+module.exports = { exchangeInfo, tickers, premium, pub, send, setTransport, network, baseUrl, AsterError, SOURCE, _reset };

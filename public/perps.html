@@ -35,6 +35,11 @@
       <p id="markets-msg" class="msg small muted"></p>
     </section>
 
+    <section class="card" id="chart-card" aria-label="Price chart">
+      <div id="hl-chart"></div>
+      <p class="small muted">Signed in, your entry, liquidation price, stop-losses, take-profits and open orders for this market are drawn on it.</p>
+    </section>
+
     <section class="card" id="alerts-card">
       <h2>Market alerts</h2>
       <p class="muted">What's happening in Hyperliquid's deep markets (open interest and 24-hour volume of $5M or more): extreme funding, Hyperliquid's price apart from the oracle, and open interest building or flushing within an hour. Each is a fact with its source, not a call on direction.</p>
@@ -238,6 +243,7 @@
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
+  <script src="/chart.js"></script>
   <script src="/hl-core.js"></script>
   <script src="/perps-auto.js"></script>
   <script src="/perps-copy.js"></script>
