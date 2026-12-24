@@ -28,6 +28,8 @@ const discover = require('./discover');
 const launchpads = require('./launchpads');
 const { DEAD } = require('./tokenRisk');
 const rpc = require('../providers/rpc');
+const env = require('../config/env');
+const { isOffCurveAddress } = require('@solana/kit');
 
 const CHAINS = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain', solana: 'Solana' };
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -53,31 +55,67 @@ function parse(chain, token) {
 
 const poolAddress = (chain, a) => (a ? (chain === 'solana' ? String(a) : String(a).toLowerCase()) : null);
 
-/**
- * A Solana token's largest accounts (Solana RPC, cached 5 minutes), each by its owner: the main pool's, a burn
- * address, another program's account (a pool, a curve or a locker: an owner that isn't a plain wallet), or a wallet's.
+/*
+ * Reads a minute, in this process, so token pages never take the capacity other desks need (docs/COST_LIMITS.md):
+ * GeckoTerminal's trades and candles, whose free plan the Launches feed also falls back to
+ * (TOKEN_GT_READS_PER_MINUTE), and the Solana RPC holder reads, on the endpoints the Safety desk's quick check uses
+ * (TOKEN_SOLANA_HOLDER_READS_PER_MINUTE; up to four calls each). Only reads past the cache count. Over a cap, the
+ * last answer read is shown again, marked as such, or the part says why it's not checked.
  */
-function solanaHolders(mint, pool) {
-  return cached(`token:holders:solana:${mint}`, 300, async () => {
+const reads = new Map(); // what -> [time]
+function allow(what, cap, now = Date.now()) {
+  const list = (reads.get(what) || []).filter(t => now - t < 60000);
+  reads.set(what, list);
+  if (list.length >= cap) return false;
+  list.push(now);
+  return true;
+}
+/** Whether a Solana address is off the ed25519 curve (a program address); null if it isn't a 32-byte address at all. */
+const offCurve = a => { try { return isOffCurveAddress(a); } catch { return null; } };
+const busy = what => Object.assign(new Error(`RektBull is reading as many ${what} a minute as it allows for token pages, to keep the rest for trading and the other desks; try again in a minute`), { overCap: true });
+const last = new Map(); // key -> the last answer read
+function remember(key, value) {
+  last.delete(key);
+  last.set(key, value);
+  if (last.size > 1000) last.delete(last.keys().next().value);
+}
+
+/**
+ * A Solana token's largest accounts (Solana RPC, cached 5 minutes for that mint and main pool), each by its owner:
+ * the main pool's, a burn address, a program's (an address no key can sign for, or an account another program owns:
+ * a pool, a curve or a locker), a wallet's (a key's), or unknown (a token account whose owner couldn't be read).
+ * The wallets' share counts wallets only; what's unknown is given beside it, so it's never counted as either.
+ */
+function solanaHolders(mint, pool, now = Date.now()) {
+  return cached(`token:holders:solana:${mint}:${pool || '-'}`, 300, async () => {
+    if (!allow('holders', env.tokenSolanaHolderReadsPerMinute, now)) throw busy('holder lists');
     const [largest, supply] = await Promise.all([rpc.solanaRpc('getTokenLargestAccounts', [mint]), rpc.solanaRpc('getTokenSupply', [mint])]);
     const top = (largest?.value || []).slice(0, 10);
     const total = BigInt(supply?.value?.amount || '0');
     const accounts = top.length ? (await rpc.solanaRpc('getMultipleAccounts', [top.map(t => t.address), { encoding: 'jsonParsed' }]))?.value || [] : [];
-    const owners = accounts.map(a => a?.data?.parsed?.info?.owner || null);
-    const known = [...new Set(owners.filter(Boolean))];
-    const ownerInfo = known.length ? (await rpc.solanaRpc('getMultipleAccounts', [known, { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }]))?.value || [] : [];
-    const programOf = new Map(known.map((o, i) => [o, ownerInfo[i]?.owner || null]));
+    const owners = top.map((t, i) => {
+      const o = accounts[i]?.data?.parsed?.info?.owner;
+      return typeof o === 'string' && offCurve(o) !== null ? o : null;
+    });
+    // Keys only: an owner off the curve is a program address (no key can sign for it), whatever its account says.
+    const keys = [...new Set(owners.filter(o => o && o !== INCINERATOR && o !== pool && !offCurve(o)))];
+    const ownerInfo = keys.length ? (await rpc.solanaRpc('getMultipleAccounts', [keys, { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }]))?.value || [] : [];
+    // A key with no account yet (no SOL) is still a wallet; one whose account another program owns is that program's.
+    const programOf = new Map(keys.map((o, i) => [o, ownerInfo[i]?.owner || null]));
     const pct = amount => (total > 0n ? Number(BigInt(amount || '0') * 1000000n / total) / 10000 : null);
     const rows = top.map((t, i) => {
       const owner = owners[i];
-      const kind = !owner ? 'contract' : owner === INCINERATOR ? 'burn' : owner === pool ? 'pool'
-        : programOf.get(owner) && programOf.get(owner) !== SYSTEM_PROGRAM ? 'contract' : 'wallet';
-      return { address: owner || t.address, kind, tag: null, pct: pct(t.amount) };
+      const kind = !owner ? 'unknown' : owner === INCINERATOR ? 'burn' : owner === pool ? 'pool'
+        : offCurve(owner) ? 'contract'
+          : programOf.get(owner) && programOf.get(owner) !== SYSTEM_PROGRAM ? 'contract' : 'wallet';
+      return { address: owner || t.address, kind, tag: kind === 'unknown' ? 'the token account\'s owner couldn\'t be read' : null, pct: pct(t.amount) };
     });
-    const people = rows.filter(r => r.kind === 'wallet').reduce((s, r) => s + (r.pct || 0), 0);
-    return { count: null, top10_people_pct: total > 0n ? Math.round(people * 100) / 100 : null, top: rows,
+    const share = kind => Math.round(rows.filter(r => r.kind === kind).reduce((s, r) => s + (r.pct || 0), 0) * 100) / 100;
+    const unknown = rows.some(r => r.kind === 'unknown');
+    return { count: null, top10_people_pct: total > 0n ? share('wallet') : null,
+      top10_unknown_pct: unknown && total > 0n ? share('unknown') : null, top: rows,
       source: 'Solana RPC: its 10 largest token accounts, by owner (cached 5 minutes)',
-      note: 'A program\'s account (a pool, a curve or a locker) is told apart from a wallet\'s; which program isn\'t named here. Solana has no holder count on RPC.' };
+      note: `A program's account (a pool, a curve or a locker: an address no key can sign for, or one another program owns) is told apart from a wallet's; which program isn't named here.${unknown ? ' An account whose owner couldn\'t be read is marked unknown and counted as neither.' : ''} Solana has no holder count on RPC.` };
   });
 }
 
@@ -122,6 +160,7 @@ function marketParts(chain, token, m, pool, links, pad) {
       price_usd: m.price_usd ?? null, change_24h_pct: m.change_24h_pct ?? null, liquidity_usd: m.liquidity_usd_total ?? null,
       volume_24h_usd: m.volume_24h_usd ?? null, market_cap_usd: m.market_cap_usd ?? m.fdv_usd ?? null, pairs: m.pairs ?? 0,
       first_pair_created_at: m.first_pair_created_at || null, age_hours: ageHours, source: 'DexScreener (cached 2 minutes)',
+      ...(m.price_note ? { price_note: m.price_note } : {}),
     },
     pool: pool ? { address: pool, dex: m.main_pair.dex, quote: m.main_pair.quote, source: 'DexScreener: its most liquid pair' } : null,
     links: { list: links, source: m.links?.length ? 'the project\'s links on DexScreener' : pad?.links?.length ? `the creator's links on ${pad.name}` : null,
@@ -188,7 +227,11 @@ async function solanaPage(token) {
   const chain = 'solana';
   const m = await market(chain, token).catch(err => ({ not_checked: `DexScreener: ${err.message}` }));
   const pool = poolAddress(chain, m.main_pair?.address);
-  const holders = await solanaHolders(token, pool).catch(err => ({ not_checked: `Solana RPC couldn't be read: ${err.message}` }));
+  const key = `holders:${token}:${pool || '-'}`;
+  const holders = await solanaHolders(token, pool).then(h => { remember(key, h); return h; }, err => {
+    const why = err.overCap ? err.message.replace(/; try again in a minute$/, '') : `Solana RPC couldn't be read: ${err.message}`;
+    return last.has(key) ? { ...last.get(key), stale: true, stale_why: why } : { not_checked: `${why}; try again in a minute` };
+  });
   const links = await checkedLinks(m.links || []);
   return {
     ...marketParts(chain, token, m, pool, links, null),
@@ -200,32 +243,46 @@ async function solanaPage(token) {
   };
 }
 
+/** A GeckoTerminal read for a token page, within its per-minute cap; over it, or when GeckoTerminal fails, the last answer read again, marked as such. */
+async function gtRead(key, read, now) {
+  try {
+    const out = await read(() => allow('gt', env.tokenGtReadsPerMinute, now));
+    remember(key, out);
+    return { value: out };
+  } catch (err) {
+    const why = err.overCap ? err.message.replace(/; try again in a minute$/, '')
+      : `GeckoTerminal couldn't be read: ${err.response?.status === 429 ? 'it\'s busy (free plan limit)' : err.message}`;
+    if (last.has(key)) return { value: last.get(key), stale: true, stale_why: why };
+    return { not_checked: `${why}; try again in a minute` };
+  }
+}
+const busyGt = allowed => { if (!allowed()) throw busy('pools\' trades and prices from GeckoTerminal'); };
+
 /** The main pool's latest trades, as seen from this token. */
-async function trades(input) {
+async function trades(input, now = Date.now()) {
   const { chain, token } = parse(input.chain, input.token);
   const m = await market(chain, token).catch(() => ({}));
   const pool = m.main_pair?.address;
+  const source = 'GeckoTerminal (the latest trades in its most liquid pool, refreshed every 15 seconds)';
   if (!pool) return { chain, token, trades: [], not_checked: m.not_checked || 'DexScreener lists no pool for it yet', source: 'GeckoTerminal' };
-  try {
-    return { chain, token, pool: poolAddress(chain, pool), trades: await gt.trades(chain, pool, token), source: 'GeckoTerminal (the latest trades in its most liquid pool, refreshed every 15 seconds)' };
-  } catch (err) {
-    return { chain, token, pool: poolAddress(chain, pool), trades: [], not_checked: `GeckoTerminal couldn't be read: ${err.response?.status === 429 ? 'it\'s busy (free plan limit); try again in a minute' : err.message}`, source: 'GeckoTerminal' };
-  }
+  const r = await gtRead(`trades:${chain}:${pool}:${token}`, allowed => gt.trades(chain, pool, token, { before: () => busyGt(allowed) }), now);
+  const base = { chain, token, pool: poolAddress(chain, pool), source };
+  if (r.not_checked) return { ...base, trades: [], not_checked: r.not_checked, source: 'GeckoTerminal' };
+  return { ...base, trades: r.value, ...(r.stale ? { stale: true, stale_why: r.stale_why } : {}) };
 }
 
 /** The main pool's price candles for this token, in dollars. */
-async function candles(input) {
+async function candles(input, now = Date.now()) {
   const { chain, token } = parse(input.chain, input.token);
   const size = String(input.size || '1h');
   if (!gt.CANDLES[size]) throw new TokenPageRefused(`size must be one of: ${Object.keys(gt.CANDLES).join(', ')}.`);
   const m = await market(chain, token).catch(() => ({}));
   const pool = m.main_pair?.address;
   if (!pool) return { chain, token, size, candles: [], not_checked: m.not_checked || 'DexScreener lists no pool for it yet, so there\'s no price history', source: 'GeckoTerminal' };
-  try {
-    return { chain, token, size, pool: poolAddress(chain, pool), candles: await gt.candles(chain, pool, token, size), source: 'GeckoTerminal (its most liquid pool, in US dollars)' };
-  } catch (err) {
-    return { chain, token, size, pool: poolAddress(chain, pool), candles: [], not_checked: `GeckoTerminal couldn't be read: ${err.response?.status === 429 ? 'it\'s busy (free plan limit); try again in a minute' : err.message}`, source: 'GeckoTerminal' };
-  }
+  const r = await gtRead(`candles:${chain}:${pool}:${token}:${size}`, allowed => gt.candles(chain, pool, token, size, { before: () => busyGt(allowed) }), now);
+  const base = { chain, token, size, pool: poolAddress(chain, pool), source: 'GeckoTerminal (its most liquid pool, in US dollars)' };
+  if (r.not_checked) return { ...base, candles: [], not_checked: r.not_checked, source: 'GeckoTerminal' };
+  return { ...base, candles: r.value, ...(r.stale ? { stale: true, stale_why: r.stale_why } : {}) };
 }
 
-module.exports = { page, trades, candles, parse, TokenPageRefused, CHAINS };
+module.exports = { page, trades, candles, parse, TokenPageRefused, CHAINS, _reset: () => { reads.clear(); last.clear(); } };

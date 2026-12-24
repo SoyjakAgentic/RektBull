@@ -35,7 +35,7 @@ test('the token page', async t => {
     goplus.phishingSite = saved.phish; approvals.multicall = saved.mc; axios.get = saved.get; gt.RETRY_MS = saved.retry;
   });
   gt.RETRY_MS = 0;
-  const fresh = () => cache._memory.clear();
+  const fresh = () => { cache._memory.clear(); tokenPage._reset(); };
 
   dexscreener.market = async () => ({
     source: 'DexScreener', pairs: 2, price_usd: 0.00074, change_24h_pct: -3.2, liquidity_usd_total: 120000, volume_24h_usd: 50000, market_cap_usd: 900000,
@@ -191,19 +191,24 @@ test('the token page', async t => {
     discover.goplusReport = async () => { throw new Error('GoPlus isn\'t asked about a Solana token'); };
     launchpads.identify = async () => { throw new Error('the EVM launchpads aren\'t asked'); };
     goplus.phishingSite = async () => ({ phishing: false });
-    const PDA = 'CurveAuthorityAbCdEfGhJkLmNpQrStUvWxYz12345';
-    const WALLET = 'WaLLetAbCdEfGhJkLmNpQrStUvWxYz123456789abcd';
+    // Real addresses: a program address (off the ed25519 curve) and keys (on it), as the page tells them apart by that.
+    const PDA = '7cogN2h8NCWHcfPdWvpo5FMg61jefi8LLwHop3fk3p9y';
+    const WALLET = 'DE5ce6CFBcaqGnRwmSNs8NCzCRBgCmuBNU6hKwgpkfnG';
+    const OWNED = 'EApsWRH4RrSsZURC9GVQYfifV6btgaMHMwrfKDQHu3Ac'; // a key whose account another program owns
+    const EMPTY = '29HLYR7h5Ay7s8GMwGLN6gD2DXKASmZ7A9CiRyzSmTuu'; // a key with no account yet (no SOL)
     const asked = [];
+    const looked = [];
     rpc.solanaRpc = async (method, params) => {
       asked.push(method);
-      if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '400' }, { address: 'acct2', amount: '300' }, { address: 'acct3', amount: '200' }, { address: 'acct4', amount: '50' }] };
+      if (method === 'getTokenLargestAccounts') return { value: [['acct1', '400'], ['acct2', '300'], ['acct3', '200'], ['acct4', '50'], ['acct5', '30'], ['acct6', '15'], ['acct7', '5']].map(([address, amount]) => ({ address, amount })) };
       if (method === 'getTokenSupply') return { value: { amount: '1000', decimals: 6 } };
       if (method === 'getMultipleAccounts' && params[0][0] === 'acct1') {
-        return { value: [SOLPOOL, '1nc1nerator11111111111111111111111111111111', PDA, WALLET].map(owner => ({ data: { parsed: { info: { owner } } } })) };
+        return { value: [...[SOLPOOL, '1nc1nerator11111111111111111111111111111111', PDA, WALLET, OWNED, EMPTY].map(owner => ({ data: { parsed: { info: { owner } } } })), null] };
       }
       if (method === 'getMultipleAccounts') {
-        assert.deepEqual(params[0], [SOLPOOL, '1nc1nerator11111111111111111111111111111111', PDA, WALLET]);
-        return { value: [{ owner: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA' }, null, { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P' }, { owner: '11111111111111111111111111111111' }] };
+        looked.push(params[0]);
+        const rec = { [WALLET]: { owner: '11111111111111111111111111111111' }, [OWNED]: { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P' }, [SOLPOOL]: { owner: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA' } };
+        return { value: params[0].map(a => rec[a] || null) };
       }
       throw new Error(`unexpected ${method}`);
     };
@@ -211,8 +216,13 @@ test('the token page', async t => {
     assert.equal(p.chain, 'solana'); assert.equal(p.chain_name, 'Solana'); assert.equal(p.token, MINT);
     assert.equal(p.pool.address, SOLPOOL, 'the pool as DexScreener gave it, not lowercased');
     assert.equal(p.market.price_usd, 0.0021);
-    assert.deepEqual(p.holders.top.map(h => [h.address, h.kind, h.pct]), [[SOLPOOL, 'pool', 40], ['1nc1nerator11111111111111111111111111111111', 'burn', 30], [PDA, 'contract', 20], [WALLET, 'wallet', 5]]);
-    assert.equal(p.holders.top10_people_pct, 5, 'only wallets count');
+    assert.deepEqual(p.holders.top.map(h => [h.address, h.kind, h.pct]), [[SOLPOOL, 'pool', 40], ['1nc1nerator11111111111111111111111111111111', 'burn', 30],
+      [PDA, 'contract', 20], [WALLET, 'wallet', 5], [OWNED, 'contract', 3], [EMPTY, 'wallet', 1.5], ['acct7', 'unknown', 0.5]]);
+    assert.equal(p.holders.top10_people_pct, 6.5, 'only wallets count: a key with no account yet is one, a program address never');
+    assert.equal(p.holders.top10_unknown_pct, 0.5, 'an account whose owner couldn\'t be read is counted as neither, and given beside');
+    assert.match(p.holders.top[6].tag, /couldn't be read/);
+    assert.match(p.holders.note, /marked unknown/);
+    assert.deepEqual(looked, [[WALLET, OWNED, EMPTY]], 'only keys are looked up: not the pool, the burn address or a program address');
     assert.match(p.holders.source, /Solana RPC/);
     assert.match(p.creator.not_checked, /not read for Solana tokens yet/);
     assert.equal(p.launchpad, null);
@@ -220,6 +230,17 @@ test('the token page', async t => {
     assert.equal(p.links.list[0].host, 'sol.example');
     await tokenPage.page({ chain: 'solana', token: MINT });
     assert.equal(asked.filter(m => m === 'getTokenLargestAccounts').length, 1, 'holders cached');
+    // The labels are the pool's the page names: a new main pool is a new read, never the old pool's labels.
+    const NEWPOOL = 'NewPooLAbCdEfGhJkLmNpQrStUvWxYz123456789abc';
+    const was = dexscreener.market;
+    dexscreener.market = async () => ({ ...(await was('solana', MINT)), main_pair: { dex: 'raydium', address: NEWPOOL, quote: 'SOL' } });
+    cache._memory.delete(`launches:market:solana:${MINT}`);
+    const moved = await tokenPage.page({ chain: 'solana', token: MINT });
+    assert.equal(asked.filter(m => m === 'getTokenLargestAccounts').length, 2, 'read again for the new pool');
+    assert.equal(moved.pool.address, NEWPOOL);
+    assert.equal(moved.holders.top[0].kind, 'contract', 'the old pool is now just another program\'s account');
+    dexscreener.market = was;
+    cache._memory.delete(`launches:market:solana:${MINT}`);
 
     let call = null;
     axios.get = async (url, opts) => {
@@ -239,6 +260,53 @@ test('the token page', async t => {
     assert.equal(call.params.token, MINT, 'the mint as given');
     assert.deepEqual(c.candles, [[1798140000, 1, 2, 0.5, 1.5, 9]]);
     assert.equal(c.pool, SOLPOOL);
+  });
+
+  await t.test('token pages\' reads a minute are capped: over a cap, the last answer read again, marked; with none, why', async () => {
+    fresh();
+    const MINT = 'So1anaMintAbCdEfGhJkLmNpQrStUvWxYz123456789';
+    const OTHER = 'MintTwoAbCdEfGhJkLmNpQrStUvWxYz123456789abc';
+    const SOLPOOL = 'PooLAbCdEfGhJkLmNpQrStUvWxYz123456789abcdef';
+    const saved = { rpc: rpc.solanaRpc, flags: discover.flags, gtCap: env.tokenGtReadsPerMinute, holderCap: env.tokenSolanaHolderReadsPerMinute };
+    t.after(() => { rpc.solanaRpc = saved.rpc; discover.flags = saved.flags; env.tokenGtReadsPerMinute = saved.gtCap; env.tokenSolanaHolderReadsPerMinute = saved.holderCap; });
+    env.tokenGtReadsPerMinute = 1;
+    env.tokenSolanaHolderReadsPerMinute = 1;
+    dexscreener.market = async () => ({ source: 'DexScreener', pairs: 1, price_usd: 1, main_pair: { dex: 'pumpswap', address: SOLPOOL, quote: 'SOL' }, links: [] });
+    discover.flags = async () => ({ not_checked: 'not for Solana' });
+    let rpcCalls = 0;
+    rpc.solanaRpc = async method => {
+      rpcCalls++;
+      if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '10' }] };
+      if (method === 'getTokenSupply') return { value: { amount: '100' } };
+      return { value: [{ data: { parsed: { info: { owner: SOLPOOL } } } }] };
+    };
+    const first = await tokenPage.page({ chain: 'solana', token: MINT });
+    assert.equal(first.holders.top[0].kind, 'pool');
+    cache._memory.clear(); // as if the 5 minutes were up
+    const before = rpcCalls;
+    const again = await tokenPage.page({ chain: 'solana', token: MINT });
+    assert.equal(rpcCalls, before, 'over the cap, Solana RPC isn\'t asked');
+    assert.equal(again.holders.stale, true);
+    assert.deepEqual(again.holders.top, first.holders.top, 'the last holders read');
+    assert.match(again.holders.stale_why, /as many holder lists a minute/);
+    const none = await tokenPage.page({ chain: 'solana', token: OTHER });
+    assert.match(none.holders.not_checked, /as many holder lists a minute as it allows for token pages.*try again in a minute/);
+
+    let gtCalls = 0;
+    axios.get = async () => { gtCalls++; return { data: { data: { attributes: { ohlcv_list: [[1798140000, 1, 2, 0.5, 1.5, 9]] } } } }; };
+    const c1 = await tokenPage.candles({ chain: 'solana', token: MINT, size: '1h' });
+    assert.equal(c1.candles.length, 1); assert.equal(c1.stale, undefined);
+    cache._memory.clear();
+    const c2 = await tokenPage.candles({ chain: 'solana', token: MINT, size: '1h' });
+    assert.equal(gtCalls, 1, 'over the cap, GeckoTerminal isn\'t asked');
+    assert.equal(c2.stale, true); assert.deepEqual(c2.candles, c1.candles);
+    assert.match(c2.stale_why, /GeckoTerminal/);
+    const t2 = await tokenPage.trades({ chain: 'solana', token: MINT });
+    assert.deepEqual(t2.trades, []); assert.match(t2.not_checked, /as many pools' trades and prices from GeckoTerminal a minute.*try again in a minute/);
+    tokenPage._reset(); // a minute later
+    cache._memory.clear();
+    const c3 = await tokenPage.candles({ chain: 'solana', token: MINT, size: '1h' });
+    assert.equal(gtCalls, 2); assert.equal(c3.stale, undefined);
   });
 
   await t.test('the page and its API over HTTP: served, not indexed; a bad request is a 400', async () => {

@@ -337,6 +337,11 @@ const env = {
   chartHlReadsPerMinute: int(process.env.CHART_HL_READS_PER_MINUTE, 15),
   chartAsterReadsPerMinute: int(process.env.CHART_ASTER_READS_PER_MINUTE, 60),
   chartGmxReadsPerMinute: int(process.env.CHART_GMX_READS_PER_MINUTE, 60),
+  // Token pages' reads a minute, per process (docs/COST_LIMITS.md): GeckoTerminal's trades and candles (its free plan
+  // is about 30 calls a minute, shared with the Launches feed's fallback), and Solana RPC holder lists (up to 4 calls each,
+  // on the endpoints the Safety desk's quick check uses).
+  tokenGtReadsPerMinute: int(process.env.TOKEN_GT_READS_PER_MINUTE, 15),
+  tokenSolanaHolderReadsPerMinute: int(process.env.TOKEN_SOLANA_HOLDER_READS_PER_MINUTE, 20),
   // The builder code: RektBull's PUBLIC address that Hyperliquid pays the fee to on each fill, and the fee in
   // tenths of a basis point (25 = 0.025%, the owner, 6 December 2026). Unset address: orders carry no builder field and no RektBull fee.
   hlBuilderAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.HL_BUILDER_ADDRESS || '') ? process.env.HL_BUILDER_ADDRESS.toLowerCase() : '',

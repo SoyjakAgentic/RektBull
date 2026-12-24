@@ -70,7 +70,7 @@
     const tile = (label, value, sub) => el('div', { class: 'tile-stat' }, el('span', {}, label), el('strong', {}, value), sub ? el('em', {}, sub) : '');
     const ch = m.change_24h_pct;
     $('tp-tiles').replaceChildren(
-      tile('Price', price(m.price_usd), ch === null ? '' : `${ch > 0 ? '+' : ''}${ch.toFixed(1)}% in 24 h`),
+      tile('Price', price(m.price_usd), m.price_note || (ch === null ? '' : `${ch > 0 ? '+' : ''}${ch.toFixed(1)}% in 24 h`)),
       tile('Liquidity', money(m.liquidity_usd), `${m.pairs} pool${m.pairs === 1 ? '' : 's'}`),
       tile('Volume, 24 h', money(m.volume_24h_usd)),
       tile('Market cap', money(m.market_cap_usd), m.age_hours === null ? '' : `first pool ${m.age_hours < 48 ? `${Math.round(m.age_hours)} h` : `${Math.round(m.age_hours / 24)} days`} ago`));
@@ -141,7 +141,7 @@
     return box;
   }
 
-  const KIND = { pool: 'Its main pool', locked: 'Locked', burn: 'Burned (no one can sell it)', creator: 'The creator', contract: chain === 'solana' ? 'A program (a pool, a curve or a locker)' : 'A contract', wallet: 'A wallet' };
+  const KIND = { pool: 'Its main pool', locked: 'Locked', burn: 'Burned (no one can sell it)', creator: 'The creator', contract: chain === 'solana' ? 'A program (a pool, a curve or a locker)' : 'A contract', wallet: 'A wallet', unknown: 'Unknown' };
   function showHolders(p) {
     const c = p.creator;
     $('tp-creator').replaceChildren(c.address
@@ -154,7 +154,9 @@
       $('tp-holders').hidden = true;
       return;
     }
-    $('tp-holders-sum').textContent = [h.count !== null && h.count !== undefined ? `${h.count.toLocaleString()} holders.` : '', h.top10_people_pct !== null ? (chain === 'solana' ? `The wallets among its 10 largest holders (not programs or burn addresses) hold ${h.top10_people_pct}%.` : `The top 10 wallets that can sell (not pools, lockers or burn addresses) hold ${h.top10_people_pct}%.`) : ''].join(' ');
+    $('tp-holders-sum').textContent = [h.count !== null && h.count !== undefined ? `${h.count.toLocaleString()} holders.` : '', h.top10_people_pct !== null ? (chain === 'solana' ? `The wallets among its 10 largest holders (not programs or burn addresses) hold ${h.top10_people_pct}%.` : `The top 10 wallets that can sell (not pools, lockers or burn addresses) hold ${h.top10_people_pct}%.`) : '',
+      h.top10_unknown_pct ? `Another ${h.top10_unknown_pct}% is in accounts whose owner couldn't be read, so it may be wallets' too.` : '',
+      h.stale ? `These are the last holders read: ${h.stale_why}.` : ''].filter(Boolean).join(' ');
     $('tp-holders').tBodies[0].replaceChildren(...h.top.map(x => el('tr', {},
       el('td', {}, el('a', { href: explore('address', x.address), rel: 'noopener', target: '_blank' }, el('code', {}, short(x.address)))),
       el('td', { class: x.kind === 'creator' ? 'warn' : '' }, KIND[x.kind], x.tag ? el('span', { class: 'small muted' }, ` · ${x.tag}`) : ''),
@@ -198,7 +200,7 @@
         $('tp-from').textContent = ''; $('tp-to').textContent = ''; $('tp-range').textContent = '';
         return say('tp-chart-msg', c.not_checked ? `No chart: ${c.not_checked}` : 'Not enough trading yet to draw a chart.');
       }
-      say('tp-chart-msg', '');
+      say('tp-chart-msg', c.stale ? `These are the last candles read: ${c.stale_why}.` : '');
       draw(c.candles);
     } catch (err) { say('tp-chart-msg', err.message, 'bad'); }
   }
@@ -222,7 +224,7 @@
       const t = await api('GET', `${base}/trades`);
       $('tp-trades-src').textContent = `Source: ${t.source}.`;
       if (t.not_checked) { say('tp-trades-msg', `Not checked: ${t.not_checked}`); return; }
-      say('tp-trades-msg', t.trades.length ? '' : 'No trades in its main pool in the last day.');
+      say('tp-trades-msg', [t.trades.length ? '' : 'No trades in its main pool in the last day.', t.stale ? `These are the last trades read: ${t.stale_why}.` : ''].filter(Boolean).join(' '));
       $('tp-trades').tBodies[0].replaceChildren(...t.trades.map(x => el('tr', {},
         el('td', {}, x.tx ? el('a', { href: explore('tx', x.tx), rel: 'noopener', target: '_blank' }, ago(x.at)) : ago(x.at)),
         el('td', { class: x.side === 'buy' ? 'ok' : 'bad' }, x.side === 'buy' ? 'Buy' : 'Sell'),

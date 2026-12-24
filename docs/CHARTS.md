@@ -59,6 +59,9 @@ candles response at most 10 seconds (these and the tokens' `GET /v1/tokens/:chai
 quickest refresh (1-minute candles: every 20 seconds), so each refresh reads again. Each chart is shown only under the
 selection it was read for (the venue's market and size; on the Trade desk, the network and token too): when that changes,
 the old candles, exit lines and source come off at once, and a read that fails leaves no other selection's chart behind.
+The Trade desk's token charts read GeckoTerminal through the token pages' own cap (`TOKEN_GT_READS_PER_MINUTE`, 15 a
+minute per process, docs/COST_LIMITS.md), so they never use up the free plan the Launches feed falls back to; over it, a
+chart shows its last candles again, saying so.
 
 **Charts never take the reads trading needs.** Copying and automatic orders run on the trade service, which sends from
 its own reserved address (docs/DEPLOY.md, "A fixed outbound address for the trade service"); the charts are served by

@@ -59,12 +59,13 @@ const address = (chain, a) => {
  * A pool's latest trades of one token (newest first, at most 50): buy or sell
  * as seen from that token, whichever side of the pool it is on.
  */
-function trades(chain, pool, token) {
+function trades(chain, pool, token, { before } = {}) {
   const net = NETWORKS[chain];
   const p = address(chain, pool); const t = address(chain, token);
   if (!net || !p || !t) throw new Error(`no trades for ${pool} on ${chain}`);
   pool = p; token = t;
   return cached(`gt:trades:${chain}:${pool}:${token}`, 15, async () => {
+    before?.();
     const data = await get(`/networks/${net}/pools/${pool}/trades`);
     return (data.data || []).map(t => t.attributes || {}).map(a => {
       const bought = address(chain, a.to_token_address) === token;
@@ -85,7 +86,7 @@ function trades(chain, pool, token) {
 const CANDLES = { '1m': ['minute', 1, 180, 20], '5m': ['minute', 5, 144, 60], '1h': ['hour', 1, 168, 300], '1d': ['day', 1, 180, 1800] };
 
 /** A pool's price candles for one token, in dollars, oldest first: [[unix seconds, open, high, low, close, volume], …]. */
-function candles(chain, pool, token, size = '1h') {
+function candles(chain, pool, token, size = '1h', { before } = {}) {
   const net = NETWORKS[chain];
   const c = CANDLES[size];
   const p = address(chain, pool); const t = address(chain, token);
@@ -93,6 +94,7 @@ function candles(chain, pool, token, size = '1h') {
   pool = p; token = t;
   const [timeframe, aggregate, limit, ttl] = c;
   return cached(`gt:candles:${chain}:${pool}:${token}:${size}`, ttl, async () => {
+    before?.();
     const data = await get(`/networks/${net}/pools/${pool}/ohlcv/${timeframe}`, { aggregate, limit, currency: 'usd', token });
     return (data.data?.attributes?.ohlcv_list || []).map(r => r.map(Number)).filter(r => r.length >= 6 && r.every(Number.isFinite)).sort((a, b) => a[0] - b[0]);
   });
