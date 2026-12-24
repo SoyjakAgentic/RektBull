@@ -41,6 +41,8 @@ const SIGNATURE = '5'.repeat(88);
   };
   const { rows: [acct] } = await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet, solana_wallet', [USER]);
   const token = require('../../src/auth/siwe').issueToken(acct);
+  // The Trade desk's chart isn't what this test is about: no candles read (docs/CHARTS.md).
+  require('../../src/services/tokenPage').candles = async ({ chain, token, size }) => ({ chain, token, size, candles: [], not_checked: 'not read in this test', source: 'GeckoTerminal' });
   const app = require('../../src/app').createApp().listen(0);
   require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
   const base = `http://127.0.0.1:${app.address().port}`;

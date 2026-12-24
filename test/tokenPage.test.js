@@ -19,6 +19,7 @@ const goplus = require('../src/providers/goplus');
 const discover = require('../src/services/discover');
 const launchpads = require('../src/services/launchpads');
 const approvals = require('../src/services/approvals');
+const rpc = require('../src/providers/rpc');
 const tokenPage = require('../src/services/tokenPage');
 
 const TOKEN = '0x' + 'ab'.repeat(20);
@@ -170,8 +171,74 @@ test('the token page', async t => {
   });
 
   await t.test('refused: a chain it doesn\'t cover, or not an address', async () => {
-    await assert.rejects(tokenPage.page({ chain: 'solana', token: TOKEN }), e => e instanceof tokenPage.TokenPageRefused && /chain must be one of: base, ethereum, arbitrum, bsc/.test(e.message));
+    await assert.rejects(tokenPage.page({ chain: 'polygon', token: TOKEN }), e => e instanceof tokenPage.TokenPageRefused && /chain must be one of: base, ethereum, arbitrum, bsc, solana/.test(e.message));
+    await assert.rejects(tokenPage.page({ chain: 'constructor', token: TOKEN }), /chain must be one of/, 'an inherited name isn\'t a chain');
     await assert.rejects(tokenPage.page({ chain: 'base', token: 'nope' }), /token must be a contract address/);
+    await assert.rejects(tokenPage.page({ chain: 'solana', token: TOKEN }), /token must be a Solana mint address/);
+  });
+
+  await t.test('Solana: the mint and pool kept as given (base58 is case-sensitive); holders from Solana RPC, each by its owner', async () => {
+    fresh();
+    const MINT = 'So1anaMintAbCdEfGhJkLmNpQrStUvWxYz123456789';
+    const SOLPOOL = 'PooLAbCdEfGhJkLmNpQrStUvWxYz123456789abcdef';
+    const WSOL = 'So11111111111111111111111111111111111111112';
+    const savedRpc = rpc.solanaRpc;
+    t.after(() => { rpc.solanaRpc = savedRpc; });
+    dexscreener.market = async (chain, token) => {
+      assert.equal(chain, 'solana'); assert.equal(token, MINT, 'asked with the mint as given');
+      return { source: 'DexScreener', pairs: 1, price_usd: 0.0021, liquidity_usd_total: 50000, main_pair: { dex: 'pumpswap', address: SOLPOOL, quote: 'SOL' }, token_name: 'Sol Coin', token_symbol: 'SOLC', links: [{ label: 'Website', url: 'https://sol.example/' }] };
+    };
+    discover.goplusReport = async () => { throw new Error('GoPlus isn\'t asked about a Solana token'); };
+    launchpads.identify = async () => { throw new Error('the EVM launchpads aren\'t asked'); };
+    goplus.phishingSite = async () => ({ phishing: false });
+    const PDA = 'CurveAuthorityAbCdEfGhJkLmNpQrStUvWxYz12345';
+    const WALLET = 'WaLLetAbCdEfGhJkLmNpQrStUvWxYz123456789abcd';
+    const asked = [];
+    rpc.solanaRpc = async (method, params) => {
+      asked.push(method);
+      if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '400' }, { address: 'acct2', amount: '300' }, { address: 'acct3', amount: '200' }, { address: 'acct4', amount: '50' }] };
+      if (method === 'getTokenSupply') return { value: { amount: '1000', decimals: 6 } };
+      if (method === 'getMultipleAccounts' && params[0][0] === 'acct1') {
+        return { value: [SOLPOOL, '1nc1nerator11111111111111111111111111111111', PDA, WALLET].map(owner => ({ data: { parsed: { info: { owner } } } })) };
+      }
+      if (method === 'getMultipleAccounts') {
+        assert.deepEqual(params[0], [SOLPOOL, '1nc1nerator11111111111111111111111111111111', PDA, WALLET]);
+        return { value: [{ owner: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA' }, null, { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P' }, { owner: '11111111111111111111111111111111' }] };
+      }
+      throw new Error(`unexpected ${method}`);
+    };
+    const p = await tokenPage.page({ chain: 'SOLANA', token: MINT });
+    assert.equal(p.chain, 'solana'); assert.equal(p.chain_name, 'Solana'); assert.equal(p.token, MINT);
+    assert.equal(p.pool.address, SOLPOOL, 'the pool as DexScreener gave it, not lowercased');
+    assert.equal(p.market.price_usd, 0.0021);
+    assert.deepEqual(p.holders.top.map(h => [h.address, h.kind, h.pct]), [[SOLPOOL, 'pool', 40], ['1nc1nerator11111111111111111111111111111111', 'burn', 30], [PDA, 'contract', 20], [WALLET, 'wallet', 5]]);
+    assert.equal(p.holders.top10_people_pct, 5, 'only wallets count');
+    assert.match(p.holders.source, /Solana RPC/);
+    assert.match(p.creator.not_checked, /not read for Solana tokens yet/);
+    assert.equal(p.launchpad, null);
+    assert.match(p.flags.not_checked, /Solana/);
+    assert.equal(p.links.list[0].host, 'sol.example');
+    await tokenPage.page({ chain: 'solana', token: MINT });
+    assert.equal(asked.filter(m => m === 'getTokenLargestAccounts').length, 1, 'holders cached');
+
+    let call = null;
+    axios.get = async (url, opts) => {
+      call = { url, params: opts?.params };
+      if (url.endsWith('/trades')) return { data: { data: [
+        { attributes: { block_timestamp: '2026-12-24T19:12:06Z', from_token_address: WSOL, to_token_address: MINT, to_token_amount: '1000', price_to_in_usd: '0.0021', volume_in_usd: '2.1', tx_from_address: WALLET, tx_hash: '5sig' } },
+        { attributes: { block_timestamp: '2026-12-24T19:11:00Z', from_token_address: WSOL, to_token_address: MINT.toLowerCase(), to_token_amount: '1', volume_in_usd: '1' } },
+      ] } };
+      return { data: { data: { attributes: { ohlcv_list: [[1798140000, 1, 2, 0.5, 1.5, 9]] } } } };
+    };
+    const tr = await tokenPage.trades({ chain: 'solana', token: MINT });
+    assert.equal(call.url, `https://api.geckoterminal.com/api/v2/networks/solana/pools/${SOLPOOL}/trades`);
+    assert.deepEqual(tr.trades.map(x => [x.side, x.tokens, x.wallet]), [['buy', 1000, WALLET]], 'a different-case address is another token');
+    assert.equal(tr.pool, SOLPOOL);
+    const c = await tokenPage.candles({ chain: 'solana', token: MINT, size: '1m' });
+    assert.equal(call.url, `https://api.geckoterminal.com/api/v2/networks/solana/pools/${SOLPOOL}/ohlcv/minute`);
+    assert.equal(call.params.token, MINT, 'the mint as given');
+    assert.deepEqual(c.candles, [[1798140000, 1, 2, 0.5, 1.5, 9]]);
+    assert.equal(c.pool, SOLPOOL);
   });
 
   await t.test('the page and its API over HTTP: served, not indexed; a bad request is a 400', async () => {

@@ -176,7 +176,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABL
     await page.selectOption('#base', 'USDC');
     await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a.* with USDC on Monad/ }).waitFor();
     await page.locator('#p-note', { hasText: 'hasn\'t reviewed a private network for Monad' }).waitFor();
-    await page.locator('#t-chart .msg', { hasText: 'Charts here cover Base, Ethereum, Arbitrum, BNB Chain so far.' }).waitFor();
+    await page.locator('#t-chart .msg', { hasText: 'Charts here cover Base, Ethereum, Arbitrum, BNB Chain, Solana so far.' }).waitFor();
     assert.equal(await page.locator('#t-chart .plot svg').count(), 0, 'no chart drawn from another network\'s candles');
     assert.equal(sent.length, 4, 'nothing sent by looking');
     await page.selectOption('#chain', 'bsc');

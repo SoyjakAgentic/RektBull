@@ -200,15 +200,17 @@
 
   // The token's chart (docs/CHARTS.md): the token page's candles, from its most liquid pool, on the networks the token
   // page covers; with a buy's stop-loss and take-profit drawn where they'd be if it filled at the last price.
-  const CHART_CHAINS = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain' };
-  const chartToken = () => (tokenOk() && CHART_CHAINS[$('chain').value] ? $('token').value.trim().toLowerCase() : null);
+  const CHART_CHAINS = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain', solana: 'Solana' };
+  // The token as the token page takes it: a Solana mint as given (base58 is case-sensitive), an EVM address lowercased.
+  const pageToken = () => ($('chain').value === 'solana' ? $('token').value.trim() : $('token').value.trim().toLowerCase());
+  const chartToken = () => (tokenOk() && Object.hasOwn(CHART_CHAINS, $('chain').value) ? pageToken() : null);
   const chart = RBChart.mount($('t-chart'), {
     api, sizes: ['1m', '5m', '1h', '1d'], volume: 'usd',
     // GeckoTerminal's own cache times for each size (providers/geckoterminal.js), so a read is never wasted.
     every: { '1m': 20000, '5m': 60000, '1h': 300000, '1d': 1800000 },
     market: chartToken,
     path: (token, size) => `/v1/tokens/${encodeURIComponent($('chain').value)}/${encodeURIComponent(token)}/candles?size=${size}`,
-    title: () => (CHART_CHAINS[$('chain').value] ? `Its price on ${CHART_CHAINS[$('chain').value]}` : 'Its price'),
+    title: () => (Object.hasOwn(CHART_CHAINS, $('chain').value) ? `Its price on ${CHART_CHAINS[$('chain').value]}` : 'Its price'),
     empty: () => (tokenOk() ? `Charts here cover ${Object.values(CHART_CHAINS).join(', ')} so far.` : 'Enter a token to see its chart.'),
     lines: last => {
       if (isSell() || $('exits-wrap').hidden || !(last > 0)) return [];
@@ -237,8 +239,8 @@
     tradeState.preview = null;
     tradeState.seq++; // a preview still on its way is for the trade as it was
     $('go').disabled = !(isSell() && tokenOk());
-    $('token-link').hidden = !tokenOk() || !['base', 'ethereum', 'arbitrum', 'bsc'].includes($('chain').value);
-    $('token-link').href = `/token?chain=${encodeURIComponent($('chain').value)}&token=${encodeURIComponent($('token').value.trim().toLowerCase())}`;
+    $('token-link').hidden = !tokenOk() || !Object.hasOwn(CHART_CHAINS, $('chain').value);
+    $('token-link').href = `/token?chain=${encodeURIComponent($('chain').value)}&token=${encodeURIComponent(pageToken())}`;
     showChart();
     if (!tokenOk()) { $('plan').hidden = true; say('trade-msg', ''); return; }
     debounce = setTimeout(previewNow, 500);
