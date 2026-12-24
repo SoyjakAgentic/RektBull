@@ -406,16 +406,21 @@ never waits.
   fails on a read again is tried again; one with nothing left to sell, or a follow no longer active, stops the trying.
   The page says so, and that the user can sell it themselves to get out now. Under each such sale the page shows
   whether another try is coming (about when, and the last moment one is made) or that there are no more tries, by the
-  same rule the pass goes by (`retry` in the overview's copy orders).
+  same rule the pass goes by (`retry` in the overview's copy orders): a try due only once the trader's sale is too old
+  to copy is never made, so it isn't announced (#228 review).
 - **A copied sale a stopped service left mid-send is tried again too** (#220 review): one still `sending` with no hash
   kept and nothing signed, more than one lease (`LEASE_S`, 60 seconds) after it was recorded, found by the pass while
   it holds the trader's lease. Its sender held that lease to record it, so that lease has lapsed, and a sender whose
   lease lapsed never posts (its next check of the lease fails, and the last one before posting refuses once most of a
   lease has passed since it was renewed). With no hash kept nothing was signed, so it was never sent: it's marked failed
   and tried again at once, within the same time and rules. One with its hash kept may have gone out, and is read back
-  instead (`auto.reconcile`). Each try of a copy order has its own `attempt` (migration 105), set when it's recorded or
-  taken over; a sender writes its hash, its signing and its result only on its own try, so a stopped sender that ever
-  got going again signs nothing (its hash isn't kept) and changes nothing.
+  instead (`auto.reconcile`). Each try of a copy order has its own `attempt` (migration 105), set when it's recorded,
+  when it's taken over, and again in the same write that marks a stopped one failed and due (#228 review); a sender
+  writes its hash, its signing, its size and its result (a lost lease's `skipped` included) only on its own try, so a
+  stopped sender that ever got going again, even before the try again starts, signs nothing (its hash isn't kept),
+  changes nothing, and can't end the try again. `auto.reconcile`'s own sweep of rows left `sending` ten minutes on,
+  which runs before the pass, does the same with a sale never signed: marked failed and due, its stopped try retired,
+  so with a copy window longer than ten minutes it's still tried again while the trader's sale is recent.
 - **Unknown outcomes** are handled as for the AI's entries (above): a `delayed` or lost answer counts in full until
   it's read back.
 - **A sale** when the trader sells, if the user follows sales: only what copying bought for that trader in this
@@ -434,7 +439,7 @@ never waits.
   the user's limit. If the bids are lower, nothing is sold and the page says so. It never sells anything else the
   user holds, and the money stays in their Polymarket wallet. A sale whose outcome is still `unknown` counts as sold
   in full until it's read back (one left `sending` when the service stopped mid-send is read back too, ten minutes
-  on: as never sent if it was never signed), so the next sale is never sized against shares it may already have sold. If a copied
+  on: as never sent if it was never signed, and then tried again, above), so the next sale is never sized against shares it may already have sold. If a copied
   buy is still being read back when the trader sells (and copying holds nothing confirmed), nothing is sold and the
   page says so, for the user to sell by hand; the sale isn't tried again once the buy is read back.
 - **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a

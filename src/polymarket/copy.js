@@ -755,7 +755,11 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
       logger.warn('Polymarket copy: the trader\'s shares couldn\'t be read from Polygon (the Data API\'s figure is used)', { leader: sig.leader, token: sig.token_id, error: err.message });
     }
     if (mine - shares < Number(book.min_order_size)) shares = floor2(mine); // too little would be left to sell later
-    if (shares !== Number(row.shares)) await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1', [row.id, shares]);
+    // Only while the row is still this try's: one a later try took over keeps that try's size (#228 review).
+    if (shares !== Number(row.shares)) {
+      const kept = await db.query('UPDATE polymarket_copy_orders SET shares = $2 WHERE id = $1 AND attempt = $3', [row.id, shares, row.attempt]);
+      if (!kept.rowCount) throw new Superseded();
+    }
     let thin;
     try { thin = await thinRefusal(book, market, f, sess); } catch (err) {
       return finish(row, 'failed', { retry: true, error: `The trader sold, but your thin-books choice couldn't be read (${err.message}) and the book is thin: nothing was sold yet. RektBull tries again while the trader's sale is recent; sell it on this page if you want out now.` });
@@ -770,6 +774,7 @@ async function copySell(f, sess, sig, lease = readLease.UNFENCED) {
     }
     return await send(row, built, { exit: true, lease, priced: f, sizedAt });
   } catch (err) {
+    if (err instanceof Superseded) return { superseded: true }; // the row is the later try's now: it isn't touched
     if (err instanceof readLease.LeaseLost) return stalledRow(row, 'SELL', err);
     return refusedOr(row, err);
   }
@@ -1027,9 +1032,11 @@ async function retrySales(leader, lease = readLease.UNFENCED) {
   // (its next lease.fence() fails, and lease.held() refuses once LEASE_S - POST_MARGIN_S has passed since its last
   // fence). With no hash kept, nothing was signed, so it was never sent: tried again now, as one that failed on a read
   // is. One with its hash kept may have gone out, and is read back instead (auto.reconcile). Only under a real lease.
+  // Its try is retired in the same write (a new attempt): should its sender ever go on, what it writes after (its hash,
+  // its shares, a result, or 'skipped' for a lost lease) lands nowhere, and the retry stays due (#228 review).
   if (lease !== readLease.UNFENCED) {
     await db.query(
-      `UPDATE polymarket_copy_orders o SET status = 'failed', retry_at = now(),
+      `UPDATE polymarket_copy_orders o SET status = 'failed', retry_at = now(), attempt = gen_random_uuid(),
          error = 'The trader sold, but RektBull stopped before selling it: nothing was sold yet. RektBull tries again while the trader''s sale is recent; sell it on this page if you want out now.'
        FROM polymarket_copy_signals s
        WHERE s.id = o.signal_id AND s.leader = $1 AND o.side = 'SELL' AND o.status = 'sending' AND o.order_hash IS NULL AND o.signed_at IS NULL
@@ -1156,9 +1163,11 @@ async function overview(account) {
     db.query(`SELECT s.* FROM polymarket_copy_signals s
       WHERE s.leader IN (SELECT leader FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active')
         AND s.created_at > now() - interval '7 days' ORDER BY s.traded_at DESC LIMIT 60`, [account.id]),
-    // Whether a failed sale will be tried again, and until when (#220 review): the same rule retrySales goes by.
+    // Whether a failed sale will be tried again, and until when (#220 review): the same rule retrySales goes by, which
+    // needs the try due while the trader's sale is still recent, so one due only after that isn't announced (#228 review).
     db.query(`SELECT o.*, CASE WHEN o.side = 'SELL' AND o.status = 'failed' AND o.retry_at IS NOT NULL AND o.order_hash IS NULL AND o.signed_at IS NULL
-                 AND s.traded_at > extract(epoch from now()) - $2 AND NOT ${LATER_TRADE} THEN to_timestamp(s.traded_at + $2) END AS retry_until
+                 AND s.traded_at > extract(epoch from now()) - $2 AND o.retry_at < to_timestamp(s.traded_at + $2) AND NOT ${LATER_TRADE}
+                 THEN to_timestamp(s.traded_at + $2) END AS retry_until
       FROM polymarket_copy_orders o LEFT JOIN polymarket_copy_signals s ON s.id = o.signal_id
       WHERE o.account_id = $1 ORDER BY o.created_at DESC LIMIT 50`, [account.id, env.polymarketCopyMaxAgeS]),
   ]);
