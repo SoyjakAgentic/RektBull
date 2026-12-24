@@ -133,14 +133,17 @@
   const gradOn = () => el('span', { class: 'small muted grad-on' }, 'Graduation alert on');
   // Shown as on only while the agent is: switched off, a listed coin offers the button again (an add switches it on).
   const keepGrad = r => { gradWatched.clear(); if (r.enabled) for (const t of r.tokens || []) gradWatched.add(gradKey(t.chain, t.token)); };
-  // Each sign-in state's read takes a number: an answer that arrives after a sign-out or a switch of account is dropped.
-  let gradSeq = 0;
+  // Answers that arrive late are dropped: one from before a sign-out or a switch of account (gradGen counts sign-in
+  // states), or one sent before an answer already shown (gradReq numbers each request; gradShown is the latest shown).
+  let gradGen = 0, gradReq = 0, gradShown = 0;
+  const showGrad = (gen, req, r) => { if (gen === gradGen && req > gradShown) { gradShown = req; keepGrad(r); } };
   async function loadGradWatch() {
     // Signed out (or another account): nothing shows as on; the Live card's next redraw (every 10 seconds) shows the buttons.
-    const seq = ++gradSeq;
+    const gen = ++gradGen;
+    const req = ++gradReq;
     gradWatched.clear();
     if (!window.RB.signedIn()) return;
-    try { const r = await api('GET', '/v1/graduation-watch'); if (seq === gradSeq) keepGrad(r); } catch { /* the buttons still work */ }
+    try { showGrad(gen, req, await api('GET', '/v1/graduation-watch')); } catch { /* the buttons still work */ }
   }
   function gradButton(chain, i) {
     if (!['virtuals', 'fourmeme', 'pumpfun'].includes(i.launchpad)) return null;
@@ -149,13 +152,16 @@
     b.addEventListener('click', async () => {
       if (!window.RB.signedIn()) { document.getElementById('hdr-connect')?.click(); return; }
       b.disabled = true;
-      const seq = gradSeq;
+      const gen = gradGen;
+      const req = ++gradReq;
       try {
         const r = await api('POST', '/v1/graduation-watch', { chain, token: i.token });
-        if (seq === gradSeq) keepGrad(r);
+        if (gen !== gradGen) return; // signed out or switched account meanwhile: the next redraw shows that state
+        showGrad(gen, req, r);
+        gradWatched.add(gradKey(chain, i.token)); // added and switched on, whichever answer is shown
         b.replaceWith(gradOn());
         say('v-msg', `Graduation Watch is on for ${i.symbol || 'it'} and the curve coins you hold: an alert at 90% sold, and when each graduates.`, 'ok');
-      } catch (err) { b.disabled = false; say('v-msg', err.message, 'bad'); }
+      } catch (err) { if (gen !== gradGen) return; b.disabled = false; say('v-msg', err.message, 'bad'); }
     });
     return b;
   }
