@@ -47,26 +47,35 @@ async function get(path, params) {
 }
 
 const POOL = /^0x[0-9a-f]{40}$/;
+const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+// An address as it's compared on its chain: EVM lowercased; Solana's base58 is case-sensitive, so kept as given. Null if it isn't one.
+const address = (chain, a) => {
+  if (chain === 'solana') return SOLANA_ADDRESS.test(String(a)) ? String(a) : null;
+  const x = String(a).toLowerCase();
+  return POOL.test(x) ? x : null;
+};
 
 /**
  * A pool's latest trades of one token (newest first, at most 50): buy or sell
  * as seen from that token, whichever side of the pool it is on.
  */
-function trades(chain, pool, token) {
+function trades(chain, pool, token, { before } = {}) {
   const net = NETWORKS[chain];
-  pool = String(pool).toLowerCase(); token = String(token).toLowerCase();
-  if (!net || !POOL.test(pool) || !POOL.test(token)) throw new Error(`no trades for ${pool} on ${chain}`);
+  const p = address(chain, pool); const t = address(chain, token);
+  if (!net || !p || !t) throw new Error(`no trades for ${pool} on ${chain}`);
+  pool = p; token = t;
   return cached(`gt:trades:${chain}:${pool}:${token}`, 15, async () => {
+    before?.();
     const data = await get(`/networks/${net}/pools/${pool}/trades`);
     return (data.data || []).map(t => t.attributes || {}).map(a => {
-      const bought = String(a.to_token_address).toLowerCase() === token;
-      const sold = String(a.from_token_address).toLowerCase() === token;
+      const bought = address(chain, a.to_token_address) === token;
+      const sold = address(chain, a.from_token_address) === token;
       if (!bought && !sold) return null;
       return {
         at: a.block_timestamp || null, side: bought ? 'buy' : 'sell',
         tokens: n(bought ? a.to_token_amount : a.from_token_amount), usd: n(a.volume_in_usd),
         price_usd: n(bought ? a.price_to_in_usd : a.price_from_in_usd),
-        wallet: a.tx_from_address ? String(a.tx_from_address).toLowerCase() : null, tx: a.tx_hash || null,
+        wallet: a.tx_from_address ? address(chain, a.tx_from_address) || String(a.tx_from_address) : null, tx: a.tx_hash || null,
       };
     }).filter(Boolean).slice(0, 50);
   });
@@ -77,13 +86,15 @@ function trades(chain, pool, token) {
 const CANDLES = { '1m': ['minute', 1, 180, 20], '5m': ['minute', 5, 144, 60], '1h': ['hour', 1, 168, 300], '1d': ['day', 1, 180, 1800] };
 
 /** A pool's price candles for one token, in dollars, oldest first: [[unix seconds, open, high, low, close, volume], …]. */
-function candles(chain, pool, token, size = '1h') {
+function candles(chain, pool, token, size = '1h', { before } = {}) {
   const net = NETWORKS[chain];
   const c = CANDLES[size];
-  pool = String(pool).toLowerCase(); token = String(token).toLowerCase();
-  if (!net || !c || !POOL.test(pool) || !POOL.test(token)) throw new Error(`no candles for ${pool} on ${chain}`);
+  const p = address(chain, pool); const t = address(chain, token);
+  if (!net || !c || !p || !t) throw new Error(`no candles for ${pool} on ${chain}`);
+  pool = p; token = t;
   const [timeframe, aggregate, limit, ttl] = c;
   return cached(`gt:candles:${chain}:${pool}:${token}:${size}`, ttl, async () => {
+    before?.();
     const data = await get(`/networks/${net}/pools/${pool}/ohlcv/${timeframe}`, { aggregate, limit, currency: 'usd', token });
     return (data.data?.attributes?.ohlcv_list || []).map(r => r.map(Number)).filter(r => r.length >= 6 && r.every(Number.isFinite)).sort((a, b) => a[0] - b[0]);
   });
