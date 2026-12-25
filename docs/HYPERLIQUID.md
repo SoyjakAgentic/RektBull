@@ -338,8 +338,8 @@ wait. That's roughly $2.50 a month per account trading automatically, plus about
 clean-up weekly while there are HSM keys:
 
 ```bash
-node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents        # what it would destroy
-node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents --yes  # schedule it
+node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/$REGION/keyRings/hl-agents        # what it would destroy
+node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/$REGION/keyRings/hl-agents --yes  # schedule it
 ```
 
 It runs with the owner's own credentials and schedules destruction of every

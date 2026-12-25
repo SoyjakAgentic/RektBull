@@ -379,7 +379,7 @@ trading. The graduation sniper has far less to do there than on Solana.
 | Only the launchpads' own coins, on their own venues (below), with every venue call built by the contract | The contract (fixed at deployment) |
 | The coins only to the user's hold | The contract |
 | Exits: sold only on the same venues, for the budget's quote asset to the owner only, never below cost less `maxLossBps`, and only until `SELL_GRACE` (30 days) after the budget's end or until the owner ends the position (`endPosition`, which leaves the coins in the hold) | The contract |
-| Withdrawing: the owner takes any coin out at any time, through the contract (`withdraw`) or straight from the hold (`send`), so even a broken budget contract can't keep them | The hold |
+| Withdrawing: the owner takes any coin out at any time, through the contract (`withdraw`) or straight from the hold (`send`), so even a broken budget contract can't keep them, unless the coin's own code refuses or taxes the transfer (below, "the launchpads' own controls") | The hold |
 | A ceiling the check can multiply: `maxMcap` at most 2^128 − 1 (a "no ceiling" budget is that number) | The contract |
 | The fee: at most 1% (`FEE_BPS`), only to the fee wallet, in the quote asset, on what a buy used and what a sale brought | The contract (immutable) |
 | Which coins pass RektBull's checks, and when to sell | RektBull's trade service, not the contract; the budget screen must say so |
@@ -396,7 +396,9 @@ the program's hold. Each user gets a clone at an address derived from their own
 address (CREATE2, with the address written into the clone's code), created when
 they open their first budget. It does one thing: send a token. Its owner can send
 only to themselves, and the budget contract only to the owner or to itself, to
-sell by the exit rule. It never approves anyone and can't receive native coin.
+sell by the exit rule. It never approves anyone. It refuses native coin and has no
+way to send any, so native coin sent to its address before it exists (the
+address is known in advance), or forced in, stays there for good.
 
 **The venues, and which coins they take.** The contract checks each against the
 launchpad's own contracts, on every buy and sale:
@@ -419,13 +421,37 @@ such flags, so the contract buys only coins whose code or listing it can check:
   upgradeable proxy), which sets the coin's transfer mode. After graduation the
   owner is renounced and the mode is normal. A stranger calling its
   `sendToken` is refused ("Not allowed", checked on a copy of BNB Chain).
-- **Virtuals' coin**: before graduation, Virtuals' agent factory can blacklist
-  addresses for it (BondingV5's source).
+- **Virtuals' coin** (AgentTokenV4, and AgentTokenV3 for older coins; verified
+  source, implementations `0x950f…9aa8` and `0x484f…100c` on Base): its owner and
+  Virtuals' agent factory can, at any time, **before and after graduation**:
+  - refuse transfers to any address (`addBlacklistAddress`; the coin checks only
+    the recipient, and the call emits no event);
+  - treat any contract as a "liquidity pool" (`addLiquidityPool`; a plain wallet
+    can't be one) and set the tax on transfers from and to pools at any rate
+    (`setProjectTaxRates`: its comment says "subject to only ever decreasing",
+    but its code has no such check and no cap), then send the tax collected
+    wherever they choose (`setProjectTaxRecipient`, `distributeTaxTokens`).
 
-So on a curve, four.meme or Virtuals could stop the coins moving, as they can
-for every holder of those coins. The page must say so. A user's coins on a curve
-are only as transferable as the launchpad lets them be. Withdrawing still works
-whenever the coin itself allows a transfer.
+  Every Virtuals coin read on Base (graduated ones included, 24 and 25 December
+  2026) has the same owner, `0xE220…2567`, an address with no contract code, and
+  a 1% tax each way. This is what the coin's code allows its owner, not a claim
+  that Virtuals has used it this way or would.
+
+So four.meme, before graduation, and Virtuals, at any time, could stop the coins
+moving. A hold is more exposed to Virtuals' controls than a wallet:
+- it sends only to its owner, so a blacklist of the owner leaves the coins no way
+  out of the hold (a wallet blacklisted the same way can still send its coins to
+  another address, or sell them); RektBull's executor can still sell them, as the
+  sale pays the quote asset, but only until `SELL_GRACE` after the budget's end
+  and not after `endPosition`;
+- it's a contract, so it can be made a "pool": with a 100% tax, a withdrawal
+  delivers nothing and the coins go to the coin's tax (proved on a copy of Base:
+  `contracts/test/memeBudgetsAudit2.test.js`, MB2-1).
+
+The page must say so, for Virtuals coins at any time (the Base sniper buys only
+graduated ones). A user's coins are only as transferable as the coin's own code
+lets them be. Withdrawing works whenever the coin allows the transfer; nothing in
+RektBull's contracts can stop it.
 
 **Upgradeable venues.** four.meme's TokenManager2 and Virtuals' BondingV5 and
 FRouterV3 are proxies: their admins can change their code. The contract checks

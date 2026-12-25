@@ -200,8 +200,12 @@
   they withdraw, at any time, through the contract or the hold itself). Exits sell only there, for the quote asset
   to the user, never below cost less `maxLossBps`, and only until 30 days after the budget ends (or the user ends the position). Coins count as
   four.meme's only if four.meme's manager lists them, and a Clanker pool only if Clanker's hook records Clanker's locker for it. These chains have no mint or freeze flags: before graduation,
-  four.meme and Virtuals keep transfer controls over their coins (a transfer mode, a blacklist), and the page must
-  say so.
+  four.meme keeps transfer controls over its coins (a transfer mode). Virtuals' token code lets its owner and its
+  factory, before and after graduation, refuse transfers to any address (a blacklist) and tax a contract's transfers
+  of the coin at any rate, so Virtuals coins in a user's hold could be frozen there or taken by that tax (a hold is
+  more exposed than a wallet: it sends only to the user, and it's a contract). Kept by the owner with that disclosure
+  (25 December 2026, docs/BUDGET_ORDERS.md, "the launchpads' own controls"). The page must say both, as what the
+  coins' code allows, not as a claim that the launchpads have used it.
   **The same exception on DEX pools, approved by the owner (3 December 2026)**: the `RektBullDexBudgets` contract
   (docs/BUDGET_ORDERS.md, "DEX pools"), for automatic copy trading on Ethereum, Arbitrum, Base and BNB Chain (and Robinhood
   Chain, approved by the owner 6 December 2026, only on venues whose code matches one already listed), enforces

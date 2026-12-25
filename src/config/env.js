@@ -3,7 +3,8 @@
  * See .env.example for what each one means.
  */
 const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
-// Jito's mainnet block engines (docs.jito.wtf/lowlatencytxnsend, read 21 December 2026), nearest us-central1 first.
+// Jito's mainnet block engines (docs.jito.wtf/lowlatencytxnsend, read 21 December 2026). SOLANA_JITO_URL lists them
+// nearest the chosen region first (docs/DEPLOY.md, "Choosing the region").
 const JITO_REGIONS = ['ny', 'slc', 'london', 'dublin', 'amsterdam', 'frankfurt', 'tokyo', 'singapore'];
 const int = (v, d) => (v === undefined || v === '' ? d : Number.parseInt(v, 10));
 
@@ -217,7 +218,7 @@ const env = {
   // comma-separated ('off' for none; Jito allows one send a second from an address in each region, so several regions
   // take a burst of fills without waiting). Unset, they're on wherever real fills can be sent (production, or a KMS
   // executor key for that chain, as a local Compose run with real fills would have) and off anywhere else (tests, plain
-  // development). The regions are listed nearest the trade service (us-central1) first.
+  // development).
   memePrivateSend: (() => {
     if (process.env.MEME_PRIVATE_SEND) { try { return JSON.parse(process.env.MEME_PRIVATE_SEND); } catch { return {}; } }
     const live = process.env.NODE_ENV === 'production' || Boolean(process.env.KMS_MEME_EXECUTOR_KEY_VERSION || process.env.KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION);

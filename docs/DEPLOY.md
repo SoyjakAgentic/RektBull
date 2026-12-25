@@ -4,22 +4,111 @@
 [LAUNCH_PLAN.md](LAUNCH_PLAN.md). The launch is the Safety desk alone, so
 `rektbull-trade` isn't deployed (`_DEPLOY_TRADE=false`).*
 
-One Docker image, three Cloud Run services (`cloudbuild.yaml`):
+One Docker image, five Cloud Run services (`cloudbuild.yaml`):
 
 | Service | Role | Scaling |
 |---|---|---|
 | `rektbull-api` | `SERVICE_ROLE=web` | With traffic, public |
 | `rektbull-worker` | `SERVICE_ROLE=worker` | Exactly 1 instance, CPU always on, private (the deposit watcher must run continuously) |
 | `rektbull-trade` | `SERVICE_ROLE=trade` | Exactly 1 instance, private, **its own service account**: the only identity that may sign with RektBull's KMS keys |
+| `rektbull-checks` | `SERVICE_ROLE=checks` | Private, its own service account: the only identity that may sign with the checks keys |
+| `rektbull-signer` | `SERVICE_ROLE=signer` | Private, its own service account and database role: the only identity that may use the agent keys |
 
 Migrations run on start.
+
+## Choosing the region
+
+Everything runs in **one Google Cloud region**: the five services, the image registry, the site's bucket, the KMS key
+rings and the reserved outbound address. It's one setting, `REGION`:
+
+- on the build trigger as the substitution `_REGION` (`cloudbuild.yaml` and `analyzer/cloudbuild.yaml` have no default,
+  and stop at their first step until it's given);
+- in the shell for this guide's commands, set once: `export REGION=…`.
+
+**No region is chosen yet.** Choose one before the first KMS command. A KMS key ring can never be moved or deleted. A
+new reserved address means every user's Aster approval, which is locked to the old address, must be signed again.
+The services themselves can be redeployed anywhere.
+
+### Why it matters
+
+Some of the services RektBull talks to judge a request by the country of the address it comes from. Cloud Run sends
+from addresses in the region it runs in:
+
+- the trade service from its reserved address (below);
+- the others from Google's shared pool for that region.
+
+Which country an address counts as is set by each service's own geolocation lookup, not by Google, so check it from the
+address itself (below).
+
+| Service | What it sends where the sender's country counts | Whose rules |
+|---|---|---|
+| `rektbull-trade` | Automatic Polymarket orders (AI entries, copies) | Polymarket rejects orders from its blocked and API close-only countries (table below) |
+| | Automatic Hyperliquid and Aster orders, and copies onto them | Each venue's terms; Aster also locks the key to the reserved address |
+| | Onchain sends (meme and DEX budgets, Solana orders, payouts) through RPC nodes, Jito and the private-send relays | None known (contracts see no address); latency only |
+| `rektbull-signer` | Its own Hyperliquid reads (the approval and the account it trades for) | Hyperliquid's terms |
+| `rektbull-api` | The page's manual Hyperliquid and Aster requests, relayed (`/v1/hyperliquid/exchange`, `/v1/aster/relay`) | Each venue's terms |
+| | Polymarket's relayer (Deposit Wallet creation, the Session Key's authorization) | Polymarket's page covers orders only; the relayer isn't said either way |
+| | NOWPayments invoices | Its terms (below) |
+| | The Claude API (reports) | Anthropic's supported regions |
+| `rektbull-worker` | The Claude API (forecasts, digest, picks); data reads (prices, Polymarket's Gamma and Data APIs, DexScreener, GeckoTerminal) | Anthropic's supported regions; the data providers name no country list we found |
+| `rektbull-checks` | 0x quotes and RPC simulations | 0x's API licence asks for lawful use; it names no country list we found |
+
+Not affected by the region:
+
+- what the user's own wallet signs and sends;
+- manual Polymarket orders, which go from the user's browser.
+
+Those are judged by the user's own country, through the region blocks in the admin panel (`src/compliance/regions.js`),
+not by the server's. GMX is onchain: its terms are about who trades, not where a server is.
+
+Solana fills reach Jito's block engines fastest from nearby. Set `SOLANA_JITO_URL` with the nearest block engine first
+(docs/PRIVATE_SEND.md).
+
+### The venues' lists (read 25 December 2026)
+
+| Venue | Countries a server there can't trade from | Source |
+|---|---|---|
+| Polymarket | **Blocked:** Iran, Syria, Cuba, North Korea, Crimea, Donetsk, Luhansk. **Close-only on the API too:** the United States, the United Kingdom, France, Germany, Italy, Belgium, Poland, Slovakia, Slovenia, Russia, Belarus, Australia, New Zealand, Singapore, Taiwan, Thailand, Brazil, Argentina, British Columbia, Ontario, Alberta, Quebec, and others on the page. **Close-only on the website only** (the API isn't restricted): Ireland, Japan, the Netherlands, South Korea, Malta (sports). | docs.polymarket.com/developers/CLOB/geoblock |
+| Hyperliquid | The United States, Ontario, and places under comprehensive US sanctions | Its Terms of Use, as [HYPERLIQUID.md](HYPERLIQUID.md#region-blocks) records them. Its terms page didn't load for an automated read; read it by hand before choosing. |
+| Aster | The United States, Canada, the United Kingdom, China, North Korea, Russia, Ukraine, Cuba, Iran, Venezuela, Syria | Its Terms & Conditions, as [ASTER.md](ASTER.md) records them. docs.asterdex.com refuses automated reads; read it by hand before choosing. |
+| NOWPayments | Not rendered to residents or citizens of the European Union, the United Kingdom, the United States, the United Arab Emirates or Russia | Its terms (nowpayments.io/doc/fd-tos.pdf, §15.1). This is about the merchant, a company in Panama, more than the server, but it reserves the right to block. |
+| Claude API | Supported: the list includes Switzerland, Finland, the Netherlands, Ireland, Japan, Panama, the United States | platform.claude.com/docs/en/api/supported-regions |
+
+So **no US region will do**: Polymarket, Hyperliquid and Aster all exclude it. London is out for Polymarket and
+Aster. An EU region is out for NOWPayments, and an EU company would need a MiCA licence for EU clients. On these lists
+alone, the regions left include Zurich (`europe-west6`) and Tokyo (`asia-northeast1`):
+
+- **Zurich:** on none of the lists above. Switzerland's gambling regulator (Gespa) has blocked polymarket.com for
+  Swiss users since November 2024. Switzerland is drafting its own crypto-institution licence.
+- **Tokyo:** Polymarket limits Japan on its website only, not its API.
+
+Where RektBull itself is incorporated, who owns it, and whether a venue's terms look at that too, is a question for the
+lawyer, not for the server's location.
+
+### The check, from the address itself
+
+Before setting `ASTER_AGENT_IP_WHITELIST`, and again whenever the address changes, from the trade service (or any Cloud
+Run job sending through the reserved address):
+
+```bash
+curl -s https://polymarket.com/api/geoblock      # {"blocked":false,"ip":"<the reserved address>","country":"..",...}
+```
+
+Then:
+
+1. `blocked` must be `false`.
+2. `ip` must be the reserved address.
+3. `country` must not be on any list above.
+
+Also look the address up in one more geolocation service. Hyperliquid and Aster publish no such check. Their lists
+are by country, so the same country answer covers them.
 
 ## One-time setup
 
 1. **A separate Google Cloud project** for RektBull, so its secrets, database
    and billing are apart from Soyjak's.
 2. **Postgres**: Cloud SQL (small instance) or a free Neon/Supabase plan to start.
-3. **Artifact Registry** repository named `rektbull` in the region in `cloudbuild.yaml`.
+3. **Artifact Registry** repository named `rektbull` in `$REGION` (above, "Choosing the region").
 4. **Secrets** in Secret Manager, named as in `cloudbuild.yaml` (the full
    list, and which service reads each, is in [LAUNCH_PLAN.md](LAUNCH_PLAN.md)
    section 4). Every secret named there must exist, or the deploy fails.
@@ -106,7 +195,7 @@ published hash) and runs Slither's detectors; nothing in a contract is run.
 
 1. Build and deploy it (once, and again only when Slither is upgraded):
    ```bash
-   gcloud builds submit analyzer --config analyzer/cloudbuild.yaml --substitutions=_REGION=<region>
+   gcloud builds submit analyzer --config analyzer/cloudbuild.yaml --substitutions=_REGION=$REGION
    ```
    It deploys `rektbull-analyzer`: private (`--no-allow-unauthenticated`),
    2 CPU and 4 GiB, one analysis per instance, scaled to zero between audits
@@ -153,7 +242,9 @@ repository and `deploy/public-settings.json`.
 
 **How a deploy goes** (`cloudbuild.yaml`): CI builds the site (`node scripts/build-site.js --build $SHORT_SHA`), uploads
 the build's own files under `/b/<commit>/` (kept for good: an open page keeps working through a deploy that changes no pinned setting, and old
-builds are never deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
+builds are never deleted), checks the load balancer adds the headers below and sends the API to `rektbull-api` in the build's `_REGION` (its
+backends must be serverless NEGs there for that service, so pages never go live against an API set up in another region;
+`--check-lb`), deploys `rektbull-api` with
 `BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
 build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
 pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy
@@ -177,7 +268,7 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
 
 1. The bucket, readable by anyone (it's the website) and written only by Cloud Build:
    ```bash
-   gcloud storage buckets create gs://rektbull-site --location=us-central1 --uniform-bucket-level-access
+   gcloud storage buckets create gs://rektbull-site --location=$REGION --uniform-bucket-level-access
    gcloud storage buckets update gs://rektbull-site --web-main-page-suffix=index.html --web-error-page=404.html
    gcloud storage buckets add-iam-policy-binding gs://rektbull-site --member=allUsers --role=roles/storage.objectViewer
    gcloud storage buckets add-iam-policy-binding gs://rektbull-site \
@@ -195,13 +286,13 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
    # A serverless NEG can only name a Cloud Run service that exists (Google's docs), and CI checks the load balancer
    # before its first deploy of rektbull-api, so on a new project start rektbull-api from Google's sample image; the
    # first CI deploy replaces it (and it answers nothing but the sample page until then, only through the load balancer):
-   gcloud run deploy rektbull-api --image=us-docker.pkg.dev/cloudrun/container/hello --region=us-central1 \
+   gcloud run deploy rektbull-api --image=us-docker.pkg.dev/cloudrun/container/hello --region=$REGION \
      --ingress=internal-and-cloud-load-balancing --no-allow-unauthenticated
-   gcloud compute network-endpoint-groups create rektbull-api-neg --region=us-central1 \
+   gcloud compute network-endpoint-groups create rektbull-api-neg --region=$REGION \
      --network-endpoint-type=serverless --cloud-run-service=rektbull-api
    gcloud compute backend-services create rektbull-api --global --load-balancing-scheme=EXTERNAL_MANAGED
    gcloud compute backend-services add-backend rektbull-api --global \
-     --network-endpoint-group=rektbull-api-neg --network-endpoint-group-region=us-central1
+     --network-endpoint-group=rektbull-api-neg --network-endpoint-group-region=$REGION
    ```
 3. Their headers: run `node scripts/build-site.js --lb-commands` and run what it prints. It sets the pages' policy
    (scripts only from the site itself, never inline, nothing may frame them), the Telegram Mini App's (Telegram's
@@ -231,7 +322,7 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
      --address=rektbull-lb --target-https-proxy=rektbull --ports=443
    ```
 6. Only the load balancer reaches the API (Cloud Build deploys it this way, too):
-   `gcloud run services update rektbull-api --region=us-central1 --ingress=internal-and-cloud-load-balancing`.
+   `gcloud run services update rektbull-api --region=$REGION --ingress=internal-and-cloud-load-balancing`.
 7. Cloudflare's Worker forwards to the load balancer: `ORIGIN_URL=https://origin.rektbull.com` (docs/ADMIN.md,
    "Cloudflare in front"). The origin lock still matters: the load balancer's address is public, so `ORIGIN_SECRET`
    stays set on `rektbull-api`.
@@ -253,12 +344,12 @@ their own wallets. The fee wallet and treasury are receive-only and stay cold
 (a Safe or hardware wallet), outside KMS.
 
 ```bash
-gcloud kms keyrings create rektbull --location=us-central1
-gcloud kms keys create session-key --keyring=rektbull --location=us-central1 \
+gcloud kms keyrings create rektbull --location=$REGION
+gcloud kms keys create session-key --keyring=rektbull --location=$REGION \
   --purpose=asymmetric-signing --default-algorithm=ec-sign-secp256k1-sha256 --protection-level=hsm
 
 gcloud iam service-accounts create rektbull-trade
-gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location=us-central1 \
+gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location=$REGION \
   --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
   --role=roles/cloudkms.signerVerifier
 ```
@@ -292,10 +383,10 @@ signing service's account may use it (Encrypt and Decrypt), on that key alone; n
 and no one but the owner can change who may.
 
 ```bash
-gcloud kms keyrings create signer --location=us-central1
-gcloud kms keys create agent-wrap --keyring=signer --location=us-central1 \
+gcloud kms keyrings create signer --location=$REGION
+gcloud kms keys create agent-wrap --keyring=signer --location=$REGION \
   --purpose=encryption --protection-level=hsm --destroy-scheduled-duration=30d
-gcloud kms keys add-iam-policy-binding agent-wrap --keyring=signer --location=us-central1 \
+gcloud kms keys add-iam-policy-binding agent-wrap --keyring=signer --location=$REGION \
   --member=serviceAccount:rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com --role=roles/cloudkms.cryptoKeyEncrypterDecrypter
 # The worker reads KMS's audit logs for the daily check, and has no KMS role.
 gcloud projects add-iam-policy-binding $PROJECT_ID \
@@ -306,7 +397,7 @@ gcloud resource-manager org-policies enable-enforce cloudkms.disableBeforeDestro
 gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDuration in:30d --project=$PROJECT_ID
 ```
 
-- Set `KMS_AGENT_WRAP_KEY=projects/$PROJECT_ID/locations/us-central1/keyRings/signer/cryptoKeys/agent-wrap` on the
+- Set `KMS_AGENT_WRAP_KEY=projects/$PROJECT_ID/locations/$REGION/keyRings/signer/cryptoKeys/agent-wrap` on the
   signing service (which uses it), and on the trade service, the API and the worker (which only need its name: to know
   keys can be made, and to read its audit log). The signing service refuses to keep a key under a wrap key KMS doesn't
   show as HSM.
@@ -347,20 +438,20 @@ read them, and disable them. It can't sign with them: only the signing service c
 import, and no one but the owner can change who may (`setIamPolicy`, which `roles/cloudkms.admin` would include).
 
 ```bash
-gcloud kms keyrings create hl-agents --location=us-central1
+gcloud kms keyrings create hl-agents --location=$REGION
 gcloud iam roles create rektbullHlAgentKeys --project=$PROJECT_ID --title="RektBull HL agent keys (make, read, disable)" \
   --permissions=cloudkms.cryptoKeys.create,cloudkms.cryptoKeys.get,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey,cloudkms.cryptoKeyVersions.update
-gcloud kms keyrings add-iam-policy-binding hl-agents --location=us-central1 \
+gcloud kms keyrings add-iam-policy-binding hl-agents --location=$REGION \
   --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com \
   --role=projects/$PROJECT_ID/roles/rektbullHlAgentKeys
 ```
 
 - The trade service refuses a version KMS shows as imported, and the daily check alerts on any import on the ring.
 - **Destroying is the owner's alone** (`cloudkms.cryptoKeyVersions.destroy`, on the owner's own account, never a
-  service account): `node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents --yes`
+  service account): `node scripts/hl-agent-keys.js projects/$PROJECT_ID/locations/$REGION/keyRings/hl-agents --yes`
   weekly, with the owner's own credentials, schedules destruction of the disabled keys. Google says only that
   destroyed versions aren't billed, so count each as about $2.50 a month until it's destroyed, 30 days after that.
-- Set `KMS_HL_AGENT_KEY_RING=projects/$PROJECT_ID/locations/us-central1/keyRings/hl-agents` on the signing service,
+- Set `KMS_HL_AGENT_KEY_RING=projects/$PROJECT_ID/locations/$REGION/keyRings/hl-agents` on the signing service,
   the trade service, the API and the worker, then `HL_AGENT_KEY_STORAGE=hsm` on all four (the owner's go-ahead): new
   keys are made on the ring; sealed keys keep working until their grants end. `cloudkms.cryptoKeyVersions.update` also
   lets the trade service re-enable a disabled key: it never does, and the daily check would see what such a key signed.
@@ -382,12 +473,12 @@ gcloud iam service-accounts create rektbull-signer
 # disable, no setIamPolicy).
 gcloud iam roles create rektbullHlAgentSigner --project=$PROJECT_ID --title="RektBull HL agent keys (sign)" \
   --permissions=cloudkms.cryptoKeyVersions.useToSign,cloudkms.cryptoKeyVersions.get,cloudkms.cryptoKeyVersions.viewPublicKey
-gcloud kms keyrings add-iam-policy-binding hl-agents --location=us-central1 \
+gcloud kms keyrings add-iam-policy-binding hl-agents --location=$REGION \
   --member=serviceAccount:rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com \
   --role=projects/$PROJECT_ID/roles/rektbullHlAgentSigner
 # The trade service calls it to sign; the API, only to hand over terms a user just signed (the service checks which).
 for sa in rektbull-trade rektbull-api; do
-  gcloud run services add-iam-policy-binding rektbull-signer --region=us-central1 \
+  gcloud run services add-iam-policy-binding rektbull-signer --region=$REGION \
     --member=serviceAccount:$sa@$PROJECT_ID.iam.gserviceaccount.com --role=roles/run.invoker
 done
 ```
@@ -441,19 +532,19 @@ Cloud Run service with its own service account. It is deployed with the trade se
 
 ```bash
 gcloud iam service-accounts create rektbull-checks
-gcloud kms keys create solana-checker --keyring=rektbull --location=us-central1 \
+gcloud kms keys create solana-checker --keyring=rektbull --location=$REGION \
   --purpose=asymmetric-signing --default-algorithm=ec-sign-ed25519 --protection-level=hsm
-gcloud kms keys create checker --keyring=rektbull --location=us-central1 \
+gcloud kms keys create checker --keyring=rektbull --location=$REGION \
   --purpose=asymmetric-signing --default-algorithm=ec-sign-secp256k1-sha256 --protection-level=hsm
 for k in solana-checker checker; do
-  gcloud kms keys add-iam-policy-binding $k --keyring=rektbull --location=us-central1 \
+  gcloud kms keys add-iam-policy-binding $k --keyring=rektbull --location=$REGION \
     --member=serviceAccount:rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com --role=roles/cloudkms.signerVerifier
 done
 # The 0x API key, which the checks service quotes trades through 0x with (cloudbuild.yaml sets it there too).
 gcloud secrets add-iam-policy-binding rektbull-zeroex-api-key \
   --member=serviceAccount:rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
 # Only the trade service may call it.
-gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 \
+gcloud run services add-iam-policy-binding rektbull-checks --region=$REGION \
   --member=serviceAccount:rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com --role=roles/run.invoker
 ```
 
@@ -512,7 +603,6 @@ $0.0014 an hour for the one instance, and $0.045 per GB through it (cloud.google
 1 December 2026).
 
 ```bash
-REGION=us-central1
 gcloud compute networks create rektbull-vpc --subnet-mode=custom
 gcloud compute networks subnets create rektbull-trade --network=rektbull-vpc --region=$REGION --range=10.8.0.0/26 --enable-private-ip-google-access
 gcloud compute addresses create rektbull-trade-egress --region=$REGION
@@ -524,5 +614,6 @@ gcloud compute addresses describe rektbull-trade-egress --region=$REGION --forma
 
 Then deploy the trade service with `_TRADE_NETWORK=rektbull-vpc` and `_TRADE_SUBNET=rektbull-trade`
 (`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic` to the trade service and the signing
-service alike). Private Google Access on the subnet
-keeps KMS and the other Google APIs reachable. Check: from the trade service and from the signing service, Aster sees the reserved address.
+service alike). Private Google Access on the subnet keeps KMS and the other Google APIs reachable. Check: from the trade
+service and from the signing service, Aster sees the reserved address, and the address passes the check in "Choosing
+the region" before it goes into `ASTER_AGENT_IP_WHITELIST`.

@@ -14,14 +14,14 @@ fixed or explicitly accepted.*
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
 | `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; their trades on DEX pools and launchpads beyond pump.fun (Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC, with a second key's Ed25519 signature on every trade; added 3 December 2026) are in BUDGET_ORDERS.md "Solana DEX pools and launchpads" and `tests/dex.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
-| `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
+| `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains and `DexBudgets.invariant.t.sol` tries to break them; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
 | **Total** | **273 + the Yield and Meme Routers** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
   freeze when the audit is booked).
-- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. `RektBullDexBudgets.sol`, with
-  the `RektBullMemeHold.sol` it creates: solc 0.8.39, optimizer on (1 run, for size), `viaIR: true`, `cancun` (second
-  Opus audit, DB2-3).
+- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. The budgets contracts, each
+  with the `RektBullMemeHold.sol` it creates: solc 0.8.39, `viaIR: true`, `cancun`; `RektBullDexBudgets.sol` optimized
+  for 1 run (for size), `RektBullMemeBudgets.sol` for 200 (second Opus audits, DB2-3 and MB2-2).
 - **Dependencies:** OpenZeppelin Contracts 5.6.1 (`SafeERC20`, `ReentrancyGuard`,
   `IERC20Metadata`).
 - **Out of scope** (but their integration with ours is in scope):
@@ -215,6 +215,12 @@ npm test        # 53 tests on a fork of Base Sepolia
 - `test/signInCheck.test.js`: 7 tests for the sign-in check (optional scope).
 - `../test/autonomous.e2e.js`: the off-chain service driving all three wallets
   end to end on a fork. Context only; the service is out of scope.
+- `test/*.invariant.t.sol`: invariant suites (Trade Router, Safe Module, Yield
+  Router, Meme Router, Meme Budgets, DEX Budgets), run by `npm test` under
+  Hardhat's fuzzer and in CI under Medusa too (`fuzz/medusa/`, made from the
+  suites by `scripts/medusa.mjs`). `fuzz/halmos/`: Halmos's symbolic checks of
+  the budgets' limits. See [SECURITY_SCANNING.md](SECURITY_SCANNING.md),
+  "Fuzzing and symbolic checks".
 
 Live on Base Sepolia (test tokens, feeds and exchange): see
 `contracts/deployments/base-sepolia.json` and the contracts README.

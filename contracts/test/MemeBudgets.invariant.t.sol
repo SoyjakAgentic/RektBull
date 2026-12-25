@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
 import {RektBullMemeBudgets} from "../contracts/RektBullMemeBudgets.sol";
@@ -35,12 +35,14 @@ contract BudgetHandler is Test {
 
     constructor(RektBullMemeBudgets b, MockWrappedNative w, MockFourManager m, address[3] memory cs, address fw) {
         budgets = b; wbnb = w; manager = m; coins = cs; feeWallet = fw;
+        // Wrapped here and handed over (not deposited under a prank), so Medusa, whose pranks don't move a call's value
+        // from the pranked address, starts from the same state (fuzz/medusa/).
+        vm.deal(address(this), 3000 ether);
+        w.deposit{value: 3000 ether}();
         for (uint256 i; i < 3; ++i) {
-            vm.deal(users[i], 1000 ether);
-            vm.startPrank(users[i]);
-            w.deposit{value: 1000 ether}();
+            w.transfer(users[i], 1000 ether);
+            vm.prank(users[i]);
             w.approve(address(b), type(uint256).max);
-            vm.stopPrank();
         }
         vm.deal(attacker, 10 ether);
     }
@@ -187,11 +189,11 @@ contract MemeBudgetsInvariantTest is Test {
         budgets = new RektBullMemeBudgets(c);
         handler = new BudgetHandler(budgets, wbnb, manager, coins, feeWallet);
         // A bystander who has approved the contract but opened no budget.
-        vm.deal(bystander, 10 ether);
-        vm.startPrank(bystander);
+        vm.deal(address(this), 10 ether);
         wbnb.deposit{value: 10 ether}();
+        wbnb.transfer(bystander, 10 ether);
+        vm.prank(bystander);
         wbnb.approve(address(budgets), type(uint256).max);
-        vm.stopPrank();
         targetContract(address(handler));
     }
 

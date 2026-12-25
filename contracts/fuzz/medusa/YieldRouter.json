@@ -1,0 +1,97 @@
+{
+  "fuzzing": {
+    "workers": 4,
+    "workerResetLimit": 50,
+    "timeout": 300,
+    "testLimit": 0,
+    "shrinkLimit": 5000,
+    "callSequenceLength": 100,
+    "pruneFrequency": 5,
+    "corpusDirectory": "medusa-corpus/YieldRouter",
+    "coverageEnabled": true,
+    "coverageFormats": [],
+    "coverageExclusions": [],
+    "revertReporterEnabled": false,
+    "targetContracts": [
+      "YieldRouterMedusa"
+    ],
+    "predeployedContracts": {},
+    "targetContractsBalances": [],
+    "constructorArgs": {},
+    "deployerAddress": "0x30000",
+    "senderAddresses": [
+      "0x10000",
+      "0x20000",
+      "0x30000"
+    ],
+    "blockNumberDelayMax": 1,
+    "blockTimestampDelayMax": 1,
+    "transactionGasLimit": 30000000,
+    "testing": {
+      "stopOnFailedTest": false,
+      "stopOnFailedContractMatching": false,
+      "stopOnNoTests": true,
+      "testAllContracts": false,
+      "testViewMethods": false,
+      "verbosity": 1,
+      "assertionTesting": {
+        "enabled": false
+      },
+      "propertyTesting": {
+        "enabled": true,
+        "testPrefixes": [
+          "property_"
+        ]
+      },
+      "optimizationTesting": {
+        "enabled": false,
+        "testPrefixes": [
+          "optimize_"
+        ]
+      },
+      "targetFunctionSignatures": [
+        "YieldRouterMedusa.renew(uint256)",
+        "YieldRouterMedusa.setLimits(uint256,uint256,uint256)",
+        "YieldRouterMedusa.revoke(uint256)",
+        "YieldRouterMedusa.setRate(uint256,uint256)",
+        "YieldRouterMedusa.accrue(uint256,uint256)",
+        "YieldRouterMedusa.wait(uint256)",
+        "YieldRouterMedusa.deposit(uint256,uint256,uint256)",
+        "YieldRouterMedusa.move(uint256,uint256,uint256)",
+        "YieldRouterMedusa.withdraw(uint256,uint256,uint256)"
+      ],
+      "excludeFunctionSignatures": []
+    },
+    "chainConfig": {
+      "codeSizeCheckDisabled": true,
+      "cheatCodes": {
+        "cheatCodesEnabled": true,
+        "enableFFI": false
+      },
+      "skipAccountChecks": true
+    }
+  },
+  "compilation": {
+    "platform": "crytic-compile",
+    "platformConfig": {
+      "target": ".",
+      "solcVersion": "",
+      "exportDirectory": "",
+      "args": [
+        "--foundry-compile-all",
+        "--foundry-out-directory",
+        "out-forge"
+      ]
+    }
+  },
+  "slither": {
+    "useSlither": false,
+    "cachePath": "slither_results.json",
+    "args": []
+  },
+  "logging": {
+    "level": "info",
+    "logDirectory": "",
+    "noColor": true
+  }
+}
