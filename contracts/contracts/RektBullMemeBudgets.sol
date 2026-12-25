@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -87,7 +87,10 @@ interface IPoolManagerB {
  *           - only a coin made by a launchpad fixed at deployment, read from that launchpad's own contracts
  *             (four.meme's token code; Virtuals' BondingV5; Clanker's factory and a reviewed hook), and only on
  *             that launchpad's own venues: four.meme's curve and its PancakeSwap v2 pool, Virtuals' curve and its
- *             Uniswap v2 pool, Clanker's Uniswap v4 pool. This contract builds every venue call itself;
+ *             Uniswap v2 pool, Clanker's Uniswap v4 pool. This contract builds every venue call itself. (On BNB
+ *             Chain, VENUE_V2 checks only that four.meme lists the coin, not that it graduated: four.meme's token
+ *             code keeps its pool empty until then, as read for the implementation fixed at deployment, so any
+ *             implementation added later must be checked the same way.);
  *           - at a price no higher than the budget's market-cap ceiling: what left the user (the fee included),
  *             divided by the coins delivered, times the coin's supply, is at most `maxMcap`;
  *           - the coins only to the user's hold (RektBullMemeHold, a clone at an address derived from the user's
@@ -96,7 +99,11 @@ interface IPoolManagerB {
  *         budget's quote asset to the user only, never for less than what those coins cost less the budget's
  *         `maxLossBps` (the exit rule), until SELL_GRACE after the budget's end or until the user ends the
  *         position; when to sell is the trade service's choice. The user withdraws any coin from
- *         their hold at any time, here or on the hold itself, and nothing can stop that.
+ *         their hold at any time, here or on the hold itself, and nothing RektBull does can stop that. A coin's
+ *         own code still can: four.meme's sets a transfer mode before graduation, and Virtuals' token code lets its
+ *         owner and its factory, before and after graduation, refuse transfers to an address (a blacklist) and tax a
+ *         contract's transfers at any rate (a hold's included), so a Virtuals coin in a hold could be frozen there
+ *         or taken by that tax (docs/BUDGET_ORDERS.md, "the launchpads' own controls").
  *
  *         The fee is FEE_BPS (at most 1%), paid only to FEE_WALLET, in the quote asset: on what a buy used, and on
  *         what a sale brought.
@@ -128,7 +135,8 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     uint8 public constant VENUE_VIRTUALS_CURVE = 3; // Virtuals' BondingV5 curve (Base)
     uint8 public constant VENUE_CLANKER_V4 = 4; // a Clanker coin's Uniswap v4 pool with WETH (Base)
 
-    /// @dev Clanker's pools use the dynamic-fee flag and this tick spacing (every pool read on Base, 29 November 2026).
+    /// @dev Clanker's pools use the dynamic-fee flag and this tick spacing (130 of the 132 pools read on Base,
+    ///      29 November 2026; a pool with another tick spacing isn't supported).
     uint24 public constant CLANKER_FEE = 0x800000;
     int24 public immutable CLANKER_TICK_SPACING;
     uint160 private constant MIN_SQRT_PRICE_PLUS_ONE = 4295128740;
@@ -368,7 +376,8 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     }
 
     /// @notice Ends the caller's position in `token` without moving the coins: the executor can't sell them any more,
-    ///         and they stay in the hold, the caller's to withdraw at any time. Only the owner, at any time.
+    ///         and they stay in the hold, the caller's to withdraw at any time the coin allows the transfer (a
+    ///         Virtuals coin whose owner blacklisted the caller doesn't: see the header). Only the owner, at any time.
     function endPosition(address token) external nonReentrant {
         if (positions[msg.sender][token].budgetId == 0) revert OverPosition();
         delete positions[msg.sender][token];
@@ -376,8 +385,8 @@ contract RektBullMemeBudgets is ReentrancyGuard {
     }
 
     /// @notice Withdraws everything the caller's hold has of `token` to the caller, closing its position if there
-    ///         is one. Only the owner, at any time: no budget, executor or pause can stop it. (The hold's own
-    ///         `send` does the same without this contract.)
+    ///         is one. Only the owner, at any time: no budget, executor or pause can stop it, only the coin's own
+    ///         code (see the header). (The hold's own `send` does the same without this contract.)
     function withdraw(address token) external nonReentrant {
         address hold = holdOf(msg.sender);
         uint256 amount = hold.code.length == 0 ? 0 : IERC20(token).balanceOf(hold);
@@ -600,7 +609,9 @@ contract RektBullMemeBudgets is ReentrancyGuard {
         address listed;
         uint256 trading;
         uint256 uniswap;
-        assembly {
+        // Memory-safe (0.8.39's via-IR build needs the mark to fit its stack): it only reads words 1, 11 and 12 of a
+        // return buffer whose length was checked above, and writes nothing.
+        assembly ("memory-safe") {
             listed := mload(add(out, 64)) // word 1
             trading := mload(add(out, 384)) // word 11
             uniswap := mload(add(out, 416)) // word 12

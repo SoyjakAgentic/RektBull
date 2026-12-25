@@ -3,11 +3,11 @@
  *
  *   MB2-1 (Low)  Virtuals' token admin, one address that owns every Virtuals coin, can freeze a user's Virtuals coins in
  *                their hold (blacklist the user: the hold sends only to them) or empty it (mark the hold a "liquidity
- *                pool" and tax its transfers 100%), at any time, after graduation too. Docs, page and comments say
- *                Virtuals' controls end at graduation and that nothing can stop a withdrawal. (copy of Base)
- *   MB2-2 (Info) Built with solc 0.8.24, which carries SOL-2026-7 and SOL-2026-10 (no trigger found in this build), and
- *                0.8.39 can't compile it until _virtualsState's assembly is marked memory-safe. The first test FAILS
- *                today, on purpose: it asserts the fixed build.
+ *                pool" and tax its transfers 100%), at any time, after graduation too. Docs, page and comments said
+ *                Virtuals' controls end at graduation and that nothing can stop a withdrawal; they now say what the
+ *                coin's code allows (the owner kept Virtuals, with the disclosure). (copy of Base)
+ *   MB2-2 (Info) Was built with solc 0.8.24, which carries SOL-2026-7 and SOL-2026-10 (no trigger found in that build);
+ *                0.8.39 can't compile it unless _virtualsState's assembly is marked memory-safe. Fixed: 0.8.39, marked.
  *   MB2-3 (Info) Comments and docs overstate what the contract and the hold guarantee (the withdrawal claims: MB2-1).
  *                The one tested here: a hold can hold native coin, and keeps it for good, though its comment says it
  *                can't receive any.
@@ -157,7 +157,7 @@ describe('Meme Budgets, second audit: the build and the hold (local)', function 
     }]);
   });
 
-  it('MB2-2 (Info): built with solc 0.8.39, like RektBullDexBudgets (DB2-3), within EIP-170 (FAILS today: 0.8.24)', async function () {
+  it('MB2-2 (Info): built with solc 0.8.39, like RektBullDexBudgets (DB2-3), within EIP-170', async function () {
     const code = String(await ethers.provider.getCode(budgets.target));
     const size = (code.length - 2) / 2;
     console.log(`    deployed: ${size} bytes, solc ${solcVersion(code)}`);
@@ -166,7 +166,7 @@ describe('Meme Budgets, second audit: the build and the hold (local)', function 
     assert.equal(solcVersion(hold), solcVersion(code), 'the hold implementation it creates is built with the same compiler');
     // SOL-2026-7 (YulOptimizerKnowledgeBaseStaleBookkeeping, fixed in 0.8.38) and SOL-2026-10
     // (UnusedStoreEliminatorStaleOverlap, unfixed in any release) are both listed for 0.8.24's via-IR optimizer.
-    assert.equal(solcVersion(code), '0.8.39', 'RektBullMemeBudgets is built with solc 0.8.24 (hardhat.config.js\'s default compiler)');
+    assert.equal(solcVersion(code), '0.8.39', 'RektBullMemeBudgets must be built with solc 0.8.39 (hardhat.config.js overrides)');
   });
 
   it("MB2-2 (Info): solc 0.8.39 can't compile the contract (stack too deep) until _virtualsState's assembly is marked memory-safe; then it fits", async function (t) {
