@@ -72,8 +72,9 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     // A stopped follow whose thin-book choice (and the wallet that accepted it) is still kept.
     await db.query(`INSERT INTO polymarket_copy_follows (id, account_id, leader, order_usd, status, thin_books, thin_books_by) VALUES (gen_random_uuid(), $1, $2, 5, 'stopped', true, $3)`, [acct.id, '0x' + 'cd'.repeat(20), acct.wallet]);
     // An ended Aster grant, with the market risk the user opted into.
-    await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, opt_ins, status, ended_at)
-      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now(), 50, 200, 3, '{thin}', 'revoked', now())`, [acct.id, acct.wallet]);
+    await db.query(`WITH k AS (INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, 'aster-agent-' || md5(random()::text), 'granted') RETURNING id)
+      INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, opt_ins, status, ended_at, agent_key_id, terms, terms_chain_id, terms_signature)
+      SELECT gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now(), 50, 200, 3, '{thin}', 'revoked', now(), k.id, '{}', 56, '0x' FROM k`, [acct.id, acct.wallet]);
     const r = await call('GET', '/v1/me/export');
     assert.equal(r.status, 200);
     assert.deepEqual(r.body.aster_auto_grants[0].opt_ins, ['thin']);
@@ -96,8 +97,9 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
     assert.match(refused.body.message, /Stop automatic trading first/);
     await db.query(`UPDATE trade_permissions SET status = 'revoked' WHERE account_id = $1`, [acct.id]);
     // Nor while an Aster grant is on (or a Hyperliquid grant, or a Polymarket Session Key).
-    const { rows: [ag] } = await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
-      VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '1 day', 50, 200, 3) RETURNING id`, [acct.id, acct.wallet]);
+    const { rows: [ag] } = await db.query(`WITH k AS (INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, 'aster-agent-' || md5(random()::text), 'granted') RETURNING id)
+      INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id, terms, terms_chain_id, terms_signature)
+      SELECT gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '1 day', 50, 200, 3, k.id, '{}', 56, '0x' FROM k RETURNING id`, [acct.id, acct.wallet]);
     const onAster = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
     assert.equal(onAster.status, 409); assert.match(onAster.body.message, /Stop automatic trading on Aster/);
     await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE id = $1`, [ag.id]);
@@ -130,8 +132,9 @@ test('privacy: the page, download, delete, retention, hashed IPs, minimal pre-si
       } finally { other.release(); }
     };
     // An Aster grant saved once Aster accepted the approval, as the deletion starts.
-    await during(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
-      VALUES (gen_random_uuid(), $1, $2, '0xagent2', '1.2.3.4', now() + interval '1 day', 50, 200, 3)`, [acct.id, acct.wallet], /Stop automatic trading on Aster/);
+    await during(`WITH k AS (INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, 'aster-agent-' || md5(random()::text), 'granted') RETURNING id)
+      INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id, terms, terms_chain_id, terms_signature)
+      SELECT gen_random_uuid(), $1, $2, '0xagent2', '1.2.3.4', now() + interval '1 day', 50, 200, 3, k.id, '{}', 56, '0x' FROM k`, [acct.id, acct.wallet], /Stop automatic trading on Aster/);
     await db.query(`UPDATE aster_auto_grants SET status = 'revoked', ended_at = now() WHERE account_id = $1`, [acct.id]);
     // A Solana order the user's wallet just sent, going from prepared to open as the deletion starts: not deleted while open.
     const { rows: [o] } = await db.query(`INSERT INTO solana_orders (account_id, owner, order_address, program, nonce, kind, token, token_program, decimals, source, amount_in, min_out, ref_out, executor, valid_until)

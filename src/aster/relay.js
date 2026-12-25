@@ -20,9 +20,10 @@
  * trade service itself checks its orders ({ auto: true }), never from the page. A fee approval may be for RektBull's
  * own rate, or for the highest of these (so automatic closes at a profit can carry theirs).
  *
- * RektBull's own automatic key (ASTER_AGENT_ADDRESS, "rektbull-auto"; the owner's exception, CLAUDE.md) may be
- * approved only through the automatic-trading grant ({ autoGrant: true }): perps only, never withdrawals, locked to the
- * trade service's own IP addresses (ASTER_AGENT_IP_WHITELIST), for an hour to 30 days.
+ * An account's own RektBull key ("rektbull-auto", aster/agentKeys.js; the owner's exception, CLAUDE.md) may be approved
+ * only through the automatic-trading grant ({ autoGrant: true, agent }): perps only, never withdrawals, locked to
+ * RektBull's own outbound address (ASTER_AGENT_IP_WHITELIST), for an hour to 30 days. An approval of any RektBull key
+ * outside it ({ ourKey: true }) is refused.
  *
  * Region blocks and the service switch stop what opens or adds risk (opening orders, leverage and margin changes,
  * approving a trading key), never closing, cancelling, revoking or reading.
@@ -128,7 +129,8 @@ function checkOrder(p, markets, auto = false) {
 
 /**
  * Checks one signed request for the signed-in wallet. Returns { action, method, path, kind, opens } for send().
- * ctx: { wallet, markets: Set of symbols }.
+ * ctx: { wallet, markets: Set of symbols, autoGrant and agent (the grant's own key), ourKey (the approval names one of
+ * RektBull's Aster keys: refused unless autoGrant) }.
  */
 function check(action, signed, ctx) {
   const a = ACTIONS[action];
@@ -150,11 +152,13 @@ function check(action, signed, ctx) {
       if (!/^[A-Za-z0-9-]{1,32}$/.test(p.agentName)) bad('agentName is up to 32 letters, numbers and dashes');
       if (!ADDR.test(p.agentAddress)) bad('agentAddress is an address');
       const exp = Number(p.expired);
-      if (env.asterAgentAddress && p.agentAddress === env.asterAgentAddress) {
-        // RektBull's own key: only through the automatic-trading grant, locked to the trade service's addresses, 30 days at most.
-        if (!ctx.autoGrant) throw new RelayRefused('RektBull\'s automatic-trading key is approved from the Automatic trading section, with your limits.', 422, 'use_auto_grant');
+      if (ctx.autoGrant || ctx.ourKey) {
+        // One of RektBull's own keys (aster/agentKeys.js): only through the automatic-trading grant, for the account's own
+        // key, locked to RektBull's outbound address, 30 days at most.
+        if (!ctx.autoGrant) throw new RelayRefused('RektBull\'s automatic-trading keys are approved from the Automatic trading section, with your terms.', 422, 'use_auto_grant');
+        if (!ctx.agent || p.agentAddress !== ctx.agent) throw new RelayRefused('This approval names a key that isn\'t this account\'s open RektBull key.', 422, 'wrong_agent');
         if (p.agentName !== A.AUTO_AGENT_NAME) bad(`RektBull's key is approved under the name ${A.AUTO_AGENT_NAME}`);
-        if (!env.asterAgentIpWhitelist || p.ipWhitelist !== env.asterAgentIpWhitelist) throw new RelayRefused('RektBull\'s key is approved only locked to its trade service\'s own addresses.', 422, 'ip_lock_required');
+        if (!env.asterAgentIpWhitelist || p.ipWhitelist !== env.asterAgentIpWhitelist) throw new RelayRefused('RektBull\'s key is approved only locked to RektBull\'s own outbound address.', 422, 'ip_lock_required');
         if (!(exp >= Date.now() + HOUR && exp <= Date.now() + A.MAX_AUTO_DAYS * DAY + 10 * 60000)) throw new RelayRefused(`RektBull's key is approved for an hour to ${A.MAX_AUTO_DAYS} days.`, 422, 'agent_too_long');
       } else {
         if (p.agentName === A.AUTO_AGENT_NAME) bad(`${A.AUTO_AGENT_NAME} is the name of RektBull's own key`);
