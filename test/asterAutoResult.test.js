@@ -139,7 +139,7 @@ test('Aster: what filled counts against the day, and every filled open gets its 
   await auto.tick();
   const { rows: [r] } = await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [i.id]);
   assert.equal(r.status, 'done'); assert.ok(Number(r.filled_usd) > 100, `counted what filled: ${r.filled_usd}`);
-  assert.ok(s.sent.some(x => x.method === 'GET' && x.path === '/fapi/v3/order' && x.p.origClientOrderId === i.id), 'read back by its client id');
+  assert.ok(s.sent.some(x => x.method === 'GET' && x.path === '/fapi/v3/order' && x.p.origClientOrderId === require('../src/signer/aster').wireId(s.wallet, i.id)), 'read back by its client id');
   assert.ok(stops(s).some(x => x.p.symbol === 'BTCUSDT'), 'its stop-loss placed');
 });
 
@@ -286,7 +286,8 @@ test('Aster: a copy\'s stop-loss whose answer was lost is still found and cancel
   assert.equal(stop.status, 'NEW', 'Aster took the stop-loss');
   const { rows: [open] } = await s.db.query(`SELECT result FROM aster_auto_intents WHERE side <> 'close' ORDER BY created_at DESC LIMIT 1`);
   const rec = open.result.find(x => x.exit === 'STOP_MARKET');
-  assert.equal(rec.clientOrderId, stop.clientOrderId, 'its client order id recorded before it was sent');
+  const W = id => require('../src/signer/aster').wireId(s.wallet, id);
+  assert.equal(W(rec.clientOrderId), stop.clientOrderId, 'its client order id recorded before it was sent (Aster holds the signing service\'s id for it)');
   assert.ok(rec.error && !rec.orderId, 'with no answer from Aster');
   // The trader closes: the copy closes, and its stop-loss, known only by its client order id, is cancelled by it.
   s.held[s.leader] = [];
@@ -422,8 +423,9 @@ test('Aster: a copy whose answer was lost is closed only by what Aster says it f
   const { rows: [open] } = await s.db.query(`SELECT * FROM aster_auto_intents WHERE side = 'long' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(open.status, 'unknown');
   // It filled only 0.005 ETH; the user holds 2 ETH of their own as well.
-  Object.assign(s.orders[open.id], { status: 'PARTIALLY_FILLED', executedQty: '0.005', avgPrice: '3000' });
-  s.orders[open.id].status = 'EXPIRED';
+  const atAster = s.orders[require('../src/signer/aster').wireId(s.wallet, open.id)]; // held under the signing service's id
+  Object.assign(atAster, { status: 'PARTIALLY_FILLED', executedQty: '0.005', avgPrice: '3000' });
+  atAster.status = 'EXPIRED';
   s.positions.ETHUSDT = { symbol: 'ETHUSDT', positionAmt: '2.005', marginType: 'isolated', leverage: '3', unRealizedProfit: '1', entryPrice: '3000' };
   s.held[s.leader] = [];
   const n = s.sent.length;

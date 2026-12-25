@@ -133,12 +133,14 @@ orders for them, within the terms their wallet signed. The key is free.
   id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
   take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
   order names its client order id, used once per market, and the signing service records it (`signer.aster_orders`,
-  with what it signed) before signing; the record is removed if the order isn't signed or sent, or Aster refuses it
-  (Aster refuses a client id one of the user's own open orders holds, so that id never becomes RektBull's to cancel).
-  A cancel goes by Aster's own id for the order, so Aster acts on that order alone; for an order whose answer was lost
-  (no id recorded), the signing service first reads it from Aster by its client id and cancels it only if it's the one
-  it signed: the same market, side, type, size and prices, made no earlier than it was recorded (less 5 seconds for
-  the clocks). A cancel naming both ids needs both to be that same order's, and a read-back settles an open only from
+  with what it signed) before signing; the record is removed if the order isn't signed or sent, or Aster refuses it.
+  **Aster never sees the trade service's client id**: the signing service sends each order, and each read or cancel
+  by client id, under an id of its own made from it (`rb` and 32 hex digits of a SHA-256 of the account and that id,
+  `wireId`), and gives the trade service's id back in Aster's answer. So no caller can name a client id one of the
+  user's own orders holds (that would take finding a SHA-256 preimage), and every order Aster holds under such an id is
+  one this service signed. A cancel goes by Aster's own id for the order, so Aster acts on that order alone; for an
+  order whose answer was lost (no id recorded), the signing service first reads it from Aster by its own id and
+  cancels it only if it's the one it signed: the same market, side, type, size and prices. A cancel naming both ids needs both to be that same order's, and a read-back settles an open only from
   Aster's answer for that very order. Each request carries the time the trade service waits for it (`send_by`, 15
   seconds); the signing service checks it last, after every read it makes, and sends nothing after it (at most 15
   seconds after it got the request, whatever it was told), so it never sends what the trade service has already given

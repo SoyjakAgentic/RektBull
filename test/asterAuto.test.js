@@ -202,8 +202,9 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   // Every order names its own client order id; an exit's is recorded before it's sent, so it can be found and cancelled.
   assert.match(entry.newClientOrderId, /^[A-Za-z0-9._-]{1,36}$/);
   const [intent0] = await intents();
-  assert.equal(stop.newClientOrderId, `sl${intent0.id.replace(/-/g, '')}`);
-  assert.equal(intent0.result.find(x => x.exit === 'STOP_MARKET').clientOrderId, stop.newClientOrderId, 'recorded with the open');
+  // Aster sees the signing service's id for it (#247 review); the trade service records and uses its own.
+  assert.equal(stop.newClientOrderId, require('../src/signer/aster').wireId(wallet, `sl${intent0.id.replace(/-/g, '')}`));
+  assert.equal(intent0.result.find(x => x.exit === 'STOP_MARKET').clientOrderId, `sl${intent0.id.replace(/-/g, '')}`, 'recorded with the open');
   assert.equal(entry.user, wallet); assert.equal(entry.signer, agent);
   const s = sent.find(x => x.p === entry).signed;
   const [msg, sig] = s.split('&signature=');

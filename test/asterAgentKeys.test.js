@@ -205,6 +205,8 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   const keystore = require('../src/signer/keystore');
   const a = await account(s.db);
   const wallet = a.wallet;
+  // The client order id Aster sees for one the trade service named: the signing service's own (#247 review).
+  const W = id => signer.wireId(wallet, id);
   const made = await keystore.make({ key_id: `aster-agent-${'cd'.repeat(16)}`, account_id: String(a.id), venue: 'aster' });
   const agent = made.address.toLowerCase();
   const LIMITS = { max_trade_usd: 200, max_day_usd: 300, max_leverage: 5, markets: null };
@@ -287,26 +289,27 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   s.ledger.query = function (sql, ...rest) { if (/UPDATE signer\.aster_orders SET order_id/.test(sql)) throw new Error('the ledger went away'); return recordAfter.call(this, sql, ...rest); };
   await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit1' }), /the ledger went away/);
   s.ledger.query = recordAfter;
-  assert.equal(s.sent.filter(x => x.p.newClientOrderId === 'slexit1').length, 1, 'Aster took it');
+  assert.equal(s.sent.filter(x => x.p.newClientOrderId === W('slexit1')).length, 1, 'Aster took it');
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit1' });
   await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' });
-  // The user's own stop holds a client id: an automatic order naming it is refused by Aster, and leaves this service
-  // nothing to cancel by it (#247 review).
-  s.orders['users-stop'] = { orderId: 777, clientOrderId: 'users-stop', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', origType: 'STOP_MARKET', origQty: '0.002', price: '0', stopPrice: '61750', time: Date.now() - 60000, status: 'NEW' };
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'users-stop' }), refused('aster_refused'));
-  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' }), refused('no_order'));
-  // Even if that refusal's answer is lost (the record stays), Aster's order under that id isn't the one signed here:
-  // made before it, so it isn't cancelled.
-  s.loseNext = true;
+  // The user's own stop holds a client id, made a moment ago with the very size and price an automatic exit would use.
+  // An order the trade service names after it goes to Aster under the signing service's own id, so it never meets the
+  // user's: Aster takes it as a separate order, and a cancel by that name cancels only it (#247 review).
+  s.orders['users-stop'] = { orderId: 777, clientOrderId: 'users-stop', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', origType: 'STOP_MARKET', origQty: '0.002', price: '0', stopPrice: '61750', time: Date.now(), status: 'NEW' };
+  s.loseNext = true; // and its answer is lost: the cancel finds the order by the signing service's own id
   await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'users-stop' }), /gateway timeout/);
-  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' }), refused('not_ours'));
+  assert.ok(s.orders[W('users-stop')], 'Aster holds ours apart from the user\'s');
+  await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' });
+  assert.equal(s.orders['users-stop'].status, 'NEW', 'the user\'s stop stays');
   assert.equal(s.sent.filter(x => x.method === 'DELETE' && (x.p.origClientOrderId === 'users-stop' || x.p.orderId === '777')).length, 0, 'the user\'s stop is never cancelled');
+  // No request names a client id the trade service chose.
+  assert.ok(s.sent.filter(x => x.p.newClientOrderId || x.p.origClientOrderId).every(x => /^rb[0-9a-f]{32}$/.test(x.p.newClientOrderId || x.p.origClientOrderId)), 'Aster sees only the signing service\'s ids');
   // A client id is used once per market.
   await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' }), refused('already_signed'));
   // Cancels go by Aster's own id for the order, so Aster acts on that one alone.
-  const cancelled = s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === 'slexit1');
+  const cancelled = s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === W('slexit1'));
   assert.equal(cancelled.length, 1);
-  assert.equal(cancelled[0].p.orderId, String(s.orders.slexit1.orderId));
+  assert.equal(cancelled[0].p.orderId, String(s.orders[W('slexit1')].orderId));
 
   // A read-back settles an open only from Aster's answer for that very order.
   await s.ledger.query(`INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ('unread1', $1, $2, 'BTCUSDT', 1)`, [wallet, agent]);

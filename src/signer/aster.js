@@ -23,6 +23,7 @@
  * Each passes the relay's rules too (aster/relay.js, { auto: true }): no transfer or withdrawal is ever signed, and the
  * builder fee is RektBull's at its own rates only.
  */
+const crypto = require('node:crypto');
 const { ethers } = require('ethers');
 const env = require('../config/env');
 const logger = require('../config/logger');
@@ -43,8 +44,14 @@ const FLOAT_EDGE = 1 + 1e-9;
 // gave (send_by): after that the trade service may have stopped waiting and let go of the grant and follow it held,
 // so a revoke or a stop may have gone through (signer/client.js waits 30 seconds; Aster's own answer, at most 10).
 const SEND_WITHIN_MS = 15000;
-// How far Aster's clock may be behind this service's, when an order whose answer was lost is matched to its record.
-const CLOCK_SKEW_MS = 5000;
+/**
+ * The client order id Aster sees for the trade service's id: derived here (#247 review), so no caller can name a client
+ * id the user's own order holds (that takes a preimage of the hash), and the record of an order is this service's by
+ * construction. Answers carry the trade service's id again (asTold), so it reads and cancels by its own id as before.
+ */
+const wireId = (account, id) => `rb${crypto.createHash('sha256').update(`rektbull-aster-order:${account}:${id}`).digest('hex').slice(0, 32)}`;
+/** Aster's answer with the caller's client id back in place of the wire id it was sent with. */
+const asTold = (answer, wire, id) => (answer && typeof answer === 'object' && !Array.isArray(answer) && answer.clientOrderId === wire ? { ...answer, clientOrderId: id } : answer);
 const SETTINGS_MS = 10 * 60 * 1000; // margin settings this service set count this long for a market the account holds nothing in
 const READS = new Set(['queryOrder', 'positions', 'openOrders', 'userTrades', 'balance', 'builders', 'agents']);
 const WRITES = new Set(['order', 'cancel', 'leverage', 'marginType']);
@@ -191,6 +198,9 @@ async function send(req, { now = Date.now() } = {}) {
   for (const k of ['user', 'signer', 'nonce', 'asterChain', 'signature']) if (k in params) no(`params can't carry ${k}: this service sets it.`, 'bad_request', 400);
   for (const k of Object.keys(params)) if (!relay.ACTIONS[action].keys.includes(k)) no(`${action} can't carry ${k}.`, 'bad_request', 400);
   for (const [k, val] of Object.entries(params)) params[k] = String(val);
+  // The trade service's client id, kept for this service's records and its answer; Aster is sent the wire id.
+  const told = action === 'order' ? params.newClientOrderId : params.origClientOrderId;
+  const wire = told ? wireId(account, told) : null;
   const purpose = String(req.purpose || action).slice(0, 80);
 
   // The key: one this service made for Aster, still held, with terms signed by the account's own wallet naming it.
@@ -200,12 +210,13 @@ async function send(req, { now = Date.now() } = {}) {
   const checks = [];
 
   if (READS.has(action)) {
-    const request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
+    const sent = wire ? { ...params, origClientOrderId: wire } : params;
+    const request = await ledger.tx(c => signed(c, { row, account, agent, action, params: sent, purpose, checks }));
     relay.check(action, request, { wallet: account, markets: new Set(), auto: true });
     const answer = await sendOn(row, { action, signed: request, sendBy });
     // Only Aster's answer for that very order settles it (a query naming two ids may be answered for the other one).
-    if (action === 'queryOrder' && params.origClientOrderId && answer?.clientOrderId === params.origClientOrderId) await settle(account, params.origClientOrderId, answer);
-    return { answer, checks };
+    if (action === 'queryOrder' && wire && answer?.clientOrderId === wire) await settle(account, told, answer);
+    return { answer: asTold(answer, wire, told), checks };
   }
 
   const symbol = String(params.symbol || '');
@@ -287,6 +298,8 @@ async function send(req, { now = Date.now() } = {}) {
 
   // The relay's rules on the request as it will be signed (a stand-in signature): nothing that moves money, RektBull's
   // fees only. Refused here, nothing is logged or signed.
+  // From here on, what's signed and sent names the wire id; this service's records keep the trade service's (told).
+  if (wire) params[action === 'order' ? 'newClientOrderId' : 'origClientOrderId'] = wire;
   const { msg: preview } = A.agentRequest(params, { user: account, signer: agent, network: aster.network() });
   try {
     relay.check(action, `${preview}&signature=${STAND_IN_SIG}`, { wallet: account, markets: listed, auto: true });
@@ -297,11 +310,11 @@ async function send(req, { now = Date.now() } = {}) {
 
   // An order's record, before it's signed: each client id once per market, so the record is this order's alone. One
   // that isn't signed, isn't sent or Aster refuses is removed (below): only an order Aster may hold is cancelled by it.
-  const forget = () => ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [account, symbol, params.newClientOrderId]);
+  const forget = () => ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [account, symbol, told]);
   if (action === 'order') {
     const placed = { side: params.side, type: params.type, quantity: params.quantity, price: params.price, stopPrice: params.stopPrice };
     await ledger.query('INSERT INTO signer.aster_orders (account, symbol, client_id, agent, request) VALUES ($1, $2, $3, $4, $5)',
-      [account, symbol, params.newClientOrderId, agent, JSON.stringify(placed)]).catch(err => {
+      [account, symbol, told, agent, JSON.stringify(placed)]).catch(err => {
       if (err.code === '23505') no('An order with that client order id was signed already for this market: each is used once.', 'already_signed', 409, checks);
       throw err;
     });
@@ -348,32 +361,31 @@ async function send(req, { now = Date.now() } = {}) {
   });
   if (action === 'order' && answer && answer.orderId !== undefined) {
     await ledger.query('UPDATE signer.aster_orders SET order_id = $4 WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL',
-      [account, symbol, params.newClientOrderId, String(answer.orderId)]);
+      [account, symbol, told, String(answer.orderId)]);
   }
   if (open) await settle(account, open.clientId, answer);
   if (action === 'marginType') await settingsSet(account, symbol, { isolated: true });
   if (action === 'leverage') await settingsSet(account, symbol, { leverage: Number(params.leverage) });
-  return { answer, checks };
+  return { answer: asTold(answer, wire, told), checks };
 }
 
 /**
- * Aster's id for an automatic order whose answer was lost (none recorded), once Aster shows that client id on an order
- * that is the one signed here: same market, side, type, size and prices, made no earlier than this service recorded it
- * (less CLOCK_SKEW_MS). The user's own order holding that id was made before, so Aster refused ours.
+ * Aster's id for an automatic order whose answer was lost (none recorded), once Aster shows the wire id this service
+ * sent it under (wireId: no other order holds one) on an order that is the one signed here: the same market, side, type,
+ * size and prices.
  */
 async function placedHere(row, account, agent, o, checks) {
   let a;
   try {
-    a = await read(row, account, agent, 'queryOrder', { symbol: o.symbol, origClientOrderId: o.client_id }, 'cancel-check');
+    a = await read(row, account, agent, 'queryOrder', { symbol: o.symbol, origClientOrderId: wireId(account, o.client_id) }, 'cancel-check');
   } catch (err) {
     if (err instanceof SignRefused && err.code === 'aster_refused') no(`Aster shows no order by that client id: nothing to cancel (${err.message}).`, 'no_order', 409, checks);
     throw err;
   }
   const r = o.request || {};
   const num = (x, y) => (y === undefined || y === null || y === '' ? true : Number(x) === Number(y));
-  const same = Boolean(a) && a.clientOrderId === o.client_id && a.symbol === o.symbol && a.side === r.side && (a.origType || a.type) === r.type
-    && num(a.origQty, r.quantity) && num(a.price, r.price) && num(a.stopPrice, r.stopPrice)
-    && Number(a.time) >= new Date(o.placed_at).getTime() - CLOCK_SKEW_MS && a.orderId !== undefined && a.orderId !== null;
+  const same = Boolean(a) && a.clientOrderId === wireId(account, o.client_id) && a.symbol === o.symbol && a.side === r.side && (a.origType || a.type) === r.type
+    && num(a.origQty, r.quantity) && num(a.price, r.price) && num(a.stopPrice, r.stopPrice) && a.orderId !== undefined && a.orderId !== null;
   checks.push({ check: 'own_order', ok: same, source: 'Aster (queryOrder), against what this service signed' });
   if (!same) no('Aster\'s order by that client id isn\'t the one this service signed, so it isn\'t cancelled: it may be the user\'s own.', 'not_ours', 409, checks);
   await ledger.query('UPDATE signer.aster_orders SET order_id = $4 WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL',
@@ -420,4 +432,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: asterTerms.present(v.terms) };
 }
 
-module.exports = { send, receiveTerms, SignRefused };
+module.exports = { send, receiveTerms, SignRefused, wireId };
