@@ -129,6 +129,13 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   assert.match(prep.disclosure.worst_case, /0\.25 WBNB \(about \$150\) in all.* a buy\. Trading is risky: only use money you can afford to lose\.$/);
   assert.match(prep.disclosure.launchpads, /four\.meme controls how it can be transferred/);
   assert.match(prep.disclosure.checks_rule, /RektBull's service, not the contract/);
+  assert.match(prep.disclosure.exits, /nothing RektBull does can stop either \(only a coin's own code can stop its transfers/);
+  // Base: Virtuals' token code keeps its controls after graduation, and a hold is more exposed than a wallet (MB2-1).
+  const base = budgets.disclosure({ chain: 'base', kind: 'snipe', symbol: 'VIRTUAL', total: 100, day: 50, buy: 10, maxLossPct: 50 });
+  assert.match(base.launchpads, /at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate/);
+  assert.match(base.launchpads, /could be frozen there or taken by that tax: a coin in your own wallet is less exposed/);
+  assert.match(base.launchpads, /not a claim that Virtuals has done it or would/);
+  assert.doesNotMatch(base.launchpads, /Before a coin graduates/);
 
   // Opened onchain: the receipt's BudgetOpened, checked against what was prepared.
   const bid = prep.budget.id;

@@ -48,7 +48,7 @@ launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], sou
     await page.selectOption('#eb-chain', 'base');
     await page.waitForFunction(() => /VIRTUAL/.test(document.getElementById('eb-worst').textContent));
     assert.deepEqual(await page.$$eval('#eb-quote option', o => o.map(x => x.value)), ['VIRTUAL']);
-    assert.match(await page.textContent('#eb-pads'), /Virtuals can block addresses/);
+    assert.match(await page.textContent('#eb-pads'), /before and after graduation, block an address from receiving the coin.*could be frozen there or taken by that tax/);
     await page.selectOption('#eb-kind', 'copy');
     await page.waitForFunction(() => document.querySelectorAll('#eb-quote option').length === 2);
     await page.selectOption('#eb-quote', 'WETH');

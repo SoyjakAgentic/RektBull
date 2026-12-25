@@ -68,7 +68,7 @@ signature), and an invariant failed each time. The one check left untested is th
 use, which a v2 pool never leaves. Medusa found the missing sale window too.
 
 Both build with Foundry (`contracts/fuzz/foundry.toml`: the compilers and settings of `hardhat.config.js`, solc 0.8.24
-and 0.8.39 for DEX Budgets, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
+and 0.8.39 for the budgets contracts, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
 apply the contract size limit), and only for these. Its root is `contracts/fuzz/`, so that Slither, which looks for a
 framework's config from `contracts/` upwards, doesn't build with it. `fuzz/contracts` and `fuzz/node_modules` are links
 to `contracts/`'s, and `fuzz/test/` links each invariant suite (`scripts/medusa.mjs write` makes those links). The

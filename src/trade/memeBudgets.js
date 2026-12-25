@@ -1057,8 +1057,8 @@ function disclosure({ chain, kind, symbol, total, day, buy, maxLossPct, usd }) {
     contract: `The contract (RektBull's Meme Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only the launchpads' own coins on ${pads}, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
     launchpads: chain === 'bsc'
       ? 'Before a coin graduates, four.meme controls how it can be transferred (its transfer mode), for every holder, yours included. Your coins on its curve can move only as four.meme allows.'
-      : 'Before a coin graduates, Virtuals can block addresses from moving it, for every holder, yours included. Clanker coins have no such control.',
-    exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing can stop either.',
+      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. Clanker coins have no such control.",
+    exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing RektBull does can stop either (only a coin\'s own code can stop its transfers: see above).',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };
 }

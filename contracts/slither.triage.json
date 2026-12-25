@@ -119,10 +119,6 @@
       "reason": "settle() returns what was paid; the debt is the swap's own delta, paid in full by the transfer just before it, and the PoolManager itself refuses to end the unlock with a debt left."
     },
     {
-      "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._clankerHook",
-      "reason": "deploymentInfoForToken's third value is Clanker's LP locker, not needed: the token and its hook are what's checked."
-    },
-    {
       "check": "unused-return", "file": "contracts/RektBullMemeBudgets.sol", "where": "RektBullMemeBudgets._v4Swap",
       "reason": "unlock() returns the callback's return value, which is empty; what the swap delivered is measured by balances afterwards."
     },

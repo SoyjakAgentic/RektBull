@@ -19,9 +19,9 @@ fixed or explicitly accepted.*
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
   freeze when the audit is booked).
-- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. `RektBullDexBudgets.sol`, with
-  the `RektBullMemeHold.sol` it creates: solc 0.8.39, optimizer on (1 run, for size), `viaIR: true`, `cancun` (second
-  Opus audit, DB2-3).
+- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. The budgets contracts, each
+  with the `RektBullMemeHold.sol` it creates: solc 0.8.39, `viaIR: true`, `cancun`; `RektBullDexBudgets.sol` optimized
+  for 1 run (for size), `RektBullMemeBudgets.sol` for 200 (second Opus audits, DB2-3 and MB2-2).
 - **Dependencies:** OpenZeppelin Contracts 5.6.1 (`SafeERC20`, `ReentrancyGuard`,
   `IERC20Metadata`).
 - **Out of scope** (but their integration with ours is in scope):
