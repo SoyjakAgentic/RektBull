@@ -90,6 +90,7 @@ function present(row) {
   };
 }
 
+const { acknowledgedIn } = require('./rules');
 const planView = p => ({ summary: p.summary, checks: p.checks, value_usd: p.valueUsd });
 
 const inputOf = (account, input) => ({
@@ -180,7 +181,7 @@ async function trade(account, input) {
     `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, sell_fraction, plan, calls, status, approved_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'approved', now()) RETURNING *`,
     [crypto.randomUUID(), account.id, p.wallet, p.chain, p.side, p.token, p.base, p.side === 'buy' ? p.valueUsd : null, p.sellFraction || null,
-      json({ ...planView(p), acknowledge_risks: !!input.acknowledge_risks, snipe: !!inputOf(account, input).snipe, sell_amount: p.quote.sellAmount, expected_buy: p.quote.buyAmount, one_click: true, timing, fees }), json(calls)],
+      json({ ...planView(p), acknowledged_risks: acknowledgedIn(p.checks), snipe: !!inputOf(account, input).snipe, sell_amount: p.quote.sellAmount, expected_buy: p.quote.buyAmount, one_click: true, timing, fees }), json(calls)],
   );
   const exitOrders = await recordExits(account, p, rows[0].id);
   return { ...present(rows[0]), fees, ...(exitOrders.length ? { exit_orders: exitOrders } : {}) };
@@ -193,7 +194,8 @@ async function propose(account, input) {
     `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, sell_fraction, plan)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
     [id, account.id, p.wallet, p.chain, p.side, p.token, p.base, p.side === 'buy' ? p.valueUsd : null, p.sellFraction || null,
-      json({ ...planView(p), acknowledge_risks: !!input.acknowledge_risks, snipe: !!inputOf(account, input).snipe, ...(inputOf(account, input).exits ? { exits_asked: inputOf(account, input).exits } : {}) })],
+      // The risks the user confirmed, by id: approving takes only these as confirmed, so a new one is asked again (TD-5).
+      json({ ...planView(p), acknowledged_risks: acknowledgedIn(p.checks), snipe: !!inputOf(account, input).snipe, ...(inputOf(account, input).exits ? { exits_asked: inputOf(account, input).exits } : {}) })],
   );
   return present(rows[0]);
 }
@@ -221,17 +223,19 @@ async function approve(account, id, input = {}) {
   try {
     p = await prepare({
       accountId: account.id, wallet: row.wallet, chain: row.chain, side: row.side, token: row.token, base: row.base,
-      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: !!row.plan?.acknowledge_risks, exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
+      // Only the risks confirmed when it was proposed, unless the user confirms again now (the risks a refusal showed).
+      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: input?.acknowledge_risks === true ? true : (row.plan?.acknowledged_risks || []), exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
       signOnly: isSolana(row.chain) && !!input?.sign_only,
     });
   } catch (err) {
-    if (err.isTradeBlocked) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
+    // A risk to confirm leaves it proposed: the user reads it and approves again, confirming it.
+    if (err.isTradeBlocked && !err.needsAcknowledgement) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
     throw err;
   }
   const calls = walletCalls(p);
   const { rows } = await db.query(
     `UPDATE trade_proposals SET status = 'approved', approved_at = now(), plan = $2, calls = $3 WHERE id = $1 AND status = 'proposed' RETURNING *`,
-    [id, json({ ...planView(p), acknowledge_risks: !!row.plan?.acknowledge_risks, sell_amount: p.quote.sellAmount, expected_buy: p.quote.buyAmount }), json(calls)],
+    [id, json({ ...planView(p), acknowledged_risks: acknowledgedIn(p.checks), sell_amount: p.quote.sellAmount, expected_buy: p.quote.buyAmount }), json(calls)],
   );
   if (!rows.length) throw Object.assign(new Error('this proposal changed while it was being approved'), { status: 409 });
   const exitOrders = await recordExits(account, p, rows[0].id);

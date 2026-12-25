@@ -392,17 +392,12 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
     if (snipe) {
       // Snipe now: no waiting for the risk checks, once the user has read what that means.
-      if (!acknowledgeRisks) {
-        const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
-        err.needsAcknowledgement = true;
-        err.risks = [{
-          id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
-          evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
-          source: 'RektBull',
-        }];
-        throw err;
-      }
-      checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull' });
+      const acked = rules.acknowledge(acknowledgeRisks, [{
+        id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
+        evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
+        source: 'RektBull',
+      }], () => 'Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
+      checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull', acknowledged: acked });
       module.exports.checkAfterSnipe({ accountId, wallet, token }); // not awaited: the buy doesn't wait for it
     }
     const [riskR, launchR, buildR] = await Promise.allSettled([
@@ -421,13 +416,8 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
     ];
-    if (high.length && !acknowledgeRisks) {
-      const err = new TradeBlocked(`RektBull's checks found ${high.length} high risk${high.length > 1 ? 's' : ''}: ${high.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
-      err.needsAcknowledgement = true;
-      err.risks = high;
-      throw err;
-    }
-    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: high.length ? high.map(f => f.id) : [] });
+    const acked = rules.acknowledge(acknowledgeRisks, high);
+    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });
     if (launch.young) {
       checks.push(launch.risk === 'unknown'
         ? { check: 'bundle', ok: false, detail: `the bundle check couldn't run (${launch.detail}); you confirmed going ahead without it`, flags: [] }
