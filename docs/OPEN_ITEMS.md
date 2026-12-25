@@ -484,7 +484,8 @@ each phase behind a gate:
 H-1 fix, the Safe Module (never audited), the Yield Router's fixes, the Meme Router, the Meme and DEX budgets with the 0x
 route, and the Solana order program (perhaps a separate Solana firm). Owner: book it; code: freeze the commit.
 
-**Owner's decisions:** the launch date and audit firm(s); Phase 1's per-trade and 24-hour limits and the beta's size;
+**Owner's decisions:** the region everything runs in, before the first deploy (docs/DEPLOY.md, "Choosing the region"; none
+chosen yet), with the lawyer's view on where RektBull is incorporated; the launch date and audit firm(s); Phase 1's per-trade and 24-hour limits and the beta's size;
 the circuit breaker's ceilings and the separate project for the signing service (item 15); whether to fund a
 Hyperliquid node (item 16); whether proportional sizing and the user's own exits on copies come before launch or in
 Phase 2.
@@ -562,7 +563,8 @@ Before launch:
 After launch:
 
 - [ ] Our own non-validating Hyperliquid node, streaming every fill, for copies within about a second (owner funds it).
-- [ ] The trade and signing services' region chosen by measurement (they run in us-central1 today).
+- [ ] Where the trade and signing services run, refined by measured delay within the regions the venues allow (no
+      region is chosen yet; it's chosen before the first deploy: docs/DEPLOY.md, "Choosing the region").
 - [ ] Cloud CDN on the site's bucket.
 - [ ] A Geyser or gRPC Solana feed, if the measured delay shows the WebSocket is the bottleneck.
 

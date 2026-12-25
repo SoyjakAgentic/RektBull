@@ -2,7 +2,7 @@
 # See docs/DEPLOY.md, "The contract analyzer".
 #
 #   gcloud builds submit analyzer --config analyzer/cloudbuild.yaml \
-#     --substitutions=_REGION=us-central1
+#     --substitutions=_REGION=$REGION   # the one region (docs/DEPLOY.md, "Choosing the region")
 #
 # Separate from backend/cloudbuild.yaml: it changes only when Slither is
 # upgraded, and ANALYZER_URL is set on the worker, which runs the audits.
@@ -15,7 +15,7 @@
 # quiet spell waits for a cold start (a few seconds) and a solc download.
 
 substitutions:
-  _REGION: us-central1
+  _REGION: ''   # no default: the same region as everything else, given on the command line
   _REPO: rektbull
   _IMAGE: rektbull-analyzer
   _SERVICE: rektbull-analyzer
@@ -29,6 +29,10 @@ images:
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE}:latest
 
 steps:
+  - id: region
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args: ['-c', 'if [ -z "${_REGION}" ]; then echo "_REGION is not set (docs/DEPLOY.md, Choosing the region)"; exit 1; fi']
   - id: build
     name: gcr.io/cloud-builders/docker
     entrypoint: bash

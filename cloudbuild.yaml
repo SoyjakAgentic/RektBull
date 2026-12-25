@@ -27,7 +27,10 @@
 # SERVICE_ROLE and BUILD_ID, where --set-env-vars would wipe them on every deploy. The public ones
 # (deploy/public-settings.json) aren't set on the services at all: each new image carries them.
 substitutions:
-  _REGION: us-central1
+  # Where every service, the image and (outside this file) the KMS key rings, bucket and outbound address live: one
+  # setting, chosen once by the owner (docs/DEPLOY.md, "Choosing the region"), set on the build trigger. None yet: the
+  # build stops at its first step until it's given.
+  _REGION: ''
   _REPO: rektbull
   _DEPLOY_TRADE: 'false'
   # The trade service's fixed outbound address (docs/DEPLOY.md): its VPC and subnet, routed through Cloud NAT. Empty: none.
@@ -36,6 +39,9 @@ substitutions:
   # The site's bucket (docs/DEPLOY.md, "Hosting").
   _SITE_BUCKET: rektbull-site
 steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args: ['-c', 'if [ -z "${_REGION}" ]; then echo "_REGION is not set: choose the region first (docs/DEPLOY.md, Choosing the region)"; exit 1; fi']
   # The site: built from the repository and the committed public settings, never from a running service.
   - name: node:22
     entrypoint: bash
