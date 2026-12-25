@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Built with each budgets contract that creates holds: RektBullMemeBudgets (0.8.24) and RektBullDexBudgets (0.8.39).
+// Built with each budgets contract that creates holds: RektBullMemeBudgets and RektBullDexBudgets (0.8.39 both).
 pragma solidity >=0.8.24 <0.9.0;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -15,11 +15,14 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
  *         BUDGETS), with that address written into the clone's code: nobody can change whose hold it is.
  *
  *         It does one thing, send a token, and only:
- *           - for its owner, to its owner: at any time, whatever its budgets contract says or does, so the owner's
- *             coins can always come out, even if the budget contract stopped working;
+ *           - for its owner, to its owner: at any time, whatever its budgets contract says or does, so a budgets
+ *             contract that stopped working can't keep the owner's coins. Only the coin's own code can: a coin that
+ *             refuses transfers to the owner (a blacklist) can't come out, as this sends only to the owner, and a
+ *             coin that taxes this contract's transfers (Virtuals' can, at any rate) delivers what the tax leaves;
  *           - for its budgets contract, to the owner or to that contract itself, which sells only by the
  *             position's exit rule (never below its floor) and pays the proceeds to the owner in the same call.
- *         It never approves anyone, holds no native coin (it can't receive any), and has no admin.
+ *         It never approves anyone and has no admin. It refuses native coin, and has no way to send any: native
+ *         coin sent to its address before the clone exists (the address is known in advance), or forced in, stays.
  */
 contract RektBullMemeHold {
     using SafeERC20 for IERC20;

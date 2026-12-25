@@ -1,7 +1,7 @@
 # Foundry's build of the contracts, for Medusa and Halmos only (the tests and the deployments use Hardhat:
 # ../hardhat.config.js). Here, not in contracts/, so Slither's crytic-compile (scripts/slither.mjs), which looks for a
 # framework's config from contracts/ upwards, never finds it. The compilers and settings of hardhat.config.js: solc
-# 0.8.24, and 0.8.39 for DEX Budgets (picked by each file's pragma), except that DEX Budgets is optimized for 200 runs,
+# 0.8.24, and 0.8.39 for the budgets contracts (picked by each file's pragma), except that DEX Budgets is optimized for 200 runs,
 # not 1: Medusa's and Halmos's chains don't apply the contract size limit (EIP-170) that hardhat.config.js's 1 run is
 # for.
 [profile.default]
