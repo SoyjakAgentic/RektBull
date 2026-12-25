@@ -179,6 +179,7 @@ test('trading', async t => {
     let launch = { young: false, risk: 'ok', detail: 'its first pool opened 90 days ago (DexScreener)' };
     launches.forTrade = async () => launch;
     const seen = [];
+    require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
     zeroex.setTransport(async (path, params) => {
       seen.push({ path, params });
       const selling = params.sellToken.toLowerCase();

@@ -79,6 +79,7 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   // 0x: a sale of BULL brings `sellRate` wei of ETH per whole coin; a quote's minimum is 3% under it.
   let sellRate = 5n * 10n ** 13n; // 0.00005 ETH a coin: 1,000 coins = 0.05 ETH = $150 at $3,000
   const zx = [];
+  require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
   zeroex.setTransport(async (path, params) => {
     zx.push({ path, params });
     const buyAmount = String(BigInt(params.sellAmount) * sellRate / E18);
@@ -156,7 +157,10 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.equal(fill1.sent.to.toLowerCase(), ROUTER_BASE);
   assert.equal(fill1.o.amountIn, 1000n * E18);
   assert.equal(fill1.f.amountIn, 1000n * E18);
-  assert.deepEqual([fill1.f.venue.toLowerCase(), fill1.f.spender.toLowerCase(), fill1.f.venueCalldata, fill1.f.unwrapIn], [AH, AH, '0xc0ffee', false]);
+  // 0x's own transaction for this sale, exactly as quoted (in 0x's real shape: test/helpers/zeroexQuotes.js).
+  const quoted = zx.find(q => q.path.endsWith('/quote')).params;
+  const zxData = require('./helpers/zeroexCall')({ taker: quoted.recipient || quoted.taker, sellToken: quoted.sellToken, sellAmount: quoted.sellAmount, buyToken: quoted.buyToken, minBuyAmount: String(35n * 10n ** 15n * 97n / 100n) });
+  assert.deepEqual([fill1.f.venue.toLowerCase(), fill1.f.spender.toLowerCase(), fill1.f.venueCalldata, fill1.f.unwrapIn], [AH, AH, zxData, false]);
   assert.equal(fill1.f.minAmountOut, net(35n * 10n ** 15n * 97n / 100n), '0x\'s own minimum, after the fee, on top of the user\'s');
   const quoteCall = zx.find(q => q.path.endsWith('/quote'));
   assert.deepEqual([quoteCall.params.taker, quoteCall.params.sellToken, quoteCall.params.buyToken.toLowerCase()], [ROUTER_BASE, BULL, tx.NATIVE.toLowerCase()]);

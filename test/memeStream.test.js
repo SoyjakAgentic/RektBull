@@ -143,6 +143,7 @@ test('triggers over WebSocket, end to end: armed near the trigger, fired by a po
   });
   // 0x: a sale of BULL brings `sellRate` wei of ETH per whole coin.
   let sellRate = 5n * 10n ** 13n;
+  require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
   zeroex.setTransport(async (path, params) => {
     const buyAmount = String(BigInt(params.sellAmount) * sellRate / 10n ** 18n);
     return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount, minBuyAmount: String(BigInt(buyAmount) * 97n / 100n), ...(path.endsWith('/quote') ? { transaction: { to: AH, data: '0xc0ffee', value: '0' } } : {}) };

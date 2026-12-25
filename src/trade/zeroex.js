@@ -68,7 +68,7 @@ async function withFee(path, params, fee, timeout) {
  * timeoutMs: how long one ask waits (15 seconds by default; the checks service's reference price for a pool trade waits
  * less, so a sale's fallback still fits in the trade service's 30 seconds when 0x hangs, #238 review).
  */
-async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipient, slippageBps, fee, indicative = false, fundedInBatch = false, timeoutMs }) {
+async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipient, slippageBps, fee, indicative = false, fundedInBatch = false, timeoutMs, settlers }) {
   const { data: q, fee: appliedFee } = await withFee(`/swap/allowance-holder/${indicative ? 'price' : 'quote'}`, {
     chainId, sellToken, buyToken, sellAmount: String(sellAmount), slippageBps, ...(taker ? { taker } : {}), ...(recipient ? { recipient } : {}),
   }, fee, timeoutMs);
@@ -77,7 +77,8 @@ async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipien
   if (!indicative && !fundedInBatch && q.issues?.balance) throw new TradeBlocked(`Your wallet holds ${q.issues.balance.actual} of the ${q.issues.balance.expected} (smallest units) this trade needs.`);
   if (!indicative && !fundedInBatch && q.issues?.simulationIncomplete) throw new TradeBlocked('0x could not simulate this trade, so it may fail or the token may not be sellable.');
   // A quote the wallet will sign: its transaction is read back and must be exactly this trade (TD-1).
-  if (!indicative) await checkSwap(q, { chainId, sellToken, buyToken, sellAmount: BigInt(sellAmount), recipient: recipient || taker, slippageBps });
+  // `settlers`: a caller's own read of 0x's registry (the checks service reads it on its chain's provider, testnets too).
+  if (!indicative) await checkSwap(q, { chainId, sellToken, buyToken, sellAmount: BigInt(sellAmount), recipient: recipient || taker, slippageBps, settlers });
   const meta = q.tokenMetadata || {};
   const taxBps = Math.max(
     Number(meta.buyToken?.buyTaxBps || 0), Number(meta.buyToken?.sellTaxBps || 0),
@@ -135,7 +136,7 @@ const setSettlers = fn => { const was = settlersOf; settlersOf = fn; return was;
  * a native sale exec's token and amount aren't read: AllowanceHolder lends no token then, and the value goes only to
  * the confirmed Settler). Anything else is refused: the wallet is never asked to sign 0x's answer unread.
  */
-async function checkSwap(q, { chainId, sellToken, buyToken, sellAmount, recipient, slippageBps }) {
+async function checkSwap(q, { chainId, sellToken, buyToken, sellAmount, recipient, slippageBps, settlers: readSettlers }) {
   const no = why => { throw new TradeBlocked(`0x's quote ${why}: not using it.`); };
   if (q.sellAmount !== undefined && BigInt(q.sellAmount) !== sellAmount) no(`sells ${q.sellAmount}, not the ${sellAmount} asked for`);
   const t = q.transaction;
@@ -148,12 +149,12 @@ async function checkSwap(q, { chainId, sellToken, buyToken, sellAmount, recipien
   const operator = lower(e.operator);
   if (operator !== lower(e.target)) no('lends the tokens to one contract and calls another');
   if (!native && (lower(e.token) !== lower(sellToken) || BigInt(e.amount) !== sellAmount)) no('spends another token or amount than this trade');
-  const settlers = await settlersOf(chainId);
+  const settlers = (await (readSettlers || settlersOf)(chainId)).map(lower);
   if (!settlers.includes(operator)) no(`goes through ${operator}, which 0x's registry doesn't name as its Settler`);
   let d;
   try { d = SETTLER.decodeFunctionData('execute', e.data); } catch { no('isn\'t a swap through 0x\'s Settler'); }
   const [to, bought, minOut] = [lower(d.slippage.recipient), lower(d.slippage.buyToken), BigInt(d.slippage.minAmountOut)];
-  if (to !== lower(recipient)) no(`pays ${to}, not your wallet`);
+  if (to !== lower(recipient)) no(`pays ${to}, not the wallet it's for (${lower(recipient)})`);
   if (bought !== lower(buyToken)) no(`buys ${bought}, not the token asked for`);
   const shown = BigInt(q.minBuyAmount || q.buyAmount);
   const least = BigInt(q.buyAmount) * BigInt(10_000 - Number(slippageBps || 0)) / 10_000n;
