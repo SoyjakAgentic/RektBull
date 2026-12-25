@@ -507,7 +507,9 @@ test('trading', async t => {
     assert.equal(one.plan.one_click, true);
     assert.equal(one.plan.timing.previewed, true);
     assert.ok(one.plan.timing.total_ms >= 0);
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1000000'], ['quote', '100000000']]);
+    // The sale back is priced alongside the quote on 1% under what the preview got (1,000,000), a floor for what this
+    // quote gets (#249 review).
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '990000'], ['quote', '100000000']]);
     // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
     for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
       assert.ok(Number.isInteger(one.plan.timing.steps[step]) && one.plan.timing.steps[step] >= 0, `${step}: ${JSON.stringify(one.plan.timing.steps)}`);

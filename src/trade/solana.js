@@ -451,7 +451,8 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 
     // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included). Skipped by a snipe.
     if (!snipe) {
-      // Priced on the preview's amount when this buy gets about that (rules.earlyBack), else on its own amount.
+      // Priced alongside the quote when it gets at least the preview's amount less 1%, up to 2% more (rules.earlyBack),
+      // else priced again on what this buy gets.
       let back = early === null ? undefined : rules.earlyBack(early, terms.quotedOut, take(backR));
       if (back === undefined) back = await timer.time('sell_back_again', sellBack(terms.quotedOut));
       if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
