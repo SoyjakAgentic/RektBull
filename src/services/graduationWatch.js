@@ -45,7 +45,7 @@ const SWING = 'Prices often swing hard around graduating.';
 const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
 const keyOf = (chain, token) => `${chain}:${chain === 'solana' ? token : token.toLowerCase()}`;
 // Solana coins have no token page yet: the token check is their page, as on the Live card.
-const tokenLink = (chain, token) => (chain === 'solana' ? `/safety?chain=solana&token=${token}#check-card` : `/token?chain=${chain}&token=${token}`);
+const tokenLink = (chain, token) => `/token?chain=${chain}&token=${token}`;
 const sellLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=sell&fraction=100#trade-card`;
 const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy#trade-card`;
 

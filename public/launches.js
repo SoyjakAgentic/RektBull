@@ -12,7 +12,7 @@
   const sign = s => el('li', { class: s.level === 'bad' ? 'bad' : s.level === 'warn' ? 'warn' : 'muted' }, s.text, ' ', el('span', { class: 'source' }, `(${s.source})`));
   const tradeLink = (chain, token, side) => `/trade?chain=${chain}&token=${token}&side=${side}#trade-card`;
   // The token page (chart, live trades, holders) reads EVM chains; a Solana token goes to the Safety desk's checks.
-  const tokenLink = (chain, token) => (chain === 'solana' ? `/safety?chain=solana&token=${token}#check-card` : `/token?chain=${chain}&token=${token}`);
+  const tokenLink = (chain, token) => `/token?chain=${chain}&token=${token}`;
   const CHAINS = ['base', 'ethereum', 'arbitrum', 'bsc'];
   const PAD_CHAINS = ['base', 'bsc']; // chains whose launchpads RektBull reads
   const NAMES = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain' };

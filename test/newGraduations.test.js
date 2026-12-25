@@ -77,7 +77,7 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.match(good[0].detail.reasons.at(-1).text, /Most new coins fall soon after they graduate/);
   assert.deepEqual([good[0].detail.link, good[0].detail.buy], [`/token?chain=base&token=${GOOD}`, `/trade?chain=base&token=${GOOD}&side=buy#trade-card`]);
   const sol = got.find(x => x.dedupe_key.startsWith('newgrad:solana:'));
-  assert.equal(sol.detail.link, '/safety?chain=solana&token=So1anaMint1111111111111111111111111111111111#check-card', 'a Solana coin links its token check');
+  assert.equal(sol.detail.link, '/token?chain=solana&token=So1anaMint1111111111111111111111111111111111', 'a Solana coin links its token page');
   const { rows: [rug] } = await db.query(`SELECT passed, reason FROM graduation_feed WHERE token = $1`, [RUG]);
   assert.deepEqual([rug.passed, rug.reason], [false, verdicts[RUG]], 'the reason kept; EVM tokens stored lowercase');
   // In the inbox: the coin and the buy, not the approval cleanup.
