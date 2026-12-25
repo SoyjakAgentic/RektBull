@@ -519,7 +519,8 @@ const tokenPageCall = (maxAge, fn) => async (req, res) => {
 };
 router.get('/v1/tokens/:chain/:token/page', tokenPageCall(60, req => tokenPage.page(req.params)));
 router.get('/v1/tokens/:chain/:token/trades', tokenPageCall(10, req => tokenPage.trades(req.params)));
-router.get('/v1/tokens/:chain/:token/candles', tokenPageCall(60, req => tokenPage.candles({ ...req.params, size: req.query.size })));
+// 10 seconds in the browser, under the charts' quickest refresh (1-minute candles: every 20 seconds), as the perps charts'.
+router.get('/v1/tokens/:chain/:token/candles', tokenPageCall(10, req => tokenPage.candles({ ...req.params, size: req.query.size })));
 router.get('/v1/discover/dapps', discoverCall(discover.parseDapps, input => discover.dapps(input)));
 router.get('/v1/discover/categories', discoverCall(q => (q.chain && !discover.CHAIN_NAMES[q.chain] ? { error: 'unknown chain' } : { chain: q.chain || null }), input => discover.categories(input)));
 router.get('/v1/discover/chains', discoverCall(null, () => discover.chainList()));
