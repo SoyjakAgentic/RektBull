@@ -5,7 +5,8 @@
  *
  *   node scripts/medusa.mjs write            writes fuzz/medusa/<Suite>Medusa.sol and <Suite>.json from the suites,
  *                                            and fuzz/test/'s link to each suite
- *   node scripts/medusa.mjs check            fails if those files aren't what `write` makes (CI)
+ *   node scripts/medusa.mjs check            fails if those files aren't what `write` makes, or if fuzz.yml's matrix
+ *                                            doesn't name every suite (CI)
  *   node scripts/medusa.mjs run <Suite> [s]  fuzzes one suite for s seconds (default the config's); fails on any
  *                                            broken property
  *
@@ -209,6 +210,14 @@ if (cmd === 'write') {
   stale.push(...staleLinks());
   if (stale.length || extra.length) {
     console.error(`fuzz/medusa/ is out of step with test/*.invariant.t.sol: run node scripts/medusa.mjs write\n${[...stale, ...extra].join('\n')}`);
+    process.exit(1);
+  }
+  // CI fuzzes the suites its matrix names: every suite, and no other.
+  const workflow = readFileSync(join(ROOT, '..', '.github', 'workflows', 'fuzz.yml'), 'utf8');
+  const matrix = /^\s+suite:\s*\[([^\]]*)\]/m.exec(workflow)?.[1].split(',').map(x => x.trim()).filter(Boolean).sort();
+  const names = suites().map(s => s.name).sort();
+  if (!matrix || matrix.join() !== names.join()) {
+    console.error(`.github/workflows/fuzz.yml's medusa matrix (${matrix?.join(', ') || 'not found'}) must name every suite: ${names.join(', ')}`);
     process.exit(1);
   }
 } else if (cmd === 'run' && rest[0]) {
