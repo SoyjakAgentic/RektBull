@@ -1,0 +1,48 @@
+{
+  "about": "Findings of Trail of Bits' Solana lints on the order program that were reviewed and accepted, each with the reason. scripts/lints.mjs fails CI on any finding not listed here, and on an entry that no longer matches one. A finding is matched by its lint, the accounts struct it's in, and its message. Add an entry only with a reason a reviewer can check against the code; never to silence a finding nobody has read.",
+  "reviewed": "2026-12-25, crytic/solana-lints e0f31e2 with cargo-dylint 3.5.1, after the second Opus audit's fixes. Each lint was checked to fire on its own insecure examples (its ui tests, 24 of 24) on this set-up.",
+  "accepted": [
+    {
+      "lint": "missing_signer_check",
+      "struct": "Fill",
+      "message": "Accounts `owner`, `delegate`, `transit`, `fee_wallet`, and `venue` might need to be signers",
+      "reason": "None of them signs by design: the executor (a Signer) fills the order. owner is the order's (has_one on the order) and only receives; delegate and transit are this program's PDAs (seeds), which sign through invoke_signed; fee_wallet is the fixed FEE_WALLET (address constraint); venue is a program, checked against VENUES and is_swap in fill()."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "CloseVolume",
+      "message": "Accounts `transit`, and `venue` might need to be signers",
+      "reason": "The owner (a Signer) closes their own volume account. transit is the owner's transit PDA (seeds), which signs through invoke_signed; venue is a program, checked to be pump.fun or PumpSwap in close_volume_account."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "BudgetSell",
+      "message": "Accounts `owner`, `hold`, `transit`, `fee_wallet`, `payer`, and `venue` might need to be signers",
+      "reason": "The executor (a Signer, has_one on the position) sells by the exit rule; the owner never signs a budget's trades. owner and payer are the position's (has_one) and only receive; hold and transit are PDAs from the owner's key (seeds), which sign through invoke_signed; fee_wallet is the fixed FEE_WALLET (address constraint); venue is a program, checked against BUDGET_VENUES or DEX_VENUES and is_sell."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "DexBuy",
+      "message": "Account `instructions` might need to be a signer",
+      "reason": "The instructions sysvar (address constraint), read by verify_check for the checker's Ed25519 signature; a sysvar can't sign."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "DexSell",
+      "message": "Account `instructions` might need to be a signer",
+      "reason": "The instructions sysvar (address constraint), read by verify_check for the checker's Ed25519 signature; a sysvar can't sign."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "CloseCheck",
+      "message": "Account `payer` might need to be a signer",
+      "reason": "Anyone may close a used check record after its deadline; payer is the record's payer (has_one) and only gets its rent back."
+    },
+    {
+      "lint": "missing_signer_check",
+      "struct": "WithdrawPosition",
+      "message": "Accounts `hold`, `position`, and `payer` might need to be signers",
+      "reason": "The owner (a Signer) withdraws. hold and position are PDAs from the owner's key (seeds); hold signs through invoke_signed; payer is checked against the position's payer in withdraw_position and only gets rent back (or the owner does, when it's a program: SO2-5)."
+    }
+  ]
+}
