@@ -11,6 +11,7 @@ const env = require('../config/env');
 const policy = require('../signer/policy');
 const keystore = require('../signer/keystore');
 const gmx = require('../signer/gmx');
+const asterSigner = require('../signer/aster');
 const { claimsOf } = require('../lib/idToken');
 
 /**
@@ -38,7 +39,7 @@ const answer = fn => async (req, res) => {
   try {
     res.json(await fn(req.body || {}));
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message, code: err.code || null, checks: err.checks || [] });
+    res.status(err.status || 500).json({ error: err.message, code: err.code || null, checks: err.checks || [], ...(err.aster ? { aster: err.aster } : {}) });
   }
 };
 
@@ -55,6 +56,12 @@ function router() {
   r.post('/internal/signer/gmx/terms', caller(termsSenders), answer(b => gmx.receiveTerms(b)));
   r.post('/internal/signer/gmx/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'gmx' })));
   r.post('/internal/signer/gmx/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'gmx' })));
+  // Aster automatic trading (signer/aster.js): signed AND sent here (Aster takes the key only from RektBull's outbound
+  // address), for a grant's own Aster key.
+  r.post('/internal/signer/aster/send', caller(signers), answer(b => asterSigner.send(b)));
+  r.post('/internal/signer/aster/terms', caller(termsSenders), answer(b => asterSigner.receiveTerms(b)));
+  r.post('/internal/signer/aster/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'aster' })));
+  r.post('/internal/signer/aster/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'aster' })));
   return r;
 }
 

@@ -28,7 +28,7 @@
   };
   const USER_CHAIN_ID = 56; // the user's own wallet signs account changes on BNB Chain's id
   const AGENT_NAME = 'rektbull-web';
-  const AUTO_AGENT_NAME = 'rektbull-auto'; // RektBull's own key, for automatic and copy trading (src/aster/auto.js)
+  const AUTO_AGENT_NAME = 'rektbull-auto'; // the name of each grant's own key, for automatic and copy trading (src/aster/agentKeys.js)
   const MAX_AUTO_DAYS = 30;
   const MAX_AGENT_DAYS = 180;
   const MAX_BUILDER_FEE_RATE = '0.001'; // Aster's cap on a futures builder's rate (0.1%)
@@ -129,6 +129,41 @@
   const delBuilderParams = ({ builder }) => ({ builder: String(builder).toLowerCase() });
   const updateBuilderParams = ({ builder, maxFeeRate }) => ({ builder: String(builder).toLowerCase(), maxFeeRate: String(maxFeeRate) });
 
+  /* ── the terms of automatic trading (docs/ASTER.md, "Automatic and copy trading") ── */
+
+  // What the user's own wallet signs for one grant's key, once, next to its ApproveAgent: an EIP-712 message Aster
+  // never sees. RektBull's signing service checks every automatic request against these (src/signer/aster.js), on its
+  // own reads, never against what RektBull's database says.
+  const TERMS_DOMAIN_NAME = 'RektBull Aster automatic trading';
+  const TERMS_VENUE = 'Aster perps';
+  const TERMS_TYPES = {
+    AsterAutoTradingTerms: [
+      { name: 'venue', type: 'string' }, { name: 'account', type: 'address' }, { name: 'agent', type: 'address' },
+      { name: 'validUntil', type: 'uint64' }, { name: 'maxTradeUsd', type: 'uint64' }, { name: 'maxDayUsd', type: 'uint64' },
+      { name: 'maxLeverage', type: 'uint8' }, { name: 'markets', type: 'string' },
+      { name: 'thinMarkets', type: 'bool' }, { name: 'issuedAt', type: 'uint64' },
+    ],
+  };
+  /** The terms as they're signed: markets are Aster symbols, upper case, sorted, joined by commas ("" for any market the
+   *  rules allow). Times are in milliseconds, dollars whole. */
+  function termsMessage(t) {
+    const markets = Array.isArray(t.markets)
+      ? [...new Set(t.markets.map(m => String(m).toUpperCase()))].sort().join(',')
+      : String(t.markets || '').toUpperCase();
+    return {
+      venue: String(t.venue), account: ethers.getAddress(t.account), agent: ethers.getAddress(t.agent),
+      validUntil: Number(t.validUntil), maxTradeUsd: Number(t.maxTradeUsd), maxDayUsd: Number(t.maxDayUsd),
+      maxLeverage: Number(t.maxLeverage), markets, thinMarkets: t.thinMarkets === true, issuedAt: Number(t.issuedAt),
+    };
+  }
+  /** The typed data the user's wallet signs, on whichever chain the wallet is on (chainId). */
+  const termsTypedData = (t, chainId) => ({ domain: { name: TERMS_DOMAIN_NAME, version: '1', chainId: Number(chainId) }, types: TERMS_TYPES, primaryType: 'AsterAutoTradingTerms', message: termsMessage(t) });
+  /** Who signed the terms (lower case). */
+  function recoverTerms(t, chainId, signature) {
+    const d = termsTypedData(t, chainId);
+    return ethers.verifyTypedData(d.domain, d.types, d.message, signature).toLowerCase();
+  }
+
   /* ── numbers as Aster takes them ── */
 
   const decimalsOf = step => { const s = String(step); if (!s.includes('.')) return 0; return s.replace(/0+$/, '').split('.')[1]?.length || 0; };
@@ -146,5 +181,6 @@
     NETWORKS, USER_CHAIN_ID, AGENT_NAME, AUTO_AGENT_NAME, MAX_AUTO_DAYS, MAX_AGENT_DAYS, MAX_BUILDER_FEE_RATE, ZERO,
     nonce, query, agentRequest, agentTypedData, signAgent, userRequest, forWallet, userBody, recoverUser,
     approveAgentParams, approveBuilderParams, updateBuilderParams, delAgentParams, delBuilderParams, toStep, decimalsOf,
+    TERMS_DOMAIN_NAME, TERMS_VENUE, TERMS_TYPES, termsMessage, termsTypedData, recoverTerms,
   };
 });

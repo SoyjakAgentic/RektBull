@@ -1,0 +1,68 @@
+-- Aster automatic trading (src/signer/aster.js, docs/ASTER.md "Automatic and copy trading"): the signing service's
+-- records for each grant's own Aster key, kept like Hyperliquid's and GMX's.
+
+-- Keys for Aster are made and sealed the same way (signer/keystore.js), under the venue 'aster'.
+ALTER TABLE signer.agent_keys DROP CONSTRAINT agent_keys_venue_check;
+ALTER TABLE signer.agent_keys ADD CONSTRAINT agent_keys_venue_check CHECK (venue IN ('hyperliquid', 'gmx', 'aster'));
+
+-- The latest terms each user signed for each Aster key (public/aster-core.js). Only a later signing replaces them.
+CREATE TABLE signer.aster_terms (
+  agent        TEXT PRIMARY KEY,
+  account      TEXT NOT NULL,
+  terms        JSONB NOT NULL,
+  chain_id     BIGINT NOT NULL,
+  signature    TEXT NOT NULL,
+  issued_at    BIGINT NOT NULL,
+  received_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Every automatic open signed: what counts against the user's 24 hours, at its full notional until Aster's answer (or a
+-- later read of the order, by this service) says what filled.
+CREATE TABLE signer.aster_opens (
+  client_id     TEXT PRIMARY KEY,           -- the order's newClientOrderId
+  account       TEXT NOT NULL,
+  agent         TEXT NOT NULL,
+  symbol        TEXT NOT NULL,
+  notional_usd  NUMERIC NOT NULL,
+  filled_usd    NUMERIC,
+  signed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  settled_at    TIMESTAMPTZ
+);
+CREATE INDEX aster_opens_account_signed ON signer.aster_opens (account, signed_at);
+
+-- The orders this service placed for each account: a cancel is signed only for one of these, so the user's own orders
+-- (their stop-losses above all) are never cancelled by the key.
+CREATE TABLE signer.aster_orders (
+  account     TEXT NOT NULL,
+  symbol      TEXT NOT NULL,
+  order_id    TEXT NOT NULL,
+  client_id   TEXT,
+  agent       TEXT NOT NULL,
+  placed_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (account, symbol, order_id)
+);
+CREATE INDEX aster_orders_client ON signer.aster_orders (account, symbol, client_id);
+
+-- Margin settings this service changed and Aster accepted (isolated margin, leverage): an open in a market where the
+-- account holds nothing is signed only if Aster shows them, or this service set them in the last few minutes.
+CREATE TABLE signer.aster_settings (
+  account     TEXT NOT NULL,
+  symbol      TEXT NOT NULL,
+  isolated_at TIMESTAMPTZ,
+  leverage    INTEGER,
+  leverage_at TIMESTAMPTZ,
+  PRIMARY KEY (account, symbol)
+);
+
+-- Every Aster request signed, with what was checked.
+CREATE TABLE signer.aster_signatures (
+  id          BIGSERIAL PRIMARY KEY,
+  agent       TEXT NOT NULL,
+  account     TEXT NOT NULL,
+  digest      TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  request     TEXT NOT NULL,               -- the request as signed, signature aside
+  checks      JSONB,
+  signed_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX aster_signatures_agent ON signer.aster_signatures (agent, signed_at);
