@@ -124,9 +124,12 @@ orders for them, within the terms their wallet signed. The key is free.
   the key among the account's agents (`GET /fapi/v3/agent`) as approved (perps only, no spot or withdrawals, RektBull's
   address, ending no later than the terms); reads of the account; isolated margin and leverage within the terms' cap;
   an open only as a limit order, immediate-or-cancel, within the band of the mark (the mark and index agreeing), in a
-  market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours exactly (sized
-  at its limit price, the most it can pay; its own record of what it signed, `signer.aster_opens`, where an open Aster
-  refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
+  market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours exactly (a
+  buy counted at its limit price, the most it can pay; a short, which fills at its limit or higher, at its limit over
+  1 - band and the band above that: the highest the mark can be for that limit to pass, plus the band. A short filled
+  higher still, only against bids over that, sold above the market: its dollar size at that fill can then be over the
+  amount, never its size at the mark. Counted in its own record of what it signed, `signer.aster_opens`, exactly,
+  never rounded to the cent, where an open Aster refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
   id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
   take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
   order names its client order id, used once per market, and the signing service records it (`signer.aster_orders`,

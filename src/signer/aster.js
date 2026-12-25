@@ -65,6 +65,8 @@ const lowerAddr = (v, what) => {
   return a;
 };
 const band = () => env.asterAutoPriceBandBps / 10000;
+/** The price a short open counts at, from its sell limit (src/aster/auto.js sizes it the same way). */
+const shortBasis = price => price * (1 + band()) / (1 - band());
 
 /** Signs one request with the key (logged first, in the ledger's transaction `c`) and returns it as Aster takes it. */
 async function signed(c, { row, account, agent, action, params, purpose, checks }) {
@@ -253,7 +255,9 @@ async function send(req, { now = Date.now() } = {}) {
       if (thin && !v.thin) no(`Not opened in ${symbol}: it trades under $${env.asterAutoMinDayVolumeUsd.toLocaleString('en-US')} in 24 hours, and the user didn't choose thin markets.`, 'needs_opt_in', 422, checks);
       const price = Number(params.price);
       checkBand(m, price, buy, checks);
-      const notional = Number(params.quantity) * price;
+      // What it can cost: a buy fills at its limit or lower. A sale fills at its limit or higher, so a short counts at
+      // the most the band lets the mark be (its limit over 1 - band) and the band above that (#247 review).
+      const notional = Number(params.quantity) * (buy ? price : shortBasis(price));
       if (!(notional > 0)) no('An open needs a quantity.', 'bad_request', 400, checks);
       if (notional > v.terms.maxTradeUsd * FLOAT_EDGE) no(`$${Math.round(notional)} is over the user's per-trade amount of $${v.terms.maxTradeUsd}.`, 'over_trade_limit', 422, checks);
       // Isolated margin and the leverage cap, as Aster shows them; for a market the account holds nothing in, Aster may
@@ -316,7 +320,7 @@ async function send(req, { now = Date.now() } = {}) {
         if (used + open.notional > v.terms.maxDayUsd * FLOAT_EDGE) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit', 422, checks);
         const { rowCount } = await c.query(
           'INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (client_id) DO NOTHING',
-          [open.clientId, account, agent, symbol, Math.round(open.notional * 100) / 100]);
+          [open.clientId, account, agent, symbol, open.notional]); // exact, as checked: never rounded (#247 review)
         if (!rowCount) no('An open with that client order id was signed already: it is never signed twice.', 'already_signed', 409, checks);
         return signed(c, { row, account, agent, action, params, purpose, checks });
       });
@@ -388,7 +392,7 @@ async function settingsSet(account, symbol, { isolated = false, leverage = null 
 /** An open's final state, from Aster's answer or a later read of it: what filled replaces its full notional. */
 async function settle(account, clientId, o) {
   if (!SETTLED.has(o?.status)) return;
-  const usd = Math.round(Number(o.executedQty || 0) * Number(o.avgPrice || 0) * 100) / 100;
+  const usd = Number(o.executedQty || 0) * Number(o.avgPrice || 0); // exact, as the 24 hours are checked
   if (!Number.isFinite(usd)) return;
   await ledger.query('UPDATE signer.aster_opens SET filled_usd = $3, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [clientId, account, usd]);
 }

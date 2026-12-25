@@ -237,6 +237,10 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   await tick();
   const [cl] = lastOrders(1);
   assert.deepEqual([cl.side, cl.reduceOnly, cl.feeRate], ['SELL', 'true', '0.0001']);
+  // A short is sized at what the signing service counts it at (#247 review): $130.50 sold at 64675 (the band's edge at
+  // 65000) counts at 65325, so 0.001, not the 0.002 its limit alone allows ($129.35 at the limit, $130.65 counted).
+  assert.equal(auto.openQty(130.5, '64675', false, '0.001'), '0.001');
+  assert.equal(auto.openQty(131, '65325', true, '0.001'), '0.002', 'a buy at its limit, the most it pays');
 
   // Copying a Hyperliquid trader onto Aster: needs RektBull's fees on decided trades approved.
   const FOLLOW = { leader, trade_usd: 100, max_leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 };

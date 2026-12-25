@@ -249,13 +249,20 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   await assert.rejects(req('order', open({ quantity: '0.003', price: '66670' })), refused('outside_band'));
   s.mark = 66670; // 0.003 at 66670.1 is $200.0103
   await assert.rejects(req('order', open({ quantity: '0.003', price: '66670.1' })), refused('over_trade_limit'));
+  // A short fills at its limit or higher: it counts at its limit over 1 - band, and the band above that (#247 review).
+  // At mark 66500, 0.003 sold at the band's edge (66167.5) is $198.50 at its limit, but counts as $200.50: refused.
+  s.mark = 66500;
+  await assert.rejects(req('order', open({ side: 'SELL', quantity: '0.003', price: '66167.5' })), refused('over_trade_limit'));
   s.mark = 65000;
   await assert.rejects(req('order', open({ symbol: 'THINUSDT', quantity: '50', price: '1' })), refused('needs_opt_in'));
   await assert.rejects(req('order', open(), { terms_issued_at: issued - 1 }), refused('terms_not_current'));
-  const once = open();
+  const once = open({ price: '65324.9' });
   const before = s.sent.length;
   await req('order', once);
   assert.equal(s.sent.slice(before).filter(x => x.path === '/fapi/v3/order').length, 1, 'signed and sent');
+  // Counted exactly as checked, never rounded to the cent (#247 review): 0.002 at 65324.9 is $130.6498, not $130.65.
+  const { rows: [counted] } = await s.ledger.query('SELECT notional_usd, filled_usd FROM signer.aster_opens WHERE client_id = $1', [once.newClientOrderId]);
+  assert.equal(Number(counted.notional_usd), 0.002 * 65324.9); assert.equal(Number(counted.filled_usd), 0.002 * 65324.9);
   await assert.rejects(req('order', once), refused('already_signed'));
   // An open Aster refuses took nothing: it stops counting against the 24 hours (#247 review), so the next one fits.
   s.refuseNext = { code: -2019, msg: 'Margin is insufficient.' };

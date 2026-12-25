@@ -442,6 +442,8 @@ function limitPx(mark, buy, tick) {
   const down = A.toStep(edge, tick);
   return buy || Number(down) >= edge - 1e-12 ? down : A.toStep(Number(down) + Number(tick) * 1.5, tick);
 }
+/** An open's quantity for size USD at limit px: a buy at its limit, a short at its limit over 1 - band and the band above. */
+const openQty = (size, px, buy, step) => A.toStep(Number(size) / (buy ? Number(px) : Number(px) * (1 + band()) / (1 - band())), step);
 const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 
 /** The order was sent, but what it did isn't known: it counts at its full amount until reconcile() reads it from Aster. */
@@ -824,10 +826,11 @@ async function execute(row) {
         await call(g, 'marginType', { symbol: intent.symbol, marginType: 'ISOLATED' }, purpose).catch(err => { if (err.asterCode !== -4046) throw err; }); // -4046: already isolated
         await call(g, 'leverage', { symbol: intent.symbol, leverage: String(intent.leverage) }, purpose);
       }
-      // Sized at the price it's sent at, so what it can cost (quantity times that price) is never over the amount: the
+      // Sized at what the signing service counts it at, so it's never over the amount: a buy at its limit (it fills there
+      // or lower); a short at its limit over 1 - band, and the band above that (a sale fills at its limit or higher). The
       // signing service holds the user's signed per-trade and 24-hour amounts exactly.
       const px = limitPx(m.mark, buy, m.tick);
-      const qty = A.toStep(Number(intent.size_usd) / Number(px), m.step);
+      const qty = openQty(intent.size_usd, px, buy, m.step);
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * Number(px) < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
       // The last read of the grant and the follow, held until the order and its exits are placed (withGrantHeld).
       const h = await withGrantHeld(g, m, intent, async alive => {
@@ -984,5 +987,5 @@ async function cancel(account, id) {
 
 module.exports = {
   MIN_ORDER_USD, AutoRefused, whyOff, status, checkTerms, activeGrant, grant, revoke, setTerms, queue, feeFor, execute, tick, sendNow, overview, cancel,
-  positionOf, approvedRate, market, marketRefusal, optIns, limitPx, reconcile, _tradesSince: tradesSince,
+  positionOf, approvedRate, market, marketRefusal, optIns, limitPx, openQty, reconcile, _tradesSince: tradesSince,
 };
