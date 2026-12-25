@@ -633,14 +633,15 @@ async function afterCopyClosed(row, g) {
 }
 
 /**
- * The grant whose key reads an order back: its own while it's on, otherwise the account's grant that's on now for the
- * same Aster account (Aster answers any key the account approved). null when neither is: an ended grant's key is
- * shredded, so its orders still unknown wait for the next grant (they count at their full amount meanwhile).
+ * The grant whose key reads an order back (Aster's reads are signed): its own, until the pass after it ends shreds it;
+ * otherwise the account's grant that's on now for the same Aster account (Aster answers any key the account approved).
+ * null when neither is: its orders still unknown wait for the next grant, counted at their full amount meanwhile.
  */
 async function readerFor(grantId) {
-  const { rows: [g] } = await db.query('SELECT * FROM aster_auto_grants WHERE id = $1', [grantId]);
+  const { rows: [g] } = await db.query(
+    `SELECT g.*, (k.status = 'granted' AND k.disabled_at IS NULL) AS key_live FROM aster_auto_grants g JOIN aster_agent_keys k ON k.id = g.agent_key_id WHERE g.id = $1`, [grantId]);
   if (!g) return null;
-  if (g.status === 'active' && new Date(g.valid_until).getTime() > Date.now()) return g;
+  if (g.key_live) return g;
   const { rows: [now] } = await db.query(`SELECT * FROM aster_auto_grants WHERE account_id = $1 AND wallet = $2 AND status = 'active' AND valid_until > now() LIMIT 1`, [g.account_id, g.wallet]);
   return now || null;
 }
@@ -650,7 +651,8 @@ async function reconcile() {
   const { rows } = await db.query(
     `SELECT i.* FROM aster_auto_intents i JOIN aster_auto_grants g ON g.id = i.grant_id
      WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1)
-       AND EXISTS (SELECT 1 FROM aster_auto_grants a WHERE a.account_id = g.account_id AND a.wallet = g.wallet AND a.status = 'active' AND a.valid_until > now())
+       AND (EXISTS (SELECT 1 FROM aster_agent_keys k WHERE k.id = g.agent_key_id AND k.status = 'granted' AND k.disabled_at IS NULL)
+         OR EXISTS (SELECT 1 FROM aster_auto_grants a WHERE a.account_id = g.account_id AND a.wallet = g.wallet AND a.status = 'active' AND a.valid_until > now()))
      ORDER BY random() LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
   // In random order: ten that can't be read yet never hold up the rest.
   for (const r of rows) {
@@ -794,9 +796,9 @@ async function execute(row) {
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * m.mark < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
       // The last read of the grant and the follow, held until the order and its exits are placed (withGrantHeld).
       const h = await withGrantHeld(g, m, intent, async alive => {
-        // Signed and placed only while the grant (and follow) are still held (#216 review): checked just before signing and
-        // again just before sending, so a hold lost, and so maybe a revoke gone through, signs or places nothing. Its
-        // stop-loss and take-profit, once it's placed, still are: they only protect it.
+        // Asked of the signing service only while the grant (and follow) are still held (#216 review): checked just before
+        // it's asked (it signs and sends in one step), so a hold lost, and so maybe a revoke gone through, asks for nothing.
+        // Its stop-loss and take-profit, once it's placed, still are: they only protect it.
         // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
         const sent = await call(g, 'order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, purpose,
           { before: async () => { await alive(); inFlight = true; } });
@@ -861,12 +863,13 @@ async function tick() {
     let retiring = null;
     try {
       await db.query(`UPDATE aster_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
-      // The keys of grants that ended, and of keys left unapproved, are shredded alongside the work below (awaited before
-      // the pass ends; one that fails is tried next pass).
-      retiring = keys.retire().catch(err => logger.error('aster agent keys not retired yet', { error: err.message }));
       // Sent when a service stopped: unknown, never sent again, and counted at its full amount until Aster says.
       await db.query(`UPDATE aster_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Aster. Check your positions on the Aster page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
       await reconcile();
+      // Then the keys of grants that ended, and of keys left unapproved, are shredded (after the read-backs above, which
+      // an ended grant's key may still make until now), alongside the work below: awaited before the pass ends, and one
+      // that fails is tried next pass.
+      retiring = keys.retire().catch(err => logger.error('aster agent keys not retired yet', { error: err.message }));
       if (await stops.isStopped('auto_trading')) {
         await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
         return;
