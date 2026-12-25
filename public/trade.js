@@ -705,8 +705,8 @@
   $('smart-refresh').addEventListener('click', () => loadLimits());
   $('auto-chain').addEventListener('change', () => { AUTO_CHAIN = $('auto-chain').value; showAutoNetwork(); loadLimits(); });
 
-  async function sendTo(to, data, label) {
-    await switchChain(autoHex());
+  async function sendTo(to, data, label, chainHex = autoHex()) {
+    await switchChain(chainHex);
     const hash = await req('eth_sendTransaction', [{ from: state.address, to, data }]);
     say('limits-msg', `${label}: sent ${short(hash)}…`);
     await waitFor(hash);
@@ -853,12 +853,22 @@
   $('l-revoke').addEventListener('click', async () => {
     try {
       const plan = await api('POST', '/v1/trading/auto/stop', { chain_id: Number(AUTO_CHAIN) });
-      say('limits-msg', 'RektBull has stopped trading for you. Now confirm each step in your wallet…');
-      for (const c of plan.calls) await sendTo(c.to, c.data, c.step);
+      // Every step on the network RektBull read, whatever the selector says by the time the wallet is asked.
+      const hex = '0x' + Number(plan.chain_id).toString(16);
+      const label = state.config?.automatic_trading?.networks?.[String(plan.chain_id)]?.label || `network ${plan.chain_id}`;
+      say('limits-msg', `RektBull has stopped trading for you. Now confirm each step on ${label} in your wallet…`);
+      for (const c of plan.calls) await sendTo(c.to, c.data, c.step, hex);
       await loadLimits();
-      $('safe-calls').replaceChildren(...plan.safe_calls.map(c => el('li', {}, el('strong', {}, c.step), el('br', {}), 'Safe ', el('code', {}, c.safe), el('br', {}), 'to ', el('code', {}, c.to), el('br', {}), 'data ', el('code', { class: 'data' }, c.data))));
-      say('limits-msg', (plan.calls.length ? 'Automatic trading stopped onchain: RektBull\'s key can\'t trade for you any more.' : 'Automatic trading stopped: nothing onchain was left to end.')
-        + (plan.safe_calls.length ? ' Your Safe still has limits on the router: submit the steps listed from the Safe to clear them too.' : ''), 'ok');
+      // What only a Safe or its other owners can send, shown whichever wallet type is selected.
+      $('stop-calls').replaceChildren(...plan.safe_calls.map(c => el('li', {}, el('strong', {}, c.step), el('br', {}), 'Safe ', el('code', {}, c.safe), el('br', {}), 'to ', el('code', {}, c.to), el('br', {}), 'data ', el('code', { class: 'data' }, c.data))));
+      const byOwner = plan.safe_calls.filter(c => c.by === 'owner');
+      const others = (plan.other_chains || []).map(id => state.config?.automatic_trading?.networks?.[String(id)]?.label || `network ${id}`);
+      const msg = [byOwner.length
+        ? `Not finished on ${label}: a Safe you linked still has a live session. One of its current owners must send the step listed below from their own wallet; until then RektBull's key can still trade for it.`
+        : plan.calls.length ? `Automatic trading stopped onchain on ${label}: RektBull's key can't trade for you there any more.` : `Automatic trading stopped on ${label}: nothing onchain was left to end.`];
+      if (plan.safe_calls.some(c => c.by === 'safe')) msg.push('Your Safe still has limits on the router: submit the step listed below from the Safe itself to clear them too.');
+      if (others.length) msg.push(`You also had automatic trading on ${others.join(', ')}: RektBull has stopped it there, but to end it onchain, choose that network above and press Stop there too.`);
+      say('limits-msg', msg.join(' '), byOwner.length ? 'bad' : 'ok');
     } catch (err) { say('limits-msg', err.message, 'bad'); }
   });
 })();

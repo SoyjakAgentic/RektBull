@@ -141,7 +141,7 @@ async function tick() {
           logger.info('exit waiting for the wallet to allow the sale', { account: p.account_id, token: p.token, capped: room.capped });
           continue;
         }
-        const intent = await autonomous.queue({ id: Number(p.account_id), wallet: p.wallet }, { chain_id: chainId, side: 'sell', token: p.token, base: net.defaultBase, sell_amount: room.amount.toString() }, { source: 'exit', reason: room.amount < BigInt(p.amount_raw) ? `${reason} Selling what your wallet allows now; the rest at a later check.` : reason });
+        const intent = await autonomous.queue({ id: Number(p.account_id), wallet: p.wallet }, { chain_id: chainId, side: 'sell', token: p.token, base: net.defaultBase, sell_amount: room.amount.toString() }, { source: 'exit', permissionId: perm.id, reason: room.amount < BigInt(p.amount_raw) ? `${reason} Selling what your wallet allows now; the rest at a later check.` : reason });
         await db.query('UPDATE positions SET exit_intent_id = $4 WHERE account_id = $1 AND chain = $2 AND token = $3', [p.account_id, net.name, p.token, intent.id]);
         logger.info('exit queued', { account: p.account_id, token: p.token, reason });
         await alertExit(p, net, intent, reason).catch(err => logger.warn('exit alert not raised', { error: err.message }));

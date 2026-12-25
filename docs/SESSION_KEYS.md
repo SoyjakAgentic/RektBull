@@ -297,8 +297,14 @@ cost is a few dollars a month in total.
   Router delegation it signed), and for each Safe it linked the module's
   `revokeFor(safe)` (any one owner; the second Opus audit's TS2-1 and TS2-2).
   A Safe's own limits on the router can only be cleared from the Safe, so the
-  page lists that call for its owners. Every trade is simulated first, so a
-  stopped grant is refused before anything is signed.
+  page lists that call for its owners. A Safe whose session is live but that
+  the signed-in wallet no longer owns gets its `revokeFor` listed for a current
+  owner, and the page says the stop isn't finished until it's sent. The calls
+  are for the network the stop was asked for, and the wallet is asked on that
+  network; the page names any other network the account had automatic trading
+  on, for a stop there too. Every trade is simulated first, so a stopped grant
+  is refused before anything is signed. An exit is queued only under the
+  permission it was sized for (`queue`'s `permissionId`).
 
 ## 6. What comes from Soyjak
 

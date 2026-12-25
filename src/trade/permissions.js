@@ -265,7 +265,11 @@ async function revoke(account, id) {
  *   - each Safe it linked on this chain whose module session is live: the module's revokeFor(safe), which any one owner
  *     sends, ending the session at once.
  * A Safe's own limits on the router can be cleared only by the Safe (its owners submit router.revoke() from it):
- * listed as safe_calls. A read that fails keeps its call in, rather than leaving something possibly live.
+ * listed as safe_calls, each saying who sends it (`by`): 'safe' (from the Safe itself), or 'owner' (a Safe whose
+ * session is live and that the signed-in wallet no longer owns: one of its current owners sends revokeFor; until then
+ * the stop isn't finished). Only this chain's calls: `other_chains` names the others the account had automatic trading
+ * on (their registry rows are revoked too; their onchain calls come from a stop on each). A read that fails keeps its
+ * call in, rather than leaving something possibly live.
  */
 async function stop(account, chainId, { now = Math.floor(Date.now() / 1000) } = {}) {
   const net = networks.network(chainId);
@@ -292,11 +296,12 @@ async function stop(account, chainId, { now = Math.floor(Date.now() / 1000) } = 
       const sessionLive = await live(async () => Number((await view(chain, net.safeModule, MODULE, 'sessions', [safe])).validUntil) > now);
       const owner = await live(async () => (await view(chain, safe, SAFE, 'isOwner', [wallet]))[0]);
       if (sessionLive && owner) calls.push({ to: net.safeModule, data: STOP.encodeFunctionData('revokeFor', [safe]), step: `End your Safe ${safe.slice(0, 6)}…${safe.slice(-4)}'s session on the RektBull Safe Module` });
-      else if (sessionLive) safeCalls.push({ safe, to: net.safeModule, data: STOP.encodeFunctionData('revokeFor', [safe]), step: 'Your signed-in wallet is no longer an owner: one of the Safe\'s owners sends this to end its session' });
-      if (await live(() => limitsLive(safe))) safeCalls.push({ safe, to: net.router, data: STOP.encodeFunctionData('revoke', []), step: 'Submit from the Safe itself: clear its limits on the Trade Router' });
+      else if (sessionLive) safeCalls.push({ safe, by: 'owner', to: net.safeModule, data: STOP.encodeFunctionData('revokeFor', [safe]), step: 'Your signed-in wallet is no longer an owner of this Safe, and its session is still live: one of its current owners sends this from their own wallet to end it' });
+      if (await live(() => limitsLive(safe))) safeCalls.push({ safe, by: 'safe', to: net.router, data: STOP.encodeFunctionData('revoke', []), step: 'Submit from the Safe itself: clear its limits on the Trade Router' });
     }
   }
-  return { chain_id: chainId, revoked: revoked.map(present), calls: calls.map(c => ({ ...c, value: '0x0' })), safe_calls: safeCalls.map(c => ({ ...c, value: '0x0' })) };
+  const otherChains = [...new Set(revoked.map(r => Number(r.chain_id)).filter(id => id !== Number(chainId)))].sort((a, b) => a - b);
+  return { chain_id: chainId, other_chains: otherChains, revoked: revoked.map(present), calls: calls.map(c => ({ ...c, value: '0x0' })), safe_calls: safeCalls.map(c => ({ ...c, value: '0x0' })) };
 }
 
 module.exports = { stop, currentNonce, NONCES, checkDelegation, checkOnchain, checkSafe, checkCoinbase, register, list, revoke, PermissionRefused, SWAP_SELECTOR, TYPES, chainName, ROUTER, mmContracts };

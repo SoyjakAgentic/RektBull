@@ -170,6 +170,9 @@ test('autonomous trading, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') 
   await t.test('take-profit: when the position is up 60%, the exit watcher sells it all, exempt from the limits', async () => {
     await (await wethFeed.set(480000000000n, await now())).wait(); // ETH $3,000 -> $4,800
     const usdcBefore = await USDC.balanceOf(user.address);
+    // An exit sized for one permission isn't queued under another (a new grant since it was sized): the next check sizes it.
+    const { rows: [perm] } = await db.query(`SELECT id FROM trade_permissions WHERE wallet = $1 AND status = 'active'`, [user.address.toLowerCase()]);
+    await assert.rejects(require('../src/trade/autonomous').queue(rows[0], { chain_id: 84532, side: 'sell', token: 'tWETH', sell_amount: '1' }, { source: 'exit', permissionId: Number(perm.id) + 1 }), /the permission changed while this trade was sized/);
     await exits.tick();
     const [exit] = (await api('GET', '/v1/trading/auto/intents')).body.intents;
     assert.equal(exit.source, 'exit');
@@ -189,6 +192,7 @@ test('autonomous trading, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') 
     assert.equal(stop.status, 200, JSON.stringify(stop.body));
     assert.equal(stop.body.revoked.length, 1, 'RektBull stopped at once');
     assert.deepEqual(stop.body.calls.map(c => c.to.toLowerCase()), [router.target.toLowerCase(), MM.NonceEnforcer.toLowerCase()], 'the router\'s revoke, then MetaMask\'s nonce');
+    assert.deepEqual(stop.body.other_chains, [], 'automatic trading on this network only');
     const r = await api('POST', '/v1/trading/auto/intents', { chain_id: 84532, side: 'buy', token: 'tWETH', amount_usd: 50 });
     assert.equal(r.status, 422);
     assert.match(r.body.message, /no active automatic-trading permission/);
@@ -252,7 +256,7 @@ test('autonomous trading, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') 
     const stop = await as('POST', '/v1/trading/auto/stop', { chain_id: 84532 });
     assert.equal(stop.status, 200, JSON.stringify(stop.body));
     assert.deepEqual(stop.body.calls.map(c => c.to.toLowerCase()), [safeModule.target.toLowerCase()], 'only the module\'s revokeFor: the owner has no limits or delegation of its own');
-    assert.deepEqual(stop.body.safe_calls.map(c => [c.safe, c.to.toLowerCase()]), [[safe.toLowerCase(), router.target.toLowerCase()]], 'the Safe\'s own limits: for its owners to clear from the Safe');
+    assert.deepEqual(stop.body.safe_calls.map(c => [c.safe, c.by, c.to.toLowerCase()]), [[safe.toLowerCase(), 'safe', router.target.toLowerCase()]], 'the Safe\'s own limits: for its owners to clear from the Safe');
     for (const c of stop.body.calls) await (await owner.sendTransaction({ to: c.to, data: c.data })).wait();
     const MOD = new ethers.Interface(['function sessions(address) view returns (address key, uint64 validUntil)']);
     const [key] = MOD.decodeFunctionResult('sessions', await provider.call({ to: safeModule.target, data: MOD.encodeFunctionData('sessions', [safe]) }));

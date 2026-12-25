@@ -170,13 +170,18 @@ async function activePermission(accountId, chainId) {
   return rows[0] || null;
 }
 
-/** Queues an autonomous trade for the signed-in wallet. */
-async function queue(account, input, { source = 'user', reason = null } = {}) {
+/**
+ * Queues an autonomous trade for the signed-in wallet. `permissionId`: the permission the caller sized it for (an exit
+ * sized by what that wallet allows): queued only while it's still the active one, so the size and the wallet it's sold
+ * from are the same permission's.
+ */
+async function queue(account, input, { source = 'user', reason = null, permissionId = null } = {}) {
   if (!env.tradingEnabled) throw new IntentRefused('Trading is switched off (TRADING_ENABLED).');
   if (await stops.isStopped('auto_trading')) throw new IntentRefused('Automatic trading is paused by RektBull for now. You can still trade from your own wallet on the Trade desk.');
   const net = networks.network(Number(input.chain_id));
   const perm = await activePermission(account.id, net.chainId);
   if (!perm) throw new IntentRefused('There is no active automatic-trading permission for this wallet on this network. Grant one first.');
+  if (permissionId !== null && String(perm.id) !== String(permissionId)) throw new IntentRefused('the permission changed while this trade was sized: the next check sizes it again.');
   const side = input.side;
   if (!['buy', 'sell'].includes(side)) throw new IntentRefused('side must be "buy" or "sell".');
   const token = networks.routerToken(net, input.token);
