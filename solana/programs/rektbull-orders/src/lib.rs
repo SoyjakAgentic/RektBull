@@ -367,7 +367,10 @@ fn swap<'a, 'info>(
         let used = sol_before.saturating_sub(left);
         fee = fee_on_used(used);
         // The fill must leave room for the fee: a venue that used everything can't make it fee-free (re-review, N-2).
-        require!(fee <= left, OrderError::NoRoomForFee);
+        // What the venue uses and the fee come out of `amount_in` alone: SOL or wrapped SOL that was in transit before
+        // can't be spent, so it reaches the owner as unused input and a position's cost is never more than the budget
+        // counted (second Opus audit, SO2-2; CodeRabbit on the fix).
+        require!(used.checked_add(fee).is_some_and(|p| p <= amount_in), OrderError::NoRoomForFee);
         send_lamports(a.transit, &a.fee_wallet.to_account_info(), a.system_program, fee, transit_seeds)?;
         paid = used + fee;
     } else if fee_on_input {

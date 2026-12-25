@@ -428,6 +428,7 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
                     && n < m.p.max_buys as u64
                     && used + amount_in <= m.p.period_max
                     && delegated(&w, w.user_wsol) >= amount_in
+                    && w.balance(w.user_wsol) >= amount_in
                     && m.position_budget.is_none_or(|(pb, _)| pb == budget)
                     && fee <= amount_in - spend
                     && (paid * SUPPLY as u128) <= m.p.max_mcap_lamports as u128 * coins as u128;

@@ -88,7 +88,9 @@ rent.)
    who opened it (only its rent: wrapped SOL that was already in it stays for
    the owner, second Opus audit, SO2-2). When the input is SOL, USDC or USDT, the 1% fee is charged
    after the exchange call, on what the exchange used (`fee_on_used`): unused
-   input pays no fee.
+   input pays no fee. On a curve buy, what the exchange used and the fee
+   together are at most `amount_in`: SOL that was in transit before can't be
+   spent, so it reaches the owner as unused input.
 4. The exchange call (`venue_data`, with its accounts), signed by transit
    only. The delegate's address may not appear in it at all.
 5. The output to the owner: native SOL (everything transit holds, less a 1%

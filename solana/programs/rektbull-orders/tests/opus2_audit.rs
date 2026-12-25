@@ -654,6 +654,28 @@ fn so2_2_wrapped_sol_already_in_transits_account_goes_to_the_owner_not_the_execu
     );
 }
 
+#[test]
+fn so2_2_a_curve_buy_cant_spend_the_wrapped_sol_already_in_transit() {
+    // CodeRabbit on the SO2-2 fix: once that SOL stays in transit, the venue mustn't spend it (on the coin or on the
+    // fee), or a position's cost would include SOL the budget never counted.
+    let mut wd = World::new("orca_whirlpool");
+    let budget = wd.place();
+    let tw = fixed(b"tw");
+    let t = wd.transit();
+    wd.token_account_at(tw, WSOL_MINT, t, SOL / 2);
+    // The venue uses all of amount_in, so the fee could only come from the half SOL that was there.
+    let all = wd.curve_buy(budget, tw, SOL / 10, SOL / 10, COINS);
+    fails(wd.buy(&all), "NoRoomForFee");
+    // Or more than amount_in.
+    let more = wd.curve_buy(budget, tw, SOL / 10, SOL / 5, COINS);
+    fails(wd.buy(&more), "NoRoomForFee");
+    // Within amount_in, fee included, it goes through, and the half SOL reaches the owner.
+    let user0 = wd.lamports(wd.user_key());
+    let ok = wd.curve_buy(budget, tw, SOL / 10, 98 * SOL / 1000, COINS);
+    wd.buy(&ok).unwrap();
+    assert!(wd.lamports(wd.user_key()) >= user0 + SOL / 2, "the SOL that was in transit didn't reach the owner");
+}
+
 // ═══ SO2-3 (Info): dex_sell has no min_liquidity check ═══
 
 #[test]
