@@ -263,7 +263,10 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     const sent = wire ? { ...params, origClientOrderId: wire } : params;
     const request = await ledger.tx(c => signed(c, { row, account, agent, action, params: sent, purpose, checks }));
     relay.check(action, request, { wallet: account, markets: new Set(), auto: true });
-    const answer = await sendOn(row, { action, signed: request, sendBy });
+    const answer = await sendOn(row, { action, signed: request, sendBy }).catch(async err => {
+      if (action === 'queryOrder' && wire && err instanceof SignRefused && err.aster?.code === -2013) await neverPlaced(account, told);
+      throw err;
+    });
     // Only Aster's answer for that very order settles it (a query naming two ids may be answered for the other one).
     if (action === 'queryOrder' && wire && answer?.clientOrderId === wire) await settle(account, told, answer);
     return { answer: asTold(answer, wire, told), checks };
@@ -515,6 +518,24 @@ async function settingsSet(account, symbol, { isolated = false, leverage = null 
      ON CONFLICT (account, symbol) DO UPDATE SET isolated_at = COALESCE(CASE WHEN $3 THEN now() END, signer.aster_settings.isolated_at),
        leverage = COALESCE($4, signer.aster_settings.leverage), leverage_at = COALESCE(CASE WHEN $4::int IS NOT NULL THEN now() END, signer.aster_settings.leverage_at)`,
     [account, symbol, isolated, leverage]);
+}
+
+/**
+ * Aster has no order by an open's wire id (-2013, read back by its own client id) NEVER_PLACED_MS after it was signed:
+ * it was never placed, so it stops counting against the 24 hours and leaves the order record (#247 review). Aster takes
+ * a signed request only within 60 seconds of its nonce, which is set when it's signed (with signed_at), so none can
+ * still arrive by then; and an order Aster no longer shows that way filled nothing. Sooner, it's still counted.
+ */
+const NEVER_PLACED_MS = 15 * 60 * 1000; // as the trade service's own (src/aster/auto.js)
+async function neverPlaced(account, clientId) {
+  await ledger.tx(async c => {
+    const { rows: [o] } = await c.query(
+      `UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now()
+        WHERE client_id = $1 AND account = $2 AND settled_at IS NULL AND signed_at < now() - make_interval(secs => $3)
+          AND NOT EXISTS (SELECT 1 FROM signer.aster_held h WHERE h.client_id = $1 AND h.account = $2)
+        RETURNING symbol`, [clientId, account, NEVER_PLACED_MS / 1000]);
+    if (o) await c.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [account, o.symbol, clientId]);
+  });
 }
 
 /** An open's final state, from Aster's answer or a later read of it: what filled replaces its full notional. */

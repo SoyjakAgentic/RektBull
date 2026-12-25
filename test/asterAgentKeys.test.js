@@ -37,7 +37,7 @@ async function setup(t) {
   require('../src/signer/keystore').setClientForTests(kms);
   t.after(() => require('../src/signer/keystore').setClientForTests(null));
   // The stand-in Aster: one deep market and one thin one; the keys each account approved; everything sent.
-  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000, refuseNext: null, slow: 0, orders: {}, loseNext: false };
+  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000, refuseNext: null, slow: 0, orders: {}, loseNext: false, absent: new Set() };
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -56,6 +56,7 @@ async function setup(t) {
     const dup = path === '/fapi/v3/order' && method === 'POST' && s.orders[p.newClientOrderId]?.status === 'NEW';
     if (dup && s.loseNext) { s.loseNext = false; return { status: 504, data: 'gateway timeout' }; }
     if (dup) return { status: 400, data: { code: -4116, msg: 'ClientOrderId is duplicated.' } };
+    if (path === '/fapi/v3/order' && method === 'GET' && s.absent.has(p.origClientOrderId)) return { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     if (path === '/fapi/v3/order' && method === 'GET' && !s.queried && s.orders[p.origClientOrderId]) return ok(s.orders[p.origClientOrderId]);
     if (path === '/fapi/v3/order' && method === 'GET') return ok({ orderId: 4242, clientOrderId: s.queried || p.origClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: '0.001', avgPrice: '65000' });
     if (path === '/fapi/v3/order' && method === 'POST') {
@@ -477,6 +478,23 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   const cancelled = s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === W('slexit1'));
   assert.equal(cancelled.length, 1);
   assert.equal(cancelled[0].p.orderId, String(s.orders[W('slexit1')].orderId));
+
+  // An open Aster never received (lost on the way, or the signer stopped once it was taken to be sent): Aster has no
+  // order by its id. 15 minutes after it was signed, it no longer counts against the 24 hours, and isn't the key's to
+  // cancel; sooner (Aster may not show it yet), and while it's held, it still counts (#247 review).
+  const absentOpen = async (id, ago) => {
+    await s.ledger.query(`INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd, signed_at) VALUES ($1, $2, $3, 'BTCUSDT', 40, now() - make_interval(mins => $4))`, [id, wallet, agent, ago]);
+    await s.ledger.query(`INSERT INTO signer.aster_orders (account, symbol, client_id, agent, request) VALUES ($1, 'BTCUSDT', $2, $3, '{}')`, [wallet, id, agent]);
+    s.absent.add(W(id));
+  };
+  const openRow = async id => (await s.ledger.query('SELECT filled_usd, settled_at FROM signer.aster_opens WHERE client_id = $1', [id])).rows[0];
+  const orderRows = async id => (await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_orders WHERE client_id = $1', [id])).rows[0].n;
+  await absentOpen('absent-old', 16);
+  await absentOpen('absent-new', 1);
+  for (const id of ['absent-old', 'absent-new']) await assert.rejects(req('queryOrder', { symbol: 'BTCUSDT', origClientOrderId: id }), refused('aster_refused'));
+  assert.deepEqual([Number((await openRow('absent-old')).filled_usd), !!(await openRow('absent-old')).settled_at, await orderRows('absent-old')], [0, true, 0], 'never placed: released');
+  assert.deepEqual([(await openRow('absent-new')).settled_at, await orderRows('absent-new')], [null, 1], 'too soon to tell: still counted');
+  s.absent.clear();
 
   // A read-back settles an open only from Aster's answer for that very order.
   await s.ledger.query(`INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ('unread1', $1, $2, 'BTCUSDT', 1)`, [wallet, agent]);

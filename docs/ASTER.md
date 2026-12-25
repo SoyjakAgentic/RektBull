@@ -107,7 +107,8 @@ orders for them, within the terms their wallet signed. The key is free.
   so the trade service can read back how those orders ended with the grant's own key. It's shredded as soon as none is
   left unknown or being sent, or when the hour is up (an order still unknown then stays unknown, counted at its full amount, and is
   read back only by a later grant of the same Aster account). If the signing service can't be told, the key is
-  shredded at once instead. While a later grant of the same Aster account is on, reads use its key first, which Aster
+  shredded instead, without the hour; if that fails too (the signing service unreachable), it's tried again on each
+  pass until it succeeds, and until then the key is still held, sealed, by the signing service. While a later grant of the same Aster account is on, reads use its key first, which Aster
   still lists as the account's. At most
   `HL_AGENT_KEYS_PER_ACCOUNT_DAY` keys an account a day, and `HL_AGENT_KEYS_MAX` open at once, counted with
   Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`) and in
@@ -132,7 +133,7 @@ orders for them, within the terms their wallet signed. The key is free.
   the key or holds a signed request.
 - **What the signing service signs**, on its own reads, never on the trade service's word: nothing until Aster lists
   the key among the account's agents (`GET /fapi/v3/agent`) as approved (perps only, no spot or withdrawals, RektBull's
-  address, ending no later than the terms); reads of the account; isolated margin and leverage within the terms' cap;
+  address, ending at most an hour after the terms; opens still stop when the terms end); reads of the account; isolated margin and leverage within the terms' cap;
   an open only as a limit order, immediate-or-cancel, within the band of the mark (the mark and index agreeing), in a
   market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours exactly (a
   buy counted at its limit price, the most it can pay; a short, which fills at its limit or higher, at its limit over
@@ -163,7 +164,9 @@ orders for them, within the terms their wallet signed. The key is free.
   stops counting against the 24 hours. Its held record is saved in the same transaction as its reservation against the
   24 hours (both or neither), and a drop removes the record and the reservation together, so one cut short stays held,
   still counted, for the next sweep; an open taken to be sent counts in full until Aster's answer or a read-back says
-  what it filled. So a hold lost while the signing service checked, and so maybe a revoke or a
+  what it filled. A read-back that Aster answers with no such order (-2013) 15 minutes after the open was signed means
+  it was never placed (Aster takes a signed request only within 60 seconds of its nonce, set when it's signed), so it
+  stops counting then and leaves the record of the key's orders; sooner, it still counts (#247 review). So a hold lost while the signing service checked, and so maybe a revoke or a
   stop gone through meanwhile, sends nothing. Closes, cancels and margin settings go in one step: stopping never
   blocks an exit. A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
   to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the
