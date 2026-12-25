@@ -2,7 +2,7 @@
 // Made by scripts/medusa.mjs from test/MemeBudgets.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
 pragma solidity 0.8.24;
 
-import {MemeBudgetsInvariantTest} from "../../test/MemeBudgets.invariant.t.sol";
+import {MemeBudgetsInvariantTest} from "../test/MemeBudgets.invariant.t.sol";
 
 /// MemeBudgetsInvariantTest for Medusa: the handler's steps, and each invariant as a property checked after every call.
 contract MemeBudgetsMedusa is MemeBudgetsInvariantTest {

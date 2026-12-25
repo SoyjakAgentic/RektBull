@@ -2,7 +2,7 @@
 // Made by scripts/medusa.mjs from test/MemeRouter.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
 pragma solidity 0.8.24;
 
-import {MemeRouterInvariantTest} from "../../test/MemeRouter.invariant.t.sol";
+import {MemeRouterInvariantTest} from "../test/MemeRouter.invariant.t.sol";
 
 /// MemeRouterInvariantTest for Medusa: the handler's steps, and each invariant as a property checked after every call.
 contract MemeRouterMedusa is MemeRouterInvariantTest {

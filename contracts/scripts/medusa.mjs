@@ -3,22 +3,26 @@
  * and the same invariants Hardhat's fuzzer runs, explored by a second engine that keeps the call sequences reaching
  * new code and builds on them.
  *
- *   node scripts/medusa.mjs write            writes fuzz/medusa/<Suite>Medusa.sol and <Suite>.json from the suites
+ *   node scripts/medusa.mjs write            writes fuzz/medusa/<Suite>Medusa.sol and <Suite>.json from the suites,
+ *                                            and fuzz/test/'s link to each suite
  *   node scripts/medusa.mjs check            fails if those files aren't what `write` makes (CI)
  *   node scripts/medusa.mjs run <Suite> [s]  fuzzes one suite for s seconds (default the config's); fails on any
  *                                            broken property
  *
  * Each harness inherits its suite, runs its setUp() in the constructor, forwards every handler step and turns each
  * invariant_X into a property_X Medusa checks after every call. `run` needs medusa, crytic-compile and Foundry's
- * forge on the PATH (CI pins their versions: .github/workflows/test.yml) and builds with foundry.toml.
+ * forge on the PATH (CI pins their versions: .github/workflows/fuzz.yml) and builds with fuzz/foundry.toml.
  */
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, readdirSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, mkdirSync, existsSync, lstatSync, readlinkSync, symlinkSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = join(ROOT, 'fuzz', 'medusa');
+// Foundry's root is fuzz/ (fuzz/foundry.toml), and every source must be inside it: fuzz/contracts and fuzz/node_modules
+// are links to ../, and fuzz/test holds a link to each invariant suite (only those, not the JavaScript tests).
+const LINKS = join(ROOT, 'fuzz', 'test');
 const SECONDS = 300; // a run on a pull request; the weekly run passes more
 
 /** The body of `contract Name ... { ... }` in src (braces balanced; the suites have no braces in strings). */
@@ -74,7 +78,7 @@ export function harness(s) {
     `// Made by scripts/medusa.mjs from test/${s.file}: don't edit (node scripts/medusa.mjs write).`,
     s.pragma,
     '',
-    `import {${s.test}} from "../../test/${s.file}";`,
+    `import {${s.test}} from "../test/${s.file}";`, // fuzz/test/<suite> is a link to it (LINKS)
     '',
     `/// ${s.test} for Medusa: the handler's steps, and each invariant as a property checked after every call.`,
     `contract ${s.name}Medusa is ${s.test} {`,
@@ -151,6 +155,20 @@ export function config(s) {
   }, null, 2) + '\n';
 }
 
+const linkTarget = s => join('..', '..', 'test', s.file);
+
+/** The suites' links in fuzz/test/ that are missing, point elsewhere, or are left over. */
+function staleLinks() {
+  const want = new Map(suites().map(s => [s.file, linkTarget(s)]));
+  const have = existsSync(LINKS) ? readdirSync(LINKS) : [];
+  const bad = have.filter(f => {
+    const p = join(LINKS, f);
+    return !want.has(f) || !lstatSync(p).isSymbolicLink() || readlinkSync(p) !== want.get(f);
+  });
+  const missing = [...want.keys()].filter(f => !have.includes(f));
+  return [...bad, ...missing].map(f => join(LINKS, f));
+}
+
 function files() {
   return suites().flatMap(s => [[join(OUT, `${s.name}Medusa.sol`), harness(s)], [join(OUT, `${s.name}.json`), config(s)]]);
 }
@@ -180,11 +198,15 @@ const [cmd, ...rest] = process.argv.slice(2);
 if (cmd === 'write') {
   mkdirSync(OUT, { recursive: true });
   for (const [path, text] of files()) writeFileSync(path, text);
+  mkdirSync(LINKS, { recursive: true });
+  for (const f of readdirSync(LINKS)) rmSync(join(LINKS, f));
+  for (const s of suites()) symlinkSync(linkTarget(s), join(LINKS, s.file));
 } else if (cmd === 'check') {
   const stale = files().filter(([path, text]) => !existsSync(path) || readFileSync(path, 'utf8') !== text).map(([p]) => p);
   const made = new Set(files().map(([p]) => p));
   // Medusa's own output (its corpus, crytic-compile's export) is ignored by git; only harnesses and configs count.
   const extra = existsSync(OUT) ? readdirSync(OUT).filter(f => /\.(sol|json)$/.test(f)).map(f => join(OUT, f)).filter(p => !made.has(p)) : [];
+  stale.push(...staleLinks());
   if (stale.length || extra.length) {
     console.error(`fuzz/medusa/ is out of step with test/*.invariant.t.sol: run node scripts/medusa.mjs write\n${[...stale, ...extra].join('\n')}`);
     process.exit(1);

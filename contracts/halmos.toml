@@ -1,8 +1,0 @@
-# Halmos (fuzz/halmos/, docs/SECURITY_SCANNING.md "Fuzzing and symbolic checks"): `halmos` from here runs every check.
-[global]
-# Foundry's build (foundry.toml).
-forge-build-out = "out-forge"
-# Every loop in full: the rolling period walks all MAX_BUYS (32) of a budget's slots.
-loop = 40
-# Only the symbolic checks (fuzz/halmos/), not the invariant suites the Medusa harnesses import.
-match-contract = "Halmos$"

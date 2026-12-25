@@ -2,9 +2,9 @@
 pragma solidity 0.8.24;
 
 import {Test} from "forge-std/Test.sol";
-import {RektBullMemeBudgets} from "../../contracts/RektBullMemeBudgets.sol";
-import {MockWrappedNative} from "../../contracts/test/MemeMocks.sol";
-import {MockFourToken, MockCloner, MockFourManager} from "../../contracts/test/BudgetMocks.sol";
+import {RektBullMemeBudgets} from "../contracts/RektBullMemeBudgets.sol";
+import {MockWrappedNative} from "../contracts/test/MemeMocks.sol";
+import {MockFourToken, MockCloner, MockFourManager} from "../contracts/test/BudgetMocks.sol";
 
 /**
  * Halmos (a16z's symbolic checker) on Meme Budgets' limits: each check_ holds for every value of its arguments, not
@@ -13,7 +13,7 @@ import {MockFourToken, MockCloner, MockFourManager} from "../../contracts/test/B
  * with a low-level call and asserts it failed. The same four.meme stand-ins as test/MemeBudgets.invariant.t.sol: one budget, open, with
  * one buy already made.
  *
- *   halmos --contract MemeBudgetsHalmos     (from contracts/; scripts/halmos.mjs runs every check, as CI does)
+ *   halmos --contract MemeBudgetsHalmos     (from contracts/fuzz/; `halmos` alone runs every check, as CI does)
  */
 contract MemeBudgetsHalmos is Test {
     RektBullMemeBudgets budgets;

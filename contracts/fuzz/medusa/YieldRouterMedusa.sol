@@ -2,7 +2,7 @@
 // Made by scripts/medusa.mjs from test/YieldRouter.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
 pragma solidity 0.8.24;
 
-import {YieldRouterInvariantTest} from "../../test/YieldRouter.invariant.t.sol";
+import {YieldRouterInvariantTest} from "../test/YieldRouter.invariant.t.sol";
 
 /// YieldRouterInvariantTest for Medusa: the handler's steps, and each invariant as a property checked after every call.
 contract YieldRouterMedusa is YieldRouterInvariantTest {

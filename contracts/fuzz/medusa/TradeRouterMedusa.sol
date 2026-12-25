@@ -2,7 +2,7 @@
 // Made by scripts/medusa.mjs from test/TradeRouter.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
 pragma solidity 0.8.24;
 
-import {TradeRouterInvariantTest} from "../../test/TradeRouter.invariant.t.sol";
+import {TradeRouterInvariantTest} from "../test/TradeRouter.invariant.t.sol";
 
 /// TradeRouterInvariantTest for Medusa: the handler's steps, and each invariant as a property checked after every call.
 contract TradeRouterMedusa is TradeRouterInvariantTest {

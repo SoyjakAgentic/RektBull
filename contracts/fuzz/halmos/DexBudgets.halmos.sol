@@ -2,8 +2,8 @@
 pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
-import {RektBullDexBudgets} from "../../contracts/RektBullDexBudgets.sol";
-import {DexInvWrapped, DexInvCoin, DexInvPair, DexInvFactory} from "../../contracts/test/DexInvariantMocks.sol";
+import {RektBullDexBudgets} from "../contracts/RektBullDexBudgets.sol";
+import {DexInvWrapped, DexInvCoin, DexInvPair, DexInvFactory} from "../contracts/test/DexInvariantMocks.sol";
 
 /**
  * Halmos (a16z's symbolic checker) on DEX Budgets' limits: each check_ holds for every value of its arguments. Halmos

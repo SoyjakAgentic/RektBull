@@ -59,7 +59,7 @@ invariant checked after every step. Two more engines run on top, as free tools i
   end; no sale after the sale window; and the owner's withdrawal is never blocked, at any time, budget open, ended or
   cancelled. For Meme Budgets also: no buy over the total or the period's amount, and no buy past the period's count.
   Halmos can't reason about ECDSA, so DEX Budgets' signature checks are left to the fuzzers (forged and reused
-  signatures in `DexBudgets.invariant.t.sol`). `halmos` from `contracts/` runs them (`contracts/halmos.toml`); after
+  signatures in `DexBudgets.invariant.t.sol`). `halmos` from `contracts/fuzz/` runs them (`halmos.toml` there); after
   the build they take under a minute. Each check was tried against a contract with its rule taken out, and failed.
 
 When DEX Budgets' suite was written (24 December 2026), each of the contract's checks was taken out in turn (the
@@ -67,9 +67,12 @@ period's amount and count, the total, the term, the sale window, the floor, the 
 signature), and an invariant failed each time. The one check left untested is the refund of quote asset a buy didn't
 use, which a v2 pool never leaves. Medusa found the missing sale window too.
 
-Both build with Foundry (`contracts/foundry.toml`: the compilers and settings of `hardhat.config.js`, solc 0.8.24 and
-0.8.39 for DEX Budgets, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
-apply the contract size limit), and only for these; deployments and the other tests use Hardhat. Not run: Echidna
+Both build with Foundry (`contracts/fuzz/foundry.toml`: the compilers and settings of `hardhat.config.js`, solc 0.8.24
+and 0.8.39 for DEX Budgets, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
+apply the contract size limit), and only for these. Its root is `contracts/fuzz/`, so that Slither, which looks for a
+framework's config from `contracts/` upwards, doesn't build with it. `fuzz/contracts` and `fuzz/node_modules` are links
+to `contracts/`'s, and `fuzz/test/` links each invariant suite (`scripts/medusa.mjs write` makes those links). The
+deployments and the other tests use Hardhat. Not run: Echidna
 (Medusa is its successor, by the same team), Certora (free for this, but its rules are written by hand in its own
 language; a later step), and MythX (retired).
 
@@ -79,9 +82,9 @@ language; a later step), and MythX (retired).
 pip install semgrep==1.185.0 && node scripts/semgrep.mjs
 go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks git --redact --config .gitleaks.toml .
 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r .
-# Medusa and Halmos, from contracts/ (with Foundry 1.10.1's forge on the PATH):
-pip install crytic-compile==0.4.2 && node scripts/medusa.mjs run MemeBudgets 300   # medusa 1.5.1 on the PATH
-pip install halmos==0.3.3 && halmos
+# Medusa and Halmos (with Foundry 1.10.1's forge, and Medusa 1.5.1, on the PATH):
+cd contracts && pip install crytic-compile==0.4.2 && node scripts/medusa.mjs run MemeBudgets 300
+cd contracts/fuzz && pip install halmos==0.3.3 && halmos
 ```
 
 ## When a scanner fails

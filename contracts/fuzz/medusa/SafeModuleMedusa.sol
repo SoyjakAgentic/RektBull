@@ -2,7 +2,7 @@
 // Made by scripts/medusa.mjs from test/SafeModule.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
 pragma solidity 0.8.24;
 
-import {SafeModuleInvariantTest} from "../../test/SafeModule.invariant.t.sol";
+import {SafeModuleInvariantTest} from "../test/SafeModule.invariant.t.sol";
 
 /// SafeModuleInvariantTest for Medusa: the handler's steps, and each invariant as a property checked after every call.
 contract SafeModuleMedusa is SafeModuleInvariantTest {
