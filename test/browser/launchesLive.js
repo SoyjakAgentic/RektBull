@@ -160,7 +160,7 @@ require('../../src/services/liveLaunches').live = async ({ chain }) => {
     await page.locator('#v-new .live-top strong', { hasText: 'PUMPY' }).waitFor();
     assert.match(await page.textContent('#v-new li:first-child'), /pump\.fun.*No mint or freeze authority left/s);
     assert.equal(await page.getAttribute('#v-new li:first-child a.primary', 'href'), `/trade?chain=solana&token=${SOLMINT}&side=buy#trade-card`, 'a Solana buy on the Trade desk');
-    assert.equal(await page.getAttribute('#v-new li:first-child a:not(.primary)', 'href'), `/safety?chain=solana&token=${SOLMINT}#check-card`, 'a Solana token is looked at on the Safety desk');
+    assert.equal(await page.getAttribute('#v-new li:first-child a:not(.primary)', 'href'), `/token?chain=solana&token=${SOLMINT}`, 'a Solana token has its own token page');
     assert.match(await page.textContent('#v-near li:first-child'), /89\.4%.*58\.5 SOL in the curve/s);
     if (process.env.SCREENSHOT_SOLANA) await page.locator('#live-card').screenshot({ path: process.env.SCREENSHOT_SOLANA });
     console.log('✔ Solana: pump.fun\'s new coins with what the mint says, curves with SOL raised, links to Solana trades and checks');
