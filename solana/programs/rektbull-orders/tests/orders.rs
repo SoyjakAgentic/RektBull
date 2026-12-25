@@ -628,7 +628,7 @@ impl Rng {
 fn random_sequences_keep_the_invariants() {
     let mut fills_ok = 0u32;
     let mut refused = 0u32;
-    for seed in 1..=64u64 {
+    for seed in 1..=96u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut wd = World::new();
         let bob = Keypair::new();

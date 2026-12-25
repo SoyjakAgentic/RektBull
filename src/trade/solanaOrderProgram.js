@@ -282,12 +282,13 @@ function checkInstruction({ checker, signature, message }) {
 }
 
 /**
- * withdraw_position, signed by the owner: everything the hold has of the coin to the owner's own account for it, the
- * coin's position (when open) closed, its rent to `payer` (the position's payer; needed only when one is open).
+ * withdraw_position, signed by the owner: everything in the hold's account for the coin (`holdAccount`) to the owner's
+ * own account for it, the coin's position (when open) closed, its rent to `payer` (the position's payer; needed only
+ * when one is open), or to the owner when the payer's address is a program (second Opus audit, SO2-5).
  */
 function withdrawPosition({ program, owner, hold, mint, holdAccount, ownerAccount, tokenProgram, position, payer = null }) {
   const accounts = [
-    { address: k.address(owner), role: R.READONLY_SIGNER }, r(hold), r(mint), w(holdAccount), w(ownerAccount), r(tokenProgram), w(position),
+    ws(owner), r(hold), r(mint), w(holdAccount), w(ownerAccount), r(tokenProgram), w(position),
     payer ? w(payer) : r(program),
   ];
   return ix(program, accounts, DISC.withdrawPosition);

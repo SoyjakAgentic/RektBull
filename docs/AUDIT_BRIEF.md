@@ -643,3 +643,35 @@ user's hold") and its both-keys worst case are the owner's to correct (DB2-4).
 `contracts/config/<chain>.json` lists the Trade Router and the Safe Module
 under `awaitingAudit`, so the deploy pre-flight refuses both until the new
 audit's commit replaces `auditedCommit` and the entries are removed.
+
+### Second Opus audit: the Solana order program (25 December 2026)
+
+A second review of `solana/programs/rektbull-orders/src/lib.rs` (orders, budgets, `dex_buy` and `dex_sell`), assuming
+a stolen executor key, a stolen checker key, a stranger, and a hostile coin, pool or venue account. 0 Critical, 1 High,
+0 Medium, 1 Low, 3 Info. Every earlier fix held (the 121 earlier tests pass). Each proof is now a regression test
+(`solana/programs/rektbull-orders/tests/opus2_audit.rs`, with 8 `holds_*` tests of attacks that were tried and held).
+Please review each fix.
+
+| Finding | What changed | Regression test |
+|---|---|---|
+| **SO2-5** (High) A stolen executor key could make every withdrawal of a position it had opened fail, for good: it empties its own address and deploys a program there. `withdraw_position` credited the position's payer twice in one instruction, the hold account's rent through a Token CPI and the position's rent directly, and the runtime doesn't copy a CPI's change to an executable account back into the caller, so the instruction failed (`UnbalancedInstruction`). Nothing else moves the hold's coins. A sale that sells a position out had the same pattern | The hold account's rent goes into the position (an account of this program's, which is synced after the CPI), then the position's lamports go to the payer in one direct credit; when the payer's address is a program, to the owner instead (`WithdrawPosition.owner` is now writable; `src/trade/solanaOrderProgram.js` marks it so). The same in `sell()` | `so2_5_*`; `holds_the_owners_withdrawal_isnt_blocked_by_an_empty_payer` |
+| SO2-1 (Low) A SOL output (an order's sale, `budget_sell`, `dex_sell`) counted SOL that was in transit before the exchange call: a stolen executor key could top transit up to the user's minimum or floor in an earlier instruction and have the exchange pay the real proceeds elsewhere. The user still got their minimum or floor (the documented worst case), for free to the attacker | What transit and its wrapped-SOL output account hold at entry is measured, and what reaches the owner counts only up to what the exchange paid in beyond it, less the fee (F-2 does this for tokens). The SOL that was there still reaches the owner | `so2_1_*` (orders, budget sales, checked DEX sales), `so2_1_2_*` |
+| SO2-2 (Info) A curve buy's unwrap sent the executor everything in transit's wrapped-SOL account above `amount_in`, not only its rent | What that account held before the buy stays in transit and reaches the owner as unused input; the executor gets only the rent | `so2_2_*` |
+| SO2-3 (Info) `dex_sell` doesn't check `min_liquidity`; the docs stated the rule for DEX pools in general | Docs: the minimum is for buys, so a position can always be sold; the checker's least out bounds a sale's price (`BUDGET_ORDERS.md`, CLAUDE.md) | `info_so2_3_*` |
+| SO2-4 (Info) `withdraw_position` moves the hold account it's given, not "everything the hold has of the coin" | Docs and comments say so: the app passes the coin's own account, and any other account of the hold comes out with a second call (`BUDGET_ORDERS.md`, `lib.rs`, `solanaOrderProgram.js`) | `info_so2_4_*` |
+
+The audit also listed statements in the docs and comments that the findings made untrue ("nothing can stop" a
+withdrawal, "an exchange paying someone else fails the price check", "only the account's rent", the program header's
+venues); the fixes make the first three true again, and the rest are corrected. `tests/orders.rs`'
+`random_sequences_keep_the_invariants` now runs 96 sequences instead of 64 to keep its floor of 150 fills: some of the
+fills it counted before were SO2-1 itself (stray SOL in transit making up the user's minimum).
+
+Alongside the audit, the program got the tools the contracts have (docs/SECURITY_SCANNING.md, "Solana program"): a
+stateful fuzzer of budgets against a model (`tests/budget_fuzz.rs`), Kani proofs of the rolling window
+(`src/proofs.rs`), and Trail of Bits' Solana lints with a reviewed exceptions file (`solana/lints.triage.json`). None
+of them found SO2-5 or SO2-1, which depend on what the runtime does with a program's address and on SOL left in
+transit from outside the instruction.
+
+Not confirmed: SO2-1 against the real Jupiter, PumpSwap and DEX programs (whether a trader can name a receiving account
+outside transit; the repo has no saved copies of those programs), and SO2-5 on a live validator (proven on Agave 4.3.2
+in LiteSVM). Both fixes hold either way.

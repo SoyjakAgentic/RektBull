@@ -4,8 +4,8 @@
 //!
 //! - The user places an order (an account only they can create or close) and approves this program's
 //!   `delegate` address on the token account being sold, for the amount being sold.
-//! - The executor the user named (RektBull's trade key) fills it, in parts or at once, through pump.fun
-//!   or Jupiter. The input comes only from the order's owner, at most the order's size over all fills; the
+//! - The executor the user named (RektBull's trade key) fills it, in parts or at once, through pump.fun,
+//!   PumpSwap or Jupiter. The input comes only from the order's owner, at most the order's size over all fills; the
 //!   output, and any unused input, goes only to the owner; what reaches the owner must be at least the
 //!   user's price, pro rata, after RektBull's fee.
 //! - The fee is FEE_BPS (1%) at most, on the base-asset side (SOL, USDC, USDT), only to FEE_WALLET.
@@ -250,6 +250,16 @@ fn swap<'a, 'info>(
     // at the end, like everything left there; a budget sale counts it so it can't hide what was sold (third AI audit
     // re-review, N-1).
     let in_entry = if unwrap_in { 0 } else { a.transit_in.amount };
+    // On a curve buy, wrapped SOL already in that account isn't the executor's rent when it's unwrapped: it stays in
+    // transit and reaches the owner as unused input (second Opus audit, SO2-2).
+    let wsol_entry = if unwrap_in { a.transit_in.amount } else { 0 };
+    // SOL already in transit, or in its wrapped-SOL output account, isn't a SOL output's proceeds: it reaches the owner
+    // but doesn't count towards the minimum or the exit floor, as F-2 does for tokens (second Opus audit, SO2-1).
+    let native_entry = if output_native {
+        a.transit.lamports().checked_add(a.transit_out.map_or(0, |t| t.amount)).ok_or(OrderError::Math)?
+    } else {
+        0
+    };
     // What has reached the owner so far: measured again at the end.
     let owner_lamports_before = a.owner.lamports();
     let owner_out_before = match a.owner_out {
@@ -305,7 +315,7 @@ fn swap<'a, 'info>(
     let mut paid: u64 = 0;
     if unwrap_in {
         // Unwrap: close transit's wrapped-SOL account into transit; the account's rent goes back to the
-        // executor who opened it, the SOL stays for the venue.
+        // executor who opened it, the SOL stays for the venue (and what the account held before, SO2-2).
         let before = a.transit.lamports();
         token_interface::close_account(CpiContext::new_with_signer(
             a.input_token_program.to_account_info(),
@@ -317,7 +327,7 @@ fn swap<'a, 'info>(
             &[transit_seeds],
         ))?;
         let got = a.transit.lamports().checked_sub(before).ok_or(OrderError::Math)?;
-        let rent = got.checked_sub(amount_in).ok_or(OrderError::Math)?;
+        let rent = got.checked_sub(amount_in).and_then(|r| r.checked_sub(wsol_entry)).ok_or(OrderError::Math)?;
         send_lamports(a.transit, &a.executor, a.system_program, rent, transit_seeds)?;
     }
     // What the venue may use: transit's SOL (unwrapped) or transit's input tokens, measured before the call.
@@ -389,6 +399,8 @@ fn swap<'a, 'info>(
 
     // 4. The output to the owner (less the fee on the output side), and unused input back.
     let mut forwarded: u64 = u64::MAX;
+    // A SOL output's proceeds: what the venue paid in, less RektBull's fee on it (SO2-1).
+    let mut proceeds: u64 = 0;
     if output_native {
         if let Some(transit_out) = a.transit_out {
             // Unwrap: close transit's wrapped-SOL account into transit. Its rent goes back to the executor
@@ -409,8 +421,11 @@ fn swap<'a, 'info>(
             let rent = got.checked_sub(tw.amount).ok_or(OrderError::Math)?;
             send_lamports(a.transit, &a.executor, a.system_program, rent, transit_seeds)?;
         }
-        // Everything transit now holds is this fill's proceeds.
+        // Everything transit now holds goes to the owner (less the fee); only what the venue paid in, beyond what was
+        // there before, is this fill's proceeds (SO2-1).
         let out = a.transit.lamports();
+        let paid_in = out.saturating_sub(native_entry);
+        proceeds = if fee_on_output { paid_in - fee_of(paid_in) } else { paid_in };
         if fee_on_output {
             fee = fee_of(out);
             send_lamports(a.transit, &a.fee_wallet.to_account_info(), a.system_program, fee, transit_seeds)?;
@@ -486,7 +501,9 @@ fn swap<'a, 'info>(
     // 5. The minimum, on what actually reached the owner (a token that taxes transfers can't leave
     //    them short).
     let delivered = if output_native {
-        a.owner.lamports().checked_sub(owner_lamports_before).ok_or(OrderError::Math)?
+        // Never more than the venue's own proceeds: SOL that was in transit before reaches the owner but doesn't count
+        // (second Opus audit, SO2-1), as coins reaching the owner another way don't (N-2, below).
+        a.owner.lamports().checked_sub(owner_lamports_before).ok_or(OrderError::Math)?.min(proceeds)
     } else {
         let mut owner_out = a.owner_out.unwrap().clone();
         owner_out.reload()?;
@@ -1027,11 +1044,12 @@ pub mod rektbull_orders {
         Ok(())
     }
 
-    /// The owner withdraws a coin from their hold to their own account for it: everything the hold has of it.
+    /// The owner withdraws a coin from their hold to their own account for it: everything in the hold account given.
     /// Only the owner can, at any time, and nothing can stop it (not a budget, not an executor, not a pause). The
     /// coin's position address is always passed: when a position is open there, it closes too (its rent and the hold
-    /// account's back to the executor who paid them); when none is (coins someone sent to the hold), the coins come
-    /// out all the same.
+    /// account's back to the executor who paid them, or to the owner when the payer's address is a program: second Opus
+    /// audit, SO2-5); when none is (coins someone sent to the hold), the coins come out all the same. It moves the hold
+    /// account it's given (the coin's own, as the app passes; a second call moves any other).
     pub fn withdraw_position(ctx: Context<WithdrawPosition>) -> Result<()> {
         let a = &ctx.accounts;
         let owner_key = a.owner.key();
@@ -1060,8 +1078,12 @@ pub mod rektbull_orders {
             require_keys_eq!(payer.key(), p.payer, OrderError::BadFill);
             let mut held = a.hold_account.clone();
             held.reload()?;
-            close_if_empty(&held, &a.token_program, &payer.to_account_info(), &a.hold, hold_seeds)?;
-            close_program_account(&info, &payer.to_account_info())?;
+            // The hold account's rent goes into the position, then both to the payer in one direct credit: a credit
+            // through a token program CPI to an executable account isn't seen by this program afterwards, which would
+            // fail the withdrawal (SO2-5). A program at the payer's address gets nothing: the owner does.
+            close_if_empty(&held, &a.token_program, &info, &a.hold, hold_seeds)?;
+            let to = if payer.executable { a.owner.to_account_info() } else { payer.to_account_info() };
+            close_program_account(&info, &to)?;
         }
         Ok(())
     }
@@ -1245,9 +1267,11 @@ fn sell<'info>(
     emit!(BudgetSold { position: p.key(), owner: p.owner, mint: p.mint, sold, delivered: done.delivered, fee: done.fee, cost: cost_share, floor });
     if left == 0 {
         // Sold out: the hold's account for the coin (when empty) and the position are closed, their rent back to
-        // the executor who paid it.
-        close_if_empty(&hold_in, &a.token_program, &a.payer.to_account_info(), &a.hold, hold_seeds)?;
-        a.position.close(a.payer.to_account_info())?;
+        // the executor who paid it, through the position in one direct credit (or to the owner, when the payer's
+        // address is a program), as withdraw_position does (SO2-5).
+        close_if_empty(&hold_in, &a.token_program, &a.position.to_account_info(), &a.hold, hold_seeds)?;
+        let to = if a.payer.executable { a.owner.to_account_info() } else { a.payer.to_account_info() };
+        a.position.close(to)?;
     } else {
         let p = &mut a.position;
         p.amount = left;
@@ -1670,6 +1694,8 @@ pub struct CloseCheck<'info> {
 /// The owner's withdrawal of a coin from their hold.
 #[derive(Accounts)]
 pub struct WithdrawPosition<'info> {
+    /// Gets the rents when the position's payer is a program (SO2-5).
+    #[account(mut)]
     pub owner: Signer<'info>,
     /// CHECK: the owner's hold address: signs the coins' move to the owner.
     #[account(seeds = [HOLD_SEED, owner.key().as_ref()], bump)]
@@ -1940,3 +1966,7 @@ mod tests {
         assert_ne!(m, check_message(&k(1), &k(2), &k(3), &k(4), false, 5, 6, 7, 8), "the side is signed");
     }
 }
+
+// Kani proofs of the budgets' rolling window, for every input (src/proofs.rs, docs/SECURITY_SCANNING.md).
+#[cfg(kani)]
+mod proofs;
