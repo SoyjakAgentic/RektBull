@@ -212,10 +212,32 @@ test('scripts/build-site.js: the bucket\'s folders from the committed settings, 
     // CI checks the load balancer adds them before it uploads the pages (gcloud's descriptions of each backend).
     const lb = path.join(out, 'lb');
     fs.mkdirSync(lb);
-    const describe = over => { for (const [name, h] of Object.entries(site.LB_HEADERS)) fs.writeFileSync(path.join(lb, `${name}.json`), JSON.stringify({ name, customResponseHeaders: over[name] || h.map(x => x.replace(': ', ':')) })); };
-    const check = () => execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'build-site.js'), '--check-lb', lb], { stdio: 'pipe' }).toString();
+    // And the API's backend: serverless NEGs in the build's region for rektbull-api (gcloud's NEG descriptions in negs/).
+    const negUrl = r => `https://www.googleapis.com/compute/v1/projects/p/regions/${r}/networkEndpointGroups/rektbull-api-neg`;
+    const neg = (r, over = {}) => ({ selfLink: negUrl(r), region: `https://www.googleapis.com/compute/v1/projects/p/regions/${r}`, networkEndpointType: 'SERVERLESS', cloudRun: { service: 'rektbull-api' }, ...over });
+    const describe = (over, { groups = [negUrl('europe-west6')], negs = [neg('europe-west6')] } = {}) => {
+      for (const [name, h] of Object.entries(site.LB_HEADERS)) fs.writeFileSync(path.join(lb, `${name}.json`), JSON.stringify({ name, customResponseHeaders: over[name] || h.map(x => x.replace(': ', ':')), ...(name === 'rektbull-api' ? { backends: groups.map(group => ({ group })) } : {}) }));
+      fs.rmSync(path.join(lb, 'negs'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(lb, 'negs'));
+      negs.forEach((n, i) => fs.writeFileSync(path.join(lb, 'negs', `${i + 1}.json`), JSON.stringify(n)));
+    };
+    const run = args => execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'build-site.js'), '--check-lb', lb, ...args], { stdio: 'pipe' }).toString();
+    const check = () => run(['--region', 'europe-west6']);
     describe({});
-    assert.match(check(), /adds the headers/);
+    assert.match(check(), /adds the headers the site was built for, and sends the API to rektbull-api in europe-west6/);
+    assert.throws(() => run([]), /--region <region>/, 'the build\'s region is needed');
+    // The load balancer set up in one region, the build deploying to another: refused before anything goes live.
+    describe({}, { groups: [negUrl('us-central1')], negs: [neg('us-central1')] });
+    assert.throws(check, /backend .*regions\/us-central1\/.* isn't a network endpoint group in europe-west6/);
+    describe({}, { groups: [] , negs: [] });
+    assert.throws(check, /rektbull-api: no backends/);
+    describe({}, { negs: [] });
+    assert.throws(check, /rektbull-api-neg not read/);
+    describe({}, { negs: [neg('europe-west6', { cloudRun: { service: 'rektbull-worker' } })] });
+    assert.throws(check, /in europe-west6 for rektbull-worker, not serverless for rektbull-api in europe-west6/);
+    describe({}, { groups: [negUrl('europe-west6'), negUrl('us-central1')], negs: [neg('europe-west6'), neg('us-central1')] });
+    assert.throws(check, /us-central1.* isn't a network endpoint group in europe-west6/, 'every backend, not just one');
+    describe({});
     describe({ 'rektbull-api': ['X-Content-Type-Options: nosniff'] });
     assert.throws(check, /rektbull-api: no content-security-policy/);
     describe({ 'rektbull-site-pages': site.LB_HEADERS['rektbull-site-pages'].map(h => h.replace("script-src 'self';", "script-src 'self' https:;")) });

@@ -391,8 +391,9 @@ and through which route; RektBull never tips for them and never takes any of it.
   (the default).
   Use `{}` for none. Only `https://` URLs count.
 - **`SOLANA_JITO_URL`:** Jito's block engines, comma-separated. By default all
-  8 regions, nearest the trade service (us-central1) first: New York, Salt Lake
-  City, London, Dublin, Amsterdam, Frankfurt, Tokyo, Singapore. Use `off` for
+  8 regions, in this order: New York, Salt Lake City, London, Dublin, Amsterdam,
+  Frankfurt, Tokyo, Singapore. Once the region is chosen (docs/DEPLOY.md,
+  "Choosing the region"), set it with the nearest first. Use `off` for
   none.
 - **`SOLANA_JITO_TIP_MAX_LAMPORTS`:** the most one fill tips Jito (default 200,000).
 - **`HELIUS_SENDER_URL`:** Helius Sender's endpoint with RektBull's Helius key
