@@ -85,9 +85,12 @@ rent.)
    theirs, for the order's input token) to transit.
 3. With `unwrap_in`, transit's wrapped SOL is unwrapped first (pump.fun's
    curve is bought with SOL) and the account's rent goes back to the executor
-   who opened it. When the input is SOL, USDC or USDT, the 1% fee is charged
+   who opened it (only its rent: wrapped SOL that was already in it stays for
+   the owner, second Opus audit, SO2-2). When the input is SOL, USDC or USDT, the 1% fee is charged
    after the exchange call, on what the exchange used (`fee_on_used`): unused
-   input pays no fee.
+   input pays no fee. On a curve buy, what the exchange used and the fee
+   together are at most `amount_in`: SOL that was in transit before can't be
+   spent, so it reaches the owner as unused input.
 4. The exchange call (`venue_data`, with its accounts), signed by transit
    only. The delegate's address may not appear in it at all.
 5. The output to the owner: native SOL (everything transit holds, less a 1%
@@ -118,7 +121,7 @@ Jupiter v6 (`JUP6LkbZbj…`, any other token with a pool).
 | Only the order's owner can place or cancel it | The program (the order's address comes from the owner's key; the owner signs) | Can't invent orders or change one |
 | Only the executor the user named can fill it | The program | A leaked order is useless to anyone else |
 | Input comes only from the order's owner, at most the order's size over all fills, and never more than the user approved | The program (`filled_in`, the source's owner) and the token program (the approved amount) | Can't touch other tokens or other users |
-| Output and unused input go only to the owner | The program (balance checks; transit holds nothing between transactions) | An exchange paying someone else fails the price check |
+| Output and unused input go only to the owner | The program (balance checks; transit holds nothing between transactions) | An exchange paying someone else fails the price check: only what the exchange pays into transit counts, never what was there before, coins or SOL (third AI audit, F-2; second Opus audit, SO2-1) |
 | At least the user's price, pro rata, measured on what reaches them | The program | **Worst case: the order filled at the user's own price**, at a time of its choosing within the window |
 | Fee at most 1% (`FEE_BPS`), only to the fixed `FEE_WALLET`, on the base-asset side | The program (constants) | Can't raise or redirect it |
 | Only the three exchanges are called; only transit signs for them | The program (constant list) | Can't call anything else, or use users' approvals there |

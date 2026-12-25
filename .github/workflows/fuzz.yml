@@ -1,6 +1,7 @@
 name: fuzz
 # Two more engines on the contracts, next to Hardhat's own fuzzer in test.yml (docs/SECURITY_SCANNING.md, "Fuzzing and
-# symbolic checks"): Medusa on every invariant suite, and Halmos's symbolic checks of the budgets' limits. A short run on
+# symbolic checks"): Medusa on every invariant suite, and Halmos's symbolic checks of the budgets' limits. And Kani's
+# proofs of the Solana budgets' rolling window (the Solana fuzzer, tests/budget_fuzz.rs, runs with the program's tests). A short run on
 # each push; a long one on Mondays. Tools are pinned to releases at least two weeks old, their downloads to checksums,
 # and every action to a commit.
 on:
@@ -15,6 +16,8 @@ env:
   FOUNDRY_SHA256: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
   MEDUSA_VERSION: v1.5.1
   MEDUSA_SHA256: ddfe1517ae9028ef9fc331b00f5a6a9d5406f3fcd11a715d60c6b6fb3e4546d3
+  KANI_VERSION: 0.68.0
+  KANI_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
 jobs:
   medusa:
     # Medusa (Trail of Bits) on each test/*.invariant.t.sol, through the harnesses scripts/medusa.mjs makes from them.
@@ -84,3 +87,22 @@ jobs:
       - run: pip install halmos==0.3.3
       # Every check in fuzz/halmos/ (halmos.toml); fails on a counterexample or an error.
       - run: halmos
+
+  kani:
+    # Kani (model checking) on solana/programs/rektbull-orders/src/proofs.rs: the Solana budgets' rolling window keeps
+    # its count and amount limits, and never forgets a buy still in the window, for every input. Its bundle from the
+    # release, checked against its checksum.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: solana
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - name: Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          curl -sSfL -o /tmp/kani.tar.gz "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$KANI_SHA256  /tmp/kani.tar.gz" | sha256sum -c -
+          cargo kani setup --use-local-bundle /tmp/kani.tar.gz
+      - run: cargo kani -p rektbull-orders

@@ -28,7 +28,7 @@ anchor-spl = { version = "=0.32.3", default-features = false, features = ["token
 solana-sha256-hasher = "=2.3.0"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(kani)'] }
 
 [dev-dependencies]
 # The break-it tests (tests/orders.rs) run the compiled program on LiteSVM, an in-process Solana chain.

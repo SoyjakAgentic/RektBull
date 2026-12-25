@@ -17,6 +17,8 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
 | `medusa` (in `fuzz.yml`) | Medusa 1.5.1, Foundry 1.10.1 | Every invariant suite (`contracts/test/*.invariant.t.sol`), under a second, coverage-guided fuzzer: below | None: a broken property is a bug |
 | `halmos` (in `fuzz.yml`) | Halmos 0.3.3, Foundry 1.10.1 | The Meme Budgets and DEX Budgets limits, for every value of each check's arguments: below | None: a counterexample is a bug |
+| `solana-lints` (in `test.yml`) | Trail of Bits' Solana lints (crytic/solana-lints at e0f31e2), cargo-dylint 3.5.1 | The order program: arbitrary CPI, bump seeds, account closing, owner and signer checks, sysvars, type cosplay: below | `solana/lints.triage.json` |
+| `kani` (in `fuzz.yml`) | Kani 0.68.0 | The Solana budgets' rolling window, for every input: below | None: a counterexample is a bug |
 
 Every GitHub Action in the workflows is pinned to a commit (with its version in a comment), so a moved or hijacked
 tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updates to them, only for releases at least
@@ -76,6 +78,35 @@ deployments and the other tests use Hardhat. Not run: Echidna
 (Medusa is its successor, by the same team), Certora (free for this, but its rules are written by hand in its own
 language; a later step), and MythX (retired).
 
+## Solana program (added 25 December 2026)
+
+The order program (`solana/`) has the same three kinds of check as the contracts, with the second Opus audit
+(docs/AUDIT_BRIEF.md):
+
+- **A stateful fuzzer of budgets** (`tests/budget_fuzz.rs`, run with the program's own tests): random runs of buys on
+  PumpSwap and the curve, sales, time passing, the owner's cancels, withdrawals and approval changes, and what a
+  stranger or a hacked executor might try, on LiteSVM. A model written from BUDGET_ORDERS.md says whether each step
+  must go through and what it moves, and after every step the limits (per trade, the period's amount and count, the
+  total, the end date, the market-cap ceiling on what was paid, the exit floor) and the owner's rights (coins only to
+  their hold or wallet, cancel and withdraw never refused) are checked on the chain. 24 runs of 120 steps on each push
+  (about 16 seconds), and the test fails if they didn't reach every part of the model; `RB_FUZZ_RUNS`,
+  `RB_FUZZ_STEPS` and `RB_FUZZ_SEED` run more or replay one. 1,000 runs of 200 steps found nothing (25 December 2026).
+- **Kani** (model checking) proves `src/proofs.rs`: a buy is let through only with room for it in the period, in count
+  and amount, the slot it's remembered in holds no buy from the period, and it's refused only without room, for every
+  input. With time that never goes back, no span of the period ever holds more. The fee and rounding functions were
+  tried too and didn't finish in 30 minutes (128-bit division is hard for the solvers): their unit tests and the
+  fuzzer cover them, not a proof. `cargo kani -p rektbull-orders` from `solana/`.
+- **Trail of Bits' Solana lints** (`solana/scripts/lints.mjs`), for the Sealevel attacks. They're built for an older
+  nightly (2025-01-09) than the program's dependencies ask for; the script switches on the two library features those
+  use. Each lint was checked to fire on its own insecure examples on this set-up (24 of 24). Six are clean; the
+  signer-check lint's seven findings are accounts that sign through seeds or never sign (each reviewed in
+  `solana/lints.triage.json`).
+
+Also run by hand on 25 December 2026, not in CI: cargo-audit (RustSec), which found only the advisories already in
+`solana/osv-scanner.toml`, and Clippy's stricter lints (arithmetic, casts, indexing, `unwrap`), whose 67 warnings are
+all bounded before use or fail the transaction at worst (the release build has overflow checks). Radar (Auditware)
+wasn't run: it runs as a set of services in Docker.
+
 ## Running them yourself
 
 ```sh
@@ -85,6 +116,10 @@ go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanne
 # Medusa and Halmos (with Foundry 1.10.1's forge, and Medusa 1.5.1, on the PATH):
 cd contracts && pip install crytic-compile==0.4.2 && node scripts/medusa.mjs run MemeBudgets 300
 cd contracts/fuzz && pip install halmos==0.3.3 && halmos
+# The Solana program (from solana/): the fuzzer, Kani 0.68.0, and the lints (see solana/scripts/lints.mjs for the set-up)
+cargo test -p rektbull-orders --test budget_fuzz
+cargo kani -p rektbull-orders
+SOLANA_LINTS=/path/to/solana-lints node scripts/lints.mjs
 ```
 
 ## When a scanner fails

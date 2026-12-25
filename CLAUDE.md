@@ -178,8 +178,8 @@
   `dex_buy` and `dex_sell` (docs/BUDGET_ORDERS.md, "Solana DEX pools and launchpads") trade a budget, under the same
   limits and the same code, on Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools and Meteora DLMM, DAMM v2 and
   DBC: only those venues' own single-pool swaps, only in a pool their program owns between the coin and wrapped SOL (a
-  launchpad's: the coin's own curve), a DEX pool with at least the budget's `min_liquidity`, and every buy and every
-  sale needs the budget's checker's Ed25519 signature of that exact trade, once, minutes before: RektBull's checks key (KMS),
+  launchpad's: the coin's own curve), for a buy a DEX pool with at least the budget's `min_liquidity` (a position can always
+  be sold), and every buy and every sale needs the budget's checker's Ed25519 signature of that exact trade, once, minutes before: RektBull's checks key (KMS),
   used only by the checks service, never the executor's key. Anyone can open a pool at any price on a DEX, so the
   page must say that someone with both RektBull keys could spend the budget, within its limits, in pools they set up:
   **the most a user can lose is the budget**.

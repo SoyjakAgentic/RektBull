@@ -205,11 +205,16 @@ still the budget.
 ## Withdrawing
 
 `withdraw_position()`, signed by the owner only:
-- everything the hold has of the coin goes to the owner's own account for it;
+- everything in the hold's account for the coin that it's given (the coin's
+  own, as the app passes it) goes to the owner's own account for it; coins in
+  any other account of the hold come out with a second call;
 - the coin's position closes if one is open, so none is left behind with a cost
   for coins no longer held;
 - the hold account's rent and the position's go back to the executor who paid
-  them.
+  them, in one credit, or to the owner when the executor's address has become a
+  program. Before the second Opus audit (SO2-5), a stolen executor key could
+  deploy a program at its own address and make every withdrawal of a position it
+  had opened fail; now nothing at that address can.
 
 It needs no budget, no executor and no RektBull service, so a user can always
 get their coins out, even if RektBull disappeared.
@@ -745,8 +750,8 @@ Always against wrapped SOL: a budget spends wrapped SOL and its sales pay native
 | Everything a pump.fun budget has: per trade, per rolling period (amount and count), total, at most 30 days; only coins with no mint or freeze authority and no Token-2022 extension but metadata; the market-cap ceiling on what was paid; the coins only to the user's hold; sales only for SOL to the user, never below cost less `max_loss_bps` | The program, the same code as `budget_buy` and `budget_sell` |
 | Only one of the venue's own single-pool swaps (the table above), with transit as the trader and transit's signature only | The program |
 | Only a pool account owned by the venue's program, of its pool type (its discriminator; Raydium AMM v4's by size), recording the coin and wrapped SOL (on a launchpad: the coin as its base, wrapped SOL as the quote; Meteora DBC's pools don't record the quote coin, so the quote vault's own coin is checked), at the place in the swap's accounts where that venue takes its pool. The venue itself checks that the vaults it's given are that pool's | The program |
-| A DEX pool's wrapped-SOL vault (one of the swap's accounts, a token account of wrapped SOL) holds at least the budget's `min_liquidity`. A launchpad's curve sets its own price, so it has no minimum | The program |
-| **A second key's signature on every trade:** the budget names a `checker` (RektBull's checks key, KMS, never the executor's or the owner's; the program refuses either), and the instruction just before must be Solana's Ed25519 program checking the checker's signature of this exact trade: the program, the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out, and a sequence number (the budget's spend so far, or the position's coins); good for at most 15 minutes. The trade also creates a record at the SHA-256 of the signed message (`CheckUsed`, rent paid by the executor), so the same signature fails a second time even if the sequence number comes round again (Opus 5.5 audit, OS-2, OS-3); anyone may close the record after its deadline (`close_check`, the rent back to the executor), which the trade service does. The signature, key and message must all be inside that instruction. A position keeps its checker, so its sales still work after the budget is cancelled. A budget with no checker can't use these venues | The program (`verify_check`), and Solana, which refuses a transaction whose Ed25519 signature doesn't verify before any program runs |
+| For a buy, a DEX pool's wrapped-SOL vault (one of the swap's accounts, a token account of wrapped SOL) holds at least the budget's `min_liquidity`. A launchpad's curve sets its own price, so it has no minimum. A sale has no minimum, so a position can always be sold; the checker's least out bounds its price (second Opus audit, SO2-3) | The program |
+| **A second key's signature on every trade:** the budget names a `checker` (RektBull's checks key, KMS, never the executor's or the owner's; the program refuses either), and the instruction just before must be Solana's Ed25519 program checking the checker's signature of this exact trade: the program, the budget (a buy) or the position (a sale), the coin, the venue, the pool, the side, the amount, the least out, and a sequence number (the budget's spend so far, or the position's coins); good for at most 15 minutes. It doesn't sign the venue's instruction data or its other accounts: where the output goes is the program's own check (only what the venue pays into transit counts, and it goes only to the user's hold or the user; SO2-1). The trade also creates a record at the SHA-256 of the signed message (`CheckUsed`, rent paid by the executor), so the same signature fails a second time even if the sequence number comes round again (Opus 5.5 audit, OS-2, OS-3); anyone may close the record after its deadline (`close_check`, the rent back to the executor), which the trade service does. The signature, key and message must all be inside that instruction. A position keeps its checker, so its sales still work after the budget is cancelled. A budget with no checker can't use these venues | The program (`verify_check`), and Solana, which refuses a transaction whose Ed25519 signature doesn't verify before any program runs |
 | Which coins pass RektBull's checks, which wallets are copied, when to sell | The trade service, **not the program**: the page must say so |
 
 **The worst case,** which the page must state: someone with both RektBull keys could spend a budget, within its
