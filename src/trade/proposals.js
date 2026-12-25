@@ -207,6 +207,8 @@ async function load(account, id, client = db) {
 async function approve(account, id, input = {}) {
   const row = await load(account, id);
   if (row.status !== 'proposed') throw Object.assign(new Error(`this proposal is ${row.status}`), { status: 409 });
+  // A paused Trade desk stops buys at approval too: approving re-quotes and rebuilds the calls (the route answers 503 first).
+  if (row.side === 'buy') await require('../admin/services').refuseIfPaused('trade');
   if (Date.now() - new Date(row.created_at).getTime() > APPROVE_WINDOW_MINUTES * 60 * 1000) {
     await db.query(`UPDATE trade_proposals SET status = 'expired', finished_at = now() WHERE id = $1`, [id]);
     throw Object.assign(new Error('this proposal has expired; propose the trade again'), { status: 409 });

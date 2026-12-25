@@ -77,7 +77,10 @@ router.post('/v1/trading/trades', requireTradeWallet, tradeGate, guard(async (re
 router.post('/v1/trading/proposals', requireTradeWallet, tradeGate, guard(async (req, res) => res.status(201).json(await proposals.propose(req.account, req.body || {}))));
 router.get('/v1/trading/proposals', requireAuth, async (req, res) => res.json({ proposals: await proposals.list(req.account) }));
 router.get('/v1/trading/proposals/:id', requireAuth, async (req, res) => res.json(await proposals.get(req.account, req.params.id)));
-router.post('/v1/trading/proposals/:id/approve', currentWallets, guard(async (req, res) => res.json(await proposals.approve(req.account, req.params.id, req.body || {}))));
+// Approving re-quotes and rebuilds the wallet calls, so a pause stops approving a buy too (proposed before it); sales stay open.
+const proposalIsSell = async req => (await require('../config/db').query('SELECT side FROM trade_proposals WHERE id = $1 AND account_id = $2', [req.params.id, req.account.id]).catch(() => ({ rows: [] }))).rows[0]?.side === 'sell';
+const approveGate = (req, res, next) => proposalIsSell(req).then(sell => (sell ? next() : tradeGate(req, res, next)), next);
+router.post('/v1/trading/proposals/:id/approve', currentWallets, approveGate, guard(async (req, res) => res.json(await proposals.approve(req.account, req.params.id, req.body || {}))));
 // A Solana trade with the user's tip: their wallet signed it, RektBull sends it to the routes it tips (and the usual way).
 router.post('/v1/trading/proposals/:id/send', requireAuth, async (req, res) => res.json(await proposals.sendSigned(req.account, req.params.id, req.body?.transaction, { clickToPromptMs: req.body?.click_to_prompt_ms ?? null, public: req.body?.public === true })));
 router.post('/v1/trading/proposals/:id/submitted', requireAuth, async (req, res) => res.json(await proposals.submitted(req.account, req.params.id, req.body?.tx_hash, req.body?.click_to_prompt_ms, req.body?.step_hashes || null)));
