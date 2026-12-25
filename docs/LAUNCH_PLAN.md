@@ -280,7 +280,7 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `YIELD_AUTO_ENABLED`, `YIELD_ROUTERS` | | | **Unset** (automatic rebalancing stays off) |
 
 ```bash
-gcloud run services update rektbull-api --region=us-central1 \
+gcloud run services update rektbull-api --region=$REGION \
   --update-env-vars=PUBLIC_URL=https://rektbull.com,SIWE_URI=https://rektbull.com,SIWE_DOMAIN=rektbull.com
 ```
 
@@ -292,12 +292,14 @@ gcloud run services update rektbull-api --region=us-central1 \
 **A. Google Cloud (you, with Claude's commands)**
 
 1. Create the project and link billing. Set a **budget alert** (e.g. $50/month)
-   so a runaway cost shows up the same day.
+   so a runaway cost shows up the same day. Choose the region
+   (DEPLOY.md, "Choosing the region"), `export REGION=…` for every command
+   below, and set `_REGION` on the build trigger.
 2. Enable the APIs: Cloud Run, Cloud Build, Artifact Registry, Secret Manager.
    ```bash
    gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
      artifactregistry.googleapis.com secretmanager.googleapis.com
-   gcloud artifacts repositories create rektbull --repository-format=docker --location=us-central1
+   gcloud artifacts repositories create rektbull --repository-format=docker --location=$REGION   # the one region: DEPLOY.md, "Choosing the region"
    ```
 3. Service accounts, one per service, with only what each needs:
    ```bash
