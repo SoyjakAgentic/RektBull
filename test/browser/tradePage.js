@@ -143,6 +143,29 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.equal(await page.locator('#t-chart .lvl').count(), 0, 'no lines where exits aren\'t offered');
     console.log('✔ chart: the token\'s candles from its main pool, with their source, once the address is in');
 
+    // Kept fresh (the fast click): while the page is in use, a preview 20 s old is checked again quietly, with no
+    // "Checking…", so the click trades on a fresh one at once. Here the preview the page gets says it's 21 s old.
+    let aged = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      if (aged++ === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      await route.fulfill({ response: res, json: body });
+    });
+    const isPreview = r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/preview';
+    const first21 = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await first21;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(5, 5); // the user is on the page
+    await page.waitForRequest(isPreview, { timeout: 5000 });
+    assert.notEqual(await page.textContent('#trade-msg'), 'Checking…', 'a quiet refresh says nothing');
+    for (let i = 0; aged < 2 && i < 50; i++) await page.waitForTimeout(100); // the refresh has been answered
+    await page.waitForTimeout(1500); // and stays the only one while that preview is fresh
+    assert.equal(aged, 2, 'one refresh, then no more while it\'s fresh');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ kept fresh: a preview 20 s old is checked again quietly while the page is in use');
+
     await page.click('#go');
     await sentNow(2);
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
@@ -154,6 +177,12 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.equal(first.plan.one_click, true);
     assert.equal(first.plan.timing.previewed, true);
     assert.ok(first.plan.timing.click_to_prompt_ms >= 0 && first.plan.timing.click_to_prompt_ms < 10000, JSON.stringify(first.plan.timing));
+    // The page's own times: the checks as it waited for them, and the signing guard (this wallet has no batched calls,
+    // so its prompt came after the guard checked again), both inside the click's time to the wallet.
+    const pt = first.plan.timing.page;
+    assert.ok(Number.isInteger(pt.checks_ms) && Number.isInteger(pt.guard_ms), JSON.stringify(first.plan.timing));
+    assert.ok(first.plan.timing.click_to_prompt_ms >= pt.checks_ms, JSON.stringify(first.plan.timing));
+    assert.ok(Number.isInteger(first.plan.timing.steps.quote), 'each check\'s own time');
     console.log(`✔ one click: straight to the wallet (approval of USDC to AllowanceHolder, then the swap) in ${first.plan.timing.click_to_prompt_ms} ms; the trade shows as submitted`);
 
     // BNB Chain: its own base assets; a wallet that doesn't have the chain is asked to add it.

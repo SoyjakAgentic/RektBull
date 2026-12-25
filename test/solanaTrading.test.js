@@ -136,10 +136,13 @@ for (const name of Object.keys(TERMS)) {
 const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(BigInt(amount), 64); return [d.toString('base64'), 'base64']; };
 
 function stage(t, o = {}) {
-  const state = { built: [], sims: 0, sent: [] };
+  const state = { built: [], sims: 0, sent: [], jupiter: [] };
   jupiter.setTransport(async (p, params) => {
+    state.jupiter.push(p);
     if (p === '/build') {
       state.built.push(params);
+      await new Promise(r => setTimeout(r, 20)); // a firm quote takes a while: what starts alongside it starts first
+      state.jupiter.push('built');
       const name = params.inputMint === WSOL ? 'buy-pump' : 'sell-pump';
       const b = fixture(name);
       assert.equal(params.amount, String(TERMS[name][2]), 'the amount the fixture was built for');
@@ -584,7 +587,7 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
   t.after(() => db.getPool().end());
-  stage(t);
+  const staged = stage(t);
   const { createApp } = require('../src/app');
   const { issueToken } = require('../src/auth/siwe');
   const server = createApp().listen(0);
@@ -607,9 +610,17 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   const pv = await call(solToken, 'POST', '/v1/trading/preview', trade);
   assert.equal(pv.status, 200, JSON.stringify(pv.body));
   assert.equal(pv.body.plan.summary.fee.amount, '0.0001');
+  staged.jupiter.length = 0;
   const made = await call(solToken, 'POST', '/v1/trading/trades', { ...trade, seen: pv.body.seen });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.equal(made.body.calls.chain, 'solana');
+  // On a fresh preview of the same amount, the sale back is priced alongside the firm quote, not after it (a fast
+  // click), and every step's time is kept with the trade.
+  assert.deepEqual(staged.jupiter.slice(0, 3), ['/build', '/order', 'built'], JSON.stringify(staged.jupiter));
+  for (const step of ['settings', 'base_price', 'fee_wallet', 'balances', 'token_check', 'bundle_check', 'quote', 'sell_back', 'simulate']) {
+    assert.ok(Number.isInteger(made.body.plan.timing.steps[step]), `${step}: ${JSON.stringify(made.body.plan.timing)}`);
+  }
+  assert.equal(made.body.plan.timing.previewed, true);
   assert.ok(made.body.calls.transaction.length > 100);
   assert.equal(made.body.fees.speed, 'standard');
   const { rows: [row] } = await db.query('SELECT wallet, chain FROM trade_proposals WHERE id = $1', [made.body.id]);
@@ -617,8 +628,10 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
 
   assert.equal((await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: '0x' + 'ab'.repeat(32) })).status, 400, 'an EVM hash for a Solana trade');
   const sig = '3'.repeat(87);
-  const sent = await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: sig });
+  const sent = await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: sig, click_to_prompt_ms: 512, page_timing: { checks_ms: 430, guard_ms: 60 } });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const timing = (await db.query(`SELECT plan->'timing' AS t FROM trade_proposals WHERE id = $1`, [made.body.id])).rows[0].t;
+  assert.deepEqual([timing.click_to_prompt_ms, timing.page], [512, { checks_ms: 430, guard_ms: 60 }], 'the page\'s times, kept');
   assert.equal(sent.body.tx_hash, sig, 'the signature as sent: base58 is case-sensitive');
 
   // The trade service confirms it from the transaction's token balances, signed by the wallet; the fee counts as far

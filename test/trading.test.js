@@ -508,9 +508,30 @@ test('trading', async t => {
     assert.equal(one.plan.timing.previewed, true);
     assert.ok(one.plan.timing.prepare_ms >= 0);
     assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1000000'], ['quote', '100000000']]);
-    // The page says how long the click took to reach the wallet.
-    await proposals.submitted(account, one.id, '0x' + 'c1'.repeat(32), 840);
-    assert.equal((await proposals.get(account, one.id)).plan.timing.click_to_prompt_ms, 840);
+    // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
+    for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
+      assert.ok(Number.isInteger(one.plan.timing.steps[step]) && one.plan.timing.steps[step] >= 0, `${step}: ${JSON.stringify(one.plan.timing.steps)}`);
+    }
+    // The page says how long the click took to reach the wallet, and its own times: only known keys, as numbers.
+    await proposals.submitted(account, one.id, '0x' + 'c1'.repeat(32), 840, null, { checks_ms: 610.4, guard_ms: 95, extra: 5, bad: 'x' });
+    const sent = (await proposals.get(account, one.id)).plan.timing;
+    assert.equal(sent.click_to_prompt_ms, 840);
+    assert.deepEqual(sent.page, { checks_ms: 610, guard_ms: 95 });
+    // Times that aren't times are dropped (none over 10 minutes, none below 0).
+    const pv2 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    const t2 = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv2.seen });
+    await proposals.submitted(account, t2.id, '0x' + 'c2'.repeat(32), 'soon', null, { checks_ms: -1, guard_ms: 11 * 60 * 1000 });
+    const t2t = (await proposals.get(account, t2.id)).plan.timing;
+    assert.equal(t2t.click_to_prompt_ms, undefined);
+    assert.deepEqual(t2t.page, {});
+    // The admin dashboard's click speed: by chain, medians and the 95th percentile, and each check's own.
+    const speed = await require('../src/admin/dashboard').clickSpeed(1);
+    const base = speed.chains.find(c => c.chain === 'base');
+    assert.ok(base.trades >= 2 && base.on_a_preview >= 2, JSON.stringify(base));
+    assert.equal(base.click_to_wallet_p50, 840, 'one trade said how long it took');
+    assert.equal(base.guard_p50, 95);
+    assert.ok(base.steps.some(x => x.step === 'quote' && x.n >= 2), JSON.stringify(base.steps));
+    assert.match(speed.source, /trade_proposals\.plan\.timing/);
 
     // A preview over 30 seconds old isn't traded on; nor one of another trade; nor a garbled one.
     const old = { ...pv.seen, quoted_at: new Date(Date.now() - 31000).toISOString() };

@@ -79,8 +79,8 @@ router.get('/v1/trading/proposals', requireAuth, async (req, res) => res.json({ 
 router.get('/v1/trading/proposals/:id', requireAuth, async (req, res) => res.json(await proposals.get(req.account, req.params.id)));
 router.post('/v1/trading/proposals/:id/approve', currentWallets, guard(async (req, res) => res.json(await proposals.approve(req.account, req.params.id, req.body || {}))));
 // A Solana trade with the user's tip: their wallet signed it, RektBull sends it to the routes it tips (and the usual way).
-router.post('/v1/trading/proposals/:id/send', requireAuth, async (req, res) => res.json(await proposals.sendSigned(req.account, req.params.id, req.body?.transaction, { clickToPromptMs: req.body?.click_to_prompt_ms ?? null, public: req.body?.public === true })));
-router.post('/v1/trading/proposals/:id/submitted', requireAuth, async (req, res) => res.json(await proposals.submitted(req.account, req.params.id, req.body?.tx_hash, req.body?.click_to_prompt_ms, req.body?.step_hashes || null)));
+router.post('/v1/trading/proposals/:id/send', requireAuth, async (req, res) => res.json(await proposals.sendSigned(req.account, req.params.id, req.body?.transaction, { clickToPromptMs: req.body?.click_to_prompt_ms ?? null, pageTiming: req.body?.page_timing ?? null, public: req.body?.public === true })));
+router.post('/v1/trading/proposals/:id/submitted', requireAuth, async (req, res) => res.json(await proposals.submitted(req.account, req.params.id, req.body?.tx_hash, req.body?.click_to_prompt_ms, req.body?.step_hashes || null, req.body?.page_timing ?? null)));
 router.post('/v1/trading/proposals/:id/cancel', requireAuth, async (req, res) => res.json(await proposals.cancel(req.account, req.params.id)));
 
 /** The signed-in wallet's limits on the Trade Router, and whether it's a MetaMask smart account, read onchain. */
