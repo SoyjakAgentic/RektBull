@@ -317,10 +317,11 @@ test('trading', async t => {
     zeroex.setTransport(async (path, params) => {
       seen.push({ path, params });
       if (params.buyToken.toLowerCase() === VIRTUAL) {
-        return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(50n * 10n ** 18n), minBuyAmount: String(49n * 10n ** 18n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xc0ffee', value: '0' } };
+        return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(50n * 10n ** 18n), minBuyAmount: String(495n * 10n ** 17n), // 0x's minimum at the 1% slippage asked
+        issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xc0ffee', value: '0' } };
       }
       // Selling VIRTUAL the curve sale delivers in the same batch: 0x sees no balance yet.
-      return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '9000000', minBuyAmount: '8900000', issues: { balance: { actual: '0', expected: params.sellAmount }, simulationIncomplete: true }, transaction: { to: AH, data: '0xbeef', value: '0' } };
+      return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '9000000', minBuyAmount: '8910000', issues: { balance: { actual: '0', expected: params.sellAmount }, simulationIncomplete: true }, transaction: { to: AH, data: '0xbeef', value: '0' } };
     });
     const buy = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 })).id);
     assert.deepEqual(buy.plan.checks.map(c => c.check), ['launchpad', 'per_trade_amount', 'bundle', 'sell_back']);
@@ -332,12 +333,12 @@ test('trading', async t => {
     const [, , approveCurve, curveBuy] = buy.calls.calls;
     assert.equal(approveCurve.to, VIRTUAL);
     const [spender, allowance] = ERC20.decodeFunctionData('approve', approveCurve.data);
-    assert.deepEqual([spender.toLowerCase(), allowance], [lp.ADDR.frouterV3, 49n * 10n ** 18n], 'VIRTUAL approved to Virtuals\' FRouterV3, for exactly what the curve buy spends');
+    assert.deepEqual([spender.toLowerCase(), allowance], [lp.ADDR.frouterV3, 495n * 10n ** 17n], 'VIRTUAL approved to Virtuals\' FRouterV3, for exactly what the curve buy spends');
     assert.equal(curveBuy.to, lp.ADDR.bondingV5, 'bought on Virtuals\' current curve, BondingV5');
     const b = lp.BONDING.decodeFunctionData('buy', curveBuy.data);
-    assert.equal(b[0], 49n * 10n ** 18n, 'it spends the least the 0x swap delivers');
+    assert.equal(b[0], 495n * 10n ** 17n, 'it spends the least the 0x swap delivers');
     assert.equal(b[1].toLowerCase(), CURVE);
-    assert.equal(b[2], 49000n * 10n ** 18n * 99n / 100n, 'the curve\'s minimum, after your 1% slippage');
+    assert.equal(b[2], 49500n * 10n ** 18n * 99n / 100n, 'the curve\'s minimum, after your 1% slippage');
 
     chain.balances[CURVE] = 2000n * 10n ** 18n;
     const out = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'sell', token: CURVE, sell_fraction: 1 })).id);
@@ -403,9 +404,10 @@ test('trading', async t => {
     lp.fourMemeSellQuote = async (_t, n) => { const gross = n * E18 / 100_000_000n * 98n / 99n; return { funds: gross * 99n / 100n, fee: gross / 100n }; };
     zeroex.setTransport(async (path, params) => {
       seen.push({ path, params });
-      if (params.buyToken === NATIVE) return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(17n * E18 / 100n), minBuyAmount: String(16n * E18 / 100n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xc0ffee', value: '0' } };
+      if (params.buyToken === NATIVE) return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(1616n * E18 / 10000n), minBuyAmount: String(16n * E18 / 100n), // within the 1% slippage asked
+        issues: { allowance: { spender: AH } }, transaction: { to: AH, data: '0xc0ffee', value: '0' } };
       // Selling BNB the curve sale delivers in the same batch: 0x sees no balance yet.
-      return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '90000000000000000000', minBuyAmount: '89000000000000000000', issues: { balance: { actual: '0', expected: params.sellAmount } }, transaction: { to: AH, data: '0xbeef', value: params.sellAmount } };
+      return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '89890000000000000000', minBuyAmount: '89000000000000000000', issues: { balance: { actual: '0', expected: params.sellAmount } }, transaction: { to: AH, data: '0xbeef', value: params.sellAmount } };
     });
     const fmBuy = await proposals.approve(account, (await proposals.propose(account, { chain: 'bsc', side: 'buy', token: FM, base: 'USDT', amount_usd: 100 })).id);
     assert.deepEqual(fmBuy.plan.checks.map(c => c.check), ['launchpad', 'per_trade_amount', 'bundle', 'sell_back']);
