@@ -275,8 +275,10 @@ const env = {
   asterEnabled: process.env.ASTER_ENABLED === 'true',
   asterNetwork: process.env.ASTER_NETWORK === 'testnet' ? 'testnet' : 'mainnet',
   asterApiBase: /^https:\/\/[a-z0-9.-]+$/.test(process.env.ASTER_API_BASE || '') ? process.env.ASTER_API_BASE : '',
-  // RektBull's share of Aster's 2,400 weight a minute per IP; requests are refused past it.
-  asterWeightPerMinute: int(process.env.ASTER_WEIGHT_PER_MINUTE, 1800),
+  // RektBull's share of Aster's 2,400 weight a minute per IP, per process; requests are refused past it. The trade
+  // service (one instance) and the signing service (up to two) share one outbound address, so their defaults add up to
+  // under 2,400 there: 1,000 + 2 × 650 (#247 review). Elsewhere (the web service's own address) 1,800.
+  asterWeightPerMinute: int(process.env.ASTER_WEIGHT_PER_MINUTE, { trade: 1000, signer: 650 }[process.env.SERVICE_ROLE] || 1800),
   // Aster Code: RektBull's PUBLIC builder address (registered on Aster, holding at least 100 ASTER in its futures
   // account) and its rate per fill, as Aster takes it ("0.00025" = 0.025%, the owner, 6 December 2026; Aster's cap is 0.001 = 0.1%). Unset address:
   // orders carry no builder and no RektBull fee.
@@ -349,7 +351,7 @@ const env = {
   hlWeightPerMinute: int(process.env.HL_WEIGHT_PER_MINUTE, 1000),
   // The perps pages' charts (src/charts/candles.js, docs/CHARTS.md): candle reads a minute, per venue and process, kept
   // well under each venue's budget so charts never take the reads trading needs. Hyperliquid's weigh 20 each (15 is 300
-  // of HL_WEIGHT_PER_MINUTE's 1,000), Aster's 2 (60 is 120 of ASTER_WEIGHT_PER_MINUTE's 1,800); GMX's API has no weights.
+  // of HL_WEIGHT_PER_MINUTE's 1,000), Aster's 2 (60 is 120 of ASTER_WEIGHT_PER_MINUTE's 1,000 in the trade service, 1,800 elsewhere); GMX's API has no weights.
   chartHlReadsPerMinute: int(process.env.CHART_HL_READS_PER_MINUTE, 15),
   chartAsterReadsPerMinute: int(process.env.CHART_ASTER_READS_PER_MINUTE, 60),
   chartGmxReadsPerMinute: int(process.env.CHART_GMX_READS_PER_MINUTE, 60),

@@ -144,7 +144,14 @@ orders for them, within the terms their wallet signed. The key is free.
   Aster's answer for that very order. Each request carries the time the trade service waits for it (`send_by`, 15
   seconds); the signing service checks it last, after every read it makes, and sends nothing after it (at most 15
   seconds after it got the request, whatever it was told), so it never sends what the trade service has already given
-  up on. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
+  up on; and it sends no open once the user's terms have ended, checked at that same last moment (a refused open is
+  let go as never placed). A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
+  to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the
+  trade service makes for a close (it says so), are protective in the signing service as in the trade service
+  (`usage.protective`, docs/FREE_TIER.md): a provider's daily limit never refuses them. Whether an order is a close is
+  read from what's sent (`reduceOnly` or `closePosition`), never from a flag. Aster allows 2,400 request weight a
+  minute per address, and the trade and signing services share one: unset, `ASTER_WEIGHT_PER_MINUTE` is 1,000 in the
+  trade service and 650 in each of the signing service's two instances at most. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
 - **The terms are enforced by the signing service, not onchain and not by Aster.** The page says so, and that the most a
   user can lose is the margin in their Aster account.
 - **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep

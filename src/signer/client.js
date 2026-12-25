@@ -73,7 +73,8 @@ const asterSigner = () => require('./aster');
  * A refusal by Aster itself comes back as a SignerRefused with code 'aster_refused' and `aster` ({ code, status }):
  * nothing was placed. No answer (SignerUnavailable) may mean it was sent.
  */
-const asterSend = req => call('/internal/signer/aster/send', req, b => asterSigner().send(b));
+// A read the trade service makes for a close says so: the signing service counts it as protective too (#247 review).
+const asterSend = req => call('/internal/signer/aster/send', { ...req, ...(require('../providers/usage').isProtective() ? { protective: true } : {}) }, b => asterSigner().send(b));
 const asterSendTerms = body => call('/internal/signer/aster/terms', body, b => asterSigner().receiveTerms(b));
 const asterMakeKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'aster' }));
 const asterShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/aster/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'aster' }));

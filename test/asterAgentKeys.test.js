@@ -343,7 +343,55 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   assert.equal(n.n, toAster + 1); assert.equal(k.n, toAster + 1);
   assert.equal(s.kms.wrap.decrypts, toAster + 1, 'the key opened once per signature');
 
+  // A close or a cancel is protective in the signing service too: a provider's daily limit never refuses it, or the
+  // reads it needs here, where other calls stop short of it (#247 review).
+  const usage = require('../src/providers/usage');
+  const env = require('../src/config/env');
+  const limits = { ...env.providerDailyLimits };
+  t.after(() => { env.providerDailyLimits = limits; });
+  const day = new Date().toISOString().slice(0, 10);
+  env.providerDailyLimits = { ...limits, 'aster-trade': Math.max(1, usage._counts.get(`aster-trade|${day}`) || 0) };
+  await assert.rejects(req('positions', { symbol: 'BTCUSDT' }), err => err.isProviderLimit === true, 'a read for nothing protective stops short of the limit');
+  await req('positions', { symbol: 'BTCUSDT' }, { protective: true }); // the trade service's read for a close
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit3' });
+  await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit3' });
+  await assert.rejects(req('order', open()), err => err.isProviderLimit === true, 'an open isn\'t protective');
+  env.providerDailyLimits = limits;
+
+  // An approval on Aster that outlasts the user's terms blocks opens, never a close or a cancel (#247 review).
+  approve({ expired: until + 2 * DAY });
+  await assert.rejects(req('order', open()), refused('agent_not_approved'));
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit4' });
+  await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit4' });
+
+  // Terms that end while an open is checked: it's refused at the last moment, and nothing reaches Aster (#247 review).
+  const shortUntil = Date.now() + 1500;
+  const brief = await asterKeys.signedTerms(a.user, { agent, limits: { ...LIMITS, max_day_usd: 100000 }, validUntil: shortUntil });
+  await signer.receiveTerms(brief);
+  approve({ expired: shortUntil });
+  const slow = s.ledger.query;
+  let keyReads = 0; // the last of the open's key reads, just before sending, is the slow one (its approval read comes first)
+  s.ledger.query = async function (sql, ...rest) { if (/SELECT shredded_at FROM signer\.agent_keys/.test(sql) && ++keyReads > 1) await new Promise(r => setTimeout(r, Math.max(0, shortUntil - Date.now()) + 50)); return slow.call(this, sql, ...rest); };
+  const late = open();
+  const sentThen = s.sent.length;
+  await assert.rejects(req('order', late, { terms_issued_at: brief.terms.issuedAt, send_by: Date.now() + 10000 }), refused('terms_ended'));
+  s.ledger.query = slow;
+  assert.equal(s.sent.slice(sentThen).filter(x => x.method === 'POST' && x.path === '/fapi/v3/order').length, 0, 'nothing opened after the terms ended');
+  const { rows: [left] } = await s.ledger.query('SELECT filled_usd, settled_at FROM signer.aster_opens WHERE client_id = $1', [late.newClientOrderId]);
+  assert.ok(left.settled_at && Number(left.filled_usd) === 0, 'its reservation is let go as never placed');
+  const { rows: noRecord } = await s.ledger.query('SELECT 1 FROM signer.aster_orders WHERE client_id = $1', [late.newClientOrderId]);
+  assert.equal(noRecord.length, 0, 'and it leaves nothing to cancel');
+
   // Shredded: nothing more is signed with it.
   await keystore.shred({ venue: 'aster', key_id: made.key_id, account_id: String(a.id), reason: 'test' });
   await assert.rejects(req('positions', {}), refused('agent_key_disabled'));
+});
+
+test('Aster\'s request budget is split between the services that share RektBull\'s outbound address (#247 review)', () => {
+  const { execFileSync } = require('node:child_process');
+  const budget = role => Number(execFileSync(process.execPath, ['-e', "process.stdout.write(String(require('./src/config/env').asterWeightPerMinute))"], { cwd: require('node:path').join(__dirname, '..'), env: { ...process.env, SERVICE_ROLE: role, ASTER_WEIGHT_PER_MINUTE: '' } }));
+  const [trade, signer, web] = [budget('trade'), budget('signer'), budget('web')];
+  // One trade instance and up to two signing service instances (cloudbuild.yaml), under Aster's 2,400 a minute per IP.
+  assert.ok(trade + 2 * signer < 2400, `${trade} + 2 × ${signer}`);
+  assert.equal(web, 1800, 'the web service has its own address');
 });

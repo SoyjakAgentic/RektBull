@@ -24,6 +24,7 @@
  * builder fee is RektBull's at its own rates only.
  */
 const crypto = require('node:crypto');
+const usage = require('../providers/usage');
 const { ethers } = require('ethers');
 const env = require('../config/env');
 const logger = require('../config/logger');
@@ -92,11 +93,13 @@ async function signed(c, { row, account, agent, action, params, purpose, checks 
  * Aster's own refusal is passed back as such (aster: its code and status: nothing was placed); no answer is an error
  * the trade service treats as an outcome to read back.
  */
-async function sendOn(row, { action, signed: request, kind, sendBy = Infinity }) {
+async function sendOn(row, { action, signed: request, kind, sendBy = Infinity, openUntil = Infinity }) {
   const { rows: [still] } = await ledger.query('SELECT shredded_at FROM signer.agent_keys WHERE key_id = $1', [row.key_id]);
   if (!still || still.shredded_at) no('This grant\'s agent key was shredded.', 'agent_key_disabled', 409);
-  // The time last, after every wait: nothing goes to Aster once the trade service has stopped waiting for it (#247 review).
+  // The times last, after every wait: nothing goes to Aster once the trade service has stopped waiting for it, and no
+  // open once the user's terms have ended (#247 review).
   if (Date.now() > sendBy) no('Not sent: the trade service\'s time for it ran out while it was checked, so nothing went to Aster.', 'too_late', 409);
+  if (Date.now() >= openUntil) no('Not sent: the user\'s terms for automatic Aster trading ended while it was checked, so nothing was opened.', 'terms_ended', 409);
   const a = relay.ACTIONS[action];
   try {
     return await aster.send({ method: a.method, path: a.path, signed: request, kind: kind || a.kind });
@@ -118,7 +121,7 @@ async function read(row, account, agent, action, params, purpose) {
  * RektBull's outbound address, ending no later than the terms (an hour's leeway). Read with the key itself, for the
  * account its terms name: Aster answers it only for an account that approved it.
  */
-async function approvedHere(row, account, agent, terms, checks) {
+async function approvedHere(row, account, agent, terms, checks, { protect = false } = {}) {
   let list;
   try {
     list = await read(row, account, agent, 'agents', {}, 'approval');
@@ -137,7 +140,9 @@ async function approvedHere(row, account, agent, terms, checks) {
   if (mine.ipWhitelist !== undefined && String(mine.ipWhitelist) !== env.asterAgentIpWhitelist) fail(`Aster shows the key locked to ${mine.ipWhitelist || 'no address'}, not RektBull's (${env.asterAgentIpWhitelist})`);
   const exp = Number(mine.expired);
   if (mine.expired !== undefined && !(exp > Date.now())) fail('Aster shows the key\'s approval has ended');
-  if (mine.expired !== undefined && exp > terms.validUntil + 3600000) fail('Aster lets the key trade for longer than the user\'s terms');
+  // Only an open needs the approval to end with the terms: a close or a cancel is never blocked by it (stopping is
+  // never blocked, #247 review).
+  if (!protect && mine.expired !== undefined && exp > terms.validUntil + 3600000) fail('Aster lets the key trade for longer than the user\'s terms');
   checks.push({ check: 'approval', ok: true, source: 'Aster (GET /fapi/v3/agent)', name: mine.agentName ?? null, expires: mine.expired ?? null, ip_whitelist: mine.ipWhitelist ?? null });
 }
 
@@ -184,7 +189,24 @@ const TERMS_NOT_CURRENT = 'The terms the trade service holds for this grant aren
  * signer and nonce), account (the user's wallet), agent (the key's address), key_id, terms_issued_at, purpose }.
  * Returns { answer: Aster's, checks }.
  */
-async function send(req, { now = Date.now() } = {}) {
+/**
+ * A close or a cancel, from what's sent (never a caller's flag): protective, so a provider's daily limit never refuses
+ * it or the reads it needs here, as in the trade service (providers/usage.js). A read is protective when the trade
+ * service made it for a close (`protective`; a read moves nothing). #247 review.
+ */
+function isProtect(req) {
+  const p = req?.params && typeof req.params === 'object' ? req.params : {};
+  const action = String(req?.action || '');
+  if (action === 'cancel') return true;
+  if (action === 'order') return String(p.reduceOnly) === 'true' || String(p.closePosition) === 'true';
+  return READS.has(action) && req?.protective === true;
+}
+
+function send(req, opts) {
+  return isProtect(req) ? usage.protective(() => sendNow(req, opts, true)) : sendNow(req, opts, false);
+}
+
+async function sendNow(req, { now = Date.now() } = {}, protect = false) {
   const sendBy = Math.min(Number(req?.send_by) > 0 ? Number(req.send_by) : Infinity, Date.now() + SEND_WITHIN_MS);
   if (Date.now() > sendBy) no('Not signed: the trade service\'s time for it has run out, so nothing goes to Aster.', 'too_late', 409);
   if (!env.asterAutoEnabled) no('Automatic trading on Aster isn\'t switched on (ASTER_AUTO_ENABLED).', 'not_enabled', 503);
@@ -221,7 +243,7 @@ async function send(req, { now = Date.now() } = {}) {
 
   const symbol = String(params.symbol || '');
   if (!SYMBOL.test(symbol)) no('symbol must be an Aster market, such as BTCUSDT.', 'bad_request', 400);
-  await approvedHere(row, account, agent, v.terms, checks);
+  await approvedHere(row, account, agent, v.terms, checks, { protect });
   const cap = Math.min(v.terms.maxLeverage, env.asterAutoMaxLeverage);
   const needsTerms = () => {
     if (!inForce) no('The terms this user signed for automatic Aster trading have ended. Nothing new is opened until they sign again.', 'terms_ended', 409, checks);
@@ -345,12 +367,12 @@ async function send(req, { now = Date.now() } = {}) {
     throw err;
   }
 
-  const answer = await sendOn(row, { action, signed: request, sendBy }).catch(async err => {
+  const answer = await sendOn(row, { action, signed: request, sendBy, ...(open ? { openUntil: v.terms.validUntil } : {}) }).catch(async err => {
     // Aster's -4046 ("no need to change margin type"): already isolated, which is what was asked.
     if (action === 'marginType' && err.aster?.code === -4046) { await settingsSet(account, symbol, { isolated: true }); }
     // An open refused for certain (by Aster, or not sent at all) took nothing: it stops counting against the 24 hours.
     // No answer at all is left counted until it's read back (settle).
-    const placedNothing = err instanceof SignRefused && ['aster_refused', 'too_late', 'agent_key_disabled'].includes(err.code);
+    const placedNothing = err instanceof SignRefused && ['aster_refused', 'too_late', 'terms_ended', 'agent_key_disabled'].includes(err.code);
     if (open && placedNothing) {
       await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [open.clientId, account]);
     }
