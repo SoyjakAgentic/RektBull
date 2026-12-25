@@ -24,7 +24,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
 | 18 | Up or Down: short crypto rounds on Polymarket | Code | Done (PR #217) |
 | 19 | Trading bots (as 3Commas offers them) | Owner (when, the exceptions, the fee); code | Explored 23 Dec 2026; when to build: to be decided |
-| 20 | Live trading charts | Code | Perps pages done (PR #237); the Trade desk (PR #241) and Solana coins (PR #243) in review |
+| 20 | Live trading charts | Code | Perps pages done (PR #237), the Trade desk done (PR #241); Solana coins in review (PR #243) |
 
 ## 1. Key storage for the agent keys
 
@@ -649,9 +649,12 @@ stop-losses, take-profits and open orders drawn on it; refreshed while the page 
 candle follows the mark price between reads. Drawn by RektBull's own `public/chart.js` (the token page's drawer, shared),
 not TradingView's library: no third-party chart code beside the signing guard.
 
+**Built, 24 December 2026: the Trade desk.** The token entered gets the token page's candle chart under its address (Base,
+Ethereum, Arbitrum and BNB Chain; on other networks the chart says which it covers), with a buy's chosen stop-loss and
+take-profit drawn where they'd be if it filled at the last price.
+
 **Still to build, in this order:**
 
-- **A chart on the Trade desk itself** (it links to the token page for EVM tokens today).
-- **Solana on the token page**: GeckoTerminal's Solana pools.
+- **Solana on the token page** (and so on the Trade desk): GeckoTerminal's Solana pools.
 - Indicators or drawing tools, only if users ask: TradingView's Lightweight Charts as one vendored file, or Advanced
   Charts (licensed on application).

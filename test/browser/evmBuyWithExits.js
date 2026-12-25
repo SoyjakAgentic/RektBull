@@ -34,6 +34,16 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
   orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId));
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'low', flags: [], disagreements: [] });
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
+  // The token's chart (docs/CHARTS.md): its main pool from DexScreener, 48 hourly candles from GeckoTerminal, the last closing at 0.1.
+  const dexscreener = require('../../src/providers/dexscreener');
+  const realMarket = dexscreener.market;
+  dexscreener.market = async (c, t) => (t.toLowerCase() === BULL.toLowerCase() ? { source: 'DexScreener', main_pair: { dex: 'uniswap', address: '0x' + '9e'.repeat(20), quote: 'WETH' } } : realMarket(c, t));
+  const chartReads = [];
+  require('../../src/providers/geckoterminal').candles = async (c, pool, token, size) => {
+    chartReads.push({ c, pool, token, size });
+    const now = Math.floor(Date.now() / 1000);
+    return Array.from({ length: 48 }, (_, i) => { const o = 0.1 * (1 + Math.sin(i / 6) * 0.05); const cl = i === 47 ? 0.1 : o * (1 + (i % 3 - 1) * 0.01); return [now - (48 - i) * 3600, o, Math.max(o, cl) * 1.002, Math.min(o, cl) * 0.998, cl, 5000 + i]; });
+  };
   require('../../src/services/launches').forTrade = async () => ({ young: false, risk: 'ok', detail: 'its first pool opened 30 days ago (test)' });
   require('../../src/providers/dexscreener').pairs = async (c, tokens) => Object.fromEntries(tokens.map(t => [t, { price_usd: 0.1, symbol: 'BULL' }]));
   require('../../src/providers/prices').usdPrice = async () => 3000;
@@ -102,6 +112,15 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
     assert.match(plan, /No deposit: an order is only a signature/);
     if (process.argv[2]) await page.locator('#trade-card').screenshot({ path: process.argv[2] });
     console.log('✔ the exits are offered on Base, sent with the preview, and shown in the plan with their worst case');
+    // The chart shows where they'd be if the buy filled at the last price: both beyond the candles, so on its edges.
+    await page.locator('#t-chart .lvl.stop').waitFor();
+    assert.equal((await page.textContent('#t-chart .lvl.stop')).trim(), 'Stop-loss −20% if bought now 0.08 ↓');
+    assert.equal((await page.textContent('#t-chart .lvl.tp')).trim(), 'Take-profit +50% if bought now 0.15 ↑');
+    await page.fill('#x-stop-pct', '3');
+    await page.locator('#t-chart .lvl.stop:not(.off)', { hasText: 'Stop-loss −3% if bought now 0.097' }).waitFor();
+    assert.equal(await page.locator('#t-chart line.level.stop').count(), 1, 'inside the candles, a line at its price');
+    await page.fill('#x-stop-pct', '20');
+    console.log('✔ chart: the stop-loss and take-profit chosen are drawn where they\'d be if bought at the last price');
 
     await page.click('#go');
     await page.locator('#trade-msg', { hasText: 'they open when the buy lands' }).waitFor({ timeout: 20000 });
