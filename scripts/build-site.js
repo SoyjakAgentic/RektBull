@@ -12,10 +12,12 @@
  *       pages   index.html, 404.html and each page at its address, no extension (text/html, no-cache): last
  *     and headers.json, what the load balancer must add to each backend's responses.
  *
- *   node scripts/build-site.js --check-lb <dir>
+ *   node scripts/build-site.js --check-lb <dir> --region <region>
  *     Checks the load balancer adds those headers: <dir>/<backend>.json is `gcloud compute backend-buckets describe`
- *     (or backend-services, for rektbull-api) --format=json for each backend. Fails, naming what's missing or
- *     different; CI runs it before it uploads the pages.
+ *     (or backend-services, for rektbull-api) --format=json for each backend. And that rektbull-api's backends are
+ *     serverless NEGs in <region> for the Cloud Run service rektbull-api, the one this build deploys:
+ *     <dir>/negs/*.json is `gcloud compute network-endpoint-groups describe` --format=json for each. Fails, naming
+ *     what's missing or different; CI runs it before it deploys the API or uploads the pages.
  *
  *   node scripts/build-site.js --lb-commands
  *     Prints the gcloud commands that set them (docs/DEPLOY.md, "Hosting").
@@ -49,7 +51,8 @@ function build() {
   console.log(`built ${built.id}: ${counts.assets} files under ${built.prefix}/, ${counts.files} others, ${counts.pages} pages, in ${out}`);
 }
 
-function checkLb(dir) {
+function checkLb(dir, region) {
+  if (!region || !/^[a-z]+-[a-z]+[0-9]+$/.test(region)) throw new Error('--region <region> (the build\'s _REGION) is needed');
   const wrong = [];
   for (const [name, want] of Object.entries(site.LB_HEADERS)) {
     const file = path.join(dir, `${name}.json`);
@@ -60,8 +63,31 @@ function checkLb(dir) {
       else if (have.get(k) !== v) wrong.push(`${name}: ${k} is "${have.get(k)}", not "${v}"`);
     }
   }
-  if (wrong.length) throw new Error(`the load balancer's headers aren't as built (docs/DEPLOY.md, "Hosting"; node scripts/build-site.js --lb-commands):\n  ${wrong.join('\n  ')}`);
-  console.log('the load balancer adds the headers the site was built for');
+  wrong.push(...apiBackends(dir, region));
+  if (wrong.length) throw new Error(`the load balancer isn't as built (docs/DEPLOY.md, "Hosting"; node scripts/build-site.js --lb-commands):\n  ${wrong.join('\n  ')}`);
+  console.log(`the load balancer adds the headers the site was built for, and sends the API to rektbull-api in ${region}`);
+}
+
+// The API the pages reach must be the one this build deploys: every backend of rektbull-api a serverless NEG in the
+// build's region for the Cloud Run service rektbull-api. Otherwise the pages would go live against another region's.
+function apiBackends(dir, region) {
+  const file = path.join(dir, 'rektbull-api.json');
+  if (!fs.existsSync(file)) return [];
+  const inRegion = url => typeof url === 'string' && url.includes(`/regions/${region}/`);
+  const groups = (JSON.parse(fs.readFileSync(file, 'utf8')).backends || []).map(b => b.group);
+  if (!groups.length) return ['rektbull-api: no backends'];
+  const wrong = groups.filter(g => !inRegion(g) || !/\/networkEndpointGroups\//.test(g)).map(g => `rektbull-api: backend ${g} isn't a network endpoint group in ${region}`);
+  const negDir = path.join(dir, 'negs');
+  const negs = fs.existsSync(negDir) ? fs.readdirSync(negDir).filter(f => f.endsWith('.json')).map(f => JSON.parse(fs.readFileSync(path.join(negDir, f), 'utf8'))) : [];
+  for (const g of groups) {
+    const neg = negs.find(n => n.selfLink === g);
+    if (!neg) { wrong.push(`rektbull-api: backend ${g} not read`); continue; }
+    const negRegion = String(neg.region || '').split('/').pop() || 'no region';
+    if (neg.networkEndpointType !== 'SERVERLESS' || negRegion !== region || (neg.cloudRun || {}).service !== 'rektbull-api') {
+      wrong.push(`rektbull-api: backend ${g} is ${neg.networkEndpointType || 'unknown'} in ${negRegion} for ${(neg.cloudRun || {}).service || 'no Cloud Run service'}, not serverless for rektbull-api in ${region}`);
+    }
+  }
+  return wrong;
 }
 
 function lbCommands() {
@@ -74,6 +100,6 @@ function lbCommands() {
 
 try {
   if (process.argv.includes('--lb-commands')) lbCommands();
-  else if (arg('check-lb')) checkLb(arg('check-lb'));
+  else if (arg('check-lb')) checkLb(arg('check-lb'), arg('region'));
   else build();
 } catch (err) { console.error(`build-site: ${err.message}`); process.exit(1); }

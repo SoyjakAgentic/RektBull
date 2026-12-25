@@ -242,7 +242,9 @@ repository and `deploy/public-settings.json`.
 
 **How a deploy goes** (`cloudbuild.yaml`): CI builds the site (`node scripts/build-site.js --build $SHORT_SHA`), uploads
 the build's own files under `/b/<commit>/` (kept for good: an open page keeps working through a deploy that changes no pinned setting, and old
-builds are never deleted), checks the load balancer adds the headers below (`--check-lb`), deploys `rektbull-api` with
+builds are never deleted), checks the load balancer adds the headers below and sends the API to `rektbull-api` in the build's `_REGION` (its
+backends must be serverless NEGs there for that service, so pages never go live against an API set up in another region;
+`--check-lb`), deploys `rektbull-api` with
 `BUILD_ID=<commit>`, uploads the pages straight after it, then deploys the other services. Each page names only its own
 build's scripts, so a browser never mixes the guard, its pins and the page scripts of two builds; and the API and the
 pages it works with go live back to back, with nothing that can fail in between (a failed header check or API deploy

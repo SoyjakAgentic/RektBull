@@ -56,8 +56,9 @@ steps:
         gcloud storage cp -r dist/site/assets/b gs://${_SITE_BUCKET}/ --cache-control='public, max-age=31536000, immutable' --gzip-local=js,css
         gcloud storage cp -r 'dist/site/files/*' gs://${_SITE_BUCKET}/ --cache-control='public, max-age=600'
         gcloud storage cp dist/site/worker/sw.js gs://${_SITE_BUCKET}/sw.js --cache-control='no-cache' --content-type='application/javascript; charset=utf-8'
-  # The load balancer must add the headers the site was built for (the pages' policy, the API's sandbox): checked
-  # before anything of this build goes live, so a failed check leaves the previous API and pages, which match.
+  # The load balancer must add the headers the site was built for (the pages' policy, the API's sandbox), and send
+  # the API to rektbull-api in ${_REGION}, the one deployed below (not one set up in another region): checked before
+  # anything of this build goes live, so a failed check leaves the previous API and pages, which match.
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
     args:
@@ -67,9 +68,14 @@ steps:
         mkdir -p dist/lb
         for b in rektbull-site-assets rektbull-site-pages rektbull-site-tg; do gcloud compute backend-buckets describe $$b --format=json > dist/lb/$$b.json; done
         gcloud compute backend-services describe rektbull-api --global --format=json > dist/lb/rektbull-api.json
+        mkdir -p dist/lb/negs
+        i=0
+        for g in $$(gcloud compute backend-services describe rektbull-api --global --flatten=backends --format='value(backends.group)'); do
+          i=$$((i+1)); gcloud compute network-endpoint-groups describe "$$g" --format=json > dist/lb/negs/$$i.json
+        done
   - name: node:22
     entrypoint: node
-    args: ['scripts/build-site.js', '--check-lb', 'dist/lb']
+    args: ['scripts/build-site.js', '--check-lb', 'dist/lb', '--region', '${_REGION}']
   - name: gcr.io/cloud-builders/docker
     args: ['build', '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA', '.']
   - name: gcr.io/cloud-builders/docker
