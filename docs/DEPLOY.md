@@ -330,6 +330,15 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   back keys shredded since the point it restores to (the owner's own stops included) and lose keys made since; this
   shreds again every sealed key the trade service has ended, and marks each lost one shredded, so its grant ends on its
   next signature and the account approves a new key.
+  **A known limit of that restore, for Aster:** the signing service's record of the automatic orders it placed
+  (`signer.aster_orders`) goes back to the restore point too, and it cancels only orders in that record. A stop-loss or
+  take-profit placed after the restore point can then no longer be cancelled by RektBull (closing the position still
+  works; reduce-only, it needs no record). Such an exit rests until it triggers or the user cancels it on the Aster
+  page; the owner tells affected users (those with automatic Aster orders placed since
+  the restore point, from the trade service's `aster_auto_intents`). Accepted for this disaster case only. Its record of
+  the opens it signed (`signer.aster_opens`) goes back too, so its 24-hour count would miss opens since the restore
+  point: keep the `aster` service paused in the admin panel (opens stop; closes and cancels still go) for 24 hours after such
+  a restore.
 
 ### The `hl-agents` ring (hsm storage, for the move)
 

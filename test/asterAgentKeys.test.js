@@ -37,7 +37,7 @@ async function setup(t) {
   require('../src/signer/keystore').setClientForTests(kms);
   t.after(() => require('../src/signer/keystore').setClientForTests(null));
   // The stand-in Aster: one deep market and one thin one; the keys each account approved; everything sent.
-  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000 };
+  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000, refuseNext: null, slow: 0 };
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -51,8 +51,10 @@ async function setup(t) {
     const a = asterKeys.agents(s.approved, { method, path, p });
     if (a) return a;
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
+    if (path === '/fapi/v3/order' && method === 'POST' && s.refuseNext) { const r = s.refuseNext; s.refuseNext = null; return { status: 400, data: r }; }
+    if (path === '/fapi/v3/order' && method === 'GET') return ok({ orderId: 4242, clientOrderId: s.queried || p.origClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: '0.001', avgPrice: '65000' });
     if (path === '/fapi/v3/order' && method === 'POST') return ok({ orderId: s.sent.length, clientOrderId: p.newClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: p.quantity || '0', avgPrice: p.price || '0' });
-    if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), status: 'CANCELED' });
+    if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId) || 0, clientOrderId: p.origClientOrderId, status: 'CANCELED' });
     return ok({ code: 200, msg: 'success' });
   });
   return s;
@@ -111,6 +113,10 @@ test('Aster keys: one per grant, made and sealed by the signing service, capped,
   await s.db.query(`INSERT INTO hl_agent_keys (id, account_id, key_id, status, storage) VALUES (gen_random_uuid(), $1, $2, 'requested', 'envelope')`, [a.id, `hl-agent-${'ab'.repeat(16)}`]);
   await assert.rejects(keys.prepare(await account(s.db)), refused('keys_full'));
   await s.db.query(`DELETE FROM hl_agent_keys`);
+  // And Hyperliquid's requests count Aster's keys the same way (#247 review): with three Aster keys open, no fourth key.
+  const { rows: [fill] } = await s.db.query(`INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, $2, 'requested') RETURNING id`, [(await account(s.db)).id, `aster-agent-${'ef'.repeat(16)}`]);
+  await assert.rejects(require('../src/hyperliquid/agentKeys').prepare(await account(s.db), { fundsUsd: 1000 }), refused('keys_full'));
+  await s.db.query(`DELETE FROM aster_agent_keys WHERE id = $1`, [fill.id]);
 
   // Unapproved for 24 hours: unused, and shredded by the signing service; it signs nothing after.
   await keys.provision();
@@ -209,6 +215,11 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   await assert.rejects(req('order', open({ timeInForce: 'GTC' })), refused('not_ioc'));
   await assert.rejects(req('order', open({ price: '65400' })), refused('outside_band'));
   await assert.rejects(req('order', open({ quantity: '0.004' })), refused('over_trade_limit'));
+  // The per-trade amount exactly, never 1% over it (#247 review): $200.01 is refused, though within 1%.
+  await assert.rejects(req('order', open({ quantity: '0.003', price: '66670' })), refused('outside_band'));
+  s.mark = 66670; // 0.003 at 66670.1 is $200.0103
+  await assert.rejects(req('order', open({ quantity: '0.003', price: '66670.1' })), refused('over_trade_limit'));
+  s.mark = 65000;
   await assert.rejects(req('order', open({ symbol: 'THINUSDT', quantity: '50', price: '1' })), refused('needs_opt_in'));
   await assert.rejects(req('order', open(), { terms_issued_at: issued - 1 }), refused('terms_not_current'));
   const once = open();
@@ -216,16 +227,46 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   await req('order', once);
   assert.equal(s.sent.slice(before).filter(x => x.path === '/fapi/v3/order').length, 1, 'signed and sent');
   await assert.rejects(req('order', once), refused('already_signed'));
+  // An open Aster refuses took nothing: it stops counting against the 24 hours (#247 review), so the next one fits.
+  s.refuseNext = { code: -2019, msg: 'Margin is insufficient.' };
+  await assert.rejects(req('order', open()), refused('aster_refused'));
   // Within the 24-hour amount, counted by what the signing service itself signed.
   await req('order', open());
   await assert.rejects(req('order', open()), refused('over_day_limit'));
+  // Every order names its client order id, exits too.
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true' }), refused('bad_request'));
 
   // Cancels only of orders it placed; closes reduce-only, within the band, or a stop-loss or take-profit.
   await assert.rejects(req('cancel', { symbol: 'BTCUSDT', orderId: '999' }), refused('no_order'));
-  const { rows: [mine] } = await s.ledger.query('SELECT order_id FROM signer.aster_orders WHERE account = $1 LIMIT 1', [wallet]);
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT' }), refused('bad_request'));
+  const { rows: [mine] } = await s.ledger.query('SELECT order_id, client_id FROM signer.aster_orders WHERE account = $1 AND order_id IS NOT NULL LIMIT 1', [wallet]);
+  // Both ids named: both must be that same automatic order's (Aster may cancel by either), never one of ours and the user's.
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', orderId: mine.order_id, origClientOrderId: 'users-own-stop' }), refused('no_order'));
+  await req('cancel', { symbol: 'BTCUSDT', orderId: mine.order_id, origClientOrderId: mine.client_id });
   await req('cancel', { symbol: 'BTCUSDT', orderId: mine.order_id });
-  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true' });
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'LIMIT', price: '60000', quantity: '0.002', timeInForce: 'IOC', reduceOnly: 'true' }), refused('outside_band'));
+  // An exit is recorded by its client order id before it's sent: if what follows Aster's answer is lost, it is still
+  // this service's to cancel by that id (#247 review).
+  const recordAfter = s.ledger.query;
+  s.ledger.query = function (sql, ...rest) { if (/UPDATE signer\.aster_orders SET order_id/.test(sql)) throw new Error('the ledger went away'); return recordAfter.call(this, sql, ...rest); };
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit1' }), /the ledger went away/);
+  s.ledger.query = recordAfter;
+  assert.equal(s.sent.filter(x => x.p.newClientOrderId === 'slexit1').length, 1, 'Aster took it');
+  await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit1' });
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' });
+  // A read-back settles an open only from Aster's answer for that very order.
+  await s.ledger.query(`INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ('unread1', $1, $2, 'BTCUSDT', 1)`, [wallet, agent]);
+  s.queried = 'another-order';
+  await req('queryOrder', { symbol: 'BTCUSDT', origClientOrderId: 'unread1' });
+  const settledAt = async () => (await s.ledger.query(`SELECT settled_at FROM signer.aster_opens WHERE client_id = 'unread1'`)).rows[0].settled_at;
+  assert.equal(await settledAt(), null, 'not settled by an answer for another order');
+  s.queried = null;
+  await req('queryOrder', { symbol: 'BTCUSDT', origClientOrderId: 'unread1' });
+  assert.ok(await settledAt(), 'settled by its own');
+  // Sent only within the time the trade service gave: after it, nothing goes to Aster.
+  const sentBefore = s.sent.length;
+  await assert.rejects(req('positions', { symbol: 'BTCUSDT' }, { send_by: Date.now() - 1 }), refused('too_late'));
+  assert.equal(s.sent.length, sentBefore, 'nothing sent');
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'LIMIT', price: '60000', quantity: '0.002', timeInForce: 'IOC', reduceOnly: 'true', newClientOrderId: 'close1' }), refused('outside_band'));
 
   // Terms only from the account: for another account, nothing.
   await assert.rejects(req('positions', {}, { account: ethers.Wallet.createRandom().address.toLowerCase() }), refused('wrong_account'));

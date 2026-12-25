@@ -168,6 +168,14 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   assert.equal((await call('POST', '/v1/aster/auto/grant', await grantBody({}, { issuedAt: Date.now() - 11 * 60000 }))).body.error, 'stale_terms');
   assert.equal((await call('POST', '/v1/aster/auto/grant', await grantBody({ expired: Date.now() + 2 * DAY }))).body.error, 'bad_terms', 'terms running past the approval');
   assert.equal(sent.length, 0, 'nothing went to Aster');
+  // The signing service takes the terms first: if it can't, the approval isn't sent to Aster at all (#247 review).
+  const signerClient = require('../src/signer/client');
+  const sendTerms = signerClient.asterSendTerms;
+  signerClient.asterSendTerms = async () => { throw new Error('the signing service is down'); };
+  const down = await call('POST', '/v1/aster/auto/grant', await grantBody());
+  signerClient.asterSendTerms = sendTerms;
+  assert.deepEqual([down.status, down.body.error], [503, 'terms_not_delivered']);
+  assert.equal(sent.length, 0, 'no approval went to Aster without the terms in place');
   const g = await call('POST', '/v1/aster/auto/grant', await grantBody());
   assert.equal(g.status, 201, JSON.stringify(g.body));
   assert.deepEqual([g.body.ip_whitelist, g.body.max_trade_usd, g.body.agent_address, g.body.terms_delivered, g.body.terms.thin_markets], [IPS, 200, agent, true, false]);
@@ -191,6 +199,11 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   const [entry, stop] = lastOrders(2);
   assert.deepEqual([entry.type, entry.timeInForce, entry.side, entry.quantity, entry.price, entry.builder, entry.feeRate], ['LIMIT', 'IOC', 'BUY', '0.001', '65325', BUILDER, '0.0001'], 'within 0.5% of the mark, at the user\'s own rate');
   assert.deepEqual([stop.type, stop.reduceOnly, stop.stopPrice, stop.builder], ['STOP_MARKET', 'true', '61750', undefined], 'its stop: reduce-only, no fee');
+  // Every order names its own client order id; an exit's is recorded before it's sent, so it can be found and cancelled.
+  assert.match(entry.newClientOrderId, /^[A-Za-z0-9._-]{1,36}$/);
+  const [intent0] = await intents();
+  assert.equal(stop.newClientOrderId, `sl${intent0.id.replace(/-/g, '')}`);
+  assert.equal(intent0.result.find(x => x.exit === 'STOP_MARKET').clientOrderId, stop.newClientOrderId, 'recorded with the open');
   assert.equal(entry.user, wallet); assert.equal(entry.signer, agent);
   const s = sent.find(x => x.p === entry).signed;
   const [msg, sig] = s.split('&signature=');

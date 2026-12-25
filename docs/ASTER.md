@@ -114,7 +114,9 @@ orders for them, within the terms their wallet signed. The key is free.
 - **The terms** (EIP-712, `termsTypedData` in `public/aster-core.js`, domain "RektBull Aster automatic trading"): the
   account, the key, until when, per trade, per 24 hours, leverage, markets and thin markets, signed by the user's wallet
   with the approval and delivered to the signing service (`src/signer/aster.js`), which stores them only if the account's
-  own wallet signed them, just now, for a key it holds. New terms (`POST /v1/aster/auto/terms`) are signed again by the
+  own wallet signed them, just now, for a key it holds. The terms go to the signing service **before** the approval goes
+  to Aster: if it can't take them, nothing is sent to Aster and the grant already on stays as it was, so a key is never
+  approved without terms in place. New terms (`POST /v1/aster/auto/terms`) are signed again by the
   wallet; nothing new is opened until the signing service has them. The signing service signs and **sends** every
   request with the key itself (Aster accepts it only from RektBull's outbound address), so the trade service never sees
   the key or holds a signed request.
@@ -122,11 +124,17 @@ orders for them, within the terms their wallet signed. The key is free.
   the key among the account's agents (`GET /fapi/v3/agent`) as approved (perps only, no spot or withdrawals, RektBull's
   address, ending no later than the terms); reads of the account; isolated margin and leverage within the terms' cap;
   an open only as a limit order, immediate-or-cancel, within the band of the mark (the mark and index agreeing), in a
-  market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours (its own record
-  of what it signed, `signer.aster_opens`), with the terms the trade service holds being the latest, never twice for
-  one client order id, and never against a position the other way; closes reduce-only (a limit within the band, or a
-  stop-loss or take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it
-  placed. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
+  market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours exactly (sized
+  at its limit price, the most it can pay; its own record of what it signed, `signer.aster_opens`, where an open Aster
+  refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
+  id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
+  take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
+  order names its client order id, and the signing service records it (`signer.aster_orders`) before sending, so an
+  order whose answer was lost is still its own to read back and cancel by that id; a cancel naming both ids needs both
+  to be that same order's, and a read-back settles an open only from Aster's answer for that very order. Each request
+  carries the time the trade service waits for it (`send_by`, 15 seconds); the signing service sends nothing after it
+  (at most 15 seconds after it got the request, whatever it was told), so it never sends what the trade service has
+  already given up on. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
 - **The terms are enforced by the signing service, not onchain and not by Aster.** The page says so, and that the most a
   user can lose is the margin in their Aster account.
 - **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep
@@ -156,7 +164,8 @@ orders for them, within the terms their wallet signed. The key is free.
   before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
   intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by
   that id (`queryOrder`). What filled counts against the 24-hour limit, and the stop-loss and take-profit are placed
-  for it.
+  for it, each with its own client order id (`sl` or `tp` and the intent's id), recorded with the open even if Aster's
+  answer is lost: when the copy closes, they're read back and cancelled by that id.
 - **The 24-hour limit holds under concurrency.** Queueing checks the limit and writes the order under a lock per
   account (advisory lock 727046), and an open is checked again just before it's signed. Pausing Aster (or, for copies,
   Perps copy trading) stops queued opens too; closes are never paused.

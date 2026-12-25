@@ -35,13 +35,13 @@ CREATE INDEX aster_opens_account_signed ON signer.aster_opens (account, signed_a
 CREATE TABLE signer.aster_orders (
   account     TEXT NOT NULL,
   symbol      TEXT NOT NULL,
-  order_id    TEXT NOT NULL,
-  client_id   TEXT,
+  client_id   TEXT NOT NULL,             -- recorded before the order is sent
+  order_id    TEXT,                      -- Aster's, once it answers
   agent       TEXT NOT NULL,
   placed_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (account, symbol, order_id)
+  PRIMARY KEY (account, symbol, client_id)
 );
-CREATE INDEX aster_orders_client ON signer.aster_orders (account, symbol, client_id);
+CREATE INDEX aster_orders_order ON signer.aster_orders (account, symbol, order_id);
 
 -- Margin settings this service changed and Aster accepted (isolated margin, leverage): an open in a market where the
 -- account holds nothing is signed only if Aster shows them, or this service set them in the last few minutes.

@@ -74,7 +74,7 @@ async function setup(t, limits) {
       return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     }
     if (path === '/fapi/v3/order' && method === 'DELETE') {
-      const o = Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
+      const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       if (!o || !['NEW', 'PARTIALLY_FILLED'].includes(o.status)) return { status: 400, data: { code: -2011, msg: 'Unknown order sent.' } };
       o.status = 'CANCELED';
       return ok(o);
@@ -85,6 +85,7 @@ async function setup(t, limits) {
       if (p.type !== 'LIMIT') { // a stop-loss or take-profit: it waits
         const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0' };
         s.orders[o.clientOrderId] = o;
+        if (s.lostExit) { s.lostExit = false; return { status: 504, data: 'Gateway Timeout' }; } // taken, its answer lost
         return ok(o);
       }
       let fillQty = p.quantity;
@@ -273,6 +274,28 @@ test('Aster: a copy\'s close is sent when the trader closes, sized to what the c
   assert.ok(after.indexOf(cancels[0]) > after.indexOf(closes[0]), 'cancelled only once the copy is closed');
   const { rows: [done] } = await s.db.query(`SELECT status, error FROM aster_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(done.status, 'done'); assert.equal(done.error, null);
+});
+
+test('Aster: a copy\'s stop-loss whose answer was lost is still found and cancelled by its client order id (#247 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
+  await copy.follow(s.acct, { leader: s.leader, venue: 'aster', trade_usd: 100, max_leverage: 3, stop_loss_pct: 5 });
+  s.held[s.leader] = [hlPos('ETH', 1, 3000)];
+  s.lostExit = true;
+  await copy.watch(s.leader); await auto.tick();
+  const stop = Object.values(s.orders).find(o => o.type === 'STOP_MARKET' && o.symbol === 'ETHUSDT');
+  assert.equal(stop.status, 'NEW', 'Aster took the stop-loss');
+  const { rows: [open] } = await s.db.query(`SELECT result FROM aster_auto_intents WHERE side <> 'close' ORDER BY created_at DESC LIMIT 1`);
+  const rec = open.result.find(x => x.exit === 'STOP_MARKET');
+  assert.equal(rec.clientOrderId, stop.clientOrderId, 'its client order id recorded before it was sent');
+  assert.ok(rec.error && !rec.orderId, 'with no answer from Aster');
+  // The trader closes: the copy closes, and its stop-loss, known only by its client order id, is cancelled by it.
+  s.held[s.leader] = [];
+  const n = s.sent.length;
+  await copy.watch(s.leader); await auto.tick();
+  const cancels = s.sent.slice(n).filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
+  assert.equal(cancels.length, 1);
+  assert.equal(cancels[0].p.origClientOrderId, stop.clientOrderId);
+  assert.equal(stop.status, 'CANCELED', 'left resting, it could close the user\'s own position later');
 });
 
 test('Aster: what the user closed of a copy by hand counts as closing it first (OPEN_ITEMS 9)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

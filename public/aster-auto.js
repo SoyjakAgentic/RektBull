@@ -107,7 +107,7 @@
       const params = A.approveAgentParams({ agentAddress: key.agent_address, expired, name: o.agent_name, ipWhitelist: o.ip_whitelist });
       const signed = await signed_('ApproveAgent', params);
       const out = await api('POST', '/v1/aster/auto/grant', { terms, signed });
-      if (out.terms_error) say('a-msg', `Automatic trading is approved, but ${out.terms_error}`, 'bad'); else say('a-msg', 'Automatic trading is on.', 'ok');
+      say('a-msg', 'Automatic trading is on.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }

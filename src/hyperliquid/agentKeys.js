@@ -98,7 +98,11 @@ async function prepare(account, { fundsUsd }) {
     // Held to the end of this transaction (after the account's own lock, always in that order): two accounts can't both
     // take the last place under the most open keys.
     await c.query('SELECT pg_advisory_xact_lock($1)', [KEYS_CAP_LOCK_ID]);
-    const { rows: [all] } = await c.query(`SELECT count(*)::int AS n FROM hl_agent_keys WHERE status IN ('requested', 'ready', 'granted')`);
+    // Hyperliquid's and Aster's open keys together, as Aster's requests count them (aster/agentKeys.js): one cap for both.
+    const { rows: [all] } = await c.query(
+      `SELECT (SELECT count(*) FROM hl_agent_keys WHERE status IN ('requested', 'ready', 'granted'))
+            + (SELECT count(*) FROM aster_agent_keys WHERE status IN ('requested', 'ready', 'granted'))::int AS n`);
+    all.n = Number(all.n);
     if (all.n >= env.hlAgentKeysMax) {
       logger.error('hyperliquid agent keys: the most open keys reached; no new ones until some end', { open: all.n, max: env.hlAgentKeysMax });
       no('RektBull isn\'t taking new automatic-trading accounts right now. Try again later.', 503, 'keys_full');

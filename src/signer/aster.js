@@ -36,7 +36,13 @@ const ledger = require('./ledger');
 
 const ADDR = /^0x[0-9a-f]{40}$/;
 const SYMBOL = /^[A-Z0-9]{2,20}$/;
-const SIZE_SLACK = 1.01;
+// The signed amounts are held exactly; this is only floating point's last digit (a quantity times a price that make
+// the cap exactly can come out a hair over it).
+const FLOAT_EDGE = 1 + 1e-9;
+// A request is sent to Aster within this long of reaching this service, and never after the time the trade service
+// gave (send_by): after that the trade service may have stopped waiting and let go of the grant and follow it held,
+// so a revoke or a stop may have gone through (signer/client.js waits 30 seconds; Aster's own answer, at most 10).
+const SEND_WITHIN_MS = 15000;
 const SETTINGS_MS = 10 * 60 * 1000; // margin settings this service set count this long for a market the account holds nothing in
 const READS = new Set(['queryOrder', 'positions', 'openOrders', 'userTrades', 'balance', 'builders', 'agents']);
 const WRITES = new Set(['order', 'cancel', 'leverage', 'marginType']);
@@ -75,7 +81,8 @@ async function signed(c, { row, account, agent, action, params, purpose, checks 
  * Aster's own refusal is passed back as such (aster: its code and status: nothing was placed); no answer is an error
  * the trade service treats as an outcome to read back.
  */
-async function sendOn(row, { action, signed: request, kind }) {
+async function sendOn(row, { action, signed: request, kind, sendBy = Infinity }) {
+  if (Date.now() > sendBy) no('Not sent: the trade service\'s time for it ran out while it was checked, so nothing went to Aster.', 'too_late', 409);
   const { rows: [still] } = await ledger.query('SELECT shredded_at FROM signer.agent_keys WHERE key_id = $1', [row.key_id]);
   if (!still || still.shredded_at) no('This grant\'s agent key was shredded.', 'agent_key_disabled', 409);
   const a = relay.ACTIONS[action];
@@ -166,6 +173,8 @@ const TERMS_NOT_CURRENT = 'The terms the trade service holds for this grant aren
  * Returns { answer: Aster's, checks }.
  */
 async function send(req, { now = Date.now() } = {}) {
+  const sendBy = Math.min(Number(req?.send_by) > 0 ? Number(req.send_by) : Infinity, Date.now() + SEND_WITHIN_MS);
+  if (Date.now() > sendBy) no('Not signed: the trade service\'s time for it has run out, so nothing goes to Aster.', 'too_late', 409);
   if (!env.asterAutoEnabled) no('Automatic trading on Aster isn\'t switched on (ASTER_AUTO_ENABLED).', 'not_enabled', 503);
   if (!env.asterAgentIpWhitelist) no('RektBull\'s outbound address isn\'t set (ASTER_AGENT_IP_WHITELIST), so nothing is signed for Aster.', 'not_enabled', 503);
   const account = lowerAddr(req?.account, 'account');
@@ -188,8 +197,9 @@ async function send(req, { now = Date.now() } = {}) {
   if (READS.has(action)) {
     const request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
     relay.check(action, request, { wallet: account, markets: new Set(), auto: true });
-    const answer = await sendOn(row, { action, signed: request });
-    if (action === 'queryOrder' && params.origClientOrderId) await settle(account, params.origClientOrderId, answer);
+    const answer = await sendOn(row, { action, signed: request, sendBy });
+    // Only Aster's answer for that very order settles it (a query naming two ids may be answered for the other one).
+    if (action === 'queryOrder' && params.origClientOrderId && answer?.clientOrderId === params.origClientOrderId) await settle(account, params.origClientOrderId, answer);
     return { answer, checks };
   }
 
@@ -212,20 +222,25 @@ async function send(req, { now = Date.now() } = {}) {
     if (!(/^\d+$/.test(params.leverage) && Number(params.leverage) >= 1 && Number(params.leverage) <= cap)) no(`Leverage must be a whole number from 1 to ${cap} (the user's cap and this service's).`, 'over_leverage', 422, checks);
   } else if (action === 'cancel') {
     // Only an order this service placed for the account: never the user's own (their stop-losses above all).
+    // Each id the cancel names must be that same order's (Aster may act on either one when both are sent).
+    const byId = String(params.orderId || ''); const byClient = String(params.origClientOrderId || '');
+    if (!byId && !byClient) no('A cancel names the order (orderId or origClientOrderId).', 'bad_request', 400, checks);
     const { rows: [o] } = await ledger.query(
-      `SELECT 1 FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND (order_id = $3 OR (client_id IS NOT NULL AND client_id = $4))`,
-      [account, symbol, String(params.orderId || ''), String(params.origClientOrderId || '')]);
+      `SELECT 1 FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND ($3 = '' OR order_id = $3) AND ($4 = '' OR client_id = $4)`,
+      [account, symbol, byId, byClient]);
     if (!o) no('The account has no automatic order by that id in that market.', 'no_order', 409, checks);
   } else {
     const closes = params.reduceOnly === 'true' || params.closePosition === 'true';
     const buy = params.side === 'BUY';
     if (!['BUY', 'SELL'].includes(params.side)) no('side is BUY or SELL.', 'bad_request', 400, checks);
     if (params.type === 'MARKET') no('Automatic trading sends limit orders only.', 'market_order', 422, checks);
+    // Every order names its client order id, recorded here before it's sent: so an order Aster took is this service's to
+    // cancel, and the trade service's to find, even if what happens after Aster's answer is lost.
+    if (!/^[A-Za-z0-9._-]{1,36}$/.test(params.newClientOrderId || '')) no('An automatic order names its client order id.', 'bad_request', 400, checks);
     if (!closes) {
       // An open: everything the terms and the rules ask, on this service's own reads.
       needsTerms();
       if (params.type !== 'LIMIT' || params.timeInForce !== 'IOC') no('An automatic open is a limit order, immediate-or-cancel.', 'not_ioc', 422, checks);
-      if (!/^[A-Za-z0-9._-]{1,36}$/.test(params.newClientOrderId || '')) no('An automatic open names its client order id.', 'bad_request', 400, checks);
       const m = await marketNow(symbol, checks);
       const thin = !(m.volume_usd >= env.asterAutoMinDayVolumeUsd);
       checks.push({ check: 'volume', ok: !thin || v.thin, source: `${aster.SOURCE} (24-hour tickers)`, volume_usd: m.volume_usd, min_usd: env.asterAutoMinDayVolumeUsd });
@@ -234,7 +249,7 @@ async function send(req, { now = Date.now() } = {}) {
       checkBand(m, price, buy, checks);
       const notional = Number(params.quantity) * price;
       if (!(notional > 0)) no('An open needs a quantity.', 'bad_request', 400, checks);
-      if (notional > v.terms.maxTradeUsd * SIZE_SLACK) no(`$${Math.round(notional)} is over the user's per-trade amount of $${v.terms.maxTradeUsd}.`, 'over_trade_limit', 422, checks);
+      if (notional > v.terms.maxTradeUsd * FLOAT_EDGE) no(`$${Math.round(notional)} is over the user's per-trade amount of $${v.terms.maxTradeUsd}.`, 'over_trade_limit', 422, checks);
       // Isolated margin and the leverage cap, as Aster shows them; for a market the account holds nothing in, Aster may
       // show nothing: then only as this service set them itself, just before.
       const s = await settingsOf(row, account, agent, symbol);
@@ -278,8 +293,8 @@ async function send(req, { now = Date.now() } = {}) {
       const { rows: [u] } = await c.query(
         `SELECT COALESCE(SUM(COALESCE(filled_usd, notional_usd)), 0) AS used FROM signer.aster_opens WHERE account = $1 AND signed_at > now() - interval '24 hours'`, [account]);
       const used = Number(u.used);
-      checks.push({ check: '24h', ok: used + open.notional <= v.terms.maxDayUsd * SIZE_SLACK, source: 'this service\'s own record of what it signed', used_usd: used, max_usd: v.terms.maxDayUsd });
-      if (used + open.notional > v.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit', 422, checks);
+      checks.push({ check: '24h', ok: used + open.notional <= v.terms.maxDayUsd * FLOAT_EDGE, source: 'this service\'s own record of what it signed', used_usd: used, max_usd: v.terms.maxDayUsd });
+      if (used + open.notional > v.terms.maxDayUsd * FLOAT_EDGE) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit', 422, checks);
       const { rowCount } = await c.query(
         'INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (client_id) DO NOTHING',
         [open.clientId, account, agent, symbol, Math.round(open.notional * 100) / 100]);
@@ -289,15 +304,24 @@ async function send(req, { now = Date.now() } = {}) {
   } else {
     request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
   }
+  if (action === 'order') {
+    await ledger.query('INSERT INTO signer.aster_orders (account, symbol, client_id, agent) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+      [account, symbol, params.newClientOrderId, agent]);
+  }
 
-  const answer = await sendOn(row, { action, signed: request }).catch(async err => {
+  const answer = await sendOn(row, { action, signed: request, sendBy }).catch(async err => {
     // Aster's -4046 ("no need to change margin type"): already isolated, which is what was asked.
     if (action === 'marginType' && err.aster?.code === -4046) { await settingsSet(account, symbol, { isolated: true }); }
+    // An open refused for certain (by Aster, or not sent at all) took nothing: it stops counting against the 24 hours.
+    // No answer at all is left counted until it's read back (settle).
+    if (open && err instanceof SignRefused && ['aster_refused', 'too_late', 'agent_key_disabled'].includes(err.code)) {
+      await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [open.clientId, account]);
+    }
     throw err;
   });
   if (action === 'order' && answer && answer.orderId !== undefined) {
-    await ledger.query('INSERT INTO signer.aster_orders (account, symbol, order_id, client_id, agent) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
-      [account, symbol, String(answer.orderId), params.newClientOrderId || answer.clientOrderId || null, agent]);
+    await ledger.query('UPDATE signer.aster_orders SET order_id = $4 WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL',
+      [account, symbol, params.newClientOrderId, String(answer.orderId)]);
   }
   if (open) await settle(account, open.clientId, answer);
   if (action === 'marginType') await settingsSet(account, symbol, { isolated: true });
