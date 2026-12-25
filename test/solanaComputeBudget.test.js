@@ -1,21 +1,9 @@
 /**
- * TD-2 (audit, Trade desk): the priority fee a Solana trade pays is Jupiter's to set, past RektBull's cap and
- * past what the summary shows.
- *
- *  (a) checkInstructions lets ComputeBudget instructions through anywhere (ALLOWED has the program) and never
- *      reads their data. compose() drops Jupiter's computeBudgetInstructions but keeps setupInstructions and
- *      otherInstructions as they are. When RektBull's own price is 0 (speed 'standard', the default, and Jupiter
- *      set none) compose adds no SetComputeUnitPrice, so a SetComputeUnitPrice hidden in setupInstructions is
- *      the only one, and it applies. The summary says the priority fee is 0.
- *  (b) assemble(): `Math.max(least, chosen === null ? jupiterPrice(b) : chosen)`: on 'standard' (or when the
- *      RPC read for Fast/Fastest fails) Jupiter's own price is used with no cap; PRIORITY_CAP_LAMPORTS
- *      (0.005 SOL) applies only to RektBull's percentile price.
- *
- * A priority fee is taken from the fee payer (the user) whatever the trade does, and goes to the block's leader.
- * Jupiter is told the taker, so it can read the wallet's SOL and size the fee to it.
- *
- * Safe behaviour asserted: every SetComputeUnitPrice in the transaction the wallet is asked to sign is RektBull's,
- * prices at most the cap, and agrees with the priority fee shown; or prepare refuses.
+ * The priority fee a Solana trade pays is RektBull's to set (audit TD-2): Jupiter's compute budget is left out of the
+ * transaction, one anywhere else in Jupiter's instructions is refused, and Jupiter's suggested price (Standard, or
+ * when the recent fees can't be read) is held to the same 0.005 SOL cap as RektBull's own. Every SetComputeUnitPrice
+ * in the transaction the wallet is asked to sign is RektBull's, prices at most the cap, and agrees with the priority
+ * fee shown; or prepare refuses. The browser's guard holds it to the cap too (test/signingGuard.test.js).
  * Stubbing as test/solanaTrading.test.js (its stage()), with the recorded buy-pump /build response, changed.
  */
 const test = require('node:test');
@@ -28,11 +16,11 @@ Object.assign(process.env, {
   JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', TRADING_ENABLED: 'true', SWAP_FEE_BPS: '100', SWAP_FEE_WALLET_SOLANA: FEE_WALLET,
 });
 const k = require('@solana/kit');
-const solana = require('../../src/trade/solana');
-const jupiter = require('../../src/providers/jupiter');
-const rpc = require('../../src/providers/rpc');
+const solana = require('../src/trade/solana');
+const jupiter = require('../src/providers/jupiter');
+const rpc = require('../src/providers/rpc');
 
-const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'jupiter', `${name}.json`), 'utf8'));
+const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'jupiter', `${name}.json`), 'utf8'));
 const USER = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
 const PUMP = '3QkTHofooopp7XkBDqjRDC2k1mbkG1d1QTdU8NDRpump';
 const COMPUTE = 'ComputeBudget111111111111111111111111111111';
@@ -64,10 +52,10 @@ function stage(t, alter, o = {}) {
     if (method === 'getRecentPrioritizationFees') { if (o.feesDown) throw new Error('RPC timeout'); return [{ prioritizationFee: 1000 }]; }
     throw new Error(`unexpected ${method}`);
   };
-  const prices = require('../../src/providers/prices');
-  const rules = require('../../src/trade/rules');
-  const dd = require('../../src/services/dueDiligence');
-  const launches = require('../../src/services/launches');
+  const prices = require('../src/providers/prices');
+  const rules = require('../src/trade/rules');
+  const dd = require('../src/services/dueDiligence');
+  const launches = require('../src/services/launches');
   const real = { price: prices.basePrice, settings: rules.settingsFor, quick: dd.quickCheck, forTrade: launches.forTrade };
   prices.basePrice = async () => 100;
   rules.settingsFor = async () => ({ ...rules.DEFAULT_SETTINGS, ...(o.settings || {}) });

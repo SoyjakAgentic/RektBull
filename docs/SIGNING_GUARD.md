@@ -124,7 +124,9 @@ transfers only to the user, their wrapped-SOL account and RektBull's fee wallets
 associated token accounts of the user or a fee wallet; `ApproveChecked` only to the order program's delegate; no
 `Approve`, `SetAuthority` or burns; `CloseAccount` only back to the user; new accounts only for pinned programs. The
 order program only for `place_order`, `cancel_order`, `place_budget`, `cancel_budget`, `withdraw_position` and
-`close_volume_account`, with the pinned executor and checker; never the executor's instructions. An account in an
+`close_volume_account`, with the pinned executor and checker; never the executor's instructions. The priority fee, paid
+by the user whatever the trade does: at most one compute unit price and one limit, together at most RektBull's own cap
+(`priorityMaxLamports`, 0.005 SOL; with no limit, counted at Solana's 1,400,000 units). An account in an
 address lookup table can't be read in the browser, so a transfer or approval to one is refused; RektBull's builders
 keep what the guard reads (the fee's recipient, the order program's delegate) out of lookup tables (`compose` in
 `src/trade/solana.js`).

@@ -650,6 +650,7 @@
     const SYSTEM = '11111111111111111111111111111111';
     const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
     const TOKEN22 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+    const COMPUTE = 'ComputeBudget111111111111111111111111111111';
     const ATA = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
     const WSOL = 'So11111111111111111111111111111111111111112';
 
@@ -710,6 +711,8 @@
         delegate: findPda([utf8bytes('delegate')], S.orderProgram),
       } : null;
       const keyBytes = (data, at) => b58encode(data.slice(at, at + 32));
+      const le = (d, from, n) => d.slice(from, from + n).reduce((t, b, i) => t + BigInt(b) * (1n << BigInt(8 * i)), 0n);
+      const budget = { limit: null, price: null };
       for (const ix of tx.instructions) {
         const program = key(ix.program);
         if (!program || !S.programs[program]) no(`the Solana transaction calls ${short(program || 'a program from a lookup table')}, which RektBull's pages don't use`);
@@ -756,8 +759,23 @@
           }
           continue;
         }
-        // Pinned venues and helpers (Compute Budget, Memo, Jupiter, pump.fun, PumpSwap, Relay): their own instructions,
+        if (program === COMPUTE) {
+          // The priority fee is paid by you whatever the trade does: one price, one limit, together at most the cap.
+          if (d[0] === 2 || d[0] === 3) {
+            const which = d[0] === 2 ? 'limit' : 'price';
+            if (budget[which] !== null) no(`it sets the compute unit ${which} twice`);
+            if (d.length !== (d[0] === 2 ? 5 : 9)) no('its compute budget can\'t be read');
+            budget[which] = le(d, 1, d[0] === 2 ? 4 : 8);
+          }
+          continue;
+        }
+        // Pinned venues and helpers (Memo, Jupiter, pump.fun, PumpSwap, Relay): their own instructions,
         // signed by the user alone (checked above). Where a swap pays out is the server's check (src/trade/solana.js).
+      }
+      if (budget.price !== null && S.priorityMaxLamports) {
+        // With no limit set, Solana allows up to 1,400,000 units: counted at that.
+        const lamports = (budget.price * (budget.limit ?? 1_400_000n) + 999_999n) / 1_000_000n;
+        if (lamports > BigInt(S.priorityMaxLamports)) no(`it pays up to ${Number(lamports) / 1e9} SOL of priority fee, over the ${Number(S.priorityMaxLamports) / 1e9} SOL RektBull's pages ever ask`);
       }
     }
 

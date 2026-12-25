@@ -119,6 +119,9 @@ async function checkInstructions(b, { wallet, inputMint, outputMint, amount, sli
   for (const ix of all) {
     if (!ALLOWED.has(ix.programId)) throw refuse(`a call to ${ix.programId}`);
     if (ix.programId === P.jupiter && ix !== b.swapInstruction) throw refuse('a second Jupiter instruction');
+    // The compute budget is RektBull's (compose sets it): one hidden in Jupiter's setup or other instructions would
+    // set the priority fee the user pays, unshown and uncapped (audit TD-2).
+    if (ix.programId === P.compute && !(b.computeBudgetInstructions || []).includes(ix)) throw refuse('a compute budget instruction outside Jupiter\'s own compute budget');
     for (const a of ix.accounts) if (a.isSigner && a.pubkey !== wallet) throw refuse(`a signer other than your wallet: ${a.pubkey}`);
     const data = Buffer.from(ix.data || '', 'base64');
     const acc = i => ix.accounts[i]?.pubkey;
@@ -216,8 +219,10 @@ function transferIx(from, to, lamports) {
  * setup, swap and cleanup (its own compute budget left out), then the fee.
  */
 function compose({ wallet, b, fee, units, microLamports, extra = [], tables: ownTables = {}, shown = [] }) {
+  // Only RektBull's compute budget, whatever Jupiter sent (checkInstructions refuses one anywhere else): TD-2.
+  const theirs = ix => (ix.programId === P.compute ? [] : [toIx(ix)]);
   const ixs = [cuLimitIx(units), ...(microLamports > 0 ? [cuPriceIx(microLamports)] : []),
-    ...(b.setupInstructions || []).map(toIx), toIx(b.swapInstruction), ...(b.cleanupInstruction ? [toIx(b.cleanupInstruction)] : []), ...(b.otherInstructions || []).map(toIx),
+    ...(b.setupInstructions || []).flatMap(theirs), toIx(b.swapInstruction), ...(b.cleanupInstruction ? theirs(b.cleanupInstruction) : []), ...(b.otherInstructions || []).flatMap(theirs),
     ...(fee && fee.lamports > 0n ? [transferIx(wallet, fee.wallet, fee.lamports)] : []), ...extra];
   const blockhash = k.getBase58Decoder().decode(Uint8Array.from(b.blockhashWithMetadata.blockhash));
   // Jupiter's lookup tables, and with exits, RektBull's own (the order program's fixed accounts: read from the chain).
@@ -250,9 +255,11 @@ async function priorityPrice(speed, b, units) {
   if (!fees.length) return 0;
   const price = fees[Math.min(fees.length - 1, Math.floor(fees.length * SPEEDS[speed] / 100))];
   // Never more than the cap in total: price × units / 1e6 lamports.
-  return Math.min(price, Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units)));
+  return capped(price, units);
 }
-/** Jupiter's own compute unit price, if it set one. */
+/** A compute unit price held to the cap in total: price × units / 1e6 lamports, at most PRIORITY_CAP_LAMPORTS. */
+const capped = (price, units) => Math.min(price, Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units)));
+/** Jupiter's own compute unit price, if it set one (held to the cap where it's used: audit TD-2). */
 function jupiterPrice(b) {
   for (const ix of b.computeBudgetInstructions || []) {
     const d = Buffer.from(ix.data || '', 'base64');
@@ -286,7 +293,7 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
   const withTips = { extra: [...extra, ...tips.map(t => transferIx(wallet, t.account, t.lamports))], shown: [...shown, ...tips.map(t => t.account)] };
   let first;
   try {
-    first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), tables, ...withTips });
+    first = compose({ wallet, b, fee, units: CU_MAX, microLamports: capped(jupiterPrice(b), CU_MAX), tables, ...withTips });
   } catch (err) {
     if (!(err.tooBig && tips.length)) throw err;
     return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
@@ -296,7 +303,8 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
   // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
   const least = tips.some(t => t.route === 'sender') ? 1 : 0;
-  const microLamports = Math.max(least, chosen === null ? jupiterPrice(b) : chosen);
+  // Jupiter's suggestion (Standard, or when the recent fees couldn't be read) is held to the same cap as RektBull's own.
+  const microLamports = Math.max(least, chosen === null ? capped(jupiterPrice(b), units) : chosen);
   let tx;
   try {
     tx = compose({ wallet, b, fee, units, microLamports, tables, ...withTips });
@@ -641,4 +649,4 @@ function checkAfterSnipe({ accountId, wallet, token }) {
   })().catch(err => { logger.warn('snipe now: the checks after it failed', { token, error: err.message }); return null; });
 }
 
-module.exports = { checkAfterSnipe, prepare, checkSigned, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };
+module.exports = { PRIORITY_CAP_LAMPORTS, checkAfterSnipe, prepare, checkSigned, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };

@@ -418,6 +418,21 @@ test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinne
   await refused(sendSol(g, Uint8Array.from([1, 2, 3])), /can't be read/);
 });
 
+test('Solana: the priority fee (compute unit price × limit) at most RektBull\'s 0.005 SOL cap, set once (audit TD-2)', async () => {
+  const g = guard();
+  assert.equal(PINS.solana.priorityMaxLamports, String(require('../src/trade/solana').PRIORITY_CAP_LAMPORTS));
+  const CB = k.address('ComputeBudget111111111111111111111111111111');
+  const limit = units => ({ programAddress: CB, accounts: [], data: Uint8Array.from([2, ...Buffer.from(Uint32Array.of(units).buffer)]) });
+  const price = micro => { const b = Buffer.alloc(9); b[0] = 3; b.writeBigUInt64LE(BigInt(micro), 1); return { programAddress: CB, accounts: [], data: new Uint8Array(b) }; };
+  const pay = op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n });
+  await sendSol(g, wire([limit(200_000), price(25_000_000), pay])); // 0.005 SOL exactly
+  await sendSol(g, wire([limit(200_000), pay]));
+  await refused(sendSol(g, wire([limit(200_000), price(25_000_001), pay])), /priority fee, over the 0.005 SOL/);
+  await refused(sendSol(g, wire([price(5_000_000), pay])), /priority fee, over/, 'no limit: counted at 1,400,000 units');
+  await refused(sendSol(g, wire([limit(200_000), price(1), price(25_000_000_000), pay])), /compute unit price twice/);
+  await refused(sendSol(g, wire([limit(200_000), limit(1_400_000), price(1), pay])), /compute unit limit twice/);
+});
+
 test('Solana: your tip only on the Trade desk\'s tipped trade, as you saved it in this browser, to Jito\'s and Helius Sender\'s pinned tip accounts, at most 0.01 SOL each, one per route', async () => {
   const g = guard();
   const ps = require('../src/trade/privateSend');
