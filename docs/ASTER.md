@@ -89,18 +89,94 @@ cancelling, revoking and reading never stop.
 
 ## Automatic and copy trading (`src/aster/auto.js`, `src/aster/copy.js`)
 
-The owner's exception of 30 November 2026 (CLAUDE.md): RektBull's own Aster key places orders for the user, within
-their limits.
+The owner's exception of 30 November 2026 (CLAUDE.md): an Aster key RektBull made for the user's account alone places
+orders for them, within the terms their wallet signed. The key is free.
 
-- **The approval.** The user's wallet signs `ApproveAgent` for RektBull's key (`ASTER_AGENT_ADDRESS`, name
-  `rektbull-auto`, key in Cloud KMS, used only by the trade service): `canPerpTrade` true, `canSpotTrade` and
-  `canWithdraw` false, **`ipWhitelist` set to the trade service's own outbound addresses**
-  (`ASTER_AGENT_IP_WHITELIST`), for up to 30 days. Aster enforces all of that: the key can't withdraw or trade spot,
-  and Aster accepts it from nowhere but RektBull's trade service, so a leaked key would be useless. The relay accepts
-  this approval only through the grant (`POST /v1/aster/auto/grant`, with the limits), never from the manual page.
-  Automatic trading stays off until the IP list is set.
-- **The limits** (per trade, per 24 hours, leverage, markets) are enforced by RektBull's trade service, **not onchain
-  and not by Aster**. The page says so, and that the most a user can lose is the margin in their Aster account.
+- **The keys** (`src/aster/agentKeys.js`, as Hyperliquid's: docs/HYPERLIQUID.md, "The agent keys"). One key per grant,
+  for one account for good. The page asks for one (`POST /v1/aster/auto/agent-key`); the trade service's next pass
+  has the **signing service** make it (`src/signer/keystore.js`, venue `aster`): generated there and kept only sealed
+  under its KMS wrap key (`KMS_AGENT_WRAP_KEY`), in its own schema, opened with one KMS Decrypt per signature. The trade
+  service learns only its address (`aster_agent_keys`), which the page reads (`GET /v1/aster/auto/agent-key`). A key
+  left unapproved for 24 hours, and a grant's key once the grant ends (revoked, expired, ended by a wallet change, or
+  by the owner), is shredded there on the trade service's next pass, and signs nothing after.
+  **Ended grants** (approved by the owner, 25 December 2026): a grant that ends while an order's outcome is unknown (its
+  answer was lost), or while one is still being sent (a send a restart cut short is marked unknown after ten minutes),
+  first tells the signing service it ended (`POST /internal/signer/aster/keys/end`,
+  `signer.aster_key_ends`). From then the signing service signs only reads with that key (no order, close, cancel or
+  margin setting), and only for an hour (`READS_AFTER_END_MS`), checked before signing and again just before sending,
+  so the trade service can read back how those orders ended with the grant's own key. It's shredded as soon as none is
+  left unknown or being sent, or when the hour is up (an order still unknown then stays unknown, counted at its full amount, and is
+  read back only by a later grant of the same Aster account). If the signing service can't be told, the key is
+  shredded instead, without the hour; if that fails too (the signing service unreachable), it's tried again on each
+  pass until it succeeds, and until then the key is still held, sealed, by the signing service. While a later grant of the same Aster account is on, reads use its key first, which Aster
+  still lists as the account's. At most
+  `HL_AGENT_KEYS_PER_ACCOUNT_DAY` keys an account a day, and `HL_AGENT_KEYS_MAX` open at once, counted with
+  Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`) and in
+  `key_signatures`, and matched daily against KMS's audit log (`src/hyperliquid/agentKeyAudit.js`: the wrap key's
+  Decrypts). The owner's `node scripts/hl-agent-keys.js shred 0x…` and `reshred` cover Aster's keys too.
+- **The approval.** The user's wallet signs `ApproveAgent` for that key (name `rektbull-auto`): `canPerpTrade` true,
+  `canSpotTrade` and `canWithdraw` false, **`ipWhitelist` set to RektBull's own outbound address**, shared by the trade
+  and signing services (`ASTER_AGENT_IP_WHITELIST`; docs/DEPLOY.md, "A fixed outbound address"), for up to 30 days.
+  Aster enforces all of that: the key can't withdraw or trade spot, and Aster accepts it from nowhere but that address,
+  so a leaked key would be useless elsewhere. The relay accepts this approval only through the grant
+  (`POST /v1/aster/auto/grant`, with the terms), only for the account's own open key, never from the manual page; the
+  page's signing guard (public/guard.js) accepts it only for the key the page was given. Automatic trading stays off
+  until the IP list is set.
+- **The terms** (EIP-712, `termsTypedData` in `public/aster-core.js`, domain "RektBull Aster automatic trading"): the
+  account, the key, until when, per trade, per 24 hours, leverage, markets and thin markets, signed by the user's wallet
+  with the approval and delivered to the signing service (`src/signer/aster.js`), which stores them only if the account's
+  own wallet signed them, just now, for a key it holds. The terms go to the signing service **before** the approval goes
+  to Aster: if it can't take them, nothing is sent to Aster and the grant already on stays as it was, so a key is never
+  approved without terms in place. New terms (`POST /v1/aster/auto/terms`) are signed again by the
+  wallet; nothing new is opened until the signing service has them. The signing service signs and **sends** every
+  request with the key itself (Aster accepts it only from RektBull's outbound address), so the trade service never sees
+  the key or holds a signed request.
+- **What the signing service signs**, on its own reads, never on the trade service's word: nothing until Aster lists
+  the key among the account's agents (`GET /fapi/v3/agent`) as approved (perps only, no spot or withdrawals, RektBull's
+  address, ending at most an hour after the terms; opens still stop when the terms end); reads of the account; isolated margin and leverage within the terms' cap;
+  an open only as a limit order, immediate-or-cancel, within the band of the mark (the mark and index agreeing), in a
+  market the terms cover (thin ones only if they say so), within the per-trade amount and the 24 hours exactly (a
+  buy counted at its limit price, the most it can pay; a short, which fills at its limit or higher, at its limit over
+  1 - band and the band above that: the highest the mark can be for that limit to pass, plus the band. A short filled
+  higher still, only against bids over that, sold above the market: its dollar size at that fill can then be over the
+  amount, never its size at the mark. Counted in its own record of what it signed, `signer.aster_opens`, exactly,
+  never rounded to the cent, where an open Aster refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
+  id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
+  take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
+  order names its client order id, used once per market, and the signing service records it (`signer.aster_orders`,
+  with what it signed) before signing; the record is removed if the order isn't signed or sent, or Aster refuses it.
+  **Aster never sees the trade service's client id**: the signing service sends each order, and each read or cancel
+  by client id, under an id of its own made from it (`rb` and 32 hex digits of a SHA-256 of the account and that id,
+  `wireId`), and gives the trade service's id back in Aster's answer. So no caller can name a client id one of the
+  user's own orders holds (that would take finding a SHA-256 preimage), and every order Aster holds under such an id is
+  one this service signed. A cancel goes by Aster's own id for the order, so Aster acts on that order alone; for an
+  order whose answer was lost (no id recorded), the signing service first reads it from Aster by its own id and
+  cancels it only if it's the one it signed: the same market, side, type, size and prices. A cancel naming both ids needs both to be that same order's, and a read-back settles an open only from
+  Aster's answer for that very order. Each request carries the time the trade service waits for it (`send_by`, 15
+  seconds); the signing service checks it last, after every read it makes, and sends nothing after it (at most 15
+  seconds after it got the request, whatever it was told), so it never sends what the trade service has already given
+  up on; and it sends no open once the user's terms have ended, checked at that same last moment (a refused open is
+  let go as never placed). **An open goes in two steps** (#247 review): the signing service checks it, signs it and
+  holds it unsent (`hold`, `signer.aster_held`); the trade service then checks its own hold on the grant and the copy's
+  follow once more, and only if that hold is still alive asks for that same signed open to be sent
+  (`POST /internal/signer/aster/send-held`, with every check at sending above applied again); otherwise it's dropped.
+  Each held open is sent at most once, and one not sent by its `send_by` is dropped. A dropped open was never sent, so it
+  stops counting against the 24 hours. Its held record is saved in the same transaction as its reservation against the
+  24 hours (both or neither), and a drop removes the record and the reservation together, so one cut short stays held,
+  still counted, for the next sweep; an open taken to be sent counts in full until Aster's answer or a read-back says
+  what it filled. A read-back of the open itself (in its own market, by its client id alone) that Aster answers with no such order (-2013) 15 minutes after the open was signed means
+  it was never placed (Aster takes a signed request only within 60 seconds of its nonce, set when it's signed), so it
+  stops counting then and leaves the record of the key's orders; sooner, it still counts (#247 review). So a hold lost while the signing service checked, and so maybe a revoke or a
+  stop gone through meanwhile, sends nothing. Closes, cancels and margin settings go in one step: stopping never
+  blocks an exit. A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
+  to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the
+  trade service makes for a close (it says so), are protective in the signing service as in the trade service
+  (`usage.protective`, docs/FREE_TIER.md): a provider's daily limit never refuses them. Whether an order is a close is
+  read from what's sent (`reduceOnly` or `closePosition`), never from a flag. Aster allows 2,400 request weight a
+  minute per address, and the trade and signing services share one: unset, `ASTER_WEIGHT_PER_MINUTE` is 1,000 in the
+  trade service and 650 in each of the signing service's two instances at most. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
+- **The terms are enforced by the signing service, not onchain and not by Aster.** The page says so, and that the most a
+  user can lose is the margin in their Aster account.
 - **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep
   ones only (24-hour volume of at least `ASTER_AUTO_MIN_DAY_VOLUME_USD`, $5M) unless the user opted into thin markets
   (below); a limit order, immediate-or-cancel, within `ASTER_AUTO_PRICE_BAND_BPS`
@@ -108,17 +184,17 @@ their limits.
   when the mark and index disagree by more; isolated margin, at most
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
-  Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first.
+  Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first (by the signing service).
 - **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
   markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
   key: the page shows its risk notice (a few trades can move the price; partial fills; an exit or stop-loss far past
-  its price, or not at all) and asks once more, and the grant is refused without `accept_risks: true`. It's stored on
-  the grant (`aster_auto_grants.opt_ins`), applies to copy trading too, and is checked when an order is queued and
-  again, against the grant as it is then, before the symbol's margin and leverage are set and just before the order
-  is sent. While the key is on, the user changes it without approving the key again (`POST /v1/aster/auto/opt-ins`,
-  so copy trading and its queued exits carry on): the request names the grant the page showed (`grant_id`; a grant
-  approved since keeps its own choice), turning a risk on needs `accept_risks: true` and a session the wallet that
-  approved the key signed in to, checked against the grant as it's written, and turning one off is never refused.
+  its price, or not at all) and asks once more, and it's then in the terms the wallet signs (`thinMarkets`). It's
+  stored on the grant (`aster_auto_grants.opt_ins`, from the terms), applies to copy trading too, and is checked when
+  an order is queued, again against the grant as it is then before the symbol's margin and leverage are set and just
+  before the order is sent, and by the signing service against the terms it holds. While the key is on, the user
+  changes it without approving the key again: the wallet signs new terms (`POST /v1/aster/auto/terms`, so copy trading
+  and its queued exits carry on). The terms' signature, not the session, is what's checked: only the wallet that
+  approved the key changes them, and only to terms newer than the grant's.
   An opening is queued only for the wallet that approved the key, and a copy's opening only while its follow is on
   (checked again before it's sent). Never waived, opted in or not: only markets Aster lists, the price band of the mark, the mark and index
   agreeing, isolated margin, the leverage caps, the user's limits and region, and the relay's rules (no transfer or
@@ -128,7 +204,8 @@ their limits.
   before matching: nothing filled) unless `RESULT` is asked for. Every automatic order asks for `RESULT` and carries its
   intent's id as its client order id (`newClientOrderId`). If the answer still isn't final, the order is read back by
   that id (`queryOrder`). What filled counts against the 24-hour limit, and the stop-loss and take-profit are placed
-  for it.
+  for it, each with its own client order id (`sl` or `tp` and the intent's id), recorded with the open even if Aster's
+  answer is lost: when the copy closes, they're read back and cancelled by that id.
 - **The 24-hour limit holds under concurrency.** Queueing checks the limit and writes the order under a lock per
   account (advisory lock 727046), and an open is checked again just before it's signed. Pausing Aster (or, for copies,
   Perps copy trading) stops queued opens too; closes are never paused.
@@ -185,24 +262,32 @@ their limits.
 
 ### Setting it up
 
-1. **RektBull's key in KMS** (docs/DEPLOY.md, "RektBull's own keys"): an HSM secp256k1 key `aster-agent`, signer role
-   for `rektbull-trade` only. Set `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its public address as
-   `ASTER_AGENT_ADDRESS` on the API and the trade service.
-2. **A fixed outbound address for the trade service** (docs/DEPLOY.md, "A fixed outbound address"): about $5 a month.
-   Set it as `ASTER_AGENT_IP_WHITELIST` on the API and the trade service.
-3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on both.
+1. **The signing service and its wrap key** (docs/DEPLOY.md, "The signing service"): the same as Hyperliquid's; no
+   Aster key is made in KMS by hand. The keys are made per account, as the page asks for them.
+2. **A fixed outbound address shared by the trade and signing services** (docs/DEPLOY.md, "A fixed outbound
+   address"): about $5 a month. The signing service runs on the trade service's network and its NAT, so both leave
+   from the one reserved address. Set it as `ASTER_AGENT_IP_WHITELIST` on the API, the trade service and the signing
+   service.
+3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on the API, the trade service and the
+   signing service.
 4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a
-   $10 size, stop. Check Aster refuses the key from any other address.
+   $10 size, stop. Check Aster refuses the key from any other address, and that the key is shredded after the stop
+   (the signing service's `signer.agent_keys` row has no sealed copy).
 
 **When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Aster grant ends with it, since it
 acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks;
 then it ends in the unlink's own transaction, as a revoke ends it (queued orders that weren't sent are cancelled). Its
 copy follows stop too. Positions and orders already on the venue stay in that wallet's account there. To remove
-RektBull's key on the venue as well, the user stops automatic trading on its page before unlinking.
+the account's key on the venue as well, the user stops automatic trading on its page before unlinking (the key is
+shredded either way).
 
 ## Tests
 
-- `test/asterAuto.test.js`: grants, limits, the price band, the fees, region blocks and stopping.
+- `test/asterAuto.test.js`: grants on the account's own key with signed terms, the terms' checks, limits, the price
+  band, the fees, region blocks and stopping (the key shredded after).
+- `test/asterAgentKeys.test.js`: the keys (who may ask, how often, how many open, sealed only in the signing service,
+  shredded when done, a shred that waits for room, the owner's `shred` and `reshred`), and what the signing service
+  signs for Aster (each refusal above, every signature logged first, one Decrypt per signature).
 - `test/asterAutoResult.test.js` (audit B's findings, against Postgres): every order asks for `RESULT` with its client
   id; what filled counts against the day, and every filled open gets its stop-loss; an `ACK` answer is read back by the
   client id; a lost answer is `unknown`, counted in full, reconciled, or failed once Aster has no such order; and a

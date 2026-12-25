@@ -6,7 +6,8 @@
  *   - a sealed key opens only on its own row, intact, under an HSM wrap key the signing service may use;
  *   - keys are shredded when they end, and a shredded id is never made again;
  *   - HL_AGENT_KEY_STORAGE picks where new keys go, and a key keeps its storage;
- *   - the daily check counts the wrap key's Decrypts against the signatures logged, and alerts on more Decrypts than
+ *   - the daily check counts the wrap key's Decrypts against the signatures logged (Hyperliquid's, GMX's and Aster's
+ *     sealed keys alike), and alerts on more Decrypts than
  *     signatures and on a day with signatures but no Decrypts in the log.
  */
 const test = require('node:test');
@@ -250,7 +251,7 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   assert.equal((await sealedRow(s, gone)).sealed, null);
   await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));
   assert.ok((await sealedRow(s, live)).sealed, 'a live key is left alone');
-  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), { back: [], lost: [] }, 'nothing left to shred');
+  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), { back: [], lost: [], terms: [] }, 'nothing left to shred, nor terms to put back');
   // A key made after the point restored to is gone from the signing service: it's marked shredded, so its id is never
   // made again and its grant ends on its next signature (the disabled refusal), rather than failing as a mismatch.
   const lostKey = (await keyRow(s, live)).key_id;
@@ -437,7 +438,11 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   await logged(at2, 2);
   // And one signature with a GMX subaccount key (signer/gmx.js), sealed under the same wrap key: its Decrypt is matched too.
   await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0xg', 'gmx:copy:open', $2)`, ['0x' + '6d'.repeat(20), at2]);
-  decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`), dec(at2)];
+  // And one with an account's Aster key (signer/aster.js), sealed under it too.
+  const asterKey = '0x' + 'a5'.repeat(20);
+  await s.db.query(`INSERT INTO aster_agent_keys (id, account_id, key_id, status, address, created_at) VALUES (gen_random_uuid(), $1, $2, 'ready', $3, $4)`, [a.id, `aster-agent-${'a5'.repeat(16)}`, asterKey, at2]);
+  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0xa', 'aster:copy:order', $2)`, [asterKey, at2]);
+  decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`), dec(at2), dec(at2)];
   // The day before yesterday: one signature, three Decrypts, and one refused (not counted). Yesterday: one signature,
   // no Decrypt in the log.
   const at1 = new Date(day(1).getTime() + 3600000);
@@ -449,8 +454,8 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
 
   const out = await audit.tick({ now });
   const byDay = Object.fromEntries(out.map(r => [r.day, r]));
-  assert.equal(byDay[iso(day(2))].kms_count, 3);
-  assert.deepEqual(byDay[iso(day(2))].unmatched, [], 'one Decrypt per signature, GMX\'s counted with Hyperliquid\'s');
+  assert.equal(byDay[iso(day(2))].kms_count, 4);
+  assert.deepEqual(byDay[iso(day(2))].unmatched, [], 'one Decrypt per signature, GMX\'s and Aster\'s counted with Hyperliquid\'s');
   const over = byDay[iso(day(1))].unmatched;
   assert.deepEqual(over.map(u => [u.key_version, u.kms, u.excess]).slice(0, 1), [[WRAP_KEY, 3, 2]]);
   assert.match(over[0].why, /opened sealed agent keys more often than RektBull signed/);
