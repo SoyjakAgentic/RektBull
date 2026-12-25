@@ -47,7 +47,7 @@ Every read goes through the venue's provider, so through `usage.track()` and the
 hourly, 5 for 4-hour and 10 for daily (`CACHE_SECONDS`). Everyone watching one chart shares one read.
 
 **Charts never take the reads trading needs.** Copying and automatic orders run on the trade service, which sends from
-its own reserved address (docs/DEPLOY.md, "A fixed outbound address for the trade service"); the charts are served by
+its own reserved address (docs/DEPLOY.md, "A fixed outbound address for the trade and signing services"); the charts are served by
 the web service, which doesn't, so in production their reads don't count against the trade service's per-IP limits at
 Hyperliquid or Aster at all. On the web service (and in a single process, `SERVICE_ROLE=all`), chart reads are also
 capped per minute and venue, well under each provider's budget:

@@ -5,26 +5,26 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 
 | # | Item | Who acts | Status |
 |---|------|----------|--------|
-| 1 | Key storage for the agent keys | Code | Hyperliquid built in PR #186 (14 Dec 2026); Aster's per-account keys to build on it |
+| 1 | Key storage for the agent keys | Code | Hyperliquid done (PR #186, 14 Dec 2026); Aster's per-account keys built (25 Dec 2026), done once merged |
 | 2 | Public contracts repo, main repo private | Code (the split); owner (the visibility switch) | Decided 13 Dec 2026: split; to build |
-| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | Built in PR #187 (14 Dec 2026); done once merged |
+| 3 | The 0x route fixes (ZX-1, ZX-2, ZX-3) | Code | Done (PR #187, 14 Dec 2026) |
 | 4 | The owner checklist | Owner (settings), written up here | To do |
 | 5 | The browser signing guard | Code (the guard, the hosting split); owner (the load balancer, the bucket) | Decided 14 Dec 2026: hosting (a), strictness (a). Guard built (part A); hosting split built (part B, in its PR); the owner's part: the bucket and load balancer (docs/DEPLOY.md, "Hosting") |
 | 6 | The security thread on PR #182 (`src/routes/signer.js`) | Owner closes it | Fixed in code; thread open |
 | 7 | Hardening against a takeover, backend and frontend | Review, then code and owner settings | To do |
-| 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Approved 13 Dec 2026, at 0.05%; to build |
-| 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | To build |
-| 10 | Deleting data while a permission is being made | Code | Built (22 Dec 2026); done once merged |
+| 8 | Automatic GMX copy trading | Code; owner sets up the second fee receiver | Done in code (PRs #218, #223); the owner sets up the second fee receiver |
+| 9 | Automatic trading when the account's linked wallet changes; copied-share accounting | Code | Done (PRs #214, #215, #216, #220, #222, #228, #240) |
+| 10 | Deleting data while a permission is being made | Code | Done (PR #213) |
 | 11 | The contracts tests read live price feeds | Code | Done (16 Dec 2026, PR #193) |
-| 12 | Meme order fills failed by a refusal that a node still holds | Code | Built (22 Dec 2026); done once merged |
-| 13 | A budget no-op whose fee is too low to be mined | Code | Built (22 Dec 2026); done once merged |
+| 12 | Meme order fills failed by a refusal that a node still holds | Code | Done (PR #211) |
+| 13 | A budget no-op whose fee is too low to be mined | Code | Done (PR #212) |
 | 14 | Launch prerequisites: the audit, the beta, and what each phase needs | Owner (the audit, the beta, the limits); code (the rest) | Planned 16 Dec 2026; to do |
 | 15 | Security additions from the launch plan | Code; owner (settings and approvals) | To do |
 | 16 | Speed: how soon a copy follows the leader | Code; owner (paid RPCs, a node) | Under way: live copy feeds for Hyperliquid (#196) and Polymarket (#197) |
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
-| 18 | Up or Down: short crypto rounds on Polymarket | Code | Approved 22 Dec 2026; to build after items 12, 13, 10 and 9 |
+| 18 | Up or Down: short crypto rounds on Polymarket | Code | Done (PR #217) |
 | 19 | Trading bots (as 3Commas offers them) | Owner (when, the exceptions, the fee); code | Explored 23 Dec 2026; when to build: to be decided |
-| 20 | Live trading charts | Owner (when); code | Explored 23 Dec 2026; when to build: to be decided |
+| 20 | Live trading charts | Code | Perps pages done (PR #237); the Trade desk (PR #241) and Solana coins (PR #243) in review |
 
 ## 1. Key storage for the agent keys
 
@@ -50,9 +50,18 @@ key per grant, never imported") are rewritten to match, and keys stay free to us
 made by the signing service and kept only sealed under its HSM wrap key (`KMS_AGENT_WRAP_KEY`), in its own schema. It's
 opened with one KMS Decrypt per signature and shredded when the grant ends; a shred waits for any signature already
 opening that key. The HSM path stays built and idle (`HL_AGENT_KEY_STORAGE=hsm`), so the move later is a setting. The
-daily audit matches the wrap key's Decrypts against the signatures logged. CLAUDE.md is rewritten to match. Still to
-build: Aster's per-account agent keys on the same keystore, free, with the HK-2 to HK-11 fixes (the work this item
-blocked).
+daily audit matches the wrap key's Decrypts against the signatures logged. CLAUDE.md is rewritten to match.
+
+**Built for Aster, 25 December 2026** (docs/ASTER.md, "Automatic and copy trading"): one key per grant, for one account
+for good, made and kept sealed by the signing service on the same keystore (venue `aster`), free. RektBull's one shared
+Aster key (`ASTER_AGENT_ADDRESS`, `KMS_ASTER_AGENT_KEY_VERSION`) is gone. The HK-2 to HK-11 fixes carried over: nothing
+is signed until Aster lists the key as the account's approved agent (perps only, RektBull's IP lock, ending no later than
+the terms); keys are capped per account a day and open at once (with Hyperliquid's); unapproved keys are shredded after
+24 hours and a grant's key when it ends; every signature is logged first and matched daily against the wrap key's
+Decrypts; the owner's `shred` and `reshred` cover Aster. The user's wallet signs **terms** for the key (EIP-712), which
+the signing service enforces on its own reads (`src/signer/aster.js`), and it signs and sends every Aster request
+itself, from the outbound address it shares with the trade service (the owner's choice, 24 December 2026). Still on
+Aster's side, unchanged: perps only, no withdrawals, the IP lock, at most 30 days, revocable.
 
 ## 2. Public contracts repo, main repo private
 

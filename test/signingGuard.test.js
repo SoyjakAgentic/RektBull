@@ -307,6 +307,10 @@ test('Aster: a key the page made or was given (the account\'s own RektBull key),
   g.expect('agent', ASTER_AGENT); // the account's own key, as the API offers it
   await sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 })), 56);
   await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: EVIL, expired: 2_000_000_000_000 })), 56), /Aster account/);
+  // Perps only, even for a key the page was given: never withdrawals or spot.
+  const wider = over => typed('ApproveAgent', { ...A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 }), ...over });
+  await refused(sign(g, wider({ canWithdraw: true }), 56), /withdraw from your Aster account/);
+  await refused(sign(g, wider({ canSpotTrade: true }), 56), /trade spot in your Aster account/);
   // The terms for automatic trading: the user's own account, for the key the page was given.
   const terms = (account, agent) => A.termsTypedData({ venue: A.TERMS_VENUE, account, agent, validUntil: 2_000_000_000_000, maxTradeUsd: 100, maxDayUsd: 200, maxLeverage: 3, markets: [], thinMarkets: false, issuedAt: 1 }, 56);
   await sign(g, terms(USER, ASTER_AGENT), 56);

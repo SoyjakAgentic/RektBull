@@ -12,8 +12,10 @@
 #                                          the checks keys; only rektbull-trade may call it; docs/DEPLOY.md).
 #                    Deployed with rektbull-trade (_DEPLOY_TRADE=true).
 #   rektbull-signer  SERVICE_ROLE=signer  (its own service account and database role, the only identity allowed to
-#                                          sign with the Hyperliquid agent keys; only rektbull-trade may call it;
-#                                          docs/DEPLOY.md). Deployed with rektbull-trade (_DEPLOY_TRADE=true).
+#                                          sign with the Hyperliquid and Aster agent keys and the GMX subaccount
+#                                          keys, and the one that sends Aster's requests for them; only
+#                                          rektbull-trade may call it; docs/DEPLOY.md). Deployed with rektbull-trade
+#                                          (_DEPLOY_TRADE=true), on its network when _TRADE_NETWORK is set.
 #
 # And the site (docs/DEPLOY.md, "Hosting"): built here from the repository and deploy/public-settings.json, into the
 # bucket _SITE_BUCKET, which only this build's service account may write. Its own files (b/$SHORT_SHA/) go first, then

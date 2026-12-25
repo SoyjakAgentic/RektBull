@@ -487,6 +487,9 @@
           const agent = fieldAddr(m, 'AgentAddress');
           // A key this page made, or the account's own RektBull key the page was given (automatic trading).
           if (!registered.agents.has(agent)) no(`this lets ${short(agent)} trade your Aster account, and it isn't a key this page made or was given`);
+          // Perps only, whichever key: RektBull's pages never ask for spot trading or withdrawals (the account's own
+          // automatic key is the API's word, so this is what holds it).
+          if (m.CanWithdraw !== false || m.CanSpotTrade !== false) no(`this lets ${short(agent)} ${m.CanWithdraw !== false ? 'withdraw from' : 'trade spot in'} your Aster account`);
           return;
         }
         if (type === 'ApproveBuilder' || type === 'UpdateBuilder') {
