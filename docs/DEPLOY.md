@@ -451,7 +451,33 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=us-central1 
   above): the checks service asks 0x for each such trade itself and signs only that calldata, so without a key here
   every 0x trade is refused. `CHECKS_ZEROEX_PRICE_GAP_BPS` (150)
   is how far under its own 0x quote a least out may be; set the same value on the trade service, which asks for half of
-  it.
+  it. `CHECKS_POOL_PRICE_GAP_BPS` (300) is the same for a trade in a pool, against the checks service's own 0x price
+  (EVM) or Jupiter's (Solana); set it on both too. With no 0x key here (or 0x not answering), no pool buy on EVM is
+  signed either; a pool sale is then held to the best the same sale brings in the coin's own pools on the contract's
+  venues, each simulated by the contract (#238), so exits don't wait on 0x.
+- **Its provider switches and limits are its own:** the checks service ignores the admin panel's provider switches and
+  daily limits (`admin_settings`, which every service can write) and reads only its own `PROVIDER_DAILY_LIMITS`. A
+  sale's reads there are never refused by a daily limit. It doesn't run the main schema's migrations.
+- **Its database role (to set up; until then it uses `rektbull-database-url`).** Every service writes the database the
+  checks service keeps its record of what it signed in, so another service's database user could add a "signed 0x buy"
+  to it, or rewrite it (the checks audit, CK2-2 and CK2-6). Give it its own role, which needs only:
+
+  ```sql
+  CREATE ROLE rektbull_checks LOGIN PASSWORD '…';             -- a long random password, kept only in Secret Manager
+  GRANT USAGE ON SCHEMA public TO rektbull_checks;
+  GRANT SELECT, INSERT ON check_decisions TO rektbull_checks;  -- what it signed or refused; a 0x sale reads its 0x buy
+  GRANT USAGE ON SEQUENCE check_decisions_id_seq TO rektbull_checks;
+  GRANT INSERT ON key_signatures TO rektbull_checks;           -- the signature log the daily KMS check reads
+  GRANT USAGE ON SEQUENCE key_signatures_id_seq TO rektbull_checks;
+  GRANT SELECT, INSERT, UPDATE ON provider_usage TO rektbull_checks; -- its count of each provider's calls
+  ```
+
+  Store its URL as the secret `rektbull-checks-database-url` (readable only by `rektbull-checks`), and in
+  cloudbuild.yaml give rektbull-checks `DATABASE_URL=rektbull-checks-database-url:latest`. As for the signing service's
+  role, the app's user must not be able to take it. That keeps the trade service's key from using the checks service's
+  database access, but the app's user still owns `check_decisions` (its migrations made it), so it can still write
+  there. Making the record the checks service's alone means moving it to a schema the checks role owns, as the signing
+  service's records are: a change still to make.
 - On `rektbull-trade` (and the API, which shows them on the budget screen): `SOLANA_BUDGETS_CHECKER`,
   `DEX_BUDGETS_CHECKER`, and on the trade service `CHECKS_SERVICE_URL` (the checks service's URL).
 - Copy budgets in DEX pools (EVM): on `rektbull-trade` and the API, `DEX_BUDGETS_ENABLED=true` and `DEX_BUDGETS` (JSON,

@@ -35,8 +35,14 @@ class ProviderLimitError extends Error {
   }
 }
 
-/** What an admin set for this provider: { off, daily_limit }. A dynamic name (rpc:<host>) also takes its family's (rpc). */
+/**
+ * What an admin set for this provider: { off, daily_limit }. A dynamic name (rpc:<host>) also takes its family's (rpc).
+ * None in the checks service (the second key on DEX budget trades): its switches and limits are its own environment's
+ * (PROVIDER_DAILY_LIMITS), never rows in the database every service shares, which would let another service switch its
+ * sources off (the checks audit, CK2-2 and CK2-9).
+ */
 const adminFor = provider => {
+  if (env.serviceRole === 'checks') return {};
   const settings = require('../admin/settings');
   return settings.get(`provider:${provider}`) || (provider.includes(':') ? settings.get(`provider:${provider.split(':')[0]}`) : null) || {};
 };

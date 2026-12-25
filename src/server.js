@@ -26,15 +26,16 @@ async function main() {
   // Production: refuse to start unless this service's public settings are the ones the site and its signing guard were
   // built from (deploy/public-settings.json; src/pages/site.js).
   require('./pages/site').checkSettings(env);
-  // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema:
-  // it never changes the main schema.
-  if (env.databaseUrl && role !== 'signer') await migrate();
+  // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema, and
+  // the checks service's only to its records (docs/DEPLOY.md): neither changes the main schema.
+  if (env.databaseUrl && role !== 'signer' && role !== 'checks') await migrate();
   else if (!env.databaseUrl) logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
 
   if (role === 'web' || role === 'all') {
     createApp().listen(env.port, () => logger.info(`RektBull API listening on ${env.port}`));
   }
-  if (role !== 'web' && env.databaseUrl) {
+  // Not the checks service: its switches are its own environment's, never the shared database's (CK2-2).
+  if (role !== 'web' && role !== 'checks' && env.databaseUrl) {
     // Prices, agents' states and switches set in the admin panel: read again every minute (the web role does it per request).
     setInterval(() => require('./admin/settings').fresh(), 60 * 1000);
   }

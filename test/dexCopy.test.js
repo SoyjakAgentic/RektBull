@@ -166,7 +166,7 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   checksBuyOut = 2_000_000_000_000n; asks = 0;
   const r1 = await sniper.fireCopy(s1);
   assert.equal(r1.sent, 0);
-  assert.match(r1.results[0].skipped, /checks service refused it: Its least out is more than 20% under Jupiter's price/);
+  assert.match(r1.results[0].skipped, /checks service refused it: Its least out is more than 3% under Jupiter's price/);
   assert.equal(sent.length, 0, 'nothing sent');
   const { rows: [refused] } = await db.query(`SELECT * FROM check_decisions WHERE verdict = 'refused'`);
   assert.deepEqual([refused.side, refused.target, refused.coin], ['buy', p.budget.address, coin]);
@@ -183,12 +183,12 @@ test('copy buys on a DEX pool: the wallet\'s own swap with the budget\'s account
   const db0 = buy.ixs[at];
   assert.ok(db0.data.subarray(0, 8).equals(op.DISC.dexBuy), 'dex_buy');
   assert.equal(db0.data.readBigUInt64LE(8), SOL / 10n, 'the budget\'s per-buy amount');
-  assert.equal(db0.data.readBigUInt64LE(16), 850_000_000_000n, 'its least out: Jupiter\'s price less the slippage');
+  assert.equal(db0.data.readBigUInt64LE(16), 985_000_000_000n, 'its least out: Jupiter\'s price less half the checks service\'s 3% gap (CK2-1)');
   const ed = buy.ixs[at - 1];
   assert.equal(ed.program, op.P.ed25519, 'the checker\'s instruction is right before it');
   const msg = ed.data.subarray(112);
   const deadline = Number(msg.readBigInt64LE(msg.length - 8));
-  assert.deepEqual(msg, op.checkMessage({ program: PROGRAM, target: p.budget.address, coin, venue: op.P.raydiumAmm, pool: fx.pool, sell: false, amount: SOL / 10n, minOut: 850_000_000_000n, seq: 0n, deadline }));
+  assert.deepEqual(msg, op.checkMessage({ program: PROGRAM, target: p.budget.address, coin, venue: op.P.raydiumAmm, pool: fx.pool, sell: false, amount: SOL / 10n, minOut: 985_000_000_000n, seq: 0n, deadline }));
   const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key(checker.address)]), format: 'der', type: 'spki' });
   assert.ok(crypto.verify(null, msg, pub, ed.data.subarray(48, 112)), 'signed by the checks service\'s key');
   assert.deepEqual(ed.data.subarray(16, 48), key(checker.address));

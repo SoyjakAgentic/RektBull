@@ -31,8 +31,9 @@ function parseTarget(body = {}) {
   return { chain, token: chain === 'solana' ? raw : raw.toLowerCase() };
 }
 
-async function scan(chain, token) {
-  return cached(`scan:${chain}:${token}`, SCAN_TTL, async () => {
+// ttl: how old a scan may be. The checks service signs on one at most CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4).
+async function scan(chain, token, ttl = SCAN_TTL) {
+  return cached(ttl === SCAN_TTL ? `scan:${chain}:${token}` : `scan:${ttl}:${chain}:${token}`, ttl, async () => {
     const out = await scanToken({ chain, token_address: token });
     if (out.error) throw Object.assign(new Error(out.error), { status: 400 });
     return out;
@@ -56,8 +57,8 @@ function notChecked(checks = {}, market = null) {
   return out;
 }
 
-async function quickCheck({ chain, token }) {
-  const s = await scan(chain, token);
+async function quickCheck({ chain, token, ttl }) {
+  const s = await scan(chain, token, ttl);
   return {
     chain, token, checked_at: s.checked_at, verdict: s.verdict,
     ...(s.incomplete ? { incomplete: s.incomplete } : {}),
