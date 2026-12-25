@@ -8,6 +8,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A test file that never exits (one did, for three hours: test/yellowstone.test.js) fails here instead of holding
+    # the run for GitHub's six-hour default. The unit tests take about 7 minutes there.
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:16
