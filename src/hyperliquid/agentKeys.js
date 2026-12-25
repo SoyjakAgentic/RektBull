@@ -327,7 +327,7 @@ async function signerAt(keyVersion, expected) {
 }
 
 module.exports = {
-  RESTORE_LOCK_ID, restoreGate,
+  RESTORE_LOCK_ID, restoreGate, KEYS_CAP_LOCK_ID, // the cap lock: Aster's keys count toward HL_AGENT_KEYS_MAX too (aster/agentKeys.js)
   KeyRefused, prepare, current, isOurs, claimable, claim, provision, retire, signerFor, signerAt, setClientForTests, ring, storage, whyNoKeys,
   MIN_FUNDS_USD, UNAPPROVED_MS, DESTROY_WAIT_SECONDS, ALGORITHM,
 };

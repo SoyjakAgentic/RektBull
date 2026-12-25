@@ -135,7 +135,10 @@ async function marketNow(symbol, checks) {
 
 /** A limit order's price within the band of the mark, on the side that costs the user: a buy at most above, a sale below. */
 function checkBand(m, price, buy, checks) {
-  const ok = buy ? price <= m.mark * (1 + band()) + 1e-12 : price >= m.mark * (1 - band()) - 1e-12;
+  // One part in a billion of slack: the band's edge in floating point (65000 × 1.005 is 65324.99999999999) is a price
+  // the trade service rounds to exactly (65325), and that is within the band.
+  const slack = m.mark * 1e-9;
+  const ok = buy ? price <= m.mark * (1 + band()) + slack : price >= m.mark * (1 - band()) - slack;
   if (!(price > 0) || !ok) no(`The order's price (${price}) is over ${band() * 100}% from ${m.symbol}'s mark (${m.mark}).`, 'outside_band', 422, checks);
 }
 

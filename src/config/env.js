@@ -283,13 +283,10 @@ const env = {
   asterBuilderFeeRate: /^0(\.\d{1,8})?$/.test(process.env.ASTER_BUILDER_FEE_RATE || '') && Number(process.env.ASTER_BUILDER_FEE_RATE) <= 0.001 ? process.env.ASTER_BUILDER_FEE_RATE : '0.00025',
 
   // Automatic and copy trading on Aster (src/aster/auto.js; the owner's exception of 30 November 2026, CLAUDE.md).
-  // RektBull's own Aster key: its PUBLIC address, and its key in Cloud KMS (a throwaway DEV key on Aster's test network
-  // only). The key is approved only locked to the trade service's own outbound IPs (ASTER_AGENT_IP_WHITELIST,
-  // comma-separated IPv4 addresses or ranges): automatic trading stays off until that's set.
+  // Each grant approves a key of its own, made and kept sealed by the signing service (aster/agentKeys.js), approved only
+  // locked to RektBull's own outbound address, shared by the trade and signing services (ASTER_AGENT_IP_WHITELIST,
+  // comma-separated IPv4 addresses or ranges; docs/DEPLOY.md): automatic trading stays off until that's set.
   asterAutoEnabled: process.env.ASTER_AUTO_ENABLED === 'true',
-  asterAgentAddress: /^0x[0-9a-fA-F]{40}$/.test(process.env.ASTER_AGENT_ADDRESS || '') ? process.env.ASTER_AGENT_ADDRESS.toLowerCase() : '',
-  kmsAsterAgentKeyVersion: process.env.KMS_ASTER_AGENT_KEY_VERSION || '',
-  devAsterAgentKey: process.env.DEV_ASTER_AGENT_KEY || '',
   asterAgentIpWhitelist: /^(\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)(,\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?)*$/.test(process.env.ASTER_AGENT_IP_WHITELIST || '') ? process.env.ASTER_AGENT_IP_WHITELIST : '',
   // The fees on trades RektBull decides (the owner's call: the same as Hyperliquid's): 0.05% to open, 0.10% to close at a
   // profit, nothing at a loss. Aster's cap is 0.1%.

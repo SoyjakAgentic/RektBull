@@ -8,7 +8,7 @@
  * signing service's records, so it signs nothing again. Recorded in both, a restore of either database alone doesn't
  * undo it (after a restore of the signing service's, `reshred` below shreds it again). Run it with your own
  * connections to both databases (DATABASE_URL and SIGNER_DATABASE_URL in your shell; a role allowed to update
- * hl_agent_keys, hl_auto_grants and hl_auto_intents, and one allowed to update signer.agent_keys):
+ * hl_agent_keys, hl_auto_grants and hl_auto_intents, and Aster's aster_agent_keys, aster_auto_grants and aster_auto_intents, and one allowed to update signer.agent_keys):
  *
  *   node scripts/hl-agent-keys.js shred 0xAGENT          # shows the key it would shred
  *   node scripts/hl-agent-keys.js shred 0xAGENT --yes    # shreds it (for good: it can't be undone)
@@ -20,7 +20,7 @@
  * every key the ledger shows made that the restore lost, so its id is never made again; those lost keys are ended in
  * the ledger first (one not yet approved can't be approved, a granted one's grant is revoked), and their accounts
  * approve new keys. With your own connections to both databases (DATABASE_URL,
- * reading hl_agent_keys; SIGNER_DATABASE_URL, as above). Run it before the signing service serves again:
+ * reading hl_agent_keys and aster_agent_keys; SIGNER_DATABASE_URL, as above). Run it before the signing service serves again:
  *
  *   node scripts/hl-agent-keys.js reshred          # lists the keys a restore brought back
  *   node scripts/hl-agent-keys.js reshred --yes    # shreds them again
@@ -46,16 +46,24 @@ const RESTORE_LOCK_ID = 727063; // src/hyperliquid/agentKeys.js's: every approva
  * so it can't be approved (nor its fee charged); a granted one as ended, its grant revoked and its queued orders
  * cancelled. The keys' later states ('ended', 'unused', 'failed') are left as they are.
  */
+// The trade service's ledgers of sealed keys, one per venue: Hyperliquid's (its envelope keys) and Aster's (all sealed).
+const LEDGERS = [
+  { venue: 'hyperliquid', keys: 'hl_agent_keys', sealed: "storage = 'envelope'", grants: 'hl_auto_grants', intents: 'hl_auto_intents' },
+  { venue: 'aster', keys: 'aster_agent_keys', sealed: 'true', grants: 'aster_auto_grants', intents: 'aster_auto_intents' },
+];
+
 async function endInLedger(trade, keyIds, why) {
   await trade.query('BEGIN');
   try {
-    await trade.query(`UPDATE hl_agent_keys SET status = 'unused', ended_at = now(), error = $2 WHERE key_id = ANY($1) AND storage = 'envelope' AND status IN ('requested', 'ready')`, [keyIds, why]);
-    const { rows: ended } = await trade.query(
-      `UPDATE hl_agent_keys SET status = 'ended', ended_at = now(), error = $2 WHERE key_id = ANY($1) AND storage = 'envelope' AND status = 'granted' RETURNING grant_id`, [keyIds, why]);
-    const grants = ended.map(r => r.grant_id).filter(Boolean);
-    await trade.query(`UPDATE hl_auto_grants SET status = 'revoked', ended_at = now() WHERE id = ANY($1) AND status = 'active'`, [grants]);
-    await trade.query(`UPDATE hl_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE grant_id = ANY($1) AND status = 'queued'`,
-      [grants, 'Cancelled: RektBull stopped this grant\'s agent key. Nothing was sent.']);
+    for (const L of LEDGERS) {
+      await trade.query(`UPDATE ${L.keys} SET status = 'unused', ended_at = now(), error = $2 WHERE key_id = ANY($1) AND ${L.sealed} AND status IN ('requested', 'ready')`, [keyIds, why]);
+      const { rows: ended } = await trade.query(
+        `UPDATE ${L.keys} SET status = 'ended', ended_at = now(), error = $2 WHERE key_id = ANY($1) AND ${L.sealed} AND status = 'granted' RETURNING grant_id`, [keyIds, why]);
+      const grants = ended.map(r => r.grant_id).filter(Boolean);
+      await trade.query(`UPDATE ${L.grants} SET status = 'revoked', ended_at = now() WHERE id = ANY($1) AND status = 'active'`, [grants]);
+      await trade.query(`UPDATE ${L.intents} SET status = 'cancelled', error = $2, finished_at = now() WHERE grant_id = ANY($1) AND status = 'queued'`,
+        [grants, 'Cancelled: RektBull stopped this grant\'s agent key. Nothing was sent.']);
+    }
     await trade.query('COMMIT');
   } catch (err) {
     await trade.query('ROLLBACK').catch(() => {});
@@ -115,9 +123,12 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
     // closes): an approval's claim waits for it, so none claims a lost key (nor is charged for one) in between, and
     // it waits for claims already under way, whose keys it then reads as granted.
     if (yes) await trade.query('SELECT pg_advisory_lock($1)', [RESTORE_LOCK_ID]);
-    const { rows: ended } = await trade.query(`SELECT key_id FROM hl_agent_keys WHERE storage = 'envelope' AND status IN ('ended', 'unused', 'failed')`);
-    // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
-    const { rows: made } = await trade.query(`SELECT key_id, account_id, status, COALESCE(ready_at, created_at) AS made_at FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL`);
+    const ended = []; const made = [];
+    for (const L of LEDGERS) {
+      ended.push(...(await trade.query(`SELECT key_id FROM ${L.keys} WHERE ${L.sealed} AND status IN ('ended', 'unused', 'failed')`)).rows);
+      // Every key the ledger shows the signing service made (it recorded an address for it), whatever its state now.
+      made.push(...(await trade.query(`SELECT key_id, account_id, status, COALESCE(ready_at, created_at) AS made_at, $1::text AS venue FROM ${L.keys} WHERE ${L.sealed} AND address IS NOT NULL`, [L.venue])).rows);
+    }
     const ids = ended.map(r => r.key_id);
     const { rows: back } = await c.query('SELECT key_id, account_id, address FROM signer.agent_keys WHERE key_id = ANY($1) AND shredded_at IS NULL ORDER BY key_id', [ids]);
     const { rows: held } = await c.query('SELECT key_id FROM signer.agent_keys WHERE key_id = ANY($1)', [made.map(r => r.key_id)]);
@@ -136,8 +147,8 @@ async function reshred(flag, { url = process.env.DATABASE_URL, signerUrl = proce
         // Dated when the trade service recorded it made (ready_at, just after the signing service made it), not now: it
         // counts against the signing service's day only if it was made in it (a moment longer, never shorter), so a
         // restore neither hands back the day's allowance nor fills it with older keys.
-        await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, created_at, shredded_at, shred_reason) VALUES ($1, 'hyperliquid', $2, LEAST($3::timestamptz, now()), now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`,
-          [k.key_id, String(k.account_id), k.made_at]);
+        await c.query(`INSERT INTO signer.agent_keys (key_id, venue, account_id, created_at, shredded_at, shred_reason) VALUES ($1, $4, $2, LEAST($3::timestamptz, now()), now(), 'lost in a restore') ON CONFLICT (key_id) DO NOTHING`,
+          [k.key_id, String(k.account_id), k.made_at, k.venue]);
       }
       await c.query('COMMIT');
     } catch (err) {
