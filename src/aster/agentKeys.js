@@ -155,8 +155,8 @@ async function failKey(row, why) {
  * shredded by the signing service so it can sign nothing again. One that fails is tried again on the next pass.
  *
  * An ended grant's key first only reads, for up to an hour (the signing service enforces it, signer/aster.js endKey),
- * while orders of that grant whose outcome is unknown are read back from Aster; it's shredded once none is left or the
- * hour is up. If the signing service can't be told the grant ended, the key is shredded at once instead.
+ * while orders of that grant whose outcome is unknown, or still being sent (a send a restart cut short becomes unknown
+ * after ten minutes), are read back from Aster; it's shredded once none is left or the hour is up. If the signing service can't be told the grant ended, the key is shredded at once instead.
  */
 async function retire() {
   await db.query(
@@ -165,7 +165,7 @@ async function retire() {
   await db.query(`UPDATE aster_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
   const { rows: ending } = await db.query(
     `SELECT k.* FROM aster_agent_keys k WHERE k.status = 'ended' AND k.disabled_at IS NULL AND k.reads_until IS NULL
-       AND k.retire_tried_at IS NULL AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown')
+       AND k.retire_tried_at IS NULL AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status IN ('sending', 'unknown'))
      ORDER BY k.ended_at LIMIT 20`);
   for (const row of ending) {
     try {
@@ -183,9 +183,9 @@ async function retire() {
   const { rows } = await db.query(
     `SELECT * FROM aster_agent_keys k WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed')
        AND NOT (status = 'ended' AND COALESCE(reads_until > now(), false)
-                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown'))
+                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status IN ('sending', 'unknown')))
        AND NOT (status = 'ended' AND reads_until IS NULL AND retire_tried_at IS NULL
-                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown'))
+                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status IN ('sending', 'unknown')))
      ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at LIMIT 20`);
   for (const row of rows) {
     try {

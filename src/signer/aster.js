@@ -371,6 +371,7 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     });
   }
 
+  const heldToken = req.hold === true ? crypto.randomBytes(24).toString('hex') : null;
   let request;
   try {
     if (open) {
@@ -386,7 +387,15 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
           'INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (client_id) DO NOTHING',
           [open.clientId, account, agent, symbol, open.notional]); // exact, as checked: never rounded (#247 review)
         if (!rowCount) no('An open with that client order id was signed already: it is never signed twice.', 'already_signed', 409, checks);
-        return signed(c, { row, account, agent, action, params, purpose, checks });
+        const r = await signed(c, { row, account, agent, action, params, purpose, checks });
+        // Held: its record commits with the reservation, or neither does (#247 review).
+        if (heldToken) {
+          await c.query(
+            `INSERT INTO signer.aster_held (token, key_id, account, symbol, client_id, request, notional_usd, open_until, send_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [heldToken, row.key_id, account, symbol, told, r, open.notional, v.terms.validUntil, sendBy]);
+        }
+        return r;
       });
     } else {
       request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
@@ -397,14 +406,7 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
   }
 
   // Held (#247 review): signed and recorded, sent only once the trade service has checked its own hold again (sendHeld).
-  if (req.hold === true) {
-    const token = crypto.randomBytes(24).toString('hex');
-    await ledger.query(
-      `INSERT INTO signer.aster_held (token, key_id, account, symbol, client_id, request, notional_usd, open_until, send_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [token, row.key_id, account, symbol, told, request, open.notional, v.terms.validUntil, sendBy]);
-    return { held: token, send_by: new Date(sendBy).toISOString(), checks };
-  }
+  if (heldToken) return { held: heldToken, send_by: new Date(sendBy).toISOString(), checks };
   const answer = await finish(row, { action, request, sendBy, openUntil: open ? v.terms.validUntil : Infinity, account, symbol, told, open, params });
   return { answer: asTold(answer, wire, told), checks };
 }
@@ -439,15 +441,20 @@ async function finish(row, { action, request, sendBy, openUntil, account, symbol
   return answer;
 }
 
-/** A held open never sent: it placed nothing, so it's off the 24 hours and the order record. */
-async function unsend(h) {
-  await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [h.client_id, h.account]);
-  await ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [h.account, h.symbol, h.client_id]);
+/**
+ * A held open never sent: it placed nothing, so it's off the 24 hours and the order record. In the same transaction as
+ * the held record's deletion (`c`), so a cleanup that fails leaves it held, for the next sweep (#247 review).
+ */
+async function unsend(c, h) {
+  await c.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [h.client_id, h.account]);
+  await c.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [h.account, h.symbol, h.client_id]);
 }
-/** Held opens whose time ran out: dropped, never sent. */
+/** Held opens whose time ran out: dropped, never sent. One that fails stays held for the next sweep, and blocks nothing. */
 async function sweepHeld() {
-  const { rows } = await ledger.query('DELETE FROM signer.aster_held WHERE send_by < $1 RETURNING *', [Date.now()]);
-  for (const h of rows) await unsend(h);
+  await ledger.tx(async c => {
+    const { rows } = await c.query('DELETE FROM signer.aster_held WHERE send_by < $1 RETURNING *', [Date.now()]);
+    for (const h of rows) await unsend(c, h);
+  }).catch(err => logger.error('signer: held Aster opens not dropped yet: the next request tries again', { error: err.message }));
 }
 
 /**
@@ -458,9 +465,18 @@ async function sendHeld(req) {
   await sweepHeld();
   const token = String(req?.held || '');
   if (!/^[0-9a-f]{48}$/.test(token)) no('Name the held open.', 'bad_request', 400);
+  if (req.go !== true) {
+    const dropped = await ledger.tx(async c => {
+      const { rows: [h] } = await c.query('DELETE FROM signer.aster_held WHERE token = $1 RETURNING *', [token]);
+      if (h) await unsend(c, h);
+      return h;
+    });
+    if (!dropped) no('No open is held by that name: it was sent or dropped already, or its time ran out. Nothing is sent.', 'not_held', 409);
+    return { sent: false };
+  }
+  // Taken to be sent: from here it may reach Aster, so it counts in full until Aster's answer, or a read-back, says.
   const { rows: [h] } = await ledger.query('DELETE FROM signer.aster_held WHERE token = $1 RETURNING *', [token]);
   if (!h) no('No open is held by that name: it was sent or dropped already, or its time ran out. Nothing is sent.', 'not_held', 409);
-  if (req.go !== true) { await unsend(h); return { sent: false }; }
   const told = h.client_id;
   const answer = await finish({ key_id: h.key_id }, {
     action: 'order', request: h.request, sendBy: Number(h.send_by), openUntil: Number(h.open_until), account: h.account, symbol: h.symbol, told,

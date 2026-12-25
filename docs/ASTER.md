@@ -100,13 +100,15 @@ orders for them, within the terms their wallet signed. The key is free.
   left unapproved for 24 hours, and a grant's key once the grant ends (revoked, expired, ended by a wallet change, or
   by the owner), is shredded there on the trade service's next pass, and signs nothing after.
   **Ended grants** (approved by the owner, 25 December 2026): a grant that ends while an order's outcome is unknown (its
-  answer was lost) first tells the signing service it ended (`POST /internal/signer/aster/keys/end`,
+  answer was lost), or while one is still being sent (a send a restart cut short is marked unknown after ten minutes),
+  first tells the signing service it ended (`POST /internal/signer/aster/keys/end`,
   `signer.aster_key_ends`). From then the signing service signs only reads with that key (no order, close, cancel or
   margin setting), and only for an hour (`READS_AFTER_END_MS`), checked before signing and again just before sending,
   so the trade service can read back how those orders ended with the grant's own key. It's shredded as soon as none is
-  left unknown, or when the hour is up (an order still unknown then stays unknown, counted at its full amount, and is
+  left unknown or being sent, or when the hour is up (an order still unknown then stays unknown, counted at its full amount, and is
   read back only by a later grant of the same Aster account). If the signing service can't be told, the key is
-  shredded at once instead. At most
+  shredded at once instead. While a later grant of the same Aster account is on, reads use its key first, which Aster
+  still lists as the account's. At most
   `HL_AGENT_KEYS_PER_ACCOUNT_DAY` keys an account a day, and `HL_AGENT_KEYS_MAX` open at once, counted with
   Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`) and in
   `key_signatures`, and matched daily against KMS's audit log (`src/hyperliquid/agentKeyAudit.js`: the wrap key's
@@ -158,7 +160,10 @@ orders for them, within the terms their wallet signed. The key is free.
   follow once more, and only if that hold is still alive asks for that same signed open to be sent
   (`POST /internal/signer/aster/send-held`, with every check at sending above applied again); otherwise it's dropped.
   Each held open is sent at most once, and one not sent by its `send_by` is dropped. A dropped open was never sent, so it
-  stops counting against the 24 hours. So a hold lost while the signing service checked, and so maybe a revoke or a
+  stops counting against the 24 hours. Its held record is saved in the same transaction as its reservation against the
+  24 hours (both or neither), and a drop removes the record and the reservation together, so one cut short stays held,
+  still counted, for the next sweep; an open taken to be sent counts in full until Aster's answer or a read-back says
+  what it filled. So a hold lost while the signing service checked, and so maybe a revoke or a
   stop gone through meanwhile, sends nothing. Closes, cancels and margin settings go in one step: stopping never
   blocks an exit. A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
   to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the

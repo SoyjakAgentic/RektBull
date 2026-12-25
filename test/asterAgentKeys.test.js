@@ -205,6 +205,9 @@ test('an ended grant\'s Aster key only reads, for an hour at most, until its unk
   const signerClient = require('../src/signer/client');
   const auto = require('../src/aster/auto');
   const LIMITS = { max_trade_usd: 100, max_day_usd: 200, max_leverage: 3, markets: null };
+  // Room for the keys this test makes (the file's cap of 3 is for the test above).
+  const envMod = require('../src/config/env'); const max0 = envMod.hlAgentKeysMax;
+  envMod.hlAgentKeysMax = 20; t.after(() => { envMod.hlAgentKeysMax = max0; });
   // A grant with an order whose answer was lost, then revoked.
   const ended = async () => {
     const d = await account(s.db);
@@ -239,11 +242,32 @@ test('an ended grant\'s Aster key only reads, for an hour at most, until its unk
   // Kept while the order is unknown; read back with its own key, then shredded on the next pass.
   await keys.retire();
   assert.equal((await a.key()).disabled_at, null, 'kept while there is something to read');
+  const lastReader = async () => (await s.ledger.query(`SELECT agent FROM signer.aster_signatures WHERE account = $1 AND action = 'queryOrder' ORDER BY id DESC LIMIT 1`, [a.d.wallet])).rows[0]?.agent;
   await auto.reconcile();
   const { rows: [read] } = await s.db.query('SELECT status FROM aster_auto_intents WHERE id = $1', [a.intent]);
   assert.equal(read.status, 'done', 'read back with the ended grant\'s own key');
+  assert.equal(await lastReader(), a.g.agent_address.toLowerCase());
   await keys.retire();
   assert.ok((await a.key()).disabled_at, 'shredded once nothing is left to read'); assert.equal(await a.sealed(), null);
+
+  // A grant of the same Aster account that's on reads before an ended key does: Aster may no longer list the old one
+  // (#247 review). Another unknown order of the first grant, its key reading; then the user approves again.
+  const a2 = await ended();
+  await keys.retire();
+  assert.ok((await a2.key()).reading);
+  const again = await asterKeys.grant(a2.d, a2.d.user, { limits: LIMITS, ips: IPS });
+  await auto.reconcile();
+  assert.equal((await s.db.query('SELECT status FROM aster_auto_intents WHERE id = $1', [a2.intent])).rows[0].status, 'done');
+  const { rows: [r2] } = await s.ledger.query(`SELECT agent FROM signer.aster_signatures WHERE account = $1 AND action = 'queryOrder' ORDER BY id DESC LIMIT 1`, [a2.d.wallet]);
+  assert.equal(r2.agent, again.agent_address.toLowerCase(), 'read with the grant that is on');
+  await auto.revoke(a2.d);
+
+  // An order still being sent (a send a restart cut short is unknown only after ten minutes) keeps the key too.
+  const e = await ended();
+  await s.db.query(`UPDATE aster_auto_intents SET status = 'sending', finished_at = NULL WHERE id = $1`, [e.intent]);
+  await keys.retire();
+  const ek = await e.key();
+  assert.equal(ek.disabled_at, null, 'kept while an order is being sent'); assert.ok(ek.reading);
 
   // The hour is up: the signing service reads nothing more with it, and it's shredded though the order is still unknown.
   const b = await ended();
@@ -370,10 +394,40 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   const h3 = await req('order', open(), { hold: true });
   await s.ledger.query('UPDATE signer.aster_held SET send_by = $2 WHERE token = $1', [h3.held, Date.now() + 50]);
   await new Promise(r => setTimeout(r, 80));
-  const L = require('../src/signer/ledger'); const q = L.query; // taken by sendHeld itself, not the sweep, to reach the check at sending
-  L.query = (sql, ...a) => (/DELETE FROM signer\.aster_held WHERE send_by/.test(sql) ? { rows: [] } : q.call(L, sql, ...a));
-  try { await assert.rejects(signer.sendHeld({ held: h3.held, go: true }), refused('too_late')); } finally { L.query = q; }
+  const L = require('../src/signer/ledger'); const tx0 = L.tx; // taken by sendHeld itself, not the sweep, to reach the check at sending
+  L.tx = fn => tx0.call(L, c => fn({ query: (sql, ...a) => (/DELETE FROM signer\.aster_held WHERE send_by/.test(sql) ? { rows: [] } : c.query(sql, ...a)) }));
+  try { await assert.rejects(signer.sendHeld({ held: h3.held, go: true }), refused('too_late')); } finally { L.tx = tx0; }
   assert.equal(opensSent(), opens0, 'never sent late');
+  // Its held record not saved: nothing is reserved against the 24 hours, nothing recorded, nothing sent (#247 review).
+  const lost = open();
+  await s.ledger.query(`CREATE FUNCTION signer.no_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not saved'; END $$;
+    CREATE TRIGGER no_hold BEFORE INSERT ON signer.aster_held FOR EACH ROW EXECUTE FUNCTION signer.no_hold()`);
+  try { await assert.rejects(req('order', lost, { hold: true }), /not saved/); } finally { await s.ledger.query('DROP TRIGGER no_hold ON signer.aster_held; DROP FUNCTION signer.no_hold()'); }
+  assert.equal((await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_opens WHERE client_id = $1', [lost.newClientOrderId])).rows[0].n, 0, 'not reserved');
+  assert.equal((await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_orders WHERE client_id = $1', [lost.newClientOrderId])).rows[0].n, 0, 'not recorded');
+  assert.equal(opensSent(), opens0);
+  // Its drop cut short: it stays held, and still counts, until a drop or a sweep finishes it (#247 review).
+  const breakDrops = on => s.ledger.query(on
+    ? `CREATE FUNCTION signer.no_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cut short'; END $$;
+       CREATE TRIGGER no_drop BEFORE DELETE ON signer.aster_orders FOR EACH ROW EXECUTE FUNCTION signer.no_drop()`
+    : 'DROP TRIGGER no_drop ON signer.aster_orders; DROP FUNCTION signer.no_drop()');
+  const unsettled = async id => (await s.ledger.query('SELECT settled_at FROM signer.aster_opens WHERE client_id = $1', [id])).rows[0].settled_at === null;
+  const cut = open();
+  const h5 = await req('order', cut, { hold: true });
+  await breakDrops(true);
+  try { await assert.rejects(signer.sendHeld({ held: h5.held, go: false }), /cut short/); } finally { await breakDrops(false); }
+  assert.equal(await heldCount(), 1, 'still held'); assert.ok(await unsettled(cut.newClientOrderId), 'still counted');
+  assert.deepEqual(await signer.sendHeld({ held: h5.held, go: false }), { sent: false });
+  assert.equal(await heldCount(), 0); assert.ok(!(await unsettled(cut.newClientOrderId)), 'dropped on the second try');
+  const swept = open();
+  const h6 = await req('order', swept, { hold: true });
+  await s.ledger.query('UPDATE signer.aster_held SET send_by = $2 WHERE token = $1', [h6.held, Date.now() - 1]);
+  await breakDrops(true);
+  try { await req('positions', { symbol: 'BTCUSDT' }); } finally { await breakDrops(false); } // a failed sweep blocks nothing
+  assert.equal(await heldCount(), 1, 'kept for the next sweep'); assert.ok(await unsettled(swept.newClientOrderId));
+  await req('positions', { symbol: 'BTCUSDT' });
+  assert.equal(await heldCount(), 0); assert.ok(!(await unsettled(swept.newClientOrderId)), 'swept on the next request');
+  assert.equal(opensSent(), opens0, 'none of them sent');
   // Sent: exactly the open signed, once, and counted as any open (within the 24-hour amount the service itself signed).
   const sendMe = open();
   const h4 = await req('order', sendMe, { hold: true });
@@ -451,11 +505,13 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // Every signature logged before it's sent, in the signing service's record and the trade database's.
   const { rows: [n] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_signatures WHERE agent = $1', [agent]);
   const { rows: [k] } = await s.db.query('SELECT count(*)::int AS n FROM key_signatures WHERE signer = $1', [agent]);
-  // Four more than went to Aster, each signed and never sent: the read refused as too late after the slow last read, and
-  // the three held opens dropped, timed out and refused as too late.
+  // Six more than went to Aster, each signed and never sent: the read refused as too late after the slow last read, and
+  // the five held opens dropped, timed out, refused as too late, dropped on a second try and swept on a second try.
+  // The open whose held record wasn't saved was signed too: its own record went with it, but the trade database's log,
+  // which the daily audit matches against KMS, kept it.
   const toAster = s.sent.filter(x => x.p.signer === agent).length;
-  assert.equal(n.n, toAster + 4); assert.equal(k.n, toAster + 4);
-  assert.equal(s.kms.wrap.decrypts, toAster + 4, 'the key opened once per signature');
+  assert.equal(n.n, toAster + 6); assert.equal(k.n, toAster + 7);
+  assert.equal(s.kms.wrap.decrypts, toAster + 7, 'the key opened once per signature');
 
   // A close or a cancel is protective in the signing service too: a provider's daily limit never refuses it, or the
   // reads it needs here, where other calls stop short of it (#247 review).

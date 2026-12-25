@@ -686,9 +686,11 @@ async function readerFor(grantId) {
     `SELECT g.*, (k.disabled_at IS NULL AND (k.status = 'granted' OR (k.status = 'ended' AND k.reads_until > now()))) AS key_live
      FROM aster_auto_grants g JOIN aster_agent_keys k ON k.id = g.agent_key_id WHERE g.id = $1`, [grantId]);
   if (!g) return null;
-  if (g.key_live) return g;
+  if (g.key_live && g.status === 'active') return g;
+  // A grant of the same Aster account that's on comes before an ended grant's key in its hour of reads: Aster may no
+  // longer list that key as the account's (#247 review).
   const { rows: [now] } = await db.query(`SELECT * FROM aster_auto_grants WHERE account_id = $1 AND wallet = $2 AND status = 'active' AND valid_until > now() LIMIT 1`, [g.account_id, g.wallet]);
-  return now || null;
+  return now || (g.key_live ? g : null);
 }
 
 /**
