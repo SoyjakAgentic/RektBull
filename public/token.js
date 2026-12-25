@@ -3,8 +3,14 @@
   'use strict';
   const { el, say, api } = window.RB;
   const $ = id => document.getElementById(id);
-  const NAMES = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain' };
-  const EXPLORERS = { base: 'https://basescan.org', ethereum: 'https://etherscan.io', arbitrum: 'https://arbiscan.io', bsc: 'https://bscscan.com' };
+  const NAMES = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain', solana: 'Solana' };
+  const EXPLORERS = { base: 'https://basescan.org', ethereum: 'https://etherscan.io', arbitrum: 'https://arbiscan.io', bsc: 'https://bscscan.com', solana: 'https://solscan.io' };
+  // An explorer's page for a token, an address or a transaction (Solscan calls an address an account).
+  const explore = (kind, x) => `${EXPLORERS[chain]}/${kind === 'address' && chain === 'solana' ? 'account' : kind}/${x}`;
+  // A Solana mint is base58, which is case-sensitive: kept as given; an EVM address is lowercased.
+  const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+  const valid = (c, t) => (c === 'solana' ? MINT.test(t) : /^0x[0-9a-fA-F]{40}$/.test(t));
+  const norm = (c, t) => (c === 'solana' ? t : t.toLowerCase());
   const BUYS = [25, 50, 100];
   const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
   const money = v => (v === null || v === undefined ? '–' : v >= 1e9 ? `$${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `$${(v / 1e3).toFixed(1)}K` : `$${v.toFixed(2)}`);
@@ -19,16 +25,17 @@
 
   const q = new URLSearchParams(location.search);
   const chain = String(q.get('chain') || '').toLowerCase();
-  const token = String(q.get('token') || '').toLowerCase();
-  if (!Object.hasOwn(NAMES, chain) || !/^0x[0-9a-f]{40}$/.test(token)) {
+  const token = norm(chain, String(q.get('token') || '').trim());
+  if (!Object.hasOwn(NAMES, chain) || !valid(chain, token)) {
     $('find-card').hidden = false;
     if (Object.hasOwn(NAMES, chain)) $('tp-chain').value = chain;
   }
   $('tp-form').addEventListener('submit', e => {
     e.preventDefault();
     const t = $('tp-token').value.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(t)) return say('tp-msg', 'Paste the token\'s contract address (0x…).', 'bad');
-    location.href = `/token?chain=${encodeURIComponent($('tp-chain').value)}&token=${encodeURIComponent(t.toLowerCase())}`;
+    const c = $('tp-chain').value;
+    if (!valid(c, t)) return say('tp-msg', c === 'solana' ? 'Paste the token\'s mint address.' : 'Paste the token\'s contract address (0x…).', 'bad');
+    location.href = `/token?chain=${encodeURIComponent(c)}&token=${encodeURIComponent(norm(c, t))}`;
   });
   if ($('find-card').hidden === false) return;
 
@@ -46,7 +53,7 @@
       $('tp-sub').replaceChildren(
         p.name ? `${p.name} · ` : '',
         el('code', {}, token), ' ',
-        el('a', { href: `${EXPLORERS[chain]}/token/${token}`, rel: 'noopener', target: '_blank' }, 'explorer'),
+        el('a', { href: explore('token', token), rel: 'noopener', target: '_blank' }, 'explorer'),
         p.pool ? ` · traded most on ${p.pool.dex}${p.pool.quote ? ` against ${p.pool.quote}` : ''}` : '');
       showMarket(p);
       showActions(p);
@@ -63,7 +70,7 @@
     const tile = (label, value, sub) => el('div', { class: 'tile-stat' }, el('span', {}, label), el('strong', {}, value), sub ? el('em', {}, sub) : '');
     const ch = m.change_24h_pct;
     $('tp-tiles').replaceChildren(
-      tile('Price', price(m.price_usd), ch === null ? '' : `${ch > 0 ? '+' : ''}${ch.toFixed(1)}% in 24 h`),
+      tile('Price', price(m.price_usd), m.price_note || (ch === null ? '' : `${ch > 0 ? '+' : ''}${ch.toFixed(1)}% in 24 h`)),
       tile('Liquidity', money(m.liquidity_usd), `${m.pairs} pool${m.pairs === 1 ? '' : 's'}`),
       tile('Volume, 24 h', money(m.volume_24h_usd)),
       tile('Market cap', money(m.market_cap_usd), m.age_hours === null ? '' : `first pool ${m.age_hours < 48 ? `${Math.round(m.age_hours)} h` : `${Math.round(m.age_hours / 24)} days`} ago`));
@@ -125,7 +132,7 @@
       box.replaceChildren(b);
       if (!window.RB.signedIn()) return;
       api('GET', '/v1/graduation-watch').then(r => {
-        if (n === asked && r.enabled && (r.tokens || []).some(t => t.chain === chain && t.token === String(token).toLowerCase())) on();
+        if (n === asked && r.enabled && (r.tokens || []).some(t => t.chain === chain && t.token === token)) on();
       }).catch(() => {});
     };
     refresh();
@@ -134,11 +141,11 @@
     return box;
   }
 
-  const KIND = { pool: 'Its main pool', locked: 'Locked', burn: 'Burned (no one can sell it)', creator: 'The creator', contract: 'A contract', wallet: 'A wallet' };
+  const KIND = { pool: 'Its main pool', locked: 'Locked', burn: 'Burned (no one can sell it)', creator: 'The creator', contract: chain === 'solana' ? 'A program (a pool, a curve or a locker)' : 'A contract', wallet: 'A wallet', unknown: 'Unknown' };
   function showHolders(p) {
     const c = p.creator;
     $('tp-creator').replaceChildren(c.address
-      ? el('span', {}, el('strong', {}, 'The creator '), el('a', { href: `${EXPLORERS[chain]}/address/${c.address}`, rel: 'noopener', target: '_blank' }, el('code', {}, short(c.address))),
+      ? el('span', {}, el('strong', {}, 'The creator '), el('a', { href: explore('address', c.address), rel: 'noopener', target: '_blank' }, el('code', {}, short(c.address))),
         c.holds_pct === null ? ` — what it holds now couldn't be read: ${c.not_checked || 'no answer'}` : ` holds ${c.holds_pct}% of the supply now.`, ' ', el('span', { class: 'source' }, `(${c.source})`))
       : el('span', { class: 'muted' }, `The creator: not checked (${c.not_checked}).`));
     const h = p.holders;
@@ -147,12 +154,14 @@
       $('tp-holders').hidden = true;
       return;
     }
-    $('tp-holders-sum').textContent = [h.count !== null ? `${h.count.toLocaleString()} holders.` : '', h.top10_people_pct !== null ? `The top 10 wallets that can sell (not pools, lockers or burn addresses) hold ${h.top10_people_pct}%.` : ''].join(' ');
+    $('tp-holders-sum').textContent = [h.count !== null && h.count !== undefined ? `${h.count.toLocaleString()} holders.` : '', h.top10_people_pct !== null ? (chain === 'solana' ? `The wallets among its 10 largest holders (not programs or burn addresses) hold ${h.top10_people_pct}%.` : `The top 10 wallets that can sell (not pools, lockers or burn addresses) hold ${h.top10_people_pct}%.`) : '',
+      h.top10_unknown_pct ? `Another ${h.top10_unknown_pct}% is in accounts whose owner couldn't be read, so it may be wallets' too.` : '',
+      h.stale ? `These are the last holders read: ${h.stale_why}.` : ''].filter(Boolean).join(' ');
     $('tp-holders').tBodies[0].replaceChildren(...h.top.map(x => el('tr', {},
-      el('td', {}, el('a', { href: `${EXPLORERS[chain]}/address/${x.address}`, rel: 'noopener', target: '_blank' }, el('code', {}, short(x.address)))),
+      el('td', {}, el('a', { href: explore('address', x.address), rel: 'noopener', target: '_blank' }, el('code', {}, short(x.address)))),
       el('td', { class: x.kind === 'creator' ? 'warn' : '' }, KIND[x.kind], x.tag ? el('span', { class: 'small muted' }, ` · ${x.tag}`) : ''),
       el('td', { class: 'num' }, x.pct === null ? '–' : `${x.pct}%`))));
-    $('tp-holders-src').textContent = `Source: ${h.source}.${p.launchpad?.curve ? ' On a bonding curve, most of the supply sits in the curve itself until it\'s bought.' : ''}`;
+    $('tp-holders-src').textContent = `Source: ${h.source}.${h.note ? ` ${h.note}` : ''}${p.launchpad?.curve ? ' On a bonding curve, most of the supply sits in the curve itself until it\'s bought.' : ''}`;
   }
 
   function showSigns(p) {
@@ -191,7 +200,7 @@
         $('tp-from').textContent = ''; $('tp-to').textContent = ''; $('tp-range').textContent = '';
         return say('tp-chart-msg', c.not_checked ? `No chart: ${c.not_checked}` : 'Not enough trading yet to draw a chart.');
       }
-      say('tp-chart-msg', '');
+      say('tp-chart-msg', c.stale ? `These are the last candles read: ${c.stale_why}.` : '');
       draw(c.candles);
     } catch (err) { say('tp-chart-msg', err.message, 'bad'); }
   }
@@ -215,14 +224,14 @@
       const t = await api('GET', `${base}/trades`);
       $('tp-trades-src').textContent = `Source: ${t.source}.`;
       if (t.not_checked) { say('tp-trades-msg', `Not checked: ${t.not_checked}`); return; }
-      say('tp-trades-msg', t.trades.length ? '' : 'No trades in its main pool in the last day.');
+      say('tp-trades-msg', [t.trades.length ? '' : 'No trades in its main pool in the last day.', t.stale ? `These are the last trades read: ${t.stale_why}.` : ''].filter(Boolean).join(' '));
       $('tp-trades').tBodies[0].replaceChildren(...t.trades.map(x => el('tr', {},
-        el('td', {}, x.tx ? el('a', { href: `${EXPLORERS[chain]}/tx/${x.tx}`, rel: 'noopener', target: '_blank' }, ago(x.at)) : ago(x.at)),
+        el('td', {}, x.tx ? el('a', { href: explore('tx', x.tx), rel: 'noopener', target: '_blank' }, ago(x.at)) : ago(x.at)),
         el('td', { class: x.side === 'buy' ? 'ok' : 'bad' }, x.side === 'buy' ? 'Buy' : 'Sell'),
         el('td', { class: 'num' }, amount(x.tokens)),
         el('td', { class: 'num' }, money(x.usd)),
         el('td', { class: 'num' }, price(x.price_usd)),
-        el('td', {}, x.wallet ? el('a', { href: `${EXPLORERS[chain]}/address/${x.wallet}`, rel: 'noopener', target: '_blank' }, el('code', {}, short(x.wallet))) : '–'))));
+        el('td', {}, x.wallet ? el('a', { href: explore('address', x.wallet), rel: 'noopener', target: '_blank' }, el('code', {}, short(x.wallet))) : '–'))));
       $('tp-trades-live').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     } catch (err) { say('tp-trades-msg', err.message, 'bad'); }
   }

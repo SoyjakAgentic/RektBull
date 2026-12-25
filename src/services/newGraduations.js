@@ -38,7 +38,7 @@ const LOCK_ID = 727081; // one pass at a time, across overlapping revisions too 
 const NOTE = 'Most new coins fall soon after they graduate. Nothing here is a recommendation or financial advice.';
 
 const keyOf = (chain, token) => (chain === 'solana' ? token : String(token).toLowerCase());
-const tokenLink = (chain, token) => (chain === 'solana' ? `/safety?chain=solana&token=${token}#check-card` : `/token?chain=${chain}&token=${token}`);
+const tokenLink = (chain, token) => `/token?chain=${chain}&token=${token}`;
 const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy#trade-card`;
 const short = t => `${t.slice(0, 6)}…${t.slice(-4)}`;
 

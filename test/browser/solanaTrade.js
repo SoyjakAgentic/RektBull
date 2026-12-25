@@ -43,6 +43,15 @@ const SIGNATURE = '5'.repeat(88);
   require('../../src/providers/prices').basePrice = async () => 100;
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'low', flags: [] });
   require('../../src/services/launches').forTrade = async () => ({ young: true, risk: 'ok', detail: 'no bundle found (stand-in)', flags: [] });
+  // The coin's chart (docs/CHARTS.md): its main pool from DexScreener, 24 hourly candles from GeckoTerminal; the mint as given.
+  const POOL = 'PooLAbCdEfGhJkLmNpQrStUvWxYz123456789abcdef';
+  const chartReads = [];
+  require('../../src/providers/dexscreener').market = async (c, t) => { assert.equal(t, PUMP); return { source: 'DexScreener', main_pair: { dex: 'pumpswap', address: POOL, quote: 'SOL' } }; };
+  require('../../src/providers/geckoterminal').candles = async (c, pool, t, size) => {
+    chartReads.push({ c, pool, t, size });
+    const now = Math.floor(Date.now() / 1000);
+    return Array.from({ length: 24 }, (_, i) => [now - (24 - i) * 3600, 0.001, 0.0011, 0.0009, 0.00105, 100 + i]);
+  };
 
   const { rows: [acct] } = await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet, solana_wallet', [USER]);
   const token = require('../../src/auth/siwe').issueToken(acct);
@@ -86,6 +95,10 @@ const SIGNATURE = '5'.repeat(88);
     assert.match(plan, /Pump\.fun, through Jupiter's Router/);
     assert.match(plan, /selling straight back loses 4\.0%/);
     assert.match(plan, /RektBull fee: 0\.0001 SOL \(1%\), a SOL transfer to RektBull in the same transaction as the buy/);
+    await page.locator('#t-chart h3', { hasText: 'Its price on Solana' }).waitFor();
+    await page.locator('#t-chart .plot svg rect').first().waitFor();
+    assert.deepEqual(chartReads.at(-1), { c: 'solana', pool: POOL, t: PUMP, size: '1h' }, 'the coin\'s main pool, the mint as given');
+    assert.equal(await page.getAttribute('#token-link', 'href'), `/token?chain=solana&token=${PUMP}`, 'its token page, the mint as given');
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: false });
 
     // One click: the wallet gets one transaction, for this account's wallet, on Solana mainnet.

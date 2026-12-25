@@ -22,6 +22,9 @@ function links(info) {
   return out.slice(0, 8);
 }
 
+// An address as its chain compares it: EVM's case-insensitively; Solana's base58 is case-sensitive.
+const same = (a, b) => a != null && b != null && (String(b).startsWith('0x') ? String(a).toLowerCase() === String(b).toLowerCase() : String(a) === String(b));
+
 async function market(chain, token) {
   const slug = chain === 'solana' ? SOLANA.dexscreener : EVM[chain]?.dexscreener;
   if (!slug) return { not_checked: `DexScreener does not cover ${chain}` };
@@ -30,22 +33,28 @@ async function market(chain, token) {
     const pairs = (data?.pairs || []).filter(p => p.chainId === slug);
     if (!pairs.length) return { source: 'DexScreener', pairs: 0, note: 'No trading pairs found on this chain' };
     pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
-    const top = pairs[0];
+    // DexScreener lists every pair the token is in, either side. A pair's price, value and change are its base
+    // token's, so they're read only from a pair where this token is the base (a SOL/USDC pair would otherwise give
+    // USDC SOL's price); with none, they're left out, saying why.
+    const own = pairs.filter(p => same(p.baseToken?.address, token));
+    const top = own[0] || pairs[0];
+    const priced = own[0] || null;
     const created = pairs.map(p => p.pairCreatedAt).filter(Boolean);
     return {
       source: 'DexScreener',
       pairs: pairs.length,
-      price_usd: top.priceUsd ? Number(top.priceUsd) : null,
+      price_usd: priced?.priceUsd ? Number(priced.priceUsd) : null,
       liquidity_usd_total: Math.round(pairs.reduce((s, p) => s + (p.liquidity?.usd || 0), 0)),
       volume_24h_usd: Math.round(pairs.reduce((s, p) => s + (p.volume?.h24 || 0), 0)),
-      fdv_usd: top.fdv ?? null,
-      market_cap_usd: top.marketCap ?? null,
+      fdv_usd: priced?.fdv ?? null,
+      market_cap_usd: priced?.marketCap ?? null,
       first_pair_created_at: created.length ? new Date(Math.min(...created)).toISOString() : null,
-      main_pair: { dex: top.dexId, address: top.pairAddress, quote: top.quoteToken?.symbol || null, url: top.url || null },
-      change_24h_pct: typeof top.priceChange?.h24 === 'number' ? top.priceChange.h24 : null,
+      main_pair: { dex: top.dexId, address: top.pairAddress, quote: (same(top.baseToken?.address, token) ? top.quoteToken?.symbol : top.baseToken?.symbol) || null, url: top.url || null },
+      change_24h_pct: typeof priced?.priceChange?.h24 === 'number' ? priced.priceChange.h24 : null,
       links: links(top.info),
-      token_name: top.baseToken?.address?.toLowerCase() === String(token).toLowerCase() ? top.baseToken.name : top.quoteToken?.name || null,
-      token_symbol: top.baseToken?.address?.toLowerCase() === String(token).toLowerCase() ? top.baseToken.symbol : top.quoteToken?.symbol || null,
+      token_name: same(top.baseToken?.address, token) ? top.baseToken.name : top.quoteToken?.name || null,
+      token_symbol: same(top.baseToken?.address, token) ? top.baseToken.symbol : top.quoteToken?.symbol || null,
+      ...(priced ? {} : { price_note: 'DexScreener lists it only as the quote side of its pairs, so its price isn\'t read from them' }),
     };
   } catch (err) {
     return { not_checked: `DexScreener: ${err.message}` };

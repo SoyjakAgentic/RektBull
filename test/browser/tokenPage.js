@@ -1,7 +1,8 @@
 /**
  * Drives /token in a real browser (Playwright's Chromium) against a test
  * server whose providers are stand-ins: the facts, the candle chart, live
- * trades, holders, links checked for phishing, the buy buttons, and phone width.
+ * trades, holders, links checked for phishing, the buy buttons, and phone width;
+ * and a Solana token, its mint's case kept, its holders read from Solana RPC.
  *
  *   node test/browser/tokenPage.js
  *
@@ -14,13 +15,27 @@ require('../../src/config/env').databaseUrl = '';
 const TOKEN = '0x' + 'ab'.repeat(20);
 const POOL = '0x' + 'cd'.repeat(20);
 const CREATOR = '0x' + 'c0'.repeat(20);
+const MINT = 'So1anaMintAbCdEfGhJkLmNpQrStUvWxYz123456789';
+const SOLPOOL = 'PooLAbCdEfGhJkLmNpQrStUvWxYz123456789abcdef';
+const WALLET = 'DE5ce6CFBcaqGnRwmSNs8NCzCRBgCmuBNU6hKwgpkfnG'; // a real key: wallets are told from program addresses by the curve
 
-require('../../src/providers/dexscreener').market = async () => ({
+require('../../src/providers/dexscreener').market = async chain => (chain === 'solana' ? {
+  source: 'DexScreener', pairs: 1, price_usd: 0.0021, change_24h_pct: 12, liquidity_usd_total: 50000, volume_24h_usd: 9000, market_cap_usd: 2100000,
+  main_pair: { dex: 'pumpswap', address: SOLPOOL, quote: 'SOL' }, token_name: 'Sol Coin', token_symbol: 'SOLC', links: [],
+} : {
   source: 'DexScreener', pairs: 2, price_usd: 0.000742, change_24h_pct: -3.2, liquidity_usd_total: 120000, volume_24h_usd: 50000, market_cap_usd: 900000,
   first_pair_created_at: new Date(Date.now() - 30 * 3600000).toISOString(), main_pair: { dex: 'uniswap', address: POOL, quote: 'WETH' },
   token_name: 'Test Coin', token_symbol: 'TEST',
   links: [{ label: 'Website', url: 'https://test.example/' }, { label: 'Claim', url: 'https://claim-test.example/airdrop' }],
 });
+require('../../src/providers/rpc').solanaRpc = async (method, params) => {
+  if (method === 'getTokenLargestAccounts') return { value: [{ address: 'acct1', amount: '600' }, { address: 'acct2', amount: '100' }, { address: 'acct3', amount: '25' }] };
+  if (method === 'getTokenSupply') return { value: { amount: '1000', decimals: 6 } };
+  // acct3's owner can't be read: shown as unknown, its share given beside the wallets'.
+  if (method === 'getMultipleAccounts' && params[0][0] === 'acct1') return { value: [{ data: { parsed: { info: { owner: SOLPOOL } } } }, { data: { parsed: { info: { owner: WALLET } } } }, null] };
+  if (method === 'getMultipleAccounts') return { value: params[0].map(a => (a === WALLET ? { owner: '11111111111111111111111111111111' } : null)) };
+  throw new Error(`unexpected ${method}`);
+};
 require('../../src/services/discover').goplusReport = async () => ({
   holder_count: 4200, top10_people_pct: 22.5, creator_address: CREATOR, mintable: true,
   top_holders: [{ address: POOL, is_contract: true, share: 0.41 }, { address: '0x' + '1c'.repeat(20), is_contract: true, is_locked: true, tag: 'UNCX', share: 0.2 }, { address: CREATOR, share: 0.05 }],
@@ -48,7 +63,8 @@ gt.trades = async () => [
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   const asked = [];
-  page.on('request', r => { const m = r.url().match(/\/candles\?size=(\w+)/); if (m) asked.push(m[1]); });
+  const seen = [];
+  page.on('request', r => { seen.push(r.url()); const m = r.url().match(/\/candles\?size=(\w+)/); if (m) asked.push(m[1]); });
   await page.clock.install(); // the page's timers, run forward below
   try {
     await page.goto(`${url}/token?chain=base&token=${TOKEN}`);
@@ -109,6 +125,30 @@ gt.trades = async () => [
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'no sideways scroll at phone width');
     await page.screenshot({ path: process.env.SCREENSHOT_PHONE || '/tmp/rektbull-token-phone.png', fullPage: true });
     console.log('✔ phone width: no sideways scroll');
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`${url}/token?chain=solana&token=${MINT}`);
+    await page.getByRole('heading', { name: 'SOLC on Solana' }).waitFor();
+    await page.locator('#tp-plot rect').first().waitFor();
+    assert.equal(await page.locator('#tp-plot rect').count(), 48, 'GeckoTerminal\'s Solana candles');
+    assert.ok(seen.some(u => u.includes(`/v1/tokens/solana/${MINT}/candles`)), 'asked for with the mint\'s case kept');
+    assert.equal(await page.getAttribute('a[href^="https://solscan.io/token/"]', 'href'), `https://solscan.io/token/${MINT}`);
+    await page.locator('#tp-trades tbody tr').first().waitFor();
+    assert.equal(await page.getAttribute('#tp-trades tbody tr:first-child a', 'href'), 'https://solscan.io/tx/0x' + '1'.repeat(64));
+    assert.deepEqual(await page.$$eval('#tp-holders tbody tr', r => r.map(x => x.children[1].textContent.split(' · ')[0])), ['Its main pool', 'A wallet', 'Unknown']);
+    assert.equal(await page.getAttribute('#tp-holders tbody tr:first-child a', 'href'), `https://solscan.io/account/${SOLPOOL}`);
+    assert.match(await page.textContent('#tp-holders-sum'), /The wallets among its 10 largest holders .* hold 10%\. Another 2\.5% is in accounts whose owner couldn't be read/);
+    assert.match(await page.textContent('#tp-holders-src'), /Solana RPC/);
+    assert.match(await page.textContent('#tp-creator'), /The creator: not checked \(not read for Solana tokens yet/);
+    assert.equal(new URL(await page.getAttribute('#tp-buys a', 'href'), url).searchParams.get('token'), MINT, 'the buy keeps the mint as given');
+    console.log('✔ a Solana token: its chart and trades from GeckoTerminal, holders from Solana RPC, links to Solscan, the mint\'s case kept');
+
+    await page.goto(`${url}/token`);
+    await page.locator('#find-card').waitFor();
+    await page.selectOption('#tp-chain', 'solana');
+    await page.fill('#tp-token', MINT);
+    await page.click('#tp-form button');
+    await page.waitForURL(`${url}/token?chain=solana&token=${MINT}`);
 
     await page.goto(`${url}/token`);
     await page.locator('#find-card').waitFor();
