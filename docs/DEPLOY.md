@@ -420,7 +420,10 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   else pauses. A restore can bring
   back keys shredded since the point it restores to (the owner's own stops included) and lose keys made since; this
   shreds again every sealed key the trade service has ended, and marks each lost one shredded, so its grant ends on its
-  next signature and the account approves a new key.
+  next signature and the account approves a new key. It also puts back the Aster terms a restore lost (or rolled back)
+  for a live grant whose key it kept: the latest the user's wallet signed, as the trade service recorded them
+  delivered, each checked against that signature again (one that doesn't check out is listed and left out; that user
+  signs again on the Aster page). Without them the signing service signs nothing with that key, closes and cancels included.
   **A known limit of that restore, for Aster:** the signing service's record of the automatic orders it placed
   (`signer.aster_orders`) goes back to the restore point too, and it cancels only orders in that record. A stop-loss or
   take-profit placed after the restore point can then no longer be cancelled by RektBull (closing the position still

@@ -83,7 +83,7 @@ async function setup(t, limits) {
       if (s.onPost) { const f = s.onPost; s.onPost = null; await f(p); }
       const orderId = s.sent.length;
       if (p.type !== 'LIMIT') { // a stop-loss or take-profit: it waits
-        const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0' };
+        const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, origType: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0', price: '0', stopPrice: p.stopPrice || '0', time: Date.now() };
         s.orders[o.clientOrderId] = o;
         if (s.lostExit) { s.lostExit = false; return { status: 504, data: 'Gateway Timeout' }; } // taken, its answer lost
         return ok(o);

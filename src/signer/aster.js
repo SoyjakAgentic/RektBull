@@ -43,6 +43,8 @@ const FLOAT_EDGE = 1 + 1e-9;
 // gave (send_by): after that the trade service may have stopped waiting and let go of the grant and follow it held,
 // so a revoke or a stop may have gone through (signer/client.js waits 30 seconds; Aster's own answer, at most 10).
 const SEND_WITHIN_MS = 15000;
+// How far Aster's clock may be behind this service's, when an order whose answer was lost is matched to its record.
+const CLOCK_SKEW_MS = 5000;
 const SETTINGS_MS = 10 * 60 * 1000; // margin settings this service set count this long for a market the account holds nothing in
 const READS = new Set(['queryOrder', 'positions', 'openOrders', 'userTrades', 'balance', 'builders', 'agents']);
 const WRITES = new Set(['order', 'cancel', 'leverage', 'marginType']);
@@ -82,9 +84,10 @@ async function signed(c, { row, account, agent, action, params, purpose, checks 
  * the trade service treats as an outcome to read back.
  */
 async function sendOn(row, { action, signed: request, kind, sendBy = Infinity }) {
-  if (Date.now() > sendBy) no('Not sent: the trade service\'s time for it ran out while it was checked, so nothing went to Aster.', 'too_late', 409);
   const { rows: [still] } = await ledger.query('SELECT shredded_at FROM signer.agent_keys WHERE key_id = $1', [row.key_id]);
   if (!still || still.shredded_at) no('This grant\'s agent key was shredded.', 'agent_key_disabled', 409);
+  // The time last, after every wait: nothing goes to Aster once the trade service has stopped waiting for it (#247 review).
+  if (Date.now() > sendBy) no('Not sent: the trade service\'s time for it ran out while it was checked, so nothing went to Aster.', 'too_late', 409);
   const a = relay.ACTIONS[action];
   try {
     return await aster.send({ method: a.method, path: a.path, signed: request, kind: kind || a.kind });
@@ -226,9 +229,12 @@ async function send(req, { now = Date.now() } = {}) {
     const byId = String(params.orderId || ''); const byClient = String(params.origClientOrderId || '');
     if (!byId && !byClient) no('A cancel names the order (orderId or origClientOrderId).', 'bad_request', 400, checks);
     const { rows: [o] } = await ledger.query(
-      `SELECT 1 FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND ($3 = '' OR order_id = $3) AND ($4 = '' OR client_id = $4)`,
+      `SELECT * FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND ($3 = '' OR order_id = $3) AND ($4 = '' OR client_id = $4)`,
       [account, symbol, byId, byClient]);
     if (!o) no('The account has no automatic order by that id in that market.', 'no_order', 409, checks);
+    // Cancelled by Aster's own id for it, so Aster acts on that order alone: one whose answer was lost is first read
+    // from Aster and must be the one signed here (a client id alone is never proof: the user's own order may carry it).
+    params.orderId = o.order_id || await placedHere(row, account, agent, o, checks);
   } else {
     const closes = params.reduceOnly === 'true' || params.closePosition === 'true';
     const buy = params.side === 'BUY';
@@ -285,28 +291,41 @@ async function send(req, { now = Date.now() } = {}) {
     throw err;
   }
 
-  let request;
-  if (open) {
-    request = await ledger.withAccount(`aster:${account}`, async c => {
-      const { rows: [t] } = await c.query('SELECT issued_at FROM signer.aster_terms WHERE agent = $1 FOR UPDATE', [agent]);
-      if (!t || Number(t.issued_at) !== v.terms.issuedAt) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409, checks);
-      const { rows: [u] } = await c.query(
-        `SELECT COALESCE(SUM(COALESCE(filled_usd, notional_usd)), 0) AS used FROM signer.aster_opens WHERE account = $1 AND signed_at > now() - interval '24 hours'`, [account]);
-      const used = Number(u.used);
-      checks.push({ check: '24h', ok: used + open.notional <= v.terms.maxDayUsd * FLOAT_EDGE, source: 'this service\'s own record of what it signed', used_usd: used, max_usd: v.terms.maxDayUsd });
-      if (used + open.notional > v.terms.maxDayUsd * FLOAT_EDGE) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit', 422, checks);
-      const { rowCount } = await c.query(
-        'INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (client_id) DO NOTHING',
-        [open.clientId, account, agent, symbol, Math.round(open.notional * 100) / 100]);
-      if (!rowCount) no('An open with that client order id was signed already: it is never signed twice.', 'already_signed', 409, checks);
-      return signed(c, { row, account, agent, action, params, purpose, checks });
-    });
-  } else {
-    request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
-  }
+  // An order's record, before it's signed: each client id once per market, so the record is this order's alone. One
+  // that isn't signed, isn't sent or Aster refuses is removed (below): only an order Aster may hold is cancelled by it.
+  const forget = () => ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [account, symbol, params.newClientOrderId]);
   if (action === 'order') {
-    await ledger.query('INSERT INTO signer.aster_orders (account, symbol, client_id, agent) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-      [account, symbol, params.newClientOrderId, agent]);
+    const placed = { side: params.side, type: params.type, quantity: params.quantity, price: params.price, stopPrice: params.stopPrice };
+    await ledger.query('INSERT INTO signer.aster_orders (account, symbol, client_id, agent, request) VALUES ($1, $2, $3, $4, $5)',
+      [account, symbol, params.newClientOrderId, agent, JSON.stringify(placed)]).catch(err => {
+      if (err.code === '23505') no('An order with that client order id was signed already for this market: each is used once.', 'already_signed', 409, checks);
+      throw err;
+    });
+  }
+
+  let request;
+  try {
+    if (open) {
+      request = await ledger.withAccount(`aster:${account}`, async c => {
+        const { rows: [t] } = await c.query('SELECT issued_at FROM signer.aster_terms WHERE agent = $1 FOR UPDATE', [agent]);
+        if (!t || Number(t.issued_at) !== v.terms.issuedAt) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409, checks);
+        const { rows: [u] } = await c.query(
+          `SELECT COALESCE(SUM(COALESCE(filled_usd, notional_usd)), 0) AS used FROM signer.aster_opens WHERE account = $1 AND signed_at > now() - interval '24 hours'`, [account]);
+        const used = Number(u.used);
+        checks.push({ check: '24h', ok: used + open.notional <= v.terms.maxDayUsd * FLOAT_EDGE, source: 'this service\'s own record of what it signed', used_usd: used, max_usd: v.terms.maxDayUsd });
+        if (used + open.notional > v.terms.maxDayUsd * FLOAT_EDGE) no(`It would make $${Math.round(used + open.notional)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit', 422, checks);
+        const { rowCount } = await c.query(
+          'INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (client_id) DO NOTHING',
+          [open.clientId, account, agent, symbol, Math.round(open.notional * 100) / 100]);
+        if (!rowCount) no('An open with that client order id was signed already: it is never signed twice.', 'already_signed', 409, checks);
+        return signed(c, { row, account, agent, action, params, purpose, checks });
+      });
+    } else {
+      request = await ledger.tx(c => signed(c, { row, account, agent, action, params, purpose, checks }));
+    }
+  } catch (err) {
+    if (action === 'order') await forget();
+    throw err;
   }
 
   const answer = await sendOn(row, { action, signed: request, sendBy }).catch(async err => {
@@ -314,9 +333,13 @@ async function send(req, { now = Date.now() } = {}) {
     if (action === 'marginType' && err.aster?.code === -4046) { await settingsSet(account, symbol, { isolated: true }); }
     // An open refused for certain (by Aster, or not sent at all) took nothing: it stops counting against the 24 hours.
     // No answer at all is left counted until it's read back (settle).
-    if (open && err instanceof SignRefused && ['aster_refused', 'too_late', 'agent_key_disabled'].includes(err.code)) {
+    const placedNothing = err instanceof SignRefused && ['aster_refused', 'too_late', 'agent_key_disabled'].includes(err.code);
+    if (open && placedNothing) {
       await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [open.clientId, account]);
     }
+    // Nor is an order placed for certain this service's to cancel: Aster may have refused it for a client id the user's
+    // own order already holds (#247 review).
+    if (action === 'order' && placedNothing) await forget();
     throw err;
   });
   if (action === 'order' && answer && answer.orderId !== undefined) {
@@ -327,6 +350,31 @@ async function send(req, { now = Date.now() } = {}) {
   if (action === 'marginType') await settingsSet(account, symbol, { isolated: true });
   if (action === 'leverage') await settingsSet(account, symbol, { leverage: Number(params.leverage) });
   return { answer, checks };
+}
+
+/**
+ * Aster's id for an automatic order whose answer was lost (none recorded), once Aster shows that client id on an order
+ * that is the one signed here: same market, side, type, size and prices, made no earlier than this service recorded it
+ * (less CLOCK_SKEW_MS). The user's own order holding that id was made before, so Aster refused ours.
+ */
+async function placedHere(row, account, agent, o, checks) {
+  let a;
+  try {
+    a = await read(row, account, agent, 'queryOrder', { symbol: o.symbol, origClientOrderId: o.client_id }, 'cancel-check');
+  } catch (err) {
+    if (err instanceof SignRefused && err.code === 'aster_refused') no(`Aster shows no order by that client id: nothing to cancel (${err.message}).`, 'no_order', 409, checks);
+    throw err;
+  }
+  const r = o.request || {};
+  const num = (x, y) => (y === undefined || y === null || y === '' ? true : Number(x) === Number(y));
+  const same = Boolean(a) && a.clientOrderId === o.client_id && a.symbol === o.symbol && a.side === r.side && (a.origType || a.type) === r.type
+    && num(a.origQty, r.quantity) && num(a.price, r.price) && num(a.stopPrice, r.stopPrice)
+    && Number(a.time) >= new Date(o.placed_at).getTime() - CLOCK_SKEW_MS && a.orderId !== undefined && a.orderId !== null;
+  checks.push({ check: 'own_order', ok: same, source: 'Aster (queryOrder), against what this service signed' });
+  if (!same) no('Aster\'s order by that client id isn\'t the one this service signed, so it isn\'t cancelled: it may be the user\'s own.', 'not_ours', 409, checks);
+  await ledger.query('UPDATE signer.aster_orders SET order_id = $4 WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL',
+    [o.account, o.symbol, o.client_id, String(a.orderId)]);
+  return String(a.orderId);
 }
 
 async function settingsSet(account, symbol, { isolated = false, leverage = null }) {

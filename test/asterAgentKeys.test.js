@@ -37,7 +37,7 @@ async function setup(t) {
   require('../src/signer/keystore').setClientForTests(kms);
   t.after(() => require('../src/signer/keystore').setClientForTests(null));
   // The stand-in Aster: one deep market and one thin one; the keys each account approved; everything sent.
-  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000, refuseNext: null, slow: 0 };
+  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000, refuseNext: null, slow: 0, orders: {}, loseNext: false };
   const aster = require('../src/providers/aster');
   aster._reset();
   aster.setTransport(async ({ method, path, query, body }) => {
@@ -52,8 +52,19 @@ async function setup(t) {
     if (a) return a;
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
     if (path === '/fapi/v3/order' && method === 'POST' && s.refuseNext) { const r = s.refuseNext; s.refuseNext = null; return { status: 400, data: r }; }
+    // As Aster does: a client order id an open order already holds is refused.
+    const dup = path === '/fapi/v3/order' && method === 'POST' && s.orders[p.newClientOrderId]?.status === 'NEW';
+    if (dup && s.loseNext) { s.loseNext = false; return { status: 504, data: 'gateway timeout' }; }
+    if (dup) return { status: 400, data: { code: -4116, msg: 'ClientOrderId is duplicated.' } };
+    if (path === '/fapi/v3/order' && method === 'GET' && !s.queried && s.orders[p.origClientOrderId]) return ok(s.orders[p.origClientOrderId]);
     if (path === '/fapi/v3/order' && method === 'GET') return ok({ orderId: 4242, clientOrderId: s.queried || p.origClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: '0.001', avgPrice: '65000' });
-    if (path === '/fapi/v3/order' && method === 'POST') return ok({ orderId: s.sent.length, clientOrderId: p.newClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: p.quantity || '0', avgPrice: p.price || '0' });
+    if (path === '/fapi/v3/order' && method === 'POST') {
+      const resting = /STOP|TAKE_PROFIT/.test(p.type);
+      const o = { orderId: s.sent.length, clientOrderId: p.newClientOrderId, symbol: p.symbol, side: p.side, type: p.type, origType: p.type, origQty: p.quantity, price: p.price || '0', stopPrice: p.stopPrice || '0', time: Date.now(), status: resting ? 'NEW' : 'FILLED', executedQty: resting ? '0' : (p.quantity || '0'), avgPrice: resting ? '0' : (p.price || '0') };
+      s.orders[p.newClientOrderId] = o;
+      if (s.loseNext) { s.loseNext = false; return { status: 504, data: 'gateway timeout' }; }
+      return ok(o);
+    }
     if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId) || 0, clientOrderId: p.origClientOrderId, status: 'CANCELED' });
     return ok({ code: 200, msg: 'success' });
   });
@@ -164,6 +175,25 @@ test('Aster keys: one per grant, made and sealed by the signing service, capped,
   const e = await account(s.db);
   await s.db.query(`DELETE FROM aster_agent_keys WHERE status IN ('requested', 'ready')`); // room under the cap
   const eg = await asterKeys.grant(e, e.user, { limits: { max_trade_usd: 100, max_day_usd: 200, max_leverage: 3, markets: null }, ips: IPS });
+  // A restore that keeps a granted key but loses its terms: reshred puts back the terms the user's wallet signed, as
+  // the trade service recorded them, checked again, so the key can still close what it opened (#247 review).
+  const agentE = eg.agent_address.toLowerCase();
+  const { rows: [had] } = await s.ledger.query('SELECT issued_at, signature FROM signer.aster_terms WHERE agent = $1', [agentE]);
+  assert.ok(had, 'the grant delivered its terms');
+  await s.ledger.query('DELETE FROM signer.aster_terms WHERE agent = $1', [agentE]);
+  const listed = await script.reshred(undefined, { url: DB, signerUrl: DB, log: () => {} });
+  assert.deepEqual(listed.terms.map(x => x.agent), [agentE], 'listed first');
+  assert.equal((await s.ledger.query('SELECT 1 FROM signer.aster_terms WHERE agent = $1', [agentE])).rows.length, 0, 'changed nothing');
+  // Terms the trade service holds that don't check out against the wallet's signature aren't put back.
+  const { rows: [saved] } = await s.db.query('SELECT terms FROM aster_auto_grants WHERE id = $1', [eg.id]);
+  await s.db.query(`UPDATE aster_auto_grants SET terms = jsonb_set(terms, '{maxTradeUsd}', '100000') WHERE id = $1`, [eg.id]);
+  assert.equal((await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} })).terms.length, 0, 'a changed term is refused');
+  await s.db.query('UPDATE aster_auto_grants SET terms = $2 WHERE id = $1', [eg.id, JSON.stringify(saved.terms)]);
+  const put = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
+  assert.equal(put.terms.length, 1);
+  const { rows: [back2] } = await s.ledger.query('SELECT issued_at, signature FROM signer.aster_terms WHERE agent = $1', [agentE]);
+  assert.equal(Number(back2.issued_at), Number(had.issued_at)); assert.equal(back2.signature, had.signature);
+  assert.equal((await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} })).terms.length, 0, 'only what is missing');
   await script.shred(eg.agent_address, '--yes', { url: DB, signerUrl: DB, log: () => {} });
   assert.equal((await s.db.query('SELECT status FROM aster_auto_grants WHERE id = $1', [eg.id])).rows[0].status, 'revoked');
   assert.equal((await s.db.query('SELECT status FROM aster_agent_keys WHERE grant_id = $1', [eg.id])).rows[0].status, 'ended');
@@ -253,6 +283,24 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   assert.equal(s.sent.filter(x => x.p.newClientOrderId === 'slexit1').length, 1, 'Aster took it');
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit1' });
   await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' });
+  // The user's own stop holds a client id: an automatic order naming it is refused by Aster, and leaves this service
+  // nothing to cancel by it (#247 review).
+  s.orders['users-stop'] = { orderId: 777, clientOrderId: 'users-stop', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', origType: 'STOP_MARKET', origQty: '0.002', price: '0', stopPrice: '61750', time: Date.now() - 60000, status: 'NEW' };
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'users-stop' }), refused('aster_refused'));
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' }), refused('no_order'));
+  // Even if that refusal's answer is lost (the record stays), Aster's order under that id isn't the one signed here:
+  // made before it, so it isn't cancelled.
+  s.loseNext = true;
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'users-stop' }), /gateway timeout/);
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' }), refused('not_ours'));
+  assert.equal(s.sent.filter(x => x.method === 'DELETE' && (x.p.origClientOrderId === 'users-stop' || x.p.orderId === '777')).length, 0, 'the user\'s stop is never cancelled');
+  // A client id is used once per market.
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' }), refused('already_signed'));
+  // Cancels go by Aster's own id for the order, so Aster acts on that one alone.
+  const cancelled = s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === 'slexit1');
+  assert.equal(cancelled.length, 1);
+  assert.equal(cancelled[0].p.orderId, String(s.orders.slexit1.orderId));
+
   // A read-back settles an open only from Aster's answer for that very order.
   await s.ledger.query(`INSERT INTO signer.aster_opens (client_id, account, agent, symbol, notional_usd) VALUES ('unread1', $1, $2, 'BTCUSDT', 1)`, [wallet, agent]);
   s.queried = 'another-order';
@@ -266,6 +314,12 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   const sentBefore = s.sent.length;
   await assert.rejects(req('positions', { symbol: 'BTCUSDT' }, { send_by: Date.now() - 1 }), refused('too_late'));
   assert.equal(s.sent.length, sentBefore, 'nothing sent');
+  // Nor once that time runs out during the last read before sending (#247 review).
+  const quick = s.ledger.query;
+  s.ledger.query = async function (sql, ...rest) { if (/SELECT shredded_at FROM signer\.agent_keys/.test(sql)) await new Promise(r => setTimeout(r, 400)); return quick.call(this, sql, ...rest); };
+  await assert.rejects(req('positions', { symbol: 'BTCUSDT' }, { send_by: Date.now() + 200 }), refused('too_late'));
+  s.ledger.query = quick;
+  assert.equal(s.sent.length, sentBefore, 'nothing sent after the wait');
   await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'LIMIT', price: '60000', quantity: '0.002', timeInForce: 'IOC', reduceOnly: 'true', newClientOrderId: 'close1' }), refused('outside_band'));
 
   // Terms only from the account: for another account, nothing.
@@ -274,9 +328,10 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // Every signature logged before it's sent, in the signing service's record and the trade database's.
   const { rows: [n] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_signatures WHERE agent = $1', [agent]);
   const { rows: [k] } = await s.db.query('SELECT count(*)::int AS n FROM key_signatures WHERE signer = $1', [agent]);
+  // One more than went to Aster: the read signed, then refused as too late after the slow last read (never sent).
   const toAster = s.sent.filter(x => x.p.signer === agent).length;
-  assert.equal(n.n, toAster); assert.equal(k.n, toAster);
-  assert.equal(s.kms.wrap.decrypts, toAster, 'the key opened once per signature');
+  assert.equal(n.n, toAster + 1); assert.equal(k.n, toAster + 1);
+  assert.equal(s.kms.wrap.decrypts, toAster + 1, 'the key opened once per signature');
 
   // Shredded: nothing more is signed with it.
   await keystore.shred({ venue: 'aster', key_id: made.key_id, account_id: String(a.id), reason: 'test' });

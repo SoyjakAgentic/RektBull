@@ -129,12 +129,17 @@ orders for them, within the terms their wallet signed. The key is free.
   refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
   id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
   take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
-  order names its client order id, and the signing service records it (`signer.aster_orders`) before sending, so an
-  order whose answer was lost is still its own to read back and cancel by that id; a cancel naming both ids needs both
-  to be that same order's, and a read-back settles an open only from Aster's answer for that very order. Each request
-  carries the time the trade service waits for it (`send_by`, 15 seconds); the signing service sends nothing after it
-  (at most 15 seconds after it got the request, whatever it was told), so it never sends what the trade service has
-  already given up on. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
+  order names its client order id, used once per market, and the signing service records it (`signer.aster_orders`,
+  with what it signed) before signing; the record is removed if the order isn't signed or sent, or Aster refuses it
+  (Aster refuses a client id one of the user's own open orders holds, so that id never becomes RektBull's to cancel).
+  A cancel goes by Aster's own id for the order, so Aster acts on that order alone; for an order whose answer was lost
+  (no id recorded), the signing service first reads it from Aster by its client id and cancels it only if it's the one
+  it signed: the same market, side, type, size and prices, made no earlier than it was recorded (less 5 seconds for
+  the clocks). A cancel naming both ids needs both to be that same order's, and a read-back settles an open only from
+  Aster's answer for that very order. Each request carries the time the trade service waits for it (`send_by`, 15
+  seconds); the signing service checks it last, after every read it makes, and sends nothing after it (at most 15
+  seconds after it got the request, whatever it was told), so it never sends what the trade service has already given
+  up on. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
 - **The terms are enforced by the signing service, not onchain and not by Aster.** The page says so, and that the most a
   user can lose is the margin in their Aster account.
 - **Every order** is checked just before it's signed, against prices read then: only markets Aster lists now, deep

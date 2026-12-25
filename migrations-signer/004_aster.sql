@@ -31,13 +31,16 @@ CREATE TABLE signer.aster_opens (
 CREATE INDEX aster_opens_account_signed ON signer.aster_opens (account, signed_at);
 
 -- The orders this service placed for each account: a cancel is signed only for one of these, so the user's own orders
--- (their stop-losses above all) are never cancelled by the key.
+-- (their stop-losses above all) are never cancelled by the key. Recorded before sending; removed if Aster refuses it or
+-- it isn't sent.
 CREATE TABLE signer.aster_orders (
   account     TEXT NOT NULL,
   symbol      TEXT NOT NULL,
   client_id   TEXT NOT NULL,             -- recorded before the order is sent
   order_id    TEXT,                      -- Aster's, once it answers
   agent       TEXT NOT NULL,
+  request     JSONB NOT NULL,            -- what was signed (side, type, size, prices): an order whose answer was lost is
+                                         -- cancelled only once Aster shows that same order under the client id
   placed_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (account, symbol, client_id)
 );
