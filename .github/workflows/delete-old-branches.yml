@@ -1,0 +1,32 @@
+name: Delete Old Branches
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  delete-old:
+    runs-on: ubuntu-latest
+    env:
+      DAYS_OLD: 30 # Change this number to set your age cutoff
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete branches older than cutoff
+        run: |
+          CUTOFF=$(date -d "$DAYS_OLD days ago" +%s)
+          
+          git for-each-ref --format='%(committerdate:unix) %(refname:lstrip=3)' refs/remotes/origin | while read -r commit_date branch; do
+            # Skip protected/default branches
+            if [ "$branch" = "main" ] || [ "$branch" = "master" ] || [ "$branch" = "HEAD" ] || [ -z "$branch" ]; then
+              continue
+            fi
+
+            if [ "$commit_date" -lt "$CUTOFF" ]; then
+              echo "Deleting $branch (last commit older than $DAYS_OLD days)..."
+              git push origin --delete "$branch"
+            fi
+          done
