@@ -199,6 +199,80 @@ test('Aster keys: one per grant, made and sealed by the signing service, capped,
   assert.equal((await s.db.query('SELECT status FROM aster_agent_keys WHERE grant_id = $1', [eg.id])).rows[0].status, 'ended');
 });
 
+test('an ended grant\'s Aster key only reads, for an hour at most, until its unknown orders are read back (#247 review)', { skip }, async t => {
+  const s = await setup(t);
+  const signer = require('../src/signer/aster');
+  const signerClient = require('../src/signer/client');
+  const auto = require('../src/aster/auto');
+  const LIMITS = { max_trade_usd: 100, max_day_usd: 200, max_leverage: 3, markets: null };
+  // A grant with an order whose answer was lost, then revoked.
+  const ended = async () => {
+    const d = await account(s.db);
+    const g = await asterKeys.grant(d, d.user, { limits: LIMITS, ips: IPS });
+    const { rows: [i] } = await s.db.query(
+      `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, size_usd, leverage, source, status, error, finished_at)
+       VALUES (gen_random_uuid(), $1, $2, 'BTCUSDT', 'long', 50, 2, 'user', 'unknown', 'answer lost', now() - interval '3 minutes') RETURNING id`, [d.id, g.id]);
+    await auto.revoke(d);
+    const { rows: [gr] } = await s.db.query(`SELECT *, (terms->>'issuedAt')::bigint AS issued FROM aster_auto_grants WHERE id = $1`, [g.id]);
+    const key = async () => (await s.db.query('SELECT k.*, k.reads_until > now() AS reading FROM aster_agent_keys k WHERE grant_id = $1', [g.id])).rows[0];
+    const sealed = async () => (await s.ledger.query('SELECT sealed FROM signer.agent_keys WHERE key_id = $1', [(await key()).key_id])).rows[0].sealed;
+    const req = async (action, params) => signer.send({ action, params, account: d.wallet, agent: gr.agent_address, key_id: (await key()).key_id, terms_issued_at: Number(gr.issued), purpose: 'test' });
+    return { d, g: gr, intent: i.id, key, sealed, req };
+  };
+
+  // Ended with an unknown order: told to the signing service, kept sealed, and from now it only reads, for an hour.
+  const a = await ended();
+  await keys.retire();
+  const k = await a.key();
+  assert.equal(k.status, 'ended'); assert.equal(k.disabled_at, null, 'not shredded yet');
+  assert.ok(k.reading && new Date(k.reads_until) - Date.now() > 59 * 60000, 'reads for an hour');
+  assert.ok(await a.sealed(), 'still sealed in the signing service');
+  assert.equal((await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_key_ends WHERE key_id = $1', [k.key_id])).rows[0].n, 1);
+  // Reads are signed; nothing that writes, whatever the trade service asks: a close, a cancel, a margin setting.
+  await a.req('positions', { symbol: 'BTCUSDT' });
+  await assert.rejects(a.req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'MARKET', quantity: '0.001', reduceOnly: 'true', newClientOrderId: 'close-it', newOrderRespType: 'RESULT' }), refused('key_ended'));
+  await assert.rejects(a.req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'x' }), refused('key_ended'));
+  await assert.rejects(a.req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' }), refused('key_ended'));
+  // The trade service hands it out for reads only.
+  await assert.rejects(keys.keyFor(a.g), refused('agent_key_not_live'));
+  assert.equal((await keys.keyFor(a.g, { read: true })).key_id, k.key_id);
+  // Kept while the order is unknown; read back with its own key, then shredded on the next pass.
+  await keys.retire();
+  assert.equal((await a.key()).disabled_at, null, 'kept while there is something to read');
+  await auto.reconcile();
+  const { rows: [read] } = await s.db.query('SELECT status FROM aster_auto_intents WHERE id = $1', [a.intent]);
+  assert.equal(read.status, 'done', 'read back with the ended grant\'s own key');
+  await keys.retire();
+  assert.ok((await a.key()).disabled_at, 'shredded once nothing is left to read'); assert.equal(await a.sealed(), null);
+
+  // The hour is up: the signing service reads nothing more with it, and it's shredded though the order is still unknown.
+  const b = await ended();
+  await keys.retire();
+  const bk = await b.key();
+  await s.ledger.query(`UPDATE signer.aster_key_ends SET ended_at = now() - interval '61 minutes' WHERE key_id = $1`, [bk.key_id]);
+  await assert.rejects(b.req('positions', { symbol: 'BTCUSDT' }), refused('key_ended'));
+  await s.db.query(`UPDATE aster_agent_keys SET reads_until = now() - interval '1 minute' WHERE id = $1`, [bk.id]);
+  await assert.rejects(keys.keyFor(b.g, { read: true }), refused('agent_key_not_live'));
+  await keys.retire();
+  assert.ok((await b.key()).disabled_at, 'shredded when the hour is up'); assert.equal(await b.sealed(), null);
+  assert.equal((await s.db.query('SELECT status FROM aster_auto_intents WHERE id = $1', [b.intent])).rows[0].status, 'unknown', 'still unknown: counted in full');
+
+  // The signing service can't be told the grant ended: shredded at once, as if nothing were left to read.
+  const c = await ended();
+  const endKey = signerClient.asterEndKey;
+  signerClient.asterEndKey = async () => { throw new Error('signing service down'); };
+  t.after(() => { signerClient.asterEndKey = endKey; });
+  await keys.retire();
+  signerClient.asterEndKey = endKey;
+  assert.ok((await c.key()).disabled_at, 'shredded at once'); assert.equal(await c.sealed(), null);
+  assert.equal((await c.key()).reads_until, null);
+
+  // Ended with nothing unknown: shredded at once (the case above this test covers), and endKey isn't asked.
+  // Only the trade service's own account can end a key, and only an Aster key the signing service holds.
+  await assert.rejects(signer.endKey({ key_id: `aster-agent-${'ef'.repeat(16)}`, account_id: '1' }), refused('unknown_key'));
+  await assert.rejects(signer.endKey({ key_id: bk.key_id, account_id: String(Number(b.d.id) + 1) }), refused('wrong_agent'));
+});
+
 test('the signing service signs for Aster only what the user\'s terms and its own reads allow', { skip }, async t => {
   const s = await setup(t);
   const signer = require('../src/signer/aster');

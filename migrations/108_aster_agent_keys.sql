@@ -19,6 +19,7 @@ CREATE TABLE aster_agent_keys (
   granted_at      TIMESTAMPTZ,
   ended_at        TIMESTAMPTZ,
   disabled_at     TIMESTAMPTZ,               -- when the signing service shredded it (it signs nothing after)
+  reads_until     TIMESTAMPTZ,               -- an ended grant's key: the signing service lets it only read until then
   retire_tried_at TIMESTAMPTZ
 );
 CREATE INDEX aster_agent_keys_account ON aster_agent_keys (account_id, created_at DESC);

@@ -94,7 +94,7 @@ async function exitState(g, symbol, ref, purpose) {
 }
 
 async function call(g, action, params, purpose, { before } = {}) {
-  const key = await keys.keyFor(g).catch(err => { if (err instanceof keys.KeyRefused) no(err.message, err.status, err.code); throw err; });
+  const key = await keys.keyFor(g, { read: relay.ACTIONS[action]?.kind === 'read' }).catch(err => { if (err instanceof keys.KeyRefused) no(err.message, err.status, err.code); throw err; });
   // The grant's terms as they are now: new terms are written to the grant before they're sent to the signing service,
   // so a request checked against older ones is refused there (terms_not_current), never signed under them.
   const { rows: [t] } = await db.query(`SELECT (terms->>'issuedAt')::bigint AS issued_at FROM aster_auto_grants WHERE id = $1`, [g.id]);
@@ -673,19 +673,24 @@ async function afterCopyClosed(row, g) {
  */
 async function readerFor(grantId) {
   const { rows: [g] } = await db.query(
-    `SELECT g.*, (k.status = 'granted' AND k.disabled_at IS NULL) AS key_live FROM aster_auto_grants g JOIN aster_agent_keys k ON k.id = g.agent_key_id WHERE g.id = $1`, [grantId]);
+    `SELECT g.*, (k.disabled_at IS NULL AND (k.status = 'granted' OR (k.status = 'ended' AND k.reads_until > now()))) AS key_live
+     FROM aster_auto_grants g JOIN aster_agent_keys k ON k.id = g.agent_key_id WHERE g.id = $1`, [grantId]);
   if (!g) return null;
   if (g.key_live) return g;
   const { rows: [now] } = await db.query(`SELECT * FROM aster_auto_grants WHERE account_id = $1 AND wallet = $2 AND status = 'active' AND valid_until > now() LIMIT 1`, [g.account_id, g.wallet]);
   return now || null;
 }
 
-/** Orders whose outcome is unknown, read back from Aster a little after (while a grant of that Aster account is on). */
+/**
+ * Orders whose outcome is unknown, read back from Aster a little after: with their own grant's key (while it's on, or for
+ * the hour an ended grant's key still reads), or with another grant of that Aster account that's on.
+ */
 async function reconcile() {
   const { rows } = await db.query(
     `SELECT i.* FROM aster_auto_intents i JOIN aster_auto_grants g ON g.id = i.grant_id
      WHERE i.status = 'unknown' AND i.finished_at < now() - make_interval(secs => $1)
-       AND (EXISTS (SELECT 1 FROM aster_agent_keys k WHERE k.id = g.agent_key_id AND k.status = 'granted' AND k.disabled_at IS NULL)
+       AND (EXISTS (SELECT 1 FROM aster_agent_keys k WHERE k.id = g.agent_key_id AND k.disabled_at IS NULL
+                    AND (k.status = 'granted' OR (k.status = 'ended' AND k.reads_until > now())))
          OR EXISTS (SELECT 1 FROM aster_auto_grants a WHERE a.account_id = g.account_id AND a.wallet = g.wallet AND a.status = 'active' AND a.valid_until > now()))
      ORDER BY random() LIMIT 10`, [RECONCILE_AFTER_MS / 1000]);
   // In random order: ten that can't be read yet never hold up the rest.

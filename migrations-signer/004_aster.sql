@@ -69,3 +69,11 @@ CREATE TABLE signer.aster_signatures (
   signed_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX aster_signatures_agent ON signer.aster_signatures (agent, signed_at);
+
+-- A grant that ended, told here by the trade service (endKey): its key then only reads, for at most an hour after this,
+-- so the outcome of an order Aster's answer was lost for can still be read back before the key is shredded (approved by
+-- the owner, 25 December 2026, docs/ASTER.md "Ended grants"). Never removed: a key once ended never writes again.
+CREATE TABLE signer.aster_key_ends (
+  key_id    TEXT PRIMARY KEY REFERENCES signer.agent_keys(key_id),
+  ended_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

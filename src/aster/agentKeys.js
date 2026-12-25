@@ -153,15 +153,39 @@ async function failKey(row, why) {
 /**
  * Ends what's no longer used: a grant's key once the grant has ended, and a key left unapproved for 24 hours, each
  * shredded by the signing service so it can sign nothing again. One that fails is tried again on the next pass.
+ *
+ * An ended grant's key first only reads, for up to an hour (the signing service enforces it, signer/aster.js endKey),
+ * while orders of that grant whose outcome is unknown are read back from Aster; it's shredded once none is left or the
+ * hour is up. If the signing service can't be told the grant ended, the key is shredded at once instead.
  */
 async function retire() {
   await db.query(
     `UPDATE aster_agent_keys k SET status = 'ended', ended_at = now() FROM aster_auto_grants g
      WHERE k.status = 'granted' AND g.id = k.grant_id AND (g.status <> 'active' OR g.valid_until <= now())`);
   await db.query(`UPDATE aster_agent_keys SET status = 'unused', ended_at = now() WHERE status IN ('requested', 'ready') AND created_at <= now() - make_interval(secs => $1)`, [UNAPPROVED_MS / 1000]);
-  // Keys made (with an address) first, and one refused last time after those not tried yet.
+  const { rows: ending } = await db.query(
+    `SELECT k.* FROM aster_agent_keys k WHERE k.status = 'ended' AND k.disabled_at IS NULL AND k.reads_until IS NULL
+       AND k.retire_tried_at IS NULL AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown')
+     ORDER BY k.ended_at LIMIT 20`);
+  for (const row of ending) {
+    try {
+      const { reads_until } = await signerClient.asterEndKey({ key_id: row.key_id, account_id: String(row.account_id) });
+      await db.query('UPDATE aster_agent_keys SET reads_until = $2 WHERE id = $1', [row.id, new Date(reads_until)]);
+      logger.info('aster agent key ended: it reads back its last orders before it\'s shredded', { key: row.id, reads_until });
+    } catch (err) {
+      // Not told: shredded below, now, as if nothing were left to read.
+      logger.error('aster agent key could not be put to reads only: shredding it now', { key: row.id, error: err.message });
+      await db.query('UPDATE aster_agent_keys SET retire_tried_at = now() WHERE id = $1', [row.id]).catch(() => {});
+    }
+  }
+  // Keys made (with an address) first, and one refused last time after those not tried yet. An ended key still reading
+  // waits until it has nothing unknown left to read, or its hour is up.
   const { rows } = await db.query(
-    `SELECT * FROM aster_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed')
+    `SELECT * FROM aster_agent_keys k WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed')
+       AND NOT (status = 'ended' AND COALESCE(reads_until > now(), false)
+                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown'))
+       AND NOT (status = 'ended' AND reads_until IS NULL AND retire_tried_at IS NULL
+                AND EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.grant_id = k.grant_id AND i.status = 'unknown'))
      ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at LIMIT 20`);
   for (const row of rows) {
     try {
@@ -176,10 +200,14 @@ async function retire() {
   }
 }
 
-/** The grant's key, for the signing service to sign with: { key_id }, only while the grant and the key are this account's and live. */
-async function keyFor(grant) {
-  const { rows: [k] } = await db.query('SELECT * FROM aster_agent_keys WHERE id = $1', [grant.agent_key_id]);
-  if (!k || k.status !== 'granted' || k.grant_id !== grant.id || String(k.account_id) !== String(grant.account_id) || k.address !== grant.agent_address || k.disabled_at) {
+/**
+ * The grant's key, for the signing service to sign with: { key_id }, only while the grant and the key are this account's
+ * and live; with `read`, also an ended grant's key in its hour of reads (retire above).
+ */
+async function keyFor(grant, { read = false } = {}) {
+  const { rows: [k] } = await db.query('SELECT *, reads_until > now() AS reading FROM aster_agent_keys WHERE id = $1', [grant.agent_key_id]);
+  const usable = k && (k.status === 'granted' || (read && k.status === 'ended' && k.reading));
+  if (!usable || k.grant_id !== grant.id || String(k.account_id) !== String(grant.account_id) || k.address !== grant.agent_address || k.disabled_at) {
     no('This grant\'s Aster key isn\'t live.', 409, 'agent_key_not_live');
   }
   return { key_id: k.key_id };

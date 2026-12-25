@@ -96,6 +96,7 @@ async function signed(c, { row, account, agent, action, params, purpose, checks 
 async function sendOn(row, { action, signed: request, kind, sendBy = Infinity, openUntil = Infinity }) {
   const { rows: [still] } = await ledger.query('SELECT shredded_at FROM signer.agent_keys WHERE key_id = $1', [row.key_id]);
   if (!still || still.shredded_at) no('This grant\'s agent key was shredded.', 'agent_key_disabled', 409);
+  await notEnded(row, action);
   // The times last, after every wait: nothing goes to Aster once the trade service has stopped waiting for it, and no
   // open once the user's terms have ended (#247 review).
   if (Date.now() > sendBy) no('Not sent: the trade service\'s time for it ran out while it was checked, so nothing went to Aster.', 'too_late', 409);
@@ -107,6 +108,31 @@ async function sendOn(row, { action, signed: request, kind, sendBy = Infinity, o
     if (err.isAster && err.status < 500) throw new SignRefused(err.message, err.status === 409 ? 409 : 400, 'aster_refused', [], { code: err.asterCode ?? null, status: err.status });
     throw err;
   }
+}
+
+/**
+ * Once the trade service says a grant ended (endKey), its key only reads, and only for READS_AFTER_END_MS: long enough to
+ * read back how its last orders ended, then nothing (the trade service shreds it by then). Checked before signing and
+ * again just before sending.
+ */
+const READS_AFTER_END_MS = 60 * 60 * 1000;
+async function notEnded(row, action) {
+  const { rows: [e] } = await ledger.query('SELECT ended_at FROM signer.aster_key_ends WHERE key_id = $1', [row.key_id]);
+  if (!e) return;
+  if (!READS.has(action)) no('This grant has ended: its key only reads now, to learn how its last orders ended.', 'key_ended', 409);
+  if (Date.now() > new Date(e.ended_at).getTime() + READS_AFTER_END_MS) no('This grant ended over an hour ago: its key reads nothing more.', 'key_ended', 409);
+}
+
+/** The trade service's word that a grant ended: from now its key only reads, for an hour at most. Idempotent. */
+async function endKey(req) {
+  const keyId = String(req?.key_id || ''); const accountId = String(req?.account_id ?? '');
+  if (!/^aster-agent-[0-9a-f]{32}$/.test(keyId) || !/^\d+$/.test(accountId)) no('endKey names an Aster key and its account.', 'bad_request', 400);
+  const { rows: [k] } = await ledger.query('SELECT account_id, venue FROM signer.agent_keys WHERE key_id = $1', [keyId]);
+  if (!k || k.venue !== 'aster') no('The signing service holds no Aster key by that id.', 'unknown_key', 404);
+  if (String(k.account_id) !== accountId) no('That key id belongs to another account.', 'wrong_agent', 409);
+  const { rows: [e] } = await ledger.query(
+    'INSERT INTO signer.aster_key_ends (key_id) VALUES ($1) ON CONFLICT (key_id) DO UPDATE SET key_id = EXCLUDED.key_id RETURNING ended_at', [keyId]);
+  return { key_id: keyId, ended_at: new Date(e.ended_at).toISOString(), reads_until: new Date(new Date(e.ended_at).getTime() + READS_AFTER_END_MS).toISOString() };
 }
 
 /** One read with the key, signed and sent here (for this service's own checks). */
@@ -227,6 +253,7 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
 
   // The key: one this service made for Aster, still held, with terms signed by the account's own wallet naming it.
   const row = await keystore.live(req.key_id, agent, 'aster').catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
+  await notEnded(row, action);
   const v = await termsFor(account, agent, now);
   const inForce = v.terms.validUntil > now;
   const checks = [];
@@ -372,7 +399,7 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     if (action === 'marginType' && err.aster?.code === -4046) { await settingsSet(account, symbol, { isolated: true }); }
     // An open refused for certain (by Aster, or not sent at all) took nothing: it stops counting against the 24 hours.
     // No answer at all is left counted until it's read back (settle).
-    const placedNothing = err instanceof SignRefused && ['aster_refused', 'too_late', 'terms_ended', 'agent_key_disabled'].includes(err.code);
+    const placedNothing = err instanceof SignRefused && ['aster_refused', 'too_late', 'terms_ended', 'key_ended', 'agent_key_disabled'].includes(err.code);
     if (open && placedNothing) {
       await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [open.clientId, account]);
     }
@@ -454,4 +481,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: asterTerms.present(v.terms) };
 }
 
-module.exports = { send, receiveTerms, SignRefused, wireId };
+module.exports = { send, receiveTerms, endKey, SignRefused, wireId, READS_AFTER_END_MS };

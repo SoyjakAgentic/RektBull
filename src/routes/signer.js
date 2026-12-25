@@ -62,6 +62,7 @@ function router() {
   r.post('/internal/signer/aster/terms', caller(termsSenders), answer(b => asterSigner.receiveTerms(b)));
   r.post('/internal/signer/aster/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'aster' })));
   r.post('/internal/signer/aster/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'aster' })));
+  r.post('/internal/signer/aster/keys/end', caller(signers), answer(b => asterSigner.endKey(b)));
   return r;
 }
 

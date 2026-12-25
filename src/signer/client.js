@@ -77,6 +77,7 @@ const asterSigner = () => require('./aster');
 const asterSend = req => call('/internal/signer/aster/send', { ...req, ...(require('../providers/usage').isProtective() ? { protective: true } : {}) }, b => asterSigner().send(b));
 const asterSendTerms = body => call('/internal/signer/aster/terms', body, b => asterSigner().receiveTerms(b));
 const asterMakeKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'aster' }));
+const asterEndKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys/end', { key_id, account_id }, b => asterSigner().endKey(b));
 const asterShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/aster/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'aster' }));
 
-module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, asterSend, asterSendTerms, asterMakeKey, asterShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, asterSend, asterSendTerms, asterMakeKey, asterEndKey, asterShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

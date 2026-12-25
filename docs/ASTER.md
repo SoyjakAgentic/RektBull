@@ -98,7 +98,15 @@ orders for them, within the terms their wallet signed. The key is free.
   under its KMS wrap key (`KMS_AGENT_WRAP_KEY`), in its own schema, opened with one KMS Decrypt per signature. The trade
   service learns only its address (`aster_agent_keys`), which the page reads (`GET /v1/aster/auto/agent-key`). A key
   left unapproved for 24 hours, and a grant's key once the grant ends (revoked, expired, ended by a wallet change, or
-  by the owner), is shredded there on the trade service's next pass, and signs nothing after. At most
+  by the owner), is shredded there on the trade service's next pass, and signs nothing after.
+  **Ended grants** (approved by the owner, 25 December 2026): a grant that ends while an order's outcome is unknown (its
+  answer was lost) first tells the signing service it ended (`POST /internal/signer/aster/keys/end`,
+  `signer.aster_key_ends`). From then the signing service signs only reads with that key (no order, close, cancel or
+  margin setting), and only for an hour (`READS_AFTER_END_MS`), checked before signing and again just before sending,
+  so the trade service can read back how those orders ended with the grant's own key. It's shredded as soon as none is
+  left unknown, or when the hour is up (an order still unknown then stays unknown, counted at its full amount, and is
+  read back only by a later grant of the same Aster account). If the signing service can't be told, the key is
+  shredded at once instead. At most
   `HL_AGENT_KEYS_PER_ACCOUNT_DAY` keys an account a day, and `HL_AGENT_KEYS_MAX` open at once, counted with
   Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`) and in
   `key_signatures`, and matched daily against KMS's audit log (`src/hyperliquid/agentKeyAudit.js`: the wrap key's

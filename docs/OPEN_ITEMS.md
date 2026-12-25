@@ -57,7 +57,8 @@ for good, made and kept sealed by the signing service on the same keystore (venu
 Aster key (`ASTER_AGENT_ADDRESS`, `KMS_ASTER_AGENT_KEY_VERSION`) is gone. The HK-2 to HK-11 fixes carried over: nothing
 is signed until Aster lists the key as the account's approved agent (perps only, RektBull's IP lock, ending no later than
 the terms); keys are capped per account a day and open at once (with Hyperliquid's); unapproved keys are shredded after
-24 hours and a grant's key when it ends; every signature is logged first and matched daily against the wrap key's
+24 hours and a grant's key when it ends (after reading back, with reads only and for at most an hour, any order
+whose outcome is unknown); every signature is logged first and matched daily against the wrap key's
 Decrypts; the owner's `shred` and `reshred` cover Aster. The user's wallet signs **terms** for the key (EIP-712), which
 the signing service enforces on its own reads (`src/signer/aster.js`), and it signs and sends every Aster request
 itself, from the outbound address it shares with the trade service (the owner's choice, 24 December 2026). Still on
