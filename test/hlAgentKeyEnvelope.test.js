@@ -251,7 +251,7 @@ test('after a restore of the signing service\'s database, the owner\'s script sh
   assert.equal((await sealedRow(s, gone)).sealed, null);
   await assert.rejects(keystore.live((await keyRow(s, gone)).key_id, gone), refused('agent_key_disabled'));
   assert.ok((await sealedRow(s, live)).sealed, 'a live key is left alone');
-  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), { back: [], lost: [] }, 'nothing left to shred');
+  assert.deepEqual(await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} }), { back: [], lost: [], terms: [] }, 'nothing left to shred, nor terms to put back');
   // A key made after the point restored to is gone from the signing service: it's marked shredded, so its id is never
   // made again and its grant ends on its next signature (the disabled refusal), rather than failing as a mismatch.
   const lostKey = (await keyRow(s, live)).key_id;
