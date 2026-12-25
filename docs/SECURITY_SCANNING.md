@@ -15,6 +15,8 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 | `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml` in the lockfile's own directory (`contracts/`, `snap/`, `solana/`), which covers only that directory's lockfiles; each entry expires and is looked at again |
 | `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
+| `medusa` (in `fuzz.yml`) | Medusa 1.5.1, Foundry 1.10.1 | Every invariant suite (`contracts/test/*.invariant.t.sol`), under a second, coverage-guided fuzzer: below | None: a broken property is a bug |
+| `halmos` (in `fuzz.yml`) | Halmos 0.3.3, Foundry 1.10.1 | The Meme Budgets and DEX Budgets limits, for every value of each check's arguments: below | None: a counterexample is a bug |
 
 Every GitHub Action in the workflows is pinned to a commit (with its version in a comment), so a moved or hijacked
 tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updates to them, only for releases at least
@@ -38,12 +40,51 @@ them first, so a broken rule fails CI instead of passing silently. It also fails
 file (a timeout, its taint analysis giving up, running out of memory). Semgrep reports that only as a warning, and the
 findings it would have made are simply missing.
 
+## Fuzzing and symbolic checks (`.github/workflows/fuzz.yml`, added 24 December 2026)
+
+The contracts' tests (`contracts/`, `npm test`) already run every invariant suite under Hardhat's fuzzer: random
+sequences of a handler's steps (budgets opened, buys, sales, prices moved, attackers' trades, time passing), with each
+invariant checked after every step. Two more engines run on top, as free tools in CI:
+
+- **Medusa** (Trail of Bits) runs the same handlers and the same invariants, but keeps the call sequences that reach
+  new code and builds on them, so it gets deeper into a contract than random sequences do. `contracts/scripts/medusa.mjs
+  write` makes a harness per suite (`contracts/fuzz/medusa/<Suite>Medusa.sol`, with its config `<Suite>.json`): it runs
+  the suite's setUp, forwards each handler step, and turns each `invariant_X` into a `property_X`. `check` fails if
+  they're out of step with the suites, so a new invariant can't be left out; `run <Suite> [seconds]` fuzzes one.
+  Five minutes a suite on each push, an hour on Mondays.
+
+- **Halmos** (a16z) checks `contracts/fuzz/halmos/*.halmos.sol` symbolically: each `check_` holds for every value of
+  its arguments, not only the values a fuzzer tried. For Meme Budgets and DEX Budgets: every budget that opens is
+  within the contract's limits; only the executor buys or sells; no buy over the per-trade limit or after the budget's
+  end; no sale after the sale window; and the owner's withdrawal is never blocked, at any time, budget open, ended or
+  cancelled. For Meme Budgets also: no buy over the total or the period's amount, and no buy past the period's count.
+  Halmos can't reason about ECDSA, so DEX Budgets' signature checks are left to the fuzzers (forged and reused
+  signatures in `DexBudgets.invariant.t.sol`). `halmos` from `contracts/fuzz/` runs them (`halmos.toml` there); after
+  the build they take under a minute. Each check was tried against a contract with its rule taken out, and failed.
+
+When DEX Budgets' suite was written (24 December 2026), each of the contract's checks was taken out in turn (the
+period's amount and count, the total, the term, the sale window, the floor, the fee, the executor, the checker's
+signature), and an invariant failed each time. The one check left untested is the refund of quote asset a buy didn't
+use, which a v2 pool never leaves. Medusa found the missing sale window too.
+
+Both build with Foundry (`contracts/fuzz/foundry.toml`: the compilers and settings of `hardhat.config.js`, solc 0.8.24
+and 0.8.39 for DEX Budgets, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
+apply the contract size limit), and only for these. Its root is `contracts/fuzz/`, so that Slither, which looks for a
+framework's config from `contracts/` upwards, doesn't build with it. `fuzz/contracts` and `fuzz/node_modules` are links
+to `contracts/`'s, and `fuzz/test/` links each invariant suite (`scripts/medusa.mjs write` makes those links). The
+deployments and the other tests use Hardhat. Not run: Echidna
+(Medusa is its successor, by the same team), Certora (free for this, but its rules are written by hand in its own
+language; a later step), and MythX (retired).
+
 ## Running them yourself
 
 ```sh
 pip install semgrep==1.185.0 && node scripts/semgrep.mjs
 go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks git --redact --config .gitleaks.toml .
 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 && osv-scanner scan source -r .
+# Medusa and Halmos (with Foundry 1.10.1's forge, and Medusa 1.5.1, on the PATH):
+cd contracts && pip install crytic-compile==0.4.2 && node scripts/medusa.mjs run MemeBudgets 300
+cd contracts/fuzz && pip install halmos==0.3.3 && halmos
 ```
 
 ## When a scanner fails

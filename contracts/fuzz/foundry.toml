@@ -1,0 +1,27 @@
+# Foundry's build of the contracts, for Medusa and Halmos only (the tests and the deployments use Hardhat:
+# ../hardhat.config.js). Here, not in contracts/, so Slither's crytic-compile (scripts/slither.mjs), which looks for a
+# framework's config from contracts/ upwards, never finds it. The compilers and settings of hardhat.config.js: solc
+# 0.8.24, and 0.8.39 for DEX Budgets (picked by each file's pragma), except that DEX Budgets is optimized for 200 runs,
+# not 1: Medusa's and Halmos's chains don't apply the contract size limit (EIP-170) that hardhat.config.js's 1 run is
+# for.
+[profile.default]
+# contracts, test and node_modules here are links to ../, so every source is inside this root (solc and crytic-compile
+# map files by their paths from it).
+src = "contracts"
+test = "halmos"
+out = "out-forge"
+cache_path = "cache-forge"
+libs = ["node_modules"]
+remappings = ["forge-std/=node_modules/forge-std/src/", "@openzeppelin/=node_modules/@openzeppelin/"]
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+evm_version = "cancun"
+auto_detect_solc = true
+# Test contracts built as written: Foundry otherwise turns a test's `new X()` into a vm.deployCode call, which Halmos
+# doesn't support.
+dynamic_test_linking = false
+
+# Slither runs in CI (scripts/slither.mjs); forge's own linter would only repeat it in every build.
+[lint]
+lint_on_build = false
