@@ -238,15 +238,15 @@ async function follow(account, body, { before } = {}) {
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
-  if (leader === relay.builder()?.b || leader === env.asterAgentAddress || await require('./agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
+  if (leader === relay.builder()?.b || await require('./agentKeys').isOurs(leader) || await require('../aster/agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
   // GMX copies carry the follow's stop-loss (a StopLossDecrease GMX cancels when the position closes); not a take-profit.
   if (gmxAuto && s.tp !== null) no('Copies onto GMX carry your stop-loss only: leave take_profit_pct empty.', 400, 'bad_request');
   if (asterAuto && require('../aster/relay').builder()) {
-    // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).
+    // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with the grant's key).
     const r = require('../aster/relay').decidedRates();
     let approved = 0;
-    try { approved = await asterAuto.approvedRate(account.wallet, 'follow'); } catch (err) {
+    try { approved = await asterAuto.approvedRate(g, 'follow'); } catch (err) {
       no(`What's approved on your Aster account couldn't be read (${err.message}), so copying can't start yet.`, 503, 'aster_unavailable');
     }
     if (approved < Number(r.profitClose)) {

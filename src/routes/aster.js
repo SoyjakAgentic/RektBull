@@ -14,13 +14,14 @@ const regions = require('../compliance/regions');
 const services = require('../admin/services');
 const auto = require('../aster/auto');
 const copy = require('../hyperliquid/copy');
+const agentKeys = require('../aster/agentKeys');
 
 const router = express.Router();
 const APP = 'https://www.asterdex.com/en/futures';
 
 const refusal = fn => async (req, res) => {
   try { await fn(req, res); } catch (err) {
-    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked || err instanceof auto.AutoRefused || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
+    if (err instanceof relay.RelayRefused || err instanceof regions.RegionBlocked || err instanceof auto.AutoRefused || err instanceof agentKeys.KeyRefused || err instanceof copy.CopyRefused) return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
     if (err.code === 'service_paused') return res.status(503).json({ error: 'service_paused', message: err.message });
     if (err.isAster || err.isProviderLimit) return res.status(err.status || 503).json({ error: 'aster_unavailable', message: err.isProviderLimit ? `Aster couldn't be reached: ${err.message}.` : err.message, aster_code: err.asterCode ?? null });
     throw err;
@@ -63,19 +64,31 @@ router.post('/v1/aster/relay', requireEvmWallet, refusal(async (req, res) => {
   if (!env.asterEnabled) return res.status(503).json({ error: 'aster_off', message: 'Aster perps aren\'t switched on on this server yet.' });
   const action = String(req.body?.action || '');
   const needsMarkets = ['order', 'leverage', 'marginType'].includes(action);
+  // An approval of one of RektBull's own keys (any account's) only through the automatic-trading grant, with terms.
+  let ourKey = false;
+  if (action === 'approveAgent') { try { ourKey = await agentKeys.isOurs(relay.parse(req.body?.signed).agentAddress); } catch { /* the relay refuses it below */ } }
   const out = await relay.relay(action, req.body?.signed, {
-    wallet: req.account.wallet,
+    wallet: req.account.wallet, ourKey,
     markets: needsMarkets ? await markets.symbols() : new Set(),
     refuseIfBlocked: async () => { regions.refuseIfBlocked(req, 'aster'); await services.refuseIfPaused('aster'); },
   });
   res.json({ action: out.checked.action, result: out.result });
 }));
 
-/* ── automatic trading: RektBull's own Aster key, with the user's limits (aster/auto.js) ── */
+/* ── automatic trading: a RektBull key of the account's own, with the terms the user's wallet signs (aster/auto.js) ── */
 
 router.get('/v1/aster/auto', requireEvmWallet, refusal(async (req, res) => res.json(await auto.overview(req.account, { place: regions.placeOf(req) }))));
 
-/** { limits, signed }: the user's wallet approved RektBull's key; refused in a blocked region or while paused. */
+// The key the next approval names: this account's own, made and kept sealed by the signing service (aster/agentKeys.js).
+// Free. Asking for one is refused in a blocked region or while paused, like the approval itself.
+router.post('/v1/aster/auto/agent-key', requireEvmWallet, refusal(async (req, res) => {
+  if (!env.asterEnabled || auto.whyOff()) return res.status(503).json({ error: 'not_enabled', message: auto.whyOff() || 'Aster perps aren\'t switched on on this server yet.' });
+  regions.refuseAutoIfBlocked(req, 'aster'); await services.refuseIfPaused('aster');
+  res.status(201).json(await agentKeys.prepare(req.account));
+}));
+router.get('/v1/aster/auto/agent-key', requireEvmWallet, refusal(async (req, res) => res.json({ key: await agentKeys.current(req.account) })));
+
+/** { terms, signed }: the user's wallet signed terms for its key and approved it; refused in a blocked region or while paused. */
 router.post('/v1/aster/auto/grant', requireEvmWallet, refusal(async (req, res) => {
   res.status(201).json(await auto.grant(req.account, req.body || {}, {
     place: regions.placeOf(req),
@@ -84,8 +97,8 @@ router.post('/v1/aster/auto/grant', requireEvmWallet, refusal(async (req, res) =
 }));
 /** Stopping is never blocked. With { signed } (the wallet's removal of RektBull's key), Aster removes it too. */
 router.post('/v1/aster/auto/revoke', requireEvmWallet, refusal(async (req, res) => res.json(await auto.revoke(req.account, req.body || {}))));
-/** { opt_ins, accept_risks }: the market risks of the grant that's on; turning one off is never refused. */
-router.post('/v1/aster/auto/opt-ins', requireEvmWallet, refusal(async (req, res) => res.json(await auto.setOptIns(req.account, req.body || {}))));
+/** New terms the user's wallet signed for the grant that's on (limits, thin markets): sent to the signing service. */
+router.post('/v1/aster/auto/terms', requireEvmWallet, refusal(async (req, res) => res.json(await auto.setTerms(req.account, req.body || {}))));
 
 /** An automatic order the user queues: opens are held to the region and the switch; closes never are. */
 router.post('/v1/aster/auto/orders', requireEvmWallet, refusal(async (req, res) => {

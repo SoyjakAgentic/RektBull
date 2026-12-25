@@ -12,8 +12,10 @@
 #                                          the checks keys; only rektbull-trade may call it; docs/DEPLOY.md).
 #                    Deployed with rektbull-trade (_DEPLOY_TRADE=true).
 #   rektbull-signer  SERVICE_ROLE=signer  (its own service account and database role, the only identity allowed to
-#                                          sign with the Hyperliquid agent keys; only rektbull-trade may call it;
-#                                          docs/DEPLOY.md). Deployed with rektbull-trade (_DEPLOY_TRADE=true).
+#                                          sign with the Hyperliquid and Aster agent keys and the GMX subaccount
+#                                          keys, and the one that sends Aster's requests for them; only
+#                                          rektbull-trade may call it; docs/DEPLOY.md). Deployed with rektbull-trade
+#                                          (_DEPLOY_TRADE=true), on its network when _TRADE_NETWORK is set.
 #
 # And the site (docs/DEPLOY.md, "Hosting"): built here from the repository and deploy/public-settings.json, into the
 # bucket _SITE_BUCKET, which only this build's service account may write. Its own files (b/$SHORT_SHA/) go first, then
@@ -33,7 +35,8 @@ substitutions:
   _REGION: ''
   _REPO: rektbull
   _DEPLOY_TRADE: 'false'
-  # The trade service's fixed outbound address (docs/DEPLOY.md): its VPC and subnet, routed through Cloud NAT. Empty: none.
+  # RektBull's fixed outbound address (docs/DEPLOY.md), shared by the trade and signing services: their VPC and subnet,
+  # routed through Cloud NAT. Empty: none.
   _TRADE_NETWORK: ''
   _TRADE_SUBNET: ''
   # The site's bucket (docs/DEPLOY.md, "Hosting").
@@ -158,7 +161,11 @@ steps:
       - -c
       - |
         if [ "${_DEPLOY_TRADE}" != "true" ]; then echo "rektbull-signer not deployed (_DEPLOY_TRADE=${_DEPLOY_TRADE})"; exit 0; fi
-        gcloud run deploy rektbull-signer \
+        # The trade service's network and Cloud NAT: the signing service sends Aster's requests from the same address,
+        # the one RektBull's Aster keys are locked to (docs/DEPLOY.md).
+        NET=""
+        if [ -n "${_TRADE_NETWORK}" ]; then NET="--network=${_TRADE_NETWORK} --subnet=${_TRADE_SUBNET} --vpc-egress=all-traffic"; fi
+        gcloud run deploy rektbull-signer $$NET \
           --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA \
           --region=${_REGION} \
           --no-allow-unauthenticated \

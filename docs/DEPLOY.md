@@ -365,10 +365,9 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (digest and purpose), so any KMS signature without a matching row is an alarm.
 - Emergency stop: remove `rektbull-trade`'s binding on `session-key`. Automatic
   trading stops at once; no user funds are at risk either way.
-- The same for each venue key: `polymarket-session` (Polymarket) and **`aster-agent`**
-  (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
-  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`. Hyperliquid's agent
-  keys are one per grant, kept apart: next section.
+- The same for the Polymarket venue key, `polymarket-session`: create it as above, grant `rektbull-trade` the signer
+  role on it alone. Hyperliquid's and Aster's agent keys (and GMX's subaccount keys) are one per grant, made and kept
+  sealed by the signing service, never in KMS by hand: next sections.
 
 ## Hyperliquid agent keys (one per grant)
 
@@ -421,7 +420,19 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   else pauses. A restore can bring
   back keys shredded since the point it restores to (the owner's own stops included) and lose keys made since; this
   shreds again every sealed key the trade service has ended, and marks each lost one shredded, so its grant ends on its
-  next signature and the account approves a new key.
+  next signature and the account approves a new key. It also puts back the Aster terms a restore lost (or rolled back)
+  for a live grant whose key it kept: the latest the user's wallet signed, as the trade service recorded them
+  delivered, each checked against that signature again (one that doesn't check out is listed and left out; that user
+  signs again on the Aster page). Without them the signing service signs nothing with that key, closes and cancels included.
+  **A known limit of that restore, for Aster:** the signing service's record of the automatic orders it placed
+  (`signer.aster_orders`) goes back to the restore point too, and it cancels only orders in that record. A stop-loss or
+  take-profit placed after the restore point can then no longer be cancelled by RektBull (closing the position still
+  works; reduce-only, it needs no record). Such an exit rests until it triggers or the user cancels it on the Aster
+  page; the owner tells affected users (those with automatic Aster orders placed since
+  the restore point, from the trade service's `aster_auto_intents`). Accepted for this disaster case only. Its record of
+  the opens it signed (`signer.aster_opens`) goes back too, so its 24-hour count would miss opens since the restore
+  point: keep the `aster` service paused in the admin panel (opens stop; closes and cancels still go) for 24 hours after such
+  a restore.
 
 ### The `hl-agents` ring (hsm storage, for the move)
 
@@ -450,10 +461,12 @@ gcloud kms keyrings add-iam-policy-binding hl-agents --location=$REGION \
 - Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring. Every HSM agent key stops signing at
   once. One account: disable its key version in KMS.
 
-## The signing service (Hyperliquid automatic trading)
+## The signing service (automatic trading on Hyperliquid, Aster and GMX)
 
-The only service that can sign with a Hyperliquid agent key, and only what the user's signed terms and the market rules
-allow (docs/HYPERLIQUID.md, "The signing service"). It runs as `rektbull-signer`, its own Cloud Run service with its own
+The only service that can sign with a Hyperliquid or Aster agent key (or a GMX subaccount key), and only what the user's
+signed terms and the market rules allow (docs/HYPERLIQUID.md, "The signing service"; docs/ASTER.md; docs/GMX.md). For
+Aster it also sends the requests it signs, from RektBull's fixed outbound address (below), since Aster accepts the keys
+from nowhere else. It runs as `rektbull-signer`, its own Cloud Run service with its own
 service account and its own database role, deployed with the trade service (`_DEPLOY_TRADE=true`).
 
 ```bash
@@ -504,6 +517,12 @@ gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   count), `SIGNER_CALLERS=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com` (the only account it signs for) and
   `SIGNER_TERMS_CALLERS=rektbull-api@$PROJECT_ID.iam.gserviceaccount.com` (it may only hand over terms). While
   `SIGNER_CALLERS` is empty it answers no one.
+- For Aster, on `rektbull-signer` too: `ASTER_ENABLED`, `ASTER_NETWORK`, `ASTER_AUTO_ENABLED`, `ASTER_AGENT_IP_WHITELIST`
+  (the reserved address, below), `ASTER_AUTO_PRICE_BAND_BPS`, `ASTER_AUTO_MAX_LEVERAGE`, `ASTER_AUTO_MIN_DAY_VOLUME_USD`
+  and the builder settings (`ASTER_BUILDER_ADDRESS`, `ASTER_BUILDER_FEE_RATE`, `ASTER_AUTO_FEE_RATE`,
+  `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE`), the same values as the trade service's: the signing service's are the ones
+  that count. It's deployed on the trade service's network (`_TRADE_NETWORK`, `_TRADE_SUBNET`), so it leaves from the
+  same address.
 - On `rektbull-trade` and `rektbull-api`: `SIGNER_SERVICE_URL` (the signing service's URL). Until it's set, nothing
   automatic is signed, and new terms wait (the page asks the user to sign them again).
 - Emergency stop: remove `rektbull-signer`'s binding on the wrap key and on the `hl-agents` ring (above), or the trade
@@ -577,11 +596,12 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=$REGION \
 - Emergency stop: remove `rektbull-checks`' binding on the checker keys. DEX copies stop at once; pump.fun, PumpSwap
   and launchpad budgets, exits on them, and every withdrawal carry on.
 
-## A fixed outbound address for the trade service
+## A fixed outbound address for the trade and signing services
 
-Aster accepts RektBull's key only from the trade service's own addresses (the owner's condition, docs/ASTER.md). Cloud
-Run sends from a shared pool of addresses by default, so the trade service goes out through Cloud NAT with a reserved
-address (Google's way: Direct VPC egress, all traffic). About $5 a month: the address $0.005 an hour, the NAT gateway
+Aster accepts RektBull's keys only from RektBull's own outbound address (the owner's condition, docs/ASTER.md), which
+the trade service and the signing service share: the signing service sends Aster's requests, the trade service
+everything else it sends from there. Cloud Run sends from a shared pool of addresses by default, so both go out through
+Cloud NAT with one reserved address (Google's way: Direct VPC egress, all traffic). About $5 a month: the address $0.005 an hour, the NAT gateway
 $0.0014 an hour for the one instance, and $0.045 per GB through it (cloud.google.com/vpc/network-pricing, read
 1 December 2026).
 
@@ -596,6 +616,7 @@ gcloud compute addresses describe rektbull-trade-egress --region=$REGION --forma
 ```
 
 Then deploy the trade service with `_TRADE_NETWORK=rektbull-vpc` and `_TRADE_SUBNET=rektbull-trade`
-(`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic`). Private Google Access on the subnet
-keeps KMS and the other Google APIs reachable. Check: from the trade service, Aster sees the reserved address, and the
-address passes the check in "Choosing the region" before it goes into `ASTER_AGENT_IP_WHITELIST`.
+(`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic` to the trade service and the signing
+service alike). Private Google Access on the subnet keeps KMS and the other Google APIs reachable. Check: from the trade
+service and from the signing service, Aster sees the reserved address, and the address passes the check in "Choosing
+the region" before it goes into `ASTER_AGENT_IP_WHITELIST`.
