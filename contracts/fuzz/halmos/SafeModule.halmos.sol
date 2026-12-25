@@ -15,13 +15,16 @@ contract HalmosSafe {
     uint8 public lastOperation;
     uint256 public calls;
 
-    constructor(address owner_) { owner = owner_; }
+    address public immutable module;
+
+    constructor(address owner_, address module_) { owner = owner_; module = module_; }
 
     function isOwner(address a) external view returns (bool) { return a == owner; }
 
-    /// The Safe's owners act: calls `to` from the Safe (the module's setSession or revoke).
-    function ownerCall(address to, bytes calldata data) external returns (bool ok) {
-        (ok,) = to.call(data);
+    /// The Safe's owners act: calls the module from the Safe (its setSession or revoke). Only the module it was made
+    /// for, so the stand-in makes no call to an address its caller picks.
+    function ownerCall(bytes calldata data) external returns (bool ok) {
+        (ok,) = module.call(data);
     }
 
     function execTransactionFromModuleReturnData(address to, uint256 value, bytes memory data, uint8 operation)
@@ -56,11 +59,11 @@ contract SafeModuleHalmos is Test {
 
     function setUp() public {
         module = new RektBullSafeModule(RektBullTradeRouter(router));
-        safe = new HalmosSafe(owner);
-        other = new HalmosSafe(address(0xB0B));
+        safe = new HalmosSafe(owner, address(module));
+        other = new HalmosSafe(address(0xB0B), address(module));
         until = uint64(block.timestamp + 10 days);
-        safe.ownerCall(address(module), abi.encodeCall(RektBullSafeModule.setSession, (key, until)));
-        other.ownerCall(address(module), abi.encodeCall(RektBullSafeModule.setSession, (key, until)));
+        safe.ownerCall(abi.encodeCall(RektBullSafeModule.setSession, (key, until)));
+        other.ownerCall(abi.encodeCall(RektBullSafeModule.setSession, (key, until)));
     }
 
     function _params(address tokenIn, address tokenOut, uint256 amountIn, uint256 minOut, address venue, address spender, bytes memory data, uint256 deadline)
@@ -155,7 +158,7 @@ contract SafeModuleHalmos is Test {
             vm.prank(key);
             module.retire();
         } else {
-            safe.ownerCall(address(module), abi.encodeCall(RektBullSafeModule.revoke, ()));
+            safe.ownerCall(abi.encodeCall(RektBullSafeModule.revoke, ()));
         }
         vm.warp(block.timestamp + dt);
         RektBullTradeRouter.SwapParams memory p = _params(address(1), address(2), amountIn, 0, address(3), address(3), "", 0);
