@@ -30,6 +30,8 @@ export default defineConfig({
     // in 0.9.1: re-check it when that ships), with the RektBullMemeHold it creates (second Opus audit, DB2-3).
     overrides: {
       'contracts/RektBullDexBudgets.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
+      // Its invariant suite, built with it (one compiler per build).
+      'test/DexBudgets.invariant.t.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
     },
   },
   networks: {

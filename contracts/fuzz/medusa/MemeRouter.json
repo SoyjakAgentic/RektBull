@@ -1,0 +1,93 @@
+{
+  "fuzzing": {
+    "workers": 4,
+    "workerResetLimit": 50,
+    "timeout": 300,
+    "testLimit": 0,
+    "shrinkLimit": 5000,
+    "callSequenceLength": 100,
+    "pruneFrequency": 5,
+    "corpusDirectory": "medusa-corpus/MemeRouter",
+    "coverageEnabled": true,
+    "coverageFormats": [],
+    "coverageExclusions": [],
+    "revertReporterEnabled": false,
+    "targetContracts": [
+      "MemeRouterMedusa"
+    ],
+    "predeployedContracts": {},
+    "targetContractsBalances": [],
+    "constructorArgs": {},
+    "deployerAddress": "0x30000",
+    "senderAddresses": [
+      "0x10000",
+      "0x20000",
+      "0x30000"
+    ],
+    "blockNumberDelayMax": 1,
+    "blockTimestampDelayMax": 1,
+    "transactionGasLimit": 30000000,
+    "testing": {
+      "stopOnFailedTest": false,
+      "stopOnFailedContractMatching": false,
+      "stopOnNoTests": true,
+      "testAllContracts": false,
+      "testViewMethods": false,
+      "verbosity": 1,
+      "assertionTesting": {
+        "enabled": false
+      },
+      "propertyTesting": {
+        "enabled": true,
+        "testPrefixes": [
+          "property_"
+        ]
+      },
+      "optimizationTesting": {
+        "enabled": false,
+        "testPrefixes": [
+          "optimize_"
+        ]
+      },
+      "targetFunctionSignatures": [
+        "MemeRouterMedusa.place(uint256,bool,uint256,uint256)",
+        "MemeRouterMedusa.fill(uint256,uint256,uint256,bool)",
+        "MemeRouterMedusa.cancel(uint256,bool)",
+        "MemeRouterMedusa.attackerFill(uint256)",
+        "MemeRouterMedusa.forgedFill(uint256,bool)"
+      ],
+      "excludeFunctionSignatures": []
+    },
+    "chainConfig": {
+      "codeSizeCheckDisabled": true,
+      "cheatCodes": {
+        "cheatCodesEnabled": true,
+        "enableFFI": false
+      },
+      "skipAccountChecks": true
+    }
+  },
+  "compilation": {
+    "platform": "crytic-compile",
+    "platformConfig": {
+      "target": ".",
+      "solcVersion": "",
+      "exportDirectory": "",
+      "args": [
+        "--foundry-compile-all",
+        "--foundry-out-directory",
+        "out-forge"
+      ]
+    }
+  },
+  "slither": {
+    "useSlither": false,
+    "cachePath": "slither_results.json",
+    "args": []
+  },
+  "logging": {
+    "level": "info",
+    "logDirectory": "",
+    "noColor": true
+  }
+}

@@ -1,0 +1,84 @@
+name: fuzz
+# Two more engines on the contracts, next to Hardhat's own fuzzer in test.yml (docs/SECURITY_SCANNING.md, "Fuzzing and
+# symbolic checks"): Medusa on every invariant suite, and Halmos's symbolic checks of the budgets' limits. A short run on
+# each push; a long one on Mondays. Tools are pinned to releases at least two weeks old, their downloads to checksums,
+# and every action to a commit.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '41 4 * * 1' # Mondays: an hour a suite
+permissions:
+  contents: read
+env:
+  FOUNDRY_VERSION: v1.10.1
+  FOUNDRY_SHA256: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
+  MEDUSA_VERSION: v1.5.1
+  MEDUSA_SHA256: ddfe1517ae9028ef9fc331b00f5a6a9d5406f3fcd11a715d60c6b6fb3e4546d3
+jobs:
+  medusa:
+    # Medusa (Trail of Bits) on each test/*.invariant.t.sol, through the harnesses scripts/medusa.mjs makes from them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [DexBudgets, MemeBudgets, MemeRouter, SafeModule, TradeRouter, YieldRouter]
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7, 2026-10-21
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: npm ci
+      - name: The harnesses match the suites
+        run: node scripts/medusa.mjs check
+      - name: Foundry ${{ env.FOUNDRY_VERSION }} and Medusa ${{ env.MEDUSA_VERSION }}
+        run: |
+          mkdir -p "$HOME/tools"
+          curl -sSfL -o /tmp/foundry.tgz "https://github.com/foundry-rs/foundry/releases/download/$FOUNDRY_VERSION/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          echo "$FOUNDRY_SHA256  /tmp/foundry.tgz" | sha256sum -c -
+          curl -sSfL -o /tmp/medusa.tgz "https://github.com/crytic/medusa/releases/download/$MEDUSA_VERSION/medusa-linux-x64.tar.gz"
+          echo "$MEDUSA_SHA256  /tmp/medusa.tgz" | sha256sum -c -
+          tar -xzf /tmp/foundry.tgz -C "$HOME/tools" forge
+          tar -xzf /tmp/medusa.tgz -C "$HOME/tools"
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+      - run: pip install crytic-compile==0.4.2
+      - name: Medusa, ${{ matrix.suite }}
+        run: node scripts/medusa.mjs run ${{ matrix.suite }} ${{ github.event_name == 'schedule' && 3600 || 300 }}
+
+  halmos:
+    # Halmos (a16z) on fuzz/halmos/: the Meme Budgets and DEX Budgets limits, for every value of each check's arguments.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7, 2026-10-21
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: npm ci
+      - name: Foundry ${{ env.FOUNDRY_VERSION }}
+        run: |
+          mkdir -p "$HOME/tools"
+          curl -sSfL -o /tmp/foundry.tgz "https://github.com/foundry-rs/foundry/releases/download/$FOUNDRY_VERSION/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          echo "$FOUNDRY_SHA256  /tmp/foundry.tgz" | sha256sum -c -
+          tar -xzf /tmp/foundry.tgz -C "$HOME/tools" forge
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+      - run: pip install halmos==0.3.3
+      # Every check in fuzz/halmos/ (halmos.toml); fails on a counterexample or an error.
+      - run: halmos
