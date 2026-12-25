@@ -685,7 +685,7 @@
   function updateWorst() {
     const trade = Number($('l-trade').value), day = Number($('l-day').value), days = Number($('l-days').value);
     const until = new Date(Date.now() + days * 86400000).toLocaleDateString();
-    $('worst').textContent = `At most $${day.toLocaleString()} a day can be bought, at most $${trade.toLocaleString()} per trade, only through the RektBull Trade Router, only back into this wallet, until ${until}. Selling what it bought for you doesn't count toward the limits, so an exit is never blocked: one sale of everything it bought can be larger than the per-trade and daily limits, and over the whole permission up to twice ($${(day * days * 2).toLocaleString()}) can change hands. Each trade can be at most 2% under the market price, plus RektBull's 1% fee, which the router can't raise. Renewing before it ends keeps open positions sellable; revoking ends it at once.`;
+    $('worst').textContent = `At most $${day.toLocaleString()} a day can be bought, at most $${trade.toLocaleString()} per trade, only through the RektBull Trade Router, only back into this wallet, until ${until}. Until then, selling what it bought for you doesn't count toward the limits: one sale of everything it bought can be larger than the per-trade and daily limits, and over the whole permission up to twice ($${(day * days * 2).toLocaleString()}) can change hands, more if you renew it (what it bought under earlier renewals can still be sold that way). Once it ends nothing trades, sales included, until you set new limits; an exit also sells only what your wallet's approval allows at the time. Each trade can be at most 2% under the market price, plus RektBull's 1% fee, which the router can't raise. Saving limits starts a new day's count at once. Renewing before it ends at the same or higher limits keeps open positions sellable; lower limits count those sales again. "Stop all automatic trading" ends it onchain, from your wallet.`;
     $('confirm-wrap').hidden = !(trade > DEFAULT_LIMITS.trade || day > DEFAULT_LIMITS.day);
   }
   for (const id of ['l-trade', 'l-day', 'l-days']) $(id).addEventListener('input', updateWorst);
@@ -729,7 +729,7 @@
         if (!t.amount) continue;
         await sendTo(t.address, new ethers.Interface(ERC20).encodeFunctionData('approve', [a.router, BigInt(t.amount)]), `Allow ${t.symbol}`);
       }
-      $('allow-status').textContent = `The router may trade up to $${a.covers_usd.toLocaleString()} of each token: your daily limit times the days left. It still enforces your limits on every trade.`;
+      $('allow-status').textContent = `The router may spend up to $${a.covers_usd.toLocaleString()} of your base asset (your daily limit times the days left), and twice that of each token it buys, so a position can be sold in one exit after a fall. It still enforces your limits on every trade.`;
       say('limits-msg', 'Approvals done.', 'ok');
     } catch (err) { say('limits-msg', err.message, 'bad'); }
   });
@@ -847,12 +847,18 @@
     } catch (err) { say('limits-msg', err.message, 'bad'); }
   });
 
+  // "Stop all automatic trading": RektBull stops at once, then this wallet sends what stops the session key onchain
+  // (permissions.stop): its own limits cleared, a MetaMask account's delegations ended for good (its nonce), and each
+  // linked Safe's session ended. What only a Safe itself can send is listed for its owners.
   $('l-revoke').addEventListener('click', async () => {
     try {
-      const { permissions } = await api('GET', '/v1/trading/permissions');
-      for (const p of permissions.filter(x => x.status === 'active')) await api('POST', `/v1/trading/permissions/${p.id}/revoke`);
-      await routerTx(new ethers.Interface(ROUTER_ABI).encodeFunctionData('revoke', []));
-      say('limits-msg', 'Automatic trading stopped for this wallet.', 'ok');
+      const plan = await api('POST', '/v1/trading/auto/stop', { chain_id: Number(AUTO_CHAIN) });
+      say('limits-msg', 'RektBull has stopped trading for you. Now confirm each step in your wallet…');
+      for (const c of plan.calls) await sendTo(c.to, c.data, c.step);
+      await loadLimits();
+      $('safe-calls').replaceChildren(...plan.safe_calls.map(c => el('li', {}, el('strong', {}, c.step), el('br', {}), 'Safe ', el('code', {}, c.safe), el('br', {}), 'to ', el('code', {}, c.to), el('br', {}), 'data ', el('code', { class: 'data' }, c.data))));
+      say('limits-msg', (plan.calls.length ? 'Automatic trading stopped onchain: RektBull\'s key can\'t trade for you any more.' : 'Automatic trading stopped: nothing onchain was left to end.')
+        + (plan.safe_calls.length ? ' Your Safe still has limits on the router: submit the steps listed from the Safe to clear them too.' : ''), 'ok');
     } catch (err) { say('limits-msg', err.message, 'bad'); }
   });
 })();

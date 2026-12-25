@@ -330,6 +330,13 @@ test('the automatic-trading delegation: only to RektBull\'s session key, limited
   const setOperator = new ethers.Interface(['function setOperator(address)']);
   await send(g, tx(net.router, setOperator.encodeFunctionData('setOperator', [SESSION])), 84532);
   await refused(send(g, tx(net.router, setOperator.encodeFunctionData('setOperator', [EVIL])), 84532), /operator/);
+  // "Stop all automatic trading" (TS2-1, TS2-2): the router's revoke, MetaMask's nonce for its Delegation Manager only,
+  // and the Safe module's revokeFor.
+  const stopI = new ethers.Interface(['function revoke()', 'function incrementNonce(address)', 'function revokeFor(address)']);
+  await send(g, tx(net.router, stopI.encodeFunctionData('revoke', [])), 84532);
+  await send(g, tx(net.mm.NonceEnforcer, stopI.encodeFunctionData('incrementNonce', [net.delegationManager])), 84532);
+  await refused(send(g, tx(net.mm.NonceEnforcer, stopI.encodeFunctionData('incrementNonce', [EVIL])), 84532), /Delegation Manager/);
+  if (net.safeModule) await send(g, tx(net.safeModule, stopI.encodeFunctionData('revokeFor', [addr('5a')])), 84532);
 });
 
 test('permits and Polymarket: spenders pinned; a Deposit Wallet batch is checked call by call', async () => {

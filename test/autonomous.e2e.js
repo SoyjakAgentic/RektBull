@@ -184,12 +184,28 @@ test('autonomous trading, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') 
     assert.equal(pos, undefined, 'the position is closed');
   });
 
-  await t.test('after "Stop trading", nothing more is queued or sent', async () => {
-    const [perm] = (await api('GET', '/v1/trading/permissions')).body.permissions;
-    await api('POST', `/v1/trading/permissions/${perm.id}/revoke`);
+  await t.test('"Stop all automatic trading": nothing more is queued, and the wallet\'s own calls end the delegation onchain for good (TS2-1)', async () => {
+    const stop = await api('POST', '/v1/trading/auto/stop', { chain_id: 84532 });
+    assert.equal(stop.status, 200, JSON.stringify(stop.body));
+    assert.equal(stop.body.revoked.length, 1, 'RektBull stopped at once');
+    assert.deepEqual(stop.body.calls.map(c => c.to.toLowerCase()), [router.target.toLowerCase(), MM.NonceEnforcer.toLowerCase()], 'the router\'s revoke, then MetaMask\'s nonce');
     const r = await api('POST', '/v1/trading/auto/intents', { chain_id: 84532, side: 'buy', token: 'tWETH', amount_usd: 50 });
     assert.equal(r.status, 422);
     assert.match(r.body.message, /no active automatic-trading permission/);
+    for (const c of stop.body.calls) await (await user.sendTransaction({ to: c.to, data: c.data })).wait();
+    // New limits: the stopped delegation, redeemed by the session key itself, is refused by its nonce, not only by the limits.
+    await (await router.connect(user).setLimits(500n * 10n ** 8n, 10000n * 10n ** 8n, DAY, (await now()) + 7 * DAY)).wait();
+    const { rows: [stored] } = await db.query(`SELECT delegation FROM trade_permissions WHERE wallet = $1 AND wallet_type = 'metamask'`, [user.address.toLowerCase()]);
+    const d = stored.delegation;
+    const core = require('@metamask/delegation-core');
+    const DMI = new ethers.Interface(['function redeemDelegations(bytes[] permissionContexts, bytes32[] modes, bytes[] executionCallDatas)']);
+    const swap = new ethers.Interface(['function swap((address,address,uint256,uint256,address,address,bytes,uint256))']).encodeFunctionData('swap', [[USDC.target, WETH.target, 10n ** 6n, 0n, venue.target, venue.target, venue.interface.encodeFunctionData('swap', [USDC.target, WETH.target, 990000n, 10n ** 30n / 3000n, router.target]), (await now()) + 600]]);
+    const data = DMI.encodeFunctionData('redeemDelegations', [[core.encodeDelegations([{ ...d, salt: BigInt(d.salt), caveats: d.caveats.map(c => ({ ...c, args: c.args || '0x' })) }])], ['0x' + '00'.repeat(32)], [ethers.solidityPacked(['address', 'uint256', 'bytes'], [router.target, 0, swap])]]);
+    await assert.rejects(provider.call({ from: session.address, to: MM.DelegationManager, data }), /NonceEnforcer:invalid-nonce/);
+    const tpl = await api('GET', '/v1/trading/auto/delegation?chain_id=84532');
+    const nonce = tpl.body.delegation.caveats.find(c => c.enforcer.toLowerCase() === MM.NonceEnforcer.toLowerCase());
+    assert.equal(BigInt(core.decodeNonceTerms(nonce.terms).nonce), 1n, 'a new delegation is signed at the new nonce');
+    await (await router.connect(user).revoke()).wait();
   });
 
   // ── Milestone 3: the same flow for a Safe and a Coinbase Smart Wallet ──
@@ -231,6 +247,16 @@ test('autonomous trading, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') 
     assert.equal(intent.status, 'confirmed', intent.error);
     assert.ok((await WETH.balanceOf(safe)) > 0n, 'the tokens landed in the Safe');
     assert.equal(await WETH.balanceOf(owner.address), 0n);
+
+    // "Stop all automatic trading", from the owner's own wallet: the module's revokeFor ends the Safe's session (TS2-2).
+    const stop = await as('POST', '/v1/trading/auto/stop', { chain_id: 84532 });
+    assert.equal(stop.status, 200, JSON.stringify(stop.body));
+    assert.deepEqual(stop.body.calls.map(c => c.to.toLowerCase()), [safeModule.target.toLowerCase()], 'only the module\'s revokeFor: the owner has no limits or delegation of its own');
+    assert.deepEqual(stop.body.safe_calls.map(c => [c.safe, c.to.toLowerCase()]), [[safe.toLowerCase(), router.target.toLowerCase()]], 'the Safe\'s own limits: for its owners to clear from the Safe');
+    for (const c of stop.body.calls) await (await owner.sendTransaction({ to: c.to, data: c.data })).wait();
+    const MOD = new ethers.Interface(['function sessions(address) view returns (address key, uint64 validUntil)']);
+    const [key] = MOD.decodeFunctionResult('sessions', await provider.call({ to: safeModule.target, data: MOD.encodeFunctionData('sessions', [safe]) }));
+    assert.equal(key, ethers.ZeroAddress, 'the Safe\'s session is ended onchain');
   });
 
   await t.test('Coinbase Smart Wallet: it signs in itself (EIP-1271), runs the setup, and RektBull trades through its spend permission', async () => {

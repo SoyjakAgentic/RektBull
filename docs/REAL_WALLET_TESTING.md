@@ -83,7 +83,8 @@ Select **MetaMask** as the wallet type.
 | 2.8 | Queue an automatic buy of $50 of tWETH | Status moves from queued to done; the history shows a Basescan link | tx hash: |
 | 2.9 | Open the tx on sepolia.basescan.org | `Swapped` event; tWETH arrives in **your** account; 1% fee to the fee wallet; nothing goes to the session key | |
 | 2.10 | Queue a buy of $600 (above the per-trade limit) | Refused with a clear reason about the per-trade limit; no transaction | message: |
-| 2.11 | **Stop all automatic trading**, then queue another buy | MetaMask asks to call `revoke` on the router; the next trade is refused | |
+| 2.11 | **Stop all automatic trading**, then queue another buy | MetaMask asks twice: `revoke` on the router, then `incrementNonce` on MetaMask's NonceEnforcer (it ends every delegation you signed for automatic trading); the next trade is refused | |
+| 2.12 | Save limits again, then **Sign the permission** again | MetaMask shows the new delegation's caveats, the nonce among them; it's accepted, and the stopped one can't be used again | |
 
 ## 3. Safe
 
@@ -101,6 +102,7 @@ the wallet type and sign in with an owner.
 | 3.6 | Queue a $50 buy of tWETH | Done; tWETH lands in the **Safe** | tx hash: |
 | 3.7 | In Safe{Wallet}, Settings → Modules | The RektBull module is listed; disabling it is one Safe transaction | |
 | 3.8 | Call `revoke()` on the module from the Safe (Transaction Builder), then queue a trade | Refused (`NotSessionKey`), shown as a readable message | message: |
+| 3.9 | Set the session again, then **Stop all automatic trading** from the owner's wallet | The owner's wallet asks to call `revokeFor` on the module (one owner is enough); the page lists `revoke()` on the router for you to submit from the Safe; a queued trade is refused | |
 
 ## 4. Coinbase Smart Wallet
 

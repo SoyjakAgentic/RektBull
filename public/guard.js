@@ -142,7 +142,8 @@
     ],
     trade_router: ['function setLimits(uint128 perTrade, uint128 perPeriod, uint32 period, uint64 validUntil)', 'function setOperator(address operator)', 'function revoke()'],
     spend_permissions: [`function approve(${SPEND_PERMISSION} spendPermission)`, `function revoke(${SPEND_PERMISSION} spendPermission)`],
-    safe_module: ['function setSession(address session, uint64 validUntil)'],
+    safe_module: ['function setSession(address session, uint64 validUntil)', 'function revokeFor(address safe)'],
+    mm_nonce: ['function incrementNonce(address delegationManager)'],
     pm_ramp: ['function wrap(address _asset, address _to, uint256 _amount)', 'function unwrap(address _asset, address _to, uint256 _amount)'],
     pm_redeem: ['function redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)', 'function redeemPositions(address collateralToken, bytes32 parentCollectionId, bytes32 conditionId, uint256[] indexSets)'],
   };
@@ -378,7 +379,13 @@
         return true;
       },
       safe_module(ctx, p) {
+        if (p.name === 'revokeFor') return true; // an owner ending a Safe's session ("Stop all automatic trading")
         if (!pins.typed.sessionKey || lower(p.args[0]) !== pins.typed.sessionKey) no(`this names ${short(p.args[0])} on the Safe module, not RektBull's session key`);
+        return true;
+      },
+      mm_nonce(ctx, p) {
+        const dl = pins.typed.delegations?.[ctx.chainId];
+        if (!dl || lower(p.args[0]) !== dl.manager) no('this moves your nonce for another contract than MetaMask\'s Delegation Manager');
         return true;
       },
       pm_ramp(ctx, p) {

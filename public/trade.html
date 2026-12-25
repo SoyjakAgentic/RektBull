@@ -290,7 +290,7 @@
           <button id="safe-link" class="primary">Link my Safe</button>
         </li>
         <li class="only-coinbase" hidden><strong>Set up your Coinbase Smart Wallet</strong>
-          <div class="muted small">Sign in with the Coinbase Smart Wallet itself. One batch from your wallet saves the limits above, names RektBull's key as your operator on the router, and gives the router (never RektBull) a Coinbase spend permission per test token, capped at your daily limit. The router sends every trade's result straight back to your wallet.</div>
+          <div class="muted small">Sign in with the Coinbase Smart Wallet itself. One batch from your wallet saves the limits above, names RektBull's key as your operator on the router, and gives the router (never RektBull) a Coinbase spend permission per test token, capped each day at your daily limit for the base asset, and at twice your limits over the whole permission for a token it buys, so an exit can sell a position in one go. The router sends every trade's result straight back to your wallet.</div>
           <button id="cb-setup" class="primary">Set up from my wallet</button>
           <button id="cb-link">Link my wallet</button>
         </li>
@@ -302,7 +302,7 @@
           <div id="allow-status" class="muted small"></div>
         </li>
         <li class="only-metamask"><strong>Give RektBull permission</strong>
-          <div class="muted small">Your wallet shows exactly what you're allowing: only RektBull's key, only the Trade Router's swap, until your limits expire. Nothing else.</div>
+          <div class="muted small">Your wallet shows exactly what you're allowing: only RektBull's key, only the Trade Router's swap, until your limits expire or you stop it, whichever is first. Nothing else.</div>
           <button id="grant" class="primary">Sign the permission</button>
           <div id="perm-status" class="muted small"></div>
         </li>
@@ -317,6 +317,7 @@
       <div class="row">
         <button id="l-revoke" class="danger">Stop all automatic trading</button>
       </div>
+      <div class="muted small">RektBull stops at once. Your wallet then ends it onchain, so RektBull's key can't trade for you even if it were stolen: it clears your limits on the router, ends every MetaMask delegation you signed for it, and ends the session of each Safe you linked (any one owner can).</div>
       </div>
       <p id="limits-msg" class="msg"></p>
     </section>

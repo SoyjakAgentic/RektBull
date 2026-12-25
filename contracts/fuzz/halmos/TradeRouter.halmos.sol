@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
 import {RektBullTradeRouter} from "../contracts/RektBullTradeRouter.sol";
@@ -25,9 +25,11 @@ contract TradeRouterHalmos is Test {
     uint128 constant PER_PERIOD = 3_000e8;
     uint64 until;
     uint256 bought;
+    uint256 start;
 
     function setUp() public {
         vm.warp(1_800_000_000);
+        start = 1_800_000_000;
         usdc = new MockERC20("USD Coin", "USDC", 6);
         weth = new MockERC20("Wrapped Ether", "WETH", 18);
         MockFeed usdcFeed = new MockFeed(8, 1e8);
@@ -165,5 +167,35 @@ contract TradeRouterHalmos is Test {
         uint256 exempt = amountIn < bought ? amountIn : bought;
         assert(router.boughtByRouter(user, address(weth)) == bought - exempt);
         assert(router.spentThisPeriodUsd(user) == spentBefore + (amountIn > bought ? router.valueUsd(address(weth), amountIn - bought) : 0));
+    }
+
+    /// setLimits, setOperator and revoke take exact calldata: a call forwarded by a Safe's fallback handler (with its
+    /// 20 extra bytes), or any other extra bytes, is refused and changes nothing (second Opus audit, TS2-5).
+    function check_exactCalldataOnly(bytes calldata extra, uint8 which) public {
+        vm.assume(extra.length > 0);
+        bytes memory base;
+        if (which % 3 == 0) base = abi.encodeCall(RektBullTradeRouter.setLimits, (1e20, 1e20, 1 days, uint64(block.timestamp + 1 days)));
+        else if (which % 3 == 1) base = abi.encodeCall(RektBullTradeRouter.revoke, ());
+        else base = abi.encodeCall(RektBullTradeRouter.setOperator, (attacker));
+        vm.prank(user);
+        (bool ok,) = address(router).call(bytes.concat(base, extra));
+        assert(!ok);
+        (uint128 t, uint128 pp,, uint64 v) = router.limits(user);
+        assert(t == PER_TRADE && pp == PER_PERIOD && v == until);
+        assert(router.operatorOf(user) == address(0));
+    }
+
+    /// New limits while the grant is live keep the sell credit only if neither limit is lower; lower limits end it
+    /// (second Opus audit, TS2-3), as does a grant after the last one ended (M-1).
+    function check_lowerLimitsEndTheCredit(uint128 perTrade, uint128 perPeriod, uint32 dt) public {
+        uint256 nowT = start + dt; // kept, not re-read: under via-IR a read of block.timestamp may outlive the warp
+        vm.warp(nowT);
+        uint64 newUntil = uint64(nowT + 1 days);
+        bool live = nowT < until; // setLimits sees the grant as ended once validUntil <= now
+        vm.prank(user);
+        router.setLimits(perTrade, perPeriod, 1 days, newUntil);
+        uint256 credit = router.boughtByRouter(user, address(weth));
+        if (live && perTrade >= PER_TRADE && perPeriod >= PER_PERIOD) assert(credit == bought);
+        else assert(credit == 0);
     }
 }

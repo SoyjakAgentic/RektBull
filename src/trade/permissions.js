@@ -6,12 +6,15 @@
  * safe is checked, so RektBull never holds a permission broader than the
  * design allows, even by mistake:
  *   - it's from the signed-in wallet, to RektBull's session key, as a root delegation;
- *   - its caveats are exactly the four RektBull asks for: only RektBull's key
+ *   - its caveats are exactly the five RektBull asks for: only RektBull's key
  *     may redeem it, it expires within 30 days, it may only call this chain's
- *     Trade Router, and only the router's `swap`;
+ *     Trade Router, only the router's `swap`, and only while the wallet's
+ *     nonce on MetaMask's NonceEnforcer is the one it was signed at (the
+ *     page's stop moves the nonce on, which ends every such delegation for
+ *     good: second Opus audit, TS2-1);
  *   - the signature is the wallet's own (EIP-712, recovered);
- *   - onchain: the wallet is a MetaMask smart account (EIP-7702), and its
- *     limits are set on the router.
+ *   - onchain: the wallet is a MetaMask smart account (EIP-7702), its
+ *     limits are set on the router, and the delegation's nonce is current.
  *
  * Wallet types (each with its own break-it tests in contracts/test):
  *   - metamask: the delegation above, from the signed-in EIP-7702 account.
@@ -44,6 +47,8 @@ const SAFE = new ethers.Interface(['function isOwner(address owner) view returns
 const MODULE = new ethers.Interface(['function sessions(address safe) view returns (address key, uint64 validUntil)']);
 const PERM = '(address account, address spender, address token, uint160 allowance, uint48 period, uint48 start, uint48 end, uint256 salt, bytes extraData)';
 const SPM = new ethers.Interface([`function isApproved(${PERM} spendPermission) view returns (bool)`, `function isRevoked(${PERM} spendPermission) view returns (bool)`]);
+const NONCES = new ethers.Interface(['function currentNonce(address delegationManager, address delegator) view returns (uint256)', 'function incrementNonce(address delegationManager)']);
+const STOP = new ethers.Interface(['function revoke()', 'function revokeFor(address safe)']);
 
 class PermissionRefused extends Error {
   constructor(message) { super(message); this.status = 422; }
@@ -84,7 +89,10 @@ function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Mat
   if (!eq(d.delegate, sessionKey)) throw new PermissionRefused('the delegation is not to RektBull\'s session key');
   if (!eq(d.authority, core.ROOT_AUTHORITY)) throw new PermissionRefused('only a direct (root) delegation is accepted');
   const caveats = Array.isArray(d.caveats) ? d.caveats : [];
-  if (caveats.length !== 4) throw new PermissionRefused('the delegation must carry exactly RektBull\'s four caveats');
+  // The Trade Router's delegations also carry the NonceEnforcer, which the page's stop moves on (TS2-1).
+  const withNonce = !allow;
+  const count = withNonce ? 5 : 4;
+  if (caveats.length !== count) throw new PermissionRefused(`the delegation must carry exactly RektBull's ${withNonce ? 'five' : 'four'} caveats`);
 
   const byEnforcer = name => {
     const found = caveats.filter(c => eq(c.enforcer, mm[name]));
@@ -103,6 +111,7 @@ function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Mat
   const selectors = core.decodeAllowedMethodsTerms(byEnforcer('AllowedMethodsEnforcer')).selectors.map(x => String(x).toLowerCase());
   const want = allowedSelectors.map(x => x.toLowerCase());
   if (selectors.length !== want.length || !want.every(x => selectors.includes(x))) throw new PermissionRefused(`it may only allow ${what.methods}`);
+  const nonce = withNonce ? BigInt(core.decodeNonceTerms(byEnforcer('NonceEnforcer')).nonce) : null;
 
   const domain = { name: 'DelegationManager', version: '1', chainId, verifyingContract: mm.DelegationManager };
   const value = { delegate: d.delegate, delegator: d.delegator, authority: d.authority, caveats: caveats.map(c => ({ enforcer: c.enforcer, terms: c.terms })), salt: BigInt(d.salt) };
@@ -111,15 +120,25 @@ function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Mat
   if (!eq(signer, wallet)) throw new PermissionRefused('the delegation was not signed by your wallet');
 
   const hash = core.hashDelegation({ ...d, salt: BigInt(d.salt), caveats: caveats.map(c => ({ ...c, args: c.args || '0x' })) });
-  return { router, expiresAt: beforeThreshold, hash, delegationManager: mm.DelegationManager, delegatorImpl: mm.EIP7702StatelessDeleGatorImpl };
+  return { router, expiresAt: beforeThreshold, hash, nonce, delegationManager: mm.DelegationManager, delegatorImpl: mm.EIP7702StatelessDeleGatorImpl };
 }
 
-/** Onchain: the wallet is a MetaMask EIP-7702 account and has live limits on the router. */
-async function checkOnchain({ chainId, wallet, router, delegatorImpl, now = Math.floor(Date.now() / 1000) }) {
+/** The wallet's nonce on MetaMask's NonceEnforcer: a Trade Router delegation is good only at this nonce. */
+async function currentNonce(chainId, wallet) {
+  const mm = mmContracts(chainId);
+  const [n] = await view(chainName(chainId), mm.NonceEnforcer, NONCES, 'currentNonce', [mm.DelegationManager, wallet]);
+  return BigInt(n);
+}
+
+/** Onchain: the wallet is a MetaMask EIP-7702 account, has live limits on the router, and the delegation's nonce is current. */
+async function checkOnchain({ chainId, wallet, router, delegatorImpl, nonce = null, now = Math.floor(Date.now() / 1000) }) {
   const chain = chainName(chainId);
   const code = String(await evmRpc(chain, 'eth_getCode', [wallet, 'latest'])).toLowerCase();
   if (code !== ('0xef0100' + delegatorImpl.slice(2)).toLowerCase()) {
     throw new PermissionRefused('your wallet is not yet a MetaMask smart account on this chain: switch it on in MetaMask first');
+  }
+  if (nonce !== null && nonce !== await currentNonce(chainId, wallet)) {
+    throw new PermissionRefused('the delegation was signed at an earlier nonce: it was stopped. Sign a new one');
   }
   const raw = await evmRpc(chain, 'eth_call', [{ to: router, data: ROUTER.encodeFunctionData('limits', [wallet]) }, 'latest']);
   const l = ROUTER.decodeFunctionResult('limits', raw);
@@ -192,7 +211,7 @@ async function register(account, body, { sessionKey, onchain = checkOnchain } = 
   let c;
   if (walletType === 'metamask') {
     c = checkDelegation({ delegation: body.delegation, chainId, wallet: account.wallet, sessionKey });
-    c.limits = await onchain({ chainId, wallet: account.wallet, router: c.router, delegatorImpl: c.delegatorImpl });
+    c.limits = await onchain({ chainId, wallet: account.wallet, router: c.router, delegatorImpl: c.delegatorImpl, nonce: c.nonce });
     tradingWallet = account.wallet;
     stored = body.delegation;
   } else if (walletType === 'safe') {
@@ -236,4 +255,48 @@ async function revoke(account, id) {
   return present(rows[0]);
 }
 
-module.exports = { checkDelegation, checkOnchain, checkSafe, checkCoinbase, register, list, revoke, PermissionRefused, SWAP_SELECTOR, TYPES, chainName, ROUTER, mmContracts };
+/**
+ * "Stop all automatic trading". RektBull stops at once: every active permission is marked revoked. Then the wallet
+ * calls that end, onchain, what RektBull's session key could still do, for the signed-in wallet to send itself (second
+ * Opus audit, TS2-1 and TS2-2; a stolen key doesn't care what RektBull's database says):
+ *   - its own limits on the router: revoke(), while they're live or it names an operator (MetaMask and Coinbase);
+ *   - a MetaMask smart account: NonceEnforcer.incrementNonce(DelegationManager), which ends every Trade Router
+ *     delegation it ever signed, for good, including any RektBull no longer has on record (e.g. to a rotated-out key);
+ *   - each Safe it linked on this chain whose module session is live: the module's revokeFor(safe), which any one owner
+ *     sends, ending the session at once.
+ * A Safe's own limits on the router can be cleared only by the Safe (its owners submit router.revoke() from it):
+ * listed as safe_calls. A read that fails keeps its call in, rather than leaving something possibly live.
+ */
+async function stop(account, chainId, { now = Math.floor(Date.now() / 1000) } = {}) {
+  const net = networks.network(chainId);
+  const chain = net.name;
+  const wallet = String(account.wallet).toLowerCase();
+  const { rows: revoked } = await db.query(
+    `UPDATE trade_permissions SET status = 'revoked', revoked_at = now() WHERE account_id = $1 AND status = 'active' RETURNING *`,
+    [account.id],
+  );
+  const live = async (fn, otherwise = true) => { try { return await fn(); } catch { return otherwise; } };
+  const calls = [];
+  const limitsLive = async who => Number((await view(chain, net.router, ROUTER, 'limits', [who])).validUntil) > now;
+  if (await live(async () => (await limitsLive(wallet)) || !eq((await view(chain, net.router, ROUTER, 'operatorOf', [wallet]))[0], ethers.ZeroAddress))) {
+    calls.push({ to: net.router, data: STOP.encodeFunctionData('revoke', []), step: 'Clear your limits on the Trade Router' });
+  }
+  const mm = DELEGATOR_CONTRACTS[MM_VERSION]?.[chainId];
+  if (mm && await live(async () => String(await evmRpc(chain, 'eth_getCode', [wallet, 'latest'])).toLowerCase() === ('0xef0100' + mm.EIP7702StatelessDeleGatorImpl.slice(2)).toLowerCase())) {
+    calls.push({ to: mm.NonceEnforcer, data: NONCES.encodeFunctionData('incrementNonce', [mm.DelegationManager]), step: 'End every delegation you signed for automatic trading (MetaMask\'s nonce)' });
+  }
+  const safeCalls = [];
+  if (net.safeModule) {
+    const { rows } = await db.query(`SELECT DISTINCT wallet FROM trade_permissions WHERE account_id = $1 AND chain_id = $2 AND wallet_type = 'safe'`, [account.id, chainId]);
+    for (const { wallet: safe } of rows) {
+      const sessionLive = await live(async () => Number((await view(chain, net.safeModule, MODULE, 'sessions', [safe])).validUntil) > now);
+      const owner = await live(async () => (await view(chain, safe, SAFE, 'isOwner', [wallet]))[0]);
+      if (sessionLive && owner) calls.push({ to: net.safeModule, data: STOP.encodeFunctionData('revokeFor', [safe]), step: `End your Safe ${safe.slice(0, 6)}…${safe.slice(-4)}'s session on the RektBull Safe Module` });
+      else if (sessionLive) safeCalls.push({ safe, to: net.safeModule, data: STOP.encodeFunctionData('revokeFor', [safe]), step: 'Your signed-in wallet is no longer an owner: one of the Safe\'s owners sends this to end its session' });
+      if (await live(() => limitsLive(safe))) safeCalls.push({ safe, to: net.router, data: STOP.encodeFunctionData('revoke', []), step: 'Submit from the Safe itself: clear its limits on the Trade Router' });
+    }
+  }
+  return { chain_id: chainId, revoked: revoked.map(present), calls: calls.map(c => ({ ...c, value: '0x0' })), safe_calls: safeCalls.map(c => ({ ...c, value: '0x0' })) };
+}
+
+module.exports = { stop, currentNonce, NONCES, checkDelegation, checkOnchain, checkSafe, checkCoinbase, register, list, revoke, PermissionRefused, SWAP_SELECTOR, TYPES, chainName, ROUTER, mmContracts };
