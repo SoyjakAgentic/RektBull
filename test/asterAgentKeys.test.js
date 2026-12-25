@@ -343,8 +343,47 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // An open Aster refuses took nothing: it stops counting against the 24 hours (#247 review), so the next one fits.
   s.refuseNext = { code: -2019, msg: 'Margin is insufficient.' };
   await assert.rejects(req('order', open()), refused('aster_refused'));
-  // Within the 24-hour amount, counted by what the signing service itself signed.
-  await req('order', open());
+  // Two steps (#247 review): an open signed and held is sent only when the trade service asks again, once.
+  const opensSent = () => s.sent.filter(x => x.method === 'POST' && x.path === '/fapi/v3/order' && x.p.type === 'LIMIT' && x.p.reduceOnly !== 'true').length;
+  const heldCount = async () => (await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_held')).rows[0].n;
+  const opens0 = opensSent();
+  // Only an open is held: a cancel, a close or a margin setting goes in one step.
+  await assert.rejects(req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' }, { hold: true }), refused('bad_request'));
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'held-close' }, { hold: true }), refused('bad_request'));
+  // Dropped: never sent, and it stops counting against the 24 hours, so the next one fits.
+  const dropMe = open();
+  const h1 = await req('order', dropMe, { hold: true });
+  assert.match(h1.held, /^[0-9a-f]{48}$/); assert.equal(h1.answer, undefined);
+  assert.equal(opensSent(), opens0, 'held, not sent'); assert.equal(await heldCount(), 1);
+  assert.deepEqual(await signer.sendHeld({ held: h1.held, go: false }), { sent: false });
+  await assert.rejects(signer.sendHeld({ held: h1.held, go: true }), refused('not_held'));
+  assert.equal(opensSent(), opens0, 'dropped, never sent');
+  const { rows: [d1] } = await s.ledger.query('SELECT filled_usd, settled_at FROM signer.aster_opens WHERE client_id = $1', [dropMe.newClientOrderId]);
+  assert.ok(Number(d1.filled_usd) === 0 && d1.settled_at, 'off the 24 hours');
+  // Its time run out: dropped by the next request, never sent.
+  const h2 = await req('order', open(), { hold: true });
+  await s.ledger.query('UPDATE signer.aster_held SET send_by = $2 WHERE token = $1', [h2.held, Date.now() - 1]);
+  await req('positions', { symbol: 'BTCUSDT' });
+  assert.equal(await heldCount(), 0);
+  await assert.rejects(signer.sendHeld({ held: h2.held, go: true }), refused('not_held'));
+  // Its time running out between the trade service's two asks: refused at sending, as one step's would be.
+  const h3 = await req('order', open(), { hold: true });
+  await s.ledger.query('UPDATE signer.aster_held SET send_by = $2 WHERE token = $1', [h3.held, Date.now() + 50]);
+  await new Promise(r => setTimeout(r, 80));
+  const L = require('../src/signer/ledger'); const q = L.query; // taken by sendHeld itself, not the sweep, to reach the check at sending
+  L.query = (sql, ...a) => (/DELETE FROM signer\.aster_held WHERE send_by/.test(sql) ? { rows: [] } : q.call(L, sql, ...a));
+  try { await assert.rejects(signer.sendHeld({ held: h3.held, go: true }), refused('too_late')); } finally { L.query = q; }
+  assert.equal(opensSent(), opens0, 'never sent late');
+  // Sent: exactly the open signed, once, and counted as any open (within the 24-hour amount the service itself signed).
+  const sendMe = open();
+  const h4 = await req('order', sendMe, { hold: true });
+  const done = await signer.sendHeld({ held: h4.held, go: true });
+  assert.equal(done.answer.clientOrderId, sendMe.newClientOrderId, 'answered with the trade service\'s own id');
+  assert.equal(opensSent(), opens0 + 1);
+  assert.equal(s.sent.at(-1).p.newClientOrderId, W(sendMe.newClientOrderId));
+  await assert.rejects(signer.sendHeld({ held: h4.held, go: true }), refused('not_held'));
+  assert.equal(opensSent(), opens0 + 1, 'sent once');
+  await assert.rejects(signer.sendHeld({ held: 'nope' }), refused('bad_request'));
   await assert.rejects(req('order', open()), refused('over_day_limit'));
   // Every order names its client order id, exits too.
   await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true' }), refused('bad_request'));
@@ -412,10 +451,11 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // Every signature logged before it's sent, in the signing service's record and the trade database's.
   const { rows: [n] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_signatures WHERE agent = $1', [agent]);
   const { rows: [k] } = await s.db.query('SELECT count(*)::int AS n FROM key_signatures WHERE signer = $1', [agent]);
-  // One more than went to Aster: the read signed, then refused as too late after the slow last read (never sent).
+  // Four more than went to Aster, each signed and never sent: the read refused as too late after the slow last read, and
+  // the three held opens dropped, timed out and refused as too late.
   const toAster = s.sent.filter(x => x.p.signer === agent).length;
-  assert.equal(n.n, toAster + 1); assert.equal(k.n, toAster + 1);
-  assert.equal(s.kms.wrap.decrypts, toAster + 1, 'the key opened once per signature');
+  assert.equal(n.n, toAster + 4); assert.equal(k.n, toAster + 4);
+  assert.equal(s.kms.wrap.decrypts, toAster + 4, 'the key opened once per signature');
 
   // A close or a cancel is protective in the signing service too: a provider's daily limit never refuses it, or the
   // reads it needs here, where other calls stop short of it (#247 review).

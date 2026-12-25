@@ -195,34 +195,43 @@ test('Aster: a copied opening holds the grant before the follow, as a wallet cha
   assert.equal(limitOrders(s).length, 0, 'nothing opened');
 });
 
-test('Aster: an opening whose hold is lost before it goes to the signing service asks it for nothing more (#216 review)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+test('Aster: an opening whose hold is lost before it is sent sends nothing, even while the signing service checks it (#216, #247 reviews)', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t, { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null });
   const signerClient = require('../src/signer/client');
-  const holdTx = s.db.holdTx; const send0 = signerClient.asterSend; const q0 = s.db.query;
-  // The signing service signs and sends in one step, so the hold is checked just before the opening goes to it. Lost
-  // while the opening's key is looked up, or while its terms are read (the last waits before that check): the hold's own
-  // connection is ended at that point in the flow.
-  for (const when of ['key read', 'terms read']) {
+  const ledger = require('../src/signer/ledger');
+  const holdTx = s.db.holdTx; const send0 = signerClient.asterSend; const held0 = signerClient.asterSendHeld; const q0 = s.db.query;
+  // Two steps: the signing service checks, signs and holds the open, unsent; the hold is checked; only then is that open
+  // sent. Lost while the opening's key is looked up, while its terms are read, or while the signing service checks it
+  // (the case one step missed: the hold was checked before the signing service started): the hold's own connection is
+  // ended at that point, and nothing is sent.
+  for (const when of ['key read', 'terms read', 'signing service checks']) {
     const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
     delete s.positions.ETHUSDT; // no position yet: the margin and leverage are set first
-    let pid = null; let lost = false; let askedAfter = 0;
+    let pid = null; let lost = false; let sentHeld = 0; let dropped = 0;
     const lose = async () => { await q0.call(s.db, 'SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; };
     s.db.holdTx = fn => holdTx(async (c, alive) => { ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid')); return fn(c, alive); });
     signerClient.asterSend = async req => {
-      if (lost) askedAfter++;
-      return send0(req);
+      const out = await send0(req);
+      if (when === 'signing service checks' && req.hold && pid && !lost) await lose(); // lost before its answer arrives
+      return out;
     };
+    signerClient.asterSendHeld = async req => { if (req.go) sentHeld++; else dropped++; return held0(req); };
     s.db.query = async function (sql, params) {
       const at = { 'key read': /FROM aster_agent_keys WHERE id/, 'terms read': /terms->>'issuedAt'/ }[when];
-      if (pid && !lost && at.test(sql)) await lose();
+      if (at && pid && !lost && at.test(sql)) await lose();
       return q0.call(this, sql, params);
     };
-    try { await auto.tick(); } finally { s.db.holdTx = holdTx; s.db.query = q0; signerClient.asterSend = send0; }
+    try { await auto.tick(); } finally { s.db.holdTx = holdTx; s.db.query = q0; signerClient.asterSend = send0; signerClient.asterSendHeld = held0; }
     const { rows: [r] } = await s.db.query('SELECT status, error FROM aster_auto_intents WHERE id = $1', [i.id]);
     assert.ok(lost, `the hold was lost (${when})`);
     assert.equal(r.status, 'failed'); assert.match(r.error, /Not sent: the hold on its rows was lost/);
     assert.equal(limitOrders(s).length, 0, 'nothing placed');
-    assert.equal(askedAfter, 0, 'the signing service was asked for nothing once the hold was lost');
+    assert.deepEqual([sentHeld, dropped], [0, 1], `signed and held, then dropped, never sent (${when})`);
+    // Dropped in the signing service too: nothing held, nothing counted against the 24 hours, no order on record.
+    assert.equal((await ledger.query('SELECT count(*)::int AS n FROM signer.aster_held')).rows[0].n, 0);
+    const { rows: [o] } = await ledger.query('SELECT filled_usd, settled_at FROM signer.aster_opens WHERE client_id = $1', [i.id]);
+    assert.ok(o && Number(o.filled_usd) === 0 && o.settled_at, `off the 24 hours (${when})`);
+    assert.equal((await ledger.query('SELECT count(*)::int AS n FROM signer.aster_orders WHERE client_id = $1', [i.id])).rows[0].n, 0);
   }
 });
 

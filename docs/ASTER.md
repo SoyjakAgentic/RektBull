@@ -153,7 +153,14 @@ orders for them, within the terms their wallet signed. The key is free.
   seconds); the signing service checks it last, after every read it makes, and sends nothing after it (at most 15
   seconds after it got the request, whatever it was told), so it never sends what the trade service has already given
   up on; and it sends no open once the user's terms have ended, checked at that same last moment (a refused open is
-  let go as never placed). A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
+  let go as never placed). **An open goes in two steps** (#247 review): the signing service checks it, signs it and
+  holds it unsent (`hold`, `signer.aster_held`); the trade service then checks its own hold on the grant and the copy's
+  follow once more, and only if that hold is still alive asks for that same signed open to be sent
+  (`POST /internal/signer/aster/send-held`, with every check at sending above applied again); otherwise it's dropped.
+  Each held open is sent at most once, and one not sent by its `send_by` is dropped. A dropped open was never sent, so it
+  stops counting against the 24 hours. So a hold lost while the signing service checked, and so maybe a revoke or a
+  stop gone through meanwhile, sends nothing. Closes, cancels and margin settings go in one step: stopping never
+  blocks an exit. A close or a cancel is never blocked by the terms' end date: Aster's approval may run up
   to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the
   trade service makes for a close (it says so), are protective in the signing service as in the trade service
   (`usage.protective`, docs/FREE_TIER.md): a provider's daily limit never refuses them. Whether an order is a close is

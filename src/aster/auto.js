@@ -71,9 +71,11 @@ const asAster = err => new aster.AsterError(err.message, err.aster?.status || 40
  * Has the signing service check one request for the grant's account, sign it with the grant's key and send it to Aster
  * (signer/aster.js): Aster's answer, or its refusal as an AsterError (nothing placed). Any other refusal by the signing
  * service is an AutoRefused: nothing was sent. No answer at all (the signing service down, or Aster not answering it)
- * throws something else: what it did isn't known. `before` runs just before the request goes to the signing service:
- * an opening passes its hold's alive(), so a hold lost by then sends nothing (#216 review). A key the signing service
- * finds shredded ends the grant.
+ * throws something else: what it did isn't known. With `before` (an opening passes its hold's alive()), it's two steps
+ * (#247 review): the signing service checks and signs the open and holds it, unsent; then `before` runs, and only if the
+ * hold is still alive is that same signed open sent (else it's dropped, and by send_by it's dropped anyway). So a hold
+ * lost while the signing service checked, and so maybe a revoke gone through, sends nothing (#216 review). A key the
+ * signing service finds shredded ends the grant.
  */
 const SEND_BY_MS = 15000;
 // A stop-loss's or take-profit's own client order id, from the open's: the signing service records it before sending, so
@@ -98,15 +100,23 @@ async function call(g, action, params, purpose, { before } = {}) {
   // The grant's terms as they are now: new terms are written to the grant before they're sent to the signing service,
   // so a request checked against older ones is refused there (terms_not_current), never signed under them.
   const { rows: [t] } = await db.query(`SELECT (terms->>'issuedAt')::bigint AS issued_at FROM aster_auto_grants WHERE id = $1`, [g.id]);
-  if (before) await before();
   try {
     // send_by: the signing service sends nothing to Aster after this, well inside the 30 seconds this waits for it, so
     // once this stops waiting (and lets go of the grant and follow it holds) nothing more is sent (signer/aster.js).
-    const { answer } = await signerClient.asterSend({
+    const asked = {
       action, params, account: g.wallet, agent: g.agent_address, key_id: key.key_id, terms_issued_at: t ? Number(t.issued_at) : null, purpose: String(purpose).slice(0, 80),
       send_by: Date.now() + SEND_BY_MS,
-    });
-    return answer;
+    };
+    if (!before) return (await signerClient.asterSend(asked)).answer;
+    const { held } = await signerClient.asterSend({ ...asked, hold: true });
+    try {
+      await before();
+    } catch (err) {
+      // The hold is gone: the signed open is dropped (if this can't reach the signing service, its time runs out there).
+      await signerClient.asterSendHeld({ held, go: false }).catch(e => logger.warn('held Aster open not dropped: its time runs out', { error: e.message }));
+      throw err;
+    }
+    return (await signerClient.asterSendHeld({ held, go: true })).answer;
   } catch (err) {
     if (!(err instanceof signerClient.SignerRefused)) throw err;
     if (err.code === 'aster_refused') throw asAster(err);
@@ -839,8 +849,8 @@ async function execute(row) {
       if (!(Number(qty) > 0) || (m.min_notional && Number(qty) * Number(px) < m.min_notional)) return fail(intent, `$${Number(intent.size_usd)} is less than the smallest ${intent.symbol} order on Aster. Nothing was sent.`);
       // The last read of the grant and the follow, held until the order and its exits are placed (withGrantHeld).
       const h = await withGrantHeld(g, m, intent, async alive => {
-        // Asked of the signing service only while the grant (and follow) are still held (#216 review): checked just before
-        // it's asked (it signs and sends in one step), so a hold lost, and so maybe a revoke gone through, asks for nothing.
+        // Sent by the signing service only while the grant (and follow) are still held (#216, #247 reviews): checked just before
+        // the signed open is sent (two steps: call() above), so a hold lost, and so maybe a revoke gone through, sends nothing.
         // Its stop-loss and take-profit, once it's placed, still are: they only protect it.
         // RESULT: Aster's answer then holds the IOC order's final state and what filled (its default, ACK, holds neither).
         const sent = await call(g, 'order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: px, timeInForce: 'IOC', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, purpose,

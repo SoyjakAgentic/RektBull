@@ -233,6 +233,7 @@ function send(req, opts) {
 }
 
 async function sendNow(req, { now = Date.now() } = {}, protect = false) {
+  await sweepHeld();
   const sendBy = Math.min(Number(req?.send_by) > 0 ? Number(req.send_by) : Infinity, Date.now() + SEND_WITHIN_MS);
   if (Date.now() > sendBy) no('Not signed: the trade service\'s time for it has run out, so nothing goes to Aster.', 'too_late', 409);
   if (!env.asterAutoEnabled) no('Automatic trading on Aster isn\'t switched on (ASTER_AUTO_ENABLED).', 'not_enabled', 503);
@@ -345,6 +346,7 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     listed = new Set((await markets.list()).markets.map(x => x.symbol));
   }
 
+  if (req.hold === true && !open) no('Only an open is held to be sent later.', 'bad_request', 400, checks);
   // The relay's rules on the request as it will be signed (a stand-in signature): nothing that moves money, RektBull's
   // fees only. Refused here, nothing is logged or signed.
   // From here on, what's signed and sent names the wire id; this service's records keep the trade service's (told).
@@ -394,7 +396,26 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     throw err;
   }
 
-  const answer = await sendOn(row, { action, signed: request, sendBy, ...(open ? { openUntil: v.terms.validUntil } : {}) }).catch(async err => {
+  // Held (#247 review): signed and recorded, sent only once the trade service has checked its own hold again (sendHeld).
+  if (req.hold === true) {
+    const token = crypto.randomBytes(24).toString('hex');
+    await ledger.query(
+      `INSERT INTO signer.aster_held (token, key_id, account, symbol, client_id, request, notional_usd, open_until, send_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [token, row.key_id, account, symbol, told, request, open.notional, v.terms.validUntil, sendBy]);
+    return { held: token, send_by: new Date(sendBy).toISOString(), checks };
+  }
+  const answer = await finish(row, { action, request, sendBy, openUntil: open ? v.terms.validUntil : Infinity, account, symbol, told, open, params });
+  return { answer: asTold(answer, wire, told), checks };
+}
+
+/**
+ * Sends what was signed, once, and records what Aster said: the order's id, an open's fill against the 24 hours, the
+ * margin settings it set. One that placed nothing for certain is taken off both records.
+ */
+async function finish(row, { action, request, sendBy, openUntil, account, symbol, told, open, params = {} }) {
+  const forget = () => ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [account, symbol, told]);
+  const answer = await sendOn(row, { action, signed: request, sendBy, openUntil }).catch(async err => {
     // Aster's -4046 ("no need to change margin type"): already isolated, which is what was asked.
     if (action === 'marginType' && err.aster?.code === -4046) { await settingsSet(account, symbol, { isolated: true }); }
     // An open refused for certain (by Aster, or not sent at all) took nothing: it stops counting against the 24 hours.
@@ -415,7 +436,37 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
   if (open) await settle(account, open.clientId, answer);
   if (action === 'marginType') await settingsSet(account, symbol, { isolated: true });
   if (action === 'leverage') await settingsSet(account, symbol, { leverage: Number(params.leverage) });
-  return { answer: asTold(answer, wire, told), checks };
+  return answer;
+}
+
+/** A held open never sent: it placed nothing, so it's off the 24 hours and the order record. */
+async function unsend(h) {
+  await ledger.query('UPDATE signer.aster_opens SET filled_usd = 0, settled_at = now() WHERE client_id = $1 AND account = $2 AND settled_at IS NULL', [h.client_id, h.account]);
+  await ledger.query('DELETE FROM signer.aster_orders WHERE account = $1 AND symbol = $2 AND client_id = $3 AND order_id IS NULL', [h.account, h.symbol, h.client_id]);
+}
+/** Held opens whose time ran out: dropped, never sent. */
+async function sweepHeld() {
+  const { rows } = await ledger.query('DELETE FROM signer.aster_held WHERE send_by < $1 RETURNING *', [Date.now()]);
+  for (const h of rows) await unsend(h);
+}
+
+/**
+ * The second step of a held open: { held, go }. With go, it's sent now (every check at sending applies again: the key,
+ * the grant's end, send_by, the terms' end); without, it's dropped. Taken once: a second call finds nothing.
+ */
+async function sendHeld(req) {
+  await sweepHeld();
+  const token = String(req?.held || '');
+  if (!/^[0-9a-f]{48}$/.test(token)) no('Name the held open.', 'bad_request', 400);
+  const { rows: [h] } = await ledger.query('DELETE FROM signer.aster_held WHERE token = $1 RETURNING *', [token]);
+  if (!h) no('No open is held by that name: it was sent or dropped already, or its time ran out. Nothing is sent.', 'not_held', 409);
+  if (req.go !== true) { await unsend(h); return { sent: false }; }
+  const told = h.client_id;
+  const answer = await finish({ key_id: h.key_id }, {
+    action: 'order', request: h.request, sendBy: Number(h.send_by), openUntil: Number(h.open_until), account: h.account, symbol: h.symbol, told,
+    open: { clientId: told, notional: Number(h.notional_usd) },
+  });
+  return { answer: asTold(answer, wireId(h.account, told), told), checks: [] };
 }
 
 /**
@@ -481,4 +532,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: asterTerms.present(v.terms) };
 }
 
-module.exports = { send, receiveTerms, endKey, SignRefused, wireId, READS_AFTER_END_MS };
+module.exports = { send, sendHeld, receiveTerms, endKey, SignRefused, wireId, READS_AFTER_END_MS };

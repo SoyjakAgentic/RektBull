@@ -59,6 +59,7 @@ function router() {
   // Aster automatic trading (signer/aster.js): signed AND sent here (Aster takes the key only from RektBull's outbound
   // address), for a grant's own Aster key.
   r.post('/internal/signer/aster/send', caller(signers), answer(b => asterSigner.send(b)));
+  r.post('/internal/signer/aster/send-held', caller(signers), answer(b => asterSigner.sendHeld(b)));
   r.post('/internal/signer/aster/terms', caller(termsSenders), answer(b => asterSigner.receiveTerms(b)));
   r.post('/internal/signer/aster/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'aster' })));
   r.post('/internal/signer/aster/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'aster' })));

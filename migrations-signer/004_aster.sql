@@ -77,3 +77,19 @@ CREATE TABLE signer.aster_key_ends (
   key_id    TEXT PRIMARY KEY REFERENCES signer.agent_keys(key_id),
   ended_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- An open signed and held, not yet sent (send with hold, signer/aster.js): the trade service checks its own hold on the
+-- grant and the copy, then has it sent (sendHeld) or dropped. Each is sent at most once (taken with DELETE … RETURNING),
+-- and one not sent by send_by is dropped: never sent, so it stops counting against the user's 24 hours.
+CREATE TABLE signer.aster_held (
+  token         TEXT PRIMARY KEY,
+  key_id        TEXT NOT NULL REFERENCES signer.agent_keys(key_id),
+  account       TEXT NOT NULL,
+  symbol        TEXT NOT NULL,
+  client_id     TEXT NOT NULL,            -- the trade service's id for the open
+  request       TEXT NOT NULL,            -- as signed
+  notional_usd  NUMERIC NOT NULL,
+  open_until    BIGINT NOT NULL,          -- the user's terms' end (ms): never sent at or after it
+  send_by       BIGINT NOT NULL,          -- ms: never sent after it
+  held_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);

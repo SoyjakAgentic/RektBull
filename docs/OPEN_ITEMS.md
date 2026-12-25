@@ -60,7 +60,7 @@ the terms); keys are capped per account a day and open at once (with Hyperliquid
 24 hours and a grant's key when it ends (after reading back, with reads only and for at most an hour, any order
 whose outcome is unknown); every signature is logged first and matched daily against the wrap key's
 Decrypts; the owner's `shred` and `reshred` cover Aster. The user's wallet signs **terms** for the key (EIP-712), which
-the signing service enforces on its own reads (`src/signer/aster.js`), and it signs and sends every Aster request
+the signing service enforces on its own reads (`src/signer/aster.js`), and it signs and sends every Aster request (an open in two steps: signed and held, sent only after the trade service's hold is checked again)
 itself, from the outbound address it shares with the trade service (the owner's choice, 24 December 2026). Still on
 Aster's side, unchanged: perps only, no withdrawals, the IP lock, at most 30 days, revocable.
 
