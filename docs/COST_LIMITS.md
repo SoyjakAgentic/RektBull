@@ -93,6 +93,7 @@ from its own address), shared through the cache per market and size (15 seconds 
 
 | Limit | Default | What it costs users | To lift |
 |---|---|---|---|
+| Token pages' reads a minute, per process | GeckoTerminal trades and candles 15 (`TOKEN_GT_READS_PER_MINUTE`: about half its free plan's 30 a minute, which the Launches feed falls back to), Solana holder lists 20 (`TOKEN_SOLANA_HOLDER_READS_PER_MINUTE`: up to 4 Solana RPC calls each, on the endpoints the Safety desk's quick check uses) | Only reads past the cache count (a pool's trades 15 seconds, its candles by size, a holder list 5 minutes). Past it, a token page and the Trade desk's chart show the last answer read again, saying so, or say why that part isn't checked | Raise them, within what GeckoTerminal's free plan and the Solana RPC endpoints leave the Launches feed and the Safety desk |
 | Chart reads a minute, per venue and process | Hyperliquid 15 (`CHART_HL_READS_PER_MINUTE`, 300 weight), Aster 60 (`CHART_ASTER_READS_PER_MINUTE`, 120 weight), GMX 60 (`CHART_GMX_READS_PER_MINUTE`) | Past it, a chart shows its last candles again, saying so, or says why there's none: with many different charts open at once, some refresh later | Raise them, within the weight the web service's other reads leave |
 
 ## Hyperliquid copy trading (`hyperliquid/copy.js`)

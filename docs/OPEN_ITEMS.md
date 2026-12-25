@@ -24,7 +24,7 @@ who has to act, and its status. When one is done, mark it done here, with the PR
 | 17 | Copy trading on Variational | Owner (asks Variational); code later | Not before launch |
 | 18 | Up or Down: short crypto rounds on Polymarket | Code | Done (PR #217) |
 | 19 | Trading bots (as 3Commas offers them) | Owner (when, the exceptions, the fee); code | Explored 23 Dec 2026; when to build: to be decided |
-| 20 | Live trading charts | Code | Perps pages done (PR #237), the Trade desk done (PR #241); Solana coins in review (PR #243) |
+| 20 | Live trading charts | Owner (if indicators are wanted) | Done: perps pages, Trade desk and Solana tokens (PRs #237, #241, #243); indicators only if users ask |
 
 ## 1. Key storage for the agent keys
 
@@ -653,8 +653,10 @@ not TradingView's library: no third-party chart code beside the signing guard.
 Ethereum, Arbitrum and BNB Chain; on other networks the chart says which it covers), with a buy's chosen stop-loss and
 take-profit drawn where they'd be if it filled at the last price.
 
-**Still to build, in this order:**
+**Built, 24 December 2026: Solana tokens** on the token page and the Trade desk (docs/CHARTS.md): GeckoTerminal's
+Solana pools, the mint kept as given (base58 is case-sensitive). The token page shows a Solana token's price, chart, live
+trades, links and top holders (Solana RPC, each by its owner); no creator, launchpad or GoPlus flags there yet, each
+saying so. Solana coins on Launches, Graduation Watch and the Wallet Tracker link to it.
 
-- **Solana on the token page** (and so on the Trade desk): GeckoTerminal's Solana pools.
-- Indicators or drawing tools, only if users ask: TradingView's Lightweight Charts as one vendored file, or Advanced
-  Charts (licensed on application).
+**Still open, only if users ask:** indicators or drawing tools: TradingView's Lightweight Charts as one vendored file, or
+Advanced Charts (licensed on application).
