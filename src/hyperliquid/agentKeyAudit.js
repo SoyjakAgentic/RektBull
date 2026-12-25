@@ -4,7 +4,7 @@
  *
  * The signing service writes every signature it makes to key_signatures before it signs (signer/policy.js). KMS's Data
  * Access audit log records every use of a key:
- *   - a sealed key (envelope storage, signer/keystore.js; Hyperliquid's and GMX's) is opened with one Decrypt on the wrap
+ *   - a sealed key (envelope storage, signer/keystore.js; Hyperliquid's, Aster's and GMX's) is opened with one Decrypt on the wrap
  *     key per signature, so the wrap key's successful Decrypts are compared with the signatures logged for all sealed keys
  *     together: more
  *     Decrypts than signatures is an alarm (someone opened sealed keys RektBull didn't sign with), and so is a day with
@@ -143,10 +143,11 @@ async function check({ day, from, to }) {
   // sealed key's.
   const byVersion = new Map(known.map(k => [k.key_version, [k.address]]));
   if (wrap) {
-    // The wrap key also opens the GMX subaccount keys the signing service keeps (signer/gmx.js), one Decrypt per
-    // signature it logs as gmx:…, so their signatures count against its Decrypts too.
+    // The wrap key also opens the Aster keys (signer/aster.js) and the GMX subaccount keys (signer/gmx.js) the signing
+    // service keeps, one Decrypt per signature it logs (aster:…, gmx:…), so their signatures count against its Decrypts too.
     const { rows: sealed } = await db.query(
       `SELECT address FROM hl_agent_keys WHERE storage = 'envelope' AND address IS NOT NULL
+       UNION SELECT address FROM aster_agent_keys WHERE address IS NOT NULL
        UNION SELECT DISTINCT signer FROM key_signatures WHERE purpose LIKE 'gmx:%'`);
     byVersion.set(wrap, sealed.map(k => k.address));
   }
@@ -215,7 +216,7 @@ async function dueDays(now) {
   // From the first agent key, or the first day already checked, whichever is earlier; with neither yet, from yesterday:
   // a stray key or an import on the ring is found before any agent key is made.
   const { rows: [first] } = await db.query(
-    `SELECT LEAST((SELECT min(created_at) FROM hl_agent_keys), (SELECT min(day)::timestamp AT TIME ZONE 'UTC' FROM kms_audit_runs), $1::timestamptz) AS at`,
+    `SELECT LEAST((SELECT min(created_at) FROM hl_agent_keys), (SELECT min(created_at) FROM aster_agent_keys), (SELECT min(day)::timestamp AT TIME ZONE 'UTC' FROM kms_audit_runs), $1::timestamptz) AS at`,
     [last.from]);
   const { rows } = await db.query(
     `SELECT to_char(d, 'YYYY-MM-DD') AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'UTC')::date, $2::date, interval '1 day') d

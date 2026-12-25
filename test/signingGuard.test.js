@@ -57,7 +57,7 @@ const settings = {
   memeRouters: { base: MEME_ROUTER }, memeOrdersExecutor: EXECUTOR, memeBudgets: { base: MEME_BUDGETS }, dexBudgets: { base: DEX_BUDGETS },
   memeBudgetsExecutor: EXECUTOR, dexBudgetsChecker: CHECKER, sessionKeyAddress: SESSION,
   hlBuilderAddress: HL_BUILDER, hlBuilderFeeTenthsBps: 25, hlProposalFeeTenthsBps: 50, hlAutoFeeTenthsBps: 50, hlAutoProfitCloseFeeTenthsBps: 100,
-  asterAgentAddress: ASTER_AGENT, asterBuilderAddress: ASTER_BUILDER, asterBuilderFeeRate: '0.00025', asterAutoFeeRate: '0.0005', asterAutoProfitCloseFeeRate: '0.001',
+  asterBuilderAddress: ASTER_BUILDER, asterBuilderFeeRate: '0.00025', asterAutoFeeRate: '0.0005', asterAutoProfitCloseFeeRate: '0.001',
   polymarketSessionAddress: PM_SESSION, polymarketBuilderCode: '', polymarketAiBuilderCode: '',
   siweDomain: 'rektbull.test', siweUri: 'https://rektbull.test',
   gmxUiFeeReceiver: addr('9f'), depositXpub: xpubNode.neuter().extendedKey,
@@ -300,11 +300,22 @@ test('Hyperliquid: RektBull\'s builder at RektBull\'s rate, agents the page made
   await refused(sign(g, { domain: { name: 'Exchange', version: '1', chainId: 1337, verifyingContract: ethers.ZeroAddress }, primaryType: 'Agent', types: {}, message: {} }), /Hyperliquid order/);
 });
 
-test('Aster: RektBull\'s own key or one the page made; RektBull\'s builder at RektBull\'s rate', async () => {
+test('Aster: a key the page made or was given (the account\'s own RektBull key), and its terms; RektBull\'s builder at RektBull\'s rate', async () => {
   const g = guard();
   const typed = (action, params) => A.userRequest(action, params, { user: USER, network: 'mainnet', at: 1 }).typed;
+  await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 })), 56), /isn't a key this page made or was given/);
+  g.expect('agent', ASTER_AGENT); // the account's own key, as the API offers it
   await sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 })), 56);
   await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: EVIL, expired: 2_000_000_000_000 })), 56), /Aster account/);
+  // Perps only, even for a key the page was given: never withdrawals or spot.
+  const wider = over => typed('ApproveAgent', { ...A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 }), ...over });
+  await refused(sign(g, wider({ canWithdraw: true }), 56), /withdraw from your Aster account/);
+  await refused(sign(g, wider({ canSpotTrade: true }), 56), /trade spot in your Aster account/);
+  // The terms for automatic trading: the user's own account, for the key the page was given.
+  const terms = (account, agent) => A.termsTypedData({ venue: A.TERMS_VENUE, account, agent, validUntil: 2_000_000_000_000, maxTradeUsd: 100, maxDayUsd: 200, maxLeverage: 3, markets: [], thinMarkets: false, issuedAt: 1 }, 56);
+  await sign(g, terms(USER, ASTER_AGENT), 56);
+  await refused(sign(g, terms(EVIL, ASTER_AGENT), 56), /terms are for another wallet/);
+  await refused(sign(g, terms(USER, EVIL), 56), /not the key this page was given/);
   await sign(g, typed('ApproveBuilder', A.approveBuilderParams({ builder: ASTER_BUILDER, maxFeeRate: '0.001' })), 56);
   await refused(sign(g, typed('ApproveBuilder', A.approveBuilderParams({ builder: ASTER_BUILDER, maxFeeRate: '0.002' })), 56), /more than/);
   await refused(sign(g, typed('ApproveBuilder', A.approveBuilderParams({ builder: EVIL, maxFeeRate: '0.001' })), 56), /builder/);

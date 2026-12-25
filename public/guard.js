@@ -492,7 +492,11 @@
       if (name === 'AsterSignTransaction') {
         if (type === 'ApproveAgent') {
           const agent = fieldAddr(m, 'AgentAddress');
-          if (!registered.agents.has(agent) && !(T.aster.agent && agent === T.aster.agent)) no(`this lets ${short(agent)} trade your Aster account, and it isn't a key this page made or RektBull's own`);
+          // A key this page made, or the account's own RektBull key the page was given (automatic trading).
+          if (!registered.agents.has(agent)) no(`this lets ${short(agent)} trade your Aster account, and it isn't a key this page made or was given`);
+          // Perps only, whichever key: RektBull's pages never ask for spot trading or withdrawals (the account's own
+          // automatic key is the API's word, so this is what holds it).
+          if (m.CanWithdraw !== false || m.CanSpotTrade !== false) no(`this lets ${short(agent)} ${m.CanWithdraw !== false ? 'withdraw from' : 'trade spot in'} your Aster account`);
           return;
         }
         if (type === 'ApproveBuilder' || type === 'UpdateBuilder') {
@@ -502,6 +506,11 @@
         }
         if (type === 'DelAgent' || type === 'DelBuilder') return;
         return no(`Aster's ${type} isn't something RektBull's pages ask your wallet to sign`);
+      }
+      if (name === 'RektBull Aster automatic trading') {
+        if (type !== 'AsterAutoTradingTerms' || !ctx.isUser(m.account)) no('the Aster automatic-trading terms are for another wallet');
+        if (!ctx.isAgent(m.agent)) no(`the Aster automatic-trading terms are for ${short(m.agent)}, not the key this page was given`);
+        return;
       }
       if (name === 'RektBull GMX automatic trading') {
         if (type !== 'GmxAutoTradingTerms' || !ctx.isUser(m.account)) no('the GMX automatic-trading terms are for another wallet');

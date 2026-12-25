@@ -850,7 +850,7 @@ the blocks refuse everyone.
 | `HL_AGENT_KEY_STORAGE` | Where new agent keys are kept: `envelope` (the default: sealed by the signing service) or `hsm` (in KMS on the ring); a key keeps its storage |
 | `KMS_AGENT_WRAP_KEY` | The wrap key sealed agent keys are kept under (an HSM symmetric key; the signing service uses it, the API, trade service and worker only need its name) |
 | `KMS_HL_AGENT_KEY_RING` | The key ring HSM agent keys are made on, one per grant (trade service; the worker reads its audit log) |
-| `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3), and open at once across RektBull (500) |
+| `HL_AGENT_KEYS_PER_ACCOUNT_DAY`, `HL_AGENT_KEYS_MAX` | Agent keys an account may ask for in 24 hours (3, on each venue), and open at once across RektBull (500, Hyperliquid's and Aster's together; the signing service's day counts every sealed key it makes, GMX's too) |
 | `HL_AUTO_MAX_LEVERAGE`, `HL_AUTO_PRICE_BAND_BPS` | Leverage cap (10), price band (50 = 0.5%) |
 | `HL_AUTO_MIN_OPEN_INTEREST_USD`, `HL_AUTO_NEW_MIN_OPEN_INTEREST_USD`, `HL_AUTO_MIN_DAY_VOLUME_USD` | Below these a market is thin, open only to users who chose it: open interest ($5M; $2M in a market's first week), average daily volume ($2M) |
 | `HL_AUTO_OUTSIDE_PRICE_BPS`, `HL_AUTO_BOOK_SHARE_PCT` | How far Hyperliquid's oracle may be from the outside price (50 = 0.5%); the most of the closing side's book an order may take (25%) |

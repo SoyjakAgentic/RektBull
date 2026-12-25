@@ -160,7 +160,7 @@ function build(e = env) {
     sessionKey: isAddr(e.sessionKeyAddress) ? lower(e.sessionKeyAddress) : null,
     delegations,
     hl: { builder: e.hlBuilderAddress || null, maxFeeTenthsBps: hlMax, agentName: HL_AGENT_NAME },
-    aster: { agent: e.asterAgentAddress || null, builder: e.asterBuilderAddress || null, maxFeeRate: asterMax, userChainId: ASTER_USER_CHAIN },
+    aster: { builder: e.asterBuilderAddress || null, maxFeeRate: asterMax, userChainId: ASTER_USER_CHAIN },
     polymarket: {
       chainId: pm, exchanges: [C.exchangeV2, C.exchangeCtf, C.exchangeNegRisk].map(lower),
       sessionKey: e.polymarketSessionAddress || null,
