@@ -239,13 +239,14 @@ test('a buy is refused on the checks, before anything reaches the wallet', async
 
 test('Snipe now: before the risk checks once the user confirms, the transaction still checked and simulated, the checks after as an alert', async t => {
   // A coin the checks would stop (a critical risk, no route back): a snipe doesn't wait for them.
-  stage(t, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] }, noRouteBack: true });
+  const st = stage(t, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] }, noRouteBack: true });
   const after = [];
   const real = solana.checkAfterSnipe;
   solana.checkAfterSnipe = x => { after.push(x); return Promise.resolve(null); };
   t.after(() => { solana.checkAfterSnipe = real; });
   await assert.rejects(buy({ snipe: true }), err => err.needsAcknowledgement && err.risks[0].id === 'unchecked' && /no token check, no bundle or insider check, no check that it can be sold back/.test(err.risks[0].title));
   assert.equal(after.length, 0, 'nothing runs before the user confirms');
+  assert.deepEqual(st.jupiter, [], 'and no Jupiter quote or build is spent on it (#249 review)');
   const p = await buy({ snipe: true, acknowledgeRisks: true });
   assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'unchecked', 'route', 'simulation'], 'the transaction is still checked and simulated');
   const c = p.checks.find(x => x.check === 'unchecked');

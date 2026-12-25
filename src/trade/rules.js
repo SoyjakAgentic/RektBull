@@ -139,6 +139,18 @@ async function tokenBalance(chainName, wallet, token) {
  * own quote gets (the scaling never flatters the result: see where it's used).
  */
 const EARLY_DRIFT_BPS = 200n;
+/**
+ * The early sale back (`back`, priced on the preview's amount `early`) for what the click's own quote gets (`now`):
+ * scaled down when that's at most EARLY_DRIFT_BPS fewer tokens (a smaller sale's price per token is never worse, and
+ * within 2% a fixed cost's share barely moves); undefined otherwise (more tokens, or far fewer), so the sale back is
+ * priced again on `now` itself: the loss limit is always checked on a sale of about what the buy gets (#249 review).
+ */
+function earlyBack(early, now, back) {
+  if (early === null || back === undefined) return undefined;
+  if (back === null) return null; // no route back for about this amount
+  if (now > early || (early - now) * 10000n > early * EARLY_DRIFT_BPS) return undefined;
+  return back * now / early;
+}
 function earlyBuy(seen, baseKey, sellAmount) {
   if (!seen || seen.base !== baseKey || !/^\d+$/.test(String(seen.buy_amount || '')) || !/^\d+$/.test(String(seen.sell_amount || ''))) return null;
   const was = BigInt(seen.sell_amount), got = BigInt(seen.buy_amount), now = BigInt(sellAmount);
@@ -241,15 +253,9 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     if (q.taxBps > settings.max_tax_bps) throw new TradeBlocked(`This token charges a ${q.taxBps / 100}% tax, above your ${settings.max_tax_bps / 100}% limit.`);
     checks.push({ check: 'tax', ok: true, detail: `${q.taxBps / 100}% (limit ${settings.max_tax_bps / 100}%)` });
 
-    let back;
-    if (early === null) back = await timer.time('sell_back', sellBack(q.buyAmount));
-    else {
-      // Priced on the preview's amount. Getting fewer tokens now, the sale back is scaled down with them
-      // (a sale's price per token only improves as it gets smaller, so this never flatters the result);
-      // getting more, the smaller sale's return stands, which understates it.
-      const b = take(backR);
-      back = b === null ? null : (q.buyAmount >= early ? b : b * q.buyAmount / early);
-    }
+    // Priced on the preview's amount when this quote gets about that (earlyBack), else on this quote's own amount.
+    let back = early === null ? undefined : earlyBack(early, q.buyAmount, take(backR));
+    if (back === undefined) back = await timer.time('sell_back_again', sellBack(q.buyAmount));
     if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
     const lossPct = Number((q.sellAmount - back) * 10000n / q.sellAmount) / 100;
     if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax sells, or its pool is thin.`);
@@ -499,4 +505,4 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
   };
 }
 
-module.exports = { prepare, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked, earlyBuy };
+module.exports = { prepare, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked, earlyBuy, earlyBack };

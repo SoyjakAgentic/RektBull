@@ -506,7 +506,7 @@ test('trading', async t => {
     assert.deepEqual(one.calls.calls.map(c => c.step), ['approve', 'swap']);
     assert.equal(one.plan.one_click, true);
     assert.equal(one.plan.timing.previewed, true);
-    assert.ok(one.plan.timing.prepare_ms >= 0);
+    assert.ok(one.plan.timing.total_ms >= 0);
     assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1000000'], ['quote', '100000000']]);
     // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
     for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
@@ -520,15 +520,24 @@ test('trading', async t => {
     // Times that aren't times are dropped (none over 10 minutes, none below 0).
     const pv2 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
     const t2 = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv2.seen });
-    await proposals.submitted(account, t2.id, '0x' + 'c2'.repeat(32), 'soon', null, { checks_ms: -1, guard_ms: 11 * 60 * 1000 });
-    const t2t = (await proposals.get(account, t2.id)).plan.timing;
+    // An object that can't be turned into a number (toString isn't a function) is dropped too: a measurement never
+    // stops the submission from being recorded (#249 review).
+    await proposals.submitted(account, t2.id, '0x' + 'c2'.repeat(32), { toString: 1 }, null, { checks_ms: -1, guard_ms: 11 * 60 * 1000, extra: { valueOf: 2 } });
+    const t2r = await proposals.get(account, t2.id);
+    const t2t = t2r.plan.timing;
+    assert.equal(t2r.status, 'submitted', 'recorded as sent');
     assert.equal(t2t.click_to_prompt_ms, undefined);
     assert.deepEqual(t2t.page, {});
+    const pv3 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    const t3 = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv3.seen });
+    await proposals.submitted(account, t3.id, '0x' + 'c3'.repeat(32), '512', null, { checks_ms: { toString: 1 }, guard_ms: [1, 2] });
+    const t3r = await proposals.get(account, t3.id);
+    assert.deepEqual([t3r.status, t3r.plan.timing.click_to_prompt_ms, t3r.plan.timing.page], ['submitted', 512, {}], 'a string of digits counts; objects and arrays are dropped');
     // The admin dashboard's click speed: by chain, medians and the 95th percentile, and each check's own.
     const speed = await require('../src/admin/dashboard').clickSpeed(1);
     const base = speed.chains.find(c => c.chain === 'base');
     assert.ok(base.trades >= 2 && base.on_a_preview >= 2, JSON.stringify(base));
-    assert.equal(base.click_to_wallet_p50, 840, 'one trade said how long it took');
+    assert.equal(base.click_to_wallet_p50, 676, 'the median of the two trades that said how long they took (840 and 512)');
     assert.equal(base.guard_p50, 95);
     assert.ok(base.steps.some(x => x.step === 'quote' && x.n >= 2), JSON.stringify(base.steps));
     assert.match(speed.source, /trade_proposals\.plan\.timing/);

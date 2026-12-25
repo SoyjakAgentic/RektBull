@@ -384,30 +384,37 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     // A preview of this same buy said what it gets: the sale back is priced alongside the rest (rules.earlyBuy).
     const early = snipe ? null : rules.earlyBuy(seen, 'SOL', total);
     const sellBack = amount => jupiter.quote({ inputMint: token, outputMint: WSOL, amount }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
-    // Read with the checks: the wallet's SOL, and the token account the simulation's delivery is measured against.
+    // Snipe now needs the user's word first: refused before any read or quote is spent on it (#249 review).
+    if (snipe && !acknowledgeRisks) {
+      const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
+      err.needsAcknowledgement = true;
+      err.risks = [{
+        id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
+        evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
+        source: 'RektBull',
+      }];
+      throw err;
+    }
+    // Read with the checks: the wallet's SOL.
     const [walletR, ...checksR] = await Promise.allSettled([
-      timer.time('balances', accounts([wallet, tokenAta])),
+      timer.time('balances', accounts([wallet])),
       snipe ? Promise.resolve(null) : timer.time('token_check', dd.quickCheck({ chain: 'solana', token })),
       snipe ? Promise.resolve(null) : timer.time('bundle_check', require('../services/launches').forTrade({ chain: 'solana', token })),
       timer.time('quote', jupiter.build({ inputMint: WSOL, outputMint: token, amount: swapIn, slippageBps, taker: wallet })),
       early === null ? Promise.resolve(undefined) : timer.time('sell_back', sellBack(early)),
     ]);
-    const [own, pre] = take(walletR);
+    const [own] = take(walletR);
+    // The token account the simulation's delivery is measured against, read alongside the simulation itself so nothing
+    // moved in or out between the two (#249 review).
+    const simulated = async opts => {
+      const [sim, [pre]] = await Promise.all([timer.time('simulate', assemble(opts)), accounts([tokenAta])]);
+      return { ...sim, pre };
+    };
     const have = BigInt(own?.lamports || 0);
     if (have < total + tipLamports + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus ${tipLamports ? `your ${fmtSol(tipLamports)} SOL tip and ` : ''}about 0.01 SOL for the network fee and new token accounts.`);
 
     if (snipe) {
-      // Snipe now: no waiting for the risk checks, once the user has read what that means.
-      if (!acknowledgeRisks) {
-        const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
-        err.needsAcknowledgement = true;
-        err.risks = [{
-          id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
-          evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
-          source: 'RektBull',
-        }];
-        throw err;
-      }
+      // Snipe now: no waiting for the risk checks, once the user has read what that means (asked above).
       checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull' });
       module.exports.checkAfterSnipe({ accountId, wallet, token }); // not awaited: the buy doesn't wait for it
     }
@@ -444,15 +451,9 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 
     // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included). Skipped by a snipe.
     if (!snipe) {
-      let back;
-      if (early === null) back = await timer.time('sell_back', sellBack(terms.quotedOut));
-      else {
-        // Priced on the preview's amount, as on EVM (rules.js): fewer tokens now scales the sale back down with them (a
-        // smaller sale's price per token is never worse, so this never flatters the result); more, and the smaller
-        // sale's return stands, which understates it.
-        const b0 = take(backR);
-        back = b0 === null ? null : (terms.quotedOut >= early ? b0 : b0 * terms.quotedOut / early);
-      }
+      // Priced on the preview's amount when this buy gets about that (rules.earlyBack), else on its own amount.
+      let back = early === null ? undefined : rules.earlyBack(early, terms.quotedOut, take(backR));
+      if (back === undefined) back = await timer.time('sell_back_again', sellBack(terms.quotedOut));
       if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
       const lossPct = Number((total - back) * 10000n / total) / 100;
       if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax transfers, or its pool is thin.`);
@@ -478,7 +479,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       if (plan?.off) { exitNote = `No exits were added: ${plan.off}`; break; }
       if (!v.volumes && !plan.volumesWanted && tries.indexOf(v) === 1) continue; // nothing to leave out: the same as the try before
       try {
-        built = await timer.time('simulate', assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown, tips: tipping.tips }));
+        built = await simulated({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown, tips: tipping.tips });
         exitPlan = plan;
         if (v.kinds.length < asked.length) exitNote = 'Only the stop-loss fitted in the buy\'s transaction: place the take-profit from Orders on Solana once the buy has landed.';
         break;
@@ -488,10 +489,10 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     }
     if (!built) {
       if (asked.length && !exitNote) exitNote = 'No exits were added: with them, this buy\'s transaction is over Solana\'s 1,232 bytes. Place them from Orders on Solana once the buy has landed.';
-      built = await timer.time('simulate', assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips }));
+      built = await simulated({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
     }
     routeCheck.detail = `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`;
-    const received = tokenAmount(built.sim.accounts[0]) - tokenAmount(pre);
+    const received = tokenAmount(built.sim.accounts[0]) - tokenAmount(built.pre);
     if (received < terms.minOut) throw new TradeBlocked('In a simulation this buy delivers less than its minimum. Nothing was sent.');
     checks.push({ check: 'simulation', ok: true, detail: `the whole transaction ran in a simulation and delivered ${received} of the token (at least ${terms.minOut} guaranteed)`, source: 'Solana RPC simulateTransaction' });
     if (exitPlan) {

@@ -34,3 +34,13 @@ test('earlyBuy: the preview\'s amount, only for the same base and within 2% of w
   assert.equal(earlyBuy({ ...seen, buy_amount: '1e6' }, 'USDC', 100000000n), null, 'not a whole number');
   assert.equal(earlyBuy({ ...seen, sell_amount: '0' }, 'USDC', 0n), null, 'nothing spent');
 });
+
+test('earlyBack: the early sale back stands only for up to 2% fewer tokens, scaled down; otherwise it is priced again (#249 review)', () => {
+  const { earlyBack } = require('../src/trade/rules');
+  assert.equal(earlyBack(1000n, 1000n, 500n), 500n, 'the same amount');
+  assert.equal(earlyBack(1000n, 980n, 500n), 490n, '2% fewer: scaled down');
+  assert.equal(earlyBack(1000n, 979n, 500n), undefined, 'just over 2% fewer: priced again');
+  assert.equal(earlyBack(1000n, 1001n, 500n), undefined, 'more tokens: priced again on what the buy gets');
+  assert.equal(earlyBack(1000n, 1000n, null), null, 'no route back for about this amount');
+  assert.equal(earlyBack(null, 1000n, undefined), undefined, 'no preview');
+});

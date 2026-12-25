@@ -377,14 +377,18 @@
   async function go() {
     const clickAt = performance.now();
     if (!tokenOk()) return say('trade-msg', 'Paste the token\'s address first.', 'bad');
+    // The terms on screen when the click began: a quiet refresh landing meanwhile isn't traded on unseen (#249 review).
+    const shown = tradeState.preview;
     if (tradeState.previewing) await tradeState.previewing;
     const i = input();
     if (i.chain === 'solana' && !state.sol) return say('trade-msg', 'Connect your Solana wallet first (above: Phantom, Solflare, or MetaMask with Solana).', 'bad');
     if (i.chain === 'solana' && state.solanaWallet && state.sol.address !== state.solanaWallet) return say('trade-msg', `Your account's Solana wallet is ${short(state.solanaWallet)}, but ${short(state.sol.address)} is connected. Switch accounts in your wallet.`, 'bad');
-    let pv = tradeState.preview;
+    let pv = shown && matches(shown, i) ? shown : tradeState.preview;
     if (!matches(pv, i) || !fresh(pv)) {
-      // Not a preview of this trade, or an old one: check it now, and let the user look before trading.
-      pv = await previewNow();
+      // Not a preview of this trade, or an old one: check it now (unless the check that landed meanwhile already did),
+      // and let the user look before trading.
+      const landed = tradeState.preview;
+      pv = landed && landed !== shown && matches(landed, i) && fresh(landed) ? landed : await previewNow();
       if (pv) say('trade-msg', 'Checked again on the current price. Click again to trade.');
       if (pv || !isSell()) return;
     }

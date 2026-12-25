@@ -166,7 +166,32 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.unroute('**/v1/trading/preview');
     console.log('✔ kept fresh: a preview 20 s old is checked again quietly while the page is in use');
 
+    // A quiet refresh still on its way when the click comes isn't what the click trades on: the click trades on the
+    // preview that was on screen when it was made (#249 review). Here that preview is 21 s old, and its refresh takes 1.5 s.
+    let shownSeen = null, refreshSeen = null, round = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const n = round++;
+      if (n === 0) { body.quoted_at = new Date(Date.now() - 21000).toISOString(); shownSeen = body.seen; }
+      if (n === 1) { refreshSeen = body.seen; await new Promise(r => setTimeout(r, 1500)); }
+      await route.fulfill({ response: res, json: body });
+    });
+    const shownRead = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await shownRead;
+    for (let i = 0; !shownSeen && i < 50; i++) await page.waitForTimeout(100);
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(8, 8);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // the quiet refresh is on its way
+    const traded = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/trades');
     await page.click('#go');
+    const seenTraded = (await traded).postDataJSON().seen;
+    assert.ok(refreshSeen && JSON.stringify(refreshSeen) !== JSON.stringify(shownSeen), 'the refresh brought other terms');
+    assert.deepEqual(seenTraded, shownSeen, 'the click traded on the preview on screen when it was made');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ a quiet refresh landing after the click: the click trades on the preview that was on screen');
+
     await sentNow(2);
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     assert.equal(sent[0].to.toLowerCase(), '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913');

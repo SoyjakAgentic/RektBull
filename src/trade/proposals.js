@@ -159,7 +159,6 @@ function seenPreview(input) {
  */
 async function trade(account, input) {
   const seen = seenPreview(input);
-  const started = Date.now();
   const timer = steps();
   // The fee to offer the wallet, by the user's speed setting, read alongside the checks; a fee that couldn't be read
   // leaves it to the wallet, saying why. On Solana the priority fee is already in the transaction (trade/solana.js).
@@ -169,7 +168,6 @@ async function trade(account, input) {
       .catch(err => ({ speed, none: `The fee couldn't be read from ${chainIn} (${err.message}), so your wallet chooses it.` }))));
   feesRead?.catch(() => {}); // awaited below, once the checks have passed; a refusal before then leaves it unread
   const p = await prepare({ ...inputOf(account, input), seen, timer });
-  const prepareMs = Date.now() - started;
   if (seen && seen.base === p.base) {
     // Compared as rates (what's received per unit spent), so a preview of another amount still counts.
     const now = BigInt(p.summary.buy_amount) * BigInt(seen.sell_amount);
@@ -180,8 +178,9 @@ async function trade(account, input) {
   }
   const calls = walletCalls(p);
   const fees = p.chain === 'solana' ? p.summary.priority_fee : await feesRead;
-  const { total_ms: _total, steps: took } = timer.view();
-  const timing = { prepare_ms: prepareMs, previewed: !!seen, steps: took };
+  // The server's whole time, the network fee read included (it may finish after prepare).
+  const { total_ms: totalMs, steps: took } = timer.view();
+  const timing = { total_ms: totalMs, previewed: !!seen, steps: took };
   const { rows } = await db.query(
     `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, sell_fraction, plan, calls, status, approved_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'approved', now()) RETURNING *`,
@@ -243,9 +242,11 @@ async function approve(account, id, input = {}) {
 }
 
 /** A time the page measured, in whole ms, or null if it isn't one (0 to 10 minutes). */
+// Only a number, or a string of digits: anything else from the page (an object, an array) is dropped, never coerced,
+// so a measurement can't stop a submission from being recorded (#249 review).
 const msOf = v => {
-  const ms = Number(v);
-  return v !== null && v !== undefined && v !== '' && Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
+  const ms = typeof v === 'number' ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? Number(v) : NaN;
+  return Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
 };
 
 /**
