@@ -1,0 +1,1 @@
+../../test/SafeModule.invariant.t.sol

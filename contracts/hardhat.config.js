@@ -31,6 +31,8 @@ export default defineConfig({
     // 24,576-byte limit on contract code.
     overrides: {
       'contracts/RektBullDexBudgets.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
+      // Its invariant suite, built with it (one compiler per build).
+      'test/DexBudgets.invariant.t.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 1 }, viaIR: true, evmVersion: 'cancun' } },
       'contracts/RektBullMemeBudgets.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } },
       'test/MemeBudgets.invariant.t.sol': { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } },
     },
