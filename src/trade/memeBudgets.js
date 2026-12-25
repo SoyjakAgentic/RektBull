@@ -18,7 +18,8 @@
  * the slippage.
  *
  * Exits are the service's (take-profit, a stop-loss above the floor, a time limit, Meme Watch seeing launch-bundle
- * wallets sell, the copied wallet selling), never below the contract's floor, never blocked by a pause.
+ * wallets sell, the copied wallet selling, Virtuals' controls reaching a Virtuals coin or the hold: virtualsControls.js),
+ * never below the contract's floor, never blocked by a pause.
  *
  * The executor is its own KMS key (KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION), sending one transaction at a time under a
  * Postgres advisory lock; on BNB Chain to privacy RPCs first (privateSend.js), as the Meme Router's fills are.
@@ -150,6 +151,22 @@ async function read(chain, to, iface, fn, args = []) {
 }
 const B = tx.BUDGETS;
 const ERC20 = tx.ERC20;
+const virtuals = require('./virtualsControls');
+
+// A user's hold: an address the contract derives from theirs (CREATE2), so it never changes; kept once read.
+const holds = new Map();
+async function holdOf(chain, contract, owner) {
+  const key = `${chain}:${contract}:${owner}`;
+  if (!holds.has(key)) holds.set(key, String(await read(chain, contract, B, 'holdOf', [owner])).toLowerCase());
+  return holds.get(key);
+}
+/** A Virtuals coin on Base, on its curve or graduated to Uniswap v2 (the only coins budgets trade there in a v2 pool). */
+const isVirtuals = (chain, venue) => chain === 'base' && (venue === tx.VENUE.virtuals_curve || venue === tx.VENUE.v2);
+/** Virtuals' early warning for one user's hold (virtualsControls.js): what's changed from the usual, read from the coin. */
+async function virtualsWarnings(chain, contract, owner, token) {
+  const c = await virtuals.controls(read, token, { owner, hold: await holdOf(chain, contract, owner) });
+  return { controls: c, list: virtuals.warnings(c) };
+}
 
 /**
  * The contract as deployed, kept 10 minutes: code there, a fee of at most 1%, the chain's wrapped coin, and the
@@ -399,6 +416,14 @@ async function checkCoin(chain, token, check) {
   const market = await marketP;
   checks.push({ check: 'launchpad', ok: !market.none, detail: market.none || `${market.pad.name}'s coin, on ${tx.VENUE_NAMES[market.venue]}, in ${market.quote.symbol}`, source: market.pad?.source || 'the launchpads\' contracts onchain' });
   if (market.none) return fail(`Budgets can't buy it: ${market.none}.`);
+  if (market.pad?.launchpad === 'virtuals') {
+    // Virtuals' early warning: a tax above its usual 1% stops the buys (each budget's hold is checked at its own buy).
+    const t = await virtuals.taxes(read, token).catch(err => ({ error: err.message }));
+    const w = t.error ? [] : virtuals.warnings({ ...t });
+    checks.push({ check: 'virtuals_controls', ok: !t.error && !w.length, detail: t.error ? `couldn't run: ${t.error}` : w.length ? virtuals.describe(w) : `${t.buy_tax_bps / 100}% tax on buys and ${t.sell_tax_bps / 100}% on sales, Virtuals' usual`, source: virtuals.SOURCE });
+    if (t.error) return fail(`Virtuals' taxes on it couldn't be read (${t.error}).`);
+    if (w.length) return fail(`Virtuals has changed its controls on it: ${virtuals.describe(w)}.`);
+  }
   const risk = await riskP;
   if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
@@ -423,6 +448,12 @@ async function buyInto(b, m, contract, exec) {
   ]);
   if (String(ob.owner).toLowerCase() !== b.owner) return { budget: b.id, skipped: 'the budget is gone (cancelled)' };
   if (BigInt(pos.budgetId) !== 0n && BigInt(pos.budgetId) !== id && BigInt(pos.amount) > 0n) return { budget: b.id, skipped: 'the user holds this coin under another budget' };
+  if (isVirtuals(chain, m.venue)) {
+    // Virtuals' early warning, for this user's hold: nothing is bought into a hold Virtuals' controls have reached.
+    const vw = await virtualsWarnings(chain, contract, b.owner, m.token).catch(err => ({ error: err.message }));
+    if (vw.error) return { budget: b.id, skipped: `Virtuals' controls on it couldn't be read (${vw.error})` };
+    if (vw.list.length) return { budget: b.id, skipped: `Virtuals has changed its controls on it: ${virtuals.describe(vw.list)}` };
+  }
   const r = tx.room(ob, recent, Math.floor(Date.now() / 1000));
   let amount = r.amount;
   if (held < amount) amount = held;
@@ -704,18 +735,31 @@ async function exits(cfg) {
       }
       if (market.venue === tx.VENUE.fourmeme_curve) amount -= amount % lp().FOURMEME_SELL_UNIT; // four.meme sells whole multiples of 10^9 units
       if (amount === 0n) continue;
+      // Virtuals' early warning: once Virtuals' controls reach the coin or this hold, it's sold while a sale still works
+      // (within the floor, as any exit), and the user is told. A read that fails leaves the usual exit rules.
+      let vw = null;
+      if (isVirtuals(p.chain, market.venue)) {
+        vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token).catch(err => {
+          logger.warn('meme budgets: Virtuals\' controls not read', { position: p.id, error: err.message });
+          return null;
+        });
+        if (vw?.list.length) {
+          await alertPosition(p, `virtuals:${vw.list.map(w => w.id).join(',')}`, 'Virtuals changed its controls on it, so RektBull is selling it',
+            `${virtuals.describe(vw.list)}. Virtuals coins' own code allows this at any time (your budget's disclosure says so). RektBull is selling it now, while a sale still works and never below your exit rule's floor: a sale pays you in VIRTUAL, which the coin doesn't control.${vw.controls.owner_blocked ? '' : ' You can also withdraw it to your wallet on the Launches page.'}`);
+        }
+      }
       const exec = await execOf(p.chain);
       const sim = await simulate(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, market.venue, amount, tx.MAX_UINT));
       if (sim.delivered === undefined) { await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `a sale is refused by the contract: ${sim.error}`]); continue; }
       const valueNet = sim.delivered;
       await db.query('UPDATE meme_budget_positions SET last_value = $2 WHERE id = $1', [p.id, valueNet.toString()]);
-      const why = await exitReason({ ...p, cost: onchain.cost.toString() }, valueNet);
+      const why = vw?.list.length ? { reason: 'virtuals_controls', text: virtuals.describe(vw.list) } : await exitReason({ ...p, cost: onchain.cost.toString() }, valueNet);
       if (!why) continue;
       const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
       const q = quoteBy(p.chain, p.quote);
       if (sim.floor !== undefined || valueNet < floor) {
         await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `below the exit rule's floor: ${fmt(whole(valueNet))} ${q.symbol} now, ${fmt(whole(floor))} ${q.symbol} needed`]);
-        await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(valueNet))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page and sell them yourself.`);
+        await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(valueNet))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't${vw?.controls.owner_blocked ? ' (Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now)' : '; you can also withdraw the coins to your wallet on the Launches page and sell them yourself'}.`);
         continue;
       }
       const slipped = valueNet * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
@@ -1057,7 +1101,7 @@ function disclosure({ chain, kind, symbol, total, day, buy, maxLossPct, usd }) {
     contract: `The contract (RektBull's Meme Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only the launchpads' own coins on ${pads}, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
     launchpads: chain === 'bsc'
       ? 'Before a coin graduates, four.meme controls how it can be transferred (its transfer mode), for every holder, yours included. Your coins on its curve can move only as four.meme allows.'
-      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. Clanker coins have no such control.",
+      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. RektBull reads these controls from the coin before each buy and while it holds one: if Virtuals blocks your wallet or your hold, makes your hold a \"liquidity pool\", or raises the tax above its usual 1%, budgets stop buying that coin and sell what your hold has of it, never below your floor, and you're told. That watch is RektBull's service, not the contract, and it can't stop Virtuals acting faster than a sale lands. Clanker coins have no such control.",
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing RektBull does can stop either (only a coin\'s own code can stop its transfers: see above).',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };

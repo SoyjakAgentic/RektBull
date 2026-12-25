@@ -458,6 +458,27 @@ graduated ones). A user's coins are only as transferable as the coin's own code
 lets them be. Withdrawing works whenever the coin allows the transfer; nothing in
 RektBull's contracts can stop it.
 
+**Virtuals' early warning** (`src/trade/virtualsControls.js`). The trade service
+reads those controls from the Virtuals coin's own contract (AgentTokenV3 and V4
+have the same functions): whether it refuses transfers to the user's wallet or to
+their hold (`blacklists`), whether the hold is one of its "liquidity pools"
+(`isLiquidityPool`), and its taxes (`projectBuyTaxBasisPoints`,
+`projectSellTaxBasisPoints`; 1% each way on every coin read):
+- before a budget buys a Virtuals coin: a tax above 1% fails the coin's checks
+  (the check `virtuals_controls`, naming the coin's contract as its source), and
+  a blocked wallet or hold, or a hold made a pool, stops that budget's buy. A read
+  that fails stops the buy too;
+- at every exit check of a Virtuals coin a budget holds (every pass, as the other
+  exits): any of them sells the position now (`virtuals_controls`), while a sale
+  still works (a sale pays VIRTUAL, which the coin doesn't control), never below
+  the floor, and the user is told once per change. Their wallet blocked, they
+  aren't told to withdraw, since they can't. A read that fails leaves the usual
+  exit rules.
+
+That watch is the trade service's rule, not the contract's, and the page says so:
+a blacklist emits no event and Virtuals can act within one block, so it lowers
+the risk, it doesn't remove it. Coins in the user's own wallet aren't watched.
+
 **Upgradeable venues.** four.meme's TokenManager2 and Virtuals' BondingV5 and
 FRouterV3 are proxies: their admins can change their code. The contract checks
 every buy's result: the coins that reached the hold, the minimum, and the
