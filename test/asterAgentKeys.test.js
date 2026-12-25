@@ -1,0 +1,243 @@
+/**
+ * One Aster key per grant (aster/agentKeys.js), made and kept sealed by the signing service (signer/keystore.js, venue
+ * 'aster'), and what the signing service signs with it (signer/aster.js), against Postgres (TEST_DATABASE_URL), a
+ * stand-in KMS and a stand-in Aster:
+ *   - who may ask for a key, how often, and how many may be open (counted with Hyperliquid's);
+ *   - the trade service learns only a key's address; the key itself is only sealed, in the signing service's schema;
+ *   - keys are shredded once their grant ends, or after 24 hours unapproved, and sign nothing after;
+ *   - the owner's reshred covers Aster's keys too;
+ *   - the signing service signs only what the user's terms and its own reads allow, and logs every signature first.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ethers } = require('ethers');
+const { fakeKms, WRAP_KEY } = require('./helpers/fakeKms');
+const asterKeys = require('./helpers/asterKeys');
+
+const DB = process.env.TEST_DATABASE_URL;
+const IPS = '203.0.113.7';
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  ASTER_ENABLED: 'true', ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_IP_WHITELIST: IPS, KMS_AGENT_WRAP_KEY: WRAP_KEY,
+  HL_AGENT_KEYS_PER_ACCOUNT_DAY: '2', HL_AGENT_KEYS_MAX: '3',
+});
+const A = require('../public/aster-core.js');
+const keys = require('../src/aster/agentKeys');
+const skip = !DB && 'set TEST_DATABASE_URL to run';
+const DAY = 86400000;
+const form = s => Object.fromEntries(String(s || '').split('&').filter(Boolean).map(p => [p.slice(0, p.indexOf('=')), decodeURIComponent(p.slice(p.indexOf('=') + 1))]));
+
+async function setup(t) {
+  const db = require('../src/config/db');
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await require('../src/config/migrate').migrate();
+  require('../src/admin/settings').reset();
+  const ledger = await require('./helpers/hlSigner').freshLedger(t);
+  const kms = fakeKms();
+  require('../src/signer/keystore').setClientForTests(kms);
+  t.after(() => require('../src/signer/keystore').setClientForTests(null));
+  // The stand-in Aster: one deep market and one thin one; the keys each account approved; everything sent.
+  const s = { db, ledger, kms, sent: [], approved: {}, positions: {}, mark: 65000 };
+  const aster = require('../src/providers/aster');
+  aster._reset();
+  aster.setTransport(async ({ method, path, query, body }) => {
+    const ok = data => ({ status: 200, data });
+    const sym = (symbol, base) => ({ symbol, baseAsset: base, quoteAsset: 'USDT', contractType: 'PERPETUAL', status: 'TRADING', filters: [{ filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' }, { filterType: 'MARKET_LOT_SIZE', stepSize: '0.001' }, { filterType: 'PRICE_FILTER', tickSize: '0.1' }, { filterType: 'MIN_NOTIONAL', notional: '5' }] });
+    if (path === '/fapi/v3/exchangeInfo') return ok({ symbols: [sym('BTCUSDT', 'BTC'), sym('THINUSDT', 'THIN')] });
+    if (path === '/fapi/v3/ticker/24hr') return ok([{ symbol: 'BTCUSDT', quoteVolume: '900000000' }, { symbol: 'THINUSDT', quoteVolume: '1000' }]);
+    if (path === '/fapi/v3/premiumIndex') return ok([{ symbol: 'BTCUSDT', markPrice: String(s.mark), indexPrice: String(s.mark) }, { symbol: 'THINUSDT', markPrice: '1', indexPrice: '1' }]);
+    const p = form(query || body);
+    s.sent.push({ method, path, p });
+    const a = asterKeys.agents(s.approved, { method, path, p });
+    if (a) return a;
+    if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol));
+    if (path === '/fapi/v3/order' && method === 'POST') return ok({ orderId: s.sent.length, clientOrderId: p.newClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: p.quantity || '0', avgPrice: p.price || '0' });
+    if (path === '/fapi/v3/order' && method === 'DELETE') return ok({ orderId: Number(p.orderId), status: 'CANCELED' });
+    return ok({ code: 200, msg: 'success' });
+  });
+  return s;
+}
+async function account(db, withWallet = true) {
+  const user = ethers.Wallet.createRandom();
+  // Without an EVM wallet: a Solana-only account.
+  const { rows: [a] } = withWallet
+    ? await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [user.address.toLowerCase()])
+    : await db.query('INSERT INTO accounts (solana_wallet) VALUES ($1) RETURNING id, wallet', [`So1${user.address.slice(2, 40)}`]);
+  return { ...a, user };
+}
+const refused = code => err => { assert.equal(err.code, code, `${err.code}: ${err.message}`); return true; };
+
+test('Aster keys: one per grant, made and sealed by the signing service, capped, and shredded when done', { skip }, async t => {
+  const s = await setup(t);
+
+  // Only for an account with an EVM wallet: it's the Aster account the key would trade for.
+  await assert.rejects(keys.prepare(await account(s.db, false)), refused('no_wallet'));
+
+  // Asked for: a request the trade service has the signing service make; offered again until approved.
+  const a = await account(s.db);
+  const first = await keys.prepare(a);
+  assert.deepEqual([first.status, first.agent_address], ['requested', null]);
+  assert.equal((await keys.prepare(a)).id, first.id, 'the open one, not a second');
+  await keys.provision();
+  const ready = await keys.current(a);
+  assert.equal(ready.status, 'ready'); assert.match(ready.agent_address, /^0x[0-9a-f]{40}$/);
+  assert.equal(s.kms.wrap.encrypts, 1, 'sealed once under the wrap key');
+  assert.equal(await keys.isOurs(ready.agent_address), true);
+  assert.equal(await keys.isOurs(ethers.Wallet.createRandom().address), false);
+  // The trade service's record holds the address and never the key; the signing service's holds it only sealed.
+  const { rows: cols } = await s.db.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'aster_agent_keys'`);
+  assert.ok(!cols.some(c => /sealed|private|secret|wrap/.test(c.column_name)), 'no key material in the trade service\'s table');
+  const { rows: [sealed] } = await s.ledger.query('SELECT venue, account_id, sealed, address FROM signer.agent_keys WHERE address = $1', [ready.agent_address]);
+  assert.deepEqual([sealed.venue, sealed.account_id], ['aster', String(a.id)]);
+  assert.ok(sealed.sealed.length > 32 && !sealed.sealed.toString('hex').includes(ready.agent_address.slice(2)), 'sealed');
+
+  // Claimed once, by its own account only.
+  const b = await account(s.db);
+  assert.equal(await keys.claimable(b, ready.agent_address), false, 'not another account\'s');
+  assert.equal(await keys.claimable(a, ready.agent_address), true);
+
+  // Each account at most HL_AGENT_KEYS_PER_ACCOUNT_DAY (2) a day; keys left unapproved for 24 hours are shredded.
+  await s.db.query(`UPDATE aster_agent_keys SET created_at = now() - interval '23 hours 59 minutes' WHERE id = $1`, [first.id]);
+  await s.db.query(`UPDATE aster_agent_keys SET status = 'unused', ended_at = now() WHERE id = $1`, [first.id]);
+  const second = await keys.prepare(a);
+  assert.notEqual(second.id, first.id);
+  await s.db.query(`UPDATE aster_agent_keys SET status = 'unused', ended_at = now() WHERE id = $1`, [second.id]);
+  await assert.rejects(keys.prepare(a), refused('too_many_keys'));
+
+  // At most HL_AGENT_KEYS_MAX (3) open at once, Hyperliquid's and Aster's together.
+  const c = await account(s.db);
+  await keys.prepare(b);
+  await keys.prepare(c);
+  await s.db.query(`INSERT INTO hl_agent_keys (id, account_id, key_id, status, storage) VALUES (gen_random_uuid(), $1, $2, 'requested', 'envelope')`, [a.id, `hl-agent-${'ab'.repeat(16)}`]);
+  await assert.rejects(keys.prepare(await account(s.db)), refused('keys_full'));
+  await s.db.query(`DELETE FROM hl_agent_keys`);
+
+  // Unapproved for 24 hours: unused, and shredded by the signing service; it signs nothing after.
+  await keys.provision();
+  const bKey = await keys.current(b);
+  await s.db.query(`UPDATE aster_agent_keys SET created_at = now() - interval '25 hours' WHERE account_id = $1`, [b.id]);
+  assert.equal(await keys.claimable(b, bKey.agent_address), false, 'past its 24 hours');
+  await keys.retire();
+  const { rows: [bRow] } = await s.db.query('SELECT status, disabled_at, key_id FROM aster_agent_keys WHERE account_id = $1', [b.id]);
+  assert.equal(bRow.status, 'unused'); assert.ok(bRow.disabled_at);
+  assert.equal((await s.ledger.query('SELECT sealed FROM signer.agent_keys WHERE key_id = $1', [bRow.key_id])).rows[0].sealed, null, 'shredded');
+  await assert.rejects(require('../src/signer/keystore').live(bRow.key_id, bKey.agent_address, 'aster'), refused('agent_key_disabled'));
+  // The account's own unused keys are shredded too; the second, never made, as an empty row: a make still on its way
+  // then finds it shredded.
+  // The second, never made, takes a place in the signing service's day like a make (which bounds what anyone can write
+  // there), and the day is full (3 made): it waits, is tried again on later passes, and is shredded once there's room.
+  assert.equal((await s.db.query('SELECT disabled_at FROM aster_agent_keys WHERE id = $1', [second.id])).rows[0].disabled_at, null, 'not yet');
+  await s.ledger.query(`UPDATE signer.agent_keys SET created_at = created_at - interval '25 hours'`);
+  await keys.retire();
+  for (const id of [first.id, second.id]) {
+    const { rows: [k] } = await s.db.query('SELECT key_id, disabled_at FROM aster_agent_keys WHERE id = $1', [id]);
+    const { rows: [sk] } = await s.ledger.query('SELECT shredded_at, sealed FROM signer.agent_keys WHERE key_id = $1', [k.key_id]);
+    assert.ok(k.disabled_at && sk?.shredded_at && sk.sealed === null, `shredded there too, made or not: ${JSON.stringify({ id, k, sk })}`);
+  }
+
+  // A grant's key ends with its grant: approved, revoked, shredded on the next pass.
+  const g = await (async () => {
+    const d = await account(s.db);
+    s.approved = {};
+    await s.db.query(`DELETE FROM aster_agent_keys WHERE account_id = $1`, [c.id]); // room under the cap
+    return { d, grant: await asterKeys.grant(d, d.user, { limits: { max_trade_usd: 100, max_day_usd: 200, max_leverage: 3, markets: null }, ips: IPS }) };
+  })();
+  assert.equal(g.grant.status, 'active');
+  await require('../src/aster/auto').revoke(g.d);
+  await keys.retire();
+  const { rows: [gRow] } = await s.db.query('SELECT status, disabled_at FROM aster_agent_keys WHERE grant_id = $1', [g.grant.id]);
+  assert.equal(gRow.status, 'ended'); assert.ok(gRow.disabled_at);
+
+  // After a restore of the signing service's database, the owner's reshred shreds Aster's ended keys again.
+  await s.ledger.query(`UPDATE signer.agent_keys SET sealed = '\\x00', shredded_at = NULL, shred_reason = NULL WHERE key_id = $1`, [bRow.key_id]);
+  const script = require('../scripts/hl-agent-keys');
+  const back = await script.reshred('--yes', { url: DB, signerUrl: DB, log: () => {} });
+  assert.ok(back.back.some(k => k.key_id === bRow.key_id), 'Aster\'s key is shredded again');
+  assert.equal((await s.ledger.query('SELECT sealed FROM signer.agent_keys WHERE key_id = $1', [bRow.key_id])).rows[0].sealed, null);
+  // And the owner's shred of one Aster key ends its grant in the trade service's ledger first.
+  const e = await account(s.db);
+  await s.db.query(`DELETE FROM aster_agent_keys WHERE status IN ('requested', 'ready')`); // room under the cap
+  const eg = await asterKeys.grant(e, e.user, { limits: { max_trade_usd: 100, max_day_usd: 200, max_leverage: 3, markets: null }, ips: IPS });
+  await script.shred(eg.agent_address, '--yes', { url: DB, signerUrl: DB, log: () => {} });
+  assert.equal((await s.db.query('SELECT status FROM aster_auto_grants WHERE id = $1', [eg.id])).rows[0].status, 'revoked');
+  assert.equal((await s.db.query('SELECT status FROM aster_agent_keys WHERE grant_id = $1', [eg.id])).rows[0].status, 'ended');
+});
+
+test('the signing service signs for Aster only what the user\'s terms and its own reads allow', { skip }, async t => {
+  const s = await setup(t);
+  const signer = require('../src/signer/aster');
+  const keystore = require('../src/signer/keystore');
+  const a = await account(s.db);
+  const wallet = a.wallet;
+  const made = await keystore.make({ key_id: `aster-agent-${'cd'.repeat(16)}`, account_id: String(a.id), venue: 'aster' });
+  const agent = made.address.toLowerCase();
+  const LIMITS = { max_trade_usd: 200, max_day_usd: 300, max_leverage: 5, markets: null };
+  const until = Date.now() + 10 * DAY;
+
+  // Terms: only from the account's own wallet, for a key the signing service holds for Aster.
+  await assert.rejects(signer.receiveTerms(await asterKeys.signedTerms(ethers.Wallet.createRandom(), { agent, limits: LIMITS, validUntil: until, account: a.user.address })), refused('wrong_signer'));
+  await assert.rejects(signer.receiveTerms(await asterKeys.signedTerms(a.user, { agent: ethers.Wallet.createRandom().address, limits: LIMITS, validUntil: until })), refused('unknown_key'));
+  const terms = await asterKeys.signedTerms(a.user, { agent, limits: LIMITS, validUntil: until });
+  await signer.receiveTerms(terms);
+  const issued = terms.terms.issuedAt;
+  const req = (action, params, o = {}) => signer.send({ action, params, account: wallet, agent, key_id: made.key_id, terms_issued_at: issued, purpose: 'test', ...o });
+  const open = (o = {}) => Object.fromEntries(Object.entries({ symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT', quantity: '0.002', price: '65325', timeInForce: 'IOC', newClientOrderId: `c${Math.random().toString(16).slice(2, 12)}`, newOrderRespType: 'RESULT', ...o }).filter(([, v]) => v !== undefined));
+
+  // Nothing that isn't trading or reading; nothing the service sets itself.
+  await assert.rejects(req('approveAgent', {}), refused('action_not_signed'));
+  await assert.rejects(req('withdraw', {}), refused('action_not_signed'));
+  await assert.rejects(req('positions', { user: wallet }), refused('bad_request'));
+  // Reads are signed for a key it holds; a write only once Aster lists the key as the account's, as RektBull approves it.
+  await req('positions', { symbol: 'BTCUSDT' });
+  await assert.rejects(req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' }), refused('agent_not_approved'));
+  const approve = over => { s.approved[wallet] = new Map([[agent, { agentAddress: agent, agentName: 'rektbull-auto', ipWhitelist: IPS, expired: until, canSpotTrade: false, canPerpTrade: true, canWithdraw: false, ...over }]]); };
+  for (const [over, why] of [[{ canWithdraw: true }, /may withdraw/], [{ canSpotTrade: true }, /spot/], [{ ipWhitelist: '1.2.3.4' }, /locked to 1\.2\.3\.4/], [{ expired: until + 2 * DAY }, /longer than the user's terms/]]) {
+    approve(over);
+    await assert.rejects(req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' }), err => err.code === 'agent_not_approved' && why.test(JSON.stringify(err.checks)));
+  }
+  approve({});
+
+  // Isolated margin only; leverage within the user's cap; an open only once both are set.
+  await assert.rejects(req('marginType', { symbol: 'BTCUSDT', marginType: 'CROSSED' }), refused('cross_margin'));
+  await assert.rejects(req('leverage', { symbol: 'BTCUSDT', leverage: '6' }), refused('over_leverage'));
+  await assert.rejects(req('order', open()), refused('margin_unknown'));
+  await req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' });
+  await req('leverage', { symbol: 'BTCUSDT', leverage: '3' });
+
+  // An open: limit IOC, within the band of the mark, within the per-trade amount, in a market the terms cover.
+  await assert.rejects(req('order', open({ type: 'MARKET', price: undefined, timeInForce: undefined })), refused('market_order'));
+  await assert.rejects(req('order', open({ timeInForce: 'GTC' })), refused('not_ioc'));
+  await assert.rejects(req('order', open({ price: '65400' })), refused('outside_band'));
+  await assert.rejects(req('order', open({ quantity: '0.004' })), refused('over_trade_limit'));
+  await assert.rejects(req('order', open({ symbol: 'THINUSDT', quantity: '50', price: '1' })), refused('needs_opt_in'));
+  await assert.rejects(req('order', open(), { terms_issued_at: issued - 1 }), refused('terms_not_current'));
+  const once = open();
+  const before = s.sent.length;
+  await req('order', once);
+  assert.equal(s.sent.slice(before).filter(x => x.path === '/fapi/v3/order').length, 1, 'signed and sent');
+  await assert.rejects(req('order', once), refused('already_signed'));
+  // Within the 24-hour amount, counted by what the signing service itself signed.
+  await req('order', open());
+  await assert.rejects(req('order', open()), refused('over_day_limit'));
+
+  // Cancels only of orders it placed; closes reduce-only, within the band, or a stop-loss or take-profit.
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', orderId: '999' }), refused('no_order'));
+  const { rows: [mine] } = await s.ledger.query('SELECT order_id FROM signer.aster_orders WHERE account = $1 LIMIT 1', [wallet]);
+  await req('cancel', { symbol: 'BTCUSDT', orderId: mine.order_id });
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true' });
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'LIMIT', price: '60000', quantity: '0.002', timeInForce: 'IOC', reduceOnly: 'true' }), refused('outside_band'));
+
+  // Terms only from the account: for another account, nothing.
+  await assert.rejects(req('positions', {}, { account: ethers.Wallet.createRandom().address.toLowerCase() }), refused('wrong_account'));
+
+  // Every signature logged before it's sent, in the signing service's record and the trade database's.
+  const { rows: [n] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.aster_signatures WHERE agent = $1', [agent]);
+  const { rows: [k] } = await s.db.query('SELECT count(*)::int AS n FROM key_signatures WHERE signer = $1', [agent]);
+  const toAster = s.sent.filter(x => x.p.signer === agent).length;
+  assert.equal(n.n, toAster); assert.equal(k.n, toAster);
+  assert.equal(s.kms.wrap.decrypts, toAster, 'the key opened once per signature');
+
+  // Shredded: nothing more is signed with it.
+  await keystore.shred({ venue: 'aster', key_id: made.key_id, account_id: String(a.id), reason: 'test' });
+  await assert.rejects(req('positions', {}), refused('agent_key_disabled'));
+});
