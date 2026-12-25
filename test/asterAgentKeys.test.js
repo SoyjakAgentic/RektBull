@@ -494,6 +494,13 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   for (const id of ['absent-old', 'absent-new']) await assert.rejects(req('queryOrder', { symbol: 'BTCUSDT', origClientOrderId: id }), refused('aster_refused'));
   assert.deepEqual([Number((await openRow('absent-old')).filled_usd), !!(await openRow('absent-old')).settled_at, await orderRows('absent-old')], [0, true, 0], 'never placed: released');
   assert.deepEqual([(await openRow('absent-new')).settled_at, await orderRows('absent-new')], [null, 1], 'too soon to tell: still counted');
+  // Only a read-back of the open itself tells: its own market, by its client id alone. Asked in another market, or with
+  // an order id too, Aster's -2013 may be about something else, and the open (perhaps filled) still counts.
+  await absentOpen('absent-elsewhere', 16);
+  await absentOpen('absent-both', 16);
+  await assert.rejects(req('queryOrder', { symbol: 'ETHUSDT', origClientOrderId: 'absent-elsewhere' }), refused('aster_refused'));
+  await assert.rejects(req('queryOrder', { symbol: 'BTCUSDT', orderId: '999', origClientOrderId: 'absent-both' }), refused('aster_refused'));
+  for (const id of ['absent-elsewhere', 'absent-both']) assert.deepEqual([(await openRow(id)).settled_at, await orderRows(id)], [null, 1], `not the open's own read-back: still counted (${id})`);
   s.absent.clear();
 
   // A read-back settles an open only from Aster's answer for that very order.

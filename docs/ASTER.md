@@ -164,7 +164,7 @@ orders for them, within the terms their wallet signed. The key is free.
   stops counting against the 24 hours. Its held record is saved in the same transaction as its reservation against the
   24 hours (both or neither), and a drop removes the record and the reservation together, so one cut short stays held,
   still counted, for the next sweep; an open taken to be sent counts in full until Aster's answer or a read-back says
-  what it filled. A read-back that Aster answers with no such order (-2013) 15 minutes after the open was signed means
+  what it filled. A read-back of the open itself (in its own market, by its client id alone) that Aster answers with no such order (-2013) 15 minutes after the open was signed means
   it was never placed (Aster takes a signed request only within 60 seconds of its nonce, set when it's signed), so it
   stops counting then and leaves the record of the key's orders; sooner, it still counts (#247 review). So a hold lost while the signing service checked, and so maybe a revoke or a
   stop gone through meanwhile, sends nothing. Closes, cancels and margin settings go in one step: stopping never
