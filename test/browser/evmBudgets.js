@@ -49,6 +49,7 @@ launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], sou
     await page.waitForFunction(() => /VIRTUAL/.test(document.getElementById('eb-worst').textContent));
     assert.deepEqual(await page.$$eval('#eb-quote option', o => o.map(x => x.value)), ['VIRTUAL']);
     assert.match(await page.textContent('#eb-pads'), /before and after graduation, block an address from receiving the coin.*could be frozen there or taken by that tax/);
+    assert.match(await page.textContent('#eb-pads'), /budgets stop buying that coin and sell what your hold has of it, never below your floor, and you're told\. That watch is RektBull's service, not the contract/);
     await page.selectOption('#eb-kind', 'copy');
     await page.waitForFunction(() => document.querySelectorAll('#eb-quote option').length === 2);
     await page.selectOption('#eb-quote', 'WETH');

@@ -28,6 +28,8 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
+const [PRICE_AT, SCORED_AT] = [['price_1h', 'price_24h'], ['scored_1h_at', 'scored_24h_at']]; // the scorecard's columns
 const env = require('../config/env');
 const logger = require('../config/logger');
 const gt = require('../providers/geckoterminal');
@@ -322,7 +324,7 @@ async function withPriceNow(list) {
 async function score() {
   let n = 0;
   for (const [col, at, after] of [['price_1h', 'scored_1h_at', '1 hour'], ['price_24h', 'scored_24h_at', '24 hours']]) {
-    const { rows } = await db.query(`SELECT id, chain, token FROM meme_signals WHERE ${at} IS NULL AND created_at <= now() - interval '${after}' AND created_at > now() - interval '${after}' - interval '6 hours' ORDER BY created_at LIMIT 300`);
+    const { rows } = await db.query(`SELECT id, chain, token FROM meme_signals WHERE ${ident(at, SCORED_AT)} IS NULL AND created_at <= now() - $1::interval AND created_at > now() - $1::interval - interval '6 hours' ORDER BY created_at LIMIT 300`, [after]);
     const byChain = {};
     for (const r of rows) (byChain[r.chain] ||= []).push(r);
     for (const [chain, list] of Object.entries(byChain)) {
@@ -330,7 +332,7 @@ async function score() {
       if (!prices) continue;
       for (const r of list) {
         // A coin with no pair left has no price: it's scored as gone (0), which is what holders got.
-        await db.query(`UPDATE meme_signals SET ${col} = $2, ${at} = now() WHERE id = $1`, [r.id, prices[r.token] ?? 0]);
+        await db.query(`UPDATE meme_signals SET ${ident(col, PRICE_AT)} = $2, ${ident(at, SCORED_AT)} = now() WHERE id = $1`, [r.id, prices[r.token] ?? 0]);
         n++;
       }
     }

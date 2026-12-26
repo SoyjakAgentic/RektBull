@@ -246,8 +246,28 @@ by the signing service, which builds every transaction itself from what the trad
 Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
 key's next nonce, read by the signing service (a signed transaction has no expiry of its own, so none can be kept back
 to send later behind newer ones); an open only while GMX's expiry for the key ends with the terms. Every signature
-is logged before it's made (`signer.gmx_signatures`, and `key_signatures` as `gmx:…`, which the daily KMS audit counts
-against the wrap key's Decrypts with Hyperliquid's). **The most a user can lose** is the margin in their GMX positions
+is logged before it's made (`signer.gmx_signatures`, which the daily KMS audit counts against the wrap key's Decrypts
+with Hyperliquid's, and `key_signatures` as `gmx:…`).
+
+**The signing service sends what it signs.** Each transaction is sent by the signing service itself, at once, and kept
+there; the trade service gets only its hash, never the signed transaction, so nothing it holds can be sent later. It
+can ask for one to be sent again (`/internal/signer/gmx/rebroadcast`), and the signing service sends only what it
+signed: an open only within 10 minutes of signing, under the terms it was signed for, while they're in force (a close,
+a stop-loss, a cancel or a sweep at any time). Each order, stop-loss and cancel names the trade service's intent it's
+for, and the signing service signs one transaction per intent: asked again for one (its answer lost on the way back,
+or the trade service stopped before it recorded it), it answers with the transaction it signed, never a second one at
+the key's next nonce, and the trade service reads it back as sent (`/internal/signer/gmx/intent`). A retry that
+arrives while the first request is still signing waits on the account's lock and looks the intent up again there,
+before the 24-hour limit, so it's answered with that transaction, never refused for counting the same open twice. When the user's
+newer terms arrive, an open signed under older ones and still not mined is replaced at its nonce by a transfer of
+nothing to the account's own wallet, at a higher fee. That is best effort, not a guarantee: when the key's ETH can't
+pay for the replacement, or the open's fee is already at the service's cap, it's logged for the owner and the open may
+still land, as it was signed, under the terms the user had signed when it was sent; it is never sent again from here.
+A sweep may also take the nonce of a transaction stuck unmined (the key's last mined nonce), replacing it; when the
+key's ETH can't pay for that at the fee cap, the key is kept (its ETH is the user's) and tried again each pass, until
+what's stuck lands or drops.
+
+**The most a user can lose** is the margin in their GMX positions
 plus the USDC and WETH they approved to GMX's Router.
 
 ### The trade service's half (`src/gmx/auto.js`)
@@ -296,8 +316,9 @@ loses none):
   as soon as it's recorded. A close keeps trying for 30 minutes, then says to close it on the GMX page.
 
 **Sending and reading back.** The trade service's pass (one at a time, and an account's orders under its own lock,
-which stopping takes too) asks the signing service to sign each at the key's next pending nonce and broadcasts it; it
-never signs again at the same nonce, and only ever sends a signed transaction again as it was. The receipt gives GMX's
+which stopping takes too) asks the signing service to sign each at the key's next pending nonce, and the signing service
+sends it; it never signs again at the same nonce (but a sweep replacing one stuck unmined), and a transaction is only
+ever sent again by the signing service, as it was signed (above). The receipt gives GMX's
 order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
 execute a market order in full or cancel it, with its reason). An executed order and what follows from it (the copy's
 stop-loss, or the cancel of it) are recorded in one transaction. Nothing that can still land is failed: a transaction

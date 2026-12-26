@@ -19,6 +19,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { ident } = require('./sqlText'); // the table's name, only one of TABLES
 const logger = require('../config/logger');
 
 const LEASE_S = 60;
@@ -37,13 +38,13 @@ const UNFENCED = { fence: async () => {}, held: () => {} };
  * follows them) has nothing to share, so fn() runs as it is.
  */
 async function withLease(table, leader, fn) {
-  if (!TABLES.has(table)) throw new Error(`readLease: unknown table ${table}`);
+  if (!TABLES.has(table)) throw new Error(`readLease: unknown table ${ident(table, TABLES)}`);
   const me = crypto.randomUUID();
   const { rows } = await db.query(
-    `UPDATE ${table} SET reading_until = now() + make_interval(secs => $2), reading_by = $3
+    `UPDATE ${ident(table, TABLES)} SET reading_until = now() + make_interval(secs => $2), reading_by = $3
       WHERE leader = $1 AND (reading_until IS NULL OR reading_until <= now()) RETURNING leader`, [leader, LEASE_S, me]);
   if (!rows.length) {
-    const { rows: [row] } = await db.query(`SELECT 1 FROM ${table} WHERE leader = $1`, [leader]);
+    const { rows: [row] } = await db.query(`SELECT 1 FROM ${ident(table, TABLES)} WHERE leader = $1`, [leader]);
     if (row) return { taken: false };
     return { taken: true, value: await fn(UNFENCED) };
   }
@@ -52,7 +53,7 @@ async function withLease(table, leader, fn) {
     async fence(c = db) {
       const at = [performance.now(), Date.now()];
       const { rows: mine } = await c.query(
-        `UPDATE ${table} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3 AND reading_until > now() RETURNING 1`,
+        `UPDATE ${ident(table, TABLES)} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3 AND reading_until > now() RETURNING 1`,
         [leader, LEASE_S, me]);
       if (!mine.length) throw new LeaseLost(`the read lease on ${leader} lapsed`);
       fencedAt = at;
@@ -65,7 +66,7 @@ async function withLease(table, leader, fn) {
     },
   };
   const renew = setInterval(() => {
-    db.query(`UPDATE ${table} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3`, [leader, LEASE_S, me])
+    db.query(`UPDATE ${ident(table, TABLES)} SET reading_until = now() + make_interval(secs => $2) WHERE leader = $1 AND reading_by = $3`, [leader, LEASE_S, me])
       .catch(err => logger.warn('Copy read lease not renewed', { table, leader, error: err.message }));
   }, RENEW_MS);
   renew.unref();
@@ -77,7 +78,7 @@ async function withLease(table, leader, fn) {
     return { taken: true, lost: true };
   } finally {
     clearInterval(renew);
-    await db.query(`UPDATE ${table} SET reading_until = NULL, reading_by = NULL WHERE leader = $1 AND reading_by = $2`, [leader, me])
+    await db.query(`UPDATE ${ident(table, TABLES)} SET reading_until = NULL, reading_by = NULL WHERE leader = $1 AND reading_by = $2`, [leader, me])
       .catch(err => logger.warn('Copy read lease not given back (it lapses)', { table, leader, error: err.message }));
   }
 }

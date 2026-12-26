@@ -15,6 +15,7 @@ const CHAIN_OF = { 56: 'bsc', 8453: 'base' };
 const FEE_WALLET = '0x' + 'fe'.repeat(20);
 const V2 = new ethers.Interface(['function getPair(address, address) view returns (address)', 'function getReserves() view returns (uint112, uint112, uint32)', 'function token0() view returns (address)']);
 const IMPL = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+const AGENT = require('../../src/trade/virtualsControls').AGENT;
 
 function standIn() {
   const s = {
@@ -23,6 +24,8 @@ function standIn() {
     buyRate: new Map(), sellRate: new Map(), // token -> coins per wei of the quote asset
     pairs: new Map(), // `${token}:${quote}` -> { pair, coinReserve, quoteReserve }
     receipts: new Map(), sent: [], calls: [], nextId: 7n,
+    // Virtuals coins (AgentToken): token -> { blocked: Set, pools: Set, buyTax, sellTax, down }, as Virtuals' admin sets them.
+    agents: new Map(),
   };
   const revert = (name, args = []) => Object.assign(new Error(`reverted: ${name}`), { data: tx.BUDGETS.encodeErrorResult(name, args) });
   const k = (...a) => a.map(x => String(x).toLowerCase()).join(':');
@@ -70,6 +73,7 @@ function standIn() {
             if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
             if (BigInt(Math.floor(Date.now() / 1000)) > pos[5]) throw revert('SellEnded');
             if (amount > pos[7]) throw revert('OverPosition');
+            if (s.refuseSell) throw revert('NotExecutor'); // a test's stand-in for a sale the contract refuses now
             const gross = amount / (s.sellRate.get(token.toLowerCase()) ?? 1n);
             const delivered = gross - gross / 100n;
             const floor = tx.floorOf({ cost: pos[6], amount: pos[7], maxLossBps: pos[3] }, amount);
@@ -92,6 +96,18 @@ function standIn() {
         const coinIs0 = token < key.split(':')[1];
         if (c.name === 'token0') return V2.encodeFunctionResult('token0', [coinIs0 ? token : key.split(':')[1]]);
         return V2.encodeFunctionResult('getReserves', coinIs0 ? [pr.coinReserve, pr.quoteReserve, 0] : [pr.quoteReserve, pr.coinReserve, 0]);
+      }
+      const agent = s.agents.get(to);
+      const ac = agent && AGENT.parseTransaction({ data });
+      if (ac) {
+        if (agent.down) throw new Error('the node did not answer');
+        const out = v => AGENT.encodeFunctionResult(ac.name, [v]);
+        switch (ac.name) {
+          case 'blacklists': return out(agent.blocked.has(ac.args[0].toLowerCase()));
+          case 'isLiquidityPool': return out(agent.pools.has(ac.args[0].toLowerCase()));
+          case 'projectBuyTaxBasisPoints': return out(agent.buyTax);
+          default: return out(agent.sellTax);
+        }
       }
       if (s.tokens.has(to)) {
         const c = tx.ERC20.parseTransaction({ data });
@@ -123,6 +139,7 @@ function standIn() {
     };
   };
   s.hold = (token, owner, amount) => { const t = token.toLowerCase(); if (!s.tokens.has(t)) s.tokens.set(t, new Map()); s.tokens.get(t).set(owner.toLowerCase(), amount); };
+  s.agent = token => { const t = token.toLowerCase(); if (!s.agents.has(t)) s.agents.set(t, { blocked: new Set(), pools: new Set(), buyTax: 100, sellTax: 100, down: false }); return s.agents.get(t); };
   s.approve = (token, owner, spender, amount) => s.allowances.set(k(token, owner, spender), amount);
   s.setBudget = (chain, id, b) => s.budgets.set(k(chain, id), [b.owner, b.validUntil, b.maxLossBps, b.maxBuys, b.executor, b.periodSecs, b.quote, b.perTradeMax, b.periodMax, b.totalMax, b.totalUsed || 0n, b.maxMcap]);
   s.setPosition = (chain, owner, token, p) => s.positions.set(k(chain, owner, token), p ? [p.budgetId, p.executor, p.openedAt || 0n, p.maxLossBps, p.quote, p.sellUntil ?? BigInt(Math.floor(Date.now() / 1000) + 60 * 86400), p.cost, p.amount] : null);

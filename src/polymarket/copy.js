@@ -512,8 +512,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     if (!answer.success) return await finish(row, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
-    const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
-    const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
+    const making = answer.status === 'matched' ? Number(answer.makingAmount) / 1e6 : 0;
+    const taking = answer.status === 'matched' ? Number(answer.takingAmount) / 1e6 : 0;
     const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
     if (!(usd > 0)) return await finish(row, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
     return await finish(row, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
@@ -1199,19 +1199,19 @@ async function adminSummary() {
  * counts once the Data API has confirmed it (and so given its block time); `unconfirmed`: fills it never showed, 10
  * minutes on (each one's copy was made from the fill alone: worth a look).
  */
-const timed = `(s.via <> 'fill' OR s.confirmed_at IS NOT NULL)`;
+const TIMED = `(s.via <> 'fill' OR s.confirmed_at IS NOT NULL)`;
 async function delays(days = 7) {
   const { rows } = await db.query(
     `SELECT s.via, count(*)::int AS signals,
             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM s.created_at) - s.traded_at) AS p50_s,
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM s.created_at) - s.traded_at) AS p90_s
-       FROM polymarket_copy_signals s WHERE s.created_at > now() - make_interval(days => $1) AND ${timed} GROUP BY s.via ORDER BY s.via`, [days]);
+       FROM polymarket_copy_signals s WHERE s.created_at > now() - make_interval(days => $1) AND ${TIMED} GROUP BY s.via ORDER BY s.via`, [days]);
   const { rows: [o] } = await db.query(
     `SELECT count(*)::int AS orders,
             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p50_s,
             percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM o.created_at) - s.traded_at) AS p90_s
        FROM polymarket_copy_orders o JOIN polymarket_copy_signals s ON s.id = o.signal_id
-      WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${timed}`, [days]);
+      WHERE o.status NOT IN ('skipped') AND o.created_at > now() - make_interval(days => $1) AND ${TIMED}`, [days]);
   // A fill the Data API never showed says only that the trader's trade wasn't corroborated; what was done for followers
   // is their copy orders' own status, counted apart (#203 review): only an order that was signed (signed_at, set just
   // before it's posted; its hash is kept before signing, so isn't proof), so may have been sent; not a copy recorded

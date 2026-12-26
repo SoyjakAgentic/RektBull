@@ -328,7 +328,10 @@ the ceiling again on what was paid.
 - the stop-loss, 5 points above the rule's floor;
 - the time limit;
 - Meme Watch seeing launch-bundle wallets sell;
-- the copied wallet selling.
+- the copied wallet selling;
+- and on Base, Virtuals' controls reaching a Virtuals coin or the user's hold: their wallet or hold blocked, the hold
+  made a "liquidity pool", or a tax above 1% (docs/BUDGET_ORDERS.md, "Virtuals' early warning"). These also stop
+  buying it.
 
 A position is valued on each pass (`last_value`). A sale is never sent under the floor; when the price is under it,
 the user is told once and RektBull keeps trying. A coin on four.meme's curve sells in whole multiples of 10^9 units, as
@@ -393,6 +396,9 @@ All of them are the user's own calls, and none can be refused.
     PancakeSwap pool after the liquidity and insider checks, the market cap recorded, fired once;
   - a second budget's approval covering both;
   - cancelling (the approval lowered), withdrawing, and a cancelled budget read back.
+- `test/virtualsWarning.test.js`: Virtuals' early warning, on Base: a coin taxed above 1% fails its checks, a blocked
+  wallet or hold or a hold made a pool stops that budget's buy, and a held position is sold, within the floor, with
+  the user told once per change; a read that fails stops a buy and leaves the usual exits.
 - `contracts/test/memeBudgetsService.test.js`: the service's calls, reads, events, errors and its `room()` against the
   contract itself.
 - `test/browser/evmBudgets.js`: the card in Chromium. It checks:

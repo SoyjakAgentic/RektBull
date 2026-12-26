@@ -23,6 +23,10 @@
  * ready on the Trade desk for their wallet to sign.
  */
 const db = require('../config/db');
+// A coin known to be on a curve is never changed to "not a curve coin" (a failed lookup reads that way): see record().
+const KEEP_CURVE = `EXCLUDED.state = 'not_curve' AND graduation_coins.state = 'curve'`;
+// The coin ($3, $4) already in the account's Graduation Watch list.
+const LISTED = `EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) e WHERE e->>'chain' = $3 AND e->>'token' = $4)`;
 const { cached } = require('../lib/cache');
 const logger = require('../config/logger');
 const rpc = require('../providers/rpc');
@@ -172,24 +176,13 @@ function alertFor(w, coin, kind, wallet) {
 
 /* ── the loop ── */
 
-// A severity's rank in SQL, as src/alerts/dispatch.js ranks it.
-const RANK_SQL = col => `(CASE ${col} WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)`;
-
 /** One pass: the coins read, what changed kept, and the alerts that are due raised. */
 async function tick() {
   if (agentStates.isOff('graduation_watch')) return { skipped: 'off' };
-  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again on a
-  // later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates). Only those
-  // a channel would take (on, and its severity at least the channel's, as dispatch.enqueue() decides) and that was
-  // already verified when the alert was raised (a channel linked later isn't sent older alerts), newest first; enqueue()
-  // adds only the deliveries missing. First, so it runs even while nobody watches a coin.
-  const { rows: unsent } = await db.query(
-    `SELECT a.id FROM monitor_alerts a WHERE a.kind = 'graduation_watch' AND a.created_at > now() - interval '1 day'
-       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
-       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
-         AND ${RANK_SQL('a.severity')} >= ${RANK_SQL('c.min_severity')})
-     ORDER BY a.id DESC LIMIT 200`);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id), { channelsThen: true }).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
+  // An alert stored but never queued (raise() stores it, then queues it: a failed queue leaves it unsent): queued again on
+  // a later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates)
+  // (dispatch.requeueUnsent). First, so it runs even while nobody watches a coin.
+  await require('../alerts/dispatch').requeueUnsent('graduation_watch').catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
 
   const ws = await watchers();
   if (!ws.length) return { coins: 0, alerts: 0 };
@@ -217,17 +210,16 @@ async function tick() {
     // Decided against the row as stored when this is written, not this pass's earlier snapshot (an add may have saved
     // the coin on its curve since): a coin seen on its curve that now reads graduated graduated now, and is told; a
     // coin known to be on a curve is never changed to "not a curve coin" (a failed lookup reads that way).
-    const keep = `EXCLUDED.state = 'not_curve' AND graduation_coins.state = 'curve'`;
     const { rows: [row] } = await db.query(
       `INSERT INTO graduation_coins (chain, token, launchpad, symbol, state, progress_pct, agent_token, source, checked_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
        ON CONFLICT (chain, token) DO UPDATE SET
-         launchpad = CASE WHEN ${keep} THEN graduation_coins.launchpad ELSE EXCLUDED.launchpad END,
+         launchpad = CASE WHEN ${KEEP_CURVE} THEN graduation_coins.launchpad ELSE EXCLUDED.launchpad END,
          symbol = COALESCE(EXCLUDED.symbol, graduation_coins.symbol),
-         state = CASE WHEN ${keep} THEN graduation_coins.state ELSE EXCLUDED.state END,
-         progress_pct = CASE WHEN ${keep} THEN graduation_coins.progress_pct ELSE EXCLUDED.progress_pct END,
+         state = CASE WHEN ${KEEP_CURVE} THEN graduation_coins.state ELSE EXCLUDED.state END,
+         progress_pct = CASE WHEN ${KEEP_CURVE} THEN graduation_coins.progress_pct ELSE EXCLUDED.progress_pct END,
          agent_token = COALESCE(EXCLUDED.agent_token, graduation_coins.agent_token),
-         source = CASE WHEN ${keep} THEN graduation_coins.source ELSE EXCLUDED.source END,
+         source = CASE WHEN ${KEEP_CURVE} THEN graduation_coins.source ELSE EXCLUDED.source END,
          graduated_at = COALESCE(graduation_coins.graduated_at, CASE WHEN EXCLUDED.state = 'graduated' AND graduation_coins.state = 'curve' THEN now() END),
          checked_at = now()
        RETURNING *`,
@@ -297,15 +289,14 @@ async function addCoin(accountId, chain, token) {
   await remember(t.chain, t.token, r.coin);
   const item = { ...t, ...(r.coin.symbol ? { label: r.coin.symbol } : {}), added_at: new Date().toISOString() };
   const max = myAgents.TOKEN_LISTS.graduation_watch;
-  const listed = `EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) e WHERE e->>'chain' = $3 AND e->>'token' = $4)`;
   const { rows } = await db.query(
     `INSERT INTO agent_settings (account_id, agent, enabled, settings, updated_at)
      VALUES ($1, 'graduation_watch', true, jsonb_build_object('tokens', jsonb_build_array($2::jsonb)), now())
      ON CONFLICT (account_id, agent) DO UPDATE SET enabled = true, updated_at = now(),
-       settings = jsonb_set(COALESCE(agent_settings.settings, '{}'::jsonb), '{tokens}', CASE WHEN ${listed}
+       settings = jsonb_set(COALESCE(agent_settings.settings, '{}'::jsonb), '{tokens}', CASE WHEN ${LISTED}
          THEN COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)
          ELSE COALESCE(agent_settings.settings->'tokens', '[]'::jsonb) || jsonb_build_array($2::jsonb) END)
-     WHERE ${listed} OR jsonb_array_length(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) < $5
+     WHERE ${LISTED} OR jsonb_array_length(COALESCE(agent_settings.settings->'tokens', '[]'::jsonb)) < $5
      RETURNING settings`,
     [accountId, JSON.stringify(item), t.chain, t.token, max]);
   if (!rows.length) throw new myAgents.AgentsRefused(`Graduation Watch holds up to ${max} coins: remove one on the AI agents page first.`, 409);

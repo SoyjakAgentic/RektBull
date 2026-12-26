@@ -31,14 +31,16 @@
  *     withdrawal is ever signed, and the fee is RektBull's builder code only.
  * These hold twice: here, and in the signing service, which holds the only
  * permission to sign with the agent keys in KMS (the trade service can make,
- * read and disable them, never sign). Every signature is logged first
- * (key_signatures) and matched daily against KMS's audit log (agentKeyAudit.js).
+ * read and disable them, never sign). Every signature is logged first, in
+ * the signing service's own records, and matched daily against KMS's audit
+ * log (agentKeyAudit.js).
  *
  * One trade service sends at a time (a Postgres advisory lock), so an agent's
  * nonces never collide.
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { fixed } = require('../lib/sqlText'); // a piece of SQL the code picks, only from a fixed list
 const env = require('../config/env');
 const logger = require('../config/logger');
 const usage = require('../providers/usage');
@@ -72,6 +74,7 @@ const EXITS_RETRY_AFTER_MS = 90 * 1000; // a stop-loss or take-profit signed bef
 const EXITS_GIVE_UP_MS = 30 * 60 * 1000; // missing exits are tried this long, then left to the user (who is told)
 // An order whose answer was lost counts at its full amount until Hyperliquid says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
+const SENT = `('sending', 'done', 'unknown')`; // what's counted once an open is on its way
 
 class AutoRefused extends Error {
   constructor(message, status = 422, code = 'auto_refused') { super(message); this.status = status; this.code = code; }
@@ -351,7 +354,7 @@ async function revoke(account, body = {}) {
 async function usedToday(accountId, { client = db, except = null, statuses = COUNTED } = {}) {
   const { rows } = await client.query(
     `SELECT COALESCE(SUM(COALESCE(filled_usd, size_usd)), 0) AS used FROM hl_auto_intents
-     WHERE account_id = $1 AND side <> 'close' AND status IN ${statuses} AND created_at > now() - interval '24 hours'
+     WHERE account_id = $1 AND side <> 'close' AND status IN ${fixed(statuses, [COUNTED, SENT])} AND created_at > now() - interval '24 hours'
        AND ($2::uuid IS NULL OR id <> $2)`,
     [accountId, except],
   );
@@ -1164,7 +1167,7 @@ async function execute(row) {
       // A pause made after this was queued holds for it too (closes are never paused).
       if (await services.isPaused('perps') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
       // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
-      const used = await usedToday(intent.account_id, { except: intent.id, statuses: `('sending', 'done', 'unknown')` });
+      const used = await usedToday(intent.account_id, { except: intent.id, statuses: SENT });
       if (used + Number(intent.size_usd) > Number(g.max_day_usd)) return fail(intent, `Not opened: it would make $${used + Number(intent.size_usd)} in 24 hours, over your $${Number(g.max_day_usd)} a day. Nothing was sent.`);
       // Where the user was last seen: RektBull's servers send this, so the venue can't check it. Closing always works.
       const where = require('../compliance/regions').placeBlocked(g.country, ['hyperliquid', 'hyperliquid_auto']);

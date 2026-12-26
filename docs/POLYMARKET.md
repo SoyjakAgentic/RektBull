@@ -154,7 +154,8 @@ on the server, and "Place automated Polymarket entries" in the admin panel.
   `authorizeSessionSigner(RektBull's key, validUntil)`, sent through
   Polymarket's relayer (`POST /v1/session-signers/authorizations`, scope `CLOB`).
 - **Duration:** Polymarket fixes the term at **180 days**; it can't be
-  shorter. RektBull stops at the user's own earlier date (1 to 179 days), and
+  shorter. The key's `validUntil` is now + 4,315 hours (179 days and 19 hours), as in Polymarket's own example, so
+  it ends a few hours before 180 days. RektBull stops at the user's own earlier date (1 to 179 days), and
   the user can end the key at any time.
 - **What Polymarket enforces:** the key can place orders for the wallet; it
   can't withdraw. Revoking it (`revokeSessionSigner`, signed by the user's own
@@ -194,9 +195,12 @@ copying only). Copies are described under "Copy trading" below.
 - **The 24-hour limit holds under concurrency.** The AI's entries and copied buys
   for one key check the limit and write the order under the same lock (advisory
   lock 727047), so two buys can't both pass it.
-- **An answer that isn't final is "unknown".** Polymarket's `matched` and
-  `unmatched` are final; `delayed` (a market's matching delay) and `live` aren't,
-  and no answer at all after the order was sent isn't either (nor is an answer whose result couldn't be recorded).
+- **An answer that isn't final is "unknown".** Polymarket's `matched`, with what it paid and got (`makingAmount` and
+  `takingAmount`), is final, and so is `unmatched` (kept, though Polymarket documents `live`, `matched` and
+  `delayed` for a posted order, and answers a fill-and-kill with no match as an error). `delayed` (a market's matching
+  delay), `live` and a `matched` that doesn't say what filled aren't. Only Polymarket's own refusal is taken as one:
+  a 4xx answer, or one that says `success: false`. No answer at all after the order was sent isn't final, nor is a 5xx
+  (a gateway's 502, 504 or 524 among them), an answer that can't be read, or one whose result couldn't be recorded.
   Such an order is
   `unknown` and counts at its full amount. A minute later the trade service reads
   it from Polymarket by its hash (GET `/data/order/{hash}`, signed with the key's
@@ -234,7 +238,8 @@ The worker ends keys past their stop date every 15 minutes (`polymarket_auto`).
   now + 4,315 hours, per the docs' example).
 - An order signed by RektBull's key with the Deposit Wallet as maker and signer,
   wrapped (ERC-7739) and in the session envelope, is accepted.
-- `makingAmount` in the answer to a matched FAK buy is the pUSD paid.
+- `makingAmount` in the answer to a matched FAK buy is the pUSD paid (Polymarket's POST /order reference documents
+  `makingAmount` and `takingAmount` as base-unit strings, which is how they're read: this is left only to see live).
 
 **When the account's EVM wallet is unlinked** (`src/auth/walletChange.js`), the Session Key ends with it, since it
 acts in that wallet's own account and the account's next wallet isn't that one. The page first says what ends and asks
@@ -448,7 +453,9 @@ never waits.
   buy is still being read back when the trader sells (and copying holds nothing confirmed), nothing is sold and the
   page says so, for the user to sell by hand; the sale isn't tried again once the buy is read back.
 - **Before each order:** the key is active, before the user's stop date and an hour inside Polymarket's term; for a
-  buy, the region check (as for the AI's entries) and no pause. A sale is never stopped by a pause or the region.
+  buy, the region check (as for the AI's entries), no pause and no automatic-trading emergency stop (checked before
+  it's priced and again under the key's hold, just before signing). A sale is never stopped by a pause, the emergency
+  stop or the region: it only ever sells what copying bought, so stopping it would only keep the user in.
 - **Not copied:** a trade read more than `POLYMARKET_COPY_MAX_AGE_S` (5 minutes) after it happened, or made before
   the follow. If the key has ended, the follow's automatic copies are turned off and the user is told.
 - **The fee:** the AI builder code on every automatic copy, buys and sales (1% when it takes liquidity, which a

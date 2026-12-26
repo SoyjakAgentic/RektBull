@@ -7,6 +7,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
 const logger = require('../config/logger');
 const passes = require('../payments/passes');
 const aiAllowance = require('../payments/aiAllowance');
@@ -37,7 +38,7 @@ async function subscribers(venue) {
   if (!VENUES.includes(venue)) throw new Error(`unknown venue ${venue}`);
   const { rows } = await db.query(`SELECT s.account_id, s.max_per_day,
       (SELECT COUNT(*) FROM ai_proposals p WHERE p.account_id = s.account_id AND p.venue = $1 AND p.created_at > now() - interval '24 hours')::int AS today
-    FROM ai_proposal_settings s WHERE s.${venue} = true`, [venue]);
+    FROM ai_proposal_settings s WHERE s.${ident(venue, VENUES)} = true`, [venue]);
   return rows.filter(r => r.today < r.max_per_day);
 }
 

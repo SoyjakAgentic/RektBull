@@ -167,6 +167,8 @@ const env = {
   signerCallers: (process.env.SIGNER_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   signerTermsCallers: (process.env.SIGNER_TERMS_CALLERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   signerDatabaseUrl: process.env.SIGNER_DATABASE_URL || '',
+  // The daily KMS check's own database role (worker only): reads the signing service's records, writes only its results.
+  kmsAuditDatabaseUrl: process.env.KMS_AUDIT_DATABASE_URL || '',
   // EVM: the least out a trade may ask for, below DexScreener's price for it, at most (a second source: its pairs' price,
   // before price impact). A buy is also held to the budget's own price impact.
   checksMaxPriceGapBps: int(process.env.CHECKS_MAX_PRICE_GAP_BPS, 2000),
