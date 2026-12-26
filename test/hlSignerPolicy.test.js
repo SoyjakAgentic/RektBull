@@ -25,7 +25,6 @@ Object.assign(process.env, {
   HL_WEIGHT_PER_MINUTE: '100000', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY,
 });
-require('../src/providers/llama').protocols = async () => [];
 const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const agentKeys = require('../src/hyperliquid/agentKeys');

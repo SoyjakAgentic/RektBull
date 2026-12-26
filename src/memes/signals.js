@@ -78,7 +78,7 @@ function screen(p, s, now = Date.now()) {
   if (ratio > RULES.max_buy_ratio) return no('one-way buying');
   if (facts.change_1h_pct === null || facts.change_1h_pct < RULES.min_change_1h_pct || facts.change_1h_pct > RULES.max_change_1h_pct) return no('the last hour\'s move is outside the limits');
   if (facts.change_24h_pct !== null && facts.change_24h_pct > RULES.max_change_24h_pct) return no('up too far in 24 hours');
-  const bad = require('../services/discover').poolSignals({ ...p, created_at: p.created_at }, now).filter(x => x.level === 'bad');
+  const bad = require('../services/tokenSignals').poolSignals({ ...p, created_at: p.created_at }, now).filter(x => x.level === 'bad');
   if (bad.length) return no(bad[0].text);
   // Turnover (how much trades against the pool, capped at 10x) times buying pressure (capped at 3), nudged by the last hour.
   const score = Math.min(10, facts.volume_24h_usd / facts.liquidity_usd) * Math.min(3, ratio) * (1 + facts.change_1h_pct / 100);
@@ -97,7 +97,7 @@ async function checksFor(chain, token, ageHours) {
     checks.push({ check: 'mint', flags: got.flags, source: got.source });
     if (got.flags.some(f => f.level === 'bad' || f.level === 'warn')) return { ok: false, why: got.flags[0].text, checks };
   } else {
-    const f = await require('../services/discover').flags({ chain, token });
+    const f = await require('../services/tokenSignals').flags({ chain, token });
     if (f.not_checked) return { ok: false, why: `GoPlus couldn't be read: ${f.not_checked}`, checks };
     checks.push({ check: 'goplus', flags: f.flags, facts: f.facts, source: f.source });
     const bad = f.flags.filter(x => x.level === 'bad');

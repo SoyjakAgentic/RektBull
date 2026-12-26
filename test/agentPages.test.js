@@ -9,7 +9,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
-require('../src/providers/llama').protocols = async () => [];
 const agentPage = require('../src/pages/agentPage');
 const { fill } = require('../src/payments/catalog');
 
@@ -21,7 +20,7 @@ const graph = html => [...html.matchAll(/<script type="application\/ld\+json">([
 const plain = html => html.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<[^>]+>/g, ' ').replace(/&#39;/g, '\'').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 
 test('a page for each agent, written for a real search', async () => {
-  assert.deepEqual(agentPage.list().map(a => a.slug), ['wallet-checkup', 'wallet-guardian', 'claim-assistant', 'token-watch', 'launch-safety', 'dao-votes', 'yield-watch', 'meme-watch', 'graduation-watch', 'new-graduations', 'wallet-tracker', 'perps-guard', 'trading-agent', 'group-guard', 'channel-poster', 'contract-audit']);
+  assert.deepEqual(agentPage.list().map(a => a.slug), ['wallet-checkup', 'wallet-guardian', 'claim-assistant', 'token-watch', 'launch-safety', 'meme-watch', 'graduation-watch', 'new-graduations', 'wallet-tracker', 'perps-guard', 'trading-agent', 'group-guard', 'channel-poster', 'contract-audit']);
   const titles = new Set();
   for (const { id, slug } of agentPage.list()) {
     const p = agentPage.PAGES[id];

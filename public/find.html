@@ -11,14 +11,14 @@
 
   <section class="pagehead">
     <div class="wrap">
-      <span class="eyebrow"><a href="/opportunities">Opportunities</a> · Find money</span>
-      <h1>Money you're <em>owed</em>, and money that could earn more</h1>
-      <p>Airdrops and rewards your wallet hasn't claimed, verified onchain, and where your stablecoins and ETH could earn more. Checking is free; you pay a share only of what you claim through RektBull.</p>
-      <nav class="jump" aria-label="On this page"><a href="#find-card">Unclaimed rewards</a><a href="#yield-card">Yield</a><a href="#fee-card">What it costs</a><a href="#programs-card">Airdrops checked</a></nav>
+      <span class="eyebrow">Find money</span>
+      <h1>Money you're <em>owed</em></h1>
+      <p>Airdrops and rewards your wallet hasn't claimed, verified onchain. Checking is free; you pay a share only of what you claim through RektBull.</p>
+      <nav class="jump" aria-label="On this page"><a href="#find-card">Unclaimed rewards</a><a href="#fee-card">What it costs</a><a href="#programs-card">Airdrops checked</a></nav>
     </div>
   </section>
   <main class="tool">
-    <p class="notice" role="note"><strong>Not financial advice.</strong> Finding money you can claim and showing where your stablecoins and ETH could earn more are facts about what is onchain today, not recommendations. Rates change every block, every venue carries smart-contract risk, and you decide and sign each move yourself.</p>
+    <p class="notice" role="note"><strong>Not financial advice.</strong> Finding money you can claim is a fact about what is onchain today, not a recommendation. You decide and sign each claim yourself.</p>
     <!--svc:claims--><section class="card" id="find-card">
       <h2>Find airdrops and rewards you haven't claimed</h2>
       <p class="muted">Rewards from Merkl campaigns (Uniswap, Aave, Morpho, Euler and many more) on six chains, and airdrops RektBull has checked. Each one is verified onchain before it's shown: the proof, the distributor's root, and whether it's already claimed.</p>
@@ -39,26 +39,6 @@
       <p id="c-msg" class="msg"></p>
     </section><!--/svc:claims-->
 
-    <!--svc:yield--><section class="card" id="yield-card">
-      <h2>Earn more on what you hold</h2>
-      <p class="muted">Stablecoins and ETH on Ethereum, Base and Arbitrum, in Aave, Compound and Spark. RektBull reads each venue's rate from its own contracts and proposes only the moves that pass its rules at today's rates and gas: the destination must take deposits, be less than 95% borrowed, pay at least 1 point more, earn back its gas and fee within 30 days, and leave no protocol with more than 60% of your yield money.</p>
-      <div class="grid">
-        <label class="wide">Wallet address
-          <input id="y-wallet" placeholder="0x…" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row"><button id="y-check" class="primary">Check for free</button><button id="y-proposals">Show proposals (Safety Pro)</button></div>
-      <p id="y-msg" class="msg"></p>
-      <div id="y-result" hidden></div>
-      <div id="y-move" hidden>
-        <h3>Your move</h3>
-        <div id="y-move-summary"></div>
-        <div class="row"><button id="y-send" class="primary">Move with my wallet</button><button id="y-cancel">Cancel</button></div>
-        <p id="y-move-msg" class="msg"></p>
-      </div>
-      <details class="small"><summary>Today's rates</summary><div id="y-rates" class="muted">Loading…</div></details>
-      <p class="small muted">Not advice: rates change every block, and every venue carries smart-contract risk. You sign each move yourself; withdrawals to your wallet are always free. Each move RektBull prepares carries a 0.1% fee, shown before you sign.</p>
-    </section><!--/svc:yield-->
 
     <section class="card" id="fee-card">
       <h2>What it costs</h2>
@@ -80,16 +60,12 @@
 
     <section class="card" id="account-card">
       <h2>Your wallet</h2>
-      <p class="muted small">Connect the wallet you're claiming or moving for, to sign. Sign in (free) for more checks a day; Safety Pro (on the <a href="/safety#pro-card">Safety page</a>) for yield proposals.</p>
+      <p class="muted small">Connect the wallet you're claiming for, to sign. Sign in (free) for more checks a day.</p>
       <div id="wallets" class="row"></div>
       <button id="signin" disabled>Sign in with this wallet</button>
       <p id="connect-msg" class="msg"></p>
     </section>
 
-    <section class="card">
-      <h2>For bots and AI agents</h2>
-      <p class="muted small"><code>POST /v1/claims/check</code> with <code>{"wallet"}</code> (free, limited per day); <code>POST /v1/claims/prepare</code> with <code>{"wallet", "chain", "ids"}</code> returns the calls to sign; <code>POST /v1/claims/{id}/confirm</code> with <code>{"tx_hashes"}</code>. Yield: <a href="/v1/yield/rates"><code>GET /v1/yield/rates</code></a>; <code>POST /v1/yield/wallet</code> with <code>{"wallet"}</code>; with Safety Pro, <code>POST /v1/yield/proposals</code> and <code>POST /v1/yield/moves/prepare</code> with <code>{"wallet", "chain", "asset", "from", "to", "amount_usd" | "all"}</code> (no <code>to</code>: a free withdrawal to the wallet). The airdrops covered: <a href="/v1/claims/programs"><code>/v1/claims/programs</code></a>.</p>
-    </section>
   </main>
 
   <!--#footer:Found means verified in these sources, not a promise of value.-->
@@ -97,6 +73,5 @@
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
   <script src="/find.js"></script>
-  <script src="/yield.js"></script>
 </body>
 </html>

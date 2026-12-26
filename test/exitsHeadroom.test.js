@@ -108,7 +108,6 @@ test('which requests are protective: sales, closes, stops, cancels, stops of aut
     req('POST', '/v1/trading/trades', { side: 'buy' }),
     req('POST', '/v1/admin/referrals/withdrawals/1/review'),
     req('POST', '/v1/admin/stops/1/cancel'),
-    req('POST', '/mcp'),
   ];
   for (const r of yes) assert.equal(isProtective(r), true, `${r.method} ${r.path} ${JSON.stringify(r.body)}`);
   for (const r of no) assert.equal(isProtective(r), false, `${r.method} ${r.path} ${JSON.stringify(r.body)}`);

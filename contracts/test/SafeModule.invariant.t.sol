@@ -4,7 +4,7 @@ pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
 import {RektBullSafeModule} from "../contracts/RektBullSafeModule.sol";
 import {RektBullTradeRouter} from "../contracts/RektBullTradeRouter.sol";
-import {MockSafe} from "../contracts/test/YieldMocks.sol";
+import {MockSafe} from "../contracts/test/SafeMocks.sol";
 
 /**
  * Drives the Safe Module with random sequences: Safe owners setting and revoking sessions, enabling and

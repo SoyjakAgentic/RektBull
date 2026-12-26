@@ -143,7 +143,7 @@ Code side of the same list:
 ## 5. The browser signing guard
 
 Transactions and typed data the user's wallet signs are prepared by the API and signed as sent (`public/common.js`,
-`public/trade.js`, and the typed data in `cow.js`, `trade.js`, `evm-orders.js`, `governance.js`, `predictions.js`). A
+`public/trade.js`, and the typed data in `cow.js`, `trade.js`, `evm-orders.js`, `predictions.js`). A
 compromised API could ask users to sign an unlimited approval or a Permit2 permit to an attacker; today only the
 wallet's own prompt stands in the way.
 
@@ -391,7 +391,7 @@ without the cap.
 ## 10. Deleting data while a permission is being made
 
 Found in CodeRabbit's review of PR #185. Deleting an account's data (`deleteMine` in `src/privacy/myData.js`) is refused
-while a trade or yield permission, an open order, a Hyperliquid or Aster grant or a Polymarket Session Key is on, but
+while a trade permission, an open order, a Hyperliquid or Aster grant or a Polymarket Session Key is on, but
 it checks before its own transaction: one being made at that moment (an Aster grant request already sent, a Polymarket
 authorisation that later turns its pending key on) can be saved after the check, and the deletion goes ahead with it
 on. The fix: take a lock on the account row in the deletion's transaction, run the checks inside it, and have every
@@ -491,7 +491,7 @@ each phase behind a gate:
   user's own wallets (never a shared deposit balance), Pro tools sold as prepaid passes (never a monthly pull).
 
 **The external audit** (docs/AUDIT_BRIEF.md): nothing may hold real funds until it's done. It covers the Trade Router's
-H-1 fix, the Safe Module (never audited), the Yield Router's fixes, the Meme Router, the Meme and DEX budgets with the 0x
+H-1 fix, the Safe Module (never audited), the Meme Router, the Meme and DEX budgets with the 0x
 route, and the Solana order program (perhaps a separate Solana firm). Owner: book it; code: freeze the commit.
 
 **Owner's decisions:** the region everything runs in, before the first deploy (docs/DEPLOY.md, "Choosing the region"; none

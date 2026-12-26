@@ -4,10 +4,9 @@
  *
  * Every agent runs a check a desk already has; nothing is built twice. Three
  * agents are new schedules run here (the wallet checkup, the claim assistant
- * and the token watch). Four were already running elsewhere and only take
+ * and the token watch). Two were already running elsewhere and only take
  * their switch (and, for the wallet guardian, its schedule) from here: the
- * wallet guardian (services/monitor), DAO votes (services/governance), the
- * yield watch (yield/risk) and the trading agent's exits (trade/exits).
+ * wallet guardian (services/monitor) and the trading agent's exits (trade/exits).
  *
  * What an agent never does: decide a fact, sign, or move money. Alerts carry
  * the reasons with their sources; a check that couldn't run says so.
@@ -53,7 +52,7 @@ const RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 const AGENTS = [
   {
     id: 'wallet_checkup', name: 'Wallet Checkup', was: 'Crypto Assistant', desk: { name: 'Home', href: '/' },
-    does: 'Runs the free checkup on your wallet: approvals worth revoking, unclaimed rewards, idle stablecoins and ETH, and DAO votes. Sends you the result, with each part\'s source.',
+    does: 'Runs the free checkup on your wallet: approvals worth revoking and unclaimed rewards. Sends you the result, with each part\'s source.',
     alerts: 'A summary after each run (weekly), or only when something changed (daily).',
     plan: 'free', every: [24, 168], default_every: 168, default_on: false, runs_here: true, wallets: 'signed_in',
   },
@@ -80,18 +79,6 @@ const AGENTS = [
     does: `Checks up to ${LAUNCH_SAFETY_MAX} new tokens for a bundled launch: early buyers funded from the same wallet, links back to the deployer, and how much they bought. Then keeps watching those wallets.`,
     alerts: 'When a bundle is found, and when its wallets start selling.',
     plan: 'pro', every: [6, 24], default_every: 6, default_on: false, runs_here: true, wallets: 'none',
-  },
-  {
-    id: 'dao_votes', name: 'DAO Votes', was: 'DAO Governance Digest', desk: { name: 'Governance', href: '/governance' },
-    does: 'Watches the DAOs your watched wallets can vote in, on Snapshot and onchain governors, and writes a plain-English summary of any proposal on request.',
-    alerts: 'When a vote opens that you can cast, and a day before it closes if you haven\'t voted.',
-    plan: 'pro', every: [], default_every: 1, default_on: true, runs_here: false, wallets: 'watched',
-  },
-  {
-    id: 'yield_watch', name: 'Yield Watch', was: 'Yield Rebalance Advisor', desk: { name: 'Find money', href: '/find#yield-card' },
-    does: 'Watches the lending venues your watched wallets use (Aave v3, Compound v3, Spark) for exploits, runs, frozen markets and broken oracles. Proposals to move are prepared on the desk for your wallet to sign.',
-    alerts: 'When a venue you hold turns risky, with "withdraw now" when it\'s critical.',
-    plan: 'pro', every: [], default_every: 1 / 12, default_on: true, runs_here: false, wallets: 'watched',
   },
   {
     id: 'meme_watch', name: 'Meme Watch', was: 'Meme Coin Trader (alerts and a ready-made sell)', desk: { name: 'Launches', href: '/launches' },
@@ -384,7 +371,7 @@ const RUNNERS = {
   async meme_watch({ account, row }) {
     const ls = require('./launchSafety');
     const dexscreener = require('../providers/dexscreener');
-    const discover = require('./discover');
+    const tokenSignals = require('./tokenSignals');
     const { CHAINS } = require('./launches');
     const { TRADE_CHAINS } = require('../trade/chains');
     const settings = await require('../trade/rules').settingsFor(account.id);
@@ -473,7 +460,7 @@ const RUNNERS = {
         // what the mint says (a freeze or mint authority set again, or still set).
         const f = pos.chain === 'solana'
           ? { ...((await require('./solanaLaunches').mintFlags([pos.token]))[pos.token] || { not_checked: 'the mint couldn\'t be read' }) }
-          : await discover.flags(token);
+          : await tokenSignals.flags(token);
         const flagSource = pos.chain === 'solana' ? 'Solana RPC (the mint)' : 'GoPlus';
         if (f.not_checked) notChecked.push(`${name()}: ${flagSource} ${f.not_checked}`);
         else {

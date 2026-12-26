@@ -13,10 +13,6 @@ const FREE_LIMITS = {
   approval_preview: { account: 10, anonymous: 3 },
   claims_check: { account: 30, anonymous: 5 },
   claims_prepare: { account: 30, anonymous: 10 },
-  yield_wallet: { account: 30, anonymous: 5 },
-  yield_prepare: { account: 30, anonymous: 10 },
-  governance_check: { account: 60, anonymous: 10 },
-  discover_flags: { account: 100, anonymous: 20 },
   portfolio: { account: 30, anonymous: 5 },
 };
 

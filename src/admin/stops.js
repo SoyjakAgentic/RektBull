@@ -8,8 +8,6 @@
  *                 sent; trades already queued are cancelled, not delayed (a
  *                 trade sent later would be at a different price). Trades
  *                 already sent are still confirmed.
- *   auto_yield    no automatic yield deposits or moves are sent; moves
- *                 already sent are still confirmed.
  */
 const settings = require('./settings');
 
@@ -17,10 +15,6 @@ const STOPS = {
   auto_trading: {
     name: 'Automatic trading',
     does: 'Stops automatic trades and stop-loss / take-profit exits, and cancels trades waiting to be sent. Users can still trade from their own wallet, and can always revoke.',
-  },
-  auto_yield: {
-    name: 'Automatic yield moves',
-    does: 'Stops automatic yield deposits and moves. Users can still withdraw and move from their own wallet, and can always revoke.',
   },
 };
 

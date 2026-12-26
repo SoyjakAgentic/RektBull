@@ -11,7 +11,7 @@ const claude = require('../ai/claude');
 async function summary(days = 30) {
   const d = Math.min(Math.max(Number(days) || 30, 1), 365);
   const q = (sql, params = []) => db.query(sql, [d, ...params]).then(r => r.rows);
-  const [money, runs, failed, passes, accounts, active, claimFees, yieldFees, ai] = await Promise.all([
+  const [money, runs, failed, passes, accounts, active, claimFees, ai] = await Promise.all([
     q(`SELECT
          COALESCE(sum(delta_cents) FILTER (WHERE reason = 'deposit' AND ref LIKE 'deposit:%'), 0)::bigint AS deposits_cents,
          COALESCE(sum(delta_cents) FILTER (WHERE reason = 'deposit' AND ref LIKE 'nowpayments:%'), 0)::bigint AS hosted_checkout_cents,
@@ -29,7 +29,6 @@ async function summary(days = 30) {
     q(`SELECT count(*)::int AS total, count(*) FILTER (WHERE created_at > now() - make_interval(days => $1))::int AS new FROM accounts`),
     db.query(`SELECT count(DISTINCT account_id)::int AS n FROM passes WHERE starts_at <= now() AND ends_at > now()`).then(r => r.rows),
     q(`SELECT count(*)::int AS paid FROM claims WHERE fee_paid IS NOT NULL AND created_at > now() - make_interval(days => $1)`),
-    q(`SELECT count(*)::int AS paid FROM yield_moves WHERE fee_paid_raw IS NOT NULL AND created_at > now() - make_interval(days => $1)`),
     claude.usageReport(d),
   ]);
   const m = money[0];
@@ -44,8 +43,8 @@ async function summary(days = 30) {
     revenue: {
       total_cents: Number(m.deposits_cents) + Number(m.hosted_checkout_cents) + x402,
       deposits_cents: Number(m.deposits_cents), hosted_checkout_cents: Number(m.hosted_checkout_cents), x402_cents: x402,
-      claim_fees_paid: claimFees[0].paid, yield_fees_paid: yieldFees[0].paid,
-      source: 'credit_ledger (deposits, hosted checkouts), runs (x402), claims and yield_moves (fees paid in the claimed or moved token; counted, not priced)',
+      claim_fees_paid: claimFees[0].paid,
+      source: 'credit_ledger (deposits, hosted checkouts), runs (x402), claims (fees paid in the claimed token; counted, not priced)',
     },
     spent_from_credits: { runs_cents: Number(m.credits_on_runs_cents), passes_cents: Number(m.credits_on_passes_cents), refunded_cents: Number(m.refunded_cents), adjustments_cents: Number(m.adjustments_cents), source: 'credit_ledger' },
     runs: runs.map(r => ({ ...r, cents: Number(r.cents) })), failed_runs: failed,

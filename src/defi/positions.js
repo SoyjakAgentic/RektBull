@@ -1,5 +1,5 @@
 /**
- * A wallet's yield positions on every venue and chain, and what sits idle
+ * A wallet's DeFi lending positions (Aave v3, Compound v3, Spark) on every venue and chain, for the portfolio, and what sits idle
  * in it, in tokens and dollars (Aave's oracle prices). Read onchain in one
  * Multicall3 batch per chain. Anything that couldn't be read is listed in
  * `not_read`, never assumed to be zero.
@@ -8,7 +8,18 @@ const { ethers } = require('ethers');
 const { multicall } = require('../services/approvals');
 const rpc = require('../providers/rpc');
 const venues = require('./venues');
-const rates = require('./rates');
+const { cached } = require('../lib/cache');
+
+const ORACLE = new ethers.Interface(['function getAssetPrice(address asset) view returns (uint256)']);
+/** An asset's price in dollars from the chain's Aave oracle (USD, 8 decimals; cached a minute). */
+function priceUsd(chain, asset) {
+  return cached(`defi:price:${chain}:${asset}`, 60, async () => {
+    const token = venues.tokenOf(chain, asset);
+    const [p] = await multicall(chain, [{ target: venues.CHAINS[chain].aaveOracle, iface: ORACLE, fn: 'getAssetPrice', args: [token.address] }]);
+    if (!p.ok) throw new Error(`Aave's oracle on ${chain} couldn't price ${asset}`);
+    return Number(BigInt(p.value[0])) / 1e8;
+  });
+}
 
 const ERC20 = new ethers.Interface(['function balanceOf(address) view returns (uint256)']);
 const VAULT = new ethers.Interface(['function balanceOf(address) view returns (uint256)', 'function convertToAssets(uint256) view returns (uint256)']);
@@ -25,7 +36,7 @@ async function readChain(chain, wallet) {
   try { results = await multicall(chain, reads.map(r => r.call)); } catch (err) {
     return { positions, idle, notRead: [{ chain, what: 'everything', reason: err.message }] };
   }
-  const price = async asset => rates.priceUsd(chain, asset).catch(() => null);
+  const price = async asset => module.exports.priceUsd(chain, asset).catch(() => null);
   for (let i = 0; i < reads.length; i++) {
     const r = reads[i]; const out = results[i];
     const label = r.kind === 'position' ? `${r.v.name} ${r.asset}` : `${r.asset} in the wallet`;
@@ -66,4 +77,4 @@ async function read(wallet, { chains = Object.keys(venues.CHAINS) } = {}) {
   };
 }
 
-module.exports = { read };
+module.exports = { read, priceUsd };

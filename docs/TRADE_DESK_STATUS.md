@@ -22,7 +22,6 @@ are done. The launch as a whole (the Safety desk, the site, deployment, legal):
 
 The Trade Router passed (November 2026). Still to audit ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), section 1):
 
-- `RektBullYieldRouter.sol`, again, with its changes since November 2026;
 - `RektBullMemeRouter.sol`;
 - the Solana order program, with budgets and its DEX venues (`dex_buy`, `dex_sell`);
 - `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol`;
@@ -37,7 +36,6 @@ Each is off until its steps are done. The steps are the owner's unless they say 
 | Feature | Waits for | Then | Details |
 |---|---|---|---|
 | Automatic trading on the Trade Router: Base, then Ethereum and Arbitrum | Real-wallet testing | Deploy each router from your hardware wallet (the scripts are ready and rehearsed); the KMS session key and the trade service, with one Base Sepolia transaction signed by it; `SESSION_KEY_ADDRESS` and `AUTO_TRADING_NETWORKS`; `_DEPLOY_TRADE=true` | [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md), [LAUNCH_PLAN.md](LAUNCH_PLAN.md) section 8 |
-| Automatic yield rebalancing | The Yield Router's re-audit | Deploy it, set `YIELD_ROUTERS`, test with MetaMask's EIP-7702 prompt, the setup page (code, section 4), `YIELD_AUTO_ENABLED`, the legal review | [YIELD_ROUTER.md](YIELD_ROUTER.md) |
 | Limit orders, stop-losses and take-profits on BNB Chain and Base (the Meme Router) | The audit | Deploy it; the executor's KMS key; `MEME_ORDERS_ENABLED`, `MEME_ROUTERS`, `MEME_ORDERS_EXECUTOR` | [MEME_ROUTER.md](MEME_ROUTER.md) |
 | Solana orders, the graduation sniper and automatic copy buys on Solana | The audit | The program's keypair made offline; deployed from your hardware wallet, then made final; the lookup table; the executor's KMS key; a devnet run; the Yellowstone stream; a few days of watching graduations before setting the sniper's defaults | [SOLANA_ORDERS.md](SOLANA_ORDERS.md) "Deploying", [SNIPER.md](SNIPER.md) "Before switching it on" |
 | The sniper and automatic copy buys on BNB Chain and Base launchpads | The audit | Deploy the Meme Budgets contract; `MEME_BUDGETS_ENABLED`, `MEME_BUDGETS`, `MEME_BUDGETS_EXECUTOR`, `KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION` | [SNIPER.md](SNIPER.md) "BNB Chain and Base" |
@@ -55,7 +53,6 @@ Each is off until its steps are done. The steps are the owner's unless they say 
 
 | Item | Notes |
 |---|---|
-| The setup page for automatic yield rebalancing | The API is built |
 | Zora and Flaunch coins in budgets (Base) | They trade only through their own v4 hooks, priced in other coins: a two-step buy and a reviewed hook, decided separately ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)) |
 | Aster: Points on its fills, take-profit and stop-loss from the page, Telegram commands | [ASTER.md](ASTER.md), "Not yet" |
 | Signing in the Telegram Mini App without leaving Telegram (WalletConnect) | Waits for the owner's decision on its licence ([MOBILE.md](MOBILE.md)) |
