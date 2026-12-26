@@ -512,8 +512,8 @@ async function send(row, built, { exit = false, lease = readLease.UNFENCED, pric
     if (!answer.success) return await finish(row, 'failed', { error: `Polymarket refused it: ${answer.errorMsg || answer.error || 'no reason given'}` });
     // 'delayed' or 'live': it may still fill, so it counts in full until auto.reconcile() reads it (audit B, finding 6).
     if (!auto.finalAnswer(answer)) return await finish(row, 'unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking.` });
-    const making = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
-    const taking = answer.status === 'matched' ? Number(answer.takingAmount || 0) / 1e6 : 0;
+    const making = answer.status === 'matched' ? Number(answer.makingAmount) / 1e6 : 0;
+    const taking = answer.status === 'matched' ? Number(answer.takingAmount) / 1e6 : 0;
     const [usd, shares] = built.summary.side === 'BUY' ? [making, taking] : [taking, making];
     if (!(usd > 0)) return await finish(row, 'unfilled', { order_id: answer.orderID, filled_usd: 0, filled_shares: 0 });
     return await finish(row, 'filled', { order_id: answer.orderID, filled_usd: usd, filled_shares: shares });
