@@ -7,26 +7,14 @@
   const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain', solana: 'Solana' };
   const nameOf = c => CHAIN_NAMES[c] || c;
 
-  /* ── prices, from the catalog and the trade desk's settings ── */
-  const pts = n => `${n} point${n === 1 ? '' : 's'}`;
+  /* ── fees, from the catalog and the trade desk's settings ── */
   const pct = bps => `${bps / 100}%`;
   const set = (id, text) => { const e = $(id); if (e && text) e.textContent = text; };
   catalog.ready.then(() => {
-    const p = catalog.products;
-    if (p.token_quick_check) set('p-safety', `Quick check: ${pts(p.token_quick_check.points)} or ${p.token_quick_check.price_usd}`);
-    const proLower = p.airdrop_claim && p.airdrop_claim.pro_fee_bps < p.airdrop_claim.fee_bps;
-    if (p.airdrop_claim) set('p-find', `Free to check; ${pct(p.airdrop_claim.fee_bps)} of what you claim${proLower ? ` (${pct(p.airdrop_claim.pro_fee_bps)} with Safety Pro)` : ''}`);
-    if (catalog.free_points) set('pr-points', `${catalog.free_points.per_month} free points a month when you sign in with your wallet (free, moves nothing)`);
-    if (p.token_quick_check) set('pr-points-use', `A token quick check is ${pts(p.token_quick_check.points)}`);
-    if (p.pro_30d && p.pro_365d) {
-      const amount = $('pr-pro');
-      amount.replaceChildren(p.pro_30d.price_usd.replace(/\.00$/, ''), ' ', el('small', {}, `for 30 days · ${p.pro_365d.price_usd.replace(/\.00$/, '')} a year`));
-      set('pr-reports', 'An AI allowance every 30 days for AI runs, such as token reports');
-    }
-    if (p.airdrop_claim) {
-      $('pr-claim').replaceChildren(pct(p.airdrop_claim.fee_bps), ' ', el('small', {}, proLower ? `of a claim · ${pct(p.airdrop_claim.pro_fee_bps)} with Safety Pro` : 'of a claim'));
-      if (proLower) set('pr-pro-claim', `A ${pct(p.airdrop_claim.pro_fee_bps)} claim fee instead of ${pct(p.airdrop_claim.fee_bps)}`);
-      else $('pr-pro-claim')?.remove();
+    const claim = catalog.products.airdrop_claim;
+    if (claim) {
+      set('p-find', `Free to check; ${pct(claim.fee_bps)} of what you claim`);
+      $('pr-claim').replaceChildren(pct(claim.fee_bps), ' ', el('small', {}, 'of a claim'));
     }
   });
   api('GET', '/v1/trading/config').then(c => {

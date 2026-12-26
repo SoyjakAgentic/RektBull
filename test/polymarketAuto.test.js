@@ -1,8 +1,8 @@
 /**
  * Automatic Polymarket trading through RektBull's Session Key (polymarket/auto.js):
  * the disclosures, turning it on and off, the limits RektBull keeps, the region
- * check before each order, the order RektBull's key signs, and the fee charged
- * to AI credits only on a fill. Polymarket is a stand-in; keys are made at run
+ * check before each order, and the order RektBull's key signs (paid only by the
+ * AI builder fee Polymarket takes from fills). Polymarket is a stand-in; keys are made at run
  * time. The database parts need TEST_DATABASE_URL.
  */
 const test = require('node:test');
@@ -13,7 +13,7 @@ const { ethers } = require('ethers');
 const sessionKey = ethers.Wallet.createRandom();
 const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '',
+  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '',
   POLYMARKET_ENABLED: 'true', POLYMARKET_AUTO_ENABLED: 'true', POLYMARKET_SESSION_ADDRESS: sessionKey.address,
   POLYMARKET_BUILDER_CODE: '0x' + 'aa'.repeat(32), POLYMARKET_AI_BUILDER_CODE: '0x' + 'bb'.repeat(32),
   POLYMARKET_BUILDER_API_KEY: 'k', POLYMARKET_BUILDER_API_SECRET: 'c2VjcmV0', POLYMARKET_BUILDER_API_PASSPHRASE: 'p',
@@ -32,18 +32,15 @@ test('the disclosures name the duration, who keeps the limits, what it does, the
   assert.match(d.what_it_does, /The AI's entries: buys/); assert.match(d.what_it_does, /10 points/); assert.match(d.what_it_does, /at least \$25/); assert.match(d.what_it_does, /never sold for you/);
   assert.match(d.what_it_does, /Copies of traders you follow/); assert.match(d.what_it_does, /what copying bought/); assert.match(d.what_it_does, /never sells anything else you hold/);
   assert.match(d.limits, /traders copied/);
-  assert.match(d.fee, /copies don't/);
-  assert.match(d.fee, /AI builder fee of 1% of what fills/); assert.match(d.fee, /automation fee of 1% of what fills, at least \$0\.25/);
+  assert.match(d.fee, /AI builder fee of 1% of what fills, on every automated order \(the AI's entries and copies/);
+  assert.doesNotMatch(d.fee, /AI credits|automation fee/, 'the builder fee on fills is the only fee');
   assert.match(d.fee, /Nothing is charged for an order that doesn't fill/);
   assert.match(d.most_you_can_lose, /Polymarket wallet\..* Trading is risky: only use money you can afford to lose\.$/);
   assert.match(d.servers, /checks your country/);
 });
 
-test('the fee: 1% of what filled, never under $0.25', () => {
-  assert.equal(auto.feeFor(10), 0.25);
-  assert.equal(auto.feeFor(25), 0.25);
-  assert.equal(auto.feeFor(100), 1);
-  assert.equal(auto.feeFor(1234.56), 12.35);
+test('no fee of RektBull\'s own: Polymarket takes the AI builder fee from fills', () => {
+  assert.equal(auto.feeFor, undefined);
 });
 
 test('the checks before each order: active, before the stop date, inside Polymarket\'s term, an allowed country', async () => {
@@ -86,8 +83,6 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
   const WALLET = ethers.Wallet.createRandom().address;
 
   const { rows: [acct] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'a1'.repeat(20)}') RETURNING *`);
-  await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
-
   await t.test('it refuses without the user accepting, under the $25 minimum, or a stop date past Polymarket\'s term', async () => {
     await assert.rejects(auto.start(acct, { max_order_usd: 50, max_day_usd: 100, stop_days: 30 }, { country: 'MX' }), err => err.code === 'not_accepted');
     await assert.rejects(auto.start(acct, { accept: true, max_order_usd: 10, max_day_usd: 100, stop_days: 30 }, { country: 'MX' }), /\$25/);
@@ -155,8 +150,7 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     const { rows: [o] } = await db.query('SELECT * FROM polymarket_auto_orders WHERE forecast_id = $1', [fid]);
     assert.equal(o.status, 'filled');
     assert.equal(Number(o.filled_usd), 50);
-    assert.equal(Number(o.fee_usd), 0.5, '1% of $50');
-    assert.equal(o.fee_paid_from, 'allowance');
+    assert.equal('fee_usd' in o, false, 'no AI credits: the AI builder fee on the fill is the only fee');
   });
 
   await t.test('the same forecast is never traded twice for a user; the 24-hour limit cuts the next entry', async () => {
@@ -168,7 +162,6 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(await auto.fromForecast(forecast(f2), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), 1);
     const { rows: [o] } = await db.query('SELECT * FROM polymarket_auto_orders WHERE forecast_id = $1', [f2]);
     assert.equal(Number(o.amount_usd), 30, '$80 a day less the $50 already filled');
-    assert.equal(Number(o.fee_usd), 0.3);
     const f3 = await addForecast();
     assert.equal(await auto.fromForecast(forecast(f3), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), 0, 'nothing left today');
     assert.equal(sent.length, 2);
@@ -183,17 +176,14 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     assert.equal(sent.length, 2);
     matched = 0;
     const u = await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
-    assert.equal(u.status, 'unfilled'); assert.equal(u.fee_usd, null);
+    assert.equal(u.status, 'unfilled');
     matched = 50e6;
   });
 
-  await t.test('from a blocked country, or with no AI credits, nothing is placed', async () => {
+  await t.test('from a blocked country, nothing is placed', async () => {
     await auto.overview(acct, 'US');
     assert.equal(await auto.fromForecast(forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), 0);
     await auto.overview(acct, 'MX');
-    await db.query(`UPDATE passes SET ends_at = now() - interval '1 minute' WHERE account_id = $1`, [acct.id]);
-    assert.equal(await auto.fromForecast(forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 }), 0);
-    await db.query(`UPDATE passes SET ends_at = now() + interval '30 days' WHERE account_id = $1`, [acct.id]);
     assert.equal(sent.length, 3, 'only the unfilled one above was sent');
   });
 
@@ -204,7 +194,7 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
     const post = pm.http.post;
     pm.http.post = async (url, body, opts) => { await post(url, body, opts); return { status: 200, data: { success: true, orderID: '0xd', status: 'delayed', makingAmount: '0' } }; };
     const d = await auto.place(sess, forecast(await addForecast()), { side: 'Yes', assetId: book.asset_id, priceLimit: 0.6 });
-    assert.equal(d.status, 'unknown'); assert.ok(d.unknown_at); assert.equal(d.fee_usd, null);
+    assert.equal(d.status, 'unknown'); assert.ok(d.unknown_at);
     assert.equal(await auto.usedToday(sess.id), 50, 'counted at its full amount');
     // No answer at all, after it was sent.
     pm.http.post = async (url, body, opts) => { await post(url, body, opts); throw new Error('socket hang up'); };

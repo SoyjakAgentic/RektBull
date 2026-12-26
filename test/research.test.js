@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, ...(DB ? { DATABASE_URL: DB } : {}) });
 const llama = require('../src/providers/llama');
 const research = require('../src/services/research');
 const claude = require('../src/ai/claude');

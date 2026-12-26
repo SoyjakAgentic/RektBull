@@ -13,7 +13,7 @@
   const when = t => new Date(t).toLocaleString();
 
   async function load() {
-    if (!RB.signedIn()) { $('auto-about').textContent = 'Sign in with an EVM wallet to see automatic AI trading (part of Safety Pro).'; return; }
+    if (!RB.signedIn()) { $('auto-about').textContent = 'Sign in with an EVM wallet to see automatic AI trading.'; return; }
     try {
       const o = await api('GET', '/v1/polymarket/auto');
       const live = o.session && ['pending', 'active'].includes(o.session.status) ? o.session : null;
@@ -36,7 +36,7 @@
       $('auto-orders').replaceChildren(...o.orders.map(r => el('tr', {},
         el('td', {}, when(r.created_at)), el('td', {}, r.market), el('td', {}, `${r.outcome} at up to ${Math.round(r.price_limit * 1000) / 10}¢`),
         el('td', { class: 'num' }, `$${r.amount_usd}`), el('td', { class: 'num' }, r.filled_usd === null ? '—' : `$${r.filled_usd.toFixed(2)}`),
-        el('td', { class: 'num' }, r.fee_usd === null ? '—' : `$${r.fee_usd.toFixed(2)}`), el('td', {}, r.status, r.error ? el('div', { class: 'sub' }, r.error) : ''))));
+        el('td', {}, r.status, r.error ? el('div', { class: 'sub' }, r.error) : ''))));
     } catch (err) { say('auto-msg', err.message, 'bad'); }
   }
 

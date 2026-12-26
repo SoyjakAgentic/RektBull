@@ -7,8 +7,8 @@
  * agent settings (switches, schedules, watched tokens, last runs),
  * trading safety settings, free-use counters and pending
  * codes. It keeps what other records depend on, tied to the wallet address:
- * credits, top-ups, deposits, passes, paid runs, claims, and trades made through
- * RektBull (a payment or trade record has to say who it was for). Anything
+ * claims and trades made through RektBull (a fee or trade record has to say
+ * who it was for). Anything
  * onchain is public and can't be deleted by anyone.
  */
 const db = require('../config/db');
@@ -18,12 +18,6 @@ class DataRefused extends Error {
 }
 
 const TABLES = {
-  credit_ledger: 'SELECT delta_cents, reason, ref, created_at FROM credit_ledger WHERE account_id = $1 ORDER BY created_at',
-  invoices: 'SELECT id, status, chain, token, amount_cents, paid_cents, deposit_address, product, created_at, expires_at FROM invoices WHERE account_id = $1 ORDER BY created_at',
-  deposits: 'SELECT chain, token, tx_hash, from_address, amount_cents, status, seen_at, credited_at FROM deposits WHERE account_id = $1 ORDER BY seen_at',
-  passes: 'SELECT product, starts_at, ends_at FROM passes WHERE account_id = $1 ORDER BY starts_at',
-  runs: 'SELECT product, payment_method, price_cents, status, input, created_at FROM runs WHERE account_id = $1 ORDER BY created_at',
-  monthly_counters: `SELECT key, period, allowance, used FROM period_usage WHERE subject = 'account:' || $1 ORDER BY period`,
   trade_settings: 'SELECT * FROM trade_settings WHERE account_id = $1',
   trade_proposals: 'SELECT * FROM trade_proposals WHERE account_id = $1 ORDER BY created_at',
   positions: 'SELECT chain, token, amount_raw, cost_usd, updated_at FROM positions WHERE account_id = $1',
@@ -36,7 +30,6 @@ const TABLES = {
   alert_channels: 'SELECT kind, label, target, min_severity, verified_at, disabled_at FROM alert_channels WHERE account_id = $1',
   telegram_trading: 'SELECT enabled, updated_at FROM telegram_trading WHERE account_id = $1',
   ai_agents: 'SELECT agent, enabled, every_hours, settings, last_run_at, last_result, last_error, updated_at FROM agent_settings WHERE account_id = $1 ORDER BY agent',
-  hosted_checkouts: 'SELECT gateway, amount_cents, product, status, pay_currency, created_at, paid_at FROM hosted_invoices WHERE account_id = $1 ORDER BY created_at',
   aster_auto_grants: 'SELECT g.wallet, g.agent_address, g.valid_until, g.max_trade_usd, g.max_day_usd, g.max_leverage, g.markets, g.opt_ins, g.terms, g.status, g.created_at, g.ended_at FROM aster_auto_grants g WHERE g.account_id = $1 ORDER BY g.created_at',
   aster_agent_keys: 'SELECT address, status, created_at, ready_at, granted_at, ended_at, disabled_at FROM aster_agent_keys WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_follows: 'SELECT leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by, status, created_at, stopped_at FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY created_at',
@@ -106,7 +99,7 @@ async function deleteMine(account, { confirm } = {}) {
     await run('evm_orders', 'DELETE FROM meme_orders WHERE account_id = $1'); // with their fills
     await run('free_use_counters', `DELETE FROM free_usage WHERE subject = 'account:' || $1`);
     await run('email', 'UPDATE accounts SET email = NULL WHERE id = $1 AND email IS NOT NULL');
-    return { removed, kept: 'Credits, top-ups, deposits, passes, paid runs, claims (with their fees) and trades stay, tied to your wallet address: they are records of payments and trades. Anything onchain is public and permanent.' };
+    return { removed, kept: 'Claims (with their fees) and trades stay, tied to your wallet address: they are records of fees and trades. Anything onchain is public and permanent.' };
   });
 }
 

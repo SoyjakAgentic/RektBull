@@ -31,7 +31,7 @@ const PAGES = {
     faq: [
       ['Does a clean result mean a token is safe?', 'No. The checks look for known patterns (unsellable, taxed, owner powers, flags), not intent. A token can pass every check and still be dumped by its team.'],
       ['Which chains does it cover?', 'Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain and Solana.'],
-      ['What does it cost?', 'It\'s part of Safety Pro ({{price:pro_30d}} for 30 days). A single check without it is {{points:token_quick_check}} free point or {{price:token_quick_check}} on the Safety page.'],
+      ['What does it cost?', 'Nothing: it\'s free for any signed-in wallet, and reads the same check the Trade desk runs before a buy.'],
     ],
   },
   graduation_watch: {
@@ -110,7 +110,7 @@ const PAGES = {
     faq: [
       ['Does it copy trades for me?', 'No. Each alert links the buy on the Trade desk, where every check runs again before your own wallet is asked to sign. RektBull never trades for you from an alert.'],
       ['Which trades does it see?', 'Buys and sells of tokens on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, from the token transfers the chain pushes as they happen (or reads every few seconds where it isn\'t streamed); a trade paid in ETH from a smart-contract wallet isn\'t seen. On Solana, each followed wallet\'s transactions as the chain confirms them, from their own balances before and after: a token in for SOL, a stablecoin or another token out is a buy, and the reverse a sale; a transfer or an airdrop isn\'t a trade.'],
-      ['What does it cost?', 'Following up to 5 wallets is free for any signed-in wallet; Safety Pro follows up to 25. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
+      ['What does it cost?', 'Following up to 25 wallets is free for any signed-in wallet. Trades carry RektBull\'s 1% fee. Nothing here is financial advice.'],
     ],
   },
   launch_safety: {
@@ -127,7 +127,7 @@ const PAGES = {
     faq: [
       ['What is a bundled launch?', 'A token launch where the team, or one person, buys a large share of the supply in the first minutes through many wallets made to look independent, then sells into later buyers. The wallets usually give themselves away by being funded from the same place shortly before the launch.'],
       ['Does a shared funder prove a rug pull?', 'No. It is evidence to weigh, not proof of intent: an exchange paying out withdrawals funds many wallets too, so a funder that has sent thousands of transactions is named as busy and not counted. And a launch with no bundle can still go to zero.'],
-      ['Which chains and what does it cost?', 'Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain and Solana. The agent is part of Safety Pro; a single launch check is {{points:launch_check}} free points or {{price:launch_check}} on the Safety page.'],
+      ['Which chains and what does it cost?', 'Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain and Solana. It\'s free for any signed-in wallet; the Trade desk also runs the same check before a buy of a token under a week old.'],
     ],
   },
   channel_poster: {
@@ -203,7 +203,7 @@ function page(slug, base) {
     {
       '@type': 'WebPage', '@id': `${url}#page`, name: p.title.replace(/ \| RektBull$/, ''), description: p.description, url,
       isPartOf: { '@type': 'WebSite', name: 'RektBull', url: `${base}/` },
-      about: { '@type': 'SoftwareApplication', name: `RektBull ${c.name}`, applicationCategory: c.action ? 'SecurityApplication' : 'FinanceApplication', operatingSystem: c.community ? 'Telegram' : 'Web', description: c.does, offers: { '@type': 'Offer', price: c.offer_usd || (c.plan === 'pro' ? '{{usd:pro_30d}}' : '0'), priceCurrency: 'USD', description: c.price } },
+      about: { '@type': 'SoftwareApplication', name: `RektBull ${c.name}`, applicationCategory: c.action ? 'SecurityApplication' : 'FinanceApplication', operatingSystem: c.community ? 'Telegram' : 'Web', description: c.does, offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD', description: c.price } },
     },
     seo.breadcrumbs(base, [['Home', `${base}/`], ['AI agents', `${base}/agents`], [c.name, url]]),
   ];

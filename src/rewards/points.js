@@ -13,20 +13,16 @@
  * token's total supply of 1,000,000,000 (TOTAL_SUPPLY), the owner's decision
  * (3 December 2026). When they run out, rebates stop; points already earned stay.
  *
- * Spent: on subscriptions (prepaid passes), at the point's value.
- *
- * These are not the monthly free points for safety checks
- * (payments/points.js): that's a separate allowance.
+ * Points aren't spent on anything at RektBull: they're held until the token
+ * launch (token_note).
  *
  * The value, the rebate and the wording about a future token are admin
  * settings (`rewards`), changed with a reason and logged.
  */
-const crypto = require('crypto');
 const db = require('../config/db');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const settings = require('../admin/settings');
-const { product, PRODUCTS } = require('../payments/catalog');
 
 const TOTAL_SUPPLY = 1_000_000_000; // points = tokens, 1:1
 const CAP = 600_000_000; // 60% of the total supply, set aside for rewards
@@ -49,8 +45,6 @@ const SOURCES = {
   crosschain: 'Cross-chain swap fee',
   referral: 'Your referral\'s trading fee',
   cow_swap: 'CoW Swap fee (partner fee, after CoW DAO\'s share)',
-  pass: 'Subscription bought with points',
-  ai_topup: 'Safety Pro AI top-up bought with points',
 };
 
 function config() {
@@ -130,52 +124,6 @@ async function supply() {
   return { cap: CAP, total_supply: TOTAL_SUPPLY, issued, remaining: Math.max(0, CAP - issued) };
 }
 
-/** The passes (subscriptions) and what each costs in points. */
-function passPrices(c = config()) {
-  return Object.entries(PRODUCTS).filter(([, p]) => p.kind === 'pass').map(([id]) => {
-    const p = product(id);
-    return { id, title: p.title, days: p.days, price_usd: p.price_cents / 100, points: Math.ceil(p.price_cents / 100 / c.point_usd) };
-  });
-}
-
-class NotEnoughPoints extends Error {
-  constructor(have, need) { super(`This costs ${need} RektBull Points; you have ${have}.`); this.status = 402; this.code = 'not_enough_points'; }
-}
-
-/** Spends points on something else RektBull sells (an AI top-up): throws NotEnoughPoints, or records the spend. */
-async function spend(accountId, points, { source, ref, note = null }) {
-  if (!SOURCES[source] || !(points > 0)) throw new Error('nothing to spend');
-  return db.tx(async c => {
-    await c.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
-    const have = await balance(accountId, c);
-    if (have < points) throw new NotEnoughPoints(have, points);
-    await c.query(`INSERT INTO reward_points (account_id, points, kind, source, ref, note) VALUES ($1, $2, 'spend', $3, $4, $5)`, [accountId, -points, source, String(ref), note]);
-    return round4(have - points);
-  });
-}
-
-/** Buys a pass (subscription) with points, in one transaction. */
-async function buyPass(accountId, productId) {
-  const p = product(productId);
-  if (!p || p.kind !== 'pass') throw Object.assign(new Error(`${productId} is not a subscription`), { status: 400 });
-  const cost = Math.ceil(p.price_cents / 100 / config().point_usd);
-  return db.tx(async c => {
-    await c.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [accountId]); // one spend at a time per account
-    const have = await balance(accountId, c);
-    if (have < cost) throw new NotEnoughPoints(have, cost);
-    await c.query(`INSERT INTO reward_points (account_id, points, kind, source, ref, note) VALUES ($1, $2, 'spend', 'pass', $3, $4)`,
-      [accountId, -cost, crypto.randomUUID(), `${p.title}`]);
-    const { rows } = await c.query(
-      `INSERT INTO passes (account_id, product, starts_at, ends_at)
-       SELECT $1, $2, s, s + make_interval(days => $3)
-       FROM (SELECT GREATEST(now(), COALESCE(MAX(ends_at), now())) AS s FROM passes WHERE account_id = $1 AND product = $2) t
-       RETURNING product, starts_at, ends_at`,
-      [accountId, productId, p.days],
-    );
-    return { pass: rows[0], points_spent: cost, balance: round4(have - cost) };
-  });
-}
-
 /** What the Points page shows. */
 async function overview(accountId) {
   const c = config();
@@ -192,7 +140,6 @@ async function overview(accountId) {
     how: `You earn RektBull Points worth ${rebate / 100}% of the trading fees you pay RektBull (swaps, perps, Polymarket trading fees and profit share), at $${c.point_usd} a point${ref ? `, plus ${env.referralRefereeCashBps / 100}% back in cash, because you signed up with a referral (until ${new Date(ref.ends_at).toISOString().slice(0, 10)})` : ''}. Spend them on subscriptions. At most ${CAP.toLocaleString('en-US')} points will ever be issued; ${s.remaining.toLocaleString('en-US', { maximumFractionDigits: 0 })} remain.`,
     token_note: c.token_note,
     supply: s,
-    subscriptions: passPrices(c),
     history: rows.map(r => ({ points: Number(r.points), kind: r.kind, source: SOURCES[r.source] || r.source, fee_usd: r.fee_usd === null ? null : Number(r.fee_usd), note: r.note, at: r.created_at })),
   };
 }
@@ -218,4 +165,4 @@ function checkSettings(input) {
   return out;
 }
 
-module.exports = { CAP, TOTAL_SUPPLY, DEFAULTS, SOURCES, config, pointsFor, credit, safeCredit, balance, supply, passPrices, buyPass, spend, overview, checkSettings, NotEnoughPoints };
+module.exports = { CAP, TOTAL_SUPPLY, DEFAULTS, SOURCES, config, pointsFor, credit, safeCredit, balance, supply, overview, checkSettings };

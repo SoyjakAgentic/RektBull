@@ -98,7 +98,7 @@ function assetPaths(text, prefix) {
  *   <!--agent:ID-->…<!--/agent:ID-->                         an agent's parts: [data-agent], hidden when it's not listed
  *   <!--#agent-links-->                                     the listed agents' pages
  *   <!--#banner-->, <!--#facts-->                           the admin's banner; the "At a glance" facts (/v1/glance)
- *   {{price:ID}} and the rest (payments/catalog fill())     today's figure, [data-fill], the default until then
+ *   {{fee:ID}} (payments/catalog fill())                    today's fee rate, [data-fill], the default until then
  * In <head> and the structured data a figure is the default (search engines read the page as built).
  */
 function slots(html, { defaults }) {
@@ -111,7 +111,7 @@ function slots(html, { defaults }) {
     .replace('<!--#agent-links-->', () => `<span data-agent-links>${defaults.agentLinks.map(a => `<a href="/agents/${esc(a.slug)}">${esc(a.name)}</a>`).join(' · ')}</span>`)
     .replace('<!--#banner-->', '<div data-banner></div>')
     .replace('<!--#facts-->', '<div data-glance></div>');
-  const FILL = /\{\{(?:(?:price|usd|points|fee|profee_note|profee):[a-z0-9_]+|free_points|ai_allowance)\}\}/g;
+  const FILL = /\{\{fee:[a-z0-9_]+\}\}/g;
   const plain = s => s.replace(FILL, m => defaults.fill(m));
   const at = out.indexOf('</head>');
   out = plain(out.slice(0, at)) + out.slice(at)

@@ -50,7 +50,7 @@ function config() {
     },
     ai_fee: {
       taker_bps: builders.ai().takerBps, maker_bps: builders.ai().makerBps, separate_code: builders.ai().id === 'ai',
-      how: `Orders from an AI proposal or an automatic entry carry RektBull's AI builder fee: ${feeText(builders.ai())}, charged by Polymarket on fills only. RektBull's AI fee comes on top, from AI credits: $${require('../forecasts/settings').get().proposal_usd} when you act on a proposal; for automatic entries, ${require('../forecasts/settings').get().auto_fee_pct}% of what fills, at least $${require('../forecasts/settings').get().auto_fee_min_usd}.`,
+      how: `Orders from an AI proposal or an automatic entry carry RektBull's AI builder fee: ${feeText(builders.ai())}, charged by Polymarket on fills only. That is RektBull's only fee on them: seeing and acting on a proposal is free.`,
     },
     wallet_types: Object.fromEntries(Object.entries(WALLET_TYPES).map(([k, v]) => [k, { label: v.label, about: v.about, signature_type: v.signature_type }])),
     contracts: C,

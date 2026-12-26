@@ -6,9 +6,9 @@ who does each step, and how we know it worked.*
 
 ## 0. What launches, and what doesn't
 
-**Launch = the Safety desk and the trade desk.** Token quick check and report,
-the launch check, the AI agents with Telegram, email and browser alerts, free
-points, credits, Safety Pro, x402, and the privacy page.
+**Launch = the trade desk.** Every coin checked before you buy it (the launch check for young coins), Find money,
+the free AI agents (Token Watch, Launch Safety) with Telegram, email and browser alerts, RektBull Points, and the
+privacy page. RektBull sells nothing: it's paid by fees on results only ([PAYMENTS.md](PAYMENTS.md)).
 Plus whatever we finish from section 1 before the date.
 
 **The trade desk** was switched back on for launch on 4 November 2026 (the
@@ -27,15 +27,15 @@ owner's audit of the Trade Router passed). It opens in two stages:
 | What | Why | How it stays off |
 |---|---|---|
 | Automatic trading (stage 2 above) | The Trade Router isn't deployed on Base yet | `AUTO_TRADING_NETWORKS={}`; `rektbull-trade` isn't deployed (`_DEPLOY_TRADE=false` in `cloudbuild.yaml`); no KMS key is made yet |
-| Solana payments | Not built | Solana stays token checks only |
 
 ## 1. Before deployment: finish the planned desks
 
 *Removed on 26 December 2026, to keep RektBull on trading: Discover, Markets, Opportunities, the AI-agent protocols
 list, Yield and Earn, Governance, the Developer API and the MCP server; then the free wallet checkup, approval
 cleanup, the wallet monitor, the pre-sign check (extension and Snap), the contract audit, Group Guard, and the Wallet
-Checkup, Wallet Guardian and Claim Assistant agents. The build log below is kept as it was; nothing in it that names
-them is deployed.*
+Checkup, Wallet Guardian and Claim Assistant agents; then Safety Pro, AI credits, top-ups, x402, NOWPayments,
+prepaid passes, free points, the paid quick check, launch check and token report (claims carry one fee for everyone).
+The build log below is kept as it was; nothing in it that names them is deployed.*
 
 Decided 2 November 2026: the Safety Pro features and the other planned desks
 are built before we deploy. Each is its own PR, in this order unless we change it:
@@ -139,8 +139,8 @@ are built before we deploy. Each is its own PR, in this order unless we change i
        Ask a lawyer before taking anything closer to investing.
      - No airdrop or claim links, no "connect your wallet" pages: those are
        how drainers work, and a safety product can't carry them.
-     - Charge sponsors in crypto only (a NOWPayments invoice or a direct
-       USDC transfer to your wallet); RektBull doesn't bill sponsors itself.
+     - Charge sponsors in crypto only (a direct USDC transfer to your
+       wallet); RektBull doesn't bill sponsors itself.
      - A skipped week shows no sponsored posts: move them to the next week.
    - ✅ **Developers** (`/developers`): RektBull's **MCP server** at `/mcp`
      (Streamable HTTP, stateless JSON; 16 read-only tools: lookups,
@@ -182,11 +182,11 @@ When a desk is done, tick it here and add what it needs at deploy time
 | Step | You (owner) | Claude |
 |---|---|---|
 | Accounts, billing, payment of fees | ✔ every account in section 3 | Lists what's needed and what it costs |
-| Wallets that receive money | ✔ make them on a hardware wallet or Safe; give only public addresses / the xpub | Checks the xpub derives the addresses you expect |
+| Wallets that receive money | ✔ make them on a hardware wallet or Safe; give only public addresses | Checks each address is set where it should be |
 | Google Cloud project, database, secrets | ✔ runs the commands (or gives Claude a session with access) | Writes the exact commands; reviews the output |
 | DNS for rektbull.com | ✔ adds the records | Gives the records; checks them |
 | Deploy | Merges to `main` (the trigger deploys) | Watches the build; fixes failures in a PR |
-| Smoke test (section 5) | ✔ the wallet steps (signing, a $5 top-up) | Writes and runs the automated part; reads logs |
+| Smoke test (section 5) | ✔ the wallet steps (signing, a small claim and trade) | Writes and runs the automated part; reads logs |
 | Legal review (section 7) | ✔ hires the lawyer | Prepares the pages and a summary of data flows |
 
 **Never send Claude, or put in any repo, chat or issue:** a seed phrase, a
@@ -198,14 +198,12 @@ private key, an xprv, or a KMS key. Secrets go straight into Secret Manager.
 |---|---|---|
 | Google Cloud (new project, e.g. `rektbull-prod`) | Cloud Run, Cloud Build, Artifact Registry, Secret Manager, logs | Worker ≈ $15–25/month (always on); API pennies at low traffic |
 | Postgres: Neon or Supabase free plan, or Cloud SQL | The database | $0 to start; Cloud SQL ≈ $10/month |
-| Anthropic API | AI token reports (`REPORT_MODEL`) | Pay per report; spend shows in `/v1/admin/provider-usage` |
-| Coinbase Developer Platform | x402 facilitator (`CDP_API_KEY_*`) | Free |
+| Anthropic API | The weekly digest (`REPORT_MODEL`), the AI forecasts, meme picks' explanations | Pay per use, capped by the daily AI budget; spend shows in `/v1/admin/provider-usage` |
 | Etherscan (V2 API) | Contract sources, approval history | Free plan |
 | Blockscout | Fallback explorer | Free plan |
 | 0x | Sell tests in token checks | Free plan |
 | RPC provider (Alchemy, QuickNode, or similar) | Your own endpoints for each chain (`RPC_URLS_*`); public RPCs are the fallback | Free plans |
 | Resend | Alert and confirmation email | Free up to 3,000 emails/month |
-| NOWPayments (optional) | A second checkout in any coin, forwarded to your Safe | A fee per payment (see its dashboard) |
 | Telegram bot (@BotFather) | Telegram alerts | Free |
 | Domain registrar | `rektbull.com` (owned), `rektbull.app` (to register) | ≈ $15/year for `.app` |
 
@@ -218,17 +216,10 @@ Later (section 6): Chrome Web Store ($5 once), Microsoft Partner Center
 
 | Setting | What | How |
 |---|---|---|
-| `CRYPTO_DEPOSIT_XPUB` | Extended **public** key; each top-up gets its own address from it | From a hardware wallet account used only for RektBull deposits. Write down its derivation path. Sweeping deposits is done by you, from that wallet |
-| `X402_PAY_TO` | Where x402 USDC on Base arrives | A Safe or hardware-wallet address. Receive-only |
 | `ADMIN_WALLETS` | Wallets that can use the admin panel (`/admin`, [ADMIN.md](ADMIN.md)) | Your own address(es) |
 | `CLAIM_FEE_WALLET_EVM` | Where claim fees arrive (many different tokens) | A Safe or hardware-wallet address, receive-only; on every EVM chain we cover (a Safe needs deploying on each). Unset = claims carry no fee |
 | `SWAP_FEE_WALLET_EVM` | Where the 1% trade fee arrives, on Base, Ethereum and Arbitrum (one address for all three) | A hardware-wallet address, or a Safe deployed at the same address on all three chains (a Safe on Base alone doesn't exist on the others), receive-only. Needed for the trade desk at launch |
 | `SESSION_KEY_ADDRESS` | RektBull's trading key (the KMS key's address) | Automatic trading only (section 8). Leave unset at launch |
-
-Check before launch: an invoice made by the deployed site shows an address
-your own wallet software also derives from that account (Claude checks the
-first few). If they differ, the derivation path is wrong and deposits would
-land where you can't reach them.
 
 ### Secrets (Secret Manager; every one must exist before the first deploy)
 
@@ -237,14 +228,12 @@ land where you can't reach them.
 | `rektbull-database-url` | Postgres URL with `sslmode=require` | api, worker |
 | `rektbull-jwt-secret` | `openssl rand -hex 32` | api, worker |
 | `rektbull-anthropic-api-key` | Anthropic key | api, worker (the digest, meme picks and forecasts run there) |
-| `rektbull-cdp-api-key-id`, `rektbull-cdp-api-key-secret` | CDP key | api, worker (it settles an x402-paid audit once it succeeds) |
 | `rektbull-etherscan-api-key` | Etherscan key | api, worker |
 | `rektbull-blockscout-api-key` | Blockscout key | api, worker |
 | `rektbull-zeroex-api-key` | 0x key | api |
 | `rektbull-telegram-bot-token` | From @BotFather | api, worker |
 | `rektbull-telegram-webhook-secret` | `openssl rand -hex 32` | api |
 | `rektbull-resend-api-key` | Resend key (sending only) | api, worker |
-| `rektbull-nowpayments-api-key`, `rektbull-nowpayments-ipn-secret` | From the NOWPayments dashboard. Not using it yet? Create both with the value `unused` and leave `NOWPAYMENTS_ENABLED` unset | api, worker |
 | `rektbull-vapid-private-key` | From `npx web-push generate-vapid-keys`. **Never change the pair** once live: it ends every browser subscription | api, worker |
 
 ```bash
@@ -264,9 +253,7 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `INDEXNOW_KEY` | ✔ | | Optional: a random 32-character hex string (`openssl rand -hex 16`). Tells Bing, which feeds ChatGPT's and Copilot's search, when a digest is published. Set it in `deploy/public-settings.json` (not on the services): CI publishes its proof file from there, and the services read it from there |
 | `SAME_AS` | ✔ | | Optional: RektBull's official profile URLs, comma-separated (e.g. the X account), once they exist. Ties the brand together for search and AI answers |
 | `OPERATOR_POSTAL_ADDRESS` | ✔ | ✔ | A postal address for the newsletter's footer (a PO box is fine); without it no newsletter is sent |
-| `CRYPTO_DEPOSIT_XPUB`, `PAYMENT_CHAINS` | ✔ | ✔ | Section 4; `ethereum,bsc,base` |
-| `X402_PAY_TO` | ✔ | | Section 4 |
-| `CLAIM_FEE_WALLET_EVM`, `YIELD_FEE_WALLET_EVM` | ✔ | | Section 4 |
+| `CLAIM_FEE_WALLET_EVM` | ✔ | | Section 4 |
 | `ADMIN_WALLETS` | ✔ | | Your address |
 | `RPC_URLS_ETHEREUM`, `_BASE`, `_BSC`, `_ARBITRUM`, `_OPTIMISM`, `_POLYGON`, `_SOLANA` | ✔ | ✔ | Your endpoints. They carry API keys: restrict them to RektBull's use in the provider's dashboard. **Set `RPC_URLS_SOLANA` before launch** (a free Helius or Alchemy plan): the launch check reads about 150 Solana calls per token, and the public endpoint refused about a third of them in testing (the check then refuses rather than guess, and isn't charged) |
 | `PROVIDER_DAILY_LIMITS` | ✔ | ✔ | Just under each free plan's daily limit (see `.env.example`) |
@@ -274,11 +261,8 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `EMAIL_FROM` | ✔ | ✔ | `RektBull <alerts@rektbull.com>` |
 | `VAPID_PUBLIC_KEY`, `VAPID_SUBJECT` | ✔ | ✔ | From the same pair; `mailto:` an address you read |
 | `REPORT_MODEL`, `REPORT_EFFORT` | ✔ | | The defaults unless we choose otherwise |
-| `NEW_WALLET_CHECK_CHAINS` | ✔ | | Default |
-| `NOWPAYMENTS_ENABLED` | ✔ | ✔ | `true` once NOWPayments is set up (payout wallet, crypto only, IPN secret, IPN URL `https://rektbull.com/v1/nowpayments/ipn`) |
 | `TRADING_ENABLED` | ✔ | ✔ | `true` after the smoke test's small real trade (section 5 D) |
 | `AUTO_TRADING_NETWORKS` | ✔ | ✔ | `{}` until the Trade Router is deployed on Base (otherwise the page would offer the test network) |
-| `YIELD_AUTO_ENABLED`, `YIELD_ROUTERS` | | | **Unset** (automatic rebalancing stays off) |
 
 ```bash
 gcloud run services update rektbull-api --region=$REGION \
@@ -334,8 +318,7 @@ gcloud run services update rektbull-api --region=$REGION \
    such as fee wallets and contract addresses, go in `deploy/public-settings.json`
    instead, which the services read). Run the trigger again
    so the services restart with them.
-9. Check the worker log says `worker started: deposit watcher and risk
-   monitor`, and the API log has no startup errors (a service whose public
+9. Check the worker log says `worker started`, and the API log has no startup errors (a service whose public
    settings differ from `deploy/public-settings.json` refuses to start and says
    which).
 
@@ -370,32 +353,26 @@ Automated (Claude, against `https://rektbull.com`):
 - [ ] `/trade` says "Trading is switched off on this server for now." until
       `TRADING_ENABLED` is set, and automatic trading says it opens when the
       router is deployed.
-- [ ] A Home lookup of a known wallet; a token quick check without
-      signing in uses the per-IP free allowance and names its sources.
+- [ ] A Home lookup of a known wallet; a coin's check on `/token` without
+      signing in names its sources.
 - [ ] A sign-in message names `rektbull.com` (no domain warning in the wallet).
-- [ ] An x402 call without payment answers 402 with the right `payTo` and price.
-- [ ] CORS: `/v1/credits` answers no other origin's preflight.
+- [ ] CORS: `/v1/me` answers no other origin's preflight.
 - [ ] Security headers present; HTTP redirects to HTTPS.
 
 By hand (you, with a real wallet and small amounts):
 
 - [ ] Sign in with MetaMask, and once with a smart wallet (Coinbase Smart Wallet: EIP-6492).
-- [ ] Top up $5 of USDC on Base: the invoice address matches your own
-      derivation; credits arrive after confirmations.
-- [ ] Buy Safety Pro (30 days) from credits; the page shows it.
-- [ ] If NOWPayments is on: a $5 top-up in another coin; the credits arrive, and the payment reaches your Safe.
 - [ ] Turn on an agent (Token Watch); link Telegram, email (confirm the
       link, check it isn't in spam) and browser push; send a test alert to each.
 - [ ] Find money: check your wallet on `/find`; claim one small Merkl reward
       or airdrop and see the fee arrive in the fee wallet.
 - [ ] Download your data; delete it; your alert channels are gone.
-- [ ] Sweep the $5 deposit with your own wallet, to prove you can reach deposits.
 
 **E. Watch the first week**
 
 - Logs: errors in Cloud Logging, with an alert on the worker restarting or
-  the deposit watcher falling behind.
-- `/v1/admin/provider-usage`: provider calls against the free-plan limits, and Anthropic spend against report income.
+  a background job running late (the admin panel's Health card).
+- `/v1/admin/provider-usage`: provider calls against the free-plan limits, and Anthropic spend against the daily AI budget.
 - The budget alert.
 
 **Rolling back:** run the build again at the last good commit (Cloud Build,
@@ -427,14 +404,13 @@ Nothing to submit: the browser extension, the MetaMask Snap and the MCP server w
       disclaimer states our position, but regulators look at what a feature
       does, so the review stays on this list.
 - [x] Terms of use page (`/terms`, written 3 December 2026): no guarantees
-      on checks, the user signs everything, refunds as the payment gate does
-      them, where each automatic permission's limits are enforced and the most
+      on checks, the user signs everything, fees taken only from results
+      (a claim that works, an order that fills), where each automatic permission's limits are enforced and the most
       it can lose, Points and referrals, fair use.
 - [ ] The lawyer reviews `/terms` and adds what only they can decide: the
       operator's legal name and address (`OPERATOR_NAME`), governing law and
       where disputes are heard, the liability cap (drafted as the fees paid in
-      the last 12 months), whether unused credits are refunded (drafted: no way
-      to pay them out; write to us), and the wording on converting Points to a
+      the last 12 months), and the wording on converting Points to a
       token (drafted: per the terms published with any token).
 - [ ] Real-wallet testing ([REAL_WALLET_TESTING.md](REAL_WALLET_TESTING.md)):
       section 5 (one small real trade you sign on Base) before

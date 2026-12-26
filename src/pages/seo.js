@@ -16,14 +16,14 @@
  */
 const PAGES = {
   '/': ['Crypto Trading With Token Checks and AI Agents | RektBull', 'Check a token before you buy it, trade within limits you set, and let AI agents watch your coins and positions, every fact with its source.'],
-  '/safety': ['Token Scam Checker: Check Before You Buy | RektBull', 'Check a token before you buy: can it be sold, what it taxes, what its owner can do, who holds it. Every finding sourced.'],
+  '/safety': ['Your Alerts: Telegram, Email and Browser | RektBull', 'Alerts from your RektBull agents and desks, sent by Telegram, email or browser notification. Every alert says why and names its source.'],
   '/agents': ['AI Agents That Watch Your Wallets and Tokens | RektBull', 'Agents that watch your wallets, tokens, claims and positions and alert you with the reasons and their sources.'],
   '/portfolio': ['Crypto Portfolio Tracker on Six Chains | RektBull', 'See what a wallet holds on six chains and what it\'s worth, with the facts on each token: scam airdrops, look-alike tokens, off-peg stablecoins.'],
   '/research': ['Crypto Hack Tracker and Weekly Digest | RektBull', 'Every recorded crypto hack: what was lost, how, and what came back. Plus a weekly digest written only from sourced facts, free by email.'],
   '/find': ['Find Unclaimed Airdrops and Rewards | RektBull', 'Find rewards and airdrops your wallet can claim, verified onchain. Your wallet signs every claim.'],
   '/launches': ['New Meme Coins, Checked for Rugs and Bundles | RektBull', 'New tokens on Base, Ethereum, Arbitrum and BNB Chain with their warning signs. Buying runs a honeypot, tax and bundle check first; your wallet signs.'],
   '/trade': ['Trade Crypto With Limits You Set | RektBull', 'Every token checked before you buy, within limits you set. Your wallet signs each trade, or gives a limited permission you can revoke any time.'],
-  '/points': ['RektBull Points: Rebates on Trading Fees | RektBull', 'Earn RektBull Points back on the trading fees you pay RektBull, and spend them on subscriptions. See your balance and history.'],
+  '/points': ['RektBull Points: Rebates on Trading Fees | RektBull', 'Earn RektBull Points back on the trading fees you pay RektBull, convertible 1:1 at a future token launch. See your balance and history.'],
   '/predictions': ['Polymarket Predictions From Your Own Wallet | RektBull', 'Trade Polymarket prediction markets and crypto Up or Down windows from your own wallet: order books, resolution sources, positions. Your wallet signs.'],
   '/perps': ['Hyperliquid Perps From Your Own Account | RektBull', 'Trade Hyperliquid perpetuals from your own account: live markets, positions and liquidation prices. Trading keys can trade but never withdraw.'],
   '/gmx': ['GMX Perps From Your Own Wallet | RektBull', 'Trade GMX v2 perpetuals on Arbitrum from your own wallet: live markets, open interest and room to open. Your wallet sends each order to GMX\'s contracts.'],
@@ -35,7 +35,7 @@ const PAGES = {
 
 /** Short names for breadcrumbs and llms.txt. */
 const NAMES = {
-  '/': 'Home', '/safety': 'Safety', '/agents': 'AI agents',
+  '/': 'Home', '/safety': 'Alerts', '/agents': 'AI agents',
   '/portfolio': 'Portfolio', '/research': 'Research', '/find': 'Find money',
   '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/gmx': 'GMX', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/about': 'About', '/privacy': 'Privacy', '/terms': 'Terms of use',
 };
@@ -52,17 +52,17 @@ const UNLISTED = {
 /**
  * Each page's questions, answered plainly (HTML allowed in answers: links to
  * other pages). The home page keeps its own FAQ section; its structured data
- * is read from it the same way. Facts here must match the product: prices
+ * is read from it the same way. Facts here must match the product: fees
  * from the catalog, limits from src/payments/freeLimits.js.
  */
 const FAQ = {
   '/safety': [
-    ['What does the token check look at?', 'Whether the token can be sold after you buy it, what it taxes on buys and sells, what its owner can still change (minting, pausing, blocking wallets, changing taxes) and how concentrated its holders are. Each finding names its source, such as GoPlus, the block explorer or the chain itself.'],
-    ['How much does it cost?', 'The quick check is {{points:token_quick_check}} free point or {{price:token_quick_check}}. Safety Pro ({{price:pro_30d}} for 30 days, {{price:pro_365d}} for a year) includes unlimited quick checks within fair use and an AI allowance every 30 days for its AI runs, such as proposal summaries. Bots and AI agents can pay per call with x402, in USDC on Base.'],
-    ['Does a clean result mean a token is safe?', 'No. A check finds known patterns; it can\'t prove that a token or its team is honest, or that nothing will change later. Treat a clean result as "nothing known was found", never as a guarantee.'],
+    ['What do alerts tell me?', 'What your agents and RektBull find for your account: a coin you hold at risk, a followed wallet\'s trade, a position near liquidation. Every alert says why and names the source of each fact.'],
+    ['Where can alerts go?', 'Telegram, email or browser notifications, or all three. Critical and high-risk alerts are sent straight away.'],
+    ['Does a quiet feed mean my coins are safe?', 'No. A check finds known patterns; it can\'t prove that a token or its team is honest, or that nothing will change later.'],
   ],
   '/agents': [
-    ['What do RektBull\'s AI agents do?', 'Each one runs a check a RektBull desk already has, on a schedule you pick, and sends what it finds by Telegram, email or browser notification, with the source of every fact. Meme Watch, Graduation Watch, Perps Guard and the Wallet Tracker are free; Token Watch and Launch Safety are part of Safety Pro.'],
+    ['What do RektBull\'s AI agents do?', 'Each one runs a check a RektBull desk already has, on a schedule you pick, and sends what it finds by Telegram, email or browser notification, with the source of every fact. All of them are free.'],
     ['Can an agent move my money?', 'No. The agents check and tell you; anything that moves money is prepared for your own wallet to sign. The one exception is the Trading Agent, which trades only inside limits your wallet signed onchain (a session key you can revoke), and can only send the result back to your wallet.'],
   ],
   '/portfolio': [
@@ -76,7 +76,7 @@ const FAQ = {
     ['How do I get it by email?', 'Subscribe on this page: one email to confirm, then the digest each week it\'s published. Every email has a one-click unsubscribe that deletes your address.'],
   ],
   '/find': [
-    ['How are unclaimed rewards found?', 'RektBull checks Merkl rewards on six chains and airdrops it has verified, then confirms each claim onchain before showing it. Claims are prepared for your wallet to sign; the fee is {{fee:airdrop_claim}} of what\'s claimed{{profee_note:airdrop_claim}}, and claiming on the project\'s own site is always free.'],
+    ['How are unclaimed rewards found?', 'RektBull checks Merkl rewards on six chains and airdrops it has verified, then confirms each claim onchain before showing it. Claims are prepared for your wallet to sign; the fee is {{fee:airdrop_claim}} of what\'s claimed, and claiming on the project\'s own site is always free.'],
     ['Where could my stablecoins earn more?', 'RektBull reads supply rates directly from Aave, Compound and Spark on Ethereum, Base and Arbitrum. A move is proposed only when it passes the rules (enough gain after costs, a venue not under strain), and costs 0.1% of what\'s moved. Rates change with demand.'],
     ['Will a site that asks me to "check eligibility" with my wallet pay out?', 'Be careful: connecting a wallet to an unknown "eligibility checker" is a common way to get drained. RektBull only needs your address to check, never a signature.'],
   ],
@@ -110,9 +110,8 @@ const FAQ = {
   ],
   '/points': [
     ['How do I earn RektBull Points?', 'Trade through RektBull: a share of every trading fee you pay comes back as points (30% by default, at $0.10 a point). That covers swaps you sign or automate, Hyperliquid perps, Polymarket trading fees and the Polymarket profit share. Points are credited once the trade is confirmed.'],
-    ['What can I do with them?', 'Spend them on subscriptions such as Safety Pro, at the point\'s value. The page also says what is planned for points at a future RektBull token launch.'],
+    ['What can I do with them?', 'Hold them: the page says what is planned for points at a future RektBull token launch. Nothing at RektBull is bought with them.'],
     ['Is there a limit?', 'At most 600,000,000 RektBull Points will ever be issued as rewards: 60% of the 1,000,000,000 total supply. When they run out, rebates stop; points you already have stay yours.'],
-    ['Are these the free points for safety checks?', 'No. The monthly free points for checks are a separate allowance. RektBull Points are earned from trading fees.'],
   ],
   '/predictions': [
     ['Does RektBull hold my money or keys?', 'No. Your wallet signs every order and every set-up step, and your Polymarket wallet belongs to your own key. Signed orders go from your browser straight to Polymarket, with Polymarket API credentials made in your browser and kept in that tab only.'],
@@ -247,8 +246,8 @@ function llms(base, digests = []) {
     '',
     'Key facts:',
     '- Free checks of unclaimed airdrops and rewards on Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain.',
-    `- Paid runs (token quick check {{price:token_quick_check}}, ${require('../admin/services').hiddenNow('token_report') ? '' : 'full token report {{price:token_report}}, '}launch check {{price:launch_check}}) take x402 (USDC on Base, no account), points, credits or Safety Pro ({{price:pro_30d}} for 30 days). Charged only when the run succeeds.`,
-    '- AI agents (sign in with a wallet, switch one on, alerts by Telegram, email or browser): Meme Watch, Graduation Watch, Perps Guard and the Wallet Tracker are free; Token Watch and Launch Safety are part of Safety Pro. They never sign or move money, and AI never decides a fact.',
+    '- Fees only on trades and claims that go through: swap fees, builder fees on perps and Polymarket, and a share of what a claim delivers. Checks, alerts and agents are free.',
+    '- AI agents (sign in with a wallet, switch one on, alerts by Telegram, email or browser): All are free. They never sign or move money, and AI never decides a fact.',
     '- Data sources include GoPlus, Etherscan and Blockscout, DefiLlama, Merkl, GeckoTerminal, CoinGecko and the chains themselves.',
     '',
     '## Checks and tools',

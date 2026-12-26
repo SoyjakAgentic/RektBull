@@ -277,10 +277,6 @@ a.go { display: inline-flex; align-items: center; gap: 8px; text-decoration: non
 .tier li { padding-left: 26px; position: relative; }
 .tier li::before { content: ""; position: absolute; left: 0; top: .2em; width: 17px; height: 17px; border-radius: 50%; background: var(--accent-soft); }
 .tier li::after { content: ""; position: absolute; left: 5.5px; top: .5em; width: 6px; height: 3.5px; border-left: 2px solid var(--accent); border-bottom: 2px solid var(--accent); transform: rotate(-45deg); }
-.tier.pro { background: var(--accent); border-color: var(--accent); color: var(--accent-text); box-shadow: 0 30px 60px -30px var(--accent); }
-.tier.pro .top { background: rgba(255, 255, 255, .12); }
-.tier.pro .for, .tier.pro .amount small { color: inherit; opacity: .8; }
-.tier.pro li::before { background: rgba(255, 255, 255, .2); } .tier.pro li::after { border-color: var(--accent-text); }
 .pay { display: flex; justify-content: center; gap: 8px 22px; flex-wrap: wrap; margin-top: 22px; color: var(--muted); font-size: 13.5px; }
 .night { background: var(--night); color: var(--night-text); }
 .night .head h2 { color: var(--night-text); } .night .head p { color: var(--night-muted); }
@@ -485,7 +481,6 @@ label.inline { display: inline-flex; flex-direction: row; align-items: center; g
 #review .sp-forms textarea { font-family: inherit; font-size: 15px; margin: 0; }
 .sp-forms label.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; }
 .sp-forms label.check input { margin-top: 3px; }
-#x402 .filters { margin: 0; align-items: end; }
 #x-table td.svc { min-width: 300px; max-width: 560px; }
 #x-table td.svc > * + * { margin-top: 4px; }
 /* "At a glance": server-rendered facts at the top of data pages */
@@ -517,14 +512,6 @@ ul.rules { display: grid; gap: 8px; padding-left: 20px; margin: 0; }
 .fact-group ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; }
 @media (max-width: 620px) { .tiles:has(> .tile-stat:nth-child(3):last-child) { grid-template-columns: 1fr; } .bars:has(.bar-btn) .bar-row { grid-template-columns: minmax(0, 1fr); } }
 
-/* Safety Pro's AI allowance: percent left, like an AI subscription's usage meter */
-.meter { margin-top: 14px; display: grid; gap: 6px; }
-.meter-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; }
-.meter-bar { height: 8px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
-.meter-bar span { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width .3s; }
-.meter-bar span.low { background: var(--warn); }
-.meter p { margin: 0; }
-@media (prefers-reduced-motion: reduce) { .meter-bar span { transition: none; } }
 
 /* AI agents: your agents, each with its switch */
 .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 16px; margin-top: 14px; }

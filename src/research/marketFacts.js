@@ -74,7 +74,7 @@ async function stablecoinList({ limit = 30 } = {}) {
       chains: c.chains, signals: stableSignals(c),
     })),
     source: 'DefiLlama stablecoins (supply, peg mechanism, price)',
-    note: 'Holding its peg today says nothing about the reserves behind it. The risk monitor (Safety Pro) alerts you if a stablecoin you hold loses its peg.',
+    note: 'Holding its peg today says nothing about the reserves behind it.',
   };
 }
 

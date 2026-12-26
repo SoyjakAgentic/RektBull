@@ -16,7 +16,7 @@
  *             whether it's already claimed, onchain.
  *
  * Checking is free. Claiming through RektBull costs a share of what arrives
- * (5%; an admin can set a lower Safety Pro rate), as a plain ERC-20 transfer to RektBull's fee
+ * (5%, one rate for everyone; an admin setting), as a plain ERC-20 transfer to RektBull's fee
  * wallet that the user signs next to the claim: no approval, and the
  * wallet shows it. The share is of what the simulation shows arriving in
  * the wallet, not what the claim says. There's no fee when the token can't
@@ -37,7 +37,6 @@ const { multicall } = require('../providers/multicall');
 const simulation = require('./simulation');
 const tokenRisk = require('./tokenRisk');
 const { product } = require('../payments/catalog');
-const passes = require('../payments/passes');
 
 const CHAINS = require('../providers/chains').WALLET_EVM;
 const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain' };
@@ -71,11 +70,9 @@ class ClaimRefused extends Error {
 
 /* ── the fee ── */
 
-/** The fee rate for this account: 5%, or the Safety Pro rate with an active pass (also 5% unless an admin lowers it). */
-async function feeFor(accountId) {
-  const p = product('airdrop_claim');
-  const pro = accountId ? await passes.covering(accountId, 'airdrop_claim') : null;
-  return { bps: pro ? p.pro_fee_bps : p.fee_bps, pro: !!pro, standard_bps: p.fee_bps, pro_bps: p.pro_fee_bps };
+/** The fee rate: one rate for everyone, 5% unless an admin changes it (docs/PAYMENTS.md). */
+async function feeFor() {
+  return { bps: product('airdrop_claim').fee_bps };
 }
 const pct = bps => `${bps / 100}%`;
 
@@ -276,7 +273,7 @@ async function find(wallet) {
 async function check(wallet, { accountId } = {}) {
   const f = await find(wallet);
   const claimable = f.items.filter(i => i.status === 'claimable');
-  const fee = await feeFor(accountId);
+  const fee = await feeFor();
   return {
     wallet, checked_at: new Date().toISOString(),
     items: f.items.map(publicItem),
@@ -288,8 +285,8 @@ async function check(wallet, { accountId } = {}) {
     },
     sources: f.sources,
     not_checked: f.notChecked,
-    fee: { bps: fee.bps, rate: pct(fee.bps), safety_pro: fee.pro, standard_rate: pct(fee.standard_bps), pro_rate: pct(fee.pro_bps) },
-    note: `Checking is free. Claim through RektBull and ${pct(fee.bps)} of what arrives goes to RektBull, in a transfer you sign with the claim${fee.pro_bps >= fee.standard_bps ? '' : fee.pro ? ' (Safety Pro rate)' : `; ${pct(fee.pro_bps)} with Safety Pro`}. Claiming on the project's own site is always free. Nothing found means nothing in these sources, not nothing anywhere.`,
+    fee: { bps: fee.bps, rate: pct(fee.bps) },
+    note: `Checking is free. Claim through RektBull and ${pct(fee.bps)} of what arrives goes to RektBull, in a transfer you sign with the claim. Claiming on the project's own site is always free. Nothing found means nothing in these sources, not nothing anywhere.`,
   };
 }
 
@@ -366,7 +363,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
   const received = await simulateClaims(chain, wallet, calls, chosen);
 
   // The fee: a share of what arrives, in a plain transfer per token.
-  const fee = await feeFor(accountId);
+  const fee = await feeFor();
   const feeWallet = env.claimFeeWalletEvm || null;
   const lines = chosen.map(i => ({ item: i, received: received[i.token.address], fee: 0n, fee_reason: null }));
   for (const l of lines) {
@@ -435,7 +432,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
     calls: all,
     atomic: charged.length > 0,
     summary,
-    fee: { bps: charged.length ? fee.bps : 0, rate: pct(fee.bps), safety_pro: fee.pro, to: charged.length ? feeWallet : null },
+    fee: { bps: charged.length ? fee.bps : 0, rate: pct(fee.bps), to: charged.length ? feeWallet : null },
     warnings,
     note: charged.length
       ? `Your wallet shows ${all.length} call${all.length === 1 ? '' : 's'}: the claim, then ${charged.length === 1 ? 'a transfer' : 'transfers'} of ${pct(fee.bps)} of what arrives to RektBull's fee wallet. Wallets that can bundle them send them together, so the fee is paid only if the claim works. No approval is asked for, and RektBull never holds your tokens.`

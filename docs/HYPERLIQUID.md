@@ -363,8 +363,7 @@ included, which `shred` records there too), and marks every key the ledger shows
 so its id is never made again and its grant ends (the account approves a new key); each such empty row is dated when
 the trade service recorded its key made, so it counts against the signing service's day only if that key was made in it.
 
-**No charge for the key.** Approving automatic trading costs nothing beyond the fees on fills above: no AI credits
-and no pass. Each approval's key is kept sealed under the signing service's wrap key (`envelope`), which costs
+**No charge for the key.** Approving automatic trading costs nothing beyond the fees on fills above. Each approval's key is kept sealed under the signing service's wrap key (`envelope`), which costs
 RektBull nothing per key, so the $3 agent-key fee that paid for an HSM key per approval was removed (the owner's call,
 21 December 2026; migration 099 drops its table and columns). Keys stay `envelope` for now. If Hyperliquid moves
 onto HSM keys (docs/OPEN_ITEMS.md), each key is a billed KMS key version again, and the owner's plan is a fee with the

@@ -27,10 +27,7 @@
         <thead><tr><th>When you…</th><th>We keep</th><th>Why</th></tr></thead>
         <tbody>
           <tr><td>Sign in with your wallet, link another</td><td>Your wallet addresses (an EVM one, a Solana one, or both); each sign-in or link message (deleted a day after it expires)</td><td>Your account is your wallet</td></tr>
-          <tr><td>Top up credits, buy a pass</td><td>The deposit address we gave you, the deposits it received (amount, sending address, transaction), your credit balance and history, your passes; for payments through NOWPayments, the amount, the coin you paid in and NOWPayments' payment number</td><td>To credit what you paid and keep payment records</td></tr>
-          <tr><td>Check a token</td><td>The token or wallet address you checked, the result and how it was paid (for pay-per-call with x402, the paying address and transaction)</td><td>To run the check, charge only when it succeeds, and refund it when it fails</td></tr>
-          <tr><td>Use free points or previews</td><td>Monthly counters on your account; for limits on use without an account, a counter keyed by a <strong>hashed</strong> IP address (we don't store the IP address itself)</td><td>To give free use fairly and stop abuse</td></tr>
-          <tr><td>Have Safety Pro</td><td>Which renewal reminders we've sent (7 days, 1 day, ended)</td><td>To remind you once each, since nothing renews by itself</td></tr>
+          <tr><td>Check a token</td><td>Nothing tied to you: the check's result is a public fact, kept by the token's address for up to 6 hours so the next look (and the Trade desk's check before a buy) doesn't ask the providers again</td><td>To answer quickly and stay within the providers' free plans</td></tr>
           <tr><td>Follow wallets with the Wallet Tracker</td><td>The wallets you follow (and the names you give them), kept until you stop following them or delete your data. The trades read from the chain for followed wallets are public facts, stored without your account and deleted after 35 days. So are the hourly and daily sums of what wallets made on pump.fun, four.meme and the busiest DEX pools, for the ranking of top wallets (hourly kept 2 days, daily 100 days), the trades read from Polymarket for the traders you follow there, the opens and closes read from GMX's contracts for the GMX traders you follow, and from Hyperliquid for the traders you copy there, with when they traded (35 days), and the latest ranking of Polymarket traders (replaced every 6 hours)</td><td>To alert you when a wallet you follow trades, and show its latest trades</td></tr>
           <tr><td>Add Channel Poster to a Telegram channel</td><td>The channel's ID and title, the Telegram ID of the admin who added it (drafts go to them), the settings they chose, and each draft with whether it was posted or skipped and by whom</td><td>To draft posts, send them for approval, and never draft the same thing twice</td></tr>
           <tr><td>Switch on AI agents</td><td>Which agents you switched on and their schedules, the tokens you ask Token Watch, Launch Safety or Graduation Watch to watch, and a short note of what each agent's last run saw. What Graduation Watch reads of a coin's bonding curve is a public fact, kept without your account and deleted 30 days after it was last read; so are the graduations New Graduations checks, deleted 30 days after they were seen</td><td>To run them on your schedule and tell you only what changed</td></tr>
@@ -64,9 +61,7 @@
           <tr><td>0x, Jupiter</td><td>Trade quotes and sell tests</td><td>Tokens, amounts, and your wallet address for trades you make</td></tr>
           <tr><td>openchain signature database</td><td>Names of contract functions</td><td>A function's 4-byte code</td></tr>
           <tr><td>Merkl</td><td>Rewards a wallet can claim</td><td>The wallet address being checked</td></tr>
-          <tr><td>Anthropic</td><td>Writing AI token reports and proposal summaries, and drafting and fact-checking the weekly digest (which we review before it's published)</td><td>The token's check results, the proposal's public text, or the week's public facts (no account data)</td></tr>
-          <tr><td>NOWPayments</td><td>Payments in other coins, if you choose it</td><td>The amount and an order number from us; on its own payment page, whatever you give it there (its privacy policy applies)</td></tr>
-          <tr><td>Coinbase (x402 facilitator)</td><td>Pay-per-call payments in USDC</td><td>The payment authorization you sign</td></tr>
+          <tr><td>Anthropic</td><td>Explaining meme picks, the AI's Polymarket forecasts, and drafting and fact-checking the weekly digest (which we review before it's published)</td><td>The pick's check results, the market's public text, or the week's public facts (no account data)</td></tr>
           <tr><td>Telegram, Resend (email), your browser's push service</td><td>Delivering alerts you turned on, and the weekly digest by email</td><td>The alert or digest, and your chat ID, email address or push subscription</td></tr>
         </tbody>
       </table>
@@ -77,12 +72,11 @@
       <ul>
         <li>Sign-in requests, and linking or email-confirmation codes: deleted a day after they expire.</li>
         <li>Daily free-use counters (including hashed IP addresses): 40 days.</li>
-        <li>Monthly points and pass counters: 13 months.</li>
         <li>Alert delivery records: 90 days. Alerts: a year.</li>
         <li>Newsletter sign-ups never confirmed: 7 days. A confirmed address: until you unsubscribe, which deletes it at once. An address the email provider says doesn't take mail is deleted.</li>
         <li>Hosting request logs: 30 days.</li>
         <li>Everything else, such as your alert channels and settings: until you delete it or your data.</li>
-        <li>Payment and trade records (credits, top-ups, deposits, passes, paid checks, claims and their fees, trades): kept for as long as accounting and tax law requires, tied to your wallet address.</li>
+        <li>Fee and trade records (claims and their fees, trades): kept for as long as accounting and tax law requires, tied to your wallet address.</li>
       </ul>
     </section>
 

@@ -16,7 +16,7 @@
  *
  * The rule everywhere: pausing stops new work. It never stops a user getting
  * out: selling, closing, cancelling, withdrawing, redeeming and revoking stay
- * open, as with region blocks. A paused paid run is refused before any charge.
+ * open, as with region blocks.
  * Refusals read the database on each request (settings.read), so a switch takes
  * effect at once on every instance; pages use the settings' minute-old copy.
  *
@@ -29,14 +29,6 @@ const settings = require('./settings');
 const STATES = ['on', 'paused', 'hidden'];
 
 const SERVICES = {
-  // Paid runs (payments/gate.js): refused before any charge.
-  token_quick_check: { name: 'Token quick check', group: 'Checks', stops: 'New checks.', shown: 'its button on the Safety page' },
-  token_report: {
-    name: 'Token due diligence report', group: 'Checks', stops: 'New reports.', shown: 'its button on the Safety page',
-    // The owner held it off on 22 November 2026: competitors' scanners are free, and a free report has an AI cost per token.
-    default_state: 'hidden',
-  },
-  launch_check: { name: 'Launch check (bundles and insiders)', group: 'Checks', stops: 'New checks run on their own (the Trade desk still runs it before a buy).', shown: 'its button on the Safety page' },
   // Desks.
   trade: { name: 'Trade desk (swaps, including Launches buys)', group: 'Trading', stops: 'Buys, and new automatic-trading permissions and intents.', open: 'Sells, cancels and revokes.', page: '/trade', shown: 'the Trade menu link, its tiles and links' },
   crosschain: { name: 'Cross-chain swaps (Relay, LI.FI)', group: 'Trading', stops: 'New quotes.', open: 'Swaps already sent: their status is still checked, and refunds are Relay\'s and LI.FI\'s own.', shown: 'its card on the Trade page' },

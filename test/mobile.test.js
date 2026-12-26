@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
 
 test('the manifest: installable, with its icons on disk', () => {
   const m = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'public', 'manifest.webmanifest'), 'utf8'));

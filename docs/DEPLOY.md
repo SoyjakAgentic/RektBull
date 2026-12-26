@@ -48,8 +48,7 @@ address itself (below).
 | `rektbull-signer` | Its own Hyperliquid reads (the approval and the account it trades for) | Hyperliquid's terms |
 | `rektbull-api` | The page's manual Hyperliquid and Aster requests, relayed (`/v1/hyperliquid/exchange`, `/v1/aster/relay`) | Each venue's terms |
 | | Polymarket's relayer (Deposit Wallet creation, the Session Key's authorization) | Polymarket's page covers orders only; the relayer isn't said either way |
-| | NOWPayments invoices | Its terms (below) |
-| | The Claude API (reports) | Anthropic's supported regions |
+| | The Claude API (the admin panel's key test) | Anthropic's supported regions |
 | `rektbull-worker` | The Claude API (forecasts, digest, picks); data reads (prices, Polymarket's Gamma and Data APIs, DexScreener, GeckoTerminal) | Anthropic's supported regions; the data providers name no country list we found |
 | `rektbull-checks` | 0x quotes and RPC simulations | 0x's API licence asks for lawful use; it names no country list we found |
 
@@ -71,11 +70,10 @@ Solana fills reach Jito's block engines fastest from nearby. Set `SOLANA_JITO_UR
 | Polymarket | **Blocked:** Iran, Syria, Cuba, North Korea, Crimea, Donetsk, Luhansk. **Close-only on the API too:** the United States, the United Kingdom, France, Germany, Italy, Belgium, Poland, Slovakia, Slovenia, Russia, Belarus, Australia, New Zealand, Singapore, Taiwan, Thailand, Brazil, Argentina, British Columbia, Ontario, Alberta, Quebec, and others on the page. **Close-only on the website only** (the API isn't restricted): Ireland, Japan, the Netherlands, South Korea, Malta (sports). | docs.polymarket.com/developers/CLOB/geoblock |
 | Hyperliquid | The United States, Ontario, and places under comprehensive US sanctions | Its Terms of Use, as [HYPERLIQUID.md](HYPERLIQUID.md#region-blocks) records them. Its terms page didn't load for an automated read; read it by hand before choosing. |
 | Aster | The United States, Canada, the United Kingdom, China, North Korea, Russia, Ukraine, Cuba, Iran, Venezuela, Syria | Its Terms & Conditions, as [ASTER.md](ASTER.md) records them. docs.asterdex.com refuses automated reads; read it by hand before choosing. |
-| NOWPayments | Not rendered to residents or citizens of the European Union, the United Kingdom, the United States, the United Arab Emirates or Russia | Its terms (nowpayments.io/doc/fd-tos.pdf, §15.1). This is about the merchant, a company in Panama, more than the server, but it reserves the right to block. |
 | Claude API | Supported: the list includes Switzerland, Finland, the Netherlands, Ireland, Japan, Panama, the United States | platform.claude.com/docs/en/api/supported-regions |
 
 So **no US region will do**: Polymarket, Hyperliquid and Aster all exclude it. London is out for Polymarket and
-Aster. An EU region is out for NOWPayments, and an EU company would need a MiCA licence for EU clients. On these lists
+Aster. An EU company would need a MiCA licence for EU clients. On these lists
 alone, the regions left include Zurich (`europe-west6`) and Tokyo (`asia-northeast1`):
 
 - **Zurich:** on none of the lists above. Switzerland's gambling regulator (Gespa) has blocked polymarket.com for
@@ -112,8 +110,7 @@ are by country, so the same country answer covers them.
 4. **Secrets** in Secret Manager, named as in `cloudbuild.yaml` (the full
    list, and which service reads each, is in [LAUNCH_PLAN.md](LAUNCH_PLAN.md)
    section 4). Every secret named there must exist, or the deploy fails.
-5. Non-secret settings (`X402_PAY_TO`, `CRYPTO_DEPOSIT_XPUB`,
-   `PAYMENT_CHAINS`, `RPC_URLS_*`, `PROVIDER_DAILY_LIMITS`, `ADMIN_WALLETS`,
+5. Non-secret settings (`RPC_URLS_*`, `PROVIDER_DAILY_LIMITS`, `ADMIN_WALLETS`,
    `PUBLIC_URL`, `SIWE_*`, …) as environment variables on the services, set
    once with `gcloud run services update --update-env-vars`. Deploys keep them:
    `cloudbuild.yaml` only updates `SERVICE_ROLE`. `RPC_URLS_*` hold API keys

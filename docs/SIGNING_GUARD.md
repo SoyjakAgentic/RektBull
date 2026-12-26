@@ -43,13 +43,13 @@ If the guard or its pins didn't load, nothing is signed.
 `src/services/launchpads.js`, `src/trade/networks.js`, `src/trade/solanaOrderProgram.js`) and from the address
 settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `MEME_BUDGETS_EXECUTOR`,
 `DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
-`POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `CRYPTO_DEPOSIT_XPUB`, `SIWE_DOMAIN`, `SIWE_URI`, the Solana order program, executor and
-checker, and the fee wallets and treasuries).
+`POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `SIWE_DOMAIN`, `SIWE_URI`, the Solana order program, executor and
+checker, and the fee wallets).
 
 - `evm[chainId].contracts`: contracts a call may go to, each with a **kind**: the guard's own rule for its functions.
 - `evm[chainId].spenders`: who an approval may name. `unlimited` only for RektBull's audited routers and budgets and
   Polymarket's exchanges; `operator` (setApprovalForAll) only for Polymarket's exchanges, adapters and Router.
-- `evmPayees`: RektBull's fee wallets and treasuries.
+- `evmPayees`: RektBull's fee wallets.
 - `signIn`: the domain and URI RektBull's sign-in messages name (`SIWE_DOMAIN`, `SIWE_URI`), so a page can't be made
   to sign another site's sign-in.
 - `typed`: what EIP-712 messages may name. `solana`: programs, fee wallets, the order program's executor and checker.
@@ -70,7 +70,7 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 | `setApprovalForAll(op, true)` | the operator is pinned `operator` (false, a revoke, always) |
 | Permit2 `approve`, `permit` as a transaction | the spender is pinned |
 | Permit2 `transferFrom`, NFT transfers, ERC-777 `send` and `authorizeOperator`, `transferAndCall` | never |
-| `transfer`, `transferFrom` | the recipient is the user, a pinned payee, or a deposit address the page checked against the pinned xpub |
+| `transfer`, `transferFrom` | the recipient is the user or a pinned payee |
 | native value | to a pinned contract, a payee or the user |
 | contract creation, `eth_sign`, `eth_signTransaction` | never |
 | `wallet_sendCalls` | its chain is the wallet's chain, and every call passes |
@@ -131,9 +131,7 @@ keep what the guard reads (the fee's recipient, the order program's delegate) ou
 ## Values the page made
 
 A page may tell the guard about something it made itself, never something the API sent: a trading key it generated
-for Hyperliquid or Aster, or the throwaway address it uses to revoke one (`RBGuard.expect('agent', address)`), and a
-deposit address, accepted only once it derives from the pinned xpub at the index the invoice names
-(`RBGuard.expectDeposit(address, index)`; `send.index` on an invoice).
+for Hyperliquid or Aster, or the throwaway address it uses to revoke one (`RBGuard.expect('agent', address)`).
 
 One exception, from the API: the account's own automatic-trading key on Aster, which the signing service made and only
 the API can name. The page tells the guard about it (the same `expect`) just before the terms and the approval are
@@ -158,9 +156,6 @@ keys); that key could trade the account's perps, never move its money out, until
   from the API. The guard accepts it only under the automatic grant's name; a forged one could trade (never withdraw)
   the account until revoked. A later step: the signing service attests each key with a key of its own, pinned here.
 - **Polymarket orders' maker for a Deposit Wallet:** the wallet's address isn't derived in the browser.
-- **Whose deposit address it is.** A deposit address must derive from the pinned xpub, so the money only ever goes to
-  RektBull's own deposit addresses; but the index comes from the invoice, so a compromised API could name another
-  account's address and that account would be credited. Nothing leaves RektBull; the user would ask support for the credit.
 - **The pages themselves.** If the code that runs the guard were replaced, the guard would be too. That's why the pages
   come from their own bucket, which only CI writes (below): a takeover of the API can't replace them. A takeover of CI
   (or of the repository) could; that's what code review and CI's own access are for.

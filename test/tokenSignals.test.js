@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { JWT_SECRET: 'test' });
 const gt = require('../src/providers/geckoterminal');
 const tokenRisk = require('../src/services/tokenRisk');
 const tokenSignals = require('../src/services/tokenSignals');
@@ -24,7 +24,7 @@ test('tokens: the warning signs a pool\'s own trading shows', async () => {
   assert.deepEqual(r.tokens.map(t => t.token.symbol), ['A', 'B'], 'one row per token');
   assert.deepEqual(r.tokens[0].signals, []);
   assert.deepEqual(r.tokens[1].signals.map(s => s.text), ['Pool opened 3 hours ago', 'Liquidity $9K: a large sale moves the price a lot', '120 buys and no sells in 24 hours: a common sign of a token that can\'t be sold (a pattern, not proof)', 'Up 900% in 24 hours']);
-  assert.equal(r.tokens[1].check, `/safety?chain=base&token=${r.tokens[1].token.address}`);
+  assert.equal(r.tokens[1].check, `/token?chain=base&token=${r.tokens[1].token.address}`);
   assert.match(r.note, /most scams start/);
   gt.pools = async () => { throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429 } }); };
   await assert.rejects(tokenSignals.tokens({ list: 'trending', chain: 'base' }), /GeckoTerminal didn't answer \(its free plan is busy\)/);
@@ -42,6 +42,6 @@ test('flags: GoPlus\'s flags for one token, cached; a miss is never cached', asy
   assert.match(f.flags[1].text, /35% to sell/);
   await tokenSignals.flags({ chain: 'base', token });
   assert.equal(calls, 2, 'the answer was cached; the miss wasn\'t');
-  assert.match((await tokenSignals.flags({ chain: 'solana', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' })).not_checked, /quick check covers Solana/);
+  assert.match((await tokenSignals.flags({ chain: 'solana', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' })).not_checked, /token check runs before a buy/);
 });
 

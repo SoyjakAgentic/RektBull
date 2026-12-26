@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 
 test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', TELEGRAM_BOT_TOKEN: '123:abc', TELEGRAM_BOT_USERNAME: 'RektBullTestBot', TELEGRAM_WEBHOOK_SECRET: 'hook-secret' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', TELEGRAM_BOT_TOKEN: '123:abc', TELEGRAM_BOT_USERNAME: 'RektBullTestBot', TELEGRAM_WEBHOOK_SECRET: 'hook-secret' });
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
 
   const db = require('../src/config/db');
@@ -43,6 +43,9 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   };
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at, min_severity) VALUES ($1, 'telegram', '777', '@me', now(), 'low')`, [acct.id]);
   const due = () => db.query('UPDATE agent_settings SET next_run_at = now() - interval \'1 minute\'');
+  // Token Watch reads the Trade desk's cached scan (at most 6 hours old): a test that changes the token forgets it.
+  const cache = require('../src/lib/cache');
+  const rescan = async () => { cache._memory.clear(); await db.query(`DELETE FROM cache WHERE key LIKE 'scan:%'`); };
 
   /* ── the catalog, and an account's agents ── */
   const cat = (await (await fetch(base + '/v1/my-agents/catalog')).json()).agents;
@@ -54,12 +57,11 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   const one = id => mine.agents.find(a => a.id === id);
   assert.equal(one('meme_watch').enabled, false, 'new agents start off');
   assert.equal(one('wallet_tracker').enabled, true, 'the wallet tracker starts on');
-  assert.equal(one('token_watch').status.state, 'needs_pro');
+  assert.equal(one('token_watch').status.state, 'needs_setup', 'free: it needs only a token');
   assert.equal(one('trading_agent').status.state, 'needs_setup');
   assert.deepEqual(mine.alert_channels, ['telegram']);
 
   /* ── settings, and what's refused ── */
-  assert.equal((await call('PATCH', '/v1/my-agents/token_watch', { enabled: true })).status, 402, 'Token Watch is Safety Pro');
   assert.match((await call('PATCH', '/v1/my-agents/meme_watch', { every_hours: 12 })).body.message, /one of: 1, 6/);
   assert.match((await call('PATCH', '/v1/my-agents/perps_guard', { every_hours: 24 })).body.message, /fixed: every 5 minutes/);
   assert.match((await call('PATCH', '/v1/my-agents/meme_watch', { enabled: 'yes' })).body.message, /true or false/);
@@ -70,8 +72,7 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.equal(on.body.enabled, false, 'a schedule alone doesn\'t switch it on');
   assert.equal(on.body.schedule, 'Every 6 hours');
 
-  /* ── Safety Pro agents: token watch ── */
-  await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
+  /* ── Token Watch (free) ── */
   assert.match((await call('PATCH', '/v1/my-agents/token_watch', { tokens: [{ chain: 'base', token: '0x123' }] })).body.message, /isn't a token contract address/);
   assert.match((await call('PATCH', '/v1/my-agents/token_watch', { tokens: Array.from({ length: 11 }, (_, i) => ({ chain: 'base', token: '0x' + String(i).padStart(40, '0') })) })).body.message, /up to 10 tokens/);
   const tok = '0x' + '5a'.repeat(20);
@@ -83,15 +84,17 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.equal((await tokenAlerts()).length, 0, 'the first scan only records what\'s there');
   flags = [...flags, { id: 'honeypot', severity: 'critical', title: 'GoPlus reports a honeypot', evidence: 'is_honeypot = 1', source: 'GoPlus' }];
   await due(); await myAgents.tick();
+  assert.equal((await tokenAlerts()).length, 0, 'the scan is the cached one, at most 6 hours old: no new call, nothing new yet');
+  await rescan(); await due(); await myAgents.tick();
   const ta = await tokenAlerts();
   assert.equal(ta.length, 1);
   assert.equal(ta[0].severity, 'critical');
   assert.equal(ta[0].title, 'PEPE2 on base: GoPlus reports a honeypot');
   assert.deepEqual(ta[0].detail.reasons, [{ text: 'GoPlus reports a honeypot. is_honeypot = 1', source: 'GoPlus' }]);
   await dispatch.tick();
-  assert.equal(sent.at(-1).url, `https://rektbull.test/safety?chain=base&token=${tok}#check-card`);
+  assert.equal(sent.at(-1).url, `https://rektbull.test/token?chain=base&token=${tok}`);
 
-  /* ── Safety Pro agents: Launch Safety finds a bundle once, then watches its wallets sell ── */
+  /* ── Launch Safety (free) finds a bundle once, then watches its wallets sell ── */
   const launch = require('../src/services/launchSafety');
   const BUNDLE_FUNDER = '0x' + 'f0'.repeat(20);
   let held = 15;
@@ -124,15 +127,15 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.deepEqual([la[1].severity, la[1].title], ['critical', 'BULLMEME on base: bundle wallets are selling (70% of what they bought at launch is gone)']);
   assert.match(la[1].detail.reasons[0].text, /bought 20% of the supply at launch and hold 6% now \(15% when last reported\)/);
   await dispatch.tick();
-  assert.equal(sent.at(-1).url, `https://rektbull.test/safety?chain=base&token=${meme}#check-card`);
-  assert.equal(sent.at(-1).action, 'See the launch check');
+  assert.equal(sent.at(-1).url, `https://rektbull.test/token?chain=base&token=${meme}`);
+  assert.equal(sent.at(-1).action, 'See the token');
   await due(); await myAgents.tick();
   assert.equal((await launchAlerts()).length, 2, 'no repeat while nothing more is sold');
   await call('PATCH', '/v1/my-agents/launch_safety', { enabled: false });
 
   /* ── a run that fails is kept for retry, with the reason ── */
   tokenRisk.scanToken = async () => { throw new Error('GoPlus timed out'); };
-  await due(); await myAgents.tick();
+  await rescan(); await due(); await myAgents.tick();
   mine = (await call('GET', '/v1/my-agents')).body;
   assert.match(one('token_watch').last_result.not_checked[0], /PEPE2: GoPlus timed out/, 'a token that couldn\'t be scanned says so');
   require('../src/hyperliquid/protect').review = async () => { throw new Error('boom'); };
@@ -151,14 +154,6 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.equal(ex.title, 'Selling 0x7777…7777 on base: stop-loss');
   await call('PATCH', '/v1/my-agents/trading_agent', { enabled: false });
   assert.equal(await exits.alertExit(p, { name: 'base' }, { id: 'intent-2' }, 'Take-profit: up 60.0%, past your 50% target.'), 0, 'alerts off: none');
-
-  /* ── Safety Pro ends: its agents pause and say why ── */
-  await db.query('UPDATE passes SET ends_at = now() - interval \'1 minute\'');
-  tokenRisk.scanToken = async ({ chain, token_address }) => ({ chain, token: token_address, flags: [] });
-  await due(); await myAgents.tick();
-  mine = (await call('GET', '/v1/my-agents')).body;
-  assert.equal(one('token_watch').last_error, 'Paused: Safety Pro has ended');
-  assert.equal(one('token_watch').status.state, 'needs_pro');
   const off = await call('PATCH', '/v1/my-agents/token_watch', { enabled: false });
-  assert.equal(off.status, 200, 'it can still be switched off');
+  assert.equal(off.status, 200, 'it can be switched off');
 });

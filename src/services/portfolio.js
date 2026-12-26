@@ -139,7 +139,7 @@ async function portfolio(walletIn) {
         amount, price, usd: price === null ? null : r2(amount * price), only_received: !!h.only_received,
       };
       item.signals = h.kind === 'token' ? tokenSignals(item) : [];
-      item.check = h.kind === 'token' ? `/safety?chain=${h.chain}&token=${h.address}` : null;
+      item.check = h.kind === 'token' ? `/token?chain=${h.chain}&token=${h.address}` : null;
       return item;
     });
     const priced = items.filter(i => i.usd !== null && i.usd >= DUST_USD && !i.signals.some(s => s.level === 'bad' && /real .* contract/.test(s.text))).sort((a, b) => b.usd - a.usd);

@@ -84,7 +84,7 @@ test('a buy of a young token gets the bundle check; an established one doesn\'t'
       const c = await launches.card({ chain: 'base', token: T(8).toUpperCase().replace('0X', '0x') });
       assert.equal(c.token, T(8));
       assert.equal(c.young, true);
-      assert.equal(c.launch_check, `/safety?chain=base&token=${T(8)}#check-card`);
+      assert.equal(c.launch_check, undefined, 'no paid launch check: a buy runs it');
       await assert.rejects(launches.card({ chain: 'base', token: 'nope' }), /contract address/);
     } finally { tokenSignals.flags = realFlags; }
   } finally { dexscreener.market = realMarket; ls.check = realCheck; }

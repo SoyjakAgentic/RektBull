@@ -19,7 +19,7 @@ if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const RECEIVER = '0x' + 'b1'.repeat(20);
 const AUTO_FEE = '0x' + 'b2'.repeat(20);
 Object.assign(process.env, {
-  DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10',
+  DATABASE_URL: DB, JWT_SECRET: 'test', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10',
   GMX_AUTO_ENABLED: 'true', GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE,
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_COPY_ENABLED: 'true', HL_WEIGHT_PER_MINUTE: '100000', HL_AUTO_HIP3_DEXES: '',
 });

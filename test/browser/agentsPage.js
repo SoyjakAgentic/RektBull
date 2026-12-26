@@ -7,7 +7,7 @@
  */
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '' });
 
 (async () => {
   const server = require('../../src/app').createApp().listen(0);
@@ -36,14 +36,14 @@ Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DA
     const catalog = require('../../src/services/myAgents').catalog();
     const patches = [];
     let agentsNow = catalog.map(a => ({ ...a, enabled: a.id === 'meme_watch' || a.default_on, every_hours: a.schedules[0].every_hours, schedule: a.default_schedule,
-      status: a.plan === 'pro' && a.id !== 'token_watch' ? { state: 'needs_pro', text: 'Part of Safety Pro' } : a.id === 'token_watch' ? { state: 'needs_setup', text: 'Add a token to watch' } : { state: a.id === 'meme_watch' ? 'on' : 'off', text: a.id === 'wallet_checkup' ? 'On' : 'Off' },
+      status: a.id === 'token_watch' ? { state: 'needs_setup', text: 'Add a token to watch' } : { state: a.id === 'meme_watch' ? 'on' : 'off', text: a.id === 'wallet_checkup' ? 'On' : 'Off' },
       ...(a.id === 'token_watch' ? { tokens: [{ chain: 'base', token: '0x' + '5a'.repeat(20), label: 'PEPE2' }], max_tokens: 10 } : {}),
       ...(a.id === 'meme_watch' ? { last_run_at: new Date(Date.now() - 7200000).toISOString(), last_result: { text: '2 held coins checked: an insider sold', not_checked: ['Liquidity on PumpSwap'], alerts: 1 } } : {}) }));
     const signed = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     signed.on('pageerror', e => errors.push(e.message));
     await signed.addInitScript(() => { sessionStorage.setItem('rb_token', 'test-token'); sessionStorage.setItem('rb_wallet', '0x' + 'ab'.repeat(20)); });
     await signed.route('**/v1/me', r => r.fulfill({ json: { wallet: '0x' + 'ab'.repeat(20) } }));
-    await signed.route('**/v1/my-agents', r => r.fulfill({ json: { agents: agentsNow, safety_pro: false, unread_alerts: 2, alert_channels: ['telegram', 'email'] } }));
+    await signed.route('**/v1/my-agents', r => r.fulfill({ json: { agents: agentsNow, unread_alerts: 2, alert_channels: ['telegram', 'email'] } }));
     await signed.route('**/v1/my-agents/*', async r => {
       const id = r.request().url().split('/').pop();
       const body = JSON.parse(r.request().postData());
@@ -58,8 +58,8 @@ Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DA
     assert.match(await memeCard.textContent(), /Last run 2 h ago: 2 held coins checked: an insider sold · 1 alert sentNot checked: Liquidity on PumpSwap/);
     assert.equal(await memeCard.locator('input[role="switch"]').isChecked(), true);
     const launchSafety = signed.locator('#agent-launch_safety input[role="switch"]');
-    assert.ok(await launchSafety.isDisabled() && !(await launchSafety.isChecked()), 'without Safety Pro it can\'t run, so its switch shows off');
-    assert.equal(await signed.locator('#agent-launch_safety a[href="/safety#pro-card"]').textContent(), 'Part of Safety Pro');
+    assert.ok(await launchSafety.isEnabled() && !(await launchSafety.isChecked()), 'free: its switch can be turned on');
+    assert.equal(await signed.locator('#agent-launch_safety a[href="/safety#pro-card"]').count(), 0, 'no pass to buy');
     await memeCard.locator('select').selectOption('6');
     await signed.waitForFunction(() => /Saved/.test(document.getElementById('ma-msg').textContent));
     await signed.locator('#agent-perps_guard .switch').click();

@@ -357,7 +357,7 @@ const env = {
   chartGmxReadsPerMinute: int(process.env.CHART_GMX_READS_PER_MINUTE, 60),
   // Token pages' reads a minute, per process (docs/COST_LIMITS.md): GeckoTerminal's trades and candles (its free plan
   // is about 30 calls a minute, shared with the Launches feed's fallback), and Solana RPC holder lists (up to 4 calls each,
-  // on the endpoints the Safety desk's quick check uses).
+  // on the endpoints the Trade desk's token check uses).
   tokenGtReadsPerMinute: int(process.env.TOKEN_GT_READS_PER_MINUTE, 15),
   tokenSolanaHolderReadsPerMinute: int(process.env.TOKEN_SOLANA_HOLDER_READS_PER_MINUTE, 20),
   // The builder code: RektBull's PUBLIC address that Hyperliquid pays the fee to on each fill, and the fee in
@@ -484,36 +484,6 @@ const env = {
   polymarketCopyMaxSpreadCents: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SPREAD_CENTS, 5))),
   polymarketCopyMinLiquidityUsd: Math.max(0, int(process.env.POLYMARKET_COPY_MIN_LIQUIDITY_USD, 5000)),
   polymarketCopyMaxSlippagePct: Math.min(50, Math.max(1, int(process.env.POLYMARKET_COPY_MAX_SLIPPAGE_PCT, 5))),
-
-  // Payments: x402 (pay per call in USDC on Base)
-  x402PayTo: (process.env.X402_PAY_TO || '').toLowerCase(),
-  x402Network: process.env.X402_NETWORK || 'base',
-  cdpApiKeyId: process.env.CDP_API_KEY_ID || '',
-  cdpApiKeySecret: process.env.CDP_API_KEY_SECRET || '',
-
-  // Payments: NOWPayments, a hosted checkout in many coins, forwarded to the payout wallet set in its dashboard.
-  nowpaymentsEnabled: process.env.NOWPAYMENTS_ENABLED === 'true',
-  nowpaymentsApiKey: process.env.NOWPAYMENTS_API_KEY || '',
-  nowpaymentsIpnSecret: process.env.NOWPAYMENTS_IPN_SECRET || '',
-  nowpaymentsApiBase: process.env.NOWPAYMENTS_API_BASE || 'https://api.nowpayments.io/v1',
-
-  // Payments: direct top-ups (src/payments/directTopups.js): USDT/USDC sent from the account's own wallet straight to
-  // one treasury, so nothing is swept. EVM: TOPUP_TREASURY_EVM, or X402_PAY_TO when unset. Solana (USDC): its own.
-  topupTreasuryEvm: (process.env.TOPUP_TREASURY_EVM || process.env.X402_PAY_TO || '').trim().toLowerCase(),
-  topupTreasurySolana: (process.env.TOPUP_TREASURY_SOLANA || '').trim(),
-  // How long a direct top-up is watched for its transfer (its tagged amount is kept for it until then).
-  directTopupWatchHours: int(process.env.DIRECT_TOPUP_WATCH_HOURS, 24),
-  maxTopUpCents: int(process.env.MAX_TOP_UP_CENTS, 1000000),
-
-  // Payments: stablecoin deposits (credits top-ups)
-  depositXpub: process.env.CRYPTO_DEPOSIT_XPUB || '',
-  paymentChains: list(process.env.PAYMENT_CHAINS || 'ethereum,bsc,base'),
-  invoiceExpiryMinutes: int(process.env.INVOICE_EXPIRY_MINUTES, 60),
-  minTopUpCents: int(process.env.MIN_TOP_UP_CENTS, 500),
-  watcherIntervalMs: int(process.env.WATCHER_INTERVAL_MS, 20000),
-  watcherMaxBlockRange: int(process.env.WATCHER_MAX_BLOCK_RANGE, 500),
-  // How long after an invoice a deposit address keeps being watched.
-  watchAddressDays: int(process.env.WATCH_ADDRESS_DAYS, 30),
 };
 
 module.exports = env;

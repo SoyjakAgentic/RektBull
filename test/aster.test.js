@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
 const BUILDER = '0x' + 'b1'.repeat(20);
-Object.assign(process.env, { ASTER_ENABLED: 'true', ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { ASTER_ENABLED: 'true', ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001', JWT_SECRET: 'test-secret' });
 if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
 const A = require('../public/aster-core.js');

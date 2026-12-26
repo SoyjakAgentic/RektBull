@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 
 test('Channel Poster: setup, drafts, approval, expiry', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', TELEGRAM_BOT_TOKEN: '123:abc', TELEGRAM_BOT_USERNAME: 'RektBullBot', TELEGRAM_WEBHOOK_SECRET: 'hook-secret' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', TELEGRAM_BOT_TOKEN: '123:abc', TELEGRAM_BOT_USERNAME: 'RektBullBot', TELEGRAM_WEBHOOK_SECRET: 'hook-secret' });
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');

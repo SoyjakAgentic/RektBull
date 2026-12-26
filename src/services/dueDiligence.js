@@ -1,21 +1,16 @@
 /**
- * Token due diligence: RektBull's first paid service.
+ * Token checks for the desks: the contract risk scan (tokenRisk) and its
+ * verdict, no AI (quickCheck), shared by the Trade desk, the budgets, the
+ * checks service and the agents.
  *
- * - quickCheck: the contract risk scan (tokenRisk) and its verdict. No AI.
- * - fullReport: the scan, market data (liquidity, volume, age), and a
- *   plain-English report written by Claude from only that data.
- *
- * Scans are cached for 6 hours and market data for 5 minutes, so popular
- * tokens cost one set of provider calls however many people check them.
+ * Scans are cached for 6 hours, so popular tokens cost one set of provider
+ * calls however many people and desks check them.
  */
-const { scanToken, SCAN_CHAINS } = require('./tokenRisk');
-const { market } = require('../providers/dexscreener');
+const tokenRisk = require('./tokenRisk');
+const { SCAN_CHAINS } = tokenRisk;
 const { cached } = require('../lib/cache');
-const claude = require('../ai/claude');
 
 const SCAN_TTL = 6 * 60 * 60;
-const MARKET_TTL = 5 * 60;
-const REPORT_TTL = 60 * 60;
 
 const isEvmAddress = a => /^0x[0-9a-fA-F]{40}$/.test(a);
 const isSolanaMint = a => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a);
@@ -34,7 +29,7 @@ function parseTarget(body = {}) {
 // ttl: how old a scan may be. The checks service signs on one at most CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4).
 async function scan(chain, token, ttl = SCAN_TTL) {
   return cached(ttl === SCAN_TTL ? `scan:${chain}:${token}` : `scan:${ttl}:${chain}:${token}`, ttl, async () => {
-    const out = await scanToken({ chain, token_address: token });
+    const out = await tokenRisk.scanToken({ chain, token_address: token });
     if (out.error) throw Object.assign(new Error(out.error), { status: 400 });
     return out;
   });
@@ -69,33 +64,4 @@ async function quickCheck({ chain, token, ttl }) {
   };
 }
 
-const SYSTEM = `You write token safety reports for RektBull, whose promise to users is "don't get rekt".
-
-You are given the raw results of automated checks on one token: a contract risk scan (each flag names its source and severity) and market data. Write a short report for someone deciding whether to buy or keep holding it.
-
-Rules:
-- Use only the data given. If a check didn't run, say so plainly; never fill gaps with guesses or outside knowledge.
-- Lead with the verdict in one sentence, then the biggest risks in order of severity.
-- Explain each risk in everyday words: what could happen to the holder's money, and who could make it happen.
-- Mention where sources disagree.
-- Cover liquidity and age from the market data when present: thin liquidity or a very new token is a risk of its own.
-- End with "What we couldn't check" if anything didn't run, then one line: "This is an automated check of known patterns, not financial advice or proof of safety."
-- Plain Markdown with short sections. No more than about 400 words.`;
-
-async function fullReport({ chain, token }) {
-  const [s, m] = await Promise.all([scan(chain, token), cached(`market:${chain}:${token}`, MARKET_TTL, () => market(chain, token))]);
-  return cached(`report:${chain}:${token}:${s.checked_at}`, REPORT_TTL, async () => {
-    const data = { chain, token, scan: { verdict: s.verdict, incomplete: s.incomplete || null, flags: s.flags, disagreements: s.disagreements, checks: s.checks }, market: m };
-    const ai = await claude.write({ system: SYSTEM, prompt: `Token check results (JSON):\n\n${JSON.stringify(data)}` });
-    return {
-      chain, token, checked_at: s.checked_at, verdict: s.verdict,
-      ...(s.incomplete ? { incomplete: s.incomplete } : {}),
-      report_markdown: ai.text,
-      flags: s.flags, disagreements: s.disagreements, market: m,
-      not_checked: notChecked(s.checks, m),
-      written_by: ai.model,
-    };
-  });
-}
-
-module.exports = { parseTarget, quickCheck, fullReport, notChecked };
+module.exports = { parseTarget, scan, quickCheck, notChecked };

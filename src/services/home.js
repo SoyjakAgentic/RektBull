@@ -85,7 +85,7 @@ async function identifySolana(address) {
     return {
       ...base, kind: 'token', summary: 'A token on Solana',
       chains: [{ chain: 'solana', kind: 'token', decimals: v.data.parsed.info?.decimals ?? null }],
-      next: [{ desk: 'Safety', label: 'Check this token on Solana before you buy it', href: `/safety?chain=solana&token=${address}` }],
+      next: [{ desk: 'Token', label: 'Check this token on Solana before you buy it', href: `/token?chain=solana&token=${address}` }],
     };
   }
   return {
@@ -104,7 +104,7 @@ function next(kind, address, chains) {
       { desk: 'Portfolio', label: 'What this wallet holds, and the facts on each token', href: `/portfolio?wallet=${address}` },
       { desk: 'Find money', label: 'Unclaimed rewards', href: `/find?wallet=${address}` },
     ];
-    case 'token': return found.map(c => ({ desk: 'Safety', label: `Check ${c.symbol || 'this token'} on ${nameOf(c.chain)} before you buy it`, href: `/safety?chain=${c.chain}&token=${address}` }));
+    case 'token': return found.map(c => ({ desk: 'Token', label: `Check ${c.symbol || 'this token'} on ${nameOf(c.chain)} before you buy it`, href: `/token?chain=${c.chain}&token=${address}` }));
     default: return [];
   }
 }

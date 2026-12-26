@@ -1,23 +1,19 @@
 /**
  * What the built pages don't hold, because it changes after a deploy (docs/SIGNING_GUARD.md, "Hosting"): the admin's
  * banner, which services and agents are paused or hidden, the notice on a hidden service's own page, and today's
- * prices. GET /v1/site; the page's script (public/common.js, applySite) puts it in as text, never as markup.
+ * fee rates. GET /v1/site; the page's script (public/common.js, applySite) puts it in as text, never as markup.
  */
 const services = require('../admin/services');
 const agentStates = require('../admin/agentStates');
 const catalog = require('../payments/catalog');
 
-const KINDS = ['price', 'usd', 'points', 'fee', 'profee_note', 'profee'];
-
-/** Every figure a page can name ({{price:ID}} and the rest; payments/catalog fill()), as it is now. */
+/** Every figure a page can name ({{fee:ID}}; payments/catalog fill()), as it is now. */
 function fills() {
-  const out = { free_points: catalog.fill('{{free_points}}'), ai_allowance: catalog.fill('{{ai_allowance}}') };
+  const out = {};
   for (const id of Object.keys(catalog.PRODUCTS)) {
-    for (const kind of KINDS) {
-      const m = `{{${kind}:${id}}}`;
-      const v = catalog.fill(m);
-      if (v !== m) out[`${kind}:${id}`] = v;
-    }
+    const m = `{{fee:${id}}}`;
+    const v = catalog.fill(m);
+    if (v !== m) out[`fee:${id}`] = v;
   }
   return out;
 }

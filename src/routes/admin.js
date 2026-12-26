@@ -43,7 +43,7 @@ router.get('/v1/admin/log', admin, async (req, res) => res.json({ log: await set
 
 router.put('/v1/admin/prices/:product', change, async (req, res) => {
   const reason = reasonOf(req);
-  const value = catalog.checkPrice(req.params.product, ints(req.body, ['price_cents', 'points', 'fee_bps', 'pro_fee_bps']));
+  const value = catalog.checkPrice(req.params.product, ints(req.body, ['fee_bps']));
   await settings.set(`price:${req.params.product}`, value, { wallet: who(req), action: 'price', reason });
   res.json({ product: catalog.adminPrices().products.find(p => p.id === req.params.product) });
 });
@@ -53,20 +53,6 @@ router.delete('/v1/admin/prices/:product', change, async (req, res) => {
   if (!catalog.PRODUCTS[req.params.product]) return res.status(404).json({ error: 'not_found' });
   await settings.set(`price:${req.params.product}`, null, { wallet: who(req), action: 'price_default', reason });
   res.json({ product: catalog.adminPrices().products.find(p => p.id === req.params.product) });
-});
-
-router.put('/v1/admin/free-points', change, async (req, res) => {
-  const reason = reasonOf(req);
-  const value = catalog.checkFreePoints(ints(req.body, ['per_month', 'new_wallet', 'per_ip_per_day']));
-  await settings.set('free_points', value, { wallet: who(req), action: 'free_points', reason });
-  res.json({ free_points: catalog.adminPrices().free_points });
-});
-
-router.put('/v1/admin/ai-allowance', change, async (req, res) => {
-  const reason = reasonOf(req);
-  const value = catalog.checkAiAllowance(Number(req.body?.cents_per_30_days));
-  await settings.set('ai_allowance', value, { wallet: who(req), action: 'ai_allowance', reason });
-  res.json({ ai_allowance: catalog.adminPrices().ai_allowance });
 });
 
 /* ── agents ── */
@@ -125,13 +111,6 @@ router.get('/v1/admin/health', admin, async (_req, res) => res.json(await requir
 
 const accounts = require('../admin/accounts');
 router.get('/v1/admin/accounts/:q', admin, async (req, res) => res.json(await accounts.lookup(req.params.q)));
-router.post('/v1/admin/accounts/:q/credits', change, async (req, res) => res.json(await accounts.addCredits(req.params.q, Number(req.body?.cents), { wallet: who(req), reason: reasonOf(req) })));
-router.post('/v1/admin/accounts/:q/refund', change, async (req, res) => res.json(await accounts.refundRun(req.params.q, req.body?.run_id, { wallet: who(req), reason: reasonOf(req) })));
-router.post('/v1/admin/accounts/:q/pass', change, async (req, res) => res.json(await accounts.extendPass(req.params.q, Number(req.body?.days), { wallet: who(req), reason: reasonOf(req) })));
-
-/* ── direct top-ups that couldn't be matched to an account by themselves (payments/directTopups.js) ── */
-router.get('/v1/admin/topups/unmatched', admin, async (req, res) => res.json({ unmatched: await require('../payments/directTopups').listUnmatched({ all: req.query.all === '1' }) }));
-router.post('/v1/admin/topups/unmatched/:id', change, async (req, res) => res.json(await require('../payments/directTopups').resolveUnmatched(req.params.id, req.body?.action, { wallet: who(req), reason: reasonOf(req) })));
 router.put('/v1/admin/accounts/:q/blocked', change, async (req, res) => res.json(await accounts.setBlocked(req.params.q, req.body?.blocked, { wallet: who(req), reason: reasonOf(req) })));
 
 /* ── referrals: freeze an account's referral earnings, partner rates, and withdrawals held for review. None of these
@@ -284,12 +263,8 @@ router.put('/v1/admin/banner', change, async (req, res) => {
 /* ── the tools that were API-only: the airdrop list (logged here) and the crypto checkout invoices ── */
 
 router.get('/v1/admin/tools', admin, async (_req, res) => {
-  const db = require('../config/db');
-  const [airdrops, invoices] = await Promise.all([
-    require('../services/claims').programs({ all: true }),
-    db.query(`SELECT h.id, h.amount_cents, h.product, h.status, h.created_at, a.wallet FROM hosted_invoices h JOIN accounts a ON a.id = h.account_id ORDER BY h.created_at DESC LIMIT 50`),
-  ]);
-  res.json({ airdrops, hosted_invoices: invoices.rows, research_review: '/research#review' });
+  const airdrops = await require('../services/claims').programs({ all: true });
+  res.json({ airdrops, research_review: '/research#review' });
 });
 
 router.put('/v1/admin/tools/airdrops/:id', change, async (req, res) => {

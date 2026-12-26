@@ -101,7 +101,6 @@ async function card({ chain, token }) {
   const ageHours = market.first_pair_created_at ? Math.round((Date.now() - Date.parse(market.first_pair_created_at)) / 360000) / 10 : null;
   return {
     chain, token, market, flags, launchpad: pad.launchpad ? pad : null, age_hours: ageHours, young: ageHours === null || ageHours < YOUNG_HOURS,
-    launch_check: `/safety?chain=${chain}&token=${token}#check-card`,
     note: 'Information with its sources, not financial advice. A buy runs the full token check and, for a token under a week old, the bundle check, before your wallet is asked to sign.',
   };
 }

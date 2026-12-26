@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const crypto = require('crypto');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '' });
 
 test('the rebate in points: 30% of the fee at $0.10 a point', () => {
   const points = require('../src/rewards/points');
@@ -43,16 +43,9 @@ test('earning, the cap, spending, and the trades that credit points', { skip: !D
     assert.equal(await points.credit({ accountId: a.id, source: 'not-a-source', ref: 'x', feeUsd: 10 }), null);
   });
 
-  await t.test('buying a subscription with points', async () => {
-    const pro = points.passPrices().find(p => p.id === 'pro_30d');
-    assert.equal(pro.points, Math.ceil(pro.price_usd / 0.1));
-    await assert.rejects(points.buyPass(a.id, 'pro_30d'), e => e instanceof points.NotEnoughPoints && /you have 30/.test(e.message));
-    await points.credit({ accountId: a.id, source: 'perps', ref: 'fill-1', feeUsd: 40 }); // +120
-    const out = await points.buyPass(a.id, 'pro_30d');
-    assert.equal(out.points_spent, pro.points);
-    assert.equal(out.pass.product, 'pro_30d');
-    assert.equal(await points.balance(a.id), 150 - pro.points);
-    await assert.rejects(points.buyPass(a.id, 'token_quick_check'), /not a subscription/);
+  await t.test('points are a rebate only: nothing is sold for them', () => {
+    assert.equal(points.buyPass, undefined);
+    assert.equal(points.passPrices, undefined);
   });
 
   await t.test('the confirmed swap a user signed (Solana here; EVM the same) earns the rebate of the fee the chain shows it paid', async () => {
@@ -104,7 +97,7 @@ test('earning, the cap, spending, and the trades that credit points', { skip: !D
     assert.ok(await points.balance(a.id) > 0, 'points already earned stay');
   });
 
-  await t.test('the API: balance, history and buying with points', async () => {
+  await t.test('the API: balance and history; nothing to buy with points', async () => {
     const server = require('../src/app').createApp().listen(0);
     t.after(() => server.close());
     const token = require('../src/auth/siwe').issueToken(a);
@@ -116,7 +109,7 @@ test('earning, the cap, spending, and the trades that credit points', { skip: !D
     assert.equal(p.status, 200);
     assert.ok(p.body.history.some(h => h.source === 'Polymarket trading fee'));
     assert.match(p.body.how, /30% of the trading fees/);
-    assert.equal((await call('POST', '/v1/points/passes/pro_30d')).status, 402, 'not enough points left');
+    assert.equal((await call('POST', '/v1/points/passes/pro_30d')).status, 404, 'nothing to buy with points');
     const info = await (await fetch(`http://127.0.0.1:${server.address().port}/v1/points/info`)).json();
     assert.equal(info.cap, 600_000_000);
     assert.equal(info.total_supply, 1_000_000_000);

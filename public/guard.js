@@ -11,8 +11,7 @@
  *   approvals     only to pinned spenders (an approval of 0, a revoke, is always fine); an unlimited one only to a
  *                 spender pinned for it; setApprovalForAll only to a pinned operator; Permit and Permit2, as a
  *                 transaction or a signature, only to a pinned spender.
- *   transfers     only to the user's own wallet, RektBull's pinned fee wallets and treasuries, or the user's deposit
- *                 address (checked against the pinned xpub).
+ *   transfers     only to the user's own wallet, or RektBull's pinned fee wallets.
  *   contracts     a call to a pinned contract must be one of the functions its kind allows, with the arguments that
  *                 matter checked (recipients are the user, executors and checkers are RektBull's pinned keys); a call
  *                 to any other contract only in a few shapes that can't move the user's money (votes, a claim for
@@ -25,8 +24,8 @@
  *                 transfers only to the user, their own token accounts and RektBull's fee wallets; RektBull's order
  *                 program only with its pinned executor and checker.
  *
- * A page may tell the guard about a value it made itself (a trading key it generated, a Safe address the user typed,
- * a deposit address it verifies against the xpub): RBGuard.expect(). Never a value the API sent.
+ * A page may tell the guard about a value it made itself (a trading key it generated, a Safe address the user typed):
+ * RBGuard.expect(). Never a value the API sent.
  */
 (function (root) {
   'use strict';
@@ -169,7 +168,7 @@
   }
 
   function createGuard({ pins, location, ethers: given = null, loadEthers = null, readDeadlineMs = 10000 }) {
-    const registered = { agents: new Set(), wallets: new Set(), deposits: new Set() };
+    const registered = { agents: new Set(), wallets: new Set() };
     let E = given;
     async function eth() {
       if (E) return E;
@@ -194,7 +193,7 @@
       // A Deposit Wallet batch's inner context shares its request's set, so its calls' Settlers are confirmed too.
       return { ...c, users, settlers, isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
     }
-    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
+    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a);
 
     /* ── approvals and transfers, on any contract ── */
     function approval(ctx, spender, amount, what) {
@@ -748,18 +747,7 @@
       else if (kind === 'wallet' && isAddr(value)) registered.wallets.add(lower(value));
       else throw new Error(`RBGuard.expect: unknown ${kind}`);
     }
-    /** A deposit address, accepted only once it derives from the pinned xpub at `index`. */
-    async function expectDeposit(address, index) {
-      ready();
-      await eth();
-      if (!pins.xpub) no('no deposit key is pinned, so a deposit address can\'t be checked');
-      let derived = null;
-      try { derived = lower(E.HDNodeWallet.fromExtendedKey(pins.xpub).deriveChild(Number(index)).address); } catch { derived = null; }
-      if (!derived || derived !== lower(address)) no(`the deposit address ${short(address)} isn't yours: it doesn't come from RektBull's pinned deposit key`);
-      registered.deposits.add(derived);
-    }
-
-    return { evm, solana, solanaMessage, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
+    return { evm, solana, solanaMessage, expect, ready: () => eth(), SIGNING, GuardRefused };
   }
 
   async function loadEthersFromVendor() {

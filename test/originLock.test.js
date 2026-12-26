@@ -51,7 +51,7 @@ test('the origin lock: refused without the secret; the visitor\'s address only w
   assert.notEqual((await r.json()).ip, 'not an ip', 'only an IP address is taken');
 });
 
-test('the whole app behind the lock, the region warning, and the QR code', async t => {
+test('the whole app behind the lock, and the region warning', async t => {
   fresh({ ORIGIN_SECRET: 'abc123', GEO_COUNTRY_HEADER: 'X-Client-Country' });
   let app = require('../src/app').createApp();
   let s = await listen(app);
@@ -68,18 +68,13 @@ test('the whole app behind the lock, the region warning, and the QR code', async
   fresh({ GEO_COUNTRY_HEADER: 'X-Client-Geo-Location' });
   assert.equal(require('../src/compliance/regions').adminList({ get: () => '' }).warning, null);
 
-  // The deposit address's QR code: an address only.
+  // The deposit address's QR code is gone with top-ups.
   fresh({});
   app = require('../src/app').createApp();
   s = await listen(app);
   base = `http://127.0.0.1:${s.address().port}`;
   t.after(() => s.close());
-  const addr = '0x' + 'ab'.repeat(20);
-  const qr = await fetch(`${base}/v1/qr.svg?address=${addr}`);
-  assert.equal(qr.status, 200);
-  assert.equal(qr.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
-  assert.match(await qr.text(), /^<svg [^>]*viewBox="0 0 \d+ \d+"/);
-  assert.equal((await fetch(`${base}/v1/qr.svg?address=hello`)).status, 400, 'nothing but an address');
+  assert.equal((await fetch(`${base}/v1/qr.svg?address=0x${'ab'.repeat(20)}`)).status, 404, 'no deposit address, so no QR code');
 });
 
 test('the Worker drops a visitor\'s copies of its headers and adds its own', async () => {

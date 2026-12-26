@@ -17,8 +17,8 @@ function reasons(alert) {
 
 /** Where the AI agents' own alerts link (src/services/myAgents.js). */
 const AGENT_LINKS = {
-  token_watch: { action: 'See the token check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
-  launch_safety: { action: 'See the launch check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
+  token_watch: { action: 'See the token', path: a => `/token?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}` },
+  launch_safety: { action: 'See the token', path: a => `/token?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}` },
   trade_exit: { action: 'See the trade', path: () => '/trade' },
   agent_paused: { action: 'See your agents', path: () => '/agents#yours' },
   meme_watch: { action: 'Review the sell', path: a => a.detail?.sell || '/trade' },
@@ -34,9 +34,6 @@ const AGENT_LINKS = {
 
 /** { subject, text, url } for an alert. */
 function message(alert) {
-  if (alert.kind === 'pass_renewal') {
-    return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/safety#pro-card`, action: 'Renew Safety Pro' };
-  }
   if (alert.kind === 'digest_draft') {
     return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/research#review`, action: 'Review and publish' };
   }

@@ -19,21 +19,21 @@ For RektBull's owners. Open `/admin` and sign in with a wallet listed in
 - **Cost:** no new service. Settings are a few rows in the existing database,
   read again at most once a minute; nothing runs on a timer for the web service.
 
-## Prices
+## Fees
+
+RektBull sells nothing, so the only rates here are the fees RektBull sets itself (the catalog,
+`src/payments/catalog.js`):
 
 | What | Can change | Limits |
 |---|---|---|
-| Paid runs (quick check, report, launch check) | Price, and points where a run takes points | Free ($0: signed in, capped a day) to $1,000; 1 to 100 points |
-| Safety Pro, 30 and 365 days | Price | $1 to $1,000 |
-| Claim fee | Standard and Safety Pro rate | 0% to 10%; Safety Pro no higher than standard |
-| Free points | A month, a new wallet's, per IP a day | 0 to 1,000; a new wallet no more than everyone |
-| Safety Pro AI allowance | Dollars every 30 days | $0 up to the 30-day pass price |
+| Claim fee (Find money) | The rate, one for everyone | 0% to 10% |
+| Polymarket profit share | The rate | 0% to 10% |
 
-A new price applies to new purchases; passes already bought keep what they
-paid for. Pages, FAQs, structured data, `llms.txt`, the catalog API and the
-402 answers all read the current price (page text uses `{{price:<product>}}`
-placeholders, filled per request by `payments/catalog.fill()`). "Default"
-puts a product back to the price in `src/payments/catalog.js`.
+A new rate applies to claims and redemptions prepared from then on. Pages, FAQs, structured data, `llms.txt` and the
+catalog API all read the current rate (page text uses `{{fee:<product>}}` placeholders, filled by
+`payments/catalog.fill()`, then by the page's script from `/v1/site`). "Default" puts a fee back to the rate in
+`src/payments/catalog.js`. The trading fees (`SWAP_FEE_BPS`, the builder codes' rates, GMX's UI fee) are settings
+or set at the venue, not here.
 
 ## AI agents
 
@@ -79,9 +79,6 @@ Each service is in one of three states:
 
 - **The rule:** pausing stops new work only. Selling, closing, cancelling,
   withdrawing, redeeming and revoking always stay open, as with region blocks.
-- **Paid checks:** a paused check is refused before any charge, and before its
-  input is even read. The quick check, the token report and the launch check
-  each have a switch.
 - **Desks:**
 
   | Desk | Pausing stops | Still open |
@@ -92,14 +89,11 @@ Each service is in one of three states:
   | Airdrop and unclaimed-funds finder | New checks and claims | Confirming a claim already sent |
 
 - **Users see:** a plain message ("… is paused by RektBull for now. Nothing
-  was charged. Still open: …"). The Safety page turns a paused check's button
-  off, the catalog marks it `paused`, and the API
-  answers `503 service_paused`.
+  was charged. Still open: …"), and the API answers `503 service_paused`.
 - **How a switch is kept:** it's read from the database on every request, so
   it takes effect at once on every instance. Each change needs a reason and is
   logged.
-- **Defaults:** the token report starts paused and hidden (`default_state`).
-  "Back to the default" stores nothing.
+- **Defaults:** every service starts on. "Back to the default" stores nothing.
 - **Elsewhere:** AI agents, the emergency stops and the AI forecasts and picks
   keep their own switches (above, below, and the AI forecasts card).
 
@@ -208,7 +202,7 @@ Enterprise feature). So a small Cloudflare Worker,
   address could send a forged country and walk past the region blocks.
 - `X-Client-IP`: the visitor's own address (`CLIENT_IP_HEADER`). Without it,
   every visitor would look like one of Cloudflare's addresses, and the limits
-  per address (free points, previews, the API's rate limit) would be shared by
+  per address (previews, free checks, the API's rate limit) would be shared by
   everyone. RektBull reads it only with the origin lock on.
 - `X-Client-Country` and `X-Client-Region`: Cloudflare's country and region
   code for the visitor, for the Perps and Predictions region blocks.
@@ -233,12 +227,11 @@ minutes; no run takes that long.
    answers).
 5. On `rektbull-api` set: `GEO_COUNTRY_HEADER=X-Client-Country`,
    `GEO_SUBDIVISION_HEADER=X-Client-Region`, `CLIENT_IP_HEADER=X-Client-IP`,
-   and `PUBLIC_URL=https://rektbull.com` (x402 payment links use it, since the
+   and `PUBLIC_URL=https://rektbull.com` (the newsletter's and sponsored posts' links use it, since the
    request's own host is the `run.app` address).
 6. Check: the admin panel's region card shows your own country and no warning;
    `https://origin.rektbull.com/v1/site` on its own answers "Open RektBull at its own address."
-   (403); the Telegram webhook and NOWPayments notifications still arrive (they
-   come through `rektbull.com`).
+   (403); the Telegram webhook still arrives (it comes through `rektbull.com`).
 
 Cloudflare sees the traffic it forwards, so it's listed on the privacy page as
 a provider.
@@ -250,11 +243,9 @@ changes.
 
 ## Dashboard and health
 
-- **Dashboard:** money in (deposits, hosted checkouts, x402), fees paid in
-  claimed or moved tokens (counted), runs that worked and failed (failed runs
-  are never charged), credits spent and refunded, active Safety Pro accounts,
-  AI spend by day (estimated at list prices), and accounts. Each figure names
-  the table it comes from.
+- **Dashboard:** trading fees earned, by source (`fee_credits`: each confirmed trade's or claim's fee, once),
+  fees paid in claimed tokens (counted, not priced), AI spend by day (estimated at list prices), and accounts.
+  Each figure names the table it comes from.
 - **Health:** each background job's last success and failure (`job_runs`,
   written by `src/admin/jobs.js`; "late" when it hasn't worked in three of its
   intervals), alert delivery by channel (sent, failed, overdue), and services
@@ -282,29 +273,18 @@ Google Secret Manager, and rotating one is a step in the Google Cloud console.
   stop `PROVIDER_EXIT_RESERVE_PCT` (10%) short of it (docs/FREE_TIER.md, "Room for exits"). Switching a service off
   stops exits too.
 - **Claude:** a daily AI budget in dollars, and a switch. Over the budget or
-  switched off, AI runs are refused before any charge.
+  switched off, AI calls (the digest, forecasts, picks' explanations) are refused.
 - **Test now:** one cheap call (counted like any other) where a service has
   one, with the time it took or why it failed.
 
 ## Accounts
 
-Look up a wallet or account number: credits, passes, latest runs, the credits
-ledger, watched wallets, agents and alert channels. Each action needs a reason
-and is logged:
+Look up a wallet or account number: its wallets, agents and alert channels, and whether it's blocked. The
+action needs a reason and is logged:
 
-- **Add credits:** up to $500 an action.
-- **Refund a run:** only a run that succeeded and was paid with credits, and
-  only once (it shares the ref a failed run's automatic refund uses). An x402
-  payment is outside RektBull's ledger.
-- **Extend Safety Pro:** 1 to 365 days, from the end of the current pass.
 - **Block:** the wallet can't sign in, and its sessions stop working within a
   minute. Admin wallets can't be blocked here.
 
-**Unmatched top-ups** (same tab): transfers to the treasury that look like a direct top-up but weren't credited by
-themselves (docs/PAYMENTS.md, "Direct top-ups"): a waiting top-up's exact amount from a wallet that isn't the
-account's, or a reported transaction that doesn't pay it. **Credit** adds what arrived to the account the top-up was
-made for, once (a transfer already credited can't be credited again); **Dismiss** when it isn't a top-up or you
-refunded it from the treasury yourself. Both need a reason and are logged. No money moves here.
 
 ## Tools and banner
 

@@ -269,7 +269,7 @@ async function run(s = fsettings.get()) {
     const proposals = require('../forecasts/proposals');
     for (const sig of stored) {
       for (const sub of await proposals.subscribers('meme')) {
-        const p = await proposals.offerSignal(sub.account_id, { signal: sig, priceUsd: s.meme_proposal_usd }).catch(err => { logger.error('meme proposal failed', { error: err.message }); return null; });
+        const p = await proposals.offerSignal(sub.account_id, { signal: sig }).catch(err => { logger.error('meme proposal failed', { error: err.message }); return null; });
         if (p) offered++;
       }
     }

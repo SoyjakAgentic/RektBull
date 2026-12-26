@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', OPERATOR_POSTAL_ADDRESS: '1 Test Street', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', OPERATOR_POSTAL_ADDRESS: '1 Test Street', ...(DB ? { DATABASE_URL: DB } : {}) });
 const sponsored = require('../src/services/sponsored');
 const newsletter = require('../src/services/newsletter');
 const goplus = require('../src/providers/goplus');

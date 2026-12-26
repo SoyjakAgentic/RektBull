@@ -1,7 +1,7 @@
 /**
  * One image, several roles:
  *   web    - the HTTP API
- *   worker - the deposit watcher, the agents and housekeeping
+ *   worker - the agents, research and housekeeping
  *   trade  - the trade service: confirms trades, runs exits, and sends
  *            automatic trades; the only role allowed to sign with RektBull's KMS key
  *   checks - the checks service: checks and signs DEX budget trades with its own key (src/checks/)
@@ -16,7 +16,6 @@ const env = require('./config/env');
 const logger = require('./config/logger');
 const { migrate } = require('./config/migrate');
 const { createApp } = require('./app');
-const watcher = require('./payments/watcher');
 const { purgeExpired } = require('./lib/cache');
 const tradePositions = require('./trade/positions');
 const jobs = require('./admin/jobs');
@@ -42,14 +41,9 @@ async function main() {
   if ((role === 'worker' || role === 'all') && env.databaseUrl) {
     // Each job through admin/jobs.run: never two at once, and when it last worked is kept for the admin panel's health view.
     const job = (name, ms, fn) => setInterval(() => jobs.run(name, fn), ms);
-    const deposits = () => jobs.run('deposits', () => watcher.tick());
-    deposits();
-    setInterval(deposits, env.watcherIntervalMs);
     job('cache_purge', 60 * 60 * 1000, () => purgeExpired());
     // Deletes data past the periods on the privacy page (src/privacy/retention.js).
     job('retention', 60 * 60 * 1000, () => require('./privacy/retention').purge());
-    // NOWPayments: payments under way, read back every 5 minutes so a lost notification is caught up.
-    job('nowpayments', 5 * 60 * 1000, () => require('./payments/nowpayments').reconcile());
     job('polymarket_fills', 10 * 60 * 1000, () => require('./polymarket/fills').tick()); // RektBull Points for Polymarket fills
     job('forecasts', 30 * 60 * 1000, () => require('./forecasts/polymarket').tick()); // AI forecasts (off until switched on in the admin panel)
     job('memes', 60 * 1000, () => require('./memes/signals').tick()); // meme coin picks (every meme_refresh_minutes) and their scorecard (off until switched on)
@@ -64,8 +58,6 @@ async function main() {
     // Research: last week's digest, made once on Monday from 06:00 UTC (checked hourly); the newsletter after it.
     job('newsletter', 5 * 60 * 1000, () => require('./services/newsletter').tick());
     job('research', 60 * 60 * 1000, () => require('./services/research').tick());
-    // Safety Pro renewal reminders, hourly.
-    job('pass_reminders', 60 * 60 * 1000, () => require('./payments/reminders').tick());
     // AI agents that run on a schedule (wallet checkup, claim assistant, token watch): the due ones, every 5 minutes.
     job('agents', 5 * 60 * 1000, () => require('./services/myAgents').tick());
     job('agents_fast', 60 * 1000, () => require('./services/myAgents').tick({ fast: true })); // Perps Guard: every 5 minutes per account, 20 accounts a minute
@@ -90,7 +82,7 @@ async function main() {
     // read above is the backstop, every GMX_COPY_BACKSTOP_MS.
     require('./gmx/copyStream').start();
     job('gmx_copy', 5 * 1000, () => require('./gmx/copy').tick());
-    logger.info('worker started', { chains: env.paymentChains });
+    logger.info('worker started');
   }
   if ((role === 'trade' || role === 'all') && env.databaseUrl) {
     setInterval(() => jobs.run('trade', async () => {

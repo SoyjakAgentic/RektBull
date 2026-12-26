@@ -14,7 +14,7 @@ const { ethers } = require('ethers');
 const sessionKey = ethers.Wallet.createRandom();
 const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '',
+  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '',
   POLYMARKET_ENABLED: 'true', POLYMARKET_AUTO_ENABLED: 'true', POLYMARKET_COPY_ENABLED: 'true', POLYMARKET_SESSION_ADDRESS: sessionKey.address,
   POLYMARKET_BUILDER_CODE: '0x' + 'aa'.repeat(32), POLYMARKET_AI_BUILDER_CODE: '0x' + 'bb'.repeat(32),
   POLYMARKET_BUILDER_API_KEY: 'k', POLYMARKET_BUILDER_API_SECRET: 'c2VjcmV0', POLYMARKET_BUILDER_API_PASSPHRASE: 'p',
@@ -94,7 +94,7 @@ test('the disclosures: who keeps the rules, the fee, the most you can lose, and 
   assert.match(s.enforced_by_rektbull, /not onchain/);
   assert.match(s.automatic, /what copying bought for that trader only/);
   assert.match(s.automatic, /stays in your Polymarket wallet/);
-  assert.match(s.fee, /AI builder fee: 1% of what fills/); assert.match(s.fee, /no AI credits/); assert.match(s.fee, /One-tap copies carry the usual 0\.1%/);
+  assert.match(s.fee, /AI builder fee: 1% of what fills/); assert.doesNotMatch(s.fee, /AI credits/); assert.match(s.fee, /One-tap copies carry the usual 0\.1%/);
   assert.match(s.most_you_can_lose, /Polymarket wallet/);
   assert.match(s.not_advice, /doesn't vet traders/);
   assert.match(s.doesnt_copy, /isn't chased/);
@@ -1280,7 +1280,6 @@ test('following, reading, and copying', { skip: !DB && 'set TEST_DATABASE_URL to
   await t.test('the AI\'s entries: the worker plans, the trade service places once; a key used only for copying takes none', async () => {
     await settings.set('forecasts', { polymarket: true, polymarket_auto: true }, { wallet: '0xadmin', action: 'forecasts', reason: 'test' });
     await db.query(`UPDATE polymarket_sessions SET status = 'ended'`);
-    await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
     const copyOnly = await newSession({ ai_entries: false });
     const { rows: [fc] } = await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)
       VALUES ('polymarket', 'research', 'alpha', 'Will alpha happen?', 'Yes', $1, 0.7, 0.52, 'high', 'r', '[]', 'm', 0.1) RETURNING *`, [ASSET]);

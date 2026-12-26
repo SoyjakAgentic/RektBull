@@ -11,7 +11,6 @@
  */
 const db = require('../config/db');
 const logger = require('../config/logger');
-const passes = require('../payments/passes');
 const agentStates = require('../admin/agentStates');
 
 class AgentsRefused extends Error {
@@ -41,23 +40,23 @@ const RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
 /**
  * The agents, in the order the page shows them.
- *   plan: 'free' (any signed-in wallet) or 'pro' (Safety Pro).
+ *   plan: 'free' (any signed-in wallet) or 'trade' (paid for by the Trade desk's fees).
  *   every: the schedules a user can pick, in hours; fixed when there's one.
  *   runs_here: scheduled by this file's tick(); the others run where they always did.
  *   default_on: on without a row; the ones that ran before this tab existed stay on.
  */
 const AGENTS = [
   {
-    id: 'token_watch', name: 'Token Watch', was: 'Pre-Trade Safety Check', desk: { name: 'Safety', href: '/safety#check-card' },
-    does: `Re-checks up to ${TOKEN_WATCH_MAX} tokens you hold or plan to buy, every day: can it still be sold, did its tax or owner powers change, did GoPlus flag it.`,
+    id: 'token_watch', name: 'Token Watch', was: 'Pre-Trade Safety Check', desk: { name: 'Trade desk', href: '/trade' },
+    does: `Re-checks up to ${TOKEN_WATCH_MAX} tokens you hold or plan to buy, every day: can it still be sold, did its tax or owner powers change, did GoPlus flag it. It reads the same cached check the Trade desk uses (at most 6 hours old).`,
     alerts: 'When a token gets a new medium, high or critical flag.',
-    plan: 'pro', every: [24], default_every: 24, default_on: false, runs_here: true, wallets: 'none',
+    plan: 'free', every: [24], default_every: 24, default_on: false, runs_here: true, wallets: 'none',
   },
   {
-    id: 'launch_safety', name: 'Launch Safety', was: 'Launch Bundle Detector and Insider Wallet Tracer', desk: { name: 'Safety', href: '/safety#check-card' },
+    id: 'launch_safety', name: 'Launch Safety', was: 'Launch Bundle Detector and Insider Wallet Tracer', desk: { name: 'Trade desk', href: '/trade' },
     does: `Checks up to ${LAUNCH_SAFETY_MAX} new tokens for a bundled launch: early buyers funded from the same wallet, links back to the deployer, and how much they bought. Then keeps watching those wallets.`,
     alerts: 'When a bundle is found, and when its wallets start selling.',
-    plan: 'pro', every: [6, 24], default_every: 6, default_on: false, runs_here: true, wallets: 'none',
+    plan: 'free', every: [6, 24], default_every: 6, default_on: false, runs_here: true, wallets: 'none',
   },
   {
     id: 'meme_watch', name: 'Meme Watch', was: 'Meme Coin Trader (alerts and a ready-made sell)', desk: { name: 'Launches', href: '/launches' },
@@ -79,7 +78,7 @@ const AGENTS = [
   },
   {
     id: 'wallet_tracker', name: 'Wallet Tracker', was: 'Copy-trading signals', desk: { name: 'Launches', href: '/launches#follow-card' },
-    does: 'Follows up to 5 wallets you choose (25 with Safety Pro) on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, and on Solana. When one buys or sells a token, you get an alert within seconds, with RektBull\'s token check (and, for a token under a week old, the bundle check) already run, and the buy ready on the Trade desk for your wallet to sign. It never buys for you.',
+    does: 'Follows up to 25 wallets you choose on Base, Ethereum, Arbitrum, BNB Chain and the Trade desk\'s other EVM chains RektBull reads, and on Solana. When one buys or sells a token, you get an alert within seconds, with RektBull\'s token check (and, for a token under a week old, the bundle check) already run, and the buy ready on the Trade desk for your wallet to sign. It never buys for you.',
     alerts: 'Each buy and sell, as it happens, with what was paid and the checks\' results.',
     plan: 'free', every: [], default_every: 0, default_on: true, runs_here: false, wallets: 'none',
   },
@@ -107,7 +106,7 @@ const scheduleText = h => (h === null ? 'When a trade or exit is due' : h === 0 
 function catalog({ all = false } = {}) {
   return AGENTS.filter(a => all || agentStates.listed(a.id)).map(a => ({
     id: a.id, name: a.name, was: a.was, does: a.does, alerts: a.alerts, desk: a.desk,
-    plan: a.plan, price: a.plan === 'free' ? 'Free' : a.plan === 'pro' ? 'Safety Pro' : 'Trade desk fees',
+    plan: a.plan, price: a.plan === 'free' ? 'Free' : 'Trade desk fees',
     schedules: (a.every.length ? a.every : [a.default_every]).map(h => ({ every_hours: h, label: scheduleText(h) })),
     default_schedule: scheduleText(a.default_every),
     default_on: a.default_on,
@@ -135,9 +134,8 @@ async function everyHours(accountId, agentId) {
 
 /** Each agent with this account's switch, schedule, status and last run. */
 async function list(accountId) {
-  const [rows, pro, unread, channels] = await Promise.all([
+  const [rows, unread, channels] = await Promise.all([
     rowsFor(accountId),
-    passes.covering(accountId, 'risk_monitor'),
     db.query('SELECT count(*)::int AS n FROM monitor_alerts WHERE account_id = $1 AND read_at IS NULL', [accountId]),
     db.query('SELECT kind FROM alert_channels WHERE account_id = $1 AND verified_at IS NOT NULL AND disabled_at IS NULL', [accountId]),
   ]);
@@ -151,7 +149,6 @@ async function list(accountId) {
     const every = r?.every_hours ?? a.default_every;
     let status;
     if (c.state === 'off') status = { state: 'paused', text: 'Paused by RektBull for now; your settings are kept' };
-    else if (a.plan === 'pro' && !pro) status = { state: 'needs_pro', text: 'Part of Safety Pro' };
     else if (a.id === 'trading_agent' && !trading.rows[0].n) status = { state: 'needs_setup', text: 'Set limits on the Trade desk first' };
     else if (TOKEN_LISTS[a.id] && a.id !== 'graduation_watch' && !(r?.settings?.tokens || []).length) status = { state: 'needs_setup', text: 'Add a token to watch' };
     else if (a.id === 'wallet_tracker' && !followed.rows[0].n) status = { state: 'needs_setup', text: 'Follow a wallet on the Launches page' };
@@ -164,7 +161,7 @@ async function list(accountId) {
     };
   });
   return {
-    agents, safety_pro: !!pro, ...(pro ? { pro_until: pro.ends_at } : {}),
+    agents,
     unread_alerts: unread.rows[0].n, alert_channels: [...new Set(channels.rows.map(c => c.kind))],
   };
 }
@@ -230,10 +227,6 @@ async function update(accountId, agentId, body = {}) {
         settings.tokens[i] = { ...t, ...(!t.label && r.coin.symbol ? { label: r.coin.symbol } : {}), added_at: new Date().toISOString() };
       }
     }
-  }
-  // Switching on a Safety Pro agent needs Safety Pro; switching off never does.
-  if (body.enabled === true && a.plan === 'pro' && !(await passes.covering(accountId, 'risk_monitor'))) {
-    throw new AgentsRefused(`${a.name} is part of Safety Pro.`, 402, { offer: 'pro_30d' });
   }
   // Switched on (or its schedule changed): runs-here agents run on the next tick.
   const runSoon = a.runs_here && enabled && (!current?.enabled || body.every_hours !== undefined || body.tokens !== undefined);
@@ -483,10 +476,10 @@ const RUNNERS = {
     };
   },
 
-  /** Each watched token re-scanned; a flag of medium or worse that wasn't there last time is alerted. */
+  /** Each watched token's check (the shared cached one); a flag of medium or worse that wasn't there last time is alerted. */
   async token_watch({ account, row }) {
     const tokens = row?.settings?.tokens || [];
-    const { scanToken } = require('./tokenRisk');
+    const { scan } = require('./dueDiligence');
     const prev = row?.snapshot?.flags || {};
     const now = {};
     const alerts = [];
@@ -494,8 +487,7 @@ const RUNNERS = {
     for (const t of tokens) {
       const key = `${t.chain}:${t.token}`;
       let s;
-      try { s = await scanToken({ chain: t.chain, token_address: t.token }); } catch (err) { notChecked.push(`${t.label || key}: ${err.message}`); if (prev[key]) now[key] = prev[key]; continue; }
-      if (s.error) { notChecked.push(`${t.label || key}: ${s.error}`); continue; }
+      try { s = await scan(t.chain, t.chain === 'solana' ? t.token : String(t.token).toLowerCase()); } catch (err) { notChecked.push(`${t.label || key}: ${err.message}`); if (prev[key]) now[key] = prev[key]; continue; }
       if (s.incomplete) notChecked.push(`${t.label || key}: ${s.incomplete}`);
       const flags = s.flags.filter(f => RANK[f.severity] >= RANK.medium);
       now[key] = flags.map(f => `${f.id}:${f.severity}`);
@@ -588,10 +580,6 @@ async function runOne(row) {
   const a = BY_ID[row.agent];
   const { rows: [account] } = await db.query('SELECT id, wallet, solana_wallet FROM accounts WHERE id = $1', [row.account_id]);
   const every = row.every_hours ?? a.default_every;
-  if (a.plan === 'pro' && !(await passes.covering(row.account_id, 'risk_monitor'))) {
-    await db.query(`UPDATE agent_settings SET last_error = 'Paused: Safety Pro has ended', next_run_at = now() + interval '1 day' WHERE account_id = $1 AND agent = $2`, [row.account_id, row.agent]);
-    return { paused: true };
-  }
   const out = await RUNNERS[row.agent]({ account, row, every });
   const raised = await raise(account.id, out.alerts.map(x => ({ ...x, wallet: x.wallet || account.wallet || account.solana_wallet })));
   await db.query(

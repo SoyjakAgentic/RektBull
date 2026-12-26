@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', POLYMARKET_ENABLED: 'true' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', POLYMARKET_ENABLED: 'true' });
 
 const STEADY = '0x' + '5a'.repeat(20);
 const LUCKY = '0x' + '1c'.repeat(20);

@@ -58,7 +58,7 @@ const poolAddress = (chain, a) => (a ? (chain === 'solana' ? String(a) : String(
 /*
  * Reads a minute, in this process, so token pages never take the capacity other desks need (docs/COST_LIMITS.md):
  * GeckoTerminal's trades and candles, whose free plan the Launches feed also falls back to
- * (TOKEN_GT_READS_PER_MINUTE), and the Solana RPC holder reads, on the endpoints the Safety desk's quick check uses
+ * (TOKEN_GT_READS_PER_MINUTE), and the Solana RPC holder reads, on the endpoints the Trade desk's token check uses
  * (TOKEN_SOLANA_HOLDER_READS_PER_MINUTE; up to four calls each). Only reads past the cache count. Over a cap, the
  * last answer read is shown again, marked as such, or the part says why it's not checked.
  */

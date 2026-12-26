@@ -14,7 +14,7 @@
  *   evm[chainId].spenders   { address: { name, unlimited?, operator? } }: who an approval may name; `unlimited` for
  *                           an approval of everything (RektBull's audited routers, Polymarket's exchanges), `operator`
  *                           for setApprovalForAll.
- *   evmPayees               { address: name }: RektBull's fee wallets and treasuries (transfers may go there).
+ *   evmPayees               { address: name }: RektBull's fee wallets (transfers may go there).
  *   typed                   what EIP-712 messages may name (builders, agents, session keys, verifying contracts).
  *   solana                  programs a transaction may call, fee wallets, the order program's executor and checker.
  */
@@ -42,12 +42,6 @@ const RELAY_SOLANA_DEPOSITORY = crosschain.RELAY_SOLANA_DEPOSITORY;
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
 const lower = a => String(a).toLowerCase();
 const chainIdOf = name => EVM[name]?.chainId || null;
-
-/** CRYPTO_DEPOSIT_XPUB as the pages get it: only once it checks out as the public key (never an xprv), else none. */
-function publicXpub(value) {
-  if (!value) return null;
-  try { return require('../payments/depositAddress').parseXpub(value).extendedKey; } catch { return null; }
-}
 
 function build(e = env) {
   const evm = {};
@@ -136,7 +130,6 @@ function build(e = env) {
   for (const [name, addr] of [
     ['RektBull swap fee wallet', e.swapFeeWalletEvm], ['RektBull claim fee wallet', e.claimFeeWalletEvm],
     ['RektBull Polymarket fee wallet', e.polymarketFeeWallet],
-    ['RektBull treasury', e.topupTreasuryEvm], ['RektBull x402 treasury', e.x402PayTo],
   ]) if (isAddr(addr)) evmPayees[lower(addr)] = name;
 
   const hlMax = Math.max(e.hlBuilderFeeTenthsBps, e.hlProposalFeeTenthsBps, e.hlAutoFeeTenthsBps, e.hlAutoProfitCloseFeeTenthsBps);
@@ -169,7 +162,7 @@ function build(e = env) {
     orderProgram: e.solanaOrdersProgramId || null,
     executor: e.solanaOrdersExecutor || null,
     checker: e.solanaBudgetsChecker || null,
-    payees: [...new Set([e.swapFeeWalletSolana, e.topupTreasurySolana, e.solanaOrdersFeeWallet].filter(Boolean))],
+    payees: [...new Set([e.swapFeeWalletSolana, e.solanaOrdersFeeWallet].filter(Boolean))],
     // The user's own tip on a trade they sign (trade/privateSend.js userTips): only to Jito's and Helius Sender's fixed
     // tip accounts, each at most the cap, at most one per route, and only on a trade the Trade desk signs with your tip.
     tips: { routes: { jito: privateSend.JITO_TIP_ACCOUNTS, sender: privateSend.SENDER_TIP_ACCOUNTS }, maxLamports: privateSend.USER_TIP_MAX_LAMPORTS },
@@ -180,7 +173,6 @@ function build(e = env) {
     evm,
     evmPayees,
     zeroex: { registry: ZEROEX_REGISTRY.registry, feature: ZEROEX_REGISTRY.settlerFeature }, // 0x's Settler registry: confirmSettlers in public/guard.js
-    xpub: publicXpub(e.depositXpub), // only a checked extended public key is ever published
     signIn: { domain: e.siweDomain, uri: e.siweUri }, // src/auth/siwe.js, siws.js
     budgets: { executor: isAddr(e.memeBudgetsExecutor) ? lower(e.memeBudgetsExecutor) : null, checker: isAddr(e.dexBudgetsChecker) ? lower(e.dexBudgetsChecker) : null },
     gmx: {

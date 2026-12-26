@@ -1,19 +1,17 @@
 # Payments
 
-Crypto only. Every paid run goes through the same payment gate
-(`src/payments/gate.js`), which charges only for runs that succeed.
+Crypto only, and only fees: RektBull sells nothing (no plans, passes, credits or paid checks). Each fee is
+taken from a result, a claim that works or an order that fills, inside the transaction or the fill itself, so
+nothing is paid for work that wasn't delivered. The rates RektBull sets itself are the catalog
+(`src/payments/catalog.js`), editable by an admin within its limits; the rest are settings.
 
 | Rail | For | Account needed | Code |
 |---|---|---|---|
-| **x402** | Runs up to about $1, bots, other agents | No | `payments/x402.js`, `payments/facilitator.js` |
-| **Credits** | Everything; the main rail on the website | Yes (wallet sign-in) | `payments/credits.js`, `invoices.js`, `watcher.js` |
-| **NOWPayments** | Credits or a pass, paid in any coin NOWPayments takes, on its own page; forwarded to RektBull's payout wallet. A fee per payment | Yes | `payments/nowpayments.js` |
-| **Free points** | 30 a month per signed-in wallet (10 for a wallet with no transactions yet) | Yes | `payments/points.js` |
-| **Safety Pro** (a pass) | Every Safety desk check for a fixed time | Yes | `payments/passes.js` |
+| **Trade fee** | Each trade on the Trade desk, Launches and the budgets: `SWAP_FEE_BPS` (1%), inside the swap or in a transfer bundled with it (below) | No (yes for automatic trading) | `trade/` |
+| **Aster fee** (Aster Code) | Each Aster perp order: 0.025% of what fills (0.05% to open and 0.10% to close at a profit for copies), taken by Aster on the fill | Yes (wallet sign-in) | `aster/` |
+| **GMX UI fee** | Each GMX order: 0.025% of its size (0.05% for automatic orders), taken by GMX when it executes | Yes (wallet sign-in) | `gmx/` |
 | **Polymarket profit share** | Winnings redeemed through `/predictions`: 10% of the profit, a pUSD transfer in the same batch | Yes (wallet sign-in) | `polymarket/wallets.js` (`profitShare`) |
-| **AI builder fee** (Polymarket) | Orders from an AI proposal or an automatic entry: 1% of what fills taking liquidity, 0.5% resting, charged by Polymarket on the fill | Yes (wallet sign-in) | `polymarket/builders.js` |
-| **AI proposal fee** | Acting on a Polymarket AI proposal: $0.25 of Safety Pro AI credits, once (seeing it is free). Meme coin picks are free (docs/MEME_PROPOSALS.md) | Yes (Safety Pro) | `forecasts/proposals.js` |
-| **Automation fee** (Polymarket) | Each automatic entry RektBull's Session Key places that fills: 1% of what filled, at least $0.25, from Safety Pro AI credits, on top of the AI builder fee | Yes (wallet sign-in; Safety Pro) | `polymarket/auto.js` |
+| **AI builder fee** (Polymarket) | Orders from an AI proposal, an automatic entry or an automatic copy: 1% of what fills taking liquidity, 0.5% resting, charged by Polymarket on the fill. The forecasts themselves are free | Yes (wallet sign-in) | `polymarket/builders.js` |
 | **Predictions fee** (a Polymarket builder code) | Each order prepared on `/predictions`: 0.1% of what fills, charged by Polymarket on the fill | Yes (wallet sign-in) | `polymarket/desk.js`, `polymarket/orders.js` |
 | **Perps fee** (a Hyperliquid builder code) | Each perp order RektBull sends to Hyperliquid, placed by the user or by their agent: 0.025% of what fills, taken by Hyperliquid on the fill. A fix from a RektBull proposal (a stop-loss, reducing by half): 0.05% | Yes (wallet sign-in) | `hyperliquid/relay.js`, `routes/hyperliquid.js`, `hyperliquid/protect.js` |
 | **Cross-chain swap fee** (Relay app fee, LI.FI integrator fee) | Each cross-chain swap: 0.5% of what's sent, on top of the provider's own, shown in the quote. Relay keeps it as a balance at Relay that the fee wallet claims (its own signature); LI.FI pays it onchain in the same transaction (docs/CROSSCHAIN.md) | Yes (wallet sign-in) | `trade/crosschain.js`, `trade/crosschainFees.js` |
@@ -21,200 +19,13 @@ Crypto only. Every paid run goes through the same payment gate
 | **CoW Swap partner fee** | Each filled CoW order: `SWAP_FEE_BPS` (1%) of the trade, a partner fee in the order's appData, taken by CoW at settlement only if it fills and shown in the quote. CoW pays it weekly in WETH on Ethereum, keeping CoW DAO's 25% (docs/COWSWAP.md) | Yes (wallet sign-in) | `trade/cow.js` |
 | **Claim fee** | Airdrops and rewards claimed through RektBull: 5% of what arrives, in the claimed tokens | No | `services/claims.js` |
 
-## Order a run is paid in
-
-For a signed-in wallet: an active **Safety Pro** pass that covers the
-product, then the month's **free points**, then **credits**. An `X-PAYMENT`
-header (x402) is used first whenever it's sent. If nothing applies, the
-answer is `402 Payment Required` with every option, including x402 terms in
-`accepts`, how many points it costs, and Safety Pro.
-
-If the run fails, the pass use, the points or the credits are given back and
-an x402 payment is never settled. Input is validated before anything is
-charged.
-
-| Run | Points | Price | Safety Pro |
-|---|---|---|---|
-| Token quick check | 1 | $0.25 | Included (fair use 200 a day) |
-| Token report (AI) | — | **Free** (signed in, 10 a day); paused and hidden for now | — |
-
-**Free runs.** An admin can set any run's price to $0. The owner made the token
-report free on 22 November 2026, because competitors' scanners (GoPlus,
-RugCheck, Token Sniffer) are free, and held it off for now: paused and hidden
-(admin panel, Services).
-
-- **Who:** signed-in accounts only, so the AI and data cost can't run away.
-- **How many:** at most 10 a day per account and 20 a day per IP address
-  (`FREE_RUNS` in `payments/gate.js`).
-- **If it fails:** the day's use is given back.
-- **No x402:** a free run offers none.
-- **Shared reports:** a report on one token is reused for an hour, so popular
-  tokens cost one AI call however many people check them.
-
-**Free points** (`FREE_POINTS` in `payments/catalog.js`): 30 a month (UTC),
-fixed when the month's first point is spent. A wallet with no transactions
-and no code on the chains in `NEW_WALLET_CHECK_CHAINS` (default Ethereum and
-Base) gets 10, so new wallets can't be farmed; if that check can't run, the
-wallet gets 30. At most 20 point-paid runs a day come from one IP address.
-Approval previews (counts and value at risk, no names) are free and don't
-use points: 3 a day signed out, 10 signed in.
-
-## x402
-
-1. Unpaid request → `402` with `accepts: [{ scheme: "exact", network: "base",
-   maxAmountRequired, payTo, asset: USDC, ... }]`.
-2. The client signs a USDC transfer authorization (EIP-3009) and retries
-   with it in `X-PAYMENT` (base64 JSON).
-3. RektBull **verifies** with the Coinbase CDP facilitator, runs the work,
-   then **settles**. The transaction comes back in `X-PAYMENT-RESPONSE`.
-
-**The $1 question:** x402 client libraries default to refusing more than
-about $1 a call unless the payer raises the limit. The $0.25 quick check
-works with default clients.
-
-**Setup:** `X402_PAY_TO` (an address you control, ideally a hardware wallet
-or Safe), `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` from the Coinbase Developer
-Platform.
-
-> ⚠️ The facilitator client is ported from soyjak-agentic, where it was
-> written against CDP's documented API but **never run end to end against
-> the live service**. Test it with a real payment on Base Sepolia (set
-> `X402_NETWORK=base-sepolia` and `X402_ASSET_ADDRESS` to Sepolia USDC) before enabling it
-> in production.
-
-## Credits and top-ups
-
-There are two ways to top up with USDT or USDC, told apart by where the money goes:
-
-| | Pay from this wallet (direct) | From an exchange or another wallet |
-|---|---|---|
-| Where it goes | One treasury (`TOPUP_TREASURY_EVM`, `TOPUP_TREASURY_SOLANA`) | The account's own deposit address |
-| Matched by | The wallet it comes from (the one the account signs in with) and a tagged amount | The address it arrives at |
-| Chains | Ethereum, BNB Chain, Base (USDT/USDC as below); Solana (USDC) | Ethereum, BNB Chain, Base |
-| Sweeping | None: it's already in the treasury | Each address swept offline |
-
-The card offers "Pay from this wallet" first and "Get a deposit address" for everything else. The treasury's
-address is never shown to copy: it only appears inside the transfer the wallet signs, so nobody sends to it by hand
-from an exchange (which couldn't be matched).
-
-### Direct top-ups
-
-`src/payments/directTopups.js`, `migrations/054_direct_topups.sql`.
-
-1. `POST /v1/topups { chain, token, amount_cents }` makes a top-up and returns the transfer to sign: on EVM a plain
-   `transfer(treasury, amount)` on the coin's own contract; on Solana one `transferChecked` from the user's USDC
-   account to the treasury's, with the user paying the network fee, simulated first (a wallet without the USDC is
-   told so before anything is signed).
-2. The amount carries a **tag**: 1 to 9,999 millionths of a dollar on top (10 USDC is sent as 10.000137), unique among
-   the top-ups waiting on that chain and coin (a database index), kept for `DIRECT_TOPUP_WATCH_HOURS` (24). The tag
-   is under a cent, so the credit is exactly the dollars and cents asked for.
-3. The page sends it from the connected wallet, which must be the account's own (the page checks, and the worker
-   checks again onchain), then reports the transaction: `POST /v1/topups/:id/sent { tx_hash }`.
-4. The worker (the watcher's pass) checks it. A top-up is credited only when a transfer **from the account's own
-   wallet, of exactly the tagged amount, to the treasury, in that coin** is onchain:
-   - EVM: the reported receipt is read; the worker also scans the treasury's incoming `Transfer` logs, so a closed
-     tab or a sped-up transaction (a new hash) still lands. After the chain's confirmations (as below) the receipt
-     is read again (a reorg sends it back to waiting), then credited.
-   - Solana: the transaction is read at `finalized` (it can't be rolled back), and the USDC balance changes must show
-     the treasury up and the user's wallet down by the tagged amount. The treasury's USDC account's recent
-     transactions are scanned the same way.
-5. Each transfer is credited **once**: the ledger ref is `topup:<chain>:<tx>:<log>`, and a database index ties each
-   transfer to one top-up.
-
-What is never credited by itself:
-
-- **Every other transfer to the treasury** (an x402 payment, a fee, anything sent by hand): it isn't a waiting
-  top-up's tagged amount, so it's ignored. That's why the treasury can be the x402 wallet (`TOPUP_TREASURY_EVM`
-  falls back to `X402_PAY_TO`).
-- **A waiting top-up's tagged amount from another wallet**, or a reported transaction that pays the treasury from the
-  account's wallet but not the amount asked: it goes to the admin panel's **Unmatched top-ups** list
-  (`treasury_unmatched`), where it can be credited to the account the top-up was made for (once: the same ledger
-  ref) or dismissed. Someone reporting another account's transfer gets nothing: it isn't from their wallet.
-
-Costs: nothing is read while no top-up is waiting. While one is, each pass reads the block number, the treasury's
-logs for that coin and the reported receipt (Solana: the transaction and the treasury's recent signatures).
-
-A top-up nobody pays expires after `DIRECT_TOPUP_WATCH_HOURS`. Up to 10 can wait per account. Largest:
-`MAX_TOP_UP_CENTS` ($10,000).
-
-### Deposit addresses (from an exchange or another wallet)
-
-- Each account gets **one deposit address**, the same on every EVM chain:
-  child *n* of `CRYPTO_DEPOSIT_XPUB` (`m/44'/60'/0'/0/n`). The server only
-  ever has the public key.
-- `POST /v1/invoices { chain, token, amount_cents }` (or `{ chain, token,
-  product: "pro_30d" }`) returns the address, the token contract and the
-  exact amount to send.
-- The **watcher** (worker role) scans USDT/USDC `Transfer` logs to watched
-  deposit addresses, waits for confirmations (Ethereum 12, BNB Chain 15,
-  Base 12), re-reads the receipt to rule out reorgs, then credits the
-  amount at $1 per token, rounded down to the cent.
-- **Every confirmed deposit is credited**, whether or not it matches an
-  invoice: a late, short or extra payment is never lost. Deposits are
-  counted toward the oldest open invoice; when one is covered, it's marked
-  paid and its product (a pass) is bought from the credits.
-- Ledger entries are append-only and each has a unique ref, so a deposit,
-  run or refund can't be written twice.
-
-Accepted: USDT and USDC on Ethereum and BNB Chain; USDC on Base. Minimum
-top-up `MIN_TOP_UP_CENTS` (default $5).
-
-### Making the deposit keys (offline, once)
-
-On an offline machine, generate a 24-word mnemonic in a wallet or with
-soyjak-agentic's `npm run deposit:keys -- --generate` tool, store the words
-offline, and copy only the **xpub at `m/44'/60'/0'/0`** into
-`CRYPTO_DEPOSIT_XPUB`. RektBull refuses to start deposits with an xprv, or
-with a key at the wrong path.
-
-You can reuse Soyjak's mnemonic, but a **separate one for RektBull** keeps the
-two projects' funds and records apart, which is the point of the split.
-
-### Moving funds out
-
-Direct top-ups are already in the treasury. RektBull has no code that sends funds. Deposits stay on their addresses until
-you sweep them offline with the mnemonic (soyjak-agentic's sweeper pattern
-can be adapted as an offline script later). Gas for the sweep comes from you,
-not the user.
-
-## Passes
-
-Crypto can't safely pull a payment every month, so time is prepaid:
-**Safety Pro**, `pro_30d` ($9) and `pro_365d` ($79), covers every Safety
-desk check (fair use), an AI allowance, the risk monitor (up to 3
-wallets, checked daily; paused while no pass is active), and (until 23 November 2026) a 3% claim fee instead of 5%: the claim fee is now 5% for everyone, though an admin can set a lower Safety Pro rate. Buying again while active extends from the current end date.
-
-**The AI allowance** (`src/payments/aiAllowance.js`, decided 7 November 2026):
-- Runs that use AI (full token reports, proposal summaries, and later the
-  AI write-ups of other agents) are counted at **what each one actually cost
-  RektBull in Claude usage**, measured from the tokens of every Claude call
-  the run made, at list prices (`src/ai/claude.js`).
-- Each 30 days of a pass (counted from its start, so a 365-day pass gets a
-  fresh allowance every 30 days) includes **$2** of AI. At Opus 5.5 that is
-  about 20 reports (a report is capped at 4,000 output tokens, at most about
-  $0.11).
-- An answer already cached (a report for an hour, a summary for 30 days)
-  costs nothing, so it uses nothing. A failed or refused run is never counted.
-- Once used up, AI runs are paid like any other run (credits, x402, points
-  where a product takes them) until the allowance resets. The check is made
-  before a run, so the last run of a period can go over by one run's cost.
-- **Users see a percentage**, not dollars: "AI allowance: 65% left · resets
-  5 Dec", with a bar, like an AI subscription's usage meter (Safety page).
-- Each run's AI cost is stored (`runs.ai_cost_usd`), so the margin per
-  product can be read rather than guessed.
-What a pass costs us to serve (AI reports, data plans, hosting) and when
-it breaks even is worked out in the PR that introduced it (#10); the real
-AI cost per report is recorded (`GET /v1/admin/provider-usage`, `ai`).
-Renewal reminders by email are planned for when alert emails exist.
-
 ## Claim fees (Find money)
 
 Checking a wallet for unclaimed airdrops and rewards is free. When RektBull
 prepares a claim, the wallet is given the claim call(s) and, after them, a
 plain ERC-20 `transfer` per token of **5% of what arrives** to
-`CLAIM_FEE_WALLET_EVM`, for everyone (the owner, 23 November 2026; an admin
-can set a lower Safety Pro rate, and the pages name it only while it's lower). That's the whole fee
-mechanism:
+`CLAIM_FEE_WALLET_EVM`, one rate for everyone (catalog `airdrop_claim`; an admin can lower it). That's
+the whole fee mechanism:
 
 - **No approval, nothing held.** It's the user's own transfer, shown in the
   wallet before signing. RektBull never touches the claimed tokens.
@@ -285,8 +96,7 @@ MetaMask 0.1% (WatchCrypto, measured from Hyperliquid's fills 23 to 29 November
   recurring pull.
 - **Paid only on fills.** Hyperliquid takes the fee from the user's account
   when an order fills, and pays it to the builder address. An order that is
-  cancelled, expires or is refused costs nothing: "charge only for work
-  delivered" holds without the payment gate.
+  cancelled, expires or is refused costs nothing.
 - **Manual and automatic orders alike.** The relay refuses an order that can
   open a position unless it names RektBull's builder at exactly RektBull's
   rate, and refuses any other builder address. Orders that can only close a
@@ -390,79 +200,17 @@ outcome of the market held, so all of them count.
 - Redeeming on polymarket.com is free, and so is selling before resolution.
   The share applies only to redemptions RektBull prepares.
 
-## Safety Pro AI top-ups
-
-Safety Pro includes $2 of AI usage every 30 days (`payments/aiAllowance.js`),
-counted at what each AI run actually costs RektBull. When it runs out before
-it resets, a user can top it up from the Safety page (`payments/aiTopups.js`,
-`POST /v1/ai/topups`):
-
-- **Sizes:** $5, $20 or $50, dollar for dollar: a $5 top-up adds $5 of AI
-  usage, counted the same way as the allowance.
-- **Paid with:** credits (USDT/USDC or the crypto checkout) or RektBull Points
-  at the point's value.
-- **When it's used:** only once the 30-day allowance is used up, and only with
-  an active Safety Pro pass. What's left never expires.
-- **Failed and cached runs:** a failed run is never counted, and a cached
-  answer costs nothing.
-
 ## Polymarket AI fees
 
-Trades from the AI pay more than trades users make themselves:
+The AI forecasts and proposals are free to see and act on (docs/AI_PROPOSALS.md): RektBull is paid only by
+the builder fee on what fills. Orders from an AI proposal or an automatic entry, and automatic copies of a
+followed trader, carry RektBull's second builder code (`POLYMARKET_AI_BUILDER_CODE`): 1% of what fills taking
+liquidity, 0.5% resting, charged by Polymarket on fills only. Until it's set they carry the main code. An admin
+can switch the forecasts off (`forecasts` in the admin panel), which stops what they cost RektBull to run.
 
-- **AI builder fee.** Orders from an AI proposal or an automatic entry carry
-  RektBull's second builder code (`POLYMARKET_AI_BUILDER_CODE`): 1% of what
-  fills taking liquidity, 0.5% resting, charged by Polymarket on fills only.
-- **AI proposal fee.** Acting on a proposal costs $0.25 of AI credits, once.
-  Seeing one is free.
-- **Automation fee** (below).
+## Where fees are recorded
 
-## Polymarket automation fee
-
-Automatic entries placed through RektBull's Polymarket Session Key
-(docs/POLYMARKET.md) cost `auto_fee_pct` (1%) of what fills, at least
-`auto_fee_min_usd` ($0.25), charged to Safety Pro AI credits (the allowance,
-then a top-up) only when an entry fills. Nothing is taken from the user's
-Polymarket wallet for it, and nothing is charged for an order that doesn't
-fill. No entry is placed while the user has no AI credits left.
-
-## NOWPayments (a second checkout)
-
-RektBull's own top-ups (USDT/USDC to a deposit address) cost nothing, but a
-deposit address holding USDT needs gas sent to it before it can be swept,
-and only the payment chains' stablecoins are taken. NOWPayments' hosted
-invoice takes whatever coins and networks are enabled in its dashboard and
-forwards each payment to the payout wallet set there (RektBull's Safe). It
-charges a fee per payment (shown in its dashboard); USDT/USDC top-ups stay
-the no-fee option, shown first.
-
-- `POST /v1/checkout/nowpayments` with `{ amount_cents }` (credits) or
-  `{ product }` (a pass, at its price) returns NOWPayments' `invoice_url`.
-- **Nothing is credited on a notification's word.** The notification to
-  `/v1/nowpayments/ipn` must carry a valid `x-nowpayments-sig` (HMAC-SHA512
-  of the body with its keys sorted, with the IPN secret); then the payment is
-  read back from NOWPayments' API; it must be this order's (and this
-  NOWPayments invoice's), priced at least the invoice in USD, and `finished`.
-  The credit is one ledger entry (`nowpayments:<id>`), so it can't happen twice.
-- The worker re-reads payments under way every 5 minutes, so a lost
-  notification is caught up. `partially_paid` is never credited
-  automatically: it shows as underpaid, and admins see it at
-  `GET /v1/admin/hosted-invoices?status=underpaid`.
-- Setup: a NOWPayments merchant account; enable only crypto (no card or fiat
-  options, per CLAUDE.md); set the payout wallet to RektBull's Safe; set the
-  IPN callback secret; secrets `NOWPAYMENTS_API_KEY`, `NOWPAYMENTS_IPN_SECRET`,
-  then `NOWPAYMENTS_ENABLED=true`. Test against the sandbox first
-  (`NOWPAYMENTS_API_BASE=https://api-sandbox.nowpayments.io/v1`). Check the
-  API's field names against NOWPayments' current documentation.
-
-## Renewal reminders
-
-Passes never renew by themselves, so the worker reminds (hourly check,
-`payments/reminders.js`): 7 days before a pass ends, 1 day before, and when
-it has ended, once each per end date, and not while a later pass extends it.
-Each is a risk monitor alert (`pass_renewal`), so it goes to the account's
-Telegram, email and push channels, with a link to renew.
-
-## Refunds
-
-Refunds are credits, never onchain transfers.
+Each fee a confirmed trade or claim paid is recorded once (`fee_credits`, by source and reference); the admin
+dashboard's revenue is read from there, and RektBull Points' rebate is worked out from the same fee
+(docs/POINTS.md). Nothing is refunded, because nothing is paid in advance: a claim that fails, or an order that
+doesn't fill, pays no fee.

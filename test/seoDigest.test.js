@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', INDEXNOW_KEY: '0123456789abcdef0123456789abcdef', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', INDEXNOW_KEY: '0123456789abcdef0123456789abcdef', ...(DB ? { DATABASE_URL: DB } : {}) });
 
 // No network for the Research page's At a glance either: its hack figures come from DefiLlama, and a slow answer
 // (over its 1.5-second budget) left the block out and failed this test on CI.

@@ -75,8 +75,7 @@
         el('div', { class: 'row' },
           el('a', { class: 'btn primary', href: tradeLink(chain, token, 'buy') }, 'Buy on the Trade desk'),
           el('a', { class: 'btn', href: tradeLink(chain, token, 'sell') }, 'Sell'),
-          el('a', { class: 'btn', href: tokenLink(chain, token) }, 'Chart, trades and holders'),
-          el('a', { class: 'btn', href: c.launch_check }, 'Full launch check')),
+          el('a', { class: 'btn', href: tokenLink(chain, token) }, 'Chart, trades and holders')),
         el('p', { class: 'source' }, `Sources: ${m.source || 'DexScreener'}; ${c.flags?.source || 'GoPlus'}. ${c.note}`));
     } catch (err) { $('t-card').replaceChildren(); say('t-msg', err.message, 'bad'); }
   }

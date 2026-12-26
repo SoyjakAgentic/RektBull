@@ -49,7 +49,7 @@ async function tokens({ list = 'trending', chain = 'base' } = {}) {
     rows.push({
       ...p, chain, chain_name: NAMES[chain] || chain,
       signals: poolSignals(p),
-      check: `/safety?chain=${chain}&token=${p.token.address}`,
+      check: `/token?chain=${chain}&token=${p.token.address}`,
       flags_available: true,
     });
   }
@@ -72,7 +72,7 @@ function goplusReport(chain, token) {
 }
 
 async function flags({ chain, token }) {
-  if (chain === 'solana') return { chain, token, not_checked: 'Free flags cover EVM tokens. The quick check covers Solana tokens.' };
+  if (chain === 'solana') return { chain, token, not_checked: 'Free flags cover EVM tokens. On Solana, the Trade desk\'s token check runs before a buy.' };
   let g;
   try {
     g = await module.exports.goplusReport(chain, token);
@@ -95,7 +95,7 @@ async function flags({ chain, token }) {
     chain, token, flags: out,
     facts: { buy_tax_pct: g.buy_tax_pct, sell_tax_pct: g.sell_tax_pct, holders: g.holder_count, top10_people_pct: g.top10_people_pct, lp_locked_pct: g.lp_locked_pct },
     source: 'GoPlus token security (cached for 6 hours)',
-    note: 'GoPlus\'s flags only. The quick check also tests a buy and a sell, reads the contract\'s owner powers and names each source.',
+    note: 'GoPlus\'s flags only. The Trade desk\'s token check, before a buy, also tests a buy and a sell, reads the contract\'s owner powers and names each source.',
   };
 }
 
