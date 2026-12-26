@@ -469,16 +469,22 @@ their hold (`blacklists`), whether the hold is one of its "liquidity pools"
   each budget's buy reads its hold's controls again, then and there (never from the
   cache): a blocked wallet or hold, a hold made a pool, or a tax above 1% stops that
   budget's buy. A read that fails stops the buy too. A graduation every budget
-  skipped shows as skipped, with why, never as bought;
+  skipped shows as skipped, never as bought (each budget's own reason is its
+  owner's, not shown in the public feed); one whose reads failed before any buy
+  was tried is taken again at the next pass;
 - at every exit check of a Virtuals coin a budget holds (every pass, as the other
   exits; each reading kept at most 30 seconds): any of them, read again then to
   confirm it, sells the position now (`virtuals_controls`), while a sale still works
   (a sale pays VIRTUAL, which the coin doesn't control), never below the floor. The
-  user is told what happened, once for each reading (a tax that changes again is a
-  new notice): the sale sent, the contract refusing it now, or the sale held at the
-  floor. Their wallet blocked, they aren't told to withdraw, since they can't. A read
-  that fails leaves the usual exit rules. Each notice is queued to the user's alert
-  channels in the same transaction that saves it.
+  user is told what happened, once for each reading (a tax that changes again, back
+  to an earlier value too, is a new notice): the sale sent (only once the chain has
+  taken it), the sale refused, or the sale held at the floor. Their wallet blocked in
+  the latest reading, they aren't told to withdraw, since they can't. A read that
+  fails leaves the usual exit rules. The sale is of the position that was read: one
+  changed since (a buy, another position in its place) is read again at the next
+  pass. Each notice is stored, then queued to the user's alert channels; one whose
+  queueing fails is queued again at the next pass, for a day. Reading positions back,
+  confirming trades and exits are never refused by a provider's daily limit.
 
 That watch is the trade service's rule, not the contract's, and the page says so:
 a blacklist emits no event and Virtuals can act within one block, so it lowers

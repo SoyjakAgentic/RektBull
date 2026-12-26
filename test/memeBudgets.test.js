@@ -1103,7 +1103,16 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   chain.setBudget('bsc', 8n, openedS);
   assert.equal(none.sent, 0, JSON.stringify(none));
   const { rows: [skipped] } = await db.query('SELECT state, reason FROM meme_snipe_candidates WHERE token = $1', [GRAD2]);
-  assert.deepEqual([skipped.state, skipped.reason], ['skipped', 'No budget bought it: the budget is gone (cancelled).']);
+  assert.deepEqual([skipped.state, skipped.reason], ['skipped', 'No budget bought it.']);
+  // Each budget's own reason is its owner's: the public feed says only that no budget bought it (#251 review).
+  // A read that fails before any buy is tried (here the coin's supply): the graduation is taken again, not lost.
+  const GRAD3 = '0x' + '8c'.repeat(20);
+  await db.query(`INSERT INTO meme_snipe_candidates (chain, token, symbol, launchpad, state, checks, checked_at, graduated_at) VALUES ('bsc', $1, 'GRAD3', 'fourmeme', 'passed', '[]', now(), now())`, [GRAD3]);
+  pads.set(GRAD3, 'graduated');
+  chain.pairs.set(`${GRAD3}:${WBNB}`, { pair: '0x' + '9c'.repeat(20), coinReserve: 200_000_000n * E18, quoteReserve: 18n * E18 });
+  await assert.rejects(budgets.fire('bsc', GRAD3));
+  const { rows: [again] } = await db.query('SELECT state, fired_at FROM meme_snipe_candidates WHERE token = $1', [GRAD3]);
+  assert.deepEqual([again.state, again.fired_at], ['passed', null], 'released for the next pass');
 
   // ── 6. Cancelling and withdrawing: the user's own calls; a cancelled budget read back ──
   const cancel = await budgets.cancel(account, bid);

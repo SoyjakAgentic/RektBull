@@ -584,6 +584,17 @@ async function fire(chain, token) {
   const { rows: [c] } = await db.query(
     `UPDATE meme_snipe_candidates SET fired_at = now() WHERE chain = $1 AND token = $2 AND state = 'passed' AND graduated_at IS NOT NULL AND fired_at IS NULL RETURNING *`, [chain, token]);
   if (!c) return { skipped: 'not a passed candidate that graduated, or already taken' };
+  let buying = false;
+  try {
+    return await fireClaimed(chain, token, c, cfg, () => { buying = true; });
+  } catch (err) {
+    // A read refused or failed before any buy was tried (a provider's limit, a node down): the graduation is taken
+    // again at the next pass, not lost (its checks' freshness ends it in time).
+    if (!buying) await db.query(`UPDATE meme_snipe_candidates SET fired_at = NULL WHERE chain = $1 AND token = $2 AND state = 'passed'`, [chain, token]);
+    throw err;
+  }
+}
+async function fireClaimed(chain, token, c, cfg, buyingNow) {
   const skip = async (reason, recheck = null) => {
     await db.query(`UPDATE meme_snipe_candidates SET state = 'skipped', reason = $3, recheck = $4 WHERE chain = $1 AND token = $2`, [chain, token, reason, recheck ? JSON.stringify(recheck) : null]);
     return { skipped: reason };
@@ -614,6 +625,7 @@ async function fire(chain, token) {
   recheck.mcap = whole(mcap);
   await db.query(`UPDATE meme_snipe_candidates SET recheck = $3, mcap_at_graduation = $4 WHERE chain = $1 AND token = $2`, [chain, token, JSON.stringify(recheck), mcap.toString()]);
   const budgets = await budgetsFor(chain, 'snipe', market.quote.address);
+  buyingNow();
   const results = await buyFor(chain, budgets, { token, symbol: c.symbol, venue: tx.VENUE.v2, reason: 'graduation' }, cfg);
   const sent = results.filter(x => x.sent).length;
   if (results.length === 1 && results[0].busy) {
@@ -622,10 +634,11 @@ async function fire(chain, token) {
     return { sent: 0, results };
   }
   // "Bought at graduation" only if a buy was sent: a graduation every budget skipped (Virtuals' controls on the user's
-  // hold, a budget without room) is shown as skipped, with why.
+  // hold, a budget without room) is shown as skipped. The public feed says only that: each budget's own reason (what
+  // its owner holds, its approval) is its owner's, kept in the log.
   if (!sent) {
-    const why = [...new Set(results.map(x => x.skipped || x.error).filter(Boolean))].join('; ');
-    await skip(`No budget bought it${why ? `: ${why}` : ' (no budget open for it)'}.`.slice(0, 500), recheck);
+    if (results.length) logger.info('meme budgets: a graduation no budget bought', { chain, token, reasons: results.map(x => x.skipped || x.error).filter(Boolean) });
+    await skip(results.length ? 'No budget bought it.' : 'No budget was open for it.', recheck);
     return { sent: 0, results };
   }
   await db.query(`UPDATE meme_snipe_candidates SET state = 'sniped' WHERE chain = $1 AND token = $2`, [chain, token]);
@@ -755,16 +768,21 @@ async function exits(cfg) {
       // (within the floor, as any exit), and the user is told what happened: the sale sent, or why it couldn't be. A
       // warning seen in the cache is read again now before it starts a sale. A read that fails leaves the usual rules.
       let vw = null;
+      let blockedSeen = false; // the owner's wallet blocked in the latest reading, fresh or not: never told to withdraw then
       if (isVirtuals(p.chain, market.venue)) {
         const notRead = err => { logger.warn('meme budgets: Virtuals\' controls not read', { position: p.id, error: err.message }); return null; };
         vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token).catch(notRead);
-        if (vw?.list.length) vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token, { fresh: true }).catch(notRead);
+        blockedSeen = Boolean(vw?.controls?.owner_blocked);
+        if (vw?.list.length) {
+          vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token, { fresh: true }).catch(notRead);
+          if (vw) blockedSeen = Boolean(vw.controls?.owner_blocked);
+        }
       }
       const warned = vw?.list.length ? vw : null;
       // One notice per reading of the controls (each warning names the values seen) and outcome: what RektBull did about it.
-      const warnUser = (outcome, title, then) => alertPosition(p, `virtuals:${warned.list.map(w => w.id).join(',')}:${outcome}`, `Virtuals changed its controls on it: ${title}`,
+      const warnUser = async (outcome, title, then) => alertPosition(p, await noticeKey(p, `${warned.list.map(w => w.id).join(',')}:${outcome}`), `Virtuals changed its controls on it: ${title}`,
         `${virtuals.describe(warned.list)}. Virtuals coins' own code allows this at any time (your budget's disclosure says so). ${then}`);
-      const withdraw = () => (warned.controls.owner_blocked ? ' Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now.' : ' You can also withdraw it to your wallet on the Launches page.');
+      const withdraw = () => (blockedSeen ? ' Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now.' : ' You can also withdraw it to your wallet on the Launches page.');
       const exec = await execOf(p.chain);
       const sim = await simulate(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, market.venue, amount, tx.MAX_UINT));
       if (sim.delivered === undefined) {
@@ -782,16 +800,28 @@ async function exits(cfg) {
         await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `below the exit rule's floor: ${fmt(whole(valueNet))} ${q.symbol} now, ${fmt(whole(floor))} ${q.symbol} needed`]);
         const under = `it would bring ${fmt(whole(valueNet))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor))} ${q.symbol}, which no sale can go below. Nothing was sent; RektBull keeps trying while it can't`;
         if (warned) await warnUser('floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell it, but ${under}.${withdraw()}`);
-        else await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but ${under}; you can also withdraw the coins to your wallet on the Launches page and sell them yourself.`);
+        else await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but ${under}${blockedSeen ? '. Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now.' : '; you can also withdraw the coins to your wallet on the Launches page and sell them yourself.'}`);
         continue;
       }
       const slipped = valueNet * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
       const minOut = slipped > floor ? slipped : floor;
       await db.query(`UPDATE meme_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
-      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, market.venue, amount, minOut > 0n ? minOut : 1n),
-        { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, venue: market.venue, amount_in: amount, min_out: minOut, reason: why.reason }));
-      if (hash) sold++;
-      if (hash && warned) await warnUser('sent', 'RektBull has sent a sale of it', `RektBull has sent a sale of it, never below your exit rule's floor (a sale pays you in VIRTUAL, which the coin doesn't control). Its result shows on the Launches page once it lands.`);
+      const hash = await withSender(async () => {
+        // The position inspected, still the one in that slot (a buy since, a position ended and another begun, isn't sold
+        // on what was read for this one): read again under the sender, or left for the next pass.
+        const still = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
+        if (BigInt(still.amount) !== BigInt(onchain.amount) || BigInt(still.cost) !== BigInt(onchain.cost)) return null;
+        if (!(await db.query(`SELECT 1 FROM meme_budget_positions WHERE id = $1 AND state = 'open'`, [p.id])).rowCount) return null;
+        return send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, market.venue, amount, minOut > 0n ? minOut : 1n),
+          { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, venue: market.venue, amount_in: amount, min_out: minOut, reason: why.reason });
+      });
+      // A hash is returned for a sale the chain refused too (send() records it failed): only one still sent is on its way.
+      const out = hash ? (await db.query('SELECT state, error FROM meme_budget_trades WHERE tx_hash = $1', [hash])).rows[0] : null;
+      if (out?.state === 'sent') sold++;
+      if (out && warned) {
+        if (out.state === 'sent') await warnUser('sent', 'RektBull has sent a sale of it', `RektBull has sent a sale of it, never below your exit rule's floor (a sale pays you in VIRTUAL, which the coin doesn't control). Its result shows on the Launches page once it lands.`);
+        else await warnUser('refused', 'RektBull can\'t sell it now', `RektBull tried to sell it, but the sale was refused (${String(out.error || 'no reason given').replace(/^not sent: /, '').slice(0, 160)}). Nothing was sent; it keeps trying.${withdraw()}`);
+      }
     } catch (err) {
       logger.error('meme budgets: an exit failed', { position: p.id, error: err.message });
       await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `RektBull's sniper: ${err.message}`.slice(0, 500)]);
@@ -1017,13 +1047,26 @@ async function alertBudget(b, id, severity, title, text) {
   await require('../services/myAgents').raise(b.account_id, [{
     kind: 'meme_order', severity, wallet: b.owner, dedupe: `meme-budget:${b.id}:${id}:${new Date().toISOString().slice(0, 10)}`, title: `${KIND_NAMES[b.kind] === 'copy' ? 'Copy budget' : 'Graduation sniper'} on ${CHAINS[b.chain].label}: ${title}`.slice(0, 200),
     detail: { reasons: [{ text, source: 'RektBull\'s budget service' }], link: '/launches#evm-budgets' },
-  }], { atomic: true }).catch(err => logger.warn('meme budgets: alert not raised', { budget: b.id, error: err.message }));
+  }]).catch(err => logger.warn('meme budgets: alert not raised', { budget: b.id, error: err.message }));
 }
 async function alertPosition(p, id, title, text) {
   await require('../services/myAgents').raise(p.account_id, [{
     kind: 'meme_order', severity: 'high', wallet: p.owner, dedupe: `meme-budget:pos:${p.id}:${id}`, title: `Budget's ${p.symbol || short(p.token)}: ${title}`.slice(0, 200),
     detail: { reasons: [{ text, source: 'RektBull\'s budget service' }], token: { chain: p.chain, token: p.token }, link: '/launches#evm-budgets' },
-  }], { atomic: true }).catch(err => logger.warn('meme budgets: alert not raised', { position: p.id, error: err.message }));
+  }]).catch(err => logger.warn('meme budgets: alert not raised', { position: p.id, error: err.message }));
+}
+
+/**
+ * A Virtuals notice's key: one per reading and outcome, and a reading seen again after another (a tax of 2%, then 3%,
+ * then 2% again) is a new notice. The same reading and outcome as the position's latest notice keeps its key, so a
+ * reading that stays the same is told once.
+ */
+async function noticeKey(p, reading) {
+  const prefix = `meme-budget:pos:${p.id}:virtuals:`;
+  const { rows: [last] } = await db.query(`SELECT dedupe_key FROM monitor_alerts WHERE account_id = $1 AND starts_with(dedupe_key, $2) ORDER BY id DESC LIMIT 1`, [p.account_id, prefix]);
+  const m = last && /^(\d+):(.*)$/.exec(last.dedupe_key.slice(prefix.length));
+  if (m && m[2] === reading) return `virtuals:${m[1]}:${reading}`;
+  return `virtuals:${m ? Number(m[1]) + 1 : 1}:${reading}`;
 }
 
 /**
@@ -1033,9 +1076,15 @@ async function alertPosition(p, id, title, text) {
 async function tick() {
   const cfg = config();
   if (cfg.off || !env.databaseUrl) return { skipped: cfg.off || 'no database' };
-  await reconcile();
-  await confirmTrades();
-  await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
+  // A notice stored but never queued to the user's channels (raise() stores it, then queues it): queued again.
+  await require('../alerts/dispatch').requeueUnsent('meme_order').catch(err => logger.warn('meme budgets: notices not queued again', { error: err.message }));
+  // Reading back, confirming and exits protect money already in positions: never refused by a daily limit (a landed buy
+  // left unread would never be watched for its exit).
+  await usage.protective(async () => {
+    await reconcile();
+    await confirmTrades();
+    await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
+  });
   const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   for (const chain of Object.keys(cfg.contracts)) await watchGraduations(chain).catch(err => logger.warn('meme budgets: graduations not read', { chain, error: err.message }));
@@ -1058,7 +1107,7 @@ async function listen() {
     if (msg.channel === COPY_CHANNEL && /^\d+$/.test(msg.payload)) {
       fireCopy(Number(msg.payload)).catch(err => logger.error('meme budgets: a copy failed', { signal: msg.payload, error: err.message }));
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
-      exiting = exits(config()).catch(err => logger.error('meme budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
+      exiting = usage.protective(() => exits(config())).catch(err => logger.error('meme budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
   client.on('error', err => { logger.warn('meme budgets: the listener\'s connection failed; the trade tick does what it missed', { error: err.message }); listener = null; client.release(err); setTimeout(() => listen().catch(() => {}), 5000).unref(); });

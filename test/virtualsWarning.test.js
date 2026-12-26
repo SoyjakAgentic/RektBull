@@ -219,6 +219,12 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   await fresh(); await due(); await budgets.exits(budgets.config());
   const { rows: taxed2 } = await db.query(`SELECT detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%Virtuals changed%' AND detail::text LIKE '%tax on buys%' ORDER BY id`, [acct]);
   assert.deepEqual(taxed2.map(a => a.detail.reasons[0].text.match(/tax on buys is (\d+)%/)[1]), ['3', '4'], 'each change of the tax told');
+  // Back to an earlier reading: told again (3%, then 4%, then 3% is three changes); the same reading again isn't.
+  coin.buyTax = 300;
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  const { rows: taxed3 } = await db.query(`SELECT detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%Virtuals changed%' AND detail::text LIKE '%tax on buys%' ORDER BY id`, [acct]);
+  assert.deepEqual(taxed3.map(a => a.detail.reasons[0].text.match(/tax on buys is (\d+)%/)[1]), ['3', '4', '3'], 'a reading seen again after another told again, once (#251 review)');
 
   // The contract refuses the sale now: the user is told that, never that it's being sold.
   chain.sellRate.set(COIN, 1000n);
@@ -230,8 +236,87 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   assert.ok(refused, 'told the sale is refused');
   assert.match(refused.detail.reasons[0].text, /the contract refuses the sale now .*Nothing was sent; it keeps trying\. You can also withdraw it to your wallet on the Launches page\.$/);
 
-  // Every notice was queued to the user's alert channels with it (one transaction).
+  // ── #251 review ──
+  const alertsNow = async like => (await db.query(`SELECT id, title, detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE $2 ORDER BY id`, [acct, like])).rows;
+  const sells = () => chain.sent.filter(x => tx.BUDGETS.parseTransaction({ data: x.tx.data }).name === 'sell').length;
+  coin.blocked.clear(); coin.pools.clear(); coin.buyTax = 100;
+  await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE state = 'sent'`);
+
+  // A sale the chain refuses outright: the user is told it was refused, never that it was sent.
+  coin.blocked.add(owner);
+  chain.broadcastError = new Error('insufficient funds for gas * price + value');
+  const refusedBefore = (await alertsNow("%can't sell it now%")).length;
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  chain.broadcastError = null;
+  const refusedNow = await alertsNow("%can't sell it now%");
+  assert.equal(refusedNow.length, refusedBefore + 1, 'told it was refused');
+  assert.match(refusedNow.at(-1).detail.reasons[0].text, /the sale was refused \(insufficient funds/);
+  assert.equal((await alertsNow('%has sent a sale%')).length, 1, 'never "has sent a sale" for it (only the first, real one)');
+  await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE state = 'sent'`);
+
+  // The position changes between its reading and its sale (a buy since): nothing is sold on the old reading.
+  const { rows: [pos] } = await db.query('SELECT * FROM meme_budget_positions WHERE token = $1', [COIN]);
+  const base = chain.provider(8453);
+  let reads = 0;
+  budgets._setProvider(() => ({ ...base, call: async c => {
+    const out = await base.call(c);
+    if (tx.BUDGETS.parseTransaction({ data: c.data })?.name === 'positions' && ++reads === 1) {
+      chain.setPosition('base', owner, COIN, { budgetId: 9n, executor, maxLossBps: 5000, quote: VIRTUAL, cost: 60n * E18, amount: delivered + 1000n * E18 });
+    }
+    return out;
+  } }));
+  const sellsBefore = sells();
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  budgets._setProvider(name => chain.provider({ bsc: 56, base: 8453 }[name]));
+  assert.equal(sells(), sellsBefore, 'not sold on what was read before the position changed');
+  chain.setPosition('base', owner, COIN, { budgetId: 9n, executor, maxLossBps: 5000, quote: VIRTUAL, cost: 50n * E18, amount: delivered });
+  coin.blocked.clear();
+
+  // The cached reading saw the wallet blocked and the fresh one can't be read: the usual rules, and no advice to withdraw.
+  chain.sellRate.set(COIN, 3000n);
+  await db.query(`UPDATE meme_budget_positions SET sell_requested = 'the wallet you copy sold' WHERE id = $1`, [pos.id]);
+  await fresh();
+  coin.blocked.add(owner);
+  await budgets._virtualsWarnings('base', CONTRACT.base, owner, COIN); // cached
+  coin.down = true;
+  // Queueing the notice fails this time: it's kept, and queued at the next pass.
+  const dispatch = require('../src/alerts/dispatch');
+  const enqueue = dispatch.enqueue;
+  dispatch.enqueue = async () => { throw new Error('connection terminated'); };
+  try { await due(); await budgets.exits(budgets.config()); } finally { dispatch.enqueue = enqueue; coin.down = false; }
+  const held = (await alertsNow("%can't sell below your exit rule%")).filter(a => !/Virtuals changed/.test(a.title)).at(-1); // the usual rules' notice
+  assert.ok(held, 'told it is held at the floor');
+  assert.doesNotMatch(held.detail.reasons[0].text, /withdraw the coins to your wallet/, 'not told to withdraw what their wallet can\'t receive');
+  assert.match(held.detail.reasons[0].text, /blocked your wallet from receiving the coin/);
+  const deliveries = async id => Number((await db.query('SELECT count(*) AS n FROM alert_deliveries WHERE alert_id = $1', [id])).rows[0].n);
+  assert.equal(await deliveries(held.id), 0, 'stored, not yet queued');
+  await dispatch.requeueUnsent('meme_order');
+  assert.equal(await deliveries(held.id), 1, 'queued again at the next pass');
+  coin.blocked.clear();
+  await db.query(`UPDATE meme_budget_positions SET sell_requested = NULL WHERE id = $1`, [pos.id]);
+  chain.sellRate.set(COIN, 1000n);
+
+  // A provider's daily allowance used up: positions are still read back (a landed buy is watched for its exit).
+  const rpcKey = [...usage._counts.keys()].find(k => k.startsWith('rpc:'));
+  const [rpcName, day] = rpcKey.split('|');
+  const limits = env.providerDailyLimits;
+  env.providerDailyLimits = { ...limits, [rpcName]: 10 };
+  usage._counts.set(rpcKey, 1000);
+  await db.query(`UPDATE meme_budget_positions SET amount = '0' WHERE id = $1`, [pos.id]);
+  const stops = require('../src/admin/stops');
+  await stops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' });
+  try {
+    await budgets.tick();
+  } finally {
+    env.providerDailyLimits = limits;
+    usage._counts.delete(`${rpcName}|${day}`);
+    await stops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+  }
+  const { rows: [synced] } = await db.query('SELECT amount FROM meme_budget_positions WHERE id = $1', [pos.id]);
+  assert.equal(synced.amount, delivered.toString(), 'read back from the contract under the limit');
+
+  // Every notice was queued to the user's alert channels.
   const { rows: [{ n: unqueued }] } = await db.query(
     `SELECT count(*)::int AS n FROM monitor_alerts a WHERE a.account_id = $1 AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`, [acct]);
-  assert.equal(unqueued, 0, 'no notice saved without its delivery');
+  assert.equal(unqueued, 0, 'no notice left without its delivery');
 });
