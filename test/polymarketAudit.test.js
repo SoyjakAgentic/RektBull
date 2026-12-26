@@ -125,8 +125,7 @@ test('Polymarket audit regressions', { skip: !DB && 'set TEST_DATABASE_URL to ru
   });
 
   await t.test('PM-1 (the AI\'s entries): a 5xx answer to an automatic entry is recorded as failed and counted as $0 against the 24-hour limit', async () => {
-    const { acct, sess } = await copier(null, { ai: true });
-    await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
+    const { sess } = await copier(null, { ai: true });
     await settings.set('forecasts', { polymarket: true, polymarket_auto: true }, { wallet: '0xadmin', action: 'forecasts', reason: 'test' });
     const { rows: [fc] } = await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)
       VALUES ('polymarket', 'research', 'alpha', 'Will alpha happen?', 'Yes', $1, 0.7, 0.52, 'high', 'r', '[]', 'm', 0.1) RETURNING id`, [ASSET]);
