@@ -142,8 +142,14 @@
       sameWallet();
       // Cut to 6 decimals, never rounded up: the precision the approvals are encoded in, so what's sent, what the guard
       // holds them to and what the wallet approves are the same amount (#259 review).
-      // Cut to 6 decimals from the number's own digits: toFixed would round first (0.0050009999999 → 0.005001).
-      const six = v => { const n = Number(v); if (!Number.isFinite(n)) return n; const s = /e/i.test(String(n)) ? n.toFixed(20) : String(n); return Number(s.includes('.') ? s.slice(0, s.indexOf('.') + 7) : s); };
+      // Cut the typed digits before they become a number: Number() and toFixed both round (0.0049999999999999999 → 0.005).
+      const cut = s => (s.includes('.') ? s.slice(0, s.indexOf('.') + 7) : s);
+      const six = v => {
+        const typed = String(v).trim();
+        if (/^\d*\.?\d*$/.test(typed)) return Number(cut(typed));
+        const n = Number(typed);
+        return Number.isFinite(n) ? Number(cut(/e/i.test(String(n)) ? n.toFixed(20) : String(n))) : n;
+      };
       const body = {};
       if ($('a-usdc').value !== '') body.usdc = six($('a-usdc').value);
       if ($('a-weth').value !== '') body.weth = six($('a-weth').value);
