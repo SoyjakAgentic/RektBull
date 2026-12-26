@@ -266,8 +266,9 @@ orders for them, within the terms their wallet signed. The key is free.
    Aster key is made in KMS by hand. The keys are made per account, as the page asks for them.
 2. **A fixed outbound address shared by the trade and signing services** (docs/DEPLOY.md, "A fixed outbound
    address"): about $5 a month. The signing service runs on the trade service's network and its NAT, so both leave
-   from the one reserved address. Set it as `ASTER_AGENT_IP_WHITELIST` on the API, the trade service and the signing
-   service.
+   from the one reserved address. Set it as `ASTER_AGENT_IP_WHITELIST` in `deploy/public-settings.json` (the pages'
+   signing guard approves RektBull's Aster keys only locked to it, and a service whose own value differs won't start),
+   and on the API, the trade service and the signing service.
 3. `ASTER_AUTO_ENABLED=true` and `HL_COPY_ENABLED=true` (the copy watcher), on the API, the trade service and the
    signing service.
 4. Test with a small account: approve, queue a $10 order through `POST /v1/aster/auto/orders`, copy a trader with a

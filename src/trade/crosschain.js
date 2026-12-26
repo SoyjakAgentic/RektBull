@@ -53,8 +53,10 @@ const SOL_DEPOSIT_NATIVE = '0d9e0ddf5fd51c06';
 const SOL_DEPOSIT_TOKEN = '0b9c60da27a3b413';
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
 const LOOKUP_TABLE_PROGRAM = 'AddressLookupTab1e1111111111111111111111111';
-// What every LI.FI facet takes first (ILiFi.BridgeData, LI.FI's contracts' verified source).
-const LIFI_BRIDGE_DATA = 'tuple(bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall)';
+// The LI.FI calls a quote may make, and the one reader both the server and the signing guard use (audit GD-1, GD-2).
+const lifiFacets = require('./lifiFacets');
+const { readLifi } = require('../../public/guard');
+const lifiPins = () => ({ functions: lifiFacets.functions(ethers, env.lifiBridges), feeForwarder: lifiFacets.FEE_FORWARDER, lifiFeeWallet: lifiFacets.LIFI_FEE_WALLET, maxLifiFeeBps: lifiFacets.LIFI_MAX_FEE_BPS });
 // LI.FI's Diamond: the same address on all six EVM chains (its code checked onchain, 30 November 2026).
 const LIFI_DIAMOND = '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae';
 
@@ -295,10 +297,12 @@ function checkLifi(q, x) {
   // RektBull's fee: its share is feeSplit.integratorFee, in the token sent.
   const expected = x.amount * BigInt(x.feeBps) / 10000n;
   let ours = 0n;
+  let lifiOwn = 0n;
   for (const f of e.feeCosts || []) {
     const split = f.feeSplit;
     if (!split) continue;
     ours += BigInt(String(split.integratorFee || '0').replace(/\D/g, '') || '0');
+    lifiOwn += BigInt(String(split.lifiFee || '0').replace(/\D/g, '') || '0');
     for (const r of split.recipients || []) {
       if (r.walletAddress && r.name !== 'lifi' && r.type !== 'FIXED' && lower(r.walletAddress) !== lower(x.feeWallet)) throw refuse(`LI.FI's quote pays a fee to ${r.walletAddress}, not RektBull's fee wallet: not using it.`);
     }
@@ -313,19 +317,23 @@ function checkLifi(q, x) {
   if (lower(t.to) !== LIFI_DIAMOND) throw refuse(`LI.FI's quote sends a transaction to ${t.to}, not LI.FI's own contract: not using it.`);
   if (Number(t.chainId) !== CHAINS[x.fromChain].lifiId) throw refuse('LI.FI\'s transaction is on another chain: not using it.');
   if (t.from && lower(t.from) !== x.sender) throw refuse('LI.FI\'s transaction is from another wallet: not using it.');
-  // The transaction's own terms (audit TD-3): every LI.FI facet takes ILiFi.BridgeData first, so what is bridged where is
-  // read from the bytes the user signs, not only from the quote's JSON.
-  let bd = null;
-  try { bd = ethers.AbiCoder.defaultAbiCoder().decode([LIFI_BRIDGE_DATA], '0x' + String(t.data || '').slice(10), true)[0]; } catch { bd = null; }
-  if (!bd) throw refuse('LI.FI\'s transaction doesn\'t carry the bridge data RektBull reads: not using it.');
+  // The transaction's own terms (audits TD-3, GD-1, GD-2): read from the bytes the user signs, as LI.FI's Diamond reads
+  // them (only a reviewed bridge's function, with its own ABI; its only source swap LI.FI's fee step, paying only
+  // RektBull's fee wallet and LI.FI's), not from the quote's JSON.
   if (!CHAINS[x.toChain].evm) throw refuse(`LI.FI's transaction to ${CHAINS[x.toChain].label} names its receiver in a way RektBull doesn't read yet: not using it.`);
+  let r;
+  try {
+    r = readLifi(ethers, lifiPins(), t.data, { isUser: a => lower(a) === lower(x.recipient) || lower(a) === lower(x.sender), feeWallet: x.feeWallet, feeBps: x.feeBps, integrator: env.lifiIntegrator });
+  } catch (err) { throw refuse(`LI.FI's transaction ${err.message}: not using it.`); }
+  const bd = r.bd;
   if (lower(bd.receiver) !== lower(x.recipient)) throw refuse(`LI.FI's transaction bridges to ${bd.receiver}, not your own wallet: not using it.`);
   if (Number(bd.destinationChainId) !== CHAINS[x.toChain].lifiId) throw refuse('LI.FI\'s transaction bridges to another chain: not using it.');
-  if (bd.hasDestinationCall) throw refuse('LI.FI\'s transaction hands what arrives to a contract call instead of your wallet: not using it.');
   if (!bridges.has(bd.bridge) || !crossed.includes(bd.bridge)) throw refuse(`LI.FI's transaction bridges through ${bd.bridge}, not the reviewed bridge its quote names: not using it.`);
-  if (bd.integrator !== env.lifiIntegrator) throw refuse('LI.FI\'s transaction names another integrator than RektBull: not using it.');
-  if (!bd.hasSourceSwaps && lower(bd.sendingAssetId) !== lower(x.from.native ? ethers.ZeroAddress : x.from.address)) throw refuse('LI.FI\'s transaction bridges another token than you sent: not using it.');
-  checks.push({ check: 'transaction', ok: true, detail: `the transaction itself bridges through ${bd.bridge} to your own wallet on ${CHAINS[x.toChain].label}, with no call at the other end`, source: 'RektBull\'s reading of the transaction (LI.FI\'s BridgeData)' });
+  if (lower(bd.sendingAssetId) !== lower(x.from.native ? ethers.ZeroAddress : x.from.address)) throw refuse('LI.FI\'s transaction bridges another token than you sent: not using it.');
+  if (r.fromAmount !== x.amount) throw refuse('LI.FI\'s transaction spends a different amount than you asked: not using it.');
+  if (r.fees.ours !== ours || r.fees.lifi !== lifiOwn) throw refuse('LI.FI\'s transaction pays fees other than the ones its quote shows: not using it.');
+  if (bd.minAmount < x.amount - r.fees.total) throw refuse('LI.FI\'s transaction bridges less than what\'s left after the fees: not using it.');
+  checks.push({ check: 'transaction', ok: true, detail: `the transaction itself bridges ${ethers.formatUnits(x.amount - r.fees.total, x.from.decimals)} ${x.from.symbol || ''} through ${bd.bridge} to your own wallet on ${CHAINS[x.toChain].label}, with no call at the other end, after only the quoted fees (RektBull's and LI.FI's)`, source: `RektBull's reading of the transaction (LI.FI's ${r.fn.name}, as its Diamond reads it)` });
   if (!x.from.native && lower(e.approvalAddress) !== LIFI_DIAMOND) throw refuse(`LI.FI asks for an approval to ${e.approvalAddress}, not its own contract: not using it.`);
   const value = BigInt(t.value || 0);
   if (value !== (x.from.native ? x.amount : 0n)) throw refuse(x.from.native ? 'LI.FI\'s transaction sends a different amount of coin than you asked: not using it.' : 'LI.FI\'s transaction sends coins with a token swap: not using it.');

@@ -218,6 +218,14 @@ function transferIx(from, to, lamports) {
  * The unsigned version-0 transaction, base64: our compute budget, Jupiter's
  * setup, swap and cleanup (its own compute budget left out), then the fee.
  */
+/** The accounts of Jupiter's swap that public/guard.js reads, by their place in route_v2 or shared_accounts_route_v2. */
+function swapReads(ix) {
+  const data = Buffer.from(ix?.data || '', 'base64'), at = i => ix.accounts[i]?.pubkey;
+  if (data.subarray(0, 8).equals(ROUTE_V2)) return [0, 2, 3, 4, 5, 6, 7].map(at);
+  if (data.subarray(0, 8).equals(SHARED_ROUTE_V2)) return [1, 5, 6, 7, 8, 9].map(at);
+  return [];
+}
+
 function compose({ wallet, b, fee, units, microLamports, extra = [], tables: ownTables = {}, shown = [] }) {
   // Only RektBull's compute budget, whatever Jupiter sent (checkInstructions refuses one anywhere else): TD-2.
   const theirs = ix => (ix.programId === P.compute ? [] : [toIx(ix)]);
@@ -230,7 +238,8 @@ function compose({ wallet, b, fee, units, microLamports, extra = [], tables: own
   // exits the order program's delegate. A table entry is only an index to the guard, which refuses what it can't read.
   // Each is masked in place by the table's own address (never an account of the transaction), so every other entry keeps
   // its index: the chain reads the index, not the address.
-  const keep = new Set([fee?.wallet, ...shown].filter(Boolean));
+  // The swap's own accounts the guard reads (audit GD-4): who swaps, the mints, the token program, where it pays out.
+  const keep = new Set([fee?.wallet, ...shown, ...swapReads(b.swapInstruction)].filter(Boolean));
   const tables = Object.fromEntries(Object.entries({ ...(b.addressesByLookupTableAddress || {}), ...ownTables }).map(([t, list]) => [k.address(t), list.map(x => k.address(keep.has(x) ? t : x))]));
   const msg = k.pipe(
     k.createTransactionMessage({ version: 0 }),

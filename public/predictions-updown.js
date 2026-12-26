@@ -149,7 +149,9 @@
       if (!w?.accepting_orders) throw new Error('That window isn\'t accepting orders.');
       const name = ud.data.name;
       const o = w.outcomes.find(x => x.name === side);
-      const p = await api('POST', '/v1/polymarket/orders', { asset_id: o.asset_id, market_slug: w.slug, side: 'BUY', order_type: 'FAK', amount_usd: $('ud-usd').value });
+      const amount = $('ud-usd').value;
+      const p = await api('POST', '/v1/polymarket/orders', { asset_id: o.asset_id, market_slug: w.slug, side: 'BUY', order_type: 'FAK', amount_usd: amount });
+      p.chosen = { tokenId: o.asset_id, side: 'BUY', usd: amount, shares: null, price: String(p.summary.price) }; // for the signing guard (GD-5)
       // The coin, interval, window, amount or side changed while this was prepared: it's not what the card shows now.
       if (plan !== ud.plan || chosen()?.slug !== w.slug) return;
       ud.prepared = p; ud.planSlug = w.slug; ud.planLabel = `"${side}" in ${w.title}`;

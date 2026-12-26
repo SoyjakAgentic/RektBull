@@ -99,7 +99,7 @@
       if (!confirmRisks(optIns)) return;
       const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
       const key = await ownKey();
-      window.RBGuard.expect('agent', key.agent_address); // this account's own key: the signing guard accepts approving it
+      window.RBGuard.expect('given', key.agent_address); // this account's own key, as RektBull names it: the signing guard accepts approving it, IP-locked, for 30 days at most
       const expired = Date.now() + o.max_days * 86400000 - 10 * 60000; // the same end for the terms and the approval
       say('a-msg', 'Your wallet will show your terms first: these limits and the market risks you chose, for RektBull\'s signing service.');
       const terms = await signTerms({ agent: key.agent_address, validUntil: expired, limits, thin: optIns.includes('thin') });
@@ -121,7 +121,7 @@
       if (!confirmRisks(added)) return;
       // New terms for the same key, limits and end: only the market risks change (copy trading carries on).
       const limits = { max_trade_usd: g.max_trade_usd, max_day_usd: g.max_day_usd, max_leverage: g.max_leverage, markets: g.markets };
-      window.RBGuard.expect('agent', g.agent_address);
+      window.RBGuard.expect('given', g.agent_address);
       const terms = await signTerms({ agent: g.agent_address, validUntil: new Date(g.valid_until).getTime(), limits, thin: on.includes('thin') });
       const out = await api('POST', '/v1/aster/auto/terms', terms);
       if (out.terms_error) say('a-msg', out.terms_error, 'bad');

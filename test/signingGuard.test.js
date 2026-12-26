@@ -58,7 +58,7 @@ const settings = {
   memeBudgetsExecutor: EXECUTOR, dexBudgetsChecker: CHECKER, sessionKeyAddress: SESSION,
   hlBuilderAddress: HL_BUILDER, hlBuilderFeeTenthsBps: 25, hlProposalFeeTenthsBps: 50, hlAutoFeeTenthsBps: 50, hlAutoProfitCloseFeeTenthsBps: 100,
   asterBuilderAddress: ASTER_BUILDER, asterBuilderFeeRate: '0.00025', asterAutoFeeRate: '0.0005', asterAutoProfitCloseFeeRate: '0.001',
-  polymarketSessionAddress: PM_SESSION, polymarketBuilderCode: '', polymarketAiBuilderCode: '',
+  polymarketSessionAddress: PM_SESSION, asterAgentIpWhitelist: '203.0.113.7', polymarketBuilderCode: '', polymarketAiBuilderCode: '',
   siweDomain: 'rektbull.test', siweUri: 'https://rektbull.test',
   gmxUiFeeReceiver: addr('9f'), depositXpub: xpubNode.neuter().extendedKey,
   solanaOrdersProgramId: SOL_PROGRAM, solanaOrdersExecutor: SOL_EXECUTOR, solanaBudgetsChecker: SOL_CHECKER,
@@ -102,10 +102,14 @@ test('no pins, nothing signed', async () => {
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 5n]))), /didn't load/);
 });
 
-test('approvals: only to pinned spenders, unlimited only where pinned for it; revokes always', async () => {
+test('approvals: only to pinned spenders, unlimited only where pinned for it; revokes of pinned spenders, or on the Safety page (its approval cleanup)', async () => {
   const g = guard();
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 5n])));
-  await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n]))); // a revoke
+  // A revoke of an unpinned spender only on the Safety page (its approval cleanup): elsewhere approve(x, 0) may be an NFT's, approving #0 (GD-13).
+  await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n]))), /on an NFT/);
+  await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 0n]))); // a pinned spender's revoke
+  const onApprovals = createGuard({ pins: PINS, ethers, location: { host: 'rektbull.test', origin: 'https://rektbull.test', pathname: '/safety' } });
+  await send(onApprovals, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n])));
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 5n]))), /0x6666…6666/);
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, ethers.MaxUint256]))), /all of a token/);
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [MEME_ROUTER, ethers.MaxUint256]))); // RektBull's audited router
@@ -195,31 +199,57 @@ test('cross-chain: a Relay deposit only for the user, a LI.FI bridge only to the
   await refused(send(tx('0x0729e2a4716d9f7dd17858d5d504426d228697f7', '0xdeadbeef00')), /don't use/);
   await refused(send(tx(USDC_BASE, new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', ['0x0729e2a4716d9f7dd17858d5d504426d228697f7', 5n]))), /approv/);
 
-  const q = require('./fixtures/crosschain/lifi_base_usdc_to_arbitrum_eth_nofee.json').transactionRequest;
-  const BD = 'tuple(bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall)';
-  const coder = ethers.AbiCoder.defaultAbiCoder();
-  // The saved quote's bridge data (its first argument), with the receiver swapped for the test's user, or for others.
-  const saved = coder.decode([BD], '0x' + q.data.slice(10), true)[0].toObject();
-  const lifi = (change = {}) => q.data.slice(0, 10) + coder.encode([BD], [{ ...saved, receiver: USER, ...change }]).slice(2);
+  // The saved quote (a Mayan bridge with LI.FI's fee step), paying RektBull's pinned fee wallet, for the test's user.
+  const { lifiWithFee } = require('./helpers/lifiQuote');
+  const lifi = (bridge = {}, more = {}) => lifiWithFee('500000', { feeWallet: FEE, bridge: { receiver: USER, ...bridge }, mayan: { refundRecipient: USER }, ...more }).transactionRequest.data;
   await send(tx(crosschain.LIFI_DIAMOND, lifi()));
-  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ receiver: EVIL }))), /pays 0x6666/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ receiver: EVIL }))), /bridges to 0x6666.*not your wallet/i);
   await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ hasDestinationCall: true }))), /contract call/);
-  await refused(send(tx(crosschain.LIFI_DIAMOND, q.data.slice(0, 10) + '00')), /bridge data/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi().slice(0, 10) + '00')), /can't be read as LI.FI's swapAndStartBridgeTokensViaMayan/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({}, { mayan: { refundRecipient: EVIL } }))), /refunds to 0x6666/i);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ bridge: 'layerswap' }))), /layerswap, which LI.FI's swapAndStartBridgeTokensViaMayan doesn't carry/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ minAmount: 1n }))), /bridges less than what's left after the fees/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifiWithFee('5000000', { feeWallet: FEE, bridge: { receiver: USER }, mayan: { refundRecipient: USER } }).transactionRequest.data)), /more than RektBull's fee/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifiWithFee('500000', { feeWallet: EVIL, bridge: { receiver: USER }, mayan: { refundRecipient: USER } }).transactionRequest.data)), /pays 0x6666.*neither RektBull's fee wallet nor LI.FI's/i);
+  await refused(send({ ...tx(crosschain.LIFI_DIAMOND, lifi()), value: '0x1' }), /sends coins with a token bridge/);
 });
 
 test('RektBull\'s budgets: opened only with the pinned executor and checker; the executor\'s calls refused', async () => {
   const g = guard();
-  const limits = { quote: WETH_BASE, perTradeMax: 1n, periodMax: 2n, periodSecs: 3600, maxBuys: 3, totalMax: 5n, maxMcap: 10n ** 24n, validUntil: 2_000_000_000n, maxLossBps: 5000 };
+  // What the user typed (audit GD-8), and the budget the server builds from it (as src/trade/memeBudgets.js converts it).
+  const typed = { venue: 'meme_budget', quote: 'WETH', buy: 0.01, day: 0.02, buys_per_day: 3, total: 0.05, days: 7, ceiling: 1000000, max_loss_pct: 50 };
+  const E18 = v => ethers.parseEther(String(v));
+  const week = BigInt(Math.floor(Date.now() / 1000) + 7 * 86400);
+  const limits = { quote: WETH_BASE, perTradeMax: E18(0.01), periodMax: E18(0.02), periodSecs: 86400, maxBuys: 3, totalMax: E18(0.05), maxMcap: E18(1000000), validUntil: week, maxLossBps: 5000 };
   const meme = memeBudgetTx.openCall(MEME_BUDGETS, { ...limits, executor: EXECUTOR });
+  await refused(send(g, tx(meme.to, meme.data)), /which limits you chose/);
+  g.expect('limits', typed);
   await send(g, tx(meme.to, meme.data));
+  const memeWith = over => tx(MEME_BUDGETS, memeBudgetTx.openCall(MEME_BUDGETS, { ...limits, executor: EXECUTOR, ...over }).data);
+  await refused(send(g, memeWith({ perTradeMax: E18(0.011) })), /more a buy/);
+  await refused(send(g, memeWith({ periodMax: E18(1) })), /more a day/);
+  await refused(send(g, memeWith({ totalMax: 2n ** 128n - 1n })), /more in all/);
+  await refused(send(g, memeWith({ maxMcap: 2n ** 256n - 1n })), /of a market cap/);
+  await refused(send(g, memeWith({ maxBuys: 32 })), /more buys a day/);
+  await refused(send(g, memeWith({ periodSecs: 1 })), /shorter than a day/);
+  await refused(send(g, memeWith({ validUntil: week + 23n * 86400n })), /lasts longer/);
+  await refused(send(g, memeWith({ maxLossBps: 10000 })), /bigger loss/);
+  await refused(send(g, memeWith({ quote: '0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b' })), /not the WETH you picked/); // VIRTUAL
   await refused(send(g, tx(meme.to, memeBudgetTx.openCall(MEME_BUDGETS, { ...limits, executor: EVIL }).data)), /executor/);
   await send(g, tx(MEME_BUDGETS, memeBudgetTx.cancelCall(MEME_BUDGETS, 1n).data));
   await send(g, tx(MEME_BUDGETS, memeBudgetTx.withdrawCall(MEME_BUDGETS, WETH_BASE).data));
   await refused(send(g, tx(MEME_BUDGETS, memeBudgetTx.buyData(1n, addr('42'), 1, 5n, 1n))), /RektBull's pages don't use/);
 
-  const dexLimits = { ...limits, minLiquidity: 1n, maxImpactBps: 300 };
+  // A DEX budget in USDC (6 decimals on Base): its pool depth and price impact too.
+  g.expect('limits', { ...typed, venue: 'dex_budget', quote: 'USDC', buy: 25, day: 50, total: 100, ceiling: 5000000, min_pool: 50000, max_impact_pct: 3 });
+  const E6 = v => ethers.parseUnits(String(v), 6);
+  const dexLimits = { ...limits, quote: USDC_BASE, perTradeMax: E6(25), periodMax: E6(50), totalMax: E6(100), maxMcap: E6(5000000), minLiquidity: E6(50000), maxImpactBps: 300 };
   const dex = dexBudgetTx.openCall(DEX_BUDGETS, { ...dexLimits, executor: EXECUTOR, checker: CHECKER });
   await send(g, tx(dex.to, dex.data));
+  const dexWith = over => tx(DEX_BUDGETS, dexBudgetTx.openCall(DEX_BUDGETS, { ...dexLimits, executor: EXECUTOR, checker: CHECKER, ...over }).data);
+  await refused(send(g, dexWith({ minLiquidity: E6(1) })), /shallower pools/);
+  await refused(send(g, dexWith({ maxImpactBps: 5000 })), /more price impact/);
+  await refused(send(g, dexWith({ perTradeMax: E18(25) })), /more a buy/);
   await refused(send(g, tx(dex.to, dexBudgetTx.openCall(DEX_BUDGETS, { ...dexLimits, executor: EXECUTOR, checker: EVIL }).data)), /checker/);
 });
 
@@ -244,10 +274,16 @@ test('GMX: the order pays the user, its collateral goes only to GMX\'s vault, an
   const multi = (...inner) => R.encodeFunctionData('multicall', [inner]);
   const to = gmx.ADDRESSES.exchangeRouter;
   await send(g, tx(to, multi(R.encodeFunctionData('sendWnt', [vault, 1n]), R.encodeFunctionData('sendTokens', [gmx.ADDRESSES.usdc, vault, 5n]), order()), '0x1'), 42161);
-  await refused(send(g, tx(to, multi(R.encodeFunctionData('sendTokens', [gmx.ADDRESSES.usdc, EVIL, 5n]), order())), 42161), /order vault/);
-  await refused(send(g, tx(to, multi(order({ receiver: EVIL }))), 42161), /pays 0x6666/);
-  await refused(send(g, tx(to, multi(order({ ui: EVIL }))), 42161), /fee goes/);
-  await refused(send(g, tx(to, multi(order({ callback: EVIL }))), 42161), /another contract/);
+  const fee = R.encodeFunctionData('sendWnt', [vault, 1n]); // each order's execution fee (1 wei here), sent first
+  await refused(send(g, tx(to, multi(fee, R.encodeFunctionData('sendTokens', [gmx.ADDRESSES.usdc, EVIL, 5n]), order()), '0x1'), 42161), /order vault/);
+  await refused(send(g, tx(to, multi(fee, order({ receiver: EVIL })), '0x1'), 42161), /pays 0x6666/);
+  await refused(send(g, tx(to, multi(fee, order({ ui: EVIL })), '0x1'), 42161), /fee goes/);
+  await refused(send(g, tx(to, multi(fee, order({ callback: EVIL })), '0x1'), 42161), /another contract/);
+  // Nothing sent that its own order doesn't take (audit GD-3): no order at all, more ETH than the fees, a bare call.
+  await refused(send(g, tx(to, multi(fee, R.encodeFunctionData('sendTokens', [gmx.ADDRESSES.usdc, vault, 5n])), '0x1'), 42161), /no order of its own takes/);
+  await refused(send(g, tx(to, multi(fee, order()), '0x2'), 42161), /more ETH than its orders' execution fees/);
+  await refused(send(g, tx(to, R.encodeFunctionData('sendTokens', [gmx.ADDRESSES.usdc, vault, 5n])), 42161), /bare sendTokens/);
+  await send(g, tx(to, R.encodeFunctionData('cancelOrder', [ethers.ZeroHash])), 42161);
 });
 
 test('GMX automatic trading: the approval adds and funds only the key the page was given, within the caps; removing a key always passes', async () => {
@@ -261,7 +297,27 @@ test('GMX automatic trading: the approval adds and funds only the key the page w
   // Not before the page says which key it was given (the one in the terms its wallet signs).
   await refused(send(g, approvalTx(auto.approval(grant())), 42161), /isn't the key this page was given/);
   g.expect('agent', KEY);
+  await refused(send(g, approvalTx(auto.approval(grant())), 42161), /which limits you chose/);
+  // What the user typed (audit GD-8): the approval and the terms are held to it.
+  const typed = { venue: 'gmx', max_trade_usd: 100, max_day_usd: 500, max_leverage: 5, days: 7, max_orders: 200, float_eth: 0.003, top_up_eth: 0.0005, markets: null, thin_markets: false };
+  g.expect('limits', typed);
   await send(g, approvalTx(auto.approval(grant())), 42161);
+  await refused(send(g, approvalTx(auto.approval(grant({ float_wei: '4000000000000000' }))), 42161), /more ETH than you chose/);
+  await refused(send(g, approvalTx(auto.approval(grant({ valid_until: new Date(Date.now() + 20 * 86400000) }))), 42161), /longer than you chose/);
+  await refused(send(g, approvalTx(auto.approval(grant({ max_count: 300 }))), 42161), /more orders than you chose/);
+  await refused(send(g, approvalTx(auto.approval(grant({ top_up_wei: '1000000000000000' }))), 42161), /more than you chose/);
+  const terms = over => G.typedData({ venue: G.VENUE, account: USER, subaccount: KEY, validUntil: Date.now() + 7 * 86400000, maxTradeUsd: 100, maxDayUsd: 500, maxLeverage: 5, markets: [], thinMarkets: false, issuedAt: Date.now(), ...over }, 42161);
+  await sign(g, terms(), 42161);
+  await refused(sign(g, terms({ maxTradeUsd: 1e9 }), 42161), /allow more than you chose/);
+  await refused(sign(g, terms({ maxLeverage: 100 }), 42161), /allow more than you chose/);
+  await refused(sign(g, terms({ thinMarkets: true }), 42161), /didn't choose them/);
+  await refused(sign(g, terms({ validUntil: Date.now() + 30 * 86400000 }), 42161), /last longer/);
+  const ETH_USD = addr('70');
+  g.expect('limits', { ...typed, markets: [ETH_USD] });
+  await sign(g, terms({ markets: [ETH_USD] }), 42161);
+  await refused(sign(g, terms({ markets: [] }), 42161), /other markets/); // "any market" isn't the one market chosen
+  await refused(sign(g, terms({ markets: [ETH_USD, addr('71')] }), 42161), /other markets/);
+  g.expect('limits', typed);
   // A key the page wasn't given, more ETH than the cap, past 30 days, more orders or top-up than the caps.
   await refused(send(g, approvalTx(auto.approval(grant({ subaccount: EVIL }))), 42161), /0x6666…6666 trade your GMX account/);
   await refused(send(g, approvalTx(auto.approval(grant({ float_wei: '60000000000000000' }))), 42161), /more ETH than/);
@@ -280,8 +336,6 @@ test('GMX automatic trading: the approval adds and funds only the key the page w
   // Removing a key: always, whichever it is.
   await send(guard(), tx(a.to, R.encodeFunctionData('removeSubaccount', [EVIL])), 42161);
   // The terms: for the user's own account and the key the page was given.
-  const terms = over => G.typedData({ venue: G.VENUE, account: USER, subaccount: KEY, validUntil: Date.now() + 86400000, maxTradeUsd: 100, maxDayUsd: 500, maxLeverage: 5, markets: [], thinMarkets: false, issuedAt: Date.now(), ...over }, 42161);
-  await sign(g, terms(), 42161);
   await refused(sign(g, terms({ subaccount: EVIL }), 42161), /not the key this page was given/);
   await refused(sign(g, terms({ account: EVIL }), 42161), /for another wallet/);
 });
@@ -297,13 +351,62 @@ test('yield venues: deposits and withdrawals only for the user', async () => {
   await refused(send(g, tx(vault, yieldCalls.SPARK.encodeFunctionData('redeem', [5n, EVIL, USER, 1n]))), /pays/);
 });
 
-test('CoW orders pay only the user, at CoW\'s settlement', async () => {
+test('CoW orders: only the order the page registered (coin, base, amounts, appData), paying only the user, at CoW\'s settlement', async () => {
   const g = guard();
-  const td = r => ({ domain: { name: 'Gnosis Protocol', version: 'v2', chainId: 8453, verifyingContract: cow.SETTLEMENT }, types: { EIP712Domain: [], ...cow.ORDER_TYPES }, primaryType: 'Order', message: { receiver: r } });
-  await sign(g, td(USER));
-  await sign(g, td(ethers.ZeroAddress));
-  await refused(sign(g, td(EVIL)), /CoW order pays/);
-  await refused(sign(g, { ...td(USER), domain: { ...td(USER).domain, verifyingContract: EVIL } }), /settlement/);
+  const ad = cow.appData({ feeBps: 100, recipient: FEE, slippageBps: 50 });
+  const TOKEN = addr('42');
+  const want = { venue: 'cow', chainId: 8453, side: 'buy', token: TOKEN, base: 'usdc', sellAmount: '100000000', minBuy: '5000', appData: ad.json };
+  const message = over => ({ sellToken: USDC_BASE, buyToken: TOKEN, receiver: USER, sellAmount: '100000000', buyAmount: '5000', validTo: Math.floor(Date.now() / 1000) + 1200, appData: ad.hash, feeAmount: '0', kind: 'sell', partiallyFillable: false, sellTokenBalance: 'erc20', buyTokenBalance: 'erc20', ...over });
+  const td = (over = {}, domain = {}) => ({ domain: { name: 'Gnosis Protocol', version: 'v2', chainId: 8453, verifyingContract: cow.SETTLEMENT, ...domain }, types: { EIP712Domain: [], ...cow.ORDER_TYPES }, primaryType: 'Order', message: message(over) });
+  const signAs = async (order, w = want) => { g.expect('order', w); return sign(g, order); };
+  await signAs(td());
+  await signAs(td({ receiver: ethers.ZeroAddress }));
+  await refused(sign(g, td()), /didn't say which order/); // registered once, signed once
+  await refused(signAs(td({ receiver: EVIL })), /CoW order pays/);
+  await refused(signAs(td({}, { verifyingContract: EVIL })), /settlement/);
+  await refused(signAs(td({ buyToken: EVIL })), /other tokens/);
+  await refused(signAs(td({ sellToken: WETH_BASE })), /other tokens/);
+  await refused(signAs(td({ sellAmount: '250000000000' })), /another amount/);
+  await refused(signAs(td({ buyAmount: '0' }), { ...want, minBuy: '0' }), /accepts less back/);
+  await refused(signAs(td({ buyAmount: '4999' })), /accepts less back/);
+  await refused(signAs(td({ partiallyFillable: true })), /isn't the kind/);
+  await refused(signAs(td({ validTo: Math.floor(Date.now() / 1000) + 365 * 86400 })), /longer than/);
+  await refused(signAs(td({ appData: ethers.ZeroHash })), /appData isn't the one/);
+  const hooked = cow.stableStringify({ ...JSON.parse(ad.json), metadata: { ...JSON.parse(ad.json).metadata, hooks: { pre: [{ target: EVIL, callData: '0x', gasLimit: '1' }] } } });
+  await refused(signAs(td({ appData: ethers.keccak256(ethers.toUtf8Bytes(hooked)) }), { ...want, appData: hooked }), /hooks/);
+  const fee = (bps, to) => { const j = cow.stableStringify({ ...JSON.parse(ad.json), metadata: { ...JSON.parse(ad.json).metadata, partnerFee: { volumeBps: bps, recipient: to } } }); return [td({ appData: ethers.keccak256(ethers.toUtf8Bytes(j)) }), { ...want, appData: j }]; };
+  await refused(signAs(...fee(100, EVIL)), /another fee/);
+  await refused(signAs(...fee(500, FEE)), /another fee/);
+  // A sale: the coin you typed for the base you picked.
+  await signAs(td({ sellToken: TOKEN, buyToken: USDC_BASE }), { ...want, side: 'sell' });
+  // The approval before it: CoW's vault relayer, for no more than the order sells.
+  const approve = n => tx(USDC_BASE, ERC20.encodeFunctionData('approve', [cow.VAULT_RELAYER, n]));
+  g.expect('order', want);
+  await send(g, approve(100000000n));
+  await refused(send(g, approve(100000001n)), /more than the order you chose sells/);
+  g.expect('order', null);
+});
+
+test('Polymarket orders: only the outcome, side, amount and price the page registered', async () => {
+  const g = guard();
+  const exchange = pmContracts.C.exchangeCtf;
+  const order = over => ({ domain: { name: 'Polymarket CTF Exchange', version: '2', chainId: 137, verifyingContract: exchange }, types: {}, primaryType: 'Order', message: { salt: '1', maker: USER, signer: USER, tokenId: '123', makerAmount: '10000000', takerAmount: '20000000', side: 0, signatureType: 0, timestamp: '1', metadata: ethers.ZeroHash, builder: ethers.ZeroHash, ...over } });
+  const want = { venue: 'polymarket', tokenId: '123', side: 'BUY', usd: '10', shares: null, price: '0.5' };
+  const signAs = (o, w = want) => { g.expect('order', w); return sign(g, o, 137); };
+  await signAs(order({}));
+  await refused(sign(g, order({}), 137), /didn't say which order/);
+  await refused(signAs(order({ tokenId: '999' })), /another outcome/);
+  await refused(signAs(order({ side: 1 })), /you chose to buy/);
+  await refused(signAs(order({ makerAmount: '250000000000', takerAmount: '500000000000' })), /spends more/);
+  await refused(signAs(order({ takerAmount: '10101010' })), /more a share/); // 0.99 a share
+  // A sale of no more shares than chosen, at no less than the price shown.
+  const sell = { ...want, side: 'SELL', usd: null, shares: '20' };
+  await signAs(order({ side: 1, makerAmount: '20000000', takerAmount: '10000000' }), sell);
+  await refused(signAs(order({ side: 1, makerAmount: '20000001', takerAmount: '10000000' }), sell), /sells more shares/);
+  await refused(signAs(order({ side: 1, makerAmount: '20000000', takerAmount: '1' }), sell), /less a share/);
+  // CoW's registration isn't Polymarket's.
+  g.expect('order', { venue: 'cow' });
+  await refused(sign(g, order({}), 137), /didn't say which order/);
 });
 
 test('Hyperliquid: RektBull\'s builder at RektBull\'s rate, agents the page made, no transfers or wallet-signed orders', async () => {
@@ -319,7 +422,11 @@ test('Hyperliquid: RektBull\'s builder at RektBull\'s rate, agents the page made
   await refused(sign(g, approve(local, 'rektbull'), 42161), /isn't a key this page made/);
   g.expect('agent', local);
   await sign(g, approve(local, 'rektbull'), 42161);
-  await sign(g, approve(addr('42'), 'rektbull-auto'), 42161); // an automatic grant's own key (docs/SIGNING_GUARD.md: what it can't check)
+  await sign(g, approve(addr('42'), 'rektbull-auto'), 42161); // an automatic grant's own key (docs/SIGNING_GUARD.md: what it can't check), ending in a day
+  const autoFor = ms => typed({ ...H.approveAgentAction({ mainnet: true, signatureChainId: 42161, agentAddress: addr('42'), name: 'rektbull-auto', validUntilMs: ms, nonce: 1 }) });
+  await sign(g, autoFor(Date.now() + 30 * 86400000), 42161);
+  await refused(sign(g, autoFor(Date.now() + 180 * 86400000), 42161), /more than 30 days/);
+  await refused(sign(g, autoFor(0), 42161), /with no end/); // no valid_until: Hyperliquid never ends it
 
   const sendAsset = destination => typed(H.sendAssetAction({ mainnet: true, signatureChainId: 42161, user: destination, sourceDex: '', destinationDex: 'xyz', token: 'USDC', amount: '1', nonce: 1 }));
   await sign(g, sendAsset(USER), 42161);
@@ -334,6 +441,16 @@ test('Aster: a key the page made or was given (the account\'s own RektBull key),
   await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 })), 56), /isn't a key this page made or was given/);
   g.expect('agent', ASTER_AGENT); // the account's own key, as the API offers it
   await sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 })), 56);
+  await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000, ipWhitelist: '203.0.113.9' })), 56), /never do/); // a key the page made: no IP lock
+  // The account's own RektBull key, as the API names it (audit GD-7): only IP-locked to RektBull's pinned address, 30 days at most.
+  const GIVEN = addr('a9');
+  g.expect('given', GIVEN);
+  const auto = (ipWhitelist, days) => typed('ApproveAgent', A.approveAgentParams({ agentAddress: GIVEN, expired: Date.now() + days * 86400000, name: A.AUTO_AGENT_NAME, ipWhitelist }));
+  await sign(g, auto('203.0.113.7', 30), 56);
+  await refused(sign(g, auto('', 30), 56), /from anywhere/);
+  await refused(sign(g, auto('198.51.100.1', 30), 56), /not only from RektBull's own address/);
+  await refused(sign(g, auto('203.0.113.7', 3650), 56), /more than 30 days/);
+  await refused(guard().evm('eth_signTypedData_v4', [USER, JSON.stringify(auto('203.0.113.7', 30))], { address: USER, chainId: 56 }), /isn't a key this page made or was given/);
   await refused(sign(g, typed('ApproveAgent', A.approveAgentParams({ agentAddress: EVIL, expired: 2_000_000_000_000 })), 56), /Aster account/);
   // Perps only, even for a key the page was given: never withdrawals or spot.
   const wider = over => typed('ApproveAgent', { ...A.approveAgentParams({ agentAddress: ASTER_AGENT, expired: 2_000_000_000_000 }), ...over });
@@ -355,9 +472,10 @@ test('the automatic-trading delegation: only to RektBull\'s session key, limited
   const net = networks.network(84532);
   const caveats = (targets = [net.router]) => [
     { enforcer: net.mm.RedeemerEnforcer, terms: core.createRedeemerTerms({ redeemers: [SESSION] }) },
-    { enforcer: net.mm.TimestampEnforcer, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: 2_000_000_000 }) },
+    { enforcer: net.mm.TimestampEnforcer, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: Math.floor(Date.now() / 1000) + 7 * 86400 }) },
     { enforcer: net.mm.AllowedTargetsEnforcer, terms: core.createAllowedTargetsTerms({ targets }) },
     { enforcer: net.mm.AllowedMethodsEnforcer, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR] }) },
+    { enforcer: net.mm.NonceEnforcer, terms: core.createNonceTerms({ nonce: '0x0' }) },
   ];
   const td = (message, vc = net.delegationManager) => ({ domain: { name: 'DelegationManager', version: '1', chainId: 84532, verifyingContract: vc }, types: permissions.TYPES, primaryType: 'Delegation', message });
   const base = { delegate: SESSION, delegator: USER, authority: core.ROOT_AUTHORITY, caveats: caveats(), salt: '1' };
@@ -365,6 +483,17 @@ test('the automatic-trading delegation: only to RektBull\'s session key, limited
   await refused(sign(g, td({ ...base, delegate: EVIL }), 84532), /session key/);
   await refused(sign(g, td({ ...base, caveats: caveats([EVIL]) }), 84532), /Trade Router/);
   await refused(sign(g, td({ ...base, caveats: [] }), 84532));
+  // Exactly RektBull's five, as permissions.checkDelegation reads them (audit GD-8).
+  assert.equal(PINS.typed.delegations[84532].swap, permissions.SWAP_SELECTOR);
+  const swapped = (i, c) => ({ ...base, caveats: base.caveats.map((x, j) => (j === i ? c : x)) });
+  const T = s => core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: Math.floor(Date.now() / 1000) + s });
+  await sign(g, td(swapped(1, { enforcer: net.mm.TimestampEnforcer, terms: T(30 * 86400) })), 84532);
+  await refused(sign(g, td(swapped(1, { enforcer: net.mm.TimestampEnforcer, terms: T(400 * 86400) })), 84532), /within 30 days/);
+  await refused(sign(g, td(swapped(3, { enforcer: net.mm.AllowedMethodsEnforcer, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR, '0x12345678'] }) })), 84532), /more than the Trade Router's swap/);
+  await refused(sign(g, td({ ...base, caveats: base.caveats.slice(0, 4) }), 84532), /five/);
+  await refused(sign(g, td(swapped(4, { enforcer: net.mm.RedeemerEnforcer, terms: core.createRedeemerTerms({ redeemers: [SESSION] }) })), 84532), /once/);
+  await refused(sign(g, td(swapped(0, { ...base.caveats[0], args: '0x01' })), 84532), /once/);
+  await refused(sign(g, td({ ...base, authority: ethers.ZeroHash }), 84532), /direct one/);
   await refused(sign(g, td(base, EVIL), 84532), /Delegation Manager/);
   const setOperator = new ethers.Interface(['function setOperator(address)']);
   await send(g, tx(net.router, setOperator.encodeFunctionData('setOperator', [SESSION])), 84532);
@@ -378,10 +507,11 @@ test('the automatic-trading delegation: only to RektBull\'s session key, limited
   if (net.safeModule) await send(g, tx(net.safeModule, stopI.encodeFunctionData('revokeFor', [addr('5a')])), 84532);
 });
 
-test('permits and Polymarket: spenders pinned; a Deposit Wallet batch is checked call by call', async () => {
+test('permits and Polymarket: no permits; a Deposit Wallet batch is checked call by call', async () => {
   const g = guard();
   const permit = spender => ({ domain: { name: 'USD Coin', version: '2', chainId: 8453, verifyingContract: USDC_BASE }, types: {}, primaryType: 'Permit', message: { owner: USER, spender, value: '5', nonce: '0', deadline: '1' } });
-  await sign(g, permit(AH));
+  // RektBull's pages never sign a permit: anyone holding one could use it (audit GD-9).
+  await refused(sign(g, permit(AH)), /never ask for one/);
   await refused(sign(g, permit(EVIL)), /permit lets/);
 
   const C = pmContracts.C;
@@ -422,7 +552,8 @@ test('messages: only RektBull\'s own sign-in for this site, a referral withdrawa
   await refused(ps(g, withdrawal(EVIL)), /pays another wallet/);
   await refused(ps(g, 'anything at all'), /isn't RektBull's sign-in/);
   await refused(ps(g, 'claim', FEE), /another wallet/);
-  await ps(guard({ pathname: '/admin' }), '0x1234', FEE);
+  await ps(guard({ pathname: '/admin' }), '0x' + 'a3'.repeat(32), FEE); // Relay's claim: a 32-byte hash, and nothing else (GD-15)
+  await refused(ps(guard({ pathname: '/admin' }), '0x1234', FEE), /32-byte hash/);
 
   await g.solanaMessage(['rektbull.test wants you to sign in with your Solana account:', SOL_USER, '', 'URI: https://rektbull.test'].join('\n'), { address: SOL_USER });
   await refused(g.solanaMessage(['evil.test wants you to sign in with your Solana account:', SOL_USER].join('\n'), { address: SOL_USER }));
@@ -435,9 +566,20 @@ const sendSol = (g, bytes) => g.solana(Uint8Array.from(bytes), { address: SOL_US
 
 test('Solana budgets: placed only with the pinned executor and checker; the approval only to the program\'s delegate', async () => {
   const g = guard();
-  const limits = { perTradeMax: 1n, periodMax: 2n, periodSecs: 3600, maxBuys: 3, totalMax: 5n, maxMcapLamports: 10n ** 15n, validUntil: 2_000_000_000, maxLossBps: 5000, checker: SOL_CHECKER, minLiquidity: 1n };
+  // What the user typed (audit GD-8), and the budget the server builds from it (in lamports, as src/trade/sniper.js does).
+  const L = v => BigInt(Math.round(v * 1e9));
+  const limits = { perTradeMax: L(0.1), periodMax: L(0.2), periodSecs: 86400, maxBuys: 3, totalMax: L(0.5), maxMcapLamports: L(1000000), validUntil: Math.floor(Date.now() / 1000) + 7 * 86400, maxLossBps: 5000, checker: SOL_CHECKER, minLiquidity: 1n };
   const placed = await solanaBudgetTx.placeInstructions({ program: SOL_PROGRAM, owner: SOL_USER, executor: SOL_EXECUTOR, nonce: 1n, limits, wrapLamports: 5n, approveAmount: 5n });
+  await refused(sendSol(g, wire(placed.instructions)), /which limits you chose/);
+  g.expect('limits', { venue: 'solana_budget', buy: 0.1, day: 0.2, buys_per_day: 3, total: 0.5, days: 7, ceiling: 1000000, max_loss_pct: 50 });
   await sendSol(g, wire(placed.instructions));
+  const placeWith = async over => wire((await solanaBudgetTx.placeInstructions({ program: SOL_PROGRAM, owner: SOL_USER, executor: SOL_EXECUTOR, nonce: 3n, limits: { ...limits, ...over }, wrapLamports: 0n, approveAmount: 5n })).instructions);
+  await refused(sendSol(g, await placeWith({ perTradeMax: L(100) })), /more a buy/);
+  await refused(sendSol(g, await placeWith({ totalMax: L(1000) })), /more in all/);
+  await refused(sendSol(g, await placeWith({ maxMcapLamports: 2n ** 64n - 1n })), /of a market cap/);
+  await refused(sendSol(g, await placeWith({ maxLossBps: 10000 })), /bigger loss/);
+  await refused(sendSol(g, await placeWith({ validUntil: Math.floor(Date.now() / 1000) + 30 * 86400 })), /lasts longer/);
+  await refused(sendSol(g, await placeWith({ periodSecs: 60 })), /shorter than a day/);
   const noChecker = await solanaBudgetTx.placeInstructions({ program: SOL_PROGRAM, owner: SOL_USER, executor: SOL_EXECUTOR, nonce: 2n, limits: { ...limits, checker: op.NO_CHECKER }, wrapLamports: 0n, approveAmount: 5n });
   await sendSol(g, wire(noChecker.instructions));
   const badExec = await solanaBudgetTx.placeInstructions({ program: SOL_PROGRAM, owner: SOL_USER, executor: sol(), nonce: 1n, limits, wrapLamports: 0n, approveAmount: 5n });
@@ -452,7 +594,7 @@ test('Solana budgets: placed only with the pinned executor and checker; the appr
 
 test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinned programs; only the user signs', async () => {
   const g = guard();
-  await sendSol(g, wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n })]));
+  await sendSol(g, wire([op.transfer({ from: SOL_USER, to: SOL_USER, lamports: 5n })]));
   await refused(sendSol(g, wire([op.transfer({ from: SOL_USER, to: sol(), lamports: 5n })])), /sends your SOL/);
   const mint = sol();
   const ix = (to) => ({ programAddress: k.address(op.P.token), accounts: [{ address: k.address(sol()), role: 1 }, { address: k.address(mint), role: 0 }, { address: k.address(to), role: 1 }, { address: k.address(SOL_USER), role: 2 }], data: Uint8Array.from([12, 5, 0, 0, 0, 0, 0, 0, 0, 6]) });
@@ -470,7 +612,7 @@ test('Solana: the priority fee (compute unit price × limit) at most RektBull\'s
   const CB = k.address('ComputeBudget111111111111111111111111111111');
   const limit = units => ({ programAddress: CB, accounts: [], data: Uint8Array.from([2, ...Buffer.from(Uint32Array.of(units).buffer)]) });
   const price = micro => { const b = Buffer.alloc(9); b[0] = 3; b.writeBigUInt64LE(BigInt(micro), 1); return { programAddress: CB, accounts: [], data: new Uint8Array(b) }; };
-  const pay = op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n });
+  const pay = op.transfer({ from: SOL_USER, to: SOL_USER, lamports: 5n });
   await sendSol(g, wire([limit(200_000), price(25_000_000), pay])); // 0.005 SOL exactly
   await sendSol(g, wire([limit(200_000), pay]));
   await refused(sendSol(g, wire([limit(200_000), price(25_000_001), pay])), /priority fee, over the 0.005 SOL/);
@@ -486,7 +628,7 @@ test('Solana: your tip only on the Trade desk\'s tipped trade, as you saved it i
   assert.deepEqual(PINS.solana.tips.routes, { jito: ps.JITO_TIP_ACCOUNTS, sender: ps.SENDER_TIP_ACCOUNTS });
   const tip = (to, lamports) => op.transfer({ from: SOL_USER, to, lamports });
   const signTipped = (bytes, lamports = 10_000_000, route = 'both') => g.solana(Uint8Array.from(bytes), { address: SOL_USER, tips: { lamports, route } });
-  await signTipped(wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n }), tip(jito, 10_000_000n), tip(sender, 10_000_000n)]));
+  await signTipped(wire([op.transfer({ from: SOL_USER, to: SOL_USER, lamports: 5n }), tip(jito, 10_000_000n), tip(sender, 10_000_000n)]));
   await signTipped(wire([tip(jito, 100_000n)]), 100_000, 'jito');
   await refused(signTipped(wire([tip(jito, 10_000_001n)]), 10_000_001), /more than the 0.01 SOL a tip can be/);
   // Not the tip you saved (#207 review): another amount, or a route you didn't choose.

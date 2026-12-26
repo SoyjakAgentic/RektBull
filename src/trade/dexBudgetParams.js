@@ -123,4 +123,10 @@ const constructorConfig = (chain, feeWallet) => {
   };
 };
 
-module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, ZEROEX, venueId, constructorConfig };
+// The stablecoins each contract takes, in PARAMS[chain].stableQuotes's order, with their decimals (USDT and USDC on BNB
+// Chain have 18; Robinhood Chain's dollar is Paxos's USDG).
+const STABLES = {
+  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]], robinhood: [['USDG', 6]],
+};
+
+module.exports = { PARAMS, FEE_BPS, LOOKUP, SWAP, ZEROEX, STABLES, venueId, constructorConfig };

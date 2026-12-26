@@ -205,6 +205,8 @@
       }
       msg('Preparing the copy from the live book…');
       const p = await api('POST', `/v1/polymarket/copy/signals/${s.id}/order`, body);
+      // For the signing guard (GD-5): the outcome and side of the trade you tapped, your amount, the price shown.
+      p.chosen = { tokenId: s.asset_id, side: s.side, usd: body.amount_usd ?? null, shares: body.size ?? null, price: String(p.summary.price) };
       $('copy-plan').hidden = false;
       $('copy-plan').replaceChildren(
         el('p', {}, `${p.summary.side === 'BUY' ? 'Buy' : 'Sell'} ${p.summary.shares} shares of "${p.market.outcome}" at ${p.summary.side === 'BUY' ? 'up to' : 'down to'} ${cents(Number(p.summary.price))} (the trader: ${cents(p.copy.trader_price)}).`),

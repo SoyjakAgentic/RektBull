@@ -96,6 +96,9 @@
       const p = await api('POST', '/v1/dex/budgets', body);
       const x = p.disclosure;
       if (!window.confirm([x.worst_case, x.dex, x.checks_rule, x.contract, x.zero_ex, x.exits, x.any_price, p.costs.fee].filter(Boolean).join('\n\n') + '\n\nOpen the budget? Your wallet sends it next.')) return msg('Not opened.');
+      // The limits you typed (an empty field: the default it showed), for the signing guard (GD-8).
+      const or = (v, k) => (v === null || v === undefined ? d?.[k] : v);
+      window.RBGuard?.expect('limits', { venue: 'dex_budget', quote: body.quote_symbol, buy: or(body.buy, 'buy'), day: or(body.day, 'day'), buys_per_day: or(body.buys_per_day, 'buys_per_day'), total: or(body.total, 'total'), days: or(body.days, 'days'), ceiling: or(body.ceiling, 'ceiling'), max_loss_pct: body.max_loss_pct, min_pool: or(body.min_pool, 'min_pool'), max_impact_pct: or(body.max_impact_pct, 'max_impact_pct') });
       const hashes = await send(p.calls);
       const hash = hashes[hashes.length - 1];
       for (let i = 0; i < 20; i++) {

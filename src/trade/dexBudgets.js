@@ -121,9 +121,7 @@ const CHAINS = Object.fromEntries(['ethereum', 'arbitrum', 'base', 'bsc', 'robin
 
 // The stablecoins each contract takes, with their decimals (USDT and USDC on BNB Chain have 18; Robinhood Chain's
 // dollar is Paxos's USDG).
-const STABLES = {
-  ethereum: [['USDC', 6], ['USDT', 6]], arbitrum: [['USDC', 6], ['USDT', 6]], base: [['USDC', 6]], bsc: [['USDT', 18], ['USDC', 18]], robinhood: [['USDG', 6]],
-};
+const { STABLES } = params;
 /** The quote assets per chain: the wrapped native coin, then the stablecoins, in the contract's order. */
 function quotesOf(chain) {
   const p = params.PARAMS[chain];

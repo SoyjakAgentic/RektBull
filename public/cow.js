@@ -66,7 +66,9 @@
     $('cow-quote').disabled = true;
     say('cow-msg', 'Checking the token and asking CoW for a price…');
     try {
-      quote = await api('POST', '/v1/cow/quotes', input());
+      const asked = input();
+      quote = await api('POST', '/v1/cow/quotes', asked);
+      quote.asked = asked; // what you typed and picked: the signing guard holds the order to it
       quotedAt = Date.now();
       showPlan(quote);
       say('cow-msg', '');
@@ -110,6 +112,8 @@
     $('cow-go').disabled = true;
     try {
       await switchChain('0x' + q.chain_id.toString(16));
+      // The order you chose, for the signing guard: the coin and base you picked, the amounts the plan shows (GD-5).
+      window.RBGuard?.expect('order', { venue: 'cow', chainId: q.chain_id, side: q.asked.side, token: q.asked.token, base: q.asked.base, sellAmount: q.sell_amount, minBuy: q.min_buy_amount, appData: q.app_data });
       if (q.approval) {
         say('cow-msg', 'Confirm the approval in your wallet…');
         await RB.sendCalls(q.approval, m => say('cow-msg', m));

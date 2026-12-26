@@ -21,7 +21,7 @@ const SOL_U = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
 const ATTACKER = '0x' + 'a7'.repeat(20);
 const baseToArb = () => ({ fromChain: 'base', toChain: 'arbitrum', from: xc.tokenOf('base', 'USDC'), to: xc.tokenOf('arbitrum', 'ETH'), amount: 100000000n, sender: U, recipient: U, feeBps: 50, feeWallet: FEE_WALLET });
 const solToBase = () => ({ fromChain: 'solana', toChain: 'base', from: xc.tokenOf('solana', 'SOL'), to: xc.tokenOf('base', 'USDC'), amount: 500000000n, sender: SOL_U, recipient: U, feeBps: 50, feeWallet: FEE_WALLET });
-const lifiWithFee = () => { const q = fixture('lifi_base_usdc_to_arbitrum_eth_nofee'); q.estimate.feeCosts[0].feeSplit.integratorFee = '500000'; return q; };
+const { lifiWithFee } = require('./helpers/lifiQuote'); // the real quote, its transaction paying RektBull's fee
 
 // LI.FI's facets all take ILiFi.BridgeData first: (transactionId, bridge, integrator, referrer, sendingAssetId,
 // receiver, minAmount, destinationChainId, hasSourceSwaps, hasDestinationCall). Changes one of its static words in place.

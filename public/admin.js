@@ -339,8 +339,8 @@
       const accounts = (await window.RB.request('eth_requestAccounts')).map(a => a.toLowerCase());
       if (!accounts.includes(c.fee_wallet)) return say('xc-fees-msg', `Switch your wallet to the fee wallet ${c.fee_wallet}, then click Claim again: Relay pays only on its signature.`, 'bad');
       say('xc-fees-msg', 'Sign Relay\'s claim message with the fee wallet…');
-      const message = c.sign_raw ? c.message : window.ethers.hexlify(window.ethers.toUtf8Bytes(c.message));
-      const signature = await window.RB.request('personal_sign', [message, c.fee_wallet]);
+      // A 32-byte hash, signed as raw bytes (the server refuses any other claim message, and so does the signing guard).
+      const signature = await window.RB.request('personal_sign', [c.message, c.fee_wallet]);
       const done = await api('POST', `/v1/admin/crosschain/relay-claim/${encodeURIComponent(c.request_id)}/signed`, { signature, reason });
       say('xc-fees-msg', `Sent to Relay. ${done.detail}`, 'ok');
       await loadCrosschain();
