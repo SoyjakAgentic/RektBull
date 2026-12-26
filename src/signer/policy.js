@@ -9,13 +9,15 @@
  * (signer/keystore.js), or an HSM key in KMS (hyperliquid/agentKeys.js, for keys made while HL_AGENT_KEY_STORAGE=hsm).
  *
  * What it signs, and nothing else:
- *   - an open: one immediate-or-cancel order with a client id, priced within the band of the mark, under the user's
- *     terms (market, per trade, 24 hours, leverage, opt-ins) and the market rules, at most the book's share;
+ *   - an open: one immediate-or-cancel order, priced within the band of the mark, under the user's terms (market, per
+ *     trade, 24 hours, leverage, opt-ins) and the market rules (in an automatic market), at most the book's share;
  *   - a close: reduce-only, immediate-or-cancel within the band (needs no terms: stopping is never blocked);
  *   - a stop-loss or take-profit: reduce-only market triggers that don't fire at once, within Hyperliquid's own 10% of
  *     their trigger;
- *   - a leverage change: isolated, at most the terms' cap and the market's;
- *   - a cancel.
+ *   - a leverage change: isolated, at most the terms' cap (and HL_AUTO_MAX_LEVERAGE's and the market's);
+ *   - a cancel, only of an order this service signed for that account in that market (signer.hl_orders), never one the
+ *     user placed themselves.
+ * Every order carries a client id, recorded as it's signed. An HSM key version recorded as ended never signs again.
  * Each also passes the relay's rules (relay.check, { auto: true }): RektBull's fees only, nothing that moves money.
  * Each signature lives at most a minute (expiresAfter).
  */
@@ -80,11 +82,14 @@ async function marketOf(asset) {
   return m;
 }
 
-/** The HIP-3 dexes the relay may pass for automatic trading: Map(index -> name). */
-async function autoHip3() {
+/**
+ * The HIP-3 dexes RektBull lists and trades: Map(index -> name). Opens and leverage changes go only on those reviewed for
+ * automatic trading (the relay's { auto: true }, and rules.assess); a close, a stop or a cancel goes on any of them, so
+ * taking a dex off HL_AUTO_HIP3_DEXES never strands a position on it (second audit, SG2-5).
+ */
+async function listedHip3() {
   const { dexes } = await markets.hip3({ ms: 0 });
-  const auto = new Set(env.hlAutoHip3Dexes);
-  return new Map(dexes.filter(d => d.tradable && auto.has(d.name)).map(d => [d.index, d.name]));
+  return new Map(dexes.filter(d => d.tradable).map(d => [d.index, d.name]));
 }
 
 /* ── the 24-hour ledger, read back from Hyperliquid ── */
@@ -131,6 +136,67 @@ function checkTrigger(o, m, i) {
 }
 
 /**
+ * A cancel is signed only for orders this service signed for this account (signer.hl_orders), never one the user placed
+ * themselves: their own stop-loss above all (second audit, SG2-3). By client id, it must be recorded; by Hyperliquid's
+ * order id, Hyperliquid's own record of the order (orderStatus) must name a client id recorded here, in that market.
+ */
+async function checkCancels(account, action, checks) {
+  for (const [i, x] of action.cancels.entries()) {
+    let cloid = action.type === 'cancelByCloid' ? String(x.cloid).toLowerCase() : null;
+    const asset = action.type === 'cancelByCloid' ? x.asset : x.a;
+    if (action.type === 'cancel') {
+      let s;
+      try { s = await hl.info({ type: 'orderStatus', user: account, oid: x.o }); } catch (err) { no(`Cancel ${i + 1}: the order couldn't be read from Hyperliquid (${err.message}).`, 'hyperliquid_unreadable', 503); }
+      cloid = s?.order?.order?.cloid ? String(s.order.order.cloid).toLowerCase() : null;
+      if (!cloid) no(`Cancel ${i + 1}: Hyperliquid shows no automatic order ${x.o} on this account (only orders RektBull's automatic trading placed are cancelled by it).`, 'not_our_order', 422);
+    }
+    const { rows: [o] } = await ledger.query('SELECT asset FROM signer.hl_orders WHERE account = $1 AND cloid = $2', [account, cloid]);
+    checks.push({ check: 'own_order', ok: Boolean(o && o.asset === asset), source: 'the signing service\'s record of the orders it signed' + (action.type === 'cancel' ? ', and Hyperliquid (orderStatus)' : ''), cloid });
+    if (!o || o.asset !== asset) no(`Cancel ${i + 1}: automatic trading cancels only orders it placed itself, never the user's own.`, 'not_our_order', 422);
+  }
+}
+
+/**
+ * Records the orders about to be signed (in the signature's transaction): what a later cancel may name. A client id
+ * signed before is signed again only in the same market (the trade service sends an exit again as it was), so the
+ * record always names the market its client id was signed in, and a cancel by it can't reach another.
+ */
+async function recordOrders(c, account, agent, orders) {
+  for (const o of orders) {
+    const cloid = String(o.c).toLowerCase();
+    const { rowCount } = await c.query(
+      `INSERT INTO signer.hl_orders (account, cloid, agent, asset, reduce_only) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (account, cloid) DO NOTHING`, [account, cloid, agent, o.a, Boolean(o.r)]);
+    if (rowCount) continue;
+    const { rows: [was] } = await c.query('SELECT asset FROM signer.hl_orders WHERE account = $1 AND cloid = $2', [account, cloid]);
+    if (was?.asset !== o.a) no('This client order id was signed before, in another market: a client id names one order.', 'cloid_reused', 409);
+  }
+}
+
+/**
+ * An HSM key's signer (hyperliquid/agentKeys.js signerAt), never for a version that ended: one the trade service said it
+ * ended, or one this service has seen not enabled in KMS (the owner's one-account stop, a grant's end). That's kept here
+ * for good, so enabling the version again in KMS never brings it back (second audit, SG2-7).
+ */
+async function hsmSigner(keyVersion, agent) {
+  const { rows: [e] } = await ledger.query('SELECT why FROM signer.hl_key_ends WHERE key_version = $1', [String(keyVersion)]);
+  if (e) no(`This grant's agent key has ended (${e.why}); it never signs again.`, 'agent_key_disabled', 409);
+  try {
+    return await agentKeys.signerAt(keyVersion, agent);
+  } catch (err) {
+    if (err.code === 'agent_key_disabled') await endHsmKey({ key_version: keyVersion, why: err.message.replace(/\.$/, '') });
+    throw err;
+  }
+}
+
+/** Records an HSM key version's end (the trade service tells this before it disables one; signer.hl_key_ends). */
+async function endHsmKey({ key_version: keyVersion, why = 'ended by the trade service' } = {}) {
+  if (!/^projects\/[^/]+\/locations\/[^/]+\/keyRings\/[^/]+\/cryptoKeys\/hl-agent-[0-9a-f]{32}\/cryptoKeyVersions\/1$/.test(String(keyVersion || ''))) no('That isn\'t an agent key version.', 'bad_request', 400);
+  await ledger.query('INSERT INTO signer.hl_key_ends (key_version, why) VALUES ($1, $2) ON CONFLICT (key_version) DO NOTHING', [keyVersion, String(why).slice(0, 200)]);
+  return { ended: true };
+}
+
+/**
  * Checks an action and signs it with the agent's key. req: { account, agent, key_id | key_version, action, nonce,
  * expires_after, purpose, terms_issued_at }: key_id names a key this service keeps sealed (signer/keystore.js),
  * key_version an HSM key in KMS (hyperliquid/agentKeys.js), one or the other. Returns { payload, checks }.
@@ -149,7 +215,7 @@ async function sign(req, { now = Date.now() } = {}) {
   if (!['order', 'cancel', 'cancelByCloid', 'updateLeverage'].includes(action?.type)) no(`Automatic trading signs orders, cancels and leverage changes only, never "${action?.type}".`, 'action_not_signed');
 
   // The relay's rules first, on the action as it will be signed (with a stand-in signature: it checks only its form).
-  const hip3 = await autoHip3();
+  const hip3 = await listedHip3();
   try {
     relay.check({ action, nonce, expiresAfter, signature: { r: '0x01', s: '0x01', v: 27 } }, { wallet: account, auto: true, hip3, now });
   } catch (err) {
@@ -183,14 +249,17 @@ async function sign(req, { now = Date.now() } = {}) {
   if (action.type === 'updateLeverage') {
     needTerms('A leverage change');
     const m = await marketOf(action.asset);
-    const cap = Math.min(t.terms.maxLeverage, m.max_leverage || 1);
+    const cap = Math.min(t.terms.maxLeverage, env.hlAutoMaxLeverage, m.max_leverage || 1);
     if (action.isCross) no('Automatic trading uses isolated margin only.', 'not_isolated');
-    if (action.leverage > cap) no(`${action.leverage}x is over ${cap}x (the user's cap and ${m.coin}'s).`, 'over_leverage');
+    if (action.leverage > cap) no(`${action.leverage}x is over ${cap}x (the user's cap, RektBull's and ${m.coin}'s).`, 'over_leverage');
   } else if (action.type === 'order') {
     if (action.grouping !== 'na') no('Automatic orders are sent one by one (grouping "na").', 'bad_grouping');
     const opens = action.orders.filter(o => !o.r);
     if (opens.length > 1) no('One automatic open is signed at a time.', 'one_open');
     for (const [i, o] of action.orders.entries()) {
+      // Every automatic order carries a client order id, recorded below: so it can be read back, and so a cancel is
+      // signed only for an order this service signed (second audit, SG2-3).
+      if (!o.c) no(`Order ${i + 1}: an automatic order carries a client order id.`, 'no_cloid');
       const m = await marketOf(o.a);
       const px = Number(o.p);
       if (o.t.trigger) { checkTrigger(o, m, i); continue; }
@@ -200,7 +269,6 @@ async function sign(req, { now = Date.now() } = {}) {
       if (!(o.b ? isBuyPxOk(px, mark, band) : isSellPxOk(px, mark, band))) no(`Order ${i + 1}: its price (${px}) is over ${band * 100}% from ${m.coin}'s mark (${mark}).`, 'outside_band');
       if (o.r) continue; // a close: reduce-only, within the band
       needTerms('Opening a position');
-      if (!o.c) no('An automatic open carries a client order id, so it can be read back.', 'no_cloid');
       const side = o.b ? 'long' : 'short';
       if (t.markets && !t.markets.includes(m.coin)) no(`The user's terms cover only ${t.markets.join(', ')}.`, 'market_not_allowed');
       // The book's share exactly (the trade service sizes under it, so a book that thinned a little meanwhile still passes).
@@ -213,22 +281,25 @@ async function sign(req, { now = Date.now() } = {}) {
       if (notional > a.cap_usd) no(`$${Math.round(notional)} is over ${env.hlAutoBookSharePct}% of ${m.coin}'s book within the band ($${a.cap_usd} at most now).`, 'over_book_share', 422, a.checks);
       let lev;
       try { lev = await hl.info({ type: 'activeAssetData', user: account, coin: m.coin }); } catch (err) { no(`The account's leverage on ${m.coin} couldn't be read (${err.message}).`, 'hyperliquid_unreadable', 503); }
-      const cap = Math.min(t.terms.maxLeverage, m.max_leverage || 1);
+      const cap = Math.min(t.terms.maxLeverage, env.hlAutoMaxLeverage, m.max_leverage || 1);
       if (lev?.leverage?.type !== 'isolated' || !(Number(lev.leverage.value) <= cap)) no(`The account's ${m.coin} leverage is ${lev?.leverage?.value ?? '?'}x ${lev?.leverage?.type || ''}; automatic opens need isolated margin at ${cap}x or less.`, 'over_leverage');
       open = { cloid: String(o.c).toLowerCase(), coin: m.coin, notional, mark };
     }
+  } else {
+    await checkCancels(account, action, checks);
   }
 
   // The key, checked live before anything is logged: a sealed key is opened only once the signature is logged, below.
   const asKeyError = err => no(err.message, err.code || 'agent_key', err.status || 503);
   const key = req.key_id
     ? await keystore.live(req.key_id, agent).catch(asKeyError)
-    : await agentKeys.signerAt(req.key_version, agent).catch(asKeyError);
+    : await hsmSigner(req.key_version, agent).catch(asKeyError);
   const opts = { nonce, mainnet: hl.isMainnet(), expiresAfter };
   const digest = H.l1Digest(action, opts);
   const kind = action.type === 'order' ? (open ? 'open' : action.orders.every(o => o.t.trigger) ? 'exits' : 'close') : action.type;
   const signNow = async c => {
-    await ledger.logSignature(c, { agent, account, digest, kind, action, checks });
+    if (action.type === 'order') await recordOrders(c, account, agent, action.orders);
+    await ledger.logSignature(c, { agent, account, digest, kind, action, checks, keyVersion: req.key_id ? null : String(req.key_version) });
     await require('../trade/signers').logSignature(agent, digest, `hl:${String(req.purpose || kind).slice(0, 80)}:${action.type}`);
     if (!req.key_id) return H.signL1(key, action, opts);
     // A sealed key is opened here, after both logs, once per signature: KMS's log of its Decrypts never shows more than
@@ -254,7 +325,8 @@ async function sign(req, { now = Date.now() } = {}) {
       return signNow(c);
     });
   } else {
-    signature = await signNow(null);
+    // In one transaction with its records (the orders, the signature): none without the other.
+    signature = await ledger.tx(c => signNow(c));
   }
   const payload = { action, nonce, signature, expiresAfter };
   return { payload: relay.check(payload, { wallet: account, auto: true, hip3, now }).payload, checks };
@@ -283,4 +355,4 @@ async function currentTerms(agent) {
   return r ? terms.present(r.terms) : null;
 }
 
-module.exports = { sign, receiveTerms, currentTerms, settleAccount, agentTradesFor, SignRefused, SIGNATURE_LIFE_MS, _roles: roles };
+module.exports = { sign, receiveTerms, currentTerms, settleAccount, agentTradesFor, endHsmKey, SignRefused, SIGNATURE_LIFE_MS, _roles: roles };

@@ -118,6 +118,7 @@ test('trading', async t => {
       { enforcer: MM.TimestampEnforcer, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: now + 7 * 86400 }), args: '0x' },
       { enforcer: MM.AllowedTargetsEnforcer, terms: core.createAllowedTargetsTerms({ targets: [ROUTER_SEPOLIA] }), args: '0x' },
       { enforcer: MM.AllowedMethodsEnforcer, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR] }), args: '0x' },
+      { enforcer: MM.NonceEnforcer, terms: core.createNonceTerms({ nonce: '0x03' }), args: '0x' },
     ];
     const domain = { name: 'DelegationManager', version: '1', chainId: 84532, verifyingContract: MM.DelegationManager };
     const signature = await signer.signTypedData(domain, permissions.TYPES, { delegate, delegator, authority: core.ROOT_AUTHORITY, caveats: cv.map(c => ({ enforcer: c.enforcer, terms: c.terms })), salt });
@@ -130,19 +131,23 @@ test('trading', async t => {
     assert.equal(c.router, ROUTER_SEPOLIA);
     assert.equal(c.expiresAt, now + 7 * 86400);
     assert.match(c.hash, /^0x[0-9a-f]{64}$/);
+    assert.equal(c.nonce, 3n, 'the nonce it was signed at, which register checks is the wallet\'s current one onchain');
   });
 
   await t.test('permissions: anything broader or forged is refused before it is stored', async () => {
     const good = await delegation();
-    const [redeemer, timestamp, targets, methods] = good.caveats;
+    const [redeemer, timestamp, targets, methods, nonce] = good.caveats;
     const variant = async caveats => check(await delegation({ caveats }));
-    await assert.rejects(variant([redeemer, timestamp, targets]), /four caveats/, 'a missing caveat');
-    await assert.rejects(variant([redeemer, timestamp, { ...targets, terms: core.createAllowedTargetsTerms({ targets: [ROUTER_SEPOLIA, USDC] }) }, methods]), /only allow calling the RektBull Trade Router/, 'an extra target');
-    await assert.rejects(variant([redeemer, timestamp, { ...targets, terms: core.createAllowedTargetsTerms({ targets: [USDC] }) }, methods]), /Trade Router/, 'another target');
-    await assert.rejects(variant([redeemer, timestamp, targets, { ...methods, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR, '0x095ea7b3'] }) }]), /swap/, 'an extra method');
-    await assert.rejects(variant([{ ...redeemer, terms: core.createRedeemerTerms({ redeemers: [session, user.address] }) }, timestamp, targets, methods]), /session key may be allowed/, 'an extra redeemer');
-    await assert.rejects(variant([redeemer, { ...timestamp, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: now + 60 * 86400 }) }, targets, methods]), /within 30 days/, 'too long');
-    await assert.rejects(variant([redeemer, { ...timestamp, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: now - 1 }) }, targets, methods]), /expired/, 'already expired');
+    await assert.rejects(variant([redeemer, timestamp, targets, methods]), /five caveats/, 'no nonce caveat (the stop couldn\'t end it: TS2-1)');
+    await assert.rejects(variant([redeemer, timestamp, targets, methods, { ...methods }]), /one AllowedMethodsEnforcer caveat/, 'a fifth caveat that isn\'t the nonce');
+    await assert.rejects(variant([redeemer, timestamp, targets, methods, { ...nonce, args: '0x01' }]), /must not carry arguments/, 'a nonce caveat with arguments');
+    await assert.rejects(variant([redeemer, timestamp, targets]), /five caveats/, 'a missing caveat');
+    await assert.rejects(variant([redeemer, timestamp, { ...targets, terms: core.createAllowedTargetsTerms({ targets: [ROUTER_SEPOLIA, USDC] }) }, methods, nonce]), /only allow calling the RektBull Trade Router/, 'an extra target');
+    await assert.rejects(variant([redeemer, timestamp, { ...targets, terms: core.createAllowedTargetsTerms({ targets: [USDC] }) }, methods, nonce]), /Trade Router/, 'another target');
+    await assert.rejects(variant([redeemer, timestamp, targets, { ...methods, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR, '0x095ea7b3'] }) }, nonce]), /swap/, 'an extra method');
+    await assert.rejects(variant([{ ...redeemer, terms: core.createRedeemerTerms({ redeemers: [session, user.address] }) }, timestamp, targets, methods, nonce]), /session key may be allowed/, 'an extra redeemer');
+    await assert.rejects(variant([redeemer, { ...timestamp, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: now + 60 * 86400 }) }, targets, methods, nonce]), /within 30 days/, 'too long');
+    await assert.rejects(variant([redeemer, { ...timestamp, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: now - 1 }) }, targets, methods, nonce]), /expired/, 'already expired');
     await assert.rejects(Promise.resolve().then(async () => check(await delegation({ signer: ethers.Wallet.createRandom() }))), /not signed by your wallet/, 'signed by someone else');
     await assert.rejects(Promise.resolve().then(async () => check(await delegation({ delegate: user.address }))), /session key/, 'to another delegate');
     await assert.rejects(Promise.resolve().then(async () => check({ ...good, delegator: '0x' + '22'.repeat(20) })), /signed-in wallet/, 'for another wallet');

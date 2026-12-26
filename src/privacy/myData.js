@@ -12,6 +12,7 @@
  * onchain is public and can't be deleted by anyone.
  */
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
 
 class DataRefused extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -93,7 +94,7 @@ async function deleteMine(account, { confirm } = {}) {
     }
     // An order goes from prepared to open without touching the account row, so its rows are locked and read as they
     // are: one opened meanwhile is seen here; one opened after waits, and finds its row deleted.
-    const live = async table => (await c.query(`SELECT state FROM ${table} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
+    const live = async table => (await c.query(`SELECT state FROM ${ident(table, ['solana_orders', 'meme_orders'])} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
     if (await live('solana_orders')) throw new DataRefused('Cancel your Solana orders first (on the Trade page), so none is left for RektBull to fill.', 409);
     if (await live('meme_orders')) throw new DataRefused('Cancel your orders on BNB Chain and Base first (on the Trade page), so none is left for RektBull to fill.', 409);
     const removed = {};

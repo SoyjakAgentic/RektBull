@@ -22,6 +22,7 @@ const { ethers } = require('ethers');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const db = require('../config/db');
+const { ident, fixed } = require('../lib/sqlText'); // names and picked SQL pieces, only from fixed lists
 const erc6492 = require('./erc6492');
 const siws = require('./siws');
 const base58 = require('../lib/base58');
@@ -183,9 +184,9 @@ async function pinContractChain(c, accountId, chainId) {
 async function verifyChallenge({ challengeId, signature: sig }) {
   return db.tx(async c => {
     const ch = await useChallenge(c, challengeId, null, sig);
-    const col = COLUMN[ch.kind];
+    const col = ident(COLUMN[ch.kind], COLUMN);
     const { rows: [account] } = await c.query(
-      `INSERT INTO accounts (${col}, ${LINKED[ch.kind]}) VALUES ($1, now()) ON CONFLICT (${col}) DO UPDATE SET ${col} = EXCLUDED.${col} RETURNING id, wallet, solana_wallet`,
+      `INSERT INTO accounts (${col}, ${ident(LINKED[ch.kind], LINKED)}) VALUES ($1, now()) ON CONFLICT (${col}) DO UPDATE SET ${col} = EXCLUDED.${col} RETURNING id, wallet, solana_wallet`,
       [ch.wallet],
     );
     // Blocking either of an account's wallets blocks the account.
@@ -204,7 +205,7 @@ async function linkWallet({ accountId, challengeId, signature: sig, session = {}
   const keep = kept(session);
   const out = await db.tx(async c => {
     const ch = await useChallenge(c, challengeId, accountId, sig);
-    const col = COLUMN[ch.kind];
+    const col = ident(COLUMN[ch.kind], COLUMN);
     const { rows: [me] } = await c.query('SELECT id, wallet, solana_wallet FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
     if (!me) throw Object.assign(new Error('No such account'), { status: 404 });
     const label = ch.kind === 'solana' ? 'Solana' : 'EVM';
@@ -215,8 +216,8 @@ async function linkWallet({ accountId, challengeId, signature: sig, session = {}
     if (await blocked({ [col]: ch.wallet })) throw Object.assign(new Error('This wallet can\'t be used on RektBull.'), { status: 403 });
     // When it was linked: a wallet linked in the last REFERRAL_NEW_WALLET_HOURS can't receive a referral withdrawal.
     // A new EVM wallet: the chain it was proven on, if it's a smart wallet (none for a key's own signature).
-    const pin = ch.kind === 'evm' ? ', contract_chain_id = $3' : '';
-    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${LINKED[ch.kind]} = now()${pin} WHERE id = $1 RETURNING id, wallet, solana_wallet`,
+    const pin = fixed(ch.kind === 'evm' ? ', contract_chain_id = $3' : '', ['', ', contract_chain_id = $3']);
+    const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = $2, ${ident(LINKED[ch.kind], LINKED)} = now()${pin} WHERE id = $1 RETURNING id, wallet, solana_wallet`,
       ch.kind === 'evm' ? [accountId, ch.wallet, ch.contractChain] : [accountId, ch.wallet]);
     return { token: issueToken(account, keep), account: present(account), linked: { me, label, wallet: ch.wallet } };
   });
@@ -251,7 +252,7 @@ async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = null 
   return db.tx(async c => {
     const { rows: [me] } = await c.query('SELECT id, wallet, solana_wallet FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
     if (!me) throw Object.assign(new Error('No such account'), { status: 404 });
-    const col = COLUMN[kind];
+    const col = ident(COLUMN[kind], COLUMN);
     const other = COLUMN[kind === 'evm' ? 'solana' : 'evm'];
     if (!me[col]) return { token: issueToken(me, keep), account: present(me) };
     if (!me[other]) throw Object.assign(new Error('This is the only wallet on the account, so it can\'t be unlinked: it\'s how you sign in.'), { status: 409, code: 'only_wallet' });

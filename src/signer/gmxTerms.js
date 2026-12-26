@@ -38,7 +38,9 @@ function verify(body, { account, subaccount = null, now = Date.now(), fresh = fa
   const int = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
   if (!int(t.maxTradeUsd, MIN_ORDER_USD, 1e6)) no(`The per-trade amount must be $${MIN_ORDER_USD} to $1,000,000.`);
   if (!int(t.maxDayUsd, t.maxTradeUsd, 1e7)) no('The 24-hour amount must be at least the per-trade amount and at most $10,000,000.');
-  if (!int(t.maxLeverage, 1, env.gmxAutoMaxLeverage)) no(`The leverage cap must be a whole number from 1 to ${env.gmxAutoMaxLeverage}.`);
+  // This service's cap applies when terms arrive, and to every open (Math.min where it opens): never to stored terms, so a
+  // lower cap set later never blocks a close, a stop, a cancel or a sweep for terms already signed (second audit, SG2-5).
+  if (!int(t.maxLeverage, 1, fresh ? env.gmxAutoMaxLeverage : 1000)) no(`The leverage cap must be a whole number from 1 to ${env.gmxAutoMaxLeverage}.`);
   const markets = marketList(t);
   if (markets && (markets.length > 50 || !markets.every(m => ADDR.test(m)))) no('The markets must be up to 50 GMX market addresses, or none for any.');
   if (!int(t.validUntil, now, now + MAX_DAYS * DAY + 10 * 60 * 1000)) no(`The terms must end within ${MAX_DAYS} days, and not be over.`);

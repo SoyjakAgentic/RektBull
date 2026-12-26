@@ -77,6 +77,7 @@ function outsidePrices(getMeta, { gap = 0, none = false } = {}) {
 async function freshLedger(t) {
   const ledger = require('../../src/signer/ledger');
   await ledger.resetForTests();
+  await ledger.migrate(); // as the deploy's migrate job does before any service starts
   require('../../src/signer/policy')._roles.clear();
   t.after(() => ledger.end());
   return ledger;

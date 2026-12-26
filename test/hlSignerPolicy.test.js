@@ -3,8 +3,9 @@
  * Hyperliquid. Every refusal here is the signing service's own, on its own reads: nothing the trade service says counts.
  *   - the terms: only the account's own wallet's, fresh, for an agent Hyperliquid shows that account approving; the
  *     latest kept, an older set refused;
- *   - with no terms, closes and cancels are still signed (stopping is never blocked); opens are not;
- *   - an open: immediate-or-cancel, within the band, one at a time, with a client id signed once, in the terms' markets,
+ *   - with no terms, closes and cancels are still signed (stopping is never blocked); opens are not; a cancel only of an
+ *     order this service signed (by its client id, or Hyperliquid's record of it naming one), never the user's own;
+ *   - every order with a client id; an open: immediate-or-cancel, within the band, one at a time, its client id signed once, in the terms' markets,
  *     under the per-trade and 24-hour amounts, isolated at no more than the cap, and the market rules with the user's
  *     opt-ins;
  *   - triggers that would fire at once or aren't reduce-only, leverage over the cap, anything that isn't an order, cancel
@@ -51,7 +52,7 @@ async function setup(t) {
   const user = ethers.Wallet.createRandom();
   const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  const s = { db, ledger, user, wallet, listed: true, leverage: { type: 'isolated', value: 2 } };
+  const s = { db, ledger, user, wallet, listed: true, leverage: { type: 'isolated', value: 2 }, orders: new Map() };
   hl._reset();
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') throw new Error('the signing service never sends anything');
@@ -59,7 +60,7 @@ async function setup(t) {
       metaAndAssetCtxs: META, frontendOpenOrders: [], maxBuilderFee: 100, perpDexs: [null],
       extraAgents: s.listed ? [{ name: 'rektbull-auto', address: s.agent, validUntil: Date.now() + DAY }] : [],
       userRole: body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
-      orderStatus: { status: 'unknownOid' },
+      orderStatus: s.orders.get(body.oid) || { status: 'unknownOid' },
     }[body.type];
     if (body.type === 'activeAssetData' && s.during) { // something happening while an open is being checked
       const during = s.during;
@@ -87,7 +88,10 @@ async function sendTerms(s, o = {}) {
 }
 
 const open = (o = {}) => H.orderWire({ asset: o.asset ?? BTC, isBuy: o.isBuy ?? true, px: String(o.px ?? Math.round(MARK * 1.003)), sz: o.sz ?? '0.004', tif: o.tif ?? 'Ioc', cloid: 'cloid' in o ? o.cloid : H.cloid() });
-const close = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', ...o });
+const close = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', cloid: H.cloid(), ...o });
+const stopAt = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: true, trigger: { triggerPx: String(Math.round(MARK * 0.95)), isMarket: true, tpsl: 'sl' }, cloid: H.cloid(), ...o });
+/** Hyperliquid shows `oid` resting on the account, with client id `cloid` (none: the user's own order, placed without). */
+const rests = (s, oid, cloid) => s.orders.set(oid, { status: 'order', order: { order: { coin: 'BTC', oid, ...(cloid ? { cloid } : {}), side: 'A', limitPx: String(MARK * 0.9), sz: '0.004', origSz: '0.004' }, status: 'open' } });
 const req = (s, action, o = {}) => {
   const nonce = o.nonce ?? Date.now();
   return { account: s.wallet, agent: s.agent, key_id: s.key.key_id, action, nonce, expires_after: o.expiresAfter ?? nonce + 30000, purpose: 'test', terms_issued_at: 'termsAt' in o ? o.termsAt : s.termsAt };
@@ -122,12 +126,24 @@ test('with no terms, closes and cancels are still signed; opens are not', { skip
   await assert.rejects(sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 2 })), refused('no_terms'));
   const c = await sign(s, H.orderAction([close()]));
   assert.ok(c.payload.signature, 'a close is signed');
+  // A stop-loss automatic trading placed, resting as order 7: its cancel is signed, by Hyperliquid's id or its own.
+  const stop = stopAt();
+  await sign(s, H.orderAction([stop]));
+  rests(s, 7, stop.c);
   assert.ok((await sign(s, H.cancelAction([{ asset: BTC, oid: 7 }]))).payload.signature, 'a cancel is signed');
+  assert.ok((await sign(s, { type: 'cancelByCloid', cancels: [{ asset: BTC, cloid: stop.c }] })).payload.signature, 'by its client id too');
+  // Never one the user placed themselves (with no client id, or one this service never signed), nor one in another market.
+  rests(s, 8, null);
+  rests(s, 9, H.cloid());
+  for (const oid of [8, 9, 10]) await assert.rejects(sign(s, H.cancelAction([{ asset: BTC, oid }])), refused('not_our_order'), `order ${oid}`);
+  await assert.rejects(sign(s, { type: 'cancelByCloid', cancels: [{ asset: BTC, cloid: H.cloid() }] }), refused('not_our_order'));
+  await assert.rejects(sign(s, { type: 'cancelByCloid', cancels: [{ asset: ATOM, cloid: stop.c }] }), refused('not_our_order'));
+  await assert.rejects(sign(s, H.orderAction([close({ cloid: undefined })])), refused('no_cloid'), 'every order carries a client id');
   // The signature is the agent key's own, over the action as sent.
   assert.equal(H.recoverL1(c.payload.action, c.payload.signature, { nonce: c.payload.nonce, mainnet: false, expiresAfter: c.payload.expiresAfter }), s.agent);
   // Each signature is in the signing service's own log.
   const { rows } = await s.ledger.query('SELECT kind FROM signer.hl_signatures ORDER BY 1');
-  assert.deepEqual(rows.map(r => r.kind), ['cancel', 'close']);
+  assert.deepEqual(rows.map(r => r.kind), ['cancel', 'cancelByCloid', 'close', 'exits']);
 });
 
 test('an open: the order\'s form, the terms, the 24-hour amount and the client id signed once', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -225,8 +241,9 @@ test('the terms in force: only those the trade service holds too; ended terms st
   await assert.rejects(sign(s, H.orderAction([open()]), at), refused('terms_ended'));
   await assert.rejects(sign(s, H.updateLeverageAction({ asset: BTC, isCross: false, leverage: 2 }), at), refused('terms_ended'));
   assert.ok((await sign(s, H.orderAction([close()]), at)).payload.signature, 'a close');
-  const stop = H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: true, trigger: { triggerPx: String(Math.round(MARK * 0.95)), isMarket: true, tpsl: 'sl' }, cloid: H.cloid() });
+  const stop = stopAt();
   assert.ok((await sign(s, H.orderAction([stop]), at)).payload.signature, 'a stop-loss');
+  rests(s, 7, stop.c);
   assert.ok((await sign(s, H.cancelAction([{ asset: BTC, oid: 7 }]), at)).payload.signature, 'a cancel');
 });
 

@@ -217,7 +217,7 @@ async function callsFor(kind, w, input, st) {
     if (!isAddress(input.session_signer)) throw new WalletRefused('session_signer is missing', 400);
     if (kind === 'session_revoke') return { calls: [{ target: w.wallet, value: '0', data: SESSION.encodeFunctionData('revokeSessionSigner', [input.session_signer]), what: 'End RektBull\'s Session Key on your Polymarket wallet. Polymarket cancels the open orders it placed.' }], detail: { session_signer: lower(input.session_signer) } };
     const validUntil = Math.floor(Date.now() / 1000) + SESSION_DAYS_HOURS * 3600;
-    return { calls: [{ target: w.wallet, value: '0', data: SESSION.encodeFunctionData('authorizeSessionSigner', [input.session_signer, validUntil]), what: 'Let RektBull\'s key place Polymarket orders for this wallet for 180 days (Polymarket\'s fixed term). It can trade; it cannot withdraw. You can end it at any time.' }], detail: { session_signer: lower(input.session_signer), valid_until: validUntil } };
+    return { calls: [{ target: w.wallet, value: '0', data: SESSION.encodeFunctionData('authorizeSessionSigner', [input.session_signer, validUntil]), what: 'Let RektBull\'s key place Polymarket orders for this wallet for 180 days less 5 hours (Polymarket\'s fixed term). It can trade; it cannot withdraw. You can end it at any time.' }], detail: { session_signer: lower(input.session_signer), valid_until: validUntil } };
   }
   throw new WalletRefused('kind must be approvals, redeem or withdraw', 400);
 }

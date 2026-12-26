@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
@@ -44,9 +44,12 @@ interface ISpendPermissionManager {
  *           - the output is no worse than the Chainlink reference price by
  *             more than MAX_SLIPPAGE_BPS, so a bad price can't move value out;
  *           - the trade fits the caller's own limits (per trade, per period,
- *             expiry), which only the caller can set. Selling tokens this
- *             router bought for the caller doesn't count toward the limits
- *             (up to the amount bought), so an exit is never blocked by them.
+ *             expiry), which only the caller can set. While the grant lasts,
+ *             selling tokens this router bought for the caller doesn't count
+ *             toward the per-trade and period limits (up to the amount
+ *             bought), so they don't block an exit then. Once the grant has
+ *             ended nothing trades, exits included, until the caller sets new
+ *             limits (second Opus audit, TS2-7).
  *
  *         There is no owner, no admin and no upgrade path: every setting is
  *         fixed at deployment.
@@ -61,9 +64,10 @@ interface ISpendPermissionManager {
  *             permission, and has named an operator allowed to start trades
  *             for it. The router pulls the input through the permission and
  *             sends the output back to the wallet in the same transaction.
- *         Either way, funds only ever leave the trading account to come back
- *         to it, and one account's approval or permission can never be used
- *         for another account's trade.
+ *         Either way, the trade's input leaves the trading account only for
+ *         the fee and the exchange, the output comes back to it in the same
+ *         transaction, and one account's approval or permission can never be
+ *         used for another account's trade.
  */
 contract RektBullTradeRouter is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -99,12 +103,13 @@ contract RektBullTradeRouter is ReentrancyGuard {
     mapping(address => Limits) public limits;
     mapping(address => uint256) public periodStartedAt;
     mapping(address => uint256) public spentThisPeriodUsd;
-    /// @dev account => token => how much of it this router bought for the account under its current grant and
-    ///      hasn't sold back. Selling up to this amount is exempt from the limits. A credit belongs to the grant it
-    ///      was earned under: revoke(), or setLimits() once the grant has ended, moves the account's epoch on, and
+    /// @dev account => token => how much of it this router bought for the account under its current epoch and
+    ///      hasn't sold back. Selling up to this amount is exempt from the limits. revoke(), setLimits() once the
+    ///      grant has ended, and setLimits() with a lower per-trade or period limit move the account's epoch on, and
     ///      older credits stop counting (second AI audit, M-1: a stale credit could otherwise cover tokens the user
-    ///      got elsewhere). Renewing or changing the limits while the grant is still live keeps the credits, so the
-    ///      positions it opened can still be closed in one sale (re-review, N-3).
+    ///      got elsewhere; second Opus audit, TS2-3). Renewing while the grant is still live, at the same or higher
+    ///      limits, keeps the credits, so the positions it opened can still be closed in one sale (re-review, N-3):
+    ///      credits then add up across the renewals.
     struct Credit {
         uint64 epoch;
         uint192 amount;
@@ -192,11 +197,19 @@ contract RektBullTradeRouter is ReentrancyGuard {
 
     /// @notice Sets the caller's limits. A RektBull permission must not allow this method.
     function setLimits(uint128 perTradeUsd, uint128 perPeriodUsd, uint32 periodSeconds, uint64 validUntil) external {
+        // Exact calldata: a call forwarded by a Safe's fallback handler carries 20 extra bytes (the original caller), so
+        // a Safe that made this router its fallback handler can't be given limits by an outsider (second Opus audit,
+        // TS2-5, as the Safe Module's L-2).
+        if (msg.data.length != 4 + 4 * 32) revert NotAllowed();
         if (perTradeUsd == 0 || perPeriodUsd < perTradeUsd || periodSeconds == 0 || validUntil <= block.timestamp) revert BadConfig();
         if (validUntil > block.timestamp + MAX_GRANT) revert BadConfig();
-        // A new grant after the last one ended (or was revoked): earlier sell exemptions end. A renewal while it is
-        // still live keeps them.
-        if (limits[msg.sender].validUntil <= block.timestamp) creditEpoch[msg.sender] += 1;
+        // A new grant after the last one ended (or was revoked), or lower limits: earlier sell exemptions end. A renewal
+        // while it is still live, at the same or higher limits, keeps them, so credits can carry across renewals
+        // (second Opus audit, TS2-3: lowering the limits otherwise kept every credit).
+        Limits memory old = limits[msg.sender];
+        if (old.validUntil <= block.timestamp || perTradeUsd < old.perTradeUsd || perPeriodUsd < old.perPeriodUsd) {
+            creditEpoch[msg.sender] += 1;
+        }
         limits[msg.sender] = Limits(perTradeUsd, perPeriodUsd, periodSeconds, validUntil);
         periodStartedAt[msg.sender] = block.timestamp;
         spentThisPeriodUsd[msg.sender] = 0;
@@ -205,19 +218,21 @@ contract RektBullTradeRouter is ReentrancyGuard {
 
     /// @notice Names who may start trades for the caller through swapWithSpendPermission.
     function setOperator(address operator) external {
+        if (msg.data.length != 4 + 32) revert NotAllowed(); // exact calldata, as setLimits (TS2-5)
         operatorOf[msg.sender] = operator;
         emit OperatorSet(msg.sender, operator);
     }
 
     /// @notice Stops all trading for the caller at once.
     function revoke() external {
+        if (msg.data.length != 4) revert NotAllowed(); // exact calldata, as setLimits (TS2-5)
         delete limits[msg.sender];
         delete operatorOf[msg.sender];
         creditEpoch[msg.sender] += 1; // sell exemptions end with the grant
         emit Revoked(msg.sender);
     }
 
-    /// @notice How much of `token` the router bought for `account` under its current grant and hasn't sold back.
+    /// @notice How much of `token` the router bought for `account` under its current epoch and hasn't sold back.
     function boughtByRouter(address account, address token) public view returns (uint256) {
         Credit memory c = credits[account][token];
         return c.epoch == creditEpoch[account] ? c.amount : 0;

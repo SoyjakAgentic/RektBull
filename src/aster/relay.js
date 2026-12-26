@@ -12,7 +12,8 @@
  * (to spot, to sub-accounts or anyone), and any endpoint not named here. Deposits and withdrawals are made on Aster.
  *
  * The fee (docs/PAYMENTS.md): with a builder address set, an order must name only RektBull's builder, at exactly
- * RektBull's rate (ASTER_BUILDER_FEE_RATE); one that can only close (reduceOnly or closePosition) may go without, so
+ * RektBull's rate (ASTER_BUILDER_FEE_RATE); one that can only close (reduceOnly, or closePosition on a stop or take-profit: closePosition on anything else is
+ * refused) may go without, so
  * a position can always be closed. With none set, orders carry no builder. Stop and take-profit orders must be
  * reduce-only or close the position, so they can close it but never open one.
  * The rates on trades RektBull decides (automatic and copy trading, src/aster/auto.js: ASTER_AUTO_FEE_RATE, 0.05%, on
@@ -101,8 +102,12 @@ function checkOrder(p, markets, auto = false) {
   if (!['BUY', 'SELL'].includes(p.side)) bad('side is BUY or SELL');
   const TYPES = ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'];
   if (!TYPES.includes(p.type)) bad(`type is one of ${TYPES.join(', ')}`);
-  const closes = p.reduceOnly === 'true' || p.closePosition === 'true';
   if (p.closePosition !== undefined && !['true', 'false'].includes(p.closePosition)) bad('closePosition is true or false');
+  // closePosition is Aster's flag of stop orders alone: on any other order it's refused, never taken for a close (so it
+  // can't excuse an order from the builder fee). Automatic orders never carry it (second audit, SG2-2).
+  const trigger = p.type === 'STOP_MARKET' || p.type === 'TAKE_PROFIT_MARKET';
+  if (p.closePosition !== undefined && (auto || !trigger)) bad(auto ? 'automatic orders never carry closePosition: a close is reduce-only' : 'closePosition goes only on a stop or take-profit');
+  const closes = p.reduceOnly === 'true' || (trigger && p.closePosition === 'true');
   if (p.reduceOnly !== undefined && !['true', 'false'].includes(p.reduceOnly)) bad('reduceOnly is true or false');
   if (p.closePosition !== 'true' && !NUM.test(p.quantity || '')) bad('quantity is a number');
   if (p.type === 'LIMIT') {

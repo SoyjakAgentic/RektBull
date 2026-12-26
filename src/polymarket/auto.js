@@ -34,6 +34,8 @@
 const crypto = require('crypto');
 const { ethers } = require('ethers');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
+const ORDER_TABLES = ['polymarket_auto_orders', 'polymarket_copy_orders']; // the orders the key places
 const env = require('../config/env');
 const logger = require('../config/logger');
 const pm = require('../providers/polymarket');
@@ -105,7 +107,13 @@ async function postOrder(body, beforePost = async () => {}) {
     timeout: 15000, validateStatus: () => true, transformRequest: [d => d],
   });
   if (out.status === 401) resetCredentials();
-  return out.data || {};
+  const d = out.data && typeof out.data === 'object' && !Array.isArray(out.data) ? out.data : null;
+  // Only Polymarket's own refusal is taken as one: a 4xx, or an answer that says success: false. A 5xx (a gateway's 502,
+  // 504 or 524 among them), or an answer that can't be read, may have come after the order reached the matching engine:
+  // thrown, so the order is unknown, counted in full and read back by its hash, never taken as refused (PM-1).
+  if (out.status >= 400 && out.status < 500) return { ...(d || {}), success: false, error: d?.error || d?.errorMsg || `HTTP ${out.status}` };
+  if (out.status >= 500 || !d || typeof d.success !== 'boolean') throw new Error(`Polymarket's CLOB answered ${out.status} with no readable result`);
+  return d;
 }
 
 /**
@@ -132,8 +140,13 @@ async function getOrder(id) {
   throw new Error('Polymarket\'s CLOB gave an answer about the order that couldn\'t be read');
 }
 
-/** Polymarket's answer to a posted order: 'matched' and 'unmatched' are final; anything else ('delayed', 'live') isn't. */
-const finalAnswer = a => ['matched', 'unmatched'].includes(a?.status);
+/**
+ * Polymarket's answer to a posted order: 'matched' with what it paid and got (makingAmount and takingAmount, in base
+ * units) is final, as is 'unmatched'; anything else ('delayed', 'live', a 'matched' that doesn't say what filled) isn't,
+ * so it's read back by its hash and counted in full until then (PM-1).
+ */
+const UNITS = /^\d+$/;
+const finalAnswer = a => a?.status === 'unmatched' || (a?.status === 'matched' && UNITS.test(String(a.makingAmount)) && UNITS.test(String(a.takingAmount)));
 
 /** Polymarket's states for an order that is over. Any other state (LIVE, DELAYED, one it adds later) isn't taken as over. */
 const ENDED = new Set(['MATCHED', 'CANCELED', 'CANCELLED', 'CANCELED_MARKET_RESOLVED', 'UNMATCHED', 'INVALID']);
@@ -169,15 +182,15 @@ async function reconcile() {
          ELSE 'Never sent: RektBull stopped before sending it.' END
      WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
   await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 minutes', error = 'RektBull stopped while sending it: it may have filled. RektBull is checking.' WHERE status = 'sending' AND order_hash IS NOT NULL AND created_at < now() - interval '10 minutes'`);
-  for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
+  for (const table of ORDER_TABLES) {
     // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
-    const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
+    const { rows } = await db.query(`SELECT * FROM ${ident(table, ORDER_TABLES)} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
     for (const r of rows) {
       try {
         const o = r.order_hash ? await getOrder(r.order_hash) : null;
         if (!o) {
           if (Date.now() - new Date(r.unknown_at).getTime() > 3600000) {
-            await db.query(`UPDATE ${table} SET status = 'failed', filled_usd = 0, error = 'Polymarket has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
+            await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = 'failed', filled_usd = 0, error = 'Polymarket has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
           }
           continue;
         }
@@ -185,10 +198,10 @@ async function reconcile() {
         if (!out) continue;
         const filled = out.shares > 0;
         if (table === 'polymarket_copy_orders') {
-          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, filled_shares = $4, clob_order_id = COALESCE(clob_order_id, $5), error = NULL WHERE id = $1 AND status = 'unknown'`,
+          await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = $2, filled_usd = $3, filled_shares = $4, clob_order_id = COALESCE(clob_order_id, $5), error = NULL WHERE id = $1 AND status = 'unknown'`,
             [r.id, filled ? 'filled' : 'unfilled', out.usd, out.shares, r.order_hash]);
         } else {
-          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, clob_order_id = COALESCE(clob_order_id, $4), error = $5 WHERE id = $1 AND status = 'unknown'`,
+          await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = $2, filled_usd = $3, clob_order_id = COALESCE(clob_order_id, $4), error = $5 WHERE id = $1 AND status = 'unknown'`,
             [r.id, filled ? 'filled' : 'unfilled', out.usd, r.order_hash, filled ? 'It filled after a delay; the automation fee wasn\'t charged on it.' : null]);
         }
       } catch (err) {
@@ -211,7 +224,7 @@ function whyOff() {
 function disclosures() {
   const s = fsettings();
   return {
-    duration: 'Polymarket gives a Session Key a fixed term of 180 days: it can\'t be shorter. RektBull stops placing anything at the earlier date you choose, and you can end the key on Polymarket at any time.',
+    duration: 'Polymarket gives a Session Key a fixed term of 180 days (RektBull\'s ends a few hours sooner, at 179 days and 19 hours): it can\'t be shorter. RektBull stops placing anything at the earlier date you choose, and you can end the key on Polymarket at any time.',
     can_do: 'The key can place orders on Polymarket\'s order book for your Polymarket wallet. Polymarket doesn\'t let it withdraw your money.',
     limits: 'Your per-order and daily limits, your stop date, the markets and the traders copied are enforced by RektBull\'s servers, not onchain: Polymarket has no such limits for Session Keys.',
     what_it_does: `Two things, each only if you turn it on. The AI's entries: buys from a researched AI forecast at medium or high confidence that beats the price by at least ${s.auto_edge_pct} points, as a fill-and-kill order at no worse than the forecast's limit price, at least $${s.auto_min_order_usd}; they're never sold for you. Copies of traders you follow: a fill-and-kill buy when the trader buys, at no more than their price plus your limit, and, if you choose, a fill-and-kill sale of what copying bought when the trader sells, at no less than their price minus your limit. It never sells anything else you hold, and the money from a sale stays in your Polymarket wallet.`,
@@ -357,6 +370,9 @@ async function sendAsSession(built, onHash, beforePost) {
 /** Can this session trade right now? A reason, or null. */
 async function blockedReason(sess) {
   if (sess.status !== 'active') return 'the key isn\'t active';
+  // The automatic-trading emergency stop holds every buy the key makes: the AI's entries and automatic copies (PM-2).
+  // Copied sales (exitBlockedReason) aren't held by it: a sale only ever takes the user out of what copying bought.
+  if (await stops.isStopped('auto_trading')) return 'RektBull has paused automatic trading for now';
   if (new Date(sess.stop_at) <= new Date()) return 'past the user\'s stop date';
   if (Number(sess.valid_until) * 1000 <= Date.now() + 3600000) return 'Polymarket\'s 180 days are nearly up';
   // The manual list and the automatic one (compliance/regions.js): RektBull's servers send these orders.
@@ -427,7 +443,7 @@ async function place(sess, forecast, plan) {
     // 'delayed' (a market's matching delay) or 'live': it may still fill, so it counts in full until reconcile() reads it.
     if (!finalAnswer(answer)) return finish('unknown', { order_id: answer.orderID, error: `Polymarket answered '${answer.status || 'nothing'}': it may still fill. RektBull is checking, and counts it at its full amount until then.` });
     // makingAmount: the pUSD paid for a BUY (six decimals), when Polymarket matched any of it.
-    const filledUsd = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
+    const filledUsd = answer.status === 'matched' ? Number(answer.makingAmount) / 1e6 : 0;
     if (!(filledUsd > 0)) return finish('unfilled', { order_id: answer.orderID, filled_usd: 0 });
     const fee = feeFor(filledUsd, s);
     // It filled: a failure to charge the fee from here on never turns the order into a failure.
