@@ -207,6 +207,18 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   await refused(copy.prepare(acct, openSig.id), 'stop_past_liquidation');
   await copy.update(acct, follow.id, { stop_loss_pct: null });
   assert.equal((await copy.prepare(acct, openSig.id)).summary.leverage, 22.5);
+  // The stop-loss's room is worked out at the leverage the copy opens at, brought down to the market's (the #260
+  // review): at a 10% minimum collateral factor, the trader's 33× is opened at 9×, where GMX liquidates after a 1.11%
+  // move, so a 1% stop-loss is brought in to 0.61%, never refused for the 33× that isn't opened.
+  const btcMcf = C.minCollateralFactorKey(BTC_MARKET);
+  const wasMcf = chainState.uints[btcMcf];
+  chainState.uints[btcMcf] = 10n ** 29n;
+  try {
+    await copy.update(acct, follow.id, { stop_loss_pct: 1 });
+    const fitted = await copy.prepare(acct, openSig.id);
+    assert.deepEqual([fitted.summary.leverage, fitted.copy.stop_loss_pct], [9, 0.61]);
+  } finally { chainState.uints[btcMcf] = wasMcf; }
+  await copy.update(acct, follow.id, { stop_loss_pct: null });
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
   // Read again before preparing: a trader who has closed (not yet read by the worker) isn't copied, nor one unread.

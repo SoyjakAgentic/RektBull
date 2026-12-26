@@ -200,14 +200,9 @@ async function open(wallet, body = {}, { fitLeverage = false } = {}) {
   const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
   const { m, s } = ctx;
 
-  // GMX's own leverage limit for this market (1 / its minimum collateral factor), and the server's. GMX checks it after
-  // taking its fees from the collateral, so RektBull stays 10% under it: an order right at GMX's limit would be
-  // cancelled at execution, and the user would pay the keeper for nothing.
-  const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
-  const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
-  const maxLev = Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage);
+  const { gmxMax, gmxRoom, maxLev } = leverageCap(s);
   // A copy (gmx/copy.js) asks for the trader's leverage, capped by the user's: brought down to what's allowed here.
-  if (fitLeverage && lev > maxLev) lev = Math.floor(maxLev * 10) / 10;
+  if (fitLeverage) lev = fitLeverageTo(s, lev);
   if (lev > maxLev) refuse('too_much_leverage', `The most leverage here is ${maxLev}× (${gmxMax ? `GMX allows ${gmxMax}× on ${m.symbol} before its fees; RektBull leaves room for them` : 'this server\'s limit'}${gmxRoom && env.gmxMaxLeverage < gmxRoom ? `, and RektBull's cap is ${env.gmxMaxLeverage}×` : ''}).`);
 
   const collateralUsd = collateral * 10n ** BigInt(30 - C.USDC_DECIMALS); // USDC counted at $1, as GMX's minimums are
@@ -340,10 +335,27 @@ async function referralLive() {
  * funding fees. A stop-loss must trigger within this to be reached. null when the factor or the leverage is unknown.
  */
 const LIQ_FEE_MARGIN_PCT = 0.5;
+/**
+ * GMX's own leverage limit for a market (1 / its minimum collateral factor), and the server's. GMX checks it after
+ * taking its fees from the collateral, so RektBull stays 10% under it: an order right at GMX's limit would be cancelled
+ * at execution, and the user would pay the keeper for nothing.
+ */
+function leverageCap(s) {
+  const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
+  const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
+  return { gmxMax, gmxRoom, maxLev: Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage) };
+}
+
+/** A leverage above the most allowed in this market, brought down to it (as `open` does with `fitLeverage`). */
+function fitLeverageTo(s, lev) {
+  const { maxLev } = leverageCap(s);
+  return lev > maxLev ? Math.floor(maxLev * 10) / 10 : lev;
+}
+
 function stopRoomPct(s, lev) {
   if (!(Number(lev) > 0) || !(s?.MIN_COLLATERAL_FACTOR > 0n)) return null;
   const mcf = Number((s.MIN_COLLATERAL_FACTOR * 1000000n) / C.PRECISION) / 10000; // percent of the size
   return 100 / Number(lev) - mcf - LIQ_FEE_MARGIN_PCT;
 }
 
-module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, stopRoomPct, LIQ_FEE_MARGIN_PCT, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, stopRoomPct, leverageCap, fitLeverageTo, LIQ_FEE_MARGIN_PCT, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };

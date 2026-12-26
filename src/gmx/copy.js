@@ -480,11 +480,14 @@ async function prepare(account, id, input = {}) {
   if (drift * 100 > limit) {
     no(`The price has moved ${Math.round(drift * 10000) / 100}% against you since the trader's entry (${Number(entry.toPrecision(6))}, now ${Number(m.price.toPrecision(6))}), more than your ${limit}%: it isn't chased.`, 409, 'moved');
   }
-  const lev = Math.max(1.1, Math.min(traderLev, Number(f.max_leverage)));
+  // Brought down to what this market allows here, as orders.open would (fitLeverage), so the stop-loss's room below is
+  // worked out at the leverage the copy opens at (the #260 review).
+  const settings = await chain.settings({ market: s.market });
+  const lev = orders.fitLeverageTo(settings, Math.max(1.1, Math.min(traderLev, Number(f.max_leverage))));
   let sl = f.stop_loss_pct === null ? null : Number(f.stop_loss_pct);
   if (sl) {
     // Never past where GMX liquidates this copy first, in this market at this leverage (GX2-7): brought in to just before.
-    const room = orders.stopRoomPct(await chain.settings({ market: s.market }), lev);
+    const room = orders.stopRoomPct(settings, lev);
     if (room !== null && sl > room) {
       if (!(room >= 0.1)) no(`GMX would liquidate this copy (${Math.round(lev * 10) / 10}×) within a ${Math.max(room, 0).toFixed(2)}% move, before any stop-loss: lower the follow's leverage.`, 409, 'stop_past_liquidation');
       sl = Math.floor(room * 100) / 100;
