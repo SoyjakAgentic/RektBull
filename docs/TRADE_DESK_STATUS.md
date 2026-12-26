@@ -105,6 +105,7 @@ All green in CI when we stopped.
 | 30 November 2026 | Aster perps | [ASTER.md](ASTER.md) |
 | 30 November to 1 December 2026 | CoW Swap orders and cross-chain swaps (Relay, LI.FI) | [COWSWAP.md](COWSWAP.md), [CROSSCHAIN.md](CROSSCHAIN.md) |
 | 17 November to 2 December 2026 | Points, referrals and referral payouts | [POINTS.md](POINTS.md), [REFERRALS.md](REFERRALS.md) |
+| 26 December 2026 | Second review of the Trade desk's signing (TD-1 to TD-7): 0x's swap read back before the wallet signs it; Solana compute budget RektBull's own and capped (the guard too); approving a proposal pauses with the Trade desk and asks again for any new high risk; priority fee ceilings per chain; cross-chain calldata read (Relay's deposit, LI.FI's BridgeData; the guard too); CoW's price held to 0x's | [CROSSCHAIN.md](CROSSCHAIN.md), [COWSWAP.md](COWSWAP.md), [SIGNING_GUARD.md](SIGNING_GUARD.md), [SESSION_KEYS.md](SESSION_KEYS.md) |
 
 ## Known issues
 

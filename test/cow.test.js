@@ -22,6 +22,8 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixture
 const USDC_BASE = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const WETH_BASE = '0x4200000000000000000000000000000000000006';
 const TOKEN = '0x' + 'ab'.repeat(20);
+// 0x's quote for the same buy as the saved CoW quote (100 USDC for WETH): CoW's, after its fees, is about 0.3% under it.
+const ZX_BUY = 59000000000000000n;
 const orderOf = o => ({
   sellToken: o.sellToken, buyToken: o.buyToken, receiver: o.receiver, sellAmount: o.sellAmount, buyAmount: o.buyAmount, validTo: o.validTo,
   appData: o.appData, feeAmount: o.feeAmount, kind: o.kind, partiallyFillable: o.partiallyFillable, sellTokenBalance: o.sellTokenBalance, buyTokenBalance: o.buyTokenBalance,
@@ -112,7 +114,7 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   };
   t.after(() => { rpc.evmRpc = realEvm; });
   const realPrepare = rules.prepare;
-  let prepared = { checks: [{ check: 'token_risk', ok: true, detail: 'verdict low' }, { check: 'tax', ok: true, detail: '0%' }], quote: { sellAmount: 100000000n, taxBps: 0 } };
+  let prepared = { checks: [{ check: 'token_risk', ok: true, detail: 'verdict low' }, { check: 'tax', ok: true, detail: '0%' }], quote: { sellAmount: 100000000n, buyAmount: ZX_BUY, taxBps: 0 } };
   rules.prepare = async args => { assert.strictEqual(args.wallet, U); if (prepared instanceof Error) throw prepared; return prepared; };
   t.after(() => { rules.prepare = realPrepare; });
 
@@ -162,7 +164,15 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   assert.strictEqual(q.approval.calls[0].to, USDC_BASE);
   assert.strictEqual(q.fees.rektbull.bps, 100);
   assert.ok(q.checks.every(c => c.check !== 'tax' || /no transfer tax/.test(c.detail)));
-  assert.ok(['receiver', 'fee', 'contracts', 'simulation'].every(k => q.checks.some(c => c.check === k)));
+  assert.ok(['receiver', 'fee', 'contracts', 'simulation', 'price'].every(k => q.checks.some(c => c.check === k)));
+  assert.match(q.checks.find(c => c.check === 'price').detail, /within 0\.\d+% of 0x's/);
+
+  // TD-7: CoW's price is held to 0x's for the same buy. A quote more than 3% below it is refused, not signed as the limit.
+  prepared = { ...prepared, quote: { ...prepared.quote, buyAmount: ZX_BUY * 110n / 100n } };
+  await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /below 0x's price for the same trade/);
+  prepared = { ...prepared, quote: { ...prepared.quote, buyAmount: undefined } };
+  await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /couldn't compare CoW's price/);
+  prepared = { ...prepared, quote: { ...prepared.quote, buyAmount: ZX_BUY } };
 
   // An older smaller approval is reset to 0 first; enough already: no approval at all.
   allowance = 5n;
@@ -176,12 +186,12 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'ETH', amount_usd: 100 }), /pay with WETH rather than ETH/);
   prepared = { ...prepared, quote: { sellAmount: 100000000n, taxBps: 300 } };
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /3% tax/);
-  prepared = { ...prepared, route: { kind: 'virtuals' }, quote: { sellAmount: 100000000n, taxBps: 0 } };
+  prepared = { ...prepared, route: { kind: 'virtuals' }, quote: { sellAmount: 100000000n, buyAmount: ZX_BUY, taxBps: 0 } };
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /bonding curve/);
   const blockedErr = Object.assign(new Error('RektBull\'s token check found a critical risk: honeypot. Not buying.'), { isTradeBlocked: true });
   prepared = blockedErr;
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /honeypot/);
-  prepared = { checks: [], quote: { sellAmount: 100000000n, taxBps: 0 } };
+  prepared = { checks: [], quote: { sellAmount: 100000000n, buyAmount: ZX_BUY, taxBps: 0 } };
 
   // Signing: someone else's signature is refused; the wallet's own places it, and CoW's uid must be this order's.
   await assert.rejects(cow.place(acct, q.id, await other.signTypedData(q.typed_data.domain, cow.ORDER_TYPES, q.typed_data.message)), /isn't from your wallet/);
@@ -227,7 +237,27 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   feeWallet.reset();
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /CoW buys are paused until it is. Sales still work/);
   status = 'open';
+  // A sale's price is held to 0x's indicative price, with no fee (the saved CoW quote's amount, near enough).
+  const zeroex = require('../src/trade/zeroex');
+  let zxSale = 59500000000000000n;
+  const zxAsked = [];
+  const realZx = zeroex.setTransport(async (p, params) => {
+    zxAsked.push({ p, params });
+    if (zxSale instanceof Error) throw zxSale;
+    return { liquidityAvailable: true, buyAmount: String(zxSale) };
+  });
+  t.after(() => zeroex.setTransport(realZx));
   const sale = await cow.quote(acct, { chain: 'base', side: 'sell', token: TOKEN, base: 'USDC', sell_fraction: 0.5 });
+  assert.strictEqual(zxAsked.at(-1).p, '/swap/allowance-holder/price');
+  assert.deepStrictEqual([zxAsked.at(-1).params.sellToken, zxAsked.at(-1).params.buyToken, zxAsked.at(-1).params.sellAmount], [TOKEN, USDC_BASE, String(2500n * 10n ** 18n)]);
+  assert.strictEqual(sale.checks.find(c => c.check === 'price').ok, true);
+  zxSale = 70000000000000000n; // 0x gives about 15% more: CoW's quote isn't signed as the limit
+  await assert.rejects(cow.quote(acct, { chain: 'base', side: 'sell', token: TOKEN, base: 'USDC', sell_fraction: 0.5 }), /below 0x's price/);
+  zxSale = new Error('0x is down'); // a way out isn't blocked by an outage: the sale goes, and says the check couldn't run
+  const unchecked = await cow.quote(acct, { chain: 'base', side: 'sell', token: TOKEN, base: 'USDC', sell_fraction: 0.5 });
+  assert.match(unchecked.checks.find(c => c.check === 'price').detail, /couldn't be compared with 0x's \(0x didn't answer \(0x is down\)\)/);
+  assert.strictEqual(unchecked.checks.find(c => c.check === 'price').ok, false);
+  zxSale = 59500000000000000n;
   const saleBody = calls.filter(c => c.p === '/base/api/v1/quote').at(-1).body;
   assert.strictEqual(saleBody.sellToken, TOKEN);
   assert.strictEqual(saleBody.buyToken, USDC_BASE);
@@ -249,5 +279,5 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
 
   // The history: placed orders and live quotes, not expired quotes.
   const mine = await cow.list(acct);
-  assert.deepStrictEqual(mine.map(o => o.status).sort(), ['cancelled', 'filled', 'quoted', 'quoted']);
+  assert.deepStrictEqual(mine.map(o => o.status).sort(), ['cancelled', 'filled', 'quoted', 'quoted', 'quoted']);
 });

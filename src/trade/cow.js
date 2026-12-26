@@ -113,6 +113,34 @@ function feeUsdFor(side, valueUsd, a, feeBps) {
   return v * feeBps / 10000 * (10000 - env.cowDaoShareBps) / 10000;
 }
 
+/**
+ * CoW's price against 0x's for the same trade (Trade desk audit, TD-7): the minimum the user signs comes from CoW's
+ * quote, so a quote far below the market would be signed as the order's limit. Compared before slippage and net of
+ * CoW's network cost (0x's price leaves the gas to the wallet): for a buy, what's left after RektBull's fee against
+ * 0x's firm quote (its fee taken too); for a sale, before the fee, against 0x's price with no fee. More than
+ * COW_MAX_PRICE_GAP_BPS (3%) below is refused, pointing to the Trade card's swap. A sale 0x can't price still goes
+ * (a way out is never blocked by an outage), and the check says why it couldn't run.
+ */
+async function priceCheck({ side, chain, sellToken, buyToken, sellAmount, slippageBps, a, zeroexBuy }) {
+  let ref = zeroexBuy;
+  let why = null;
+  if (side === 'sell') {
+    ref = await require('./zeroex').quote({ chainId: chain.chainId, sellToken, buyToken, sellAmount, slippageBps, indicative: true })
+      .then(z => z.buyAmount, err => { why = err.isTradeBlocked ? err.message : `0x didn't answer (${err.message})`; return null; });
+  }
+  if (!(ref > 0n)) {
+    if (side === 'buy') throw refuse('RektBull couldn\'t compare CoW\'s price with 0x\'s for this buy, so it isn\'t prepared: try again, or use the Trade card\'s swap.');
+    return { check: 'price', ok: false, detail: `CoW's price couldn't be compared with 0x's (${why}); the signed minimum is CoW's quote less your ${slippageBps / 100}% slippage`, source: '0x price' };
+  }
+  const got = side === 'buy' ? a.afterFee : a.buy;
+  const net = a.sell - a.networkCost;
+  const scaled = net > 0n ? got * a.sell / net : 0n; // what CoW gives, with its network cost put back
+  const floor = ref * BigInt(10000 - env.cowMaxPriceGapBps) / 10000n;
+  const gapBps = Number((ref - scaled) * 10000n / ref);
+  if (scaled < floor) throw refuse(`CoW's quote is ${(gapBps / 100).toFixed(2)}% below 0x's price for the same trade (more than the ${env.cowMaxPriceGapBps / 100}% allowed): not using it. Try again, or use the Trade card's swap.`);
+  return { check: 'price', ok: true, detail: gapBps > 0 ? `CoW's price is within ${(gapBps / 100).toFixed(2)}% of 0x's for the same trade (at most ${env.cowMaxPriceGapBps / 100}%), before its network cost` : 'CoW\'s price is at or above 0x\'s for the same trade, before its network cost', source: side === 'buy' ? '0x quote' : '0x price' };
+}
+
 /** CoW's quote, checked against what was asked: anything else is refused before the wallet sees it. */
 function checkQuote(r, x) {
   const q = r?.quote;
@@ -191,6 +219,7 @@ async function quote(account, input = {}) {
   let checks;
   let sellAmount;
   let valueUsd;
+  let zeroexBuy = null;
   if (side === 'buy') {
     // Every check the Trade card's swap runs (they quote through 0x): a token that fails them isn't bought here either.
     const plan = await rules.prepare({ accountId: account.id, wallet, chain: chainName, side, token, base: baseKey, amountUsd: input.amount_usd, acknowledgeRisks: !!input.acknowledge_risks });
@@ -198,6 +227,7 @@ async function quote(account, input = {}) {
     if (plan.quote.taxBps > 0) throw refuse(`This token charges a ${plan.quote.taxBps / 100}% tax on transfers, which CoW's settlement can't fill: use the Trade card's swap.`);
     checks = plan.checks.filter(c => c.check !== 'tax').concat({ check: 'tax', ok: true, detail: 'no transfer tax (CoW can\'t fill taxed tokens)', source: '0x quote' });
     sellAmount = plan.quote.sellAmount;
+    zeroexBuy = plan.quote.buyAmount; // 0x's firm quote for this same buy, RektBull's fee taken: CoW's price is held to it
     valueUsd = Number(input.amount_usd);
   } else {
     const fraction = Number(input.sell_fraction ?? 1);
@@ -236,6 +266,7 @@ async function quote(account, input = {}) {
   checkQuote(r, x);
   const a = amounts(r.quote, { feeBps, slippageBps, protocolFeeBps: r.protocolFeeBps });
   if (a.minBuy <= 0n) throw refuse('After the network cost and fees, this gives nothing: try a larger amount.');
+  checks.push(await priceCheck({ side, chain, sellToken, buyToken, sellAmount, slippageBps, a, zeroexBuy }));
   checks.push({ check: 'receiver', ok: true, detail: `what you buy goes to your own wallet ${wallet}`, source: 'CoW quote, checked by RektBull' });
   checks.push({ check: 'fee', ok: true, detail: feeBps ? `RektBull's fee: a ${feeBps / 100}% CoW partner fee, taken only if the order fills` : `no RektBull fee on this order (${fw.detail})`, source: 'the order\'s appData' });
   if (r.verified === false) checks.push({ check: 'simulation', ok: true, detail: 'CoW couldn\'t simulate this quote with your wallet (it does when the approval is already there); the signed minimum still holds', source: 'CoW quote' });
@@ -447,7 +478,7 @@ function config() {
   };
 }
 
-module.exports = {
+module.exports = { priceCheck,
   quote, place, cancelData, cancel, get, list, refresh, refreshOpen, config, present,
   appData, amounts, feeUsdFor, checkQuote, stableStringify, uidOf, typedData,
   CHAINS, SETTLEMENT, VAULT_RELAYER, ORDER_TYPES, CANCEL_TYPES, QUOTE_TTL_MS, APP_DATA_VERSION,
