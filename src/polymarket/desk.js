@@ -69,6 +69,9 @@ async function context(assetId, marketSlug) {
   const m = markets.presentMarket(raw);
   const outcome = m.outcomes.find(o => o.asset_id === String(assetId));
   if (!outcome) throw new OrderRefused('That outcome isn\'t part of that market.');
+  // The book must be the one asked for: an order is signed for the token the book names (orders.build), so a book of
+  // another outcome would sign that outcome instead (PM-3).
+  if (String(book.asset_id) !== String(assetId)) throw new OrderRefused('Polymarket answered with the order book of another outcome: nothing was prepared.', 'wrong_book');
   if (!m.accepting_orders) throw new OrderRefused(m.closed ? 'This market is closed.' : 'This market isn\'t accepting orders right now.', 'market_closed');
   return { book, market: m, outcome };
 }
