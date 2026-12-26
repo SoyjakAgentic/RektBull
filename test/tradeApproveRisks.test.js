@@ -84,11 +84,13 @@ test('TD-5: a high risk that is new at approval is not approved on an earlier ac
   // Confirming the shown risk while a third has turned up since the refusal: asked again, for the third alone.
   risk = { verdict: 'high', flags: [MINT, NEW, THIRD] };
   await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: [NEW.id] }), e => e.needsAcknowledgement === true && e.risks.map(f => f.id).join() === THIRD.id);
-  // Once they confirm what was shown (here, the one risk new since it was proposed), it's approved, both recorded.
-  risk = { verdict: 'high', flags: [MINT, NEW] };
-  const approved = await proposals.approve(account, p.id, { acknowledge_risks: [NEW.id] });
+  // That confirmation is kept: retrying with only the id the latest refusal showed approves it, all three recorded.
+  const { rows: [kept] } = await db.query('SELECT status, plan FROM trade_proposals WHERE id = $1', [p.id]);
+  assert.deepEqual([kept.status, kept.plan.acknowledged_risks], ['proposed', ['mint_authority', NEW.id]], 'the named id is kept; the third, never confirmed, is not');
+  await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: Array(51).fill(THIRD.id) }), e => e.status === 400);
+  const approved = await proposals.approve(account, p.id, { acknowledge_risks: [THIRD.id] });
   assert.equal(approved.status, 'approved');
-  assert.deepEqual(approved.plan.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority', NEW.id]);
+  assert.deepEqual(approved.plan.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority', NEW.id, THIRD.id]);
 
   // The same risks as when it was proposed: approved without asking again.
   risk = { verdict: 'high', flags: [MINT] };

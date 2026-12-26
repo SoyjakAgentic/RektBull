@@ -222,7 +222,7 @@ async function approve(account, id, input = {}) {
   // Confirming again names the risks the user read (the refusal's risks[].id): a blanket yes would also cover a risk that
   // turned up after that refusal, which they never saw.
   const more = input?.acknowledge_risks;
-  if (more !== undefined && !(Array.isArray(more) && more.every(id => typeof id === 'string' && id.length <= 100))) {
+  if (more !== undefined && !(Array.isArray(more) && more.length <= 50 && more.every(id => typeof id === 'string' && id.length <= 100))) {
     throw Object.assign(new Error('acknowledge_risks on approval is the list of risk ids you confirm (the ids in the refusal\'s risks)'), { status: 400 });
   }
   let p;
@@ -236,6 +236,12 @@ async function approve(account, id, input = {}) {
   } catch (err) {
     // A risk to confirm leaves it proposed: the user reads it and approves again, confirming it.
     if (err.isTradeBlocked && !err.needsAcknowledgement) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
+    // What they confirmed in this attempt is kept, so the retry names only the risk the refusal shows now; the risks found
+    // in this attempt are not added: they're asked.
+    if (err.needsAcknowledgement && more?.length) {
+      const kept = [...new Set([...(row.plan?.acknowledged_risks || []), ...more])];
+      await db.query(`UPDATE trade_proposals SET plan = plan || jsonb_build_object('acknowledged_risks', $2::jsonb) WHERE id = $1 AND status = 'proposed'`, [id, JSON.stringify(kept)]);
+    }
     throw err;
   }
   const calls = walletCalls(p);
