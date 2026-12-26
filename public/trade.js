@@ -175,6 +175,9 @@
     const list = sell ? tradeState.presets.sell : tradeState.presets.buy;
     $('presets').replaceChildren(...list.map(v => el('button', { class: 'preset', onclick: () => {
       $(sell ? 'fraction' : 'amount').value = String(v);
+      // An edit too: a click still waiting on a check sends only the trade as it was when it began, so it mustn't send the
+      // earlier amount or fraction now (#249 review); this preset's own click trades what it set.
+      tradeState.edits++;
       labelGo();
       go();
     } }, sell ? `Sell ${v}%` : `Buy $${v}`)));

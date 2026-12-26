@@ -295,6 +295,34 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.equal(trades.length, 0, 'the edited sale isn\'t sent without a check');
     assert.equal(refreshBody?.refresh, true, 'the background refresh is marked, so it doesn\'t take the capacity kept for exits');
     await page.unroute('**/v1/trading/preview');
+    // A preset picked while a click waits on its own check is an edit too: "Sell 50%" while a 100% sale is being checked,
+    // and that check fails, never sends the 100% (#249 review, fourth pass). The preview shown is too old to trade on and
+    // its quiet refresh fails (which stops refreshes until the trade changes), so the click checks the sale itself.
+    await page.fill('#fraction', '100');
+    sale = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const n = sale++;
+      if (n === 1) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
+      if (n >= 2) { await new Promise(r => setTimeout(r, 1500)); return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } }); }
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' }, quoted_at: new Date(Date.now() - 35000).toISOString() });
+      await route.fulfill({ response: res, json: body });
+    });
+    const quietFailed = page.waitForResponse(r => isPreview(r.request()) && r.status() === 502, { timeout: 10000 });
+    await page.selectOption('#side', 'buy');
+    await page.selectOption('#side', 'sell');
+    await quietFailed;
+    await page.waitForFunction(() => !document.getElementById('go').disabled);
+    const before = trades.length;
+    const ownCheck = page.waitForRequest(isPreview, { timeout: 5000 });
+    await page.click('#go');
+    await ownCheck; // the click's own check of the 100% sale, on its way
+    await page.locator('#presets button', { hasText: 'Sell 50%' }).click();
+    await page.waitForTimeout(4000);
+    const fractions = trades.slice(before).map(r => r.postDataJSON()?.sell_fraction);
+    assert.ok(!fractions.includes(1), `the waiting 100% sale isn't sent after "Sell 50%" (sent: ${JSON.stringify(fractions)})`);
+    await page.unroute('**/v1/trading/preview');
     page.off('request', onTrade);
     await page.fill('#fraction', '100');
     await page.selectOption('#side', 'buy');
