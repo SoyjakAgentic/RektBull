@@ -20,8 +20,9 @@ test('an EVM wallet change ends the automatic trading that wallet approved', { s
   const { rows: [a] } = await db.query(`INSERT INTO accounts (wallet, solana_wallet) VALUES ($1, 'So1anaWa11et111111111111111111111111111111') RETURNING id`, [W]);
   const { rows: [hl] } = await db.query(`INSERT INTO hl_auto_grants (id, account_id, wallet, agent_address, valid_until, max_trade_usd, max_day_usd, max_leverage)
     VALUES (gen_random_uuid(), $1, $2, '0xagent', now() + interval '10 days', 50, 200, 3) RETURNING id`, [a.id, W]);
-  await db.query(`INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage)
-    VALUES (gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '10 days', 50, 200, 3)`, [a.id, W]);
+  await db.query(`WITH k AS (INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, 'aster-agent-' || md5(random()::text), 'granted') RETURNING id)
+    INSERT INTO aster_auto_grants (id, account_id, wallet, agent_address, ip_whitelist, valid_until, max_trade_usd, max_day_usd, max_leverage, agent_key_id, terms, terms_chain_id, terms_signature)
+    SELECT gen_random_uuid(), $1, $2, '0xagent', '1.2.3.4', now() + interval '10 days', 50, 200, 3, k.id, '{}', 56, '0x' FROM k`, [a.id, W]);
   await db.query(`INSERT INTO polymarket_sessions (id, account_id, signer, wallet, session_signer, valid_until, stop_at, max_order_usd, max_day_usd)
     VALUES (gen_random_uuid(), $1, $2, '0xdeposit', '0xsession', extract(epoch from now() + interval '180 days')::bigint, now() + interval '30 days', 10, 50)`, [a.id, W]);
   const { rows: [follow] } = await db.query(`INSERT INTO hl_copy_follows (id, account_id, leader, trade_usd, max_leverage, stop_loss_pct) VALUES (gen_random_uuid(), $1, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', 20, 2, 10) RETURNING id`, [a.id]);

@@ -4,7 +4,8 @@
  * of SIGNER_CALLERS too). In local development and tests, where one process runs every role and no SIGNER_SERVICE_URL is
  * set, the call is made in the same process.
  *
- * The trade service never signs with a Hyperliquid agent key or a GMX subaccount key itself: in production it has no permission to.
+ * The trade service never signs with a Hyperliquid agent key, a GMX subaccount key or an Aster key itself: in production it has no
+ * permission to.
  */
 const axios = require('axios');
 const env = require('../config/env');
@@ -25,7 +26,7 @@ class SignerUnavailable extends Error {
 }
 /** The signing service refused: its reason, its code and the checks it ran. */
 class SignerRefused extends Error {
-  constructor(m, code, status, checks) { super(m); this.code = code || 'signer_refused'; this.status = status || 422; this.checks = checks || []; this.refused = true; }
+  constructor(m, code, status, checks, extra) { super(m); this.code = code || 'signer_refused'; this.status = status || 422; this.checks = checks || []; this.refused = true; if (extra) this.aster = extra; }
 }
 
 async function call(path, body, local) {
@@ -34,7 +35,7 @@ async function call(path, body, local) {
     try {
       return await local(body);
     } catch (err) {
-      if (err.status && err.status < 500) throw new SignerRefused(err.message, err.code, err.status, err.checks);
+      if (err.status && err.status < 500) throw new SignerRefused(err.message, err.code, err.status, err.checks, err.aster);
       throw new SignerUnavailable(`the signing service couldn't answer: ${err.message}`);
     }
   }
@@ -43,7 +44,7 @@ async function call(path, body, local) {
     return r.data;
   } catch (err) {
     const d = err.response?.data;
-    if (err.response && err.response.status < 500 && d?.error) throw new SignerRefused(d.error, d.code, err.response.status, d.checks);
+    if (err.response && err.response.status < 500 && d?.error) throw new SignerRefused(d.error, d.code, err.response.status, d.checks, d.aster);
     throw new SignerUnavailable(`the signing service didn't answer: ${d?.error || err.message}`);
   }
 }
@@ -66,4 +67,18 @@ const gmxSendTerms = body => call('/internal/signer/gmx/terms', body, b => gmx()
 const gmxMakeKey = ({ key_id, account_id }) => call('/internal/signer/gmx/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'gmx' }));
 const gmxShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/gmx/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'gmx' }));
 
-module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+const asterSigner = () => require('./aster');
+/**
+ * Aster automatic trading (signer/aster.js): the request checked, signed and SENT by the signing service: { answer, checks }.
+ * A refusal by Aster itself comes back as a SignerRefused with code 'aster_refused' and `aster` ({ code, status }):
+ * nothing was placed. No answer (SignerUnavailable) may mean it was sent.
+ */
+// A read the trade service makes for a close says so: the signing service counts it as protective too (#247 review).
+const asterSend = req => call('/internal/signer/aster/send', { ...req, ...(require('../providers/usage').isProtective() ? { protective: true } : {}) }, b => asterSigner().send(b));
+const asterSendHeld = ({ held, go }) => call('/internal/signer/aster/send-held', { held, go: go === true }, b => asterSigner().sendHeld(b));
+const asterSendTerms = body => call('/internal/signer/aster/terms', body, b => asterSigner().receiveTerms(b));
+const asterMakeKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'aster' }));
+const asterEndKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys/end', { key_id, account_id }, b => asterSigner().endKey(b));
+const asterShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/aster/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'aster' }));
+
+module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, asterSend, asterSendHeld, asterSendTerms, asterMakeKey, asterEndKey, asterShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

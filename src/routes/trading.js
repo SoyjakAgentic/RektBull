@@ -4,6 +4,7 @@
  * user's own wallet to send.
  */
 const express = require('express');
+const { ethers } = require('ethers');
 const env = require('../config/env');
 const { requireAuth, requireEvmWallet, requireTradeWallet, currentWallets } = require('../middleware/auth');
 const { TRADE_CHAINS } = require('../trade/chains');
@@ -15,6 +16,9 @@ const networks = require('../trade/networks');
 const { evmRpc } = require('../providers/rpc');
 const autonomous = require('../trade/autonomous');
 const core = require('@metamask/delegation-core');
+
+/** How many times the limits' worth of a token the router buys is approved for its sale: room for a falling price (TS2-4). */
+const BUY_ROOM = 2n;
 
 const router = express.Router();
 
@@ -103,8 +107,9 @@ router.get('/v1/trading/limits', requireEvmWallet, async (req, res) => {
 router.get('/v1/trading/positions', requireAuth, async (req, res) => res.json({ positions: await positions.list(req.account.id) }));
 
 /**
- * The exact delegation for the signed-in wallet to sign: RektBull's four
- * caveats, expiring with the wallet's router limits (at most 30 days). The
+ * The exact delegation for the signed-in wallet to sign: RektBull's five
+ * caveats, expiring with the wallet's router limits (at most 30 days), at the
+ * wallet's current nonce on MetaMask's NonceEnforcer (the stop moves it on). The
  * wallet shows it and signs it as EIP-712 typed data; POST it back to
  * /v1/trading/permissions with the signature.
  */
@@ -121,6 +126,8 @@ router.get('/v1/trading/auto/delegation', requireEvmWallet, async (req, res) => 
     { enforcer: net.mm.TimestampEnforcer, terms: core.createTimestampTerms({ afterThreshold: 0, beforeThreshold: expiry }), args: '0x' },
     { enforcer: net.mm.AllowedTargetsEnforcer, terms: core.createAllowedTargetsTerms({ targets: [net.router] }), args: '0x' },
     { enforcer: net.mm.AllowedMethodsEnforcer, terms: core.createAllowedMethodsTerms({ selectors: [permissions.SWAP_SELECTOR] }), args: '0x' },
+    // Only at the wallet's current nonce: "Stop all automatic trading" moves it on, ending this delegation for good (TS2-1).
+    { enforcer: net.mm.NonceEnforcer, terms: core.createNonceTerms({ nonce: ethers.toBeHex(await permissions.currentNonce(net.chainId, req.account.wallet)) }), args: '0x' },
   ];
   const salt = BigInt('0x' + require('crypto').randomBytes(16).toString('hex')).toString();
   const message = { delegate: env.sessionKeyAddress, delegator: req.account.wallet, authority: core.ROOT_AUTHORITY, caveats: caveats.map(c => ({ enforcer: c.enforcer, terms: c.terms })), salt };
@@ -131,7 +138,12 @@ router.get('/v1/trading/auto/delegation', requireEvmWallet, async (req, res) => 
   });
 });
 
-/** The approvals the router needs for automatic trading: each router token, enough for the user's limits. */
+/**
+ * The approvals the router needs for automatic trading: each router token, enough for the user's limits. The base
+ * asset is what buys spend: the daily limit times the days left. A token the router buys must be sellable in one exit
+ * after a falling price, so it gets twice that (second Opus audit, TS2-4); the router still counts every sale against
+ * the limits, except selling what it bought.
+ */
 router.get('/v1/trading/auto/allowances', requireEvmWallet, async (req, res) => {
   const net = networks.network(Number(req.query.chain_id || 84532));
   const raw = await evmRpc(net.name, 'eth_call', [{ to: net.router, data: permissions.ROUTER.encodeFunctionData('limits', [req.account.wallet]) }, 'latest']);
@@ -142,7 +154,8 @@ router.get('/v1/trading/auto/allowances', requireEvmWallet, async (req, res) => 
   const tokens = [];
   for (const [symbol, t] of Object.entries(net.tokens)) {
     let amount = null;
-    try { amount = usd > 0n ? (await venues.view(net, 'amountForUsd', [t.address, usd])).toString() : null; } catch { /* no price right now */ }
+    const cover = symbol === net.defaultBase ? usd : usd * BUY_ROOM;
+    try { amount = usd > 0n ? (await venues.view(net, 'amountForUsd', [t.address, cover])).toString() : null; } catch { /* no price right now */ }
     tokens.push({ symbol, address: t.address, decimals: t.decimals, amount });
   }
   res.json({ chain_id: net.chainId, router: net.router, covers_usd: Number(usd) / 1e8, tokens });
@@ -168,12 +181,13 @@ router.get('/v1/trading/auto/setup', requireEvmWallet, async (req, res) => {
   if (!(perTrade > 0 && perDay >= perTrade)) return res.status(400).json({ error: 'bad_request', message: 'per_day_usd must be at least per_trade_usd, and both above 0' });
   // 10 minutes short of the days asked: a server clock ahead of the chain mustn't push 30 days past the router's MAX_GRANT.
   const validUntil = Math.floor(Date.now() / 1000) + days * 86400 - 600;
-  const { ethers } = require('ethers');
   const R = new ethers.Interface(['function setLimits(uint128,uint128,uint32,uint64)', 'function setOperator(address)']);
   const ERC20 = new ethers.Interface(['function approve(address,uint256)']);
   const limits = { to: net.router, data: R.encodeFunctionData('setLimits', [BigInt(Math.round(perTrade * 1e8)), BigInt(Math.round(perDay * 1e8)), 86400, validUntil]), step: 'Set your limits on the Trade Router' };
   const venues = require('../trade/venues');
-  const sized = async t => (await venues.view(net, 'amountForUsd', [t.address, BigInt(Math.round(perDay * days * 1e8))]));
+  // As /allowances: the base asset for the grant's buys, and twice that of a token the router buys, so a whole
+  // position can be sold in one exit after a fall (TS2-4).
+  const sized = async (symbol, t) => (await venues.view(net, 'amountForUsd', [t.address, BigInt(Math.round(perDay * days * 1e8)) * (symbol === net.defaultBase ? 1n : BUY_ROOM)]));
   if (type === 'safe') {
     if (!net.safeModule) return res.status(422).json({ error: 'not_available', message: 'Safe trading isn\'t available on this network yet' });
     const safe = String(req.query.safe || '');
@@ -181,7 +195,7 @@ router.get('/v1/trading/auto/setup', requireEvmWallet, async (req, res) => {
     const M = new ethers.Interface(['function setSession(address,uint64)']);
     const S = new ethers.Interface(['function enableModule(address)']);
     const calls = [{ to: safe, data: S.encodeFunctionData('enableModule', [net.safeModule]), step: 'Enable the RektBull Safe Module' }];
-    for (const [symbol, t] of Object.entries(net.tokens)) calls.push({ to: t.address, data: ERC20.encodeFunctionData('approve', [net.router, await sized(t)]), step: `Let the router trade ${symbol}` });
+    for (const [symbol, t] of Object.entries(net.tokens)) calls.push({ to: t.address, data: ERC20.encodeFunctionData('approve', [net.router, await sized(symbol, t)]), step: `Let the router trade ${symbol}` });
     calls.push(limits, { to: net.safeModule, data: M.encodeFunctionData('setSession', [env.sessionKeyAddress, validUntil]), step: 'Name RektBull\'s key on the module, until your limits expire' });
     return res.json({ chain_id: net.chainId, wallet_type: 'safe', safe, calls: calls.map(c => ({ ...c, value: '0x0' })) });
   }
@@ -192,13 +206,18 @@ router.get('/v1/trading/auto/setup', requireEvmWallet, async (req, res) => {
     // A little in the past: block times trail the wall clock, and a permission that hasn't started yet refuses every spend.
     const start = Math.floor(Date.now() / 1000) - 300;
     const spendPermissions = [];
-    for (const t of Object.values(net.tokens)) {
-      spendPermissions.push({ account: req.account.wallet, spender: net.router, token: t.address, allowance: (await venues.view(net, 'amountForUsd', [t.address, BigInt(Math.round(perDay * 1e8))])).toString(), period: 86400, start, end: validUntil, salt: BigInt('0x' + require('crypto').randomBytes(16).toString('hex')).toString(), extraData: '0x' });
+    // Per day: the base asset up to the daily limit (what buys spend); a token the router buys up to the grant's whole
+    // buys, twice over, so the exit watcher can sell a position built over several days, after a fall, in one sale
+    // (TS2-4). The router still enforces the limits on every trade, except selling what it bought.
+    for (const [symbol, t] of Object.entries(net.tokens)) {
+      const usd = BigInt(Math.round(perDay * 1e8)) * (symbol === net.defaultBase ? 1n : BigInt(days) * BUY_ROOM);
+      spendPermissions.push({ account: req.account.wallet, spender: net.router, token: t.address, allowance: (await venues.view(net, 'amountForUsd', [t.address, usd])).toString(), period: 86400, start, end: validUntil, salt: BigInt('0x' + require('crypto').randomBytes(16).toString('hex')).toString(), extraData: '0x' });
     }
     const calls = [limits, { to: net.router, data: R.encodeFunctionData('setOperator', [env.sessionKeyAddress]), step: 'Name RektBull\'s key as your operator on the router' }];
     for (const sp of spendPermissions) {
       const symbol = networks.routerToken(net, sp.token)?.symbol;
-      calls.push({ to: net.spendPermissionManager, data: SPM.encodeFunctionData('approve', [[sp.account, sp.spender, sp.token, BigInt(sp.allowance), sp.period, sp.start, sp.end, BigInt(sp.salt), sp.extraData]]), step: `Let the router spend up to your daily limit of ${symbol} through Coinbase (it sends the result straight back)` });
+      const what = symbol === net.defaultBase ? `your daily limit of ${symbol}` : `${symbol} worth twice your limits over the whole permission, a day, so an exit can sell it in one go`;
+      calls.push({ to: net.spendPermissionManager, data: SPM.encodeFunctionData('approve', [[sp.account, sp.spender, sp.token, BigInt(sp.allowance), sp.period, sp.start, sp.end, BigInt(sp.salt), sp.extraData]]), step: `Let the router spend up to ${what} through Coinbase (it sends the result straight back)` });
     }
     return res.json({ chain_id: net.chainId, wallet_type: 'coinbase', calls: calls.map(c => ({ ...c, value: '0x0' })), spend_permissions: spendPermissions,
       note: 'Coinbase\'s Spend Permission Manager must be an owner of your Coinbase Smart Wallet (Coinbase adds it when you first use spend permissions).' });
@@ -216,5 +235,8 @@ router.post('/v1/trading/permissions', requireEvmWallet, services.gate('trade'),
 });
 router.get('/v1/trading/permissions', requireAuth, async (req, res) => res.json({ permissions: await permissions.list(req.account) }));
 router.post('/v1/trading/permissions/:id/revoke', requireAuth, async (req, res) => res.json(await permissions.revoke(req.account, req.params.id)));
+// "Stop all automatic trading": RektBull stops at once, and the wallet calls that stop the session key onchain, for the
+// signed-in wallet to send (permissions.stop).
+router.post('/v1/trading/auto/stop', requireEvmWallet, async (req, res) => res.json(await permissions.stop(req.account, Number(req.body?.chain_id || 84532))));
 
 module.exports = router;

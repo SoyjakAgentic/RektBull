@@ -16,7 +16,7 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 | `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
 | `medusa` (in `fuzz.yml`) | Medusa 1.5.1, Foundry 1.10.1 | Every invariant suite (`contracts/test/*.invariant.t.sol`), under a second, coverage-guided fuzzer: below | None: a broken property is a bug |
-| `halmos` (in `fuzz.yml`) | Halmos 0.3.3, Foundry 1.10.1 | The Meme Budgets and DEX Budgets limits, for every value of each check's arguments: below | None: a counterexample is a bug |
+| `halmos` (in `fuzz.yml`) | Halmos 0.3.3, Foundry 1.10.1 | The Meme Budgets, DEX Budgets, Trade Router and Safe Module rules, for every value of each check's arguments: below | None: a counterexample is a bug |
 | `solana-lints` (in `test.yml`) | Trail of Bits' Solana lints (crytic/solana-lints at e0f31e2), cargo-dylint 3.5.1 | The order program: arbitrary CPI, bump seeds, account closing, owner and signer checks, sysvars, type cosplay: below | `solana/lints.triage.json` |
 | `kani` (in `fuzz.yml`) | Kani 0.68.0 | The Solana budgets' rolling window, for every input: below | None: a counterexample is a bug |
 
@@ -61,7 +61,16 @@ invariant checked after every step. Two more engines run on top, as free tools i
   end; no sale after the sale window; and the owner's withdrawal is never blocked, at any time, budget open, ended or
   cancelled. For Meme Budgets also: no buy over the total or the period's amount, and no buy past the period's count.
   Halmos can't reason about ECDSA, so DEX Budgets' signature checks are left to the fuzzers (forged and reused
-  signatures in `DexBudgets.invariant.t.sol`). `halmos` from `contracts/fuzz/` runs them (`halmos.toml` there); after
+  signatures in `DexBudgets.invariant.t.sol`). For the Safe Module (added with the second Opus audit, 25 December
+  2026): only the live session key makes the Safe call anything, and only the router's `swap`, with value 0 and CALL,
+  never after the session's end; only a Safe sets its own session; forwarded (longer) calldata is refused; only the
+  Safe, an owner or the key ends a session, and an ended one stays ended; a retired key is never named. For the Trade
+  Router: limits are set only within their bounds, only with exact calldata, and lower limits end the sell credit
+  (TS2-5, TS2-3); nothing trades once revoked or expired; nobody moves another
+  account's tokens; a buy pays only the account, takes exactly the fee, keeps nothing in the router, stays within the
+  limits and is no worse than the price bound; and an exempt sale spends exactly its credit. The router's buy and
+  exempt-sale checks pick the trade's size and price from fixed values: with symbolic ones, the credit arithmetic
+  (`mulDiv`) is more than the solvers finish. `halmos` from `contracts/fuzz/` runs them (`halmos.toml` there); after
   the build they take under a minute. Each check was tried against a contract with its rule taken out, and failed.
 
 When DEX Budgets' suite was written (24 December 2026), each of the contract's checks was taken out in turn (the
@@ -70,7 +79,7 @@ signature), and an invariant failed each time. The one check left untested is th
 use, which a v2 pool never leaves. Medusa found the missing sale window too.
 
 Both build with Foundry (`contracts/fuzz/foundry.toml`: the compilers and settings of `hardhat.config.js`, solc 0.8.24
-and 0.8.39 for the budgets contracts, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
+and 0.8.39 for the budgets contracts, the Trade Router and the Safe Module, except that DEX Budgets is optimized for 200 runs rather than 1, as their test chains don't
 apply the contract size limit), and only for these. Its root is `contracts/fuzz/`, so that Slither, which looks for a
 framework's config from `contracts/` upwards, doesn't build with it. `fuzz/contracts` and `fuzz/node_modules` are links
 to `contracts/`'s, and `fuzz/test/` links each invariant suite (`scripts/medusa.mjs write` makes those links). The

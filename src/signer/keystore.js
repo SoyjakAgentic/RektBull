@@ -23,7 +23,7 @@ const logger = require('../config/logger');
 const ledger = require('./ledger');
 const { kmsClient, wrapping, N } = require('../trade/kmsSigner'); // KMS is reached only through kmsSigner.js
 
-const VENUES = { hyperliquid: /^hl-agent-[0-9a-f]{32}$/, gmx: /^gmx-sub-[0-9a-f]{32}$/ };
+const VENUES = { hyperliquid: /^hl-agent-[0-9a-f]{32}$/, gmx: /^gmx-sub-[0-9a-f]{32}$/, aster: /^aster-agent-[0-9a-f]{32}$/ };
 const WRAP_KEY = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]{1,63}\/cryptoKeys\/[A-Za-z0-9_-]{1,63}$/;
 const ACCOUNT = /^[0-9]{1,18}$/;
 const ADDR = /^0x[0-9a-f]{40}$/;
