@@ -34,6 +34,8 @@
 const crypto = require('crypto');
 const { ethers } = require('ethers');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
+const ORDER_TABLES = ['polymarket_auto_orders', 'polymarket_copy_orders']; // the orders the key places
 const env = require('../config/env');
 const logger = require('../config/logger');
 const pm = require('../providers/polymarket');
@@ -180,15 +182,15 @@ async function reconcile() {
          ELSE 'Never sent: RektBull stopped before sending it.' END
      WHERE status = 'sending' AND order_hash IS NULL AND created_at < now() - interval '10 minutes'`);
   await db.query(`UPDATE polymarket_copy_orders SET status = 'unknown', unknown_at = now() - interval '2 minutes', error = 'RektBull stopped while sending it: it may have filled. RektBull is checking.' WHERE status = 'sending' AND order_hash IS NOT NULL AND created_at < now() - interval '10 minutes'`);
-  for (const table of ['polymarket_auto_orders', 'polymarket_copy_orders']) {
+  for (const table of ORDER_TABLES) {
     // In no fixed order: a few orders Polymarket can't answer about yet mustn't hold up reading back everyone else's.
-    const { rows } = await db.query(`SELECT * FROM ${table} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
+    const { rows } = await db.query(`SELECT * FROM ${ident(table, ORDER_TABLES)} WHERE status = 'unknown' AND unknown_at < now() - interval '1 minute' ORDER BY random() LIMIT 10`);
     for (const r of rows) {
       try {
         const o = r.order_hash ? await getOrder(r.order_hash) : null;
         if (!o) {
           if (Date.now() - new Date(r.unknown_at).getTime() > 3600000) {
-            await db.query(`UPDATE ${table} SET status = 'failed', filled_usd = 0, error = 'Polymarket has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
+            await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = 'failed', filled_usd = 0, error = 'Polymarket has no record of this order: it was never placed.' WHERE id = $1 AND status = 'unknown'`, [r.id]);
           }
           continue;
         }
@@ -196,10 +198,10 @@ async function reconcile() {
         if (!out) continue;
         const filled = out.shares > 0;
         if (table === 'polymarket_copy_orders') {
-          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, filled_shares = $4, clob_order_id = COALESCE(clob_order_id, $5), error = NULL WHERE id = $1 AND status = 'unknown'`,
+          await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = $2, filled_usd = $3, filled_shares = $4, clob_order_id = COALESCE(clob_order_id, $5), error = NULL WHERE id = $1 AND status = 'unknown'`,
             [r.id, filled ? 'filled' : 'unfilled', out.usd, out.shares, r.order_hash]);
         } else {
-          await db.query(`UPDATE ${table} SET status = $2, filled_usd = $3, clob_order_id = COALESCE(clob_order_id, $4), error = $5 WHERE id = $1 AND status = 'unknown'`,
+          await db.query(`UPDATE ${ident(table, ORDER_TABLES)} SET status = $2, filled_usd = $3, clob_order_id = COALESCE(clob_order_id, $4), error = $5 WHERE id = $1 AND status = 'unknown'`,
             [r.id, filled ? 'filled' : 'unfilled', out.usd, r.order_hash, filled ? 'It filled after a delay; the automation fee wasn\'t charged on it.' : null]);
         }
       } catch (err) {
