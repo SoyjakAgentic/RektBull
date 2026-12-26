@@ -51,8 +51,12 @@ function router() {
   // The trade service asks for a grant's agent key to be made (it gets the address) and shredded (signer/keystore.js).
   r.post('/internal/signer/hl/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'hyperliquid' })));
   r.post('/internal/signer/hl/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'hyperliquid' })));
+  // An HSM key's end, told before the trade service disables its version in KMS: it never signs again (SG2-7).
+  r.post('/internal/signer/hl/keys/end', caller(signers), answer(b => policy.endHsmKey(b)));
   // GMX automatic trading (signer/gmx.js): the same, for a grant's GMX subaccount key.
   r.post('/internal/signer/gmx/sign', caller(signers), answer(b => gmx.sign(b)));
+  // Sent again, as signed, by this service only (it keeps what it signs; SG2-6).
+  r.post('/internal/signer/gmx/rebroadcast', caller(signers), answer(b => gmx.rebroadcast(b)));
   r.post('/internal/signer/gmx/terms', caller(termsSenders), answer(b => gmx.receiveTerms(b)));
   r.post('/internal/signer/gmx/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'gmx' })));
   r.post('/internal/signer/gmx/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'gmx' })));

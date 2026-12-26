@@ -82,7 +82,7 @@ async function granted(s) {
   return { a, agent, g };
 }
 
-test.after(() => DB && require('../src/config/db').getPool().end());
+test.after(async () => { await audit.end(); if (DB) await require('../src/config/db').getPool().end(); });
 
 test('an approval is refused, never kept waiting, while the owner\'s reshred holds its lock', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
@@ -383,15 +383,16 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
     if (fail) throw new Error(fail);
     if (req.url.includes('metadata.google.internal')) return { access_token: 'token' };
     const from = /timestamp>="([^"]+)"/.exec(req.data.filter)[1].slice(0, 10);
+    if (/UpdateCryptoKeyVersion/.test(req.data.filter)) return { entries: [] }; // no key version enabled again
     return { entries: /data_access/.test(req.data.filter) ? kmsLog.filter(e => e.day === from).map(e => e.entry) : imports.filter(e => e.day === from).map(e => e.entry) };
   });
   t.after(() => audit.setTransportForTests(null));
-  const runs = async () => (await s.db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, kms_count, logged_count, unmatched, error, notified_at FROM kms_audit_runs ORDER BY day`)).rows;
+  const runs = async () => (await s.db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, kms_count, logged_count, unmatched, error, notified_at FROM kms_audit.runs ORDER BY day`)).rows;
   const alerts = async () => (await s.db.query(`SELECT title, detail FROM monitor_alerts WHERE kind = 'kms_audit' ORDER BY created_at`)).rows;
 
   // Two signatures asked for and made two days before yesterday: every day matches, each checked once.
   const at = new Date(day(2).getTime() + 3600000);
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:x:order', $2), ($1, '0x02', 'hl:x:order', $2)`, [agent, at]);
+  await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, key_version, signed_at) VALUES ($1, $1, '0x01', 'order', '{}', $3, $2), ($1, $1, '0x02', 'order', '{}', $3, $2)`, [agent, at, k.key_version]); // the signing service's own record
   kmsLog = [sig(k.key_version, at), sig(k.key_version, at)];
   let out = await audit.tick({ now });
   assert.deepEqual(out.map(r => [r.day, r.kms_count, r.logged_count, r.unmatched.length]),
@@ -401,7 +402,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.deepEqual(await audit.tick({ now }), [], 'each day once');
 
   // Automatic trading switched off on the worker: the check still runs.
-  await s.db.query('DELETE FROM kms_audit_runs');
+  await s.db.query('DELETE FROM kms_audit.runs');
   const env = require('../src/config/env');
   const was = env.hlAutoEnabled;
   env.hlAutoEnabled = false;
@@ -410,10 +411,10 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
 
   // A signature asked for at 23:59 and made then counts once: one KMS made at 00:01 the next day that RektBull didn't
   // ask for is found, though RektBull's request sits within 5 minutes of that day too.
-  await s.db.query('DELETE FROM kms_audit_runs');
+  await s.db.query('DELETE FROM kms_audit.runs');
   const late = new Date(day(1).getTime() - 60000); // 23:59, the end of the day two before yesterday
   const early = new Date(day(1).getTime() + 60000); // 00:01, the day before yesterday
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x03', 'hl:x:order', $2)`, [agent, late]);
+  await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, key_version, signed_at) VALUES ($1, $1, '0x03', 'order', '{}', $3, $2)`, [agent, late, k.key_version]);
   kmsLog.push(sig(k.key_version, late), sig(k.key_version, early));
   out = await audit.tick({ now });
   const flagged = out.filter(r => r.unmatched.length);
@@ -426,14 +427,14 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at), 'the alert went out');
 
   // A key on the ring RektBull doesn't know, and a key import: both found.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   kmsLog = kmsLog.slice(0, 3).concat([sig(`${RING}/cryptoKeys/stray/cryptoKeyVersions/1`, at)]);
   imports = [sig(`${RING}/importJobs/j1`, at)];
   out = await audit.tick({ now });
   assert.deepEqual(out.find(r => r.unmatched.length).unmatched.map(u => u.why.slice(0, 12)), ['a key on the', 'a key import']);
 
   // Two days with signatures RektBull didn't ask for, found in one pass: the owners are told of each day.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   const kept = [kmsLog, imports];
   imports = [];
   kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(3).getTime() + 3600000)), sig(k.key_version, new Date(day(0).getTime() + 3600000))]);
@@ -445,7 +446,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   [kmsLog, imports] = kept;
 
   // Alerting fails: the day is recorded, and the owners are told on a later pass.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   const owners = require('../src/alerts/owners');
   const alertOwners = owners.alertOwners;
   owners.alertOwners = async () => { throw new Error('connection terminated'); };
@@ -457,7 +458,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.ok((await runs()).every(r => r.unmatched.length === 0 || r.notified_at));
 
   // The alert is stored but queueing it for delivery fails: the next pass queues it, then marks the day told.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   const dispatch = require('../src/alerts/dispatch');
   const enqueue = dispatch.enqueue;
   const queued = [];
@@ -472,7 +473,7 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
 
   // The log can't be read for a while: the owners are told, nothing after the first unchecked day is recorded, and every
   // day is checked once it can be read again.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   imports = [];
   kmsLog = kmsLog.slice(0, 3);
   fail = 'no metadata server';
@@ -486,8 +487,8 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.ok((await runs()).every(r => !r.error));
 
   // A request logged but never signed (its run stopped first) is no credit for a signature KMS makes days later.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x04', 'hl:x:order', $2)`, [agent, new Date(day(3).getTime() + 7200000)]);
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, key_version, signed_at) VALUES ($1, $1, '0x04', 'order', '{}', $3, $2)`, [agent, new Date(day(3).getTime() + 7200000), k.key_version]);
   kmsLog = kmsLog.slice(0, 3).concat([sig(k.key_version, new Date(day(0).getTime() + 3 * 3600000))]);
   out = await audit.tick({ now });
   assert.deepEqual(out.filter(r => r.unmatched.length).map(r => r.day), [day(0).toISOString().slice(0, 10)], 'the later signature is found');
@@ -523,8 +524,8 @@ test('the daily check runs before any agent key is made, and a day too big to co
 
   // Checked from the first day already checked: the day before yesterday's log can't be counted to the end (more
   // pages than the check reads). It's reported as unmatched, and the days after it are still checked.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
-  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit.runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
   pages = { [iso(1)]: 60 };
   out = await audit.tick({ now });
   assert.deepEqual(out.map(r => r.day), [iso(1), iso(0)]);
@@ -535,14 +536,14 @@ test('the daily check runs before any agent key is made, and a day too big to co
   // That day's keys' counts are short, so the next day is counted afresh: the short count doesn't hide a signature
   // RektBull didn't ask for. Here the key's two requests that day, one at 23:58, were signed in the part not read, and
   // KMS signs once more the next day, unasked.
-  await s.db.query('DELETE FROM kms_audit_runs'); await s.db.query('DELETE FROM monitor_alerts');
-  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
+  await s.db.query(`INSERT INTO kms_audit.runs (day, kms_count, logged_count) VALUES ($1, 0, 0)`, [day(2)]);
   const { agent } = await granted(s);
   const { rows: [k] } = await s.db.query('SELECT * FROM hl_agent_keys WHERE address = $1', [agent]);
   await s.db.query('UPDATE hl_agent_keys SET created_at = $2 WHERE id = $1', [k.id, new Date(day(2).getTime() + 3600000)]);
-  await s.db.query('DELETE FROM key_signatures WHERE signer = $1', [agent]);
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:x:order', $2), ($1, '0x02', 'hl:x:order', $3)`,
-    [agent, new Date(day(1).getTime() + 12 * 3600000), new Date(day(0).getTime() - 120000)]);
+  await s.db.query('DELETE FROM signer.hl_signatures WHERE agent = $1', [agent]);
+  await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, key_version, signed_at) VALUES ($1, $1, '0x01', 'order', '{}', $4, $2), ($1, $1, '0x02', 'order', '{}', $4, $3)`,
+    [agent, new Date(day(1).getTime() + 12 * 3600000), new Date(day(0).getTime() - 120000), k.key_version]);
   pages = { [iso(1)]: 60 };
   logs = { [iso(0)]: [k.key_version] };
   out = await audit.tick({ now });
@@ -558,7 +559,7 @@ test('the daily check runs before any agent key is made, and a day too big to co
 
   // A day only too big to count shows nothing unasked: the owners are told to look, not to stop all signing.
   await s.db.query('DELETE FROM monitor_alerts');
-  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, 1, 0, $2, $3)`,
+  await s.db.query(`INSERT INTO kms_audit.runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, 1, 0, $2, $3)`,
     [day(3), JSON.stringify({ [k.key_version]: 1 }), JSON.stringify([{ key_version: RING, truncated: 'signatures', kms: 50000, logged: 0, why: 'more than 50000 signatures on the ring that day' }])]);
   await audit.tick({ now: new Date(now.getTime() + DAY) });
   const [told] = (await s.db.query(`SELECT title, detail FROM monitor_alerts WHERE kind = 'kms_audit'`)).rows;

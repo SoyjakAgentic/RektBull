@@ -83,6 +83,25 @@ steps:
     args: ['build', '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA', '.']
   - name: gcr.io/cloud-builders/docker
     args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA']
+  # The schema before any service of this build: both schemas' migrations, then the database users' rights
+  # (deploy/db-grants.sql), by the migration job under the migration user, which no running service holds (docs/DEPLOY.md,
+  # "The database users"). The services only check at start that every migration ran.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - deploy
+      - rektbull-migrate
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/rektbull:$SHORT_SHA
+      - --region=${_REGION}
+      - --service-account=rektbull-migrate@$PROJECT_ID.iam.gserviceaccount.com
+      - --update-env-vars=SERVICE_ROLE=migrate,BUILD_ID=$SHORT_SHA
+      - --set-secrets=DATABASE_URL=rektbull-migrations-database-url:latest
+      - --max-retries=0
+      - --task-timeout=600
+      - --execute-now
+      - --wait
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
     args:
@@ -122,7 +141,7 @@ steps:
       - --no-cpu-throttling
       - --service-account=rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com
       - --update-env-vars=SERVICE_ROLE=worker,BUILD_ID=$SHORT_SHA
-      - --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
+      - --set-secrets=DATABASE_URL=rektbull-database-url:latest,KMS_AUDIT_DATABASE_URL=rektbull-kms-audit-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ANTHROPIC_API_KEY=rektbull-anthropic-api-key:latest,CDP_API_KEY_ID=rektbull-cdp-api-key-id:latest,CDP_API_KEY_SECRET=rektbull-cdp-api-key-secret:latest,ETHERSCAN_API_KEY=rektbull-etherscan-api-key:latest,BLOCKSCOUT_API_KEY=rektbull-blockscout-api-key:latest,TELEGRAM_BOT_TOKEN=rektbull-telegram-bot-token:latest,RESEND_API_KEY=rektbull-resend-api-key:latest,VAPID_PRIVATE_KEY=rektbull-vapid-private-key:latest,NOWPAYMENTS_API_KEY=rektbull-nowpayments-api-key:latest,NOWPAYMENTS_IPN_SECRET=rektbull-nowpayments-ipn-secret:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
     args:
@@ -154,7 +173,7 @@ steps:
           --max-instances=2 \
           --service-account=rektbull-checks@$PROJECT_ID.iam.gserviceaccount.com \
           --update-env-vars=SERVICE_ROLE=checks,BUILD_ID=$SHORT_SHA \
-          --set-secrets=DATABASE_URL=rektbull-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ZEROEX_API_KEY=rektbull-zeroex-api-key:latest
+          --set-secrets=DATABASE_URL=rektbull-checks-database-url:latest,JWT_SECRET=rektbull-jwt-secret:latest,ZEROEX_API_KEY=rektbull-zeroex-api-key:latest
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: bash
     args:

@@ -72,7 +72,7 @@ async function hlSetup(t, { hsm = false } = {}) {
   const user = ethers.Wallet.createRandom();
   const wallet = user.address.toLowerCase();
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  const s = { db, ledger, user, wallet, openOrders: [] };
+  const s = { db, ledger, user, wallet, openOrders: [], statusOf: () => null };
   hl._reset();
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') throw new Error('the signing service never sends anything');
@@ -82,7 +82,7 @@ async function hlSetup(t, { hsm = false } = {}) {
       perpDexs: [null, { name: 'xyz', fullName: 'XYZ', deployer: '0x' + '77'.repeat(20) }],
       extraAgents: [{ name: 'rektbull-auto', address: s.agent, validUntil: Date.now() + DAY }],
       userRole: body.user === s.agent ? { role: 'agent', data: { user: wallet } } : { role: 'missing' },
-      orderStatus: { status: 'unknownOid' },
+      orderStatus: s.statusOf(body.oid) || { status: 'unknownOid' },
     }[body.type];
     return v !== undefined ? v : hlSigner.answer(body, META, { leverage: { type: 'isolated', value: 2 } });
   });
@@ -101,13 +101,17 @@ async function hlSetup(t, { hsm = false } = {}) {
   };
   return s;
 }
-const hlClose = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', ...o });
+// Every automatic order carries a client order id (the trade service's do): what a later cancel is checked against.
+const hlClose = (o = {}) => H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.997)), sz: '0.004', reduceOnly: true, tif: 'Ioc', cloid: H.cloid(), ...o });
+// Hyperliquid's orderStatus for a resting order with this id and client id.
+const resting = (oid, cloid) => ({ status: 'order', order: { order: { coin: 'BTC', oid, cloid, side: 'A', limitPx: String(MARK * 0.9), sz: '0.004', origSz: '0.004' }, status: 'open' } });
 
 test('SG2-3: Hyperliquid: a cancel of the user\'s own order (not one this service signed) is never signed', { skip }, async t => {
   const s = await hlSetup(t);
   // The user's own stop-loss, placed from the Perps page with their own wallet: no automatic order ever had this id.
   const USERS_STOP = 9001;
   const USERS_CLOID = '0x' + 'ee'.repeat(16);
+  s.statusOf = oid => (oid === USERS_STOP ? resting(USERS_STOP, USERS_CLOID) : null);
   s.openOrders = [{ coin: 'BTC', oid: USERS_STOP, cloid: USERS_CLOID, side: 'A', limitPx: String(MARK * 0.9), sz: '0.5', origSz: '0.5', isTrigger: true, triggerPx: String(MARK * 0.92), orderType: 'Stop Market', reduceOnly: true, timestamp: Date.now() - DAY }];
   const signed = [];
   for (const [name, action] of [
@@ -123,6 +127,11 @@ test('SG2-3: Hyperliquid: a cancel of the user\'s own order (not one this servic
 test('SG2-5a: Hyperliquid: lowering HL_AUTO_MAX_LEVERAGE never blocks a close for terms already signed', { skip }, async t => {
   const s = await hlSetup(t);
   assert.ok((await s.sign(H.orderAction([hlClose()]))).payload.signature, 'a close is signed');
+  // A stop-loss automatic trading placed (signed here), resting on Hyperliquid as order 1.
+  const STOP_CLOID = H.cloid();
+  const stopPx = String(Math.round(MARK * 0.95));
+  assert.ok((await s.sign(H.orderAction([H.orderWire({ asset: BTC, isBuy: false, px: String(Math.round(MARK * 0.9)), sz: '0.004', reduceOnly: true, trigger: { triggerPx: stopPx, isMarket: true, tpsl: 'sl' }, cloid: STOP_CLOID })]))).payload.signature, 'its stop-loss is signed');
+  s.statusOf = oid => (oid === 1 ? resting(1, STOP_CLOID) : null);
   // The owner lowers the signing service's cap (10x to 3x) below the 5x these terms were signed with.
   withEnv(t, { hlAutoMaxLeverage: 3 });
   const r = await s.sign(H.orderAction([hlClose()])).catch(err => err);
@@ -133,7 +142,7 @@ test('SG2-5a: Hyperliquid: lowering HL_AUTO_MAX_LEVERAGE never blocks a close fo
 
 test('SG2-5b: Hyperliquid: taking a HIP-3 dex off HL_AUTO_HIP3_DEXES never blocks closing a position on it', { skip }, async t => {
   const s = await hlSetup(t);
-  const close = () => s.sign(H.orderAction([H.orderWire({ asset: XYZ_TSLA, isBuy: false, px: '249', sz: '1', reduceOnly: true, tif: 'Ioc' })]));
+  const close = () => s.sign(H.orderAction([H.orderWire({ asset: XYZ_TSLA, isBuy: false, px: '249', sz: '1', reduceOnly: true, tif: 'Ioc', cloid: H.cloid() })]));
   assert.ok((await close()).payload.signature, 'a close on xyz is signed while xyz is reviewed for automatic trading');
   // The owner takes xyz off the reviewed list (say, its review found a problem): exactly when its positions must close.
   withEnv(t, { hlAutoHip3Dexes: [] });
@@ -243,7 +252,7 @@ test('SG2-2: Aster: a LIMIT order that is not reduce-only gets every open check,
 
 test('SG2-5c: Aster: lowering ASTER_AUTO_MAX_LEVERAGE never blocks a close or a cancel for terms already signed', { skip }, async t => {
   const s = await asterSetup(t);
-  const stop = () => s.req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: cid() });
+  const stop = () => s.req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: cid() });
   await stop();
   withEnv(t, { asterAutoMaxLeverage: 3 }); // under the 5x the user signed
   const r = await stop().catch(err => err);
@@ -279,15 +288,17 @@ async function gmxSetup(t) {
   keystore.setClientForTests(fakeKms());
   t.after(() => keystore.setClientForTests(null));
   const user = ethers.Wallet.createRandom();
-  const s = { user, account: user.address.toLowerCase(), positions: [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }], balance: 10n ** 16n, nonce: 0 };
+  const s = { user, account: user.address.toLowerCase(), positions: [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }], balance: 10n ** 16n, nonce: 0, sent: [] };
   S.status = async () => ({ listed: true, expires_at: Math.floor(Date.now() / 1000) + 20 * 86400, max_count: 100, count: 3, top_up: 0n, disabled: false });
   gmxMarkets.market = async a => (String(a).toLowerCase() === ETH ? { market: ETH, symbol: 'ETH', min_price: PX, max_price: PX + PX / 10000n, price_at: Date.now() - 1000, liquidity_long_usd: 30e6, liquidity_short_usd: 30e6 } : null);
   chain.settings = async () => ({ UI_FEE_FACTOR: 5n * 10n ** 26n, MAX_UI_FEE_FACTOR: 10n ** 27n });
   chain.positions = async () => s.positions;
   chain.orders = async () => [];
-  rpc.evmRpc = async (_c, method) => {
+  rpc.evmRpc = async (_c, method, params) => {
     if (method === 'eth_getBalance') return '0x' + s.balance.toString(16);
     if (method === 'eth_getTransactionCount') return '0x' + s.nonce.toString(16);
+    if (method === 'eth_estimateGas') return '0x7a120'; // Arbitrum's transfer, L1 data included
+    if (method === 'eth_sendRawTransaction') { s.sent.push(params[0]); return ethers.keccak256(params[0]); }
     throw new Error(`unexpected ${method}`);
   };
   s.keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
@@ -308,12 +319,12 @@ test('SG2-5d: GMX: lowering GMX_AUTO_MAX_LEVERAGE never blocks a close or the sw
   await s.sendTerms({ maxLeverage: 5 });
   const close = () => s.gmx.sign(s.base('close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE) }));
   const sweep = () => s.gmx.sign(s.base('sweep', { value: String(s.balance - 21000n * 100000000n) }, { gas_limit: 21000 }));
-  assert.ok((await close()).raw);
+  assert.ok((await close()).tx_hash);
   withEnv(t, { gmxAutoMaxLeverage: 3 }); // under the 5x the user signed
   const refusedNow = [];
   for (const [name, fn] of [['close', close], ['sweep', sweep]]) {
     const r = await fn().catch(err => err);
-    if (!r?.raw) refusedNow.push(`${name}: ${r?.code}: ${r?.message}`);
+    if (!r?.tx_hash) refusedNow.push(`${name}: ${r?.code}: ${r?.message}`);
   }
   assert.deepEqual(refusedNow, [], 'stopping (and returning the user\'s gas float) was blocked by a lower setting');
 });
@@ -322,14 +333,22 @@ test('SG2-6: GMX: a signed open never goes back to the trade service to be held 
   const s = await gmxSetup(t);
   await s.sendTerms({ maxTradeUsd: 500 });
   const r = await s.gmx.sign(s.base('open', { market: ETH, is_long: true, size_usd: '400', collateral_usdc: String(USDC(100)), acceptable_price: String((PX * 10030n) / 10000n), execution_fee: String(FEE) }));
-  // The trade service keeps r.raw and sends nothing. The user then tightens the terms to $10 a trade, a minute later.
-  await s.sendTerms({ maxTradeUsd: 10, maxDayUsd: 10, issuedAt: Date.now() + 60000 });
-  const tx = ethers.Transaction.from(r.raw);
+  // The signing service sent it itself: the trade service gets its hash, never the signed transaction to hold.
+  assert.equal(r.raw, undefined, 'the signed transaction went back to the trade service');
+  assert.equal(s.sent.length, 1);
+  assert.equal(ethers.keccak256(s.sent[0]), r.tx_hash);
+  const tx = ethers.Transaction.from(s.sent[0]);
   const order = S.ROUTER.parseTransaction({ data: S.ROUTER.parseTransaction({ data: tx.data }).args[0][1] }).args[1];
-  // Still the key's next nonce (nothing else was mined), signed by the key, for $400: valid for as long as GMX lists the
-  // key (up to 30 days), whatever the user signed since, until the user's wallet removes the key on GMX.
-  const stillLands = tx.nonce === s.nonce && tx.from.toLowerCase() === s.sub && order.numbers.sizeDeltaUsd === USD(400);
-  assert.ok(!stillLands, 'the signing service handed out a $400 open that the trade service can still send under $10 terms');
+  assert.equal(order.numbers.sizeDeltaUsd, USD(400));
+  // Not mined (the key's nonce is still 0). The user then tightens the terms to $10 a trade, a minute later.
+  await s.sendTerms({ maxTradeUsd: 10, maxDayUsd: 10, issuedAt: Date.now() + 60000 });
+  // The open is replaced at its nonce by a transfer of nothing to the account, at a higher fee: it can't land now.
+  const rep = ethers.Transaction.from(s.sent.at(-1));
+  const replaced = s.sent.length === 2 && rep.nonce === tx.nonce && rep.from.toLowerCase() === s.sub && rep.to.toLowerCase() === s.account
+    && rep.value === 0n && rep.data === '0x' && rep.maxFeePerGas > tx.maxFeePerGas && rep.maxPriorityFeePerGas > tx.maxPriorityFeePerGas;
+  assert.ok(replaced, 'the $400 open signed under the old terms can still land under the $10 terms');
+  // Nor is it sent again from the signing service.
+  await assert.rejects(s.gmx.rebroadcast({ subaccount: s.sub, tx_hash: r.tx_hash }), err => err.code === 'stale_open');
 });
 
 /* ── The daily KMS check (as test/hlAgentKeyEnvelope.test.js) ── */
@@ -341,7 +360,8 @@ async function auditSetup(t) {
   const kms = fakeKms();
   agentKeys.setClientForTests(kms);
   t.after(() => agentKeys.setClientForTests(null));
-  await hlSigner.freshLedger(t);
+  const ledger = await hlSigner.freshLedger(t);
+  await ledger.migrate();
   await db.query('INSERT INTO accounts (wallet) VALUES ($1)', [OWNER]);
   const { rows: [a] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [ethers.Wallet.createRandom().address.toLowerCase()]);
   const agent = await agentKeyFor(a);
@@ -360,16 +380,19 @@ async function auditSetup(t) {
     return { entries: [] }; // no AsymmetricSign on the ring, no import
   });
   t.after(() => audit.setTransportForTests(null));
-  // That day: the signing service signed once with the account's sealed key (one row, one Decrypt), and someone else
-  // with the wrap key's Decrypt opened sealed keys twice more: three Decrypts in KMS's log.
+  t.after(() => audit.end());
+  // That day: the signing service signed once with the account's sealed key (its own record, and the public log, as it
+  // does: one Decrypt), and someone else with the wrap key's Decrypt opened sealed keys twice more: three Decrypts in
+  // KMS's log.
   const at = new Date(day.getTime() + 3600000);
+  await ledger.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, signed_at) VALUES ($1, $2, '0x01', 'open', '{}', $3)`, [agent, a.wallet, at]);
   await db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0x01', 'hl:open:order', $2)`, [agent, at]);
   decrypts.push(iso(day), iso(day), iso(day));
   // The check itself, as the worker runs it for that day (check() writes nothing): without anyone's help it sees the
   // two extra Decrypts. Each test below shows a write another service can make that takes that alarm away.
   const control = await audit.check(audit.dayBefore(new Date(day.getTime() + DAY + 3600000)));
   assert.ok(control.unmatched.some(u => u.excess === 2), `control: the check flags the day on its own (${JSON.stringify(control.unmatched)})`);
-  return { db, audit, now, day: iso(day), at };
+  return { db, ledger, audit, now, day: iso(day), at };
 }
 
 test('SG2-4a: the KMS check: rows another service adds to key_signatures never hide Decrypts nobody signed with', { skip }, async t => {
@@ -386,8 +409,15 @@ test('SG2-4a: the KMS check: rows another service adds to key_signatures never h
 
 test('SG2-4b: the KMS check: a row another service writes in kms_audit_runs never stops a day from being checked', { skip }, async t => {
   const s = await auditSetup(t);
-  // The same database user writes the check's own results: a clean row for the day, written before the worker gets to it.
-  await s.db.query(`INSERT INTO kms_audit_runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, 1, 1, '{}', '[]')`, [s.day]);
+  // The database users as in production (deploy/db-grants.sql): the app's (the trade service, the API, the worker's
+  // other jobs) and the signing service's can't write the check's results, so neither can mark the day checked.
+  const roles = await require('./helpers/dbRoles').withRoles(t, s.db);
+  for (const role of ['app', 'signer', 'checks']) {
+    await assert.rejects(roles.query(role, `INSERT INTO kms_audit.runs (day, kms_count, logged_count, kms_by_key, unmatched) VALUES ($1, 1, 1, '{}', '[]')`, [s.day]),
+      err => err.code === '42501', `${role} wrote the check's results`);
+    // Nor add to the signing service's record the check counts (only the signing service writes it).
+    if (role !== 'signer') await assert.rejects(roles.query(role, `INSERT INTO signer.hl_signatures (agent, account, digest, kind, action) VALUES ('0x', '0x', '0x', 'open', '{}')`), err => err.code === '42501', `${role} wrote the signing service's record`);
+  }
   const out = await s.audit.tick({ now: s.now });
   const r = out.find(x => x.day === s.day);
   assert.ok(r?.unmatched?.some(u => u.excess >= 2), `the day with two Decrypts nobody signed with was never checked (${JSON.stringify(out)})`);

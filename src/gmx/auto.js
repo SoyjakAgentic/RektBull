@@ -567,7 +567,7 @@ async function hlOpenChecks(row) {
   return {};
 }
 
-/** Sends one queued row: checks what only the trade service decides, then asks the signing service and broadcasts. */
+/** Sends one queued row: checks what only the trade service decides, then asks the signing service (which sends it). */
 async function execute(row) {
   const { rows: [g] } = await db.query('SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g JOIN accounts a ON a.id = g.account_id WHERE g.id = $1', [row.grant_id]);
   const age = Date.now() - new Date(row.created_at).getTime();
@@ -680,17 +680,17 @@ async function execute(row) {
     if (err.refused && row.kind === 'open') return fail(row, `Not sent: RektBull's signing service refused it: ${err.message}`);
     return later(row, `Waiting: ${err.message}`);
   }
-  await db.query(`UPDATE gmx_auto_intents SET status = 'sent', raw = $2, tx_hash = $3, sent_at = now(), error = NULL WHERE id = $1`, [row.id, signed.raw, signed.tx_hash]);
-  await broadcast(signed.raw);
+  // The signing service sent it already (it keeps what it signs: this service never holds a signed transaction).
+  await db.query(`UPDATE gmx_auto_intents SET status = 'sent', tx_hash = $2, sent_at = now(), error = NULL WHERE id = $1`, [row.id, signed.tx_hash]);
   return { id: row.id, status: 'sent', tx_hash: signed.tx_hash };
 }
 
-/** Sends a signed transaction (again only ever as it is); an answer that it's known or used is no error here. */
-async function broadcast(raw) {
+/** Asks the signing service to send a transaction it signed again (as signed); a refusal or failure is only logged. */
+async function rebroadcast(subaccount, txHash) {
   try {
-    await rpc.evmRpc(C.CHAIN, 'eth_sendRawTransaction', [raw]);
+    await signer().gmxRebroadcast({ subaccount, tx_hash: txHash });
   } catch (err) {
-    if (!/already known|nonce too low|known transaction/i.test(String(err.message))) logger.warn('gmx auto: broadcast failed; read back next pass', { error: err.message });
+    logger.warn('gmx auto: not sent again; read back next pass', { tx: txHash, error: err.message });
   }
 }
 
@@ -724,7 +724,7 @@ async function readBack(row) {
     // mined or the key's nonce is taken by another). Sent again as signed, except an open once the grant has ended or
     // its signal is stale: that one is left to land or be replaced, never pushed.
     const pushOpen = row.kind !== 'open' || (g.status === 'active' && Date.now() - new Date(row.created_at).getTime() <= STALE_MS);
-    if (age > REBROADCAST_MS && pushOpen) await broadcast(row.raw);
+    if (age > REBROADCAST_MS && pushOpen) await rebroadcast(g.subaccount, row.tx_hash);
     return { id: row.id, status: 'sent' };
   }
   if (Number(receipt.status) !== 1) return fail(row, 'Not sent: the transaction was refused onchain.');
@@ -843,16 +843,16 @@ async function cleanup() {
           // Its nonce taken by another of the key's transactions, or long unmined: a new sweep, at the key's next nonce
           // (only ever to the same wallet, so whichever lands, the other can only fail).
           if (used > Number(g.sweep_nonce) || age > NEVER_MINED_MS) {
-            await db.query('UPDATE gmx_auto_grants SET sweep_tx = NULL, sweep_raw = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
+            await db.query('UPDATE gmx_auto_grants SET sweep_tx = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
           } else if (age > REBROADCAST_MS) {
-            await broadcast(g.sweep_raw); // the next pass reads it again
+            await rebroadcast(g.subaccount, g.sweep_tx); // the next pass reads it again
           }
           continue;
         }
         // Mined. What's left is read at its block (nothing else of the key's is in flight): a sweep pays less than its
         // fee cap, so a residue over a sweep's cost is swept too, in the next pass.
         const balance = BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getBalance', [g.subaccount, rc.blockNumber]));
-        await db.query('UPDATE gmx_auto_grants SET swept_at = now(), sweep_tx = NULL, sweep_raw = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
+        await db.query('UPDATE gmx_auto_grants SET swept_at = now(), sweep_tx = NULL, sweep_nonce = NULL, sweep_sent_at = NULL WHERE id = $1 AND sweep_tx = $2', [g.id, g.sweep_tx]);
         if (balance > DUST_WEI) continue;
         await shred(g);
         continue;
@@ -864,12 +864,15 @@ async function cleanup() {
         if (balance <= DUST_WEI) { await shred(g); continue; }
         // Arbitrum's gas for a transfer is more than 21,000 (it carries the L1 data cost): GMX's chain is asked.
         const gas = await gasFor(g.subaccount, { to: g.wallet, data: '0x', value: 1n });
+        // Anything of the key's still unmined (a stuck open) is replaced by the sweep, at its nonce and the fee cap: the
+        // grant's end never waits behind it, and it can't land after.
+        const mined = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, 'latest'])));
+        if (mined < gas.nonce) Object.assign(gas, { nonce: mined, max_fee_per_gas: env.gmxAutoMaxGasPriceWei.toString(), max_priority_fee_per_gas: '1' });
         const cost = BigInt(gas.gas_limit) * BigInt(gas.max_fee_per_gas);
         if (balance > cost + DUST_WEI) {
           const signed = await signer().gmxSign({ kind: 'sweep', account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: 'sweep', gas, sweep: { value: (balance - cost).toString() } });
-          // Kept before it's sent, so it's sent again (as signed) until it's mined.
-          await db.query('UPDATE gmx_auto_grants SET sweep_tx = $2, sweep_raw = $3, sweep_nonce = $4, sweep_sent_at = now() WHERE id = $1', [g.id, signed.tx_hash, signed.raw, gas.nonce]);
-          await broadcast(signed.raw);
+          // Sent by the signing service; its hash kept here, so it's asked to send it again (as signed) until it's mined.
+          await db.query('UPDATE gmx_auto_grants SET sweep_tx = $2, sweep_nonce = $3, sweep_sent_at = now() WHERE id = $1', [g.id, signed.tx_hash, gas.nonce]);
           continue; // shredded once it's mined
         }
       }

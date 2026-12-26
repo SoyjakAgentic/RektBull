@@ -111,9 +111,9 @@ orders for them, within the terms their wallet signed. The key is free.
   pass until it succeeds, and until then the key is still held, sealed, by the signing service. While a later grant of the same Aster account is on, reads use its key first, which Aster
   still lists as the account's. At most
   `HL_AGENT_KEYS_PER_ACCOUNT_DAY` keys an account a day, and `HL_AGENT_KEYS_MAX` open at once, counted with
-  Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`) and in
-  `key_signatures`, and matched daily against KMS's audit log (`src/hyperliquid/agentKeyAudit.js`: the wrap key's
-  Decrypts). The owner's `node scripts/hl-agent-keys.js shred 0x…` and `reshred` cover Aster's keys too.
+  Hyperliquid's. Every signature is logged first, in the signing service's record (`signer.aster_signatures`, which no other
+  service's database user can write) and in `key_signatures`, and matched daily against KMS's audit log from the signing
+  service's record (`src/hyperliquid/agentKeyAudit.js`: the wrap key's Decrypts). The owner's `node scripts/hl-agent-keys.js shred 0x…` and `reshred` cover Aster's keys too.
 - **The approval.** The user's wallet signs `ApproveAgent` for that key (name `rektbull-auto`): `canPerpTrade` true,
   `canSpotTrade` and `canWithdraw` false, **`ipWhitelist` set to RektBull's own outbound address**, shared by the trade
   and signing services (`ASTER_AGENT_IP_WHITELIST`; docs/DEPLOY.md, "A fixed outbound address"), for up to 30 days.
@@ -141,8 +141,10 @@ orders for them, within the terms their wallet signed. The key is free.
   higher still, only against bids over that, sold above the market: its dollar size at that fill can then be over the
   amount, never its size at the mark. Counted in its own record of what it signed, `signer.aster_opens`, exactly,
   never rounded to the cent, where an open Aster refuses stops counting), with the terms the trade service holds being the latest, never twice for one client order
-  id, and never against a position the other way; closes reduce-only (a limit within the band, or a stop-loss or
-  take-profit), which need no terms in force: stopping is never blocked; and cancels only of orders it placed. Every
+  id, and never against a position the other way; closes reduce-only (`reduceOnly=true`: a limit, immediate-or-cancel within the band, or a stop-loss or take-profit
+  triggered by the mark price, `workingType=MARK_PRICE`, on the side where it doesn't fire at once), which need no terms
+  in force: stopping is never blocked; never `closePosition`, which would close whatever the account holds in the
+  market, the user's own position too; and cancels only of orders it placed. Every
   order names its client order id, used once per market, and the signing service records it (`signer.aster_orders`,
   with what it signed) before signing; the record is removed if the order isn't signed or sent, or Aster refuses it.
   **Aster never sees the trade service's client id**: the signing service sends each order, and each read or cancel
@@ -172,7 +174,8 @@ orders for them, within the terms their wallet signed. The key is free.
   to an hour past the terms for an open, and is held to that only for opens. Closes and cancels, and the reads the
   trade service makes for a close (it says so), are protective in the signing service as in the trade service
   (`usage.protective`, docs/FREE_TIER.md): a provider's daily limit never refuses them. Whether an order is a close is
-  read from what's sent (`reduceOnly` or `closePosition`), never from a flag. Aster allows 2,400 request weight a
+  read from what's sent (`reduceOnly`), never from a flag; an automatic order never carries `closePosition` (the relay
+  and the signing service refuse it), and the user's own orders carry it only on a stop-loss or take-profit. Aster allows 2,400 request weight a
   minute per address, and the trade and signing services share one: unset, `ASTER_WEIGHT_PER_MINUTE` is 1,000 in the
   trade service and 650 in each of the signing service's two instances at most. Never a market order, a transfer or a withdrawal (the relay's rules, `relay.check` with `{ auto: true }`).
 - **The terms are enforced by the signing service, not onchain and not by Aster.** The page says so, and that the most a
@@ -184,7 +187,9 @@ orders for them, within the terms their wallet signed. The key is free.
   when the mark and index disagree by more; isolated margin, at most
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
-  Stops and take-profits are reduce-only. Every signature is written to `key_signatures` first (by the signing service).
+  Stops and take-profits are reduce-only, triggered by the mark price, and only on the side where they don't fire at
+  once. Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
+  `key_signatures` first.
 - **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
   markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
   key: the page shows its risk notice (a few trades can move the price; partial fills; an exit or stop-loss far past

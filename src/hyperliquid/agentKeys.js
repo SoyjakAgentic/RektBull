@@ -25,6 +25,8 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+// Keys made (with an address) first, and one refused last time after those not tried yet (retire, below).
+const RETIRE_ORDER = 'ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at';
 const env = require('../config/env');
 const logger = require('../config/logger');
 const { KmsSigner, kmsClient, keyRing } = require('../trade/kmsSigner');
@@ -254,11 +256,10 @@ async function retire() {
   // Each storage in its own batch: one whose service is down never holds up the other's. Keys made (with an address)
   // first, and one refused last time after those not tried yet: an id never made, refused while the signing service's
   // day is full, never holds up the shredding of a key that was made.
-  const order = 'ORDER BY address IS NULL, retire_tried_at NULLS FIRST, ended_at';
   const { rows } = await db.query(
-    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ${order} LIMIT 20)
+    `(SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'envelope' ${RETIRE_ORDER} LIMIT 20)
      UNION ALL
-     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ${order} LIMIT 20)`,
+     (SELECT * FROM hl_agent_keys WHERE disabled_at IS NULL AND status IN ('ended', 'unused', 'failed') AND storage = 'hsm' AND $1::boolean ${RETIRE_ORDER} LIMIT 20)`,
     [Boolean(ring())]);
   const tried = row => db.query('UPDATE hl_agent_keys SET retire_tried_at = now() WHERE id = $1', [row.id]).catch(() => {});
   for (const row of rows) {
@@ -277,6 +278,8 @@ async function retire() {
     try {
       // A request KMS never made has nothing to disable; one KMS made after this row's last read is found by its name.
       const version = row.key_version || `${keyName(row)}/cryptoKeyVersions/1`;
+      // The signing service records the end first, for good: a version enabled again in KMS later never signs (SG2-7).
+      await signerClient.endHsmKey({ key_version: version, why: `its grant ended (${row.status})` });
       try {
         await disable(version);
       } catch (err) {
@@ -318,7 +321,9 @@ async function signerAt(keyVersion, expected) {
   const m = new RegExp(`^${(ring() || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/cryptoKeys/(hl-agent-[0-9a-f]{32})/cryptoKeyVersions/1$`).exec(String(keyVersion || ''));
   if (!ring() || !m) no('That isn\'t an agent key on RektBull\'s key ring.', 503, 'agent_key_mismatch');
   // A version the owner disabled in KMS (to stop one account at once), or scheduled for destruction: the grant ends with
-  // it (the caller ends it on this code), so re-enabling the key never restarts trading under the same grant.
+  // it (the caller ends it on this code), and the signing service records the end for good the first time it sees it
+  // (signer/policy.js, signer.hl_key_ends), so enabling the version again never restarts trading under the same grant.
+  // Re-enabling is also an alarm in the daily KMS check (agentKeyAudit.js).
   const v = await keyRing.version(kms(), keyVersion);
   if (['DISABLED', 'DESTROY_SCHEDULED', 'DESTROYED'].includes(v?.state)) {
     no(`This grant's agent key is ${String(v.state).toLowerCase().replace('_', ' ')} in KMS.`, 409, 'agent_key_disabled');

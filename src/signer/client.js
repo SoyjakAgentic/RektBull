@@ -61,8 +61,12 @@ const makeKey = ({ key_id, account_id }) => call('/internal/signer/hl/keys', { k
 const shredKey = ({ key_id, account_id, reason }) => call('/internal/signer/hl/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'hyperliquid' }));
 
 const gmx = () => require('./gmx');
-/** GMX automatic trading (signer/gmx.js): a signed Arbitrum transaction { raw, tx_hash, checks }, and terms, keys as above. */
+/** GMX automatic trading (signer/gmx.js): an Arbitrum transaction signed and sent there ({ tx_hash, sent, checks }), sent again only by it, and terms, keys as above. */
+/** An HSM agent key's end, recorded before its KMS version is disabled: enabling it again never brings it back. */
+const endHsmKey = ({ key_version, why }) => call('/internal/signer/hl/keys/end', { key_version, why }, b => policy().endHsmKey(b));
+
 const gmxSign = req => call('/internal/signer/gmx/sign', req, b => gmx().sign(b));
+const gmxRebroadcast = ({ subaccount, tx_hash }) => call('/internal/signer/gmx/rebroadcast', { subaccount, tx_hash }, b => gmx().rebroadcast(b));
 const gmxSendTerms = body => call('/internal/signer/gmx/terms', body, b => gmx().receiveTerms(b));
 const gmxMakeKey = ({ key_id, account_id }) => call('/internal/signer/gmx/keys', { key_id, account_id }, b => keystore().make({ ...b, venue: 'gmx' }));
 const gmxShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/gmx/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'gmx' }));
@@ -81,4 +85,4 @@ const asterMakeKey = ({ key_id, account_id }) => call('/internal/signer/aster/ke
 const asterEndKey = ({ key_id, account_id }) => call('/internal/signer/aster/keys/end', { key_id, account_id }, b => asterSigner().endKey(b));
 const asterShredKey = ({ key_id, account_id, reason }) => call('/internal/signer/aster/keys/shred', { key_id, account_id, reason }, b => keystore().shred({ ...b, venue: 'aster' }));
 
-module.exports = { sign, sendTerms, makeKey, shredKey, gmxSign, gmxSendTerms, gmxMakeKey, gmxShredKey, asterSend, asterSendHeld, asterSendTerms, asterMakeKey, asterEndKey, asterShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };
+module.exports = { sign, sendTerms, makeKey, shredKey, endHsmKey, gmxSign, gmxRebroadcast, gmxSendTerms, gmxMakeKey, gmxShredKey, asterSend, asterSendHeld, asterSendTerms, asterMakeKey, asterEndKey, asterShredKey, SignerUnavailable, SignerRefused, _reset: () => { token = { value: null, until: 0, audience: null }; } };

@@ -56,14 +56,23 @@ gmxApi.setSquidTransport(async (_url, body) => {
 
 /* The signing service: makes the key, keeps the terms, signs what it's asked (its own policy is test/gmxSignerPolicy). */
 const signerClient = require('../src/signer/client');
-const signer = { terms: [], signed: [], shredded: [], refuse: null };
+const signer = { terms: [], signed: [], shredded: [], refuse: null, kept: new Map(), rebroadcasts: [] };
 signerClient.gmxMakeKey = async ({ key_id: keyId }) => { assert.match(keyId, /^gmx-sub-[0-9a-f]{32}$/); return { address: ethers.getAddress(SUB) }; };
 signerClient.gmxSendTerms = async body => { signer.terms.push(body); return { ok: true }; };
 signerClient.gmxSign = async req => {
   if (signer.refuse) { const e = new Error(signer.refuse); e.refused = true; e.code = 'refused'; e.status = 422; throw e; }
   signer.signed.push(req);
+  // The signing service sends what it signs itself and keeps it; the trade service gets only its hash (SG2-6).
   const raw = ethers.hexlify(ethers.toUtf8Bytes(`signed ${signer.signed.length}`));
-  return { raw, tx_hash: ethers.keccak256(raw) };
+  signer.kept.set(ethers.keccak256(raw), raw);
+  node.sent.push(raw);
+  return { tx_hash: ethers.keccak256(raw), sent: true };
+};
+signerClient.gmxRebroadcast = async ({ subaccount, tx_hash: hash }) => {
+  assert.equal(subaccount, SUB);
+  signer.rebroadcasts.push(hash);
+  if (signer.kept.has(hash)) node.sent.push(signer.kept.get(hash));
+  return { sent: signer.kept.has(hash) };
 };
 signerClient.gmxShredKey = async body => { signer.shredded.push(body); return { ok: true }; };
 
@@ -305,8 +314,9 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   assert.equal(req.kind, 'sweep');
   assert.equal(req.gas.gas_limit, 32500, 'the chain\'s estimate with headroom, not a flat 21,000 (#219 review)');
   assert.equal(BigInt(req.sweep.value), 10n ** 15n - 32500n * BigInt(req.gas.max_fee_per_gas), 'all of it but the gas, to the user\'s wallet (the signing service sends it only there)');
-  const { rows: [kept] } = await db.query('SELECT sweep_raw, sweep_nonce FROM gmx_auto_grants');
-  assert.ok(kept.sweep_raw && kept.sweep_nonce !== null, 'kept as signed before it was sent');
+  const { rows: [kept] } = await db.query('SELECT sweep_tx, sweep_nonce FROM gmx_auto_grants');
+  assert.ok(kept.sweep_tx && kept.sweep_nonce !== null, 'its hash kept (the signing service sent it, and keeps it as signed)');
+  assert.equal(node.sent.at(-1), signer.kept.get(kept.sweep_tx), 'sent by the signing service');
   assert.equal(signer.shredded.length, 0, 'not shredded before the sweep is mined');
   // Mined, but a sweep pays less than its fee cap: what's left, read at its block, is swept too if it's worth a sweep.
   node.receipts[lastTx()] = { status: '0x1', blockNumber: ethers.toQuantity(node.head), logs: [] };
@@ -409,8 +419,8 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
   const OTHER_STOP = '0x' + 'b3'.repeat(32);
   await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, filled_usd, exec_block) VALUES ($1, $2, $3, $4, true, 'open', 100, 'copy', 'done', 100, 1)`, [otherOpen, acct.id, prep.grant.id, ETH_MARKET]);
   const otherStop = crypto.randomUUID();
-  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, close_of, nonce, tx_hash, raw, sent_at)
-                  VALUES ($1, $2, $3, $4, true, 'stop', 100, 'copy', 'sent', $5, 999999, $6, '0x00', now())`, [otherStop, acct.id, prep.grant.id, ETH_MARKET, otherOpen, '0x' + 'ee'.repeat(32)]);
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, close_of, nonce, tx_hash, sent_at)
+                  VALUES ($1, $2, $3, $4, true, 'stop', 100, 'copy', 'sent', $5, 999999, $6, now())`, [otherStop, acct.id, prep.grant.id, ETH_MARKET, otherOpen, '0x' + 'ee'.repeat(32)]);
   const closeSig = await signal('close', { openedAt: Number(sA.opened_at) });
   const [closeA] = (await auto.queueRecent([L])).filter(r => r.kind === 'close');
   assert.equal(closeA.close_of, openA.id);
@@ -460,12 +470,12 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
 
   /* Sent and not mined for a long while, its nonce still free: still in flight, sent again, never failed. */
   const sentBefore = node.sent.length;
-  const raw = (await intent(closeA.id)).raw;
+  const raw = signer.kept.get((await intent(closeA.id)).tx_hash);
   await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [closeA.id]);
   await auto.tick();
   assert.equal((await intent(closeA.id)).status, 'sent', 'a transaction that can still be mined isn\'t failed for its age');
   assert.equal(node.sent.length, sentBefore + 1);
-  assert.equal(node.sent.at(-1), raw, 'sent again only as signed');
+  assert.equal(node.sent.at(-1), raw, 'sent again only as signed, by the signing service');
   mine({ key: '0x' + 'a3'.repeat(32) });
   chainState.orders = []; // GMX dropped the stop-loss with the position: its cancel has nothing to do
   await auto.tick();
@@ -526,12 +536,12 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
 
   /* The sweep: sent again as kept while unmined; refused onchain, the key is kept and nothing more is tried. */
   const { rows: [g1] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [prep.grant.id]);
-  assert.equal(ethers.keccak256(g1.sweep_raw), g1.sweep_tx);
+  assert.ok(signer.kept.has(g1.sweep_tx));
   await db.query(`UPDATE gmx_auto_grants SET sweep_sent_at = now() - interval '2 minutes' WHERE id = $1`, [g1.id]);
   const n1 = node.sent.length;
   await auto.tick();
   assert.equal(node.sent.length, n1 + 1);
-  assert.equal(node.sent.at(-1), g1.sweep_raw, 'sent again, as signed');
+  assert.equal(node.sent.at(-1), signer.kept.get(g1.sweep_tx), 'sent again, as signed, by the signing service');
   node.receipts[g1.sweep_tx] = { status: '0x0', blockNumber: ethers.toQuantity(node.head), logs: [] };
   const shred0 = signer.shredded.length;
   await auto.tick();
@@ -544,12 +554,12 @@ test('#219 review: unknown leverage, a closed trader, exits sized on the whole p
   assert.equal(signer.signed.filter(r => r.kind === 'sweep').length, 3, 'never signed again by itself (two from the first test, one here)');
 
   /* Many rows still waiting on the chain: a newer one is still read back, not left behind the oldest 50 for good. */
-  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, raw, sent_at, read_at)
-                  SELECT gen_random_uuid(), $1, $2, $3, true, 'close', 10, 'copy', 'sent', 999999, '0x' || md5(i::text) || md5(i::text), '0x00', now() - interval '1 hour', now()
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, sent_at, read_at)
+                  SELECT gen_random_uuid(), $1, $2, $3, true, 'close', 10, 'copy', 'sent', 999999, '0x' || md5(i::text) || md5(i::text), now() - interval '1 hour', now()
                   FROM generate_series(1, 50) i`, [acct.id, prep.grant.id, ETH_MARKET]);
   const newer = crypto.randomUUID();
-  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, raw, sent_at)
-                  VALUES ($1, $2, $3, $4, true, 'close', 10, 'copy', 'sent', 999999, $5, '0x00', now())`, [newer, acct.id, prep.grant.id, ETH_MARKET, '0x' + 'ab'.repeat(32)]);
+  await db.query(`INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tx_hash, sent_at)
+                  VALUES ($1, $2, $3, $4, true, 'close', 10, 'copy', 'sent', 999999, $5, now())`, [newer, acct.id, prep.grant.id, ETH_MARKET, '0x' + 'ab'.repeat(32)]);
   await auto.tick();
   assert.ok((await intent(newer)).read_at, 'read back in the next pass');
   await db.query(`UPDATE gmx_auto_intents SET status = 'failed', finished_at = now() WHERE status = 'sent' AND nonce = 999999 AND account_id = $1`, [acct.id]);
@@ -624,9 +634,9 @@ test('#219 review, again: newer terms kept, the trader read live, a cut counted 
   const row = async (kind, o) => {
     const id = crypto.randomUUID();
     await db.query(
-      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, status, filled_usd, exec_block, nonce, tx_hash, raw, sent_at)
-       VALUES ($1, $2, $3, $4, true, $5, 500, 'copy', $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-      [id, acct.id, prep.grant.id, ETH_MARKET, kind, o.follow, o.of || null, o.status, o.filled || null, o.exec || null, o.nonce ?? null, o.tx || null, o.tx ? '0x00' : null, o.tx ? new Date() : null]);
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, status, filled_usd, exec_block, nonce, tx_hash, sent_at)
+       VALUES ($1, $2, $3, $4, true, $5, 500, 'copy', $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [id, acct.id, prep.grant.id, ETH_MARKET, kind, o.follow, o.of || null, o.status, o.filled || null, o.exec || null, o.nonce ?? null, o.tx || null, o.tx ? new Date() : null]);
     return id;
   };
   const openA = await row('open', { follow: fA.id, status: 'done', filled: 500, exec });
