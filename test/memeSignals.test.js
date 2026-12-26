@@ -9,12 +9,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '' });
 
 const signals = require('../src/memes/signals');
 const fsettingsGet = () => require('../src/forecasts/settings').get();
 signals.PACE.ms = 0; // no pacing against stand-ins
-const S = { meme_min_liquidity_usd: 50000, meme_min_volume_usd: 100000, meme_min_buys: 200, meme_picks: 3, meme_proposal_usd: 0.25 };
+const S = { meme_min_liquidity_usd: 50000, meme_min_volume_usd: 100000, meme_min_buys: 200, meme_picks: 3 };
 const NOW = Date.parse('2026-11-22T12:00:00Z');
 const pool = (over = {}) => ({
   pair: '0xpool', symbol: 'BULL', name: 'Bull', price_usd: 0.0012,
@@ -38,7 +38,7 @@ test('the rules: what passes, and why the rest don\'t', () => {
   assert.match(why({ change_1h_pct: 80 }), /last hour/);
   assert.match(why({ change_1h_pct: -25 }), /last hour/);
   assert.match(why({ change_24h_pct: 500 }), /up too far/);
-  // The warning signs its trading shows (discover.poolSignals): down 60% or more in 24 hours.
+  // The warning signs its trading shows (tokenSignals.poolSignals): down 60% or more in 24 hours.
   assert.match(why({ change_24h_pct: -70 }), /Down 70%/);
   // A higher score: more turnover and more buying pressure.
   assert.ok(signals.screen(pool({ volume_24h_usd: 1200000 }), S, NOW).score > ok.score);
@@ -84,8 +84,8 @@ test('a run, proposals, acting on one, and the scorecard', { skip: !DB && 'set T
     [OLD]: pool({ symbol: 'OLD', created_at: at(24 * 400) }), [SOL]: pool({ symbol: 'SOLY', created_at: at(200), volume_24h_usd: 650000 }),
   };
   dex.pairs = async (chain, tokens) => Object.fromEntries(tokens.filter(x => stats[x]).map(x => [x, stats[x]]));
-  const discover = require('../src/services/discover');
-  discover.flags = async ({ token }) => (token === C
+  const tokenSignals = require('../src/services/tokenSignals');
+  tokenSignals.flags = async ({ token }) => (token === C
     ? { flags: [{ level: 'bad', text: 'Flagged as a honeypot: buyers may not be able to sell', source: 'GoPlus' }], facts: {}, source: 'GoPlus token security (cached for 6 hours)' }
     : { flags: [{ level: 'ok', text: 'None of GoPlus\'s red flags', source: 'GoPlus' }], facts: { buy_tax_pct: 0, sell_tax_pct: 0 }, source: 'GoPlus token security (cached for 6 hours)' });
   require('../src/services/launchSafety').check = async ({ token }) => {
@@ -105,9 +105,8 @@ test('a run, proposals, acting on one, and the scorecard', { skip: !DB && 'set T
   };
 
   const { rows: [acct] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'e5'.repeat(20)}') RETURNING *`);
-  await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
   await proposals.saveSettings(acct.id, { meme: true });
-  // A user with no pass and no AI credits: picks are free, so they get them too.
+  // A second user: picks are free, so every user who asks gets them.
   const { rows: [free] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'f7'.repeat(20)}') RETURNING *`);
   await proposals.saveSettings(free.id, { meme: true });
   const turnOn = v => settings.set('forecasts', v, { wallet: '0xadmin', action: 'forecasts', reason: 'test' });
@@ -141,31 +140,18 @@ test('a run, proposals, acting on one, and the scorecard', { skip: !DB && 'set T
     assert.deepEqual(s.checks.map(c => c.check), ['mint'], 'Solana: the mint; over a week old, no bundle check');
   });
 
-  await t.test('free: offered to every user who asked, pass or not; acting opens the Trade desk and charges nothing', async () => {
+  await t.test('free: offered to every user who asked; acting opens the Trade desk and charges nothing', async () => {
     assert.equal(out.offered, 4, 'two picks, two users');
     const list = (await proposals.list(free.id)).filter(p => p.venue === 'meme');
     assert.equal(list.length, 2);
     const p = list.find(x => x.signal.token === A);
-    assert.equal(p.price_usd, 0);
+    assert.equal(p.price_usd, undefined, 'no price: picks are free');
     assert.equal(p.signal.trade, `/trade?chain=base&token=${A}&side=buy#trade-card`);
     assert.equal(p.signal.facts.buys_24h, 900);
     const done = await proposals.act(free.id, p.id, 'approved');
     assert.equal(done.status, 'approved');
-    assert.equal(done.paid_from, null, 'nothing charged');
+    assert.equal(done.paid_from, undefined, 'nothing charged');
     await assert.rejects(proposals.act(free.id, p.id, 'approved'), /Only an offered proposal/);
-  });
-
-  await t.test('with a price set by the admin: only accounts with AI credits get picks, charged once when they act', async () => {
-    const { rows: [sig] } = await db.query('SELECT * FROM meme_signals WHERE token = $1', [B]);
-    assert.equal(await proposals.offerSignal(free.id, { signal: sig, priceUsd: 0.25 }), null, 'no credits: not offered');
-    const p = await proposals.offerSignal(acct.id, { signal: sig, priceUsd: 0.25 });
-    assert.ok(p);
-    const allowance = require('../src/payments/aiAllowance');
-    assert.equal((await allowance.status(acct.id)).used_usd, 0, 'offering costs nothing');
-    const done = await proposals.act(acct.id, p.id, 'approved');
-    assert.equal(done.paid_from, 'allowance');
-    assert.equal((await allowance.status(acct.id)).used_usd, 0.25);
-    await assert.rejects(proposals.act(acct.id, p.id, 'approved'), /Only an offered proposal/, 'never charged twice');
   });
 
   await t.test('a coin isn\'t picked or counted again within a day', async () => {

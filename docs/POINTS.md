@@ -1,19 +1,19 @@
 # RektBull Points (/points)
 
-A rebate of the trading fees a user pays RektBull, given back as points they
-can spend on subscriptions. These are separate from the monthly **free points**
-for safety checks (`src/payments/points.js`), which are a different allowance.
+A rebate of the trading fees a user pays RektBull, given back as points held on their account until the
+token launch. RektBull sells nothing for points (the owner, 26 December 2026: there are no subscriptions left
+to buy).
 
 | | Default | Where it's set |
 | --- | --- | --- |
 | Rebate | 30% of each trading fee (owner's decision, 3 December 2026; 25% before) | Admin panel, "RektBull Points" |
 | A referred user's rate (12 months) | 20% of each fee, plus 10% in cash; the referrer gets 10% (source `referral`) plus 30% in cash (docs/REFERRALS.md) | `REFERRAL_*` settings |
-| A point is worth | $0.10 of subscriptions | Admin panel |
+| A point's stated value | $0.10, what the rebate is worked out at | Admin panel |
 | Total supply | 1,000,000,000 points (= tokens, 1:1) | Fixed in the code (`TOTAL_SUPPLY`) |
 | Most ever issued as rewards | 600,000,000 points, 60% of the total supply (owner's decision, 3 December 2026) | Fixed in the code (`CAP`) |
 | Token wording on the page | "RektBull Points will be convertible 1:1 for a RektBull utility token at its token generation event (TGE)." | Admin panel |
 
-So a $10 fee earns 30 points ($3.00 of subscriptions).
+So a $10 fee earns 30 points ($3.00 at the point's value).
 
 ## What earns points
 
@@ -43,12 +43,6 @@ referral points); the rest is outside this code. Issuing is serialised
 to what's left and says so. After that, rebates stop; points already earned
 stay. The page and the admin panel show how many remain.
 
-## Spending
-
-Points buy any subscription (prepaid pass) at the point's value, rounded up:
-Safety Pro for 30 days at $9 costs 90 points. The purchase and the points
-spent are one database transaction, and the balance can't go below zero.
-
 ## The token wording: the owner's decision, and a caution
 
 The owner chose to say that points will convert 1:1 to a utility token at TGE.
@@ -63,16 +57,13 @@ The wording is an admin setting, so it can change without a code change.
 
 ## API
 
-- `GET /v1/points` (signed in): balance, value, history, supply, the
-  subscriptions and their prices in points.
-- `GET /v1/points/info` (public): the rate, the cap, the wording and the prices.
-- `POST /v1/points/passes/:product`: buy a subscription with points (402 if
-  there aren't enough).
+- `GET /v1/points` (signed in): balance, value, history and supply.
+- `GET /v1/points/info` (public): the point's value, the rate, the cap, the supply and the wording.
 - Admin: `GET/PUT /v1/admin/rewards`, with a reason, logged. It sets the value,
   the rebate and the wording, never a balance.
 
 ## Tests
 
-`test/rewardPoints.test.js` covers the rebate maths, once per fee, the cap, buying with points, a
+`test/rewardPoints.test.js` covers the rebate maths, once per fee, the cap, that nothing is sold for points, a
 confirmed swap, order fills on both chains (`memeOrders.test.js`, `solanaOrders.test.js`: once each, and none when the price can't be read), the Polymarket fills feed (confirmed fills only, RektBull's
 code only, never twice), and the API.

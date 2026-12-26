@@ -137,7 +137,7 @@ async function propose(f, m, s) {
   if (!plan) return 0;
   let n = 0;
   for (const sub of await proposals.subscribers('polymarket')) {
-    const p = await proposals.offer(sub.account_id, { forecast: f, side: plan.side, assetId: plan.assetId, priceLimit: plan.priceLimit, priceUsd: s.proposal_usd }).catch(err => { logger.error('AI proposal failed', { error: err.message }); return null; });
+    const p = await proposals.offer(sub.account_id, { forecast: f, side: plan.side, assetId: plan.assetId, priceLimit: plan.priceLimit }).catch(err => { logger.error('AI proposal failed', { error: err.message }); return null; });
     if (p) n++;
   }
   return n;

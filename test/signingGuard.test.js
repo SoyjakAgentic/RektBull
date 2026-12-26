@@ -18,7 +18,6 @@ const cow = require('../src/trade/cow');
 const memeOrderTx = require('../src/trade/memeOrderTx');
 const memeBudgetTx = require('../src/trade/memeBudgetTx');
 const dexBudgetTx = require('../src/trade/dexBudgetTx');
-const yieldCalls = require('../src/yield/calls');
 const networks = require('../src/trade/networks');
 const permissions = require('../src/trade/permissions');
 const pmContracts = require('../src/polymarket/contracts');
@@ -50,19 +49,18 @@ const SOL_PROGRAM = sol();
 const SOL_EXECUTOR = sol();
 const SOL_CHECKER = sol();
 
-const xpubNode = ethers.HDNodeWallet.fromPhrase(ethers.Wallet.createRandom().mnemonic.phrase, '', "m/44'/60'/0'/0");
 const settings = {
   ...env,
-  swapFeeWalletEvm: FEE, claimFeeWalletEvm: FEE, yieldFeeWalletEvm: FEE, polymarketFeeWallet: FEE, topupTreasuryEvm: FEE, x402PayTo: FEE,
+  swapFeeWalletEvm: FEE, claimFeeWalletEvm: FEE, polymarketFeeWallet: FEE,
   memeRouters: { base: MEME_ROUTER }, memeOrdersExecutor: EXECUTOR, memeBudgets: { base: MEME_BUDGETS }, dexBudgets: { base: DEX_BUDGETS },
   memeBudgetsExecutor: EXECUTOR, dexBudgetsChecker: CHECKER, sessionKeyAddress: SESSION,
   hlBuilderAddress: HL_BUILDER, hlBuilderFeeTenthsBps: 25, hlProposalFeeTenthsBps: 50, hlAutoFeeTenthsBps: 50, hlAutoProfitCloseFeeTenthsBps: 100,
   asterBuilderAddress: ASTER_BUILDER, asterBuilderFeeRate: '0.00025', asterAutoFeeRate: '0.0005', asterAutoProfitCloseFeeRate: '0.001',
   polymarketSessionAddress: PM_SESSION, polymarketBuilderCode: '', polymarketAiBuilderCode: '',
   siweDomain: 'rektbull.test', siweUri: 'https://rektbull.test',
-  gmxUiFeeReceiver: addr('9f'), depositXpub: xpubNode.neuter().extendedKey,
+  gmxUiFeeReceiver: addr('9f'),
   solanaOrdersProgramId: SOL_PROGRAM, solanaOrdersExecutor: SOL_EXECUTOR, solanaBudgetsChecker: SOL_CHECKER,
-  swapFeeWalletSolana: SOL_FEE, topupTreasurySolana: '', solanaOrdersFeeWallet: '',
+  swapFeeWalletSolana: SOL_FEE, solanaOrdersFeeWallet: '',
 };
 const PINS = JSON.parse(JSON.stringify(guardPins.build(settings))); // as the browser gets it
 const location = { host: 'rektbull.test', origin: 'https://rektbull.test', pathname: '/trade' };
@@ -117,7 +115,7 @@ test('approvals: only to pinned spenders, unlimited only where pinned for it; re
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [MEME_ROUTER, 5n])), 1));
 });
 
-test('transfers: to the user, RektBull\'s fee wallets, or a deposit address from the pinned xpub', async () => {
+test('transfers: only to the user or RektBull\'s fee wallets', async () => {
   const g = guard();
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('transfer', [FEE, 5n])));
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('transfer', [USER, 5n])));
@@ -125,24 +123,19 @@ test('transfers: to the user, RektBull\'s fee wallets, or a deposit address from
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('transferFrom', [USER, EVIL, 5n]))));
   await refused(send(g, tx(EVIL, '0x', '0x1')), /sends your coins/);
   await refused(send(g, tx(addr('42'), NFT.encodeFunctionData('safeTransferFrom', [USER, EVIL, 1n]))), /moves tokens/);
-
-  const deposit = xpubNode.deriveChild(7).address;
-  await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('transfer', [deposit, 5n]))));
-  await refused(g.expectDeposit(deposit, 8), /isn't yours/);
-  await g.expectDeposit(deposit, 7);
-  await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('transfer', [deposit, 5n])));
+  assert.equal(g.expectDeposit, undefined); // no deposit addresses: nothing is paid into RektBull by a transfer the page names
 });
 
 test('contracts: an unknown one only in shapes that can\'t move money; contract creation never', async () => {
   const g = guard();
   const I = new ethers.Interface(['function castVote(uint256,uint8)', 'function claim(uint256,address,uint256,bytes32[])', 'function delegate(address)', 'function doSomething(uint256)']);
-  await send(g, tx(addr('42'), I.encodeFunctionData('castVote', [1n, 1])));
   await send(g, tx(addr('42'), I.encodeFunctionData('claim', [0n, USER, 5n, []])));
   await refused(send(g, tx(addr('42'), I.encodeFunctionData('claim', [0n, EVIL, 5n, []]))), /claims for/);
-  await send(g, tx(addr('42'), I.encodeFunctionData('delegate', [USER])));
-  await refused(send(g, tx(addr('42'), I.encodeFunctionData('delegate', [EVIL]))));
+  // DAO votes and delegations went with the governance assistant: RektBull's pages no longer ask for them.
+  await refused(send(g, tx(addr('42'), I.encodeFunctionData('castVote', [1n, 1]))), /doesn't use|don't use/);
+  await refused(send(g, tx(addr('42'), I.encodeFunctionData('delegate', [USER]))), /doesn't use|don't use/);
   await refused(send(g, tx(addr('42'), I.encodeFunctionData('doSomething', [1n]))), /doesn't use|don't use/);
-  await refused(send(g, tx(addr('42'), I.encodeFunctionData('castVote', [1n, 1]), '0x5')), /with the call/);
+  await refused(send(g, tx(addr('42'), I.encodeFunctionData('claim', [0n, USER, 5n, []]), '0x5')), /with the call/);
   await refused(send(g, { from: USER, data: '0x6000' }), /deploys a contract/);
   await refused(g.evm('eth_sign', [USER, ethers.ZeroHash], { address: USER, chainId: 1 }), /raw hash/);
   await refused(g.evm('wallet_sendCalls', [{ chainId: '0x1', from: USER, calls: [tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 5n]))] }], { address: USER, chainId: 8453 }), /another chain/);
@@ -258,15 +251,11 @@ test('GMX automatic trading: the approval adds and funds only the key the page w
   await refused(sign(g, terms({ account: EVIL }), 42161), /for another wallet/);
 });
 
-test('yield venues: deposits and withdrawals only for the user', async () => {
+test('lending venues are no longer RektBull\'s: a deposit to one is refused', async () => {
   const g = guard();
   const pool = '0xa238dd80c259a72e81d7e4664a9801593f98d1c5'; // Aave v3 on Base
-  await send(g, tx(pool, yieldCalls.AAVE.encodeFunctionData('supply', [USDC_BASE, 5n, USER, 0])));
-  await refused(send(g, tx(pool, yieldCalls.AAVE.encodeFunctionData('supply', [USDC_BASE, 5n, EVIL, 0]))), /Aave supply/);
-  await refused(send(g, tx(pool, yieldCalls.AAVE.encodeFunctionData('withdraw', [USDC_BASE, 5n, EVIL]))), /Aave withdraw/);
-  const vault = '0x3128a0f7f0ea68e7b7c9b00afa7e41045828e858'; // Spark on Base
-  await send(g, tx(vault, yieldCalls.SPARK.encodeFunctionData('redeem', [5n, USER, USER, 1n])));
-  await refused(send(g, tx(vault, yieldCalls.SPARK.encodeFunctionData('redeem', [5n, EVIL, USER, 1n]))), /pays/);
+  const aave = new ethers.Interface(['function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode)']);
+  await refused(send(g, tx(pool, aave.encodeFunctionData('supply', [USDC_BASE, 5n, USER, 0]))), /a contract RektBull's pages don't use/);
 });
 
 test('CoW orders pay only the user, at CoW\'s settlement', async () => {
@@ -459,9 +448,6 @@ test('Solana: your tip only on the Trade desk\'s tipped trade, as you saved it i
   await refused(sendSol(g, wire([tip(jito, 1000n)])), /sends your SOL/);
 });
 
-test('the pins publish the deposit key only once it checks out as public: never an xprv, never junk', () => {
-  assert.equal(PINS.xpub, xpubNode.neuter().extendedKey);
-  assert.equal(guardPins.build({ ...settings, depositXpub: xpubNode.extendedKey }).xpub, null, 'an xprv is never published');
-  assert.ok(!guardPins.script({ ...settings, depositXpub: xpubNode.extendedKey }).includes('xprv'));
-  assert.equal(guardPins.build({ ...settings, depositXpub: 'not a key' }).xpub, null);
+test('the pins carry no deposit key: there are no deposit addresses', () => {
+  assert.equal(PINS.xpub, undefined);
 });

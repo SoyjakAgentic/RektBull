@@ -11,22 +11,21 @@
  *   approvals     only to pinned spenders (an approval of 0, a revoke, is always fine); an unlimited one only to a
  *                 spender pinned for it; setApprovalForAll only to a pinned operator; Permit and Permit2, as a
  *                 transaction or a signature, only to a pinned spender.
- *   transfers     only to the user's own wallet, RektBull's pinned fee wallets and treasuries, or the user's deposit
- *                 address (checked against the pinned xpub).
+ *   transfers     only to the user's own wallet, or RektBull's pinned fee wallets.
  *   contracts     a call to a pinned contract must be one of the functions its kind allows, with the arguments that
  *                 matter checked (recipients are the user, executors and checkers are RektBull's pinned keys); a call
  *                 to any other contract only in a few shapes that can't move the user's money (votes, a claim for
  *                 the user, a mint to the user); native value only to pinned contracts, payees or the user.
  *   typed data    only the kinds RektBull's pages ask for, each checked (CoW, Meme Router and Polymarket orders,
- *                 Hyperliquid and Aster approvals, the automatic-trading terms and delegation, Snapshot votes,
+ *                 Hyperliquid and Aster approvals, the automatic-trading terms and delegation,
  *                 Permit and Permit2); anything else is refused.
  *   messages      only RektBull's own sign-in for this site, and (on the admin page) the fee wallet's Relay claim.
  *   Solana        only pinned programs; no token approval but to the order program's delegate; SOL and token
  *                 transfers only to the user, their own token accounts and RektBull's fee wallets; RektBull's order
  *                 program only with its pinned executor and checker.
  *
- * A page may tell the guard about a value it made itself (a trading key it generated, a Safe address the user typed,
- * a deposit address it verifies against the xpub): RBGuard.expect(). Never a value the API sent.
+ * A page may tell the guard about a value it made itself (a trading key it generated, a Safe address the user typed):
+ * RBGuard.expect(). Never a value the API sent.
  */
 (function (root) {
   'use strict';
@@ -35,7 +34,7 @@
   const ZERO32 = '0x' + '0'.repeat(64);
   // GMX's Keys.SUBACCOUNT_ORDER_ACTION: keccak256(abi.encode("SUBACCOUNT_ORDER_ACTION")) (src/gmx/subaccount.js).
   const ORDER_ACTION = '0x2a0791687fd34f2095c484a9fa4e25057d3ef79a97fcd8c61436047a7bdf4cbe';
-  const UNLIMITED = 2n ** 159n; // as src/services/presign.js: anything this large is treated as "everything"
+  const UNLIMITED = 2n ** 159n; // anything this large is treated as "everything"
   const lower = a => (typeof a === 'string' ? a.toLowerCase() : a);
   const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
   const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : String(a));
@@ -75,9 +74,6 @@
       'function transferAndCall(address to, uint256 amount, bytes data)',
       'function send(address to, uint256 amount, bytes data)',
       'function authorizeOperator(address operator)',
-      'function castVote(uint256 proposalId, uint8 support)',
-      'function castVoteWithReason(uint256 proposalId, uint8 support, string reason)',
-      'function delegate(address delegatee)',
       'function claim(uint256 index, address account, uint256 amount, bytes32[] proof)',
       'function claim(address account, uint256 amount, bytes32[] proof)',
       'function mint(address to, uint256 amount)',
@@ -115,20 +111,6 @@
     virtuals: [
       'function buy(uint256 amountIn, address tokenAddress, uint256 amountOutMin, uint256 deadline)',
       'function sell(uint256 amountIn, address tokenAddress, uint256 amountOutMin, uint256 deadline)',
-    ],
-    aave: ['function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode)', 'function withdraw(address asset, uint256 amount, address to)'],
-    comet: ['function supply(address asset, uint256 amount)', 'function withdraw(address asset, uint256 amount)', 'function allow(address manager, bool isAllowed)'],
-    erc4626: [
-      'function deposit(uint256 assets, address receiver, uint256 minShares, uint16 referral)',
-      'function withdraw(uint256 assets, address receiver, address owner, uint256 maxShares)',
-      'function redeem(uint256 shares, address receiver, address owner, uint256 minAssets)',
-      'function deposit(uint256 assets, address receiver)',
-      'function withdraw(uint256 assets, address receiver, address owner)',
-      'function redeem(uint256 shares, address receiver, address owner)',
-    ],
-    yield_router: [
-      'function deposit(uint256 id, uint256 amount)', 'function move(uint256 fromId, uint256 toId, uint256 amount)', 'function withdraw(uint256 id, uint256 amount)',
-      'function setLimits(address[] assets, uint256[] limits, uint64 until)', 'function revoke()',
     ],
     wrapped: ['function deposit()', 'function withdraw(uint256 amount)'],
     meme_router: [`function cancel(${ORDER_TUPLE} o)`, 'function cancelAll()'],
@@ -186,7 +168,7 @@
   }
 
   function createGuard({ pins, location, ethers: given = null, loadEthers = null, readDeadlineMs = 10000 }) {
-    const registered = { agents: new Set(), wallets: new Set(), deposits: new Set() };
+    const registered = { agents: new Set(), wallets: new Set() };
     let E = given;
     async function eth() {
       if (E) return E;
@@ -211,7 +193,7 @@
       // A Deposit Wallet batch's inner context shares its request's set, so its calls' Settlers are confirmed too.
       return { ...c, users, settlers, isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
     }
-    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
+    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a);
 
     /* ── approvals and transfers, on any contract ── */
     function approval(ctx, spender, amount, what) {
@@ -239,10 +221,6 @@
           return;
         case 'transferFrom(address,address,uint256)':
           if (!mayReceive(ctx, a[1])) no(`this sends tokens to ${short(a[1])}, which is neither your wallet nor one of RektBull's pinned fee wallets`);
-          return;
-        case 'castVote(uint256,uint8)': case 'castVoteWithReason(uint256,uint8,string)': return;
-        case 'delegate(address)':
-          if (!ctx.isUser(a[0])) no(`this delegates your votes to ${short(a[0])}, not your own wallet`);
           return;
         case 'claim(uint256,address,uint256,bytes32[])': case 'claim(address,uint256,bytes32[])': {
           const account = p.signature.startsWith('claim(uint256') ? a[1] : a[0];
@@ -337,21 +315,6 @@
         return true;
       },
       virtuals: () => true,
-      aave(ctx, p) {
-        const to = p.args[2]; // supply's onBehalfOf, withdraw's to
-        if (!ctx.isUser(to)) no(`the Aave ${p.name} is for ${short(to)}, not your wallet`);
-        return true;
-      },
-      comet(ctx, p) {
-        if (p.name === 'allow' && p.args[1] && !spenderOf(ctx.chainId, p.args[0])?.operator) no(`this lets ${short(p.args[0])} withdraw your Compound position, and it isn't RektBull's Yield Router`);
-        return true;
-      },
-      erc4626(ctx, p) {
-        if (!ctx.isUser(p.args[1])) no(`the vault ${p.name} pays ${short(p.args[1])}, not your wallet`);
-        if (p.name !== 'deposit' && !ctx.isUser(p.args[2])) no(`the vault ${p.name} is from ${short(p.args[2])}'s shares`);
-        return true;
-      },
-      yield_router: () => true,
       wrapped: () => true,
       meme_router(ctx, p) {
         if (p.name === 'cancel' && !ctx.isUser(p.args[0][0])) no('this cancels someone else\'s order');
@@ -519,10 +482,6 @@
       }
       if (name === 'RektBull automatic trading') {
         if (type !== 'AutoTradingTerms' || !ctx.isUser(m.account)) no('the automatic-trading terms are for another wallet');
-        return;
-      }
-      if (name === 'snapshot') {
-        if (type !== 'Vote' || !ctx.isUser(m.from)) no('the vote is for another wallet');
         return;
       }
       if (name === 'DelegationManager') {
@@ -788,18 +747,7 @@
       else if (kind === 'wallet' && isAddr(value)) registered.wallets.add(lower(value));
       else throw new Error(`RBGuard.expect: unknown ${kind}`);
     }
-    /** A deposit address, accepted only once it derives from the pinned xpub at `index`. */
-    async function expectDeposit(address, index) {
-      ready();
-      await eth();
-      if (!pins.xpub) no('no deposit key is pinned, so a deposit address can\'t be checked');
-      let derived = null;
-      try { derived = lower(E.HDNodeWallet.fromExtendedKey(pins.xpub).deriveChild(Number(index)).address); } catch { derived = null; }
-      if (!derived || derived !== lower(address)) no(`the deposit address ${short(address)} isn't yours: it doesn't come from RektBull's pinned deposit key`);
-      registered.deposits.add(derived);
-    }
-
-    return { evm, solana, solanaMessage, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
+    return { evm, solana, solanaMessage, expect, ready: () => eth(), SIGNING, GuardRefused };
   }
 
   async function loadEthersFromVendor() {

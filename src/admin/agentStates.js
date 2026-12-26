@@ -11,16 +11,10 @@ const db = require('../config/db');
 const settings = require('./settings');
 
 const STATES = ['active', 'hidden', 'off'];
-/** Agents that aren't in services/myAgents.js: a project's Telegram bots and the on-request audit. */
+/** Agents that aren't in services/myAgents.js: a project's Telegram bots. */
 const OTHERS = [
-  { id: 'group_guard', name: 'Group Guard' },
   { id: 'channel_poster', name: 'Channel Poster' },
-  { id: 'contract_audit', name: 'Contract Audit' },
 ];
-
-class AgentPaused extends Error {
-  constructor(name) { super(`${name} is paused by RektBull for now. Nothing was charged; please try again later.`); this.status = 503; this.code = 'agent_paused'; }
-}
 
 const all = () => [...require('../services/myAgents').AGENTS.map(a => ({ id: a.id, name: a.name })), ...OTHERS];
 const known = id => all().some(a => a.id === id);
@@ -28,20 +22,11 @@ const state = id => settings.get(`agent:${id}`)?.state || 'active';
 const listed = id => state(id) === 'active';
 const isOff = id => state(id) === 'off';
 
-/** Throws AgentPaused when the agent is off (read from the database, not the minute-old copy). */
-async function refuseIfOff(id) {
-  const v = await settings.read(`agent:${id}`);
-  if (v?.state === 'off') throw new AgentPaused(all().find(a => a.id === id)?.name || id);
-}
-
 /** The accounts using an agent: an explicit "on", or (for agents on by default) what makes them run. */
 async function usersOf(id) {
   const a = require('../services/myAgents').AGENTS.find(x => x.id === id);
   const queries = [];
   if (a) queries.push(['SELECT account_id FROM agent_settings WHERE agent = $1 AND enabled', [id]]);
-  if (a?.default_on && a.wallets === 'watched') {
-    queries.push([`SELECT DISTINCT account_id FROM monitored_wallets WHERE account_id NOT IN (SELECT account_id FROM agent_settings WHERE agent = $1 AND NOT enabled)`, [id]]);
-  }
   if (id === 'trading_agent') queries.push([`SELECT DISTINCT account_id FROM trade_permissions WHERE status = 'active'`, []]);
   const ids = new Set();
   for (const [q, params] of queries) {
@@ -75,11 +60,10 @@ async function setState(id, next, { wallet, reason }) {
   return { id, state: next, before, told };
 }
 
-/** The Telegram agents' users aren't wallets: one message to each group, and to each channel's owner in private. */
+/** The Telegram agents' users aren't wallets: one message to each channel's owner in private. */
 async function tellTelegram(id, name) {
   const text = `${name} is paused by RektBull for now. It won't act or post until it's back on; your settings are kept.`;
-  const q = id === 'group_guard' ? 'SELECT chat_id AS to FROM guard_groups WHERE enabled AND removed_at IS NULL'
-    : id === 'channel_poster' ? 'SELECT DISTINCT owner_user_id AS to FROM poster_channels WHERE enabled AND removed_at IS NULL' : null;
+  const q = id === 'channel_poster' ? 'SELECT DISTINCT owner_user_id AS to FROM poster_channels WHERE enabled AND removed_at IS NULL' : null;
   if (!q) return 0;
   const tg = require('../providers/telegramBot');
   let n = 0;
@@ -108,4 +92,4 @@ function stripPage(html) {
   return out;
 }
 
-module.exports = { STATES, OTHERS, AgentPaused, all, state, listed, isOff, refuseIfOff, setState, adminList, usersOf, stripPage };
+module.exports = { STATES, OTHERS, all, state, listed, isOff, setState, adminList, usersOf, stripPage };

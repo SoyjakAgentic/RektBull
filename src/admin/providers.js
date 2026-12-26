@@ -30,10 +30,8 @@ const KNOWN = {
   'blockscout-public': { what: 'Block explorer, public instances', keys: [], fallback: 'None' },
   rpc: { what: 'Chain nodes (RPC_URLS_<CHAIN>, then each chain\'s public endpoint)', keys: ['RPC_URLS_ETHEREUM', 'RPC_URLS_BASE'], fallback: 'The next endpoint, then the public one',
     test: () => require('../providers/rpc').evmRpc('base', 'eth_blockNumber', []) },
-  defillama: { what: 'Protocols, prices, yields, hacks, stablecoins', keys: [], fallback: 'None for most; prices fall back to CoinGecko',
+  defillama: { what: 'Fees, DEX volume, TVL, hacks, stablecoins', keys: [], fallback: 'None',
     test: () => usage.track('defillama', () => axios.get('https://api.llama.fi/protocols', { timeout: 10000, responseType: 'stream' }).then(r => r.data.destroy())) },
-  coingecko: { what: 'Markets: coin prices and rankings', keys: [], fallback: 'DefiLlama prices',
-    test: () => usage.track('coingecko', () => axios.get('https://api.coingecko.com/api/v3/ping', { timeout: 10000 })) },
   dexscreener: { what: 'Token pairs and liquidity', keys: [], fallback: 'GeckoTerminal',
     test: () => usage.track('dexscreener', () => axios.get('https://api.dexscreener.com/latest/dex/tokens/0x4200000000000000000000000000000000000006', { timeout: 10000 })) },
   geckoterminal: { what: 'New pools and trending tokens', keys: [], fallback: 'DexScreener',
@@ -57,25 +55,12 @@ const KNOWN = {
   'hyperliquid-exchange': { what: 'Perps: sending signed orders to Hyperliquid', keys: [], fallback: 'None: nothing is sent, and the page says so' },
   merkl: { what: 'Reward campaigns and claims', keys: [], fallback: 'None',
     test: () => usage.track('merkl', () => axios.get('https://api.merkl.xyz/v4/chains', { timeout: 10000 })) },
-  snapshot: { what: 'DAO proposals and votes', keys: [], fallback: 'None',
+  snapshot: { what: 'DAO votes, for the Channel Poster', keys: [], fallback: 'None',
     test: () => usage.track('snapshot', () => axios.post('https://hub.snapshot.org/graphql', { query: '{ spaces(first: 1) { id } }' }, { timeout: 10000 })) },
-  'snapshot-sequencer': { what: 'Sending signed Snapshot votes', keys: [], fallback: 'None' },
-  openchain: { what: 'Function and error names for the pre-sign check', keys: [], fallback: 'The raw selector is shown' },
-  'github-raw': { what: 'Solidity\'s known compiler bugs (Contract Audit)', keys: [], fallback: 'The audit says the bug list couldn\'t be read' },
-  analyzer: { what: 'Slither, in RektBull\'s own analyzer service (Contract Audit)', keys: ['ANALYZER_URL'], fallback: 'None: audits are refused, never charged',
-    test: async () => {
-      const ca = require('../services/contractAudit');
-      const url = ca.analyzerUrl();
-      if (!url) throw new Error('ANALYZER_URL is not set');
-      await usage.track('analyzer', async () => { const r = await axios.get(`${url}/healthz`, { headers: await ca.authHeaders(url), timeout: 15000, validateStatus: () => true }); if (r.status !== 200) throw new Error(`answered ${r.status}`); });
-    } },
-  telegram: { what: 'The bot: alerts, Group Guard, Channel Poster', keys: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET'], fallback: 'None; alerts are retried',
+  telegram: { what: 'The bot: alerts, Channel Poster, perps commands', keys: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET'], fallback: 'None; alerts are retried',
     test: () => require('../providers/telegramBot').call('getMe', {}) },
   resend: { what: 'Email alerts and the newsletter', keys: ['RESEND_API_KEY'], fallback: 'None; alerts are retried' },
   webpush: { what: 'Browser notifications', keys: ['VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY'], fallback: 'None; alerts are retried' },
-  nowpayments: { what: 'Hosted crypto checkout', keys: ['NOWPAYMENTS_API_KEY', 'NOWPAYMENTS_IPN_SECRET'], fallback: 'Paying to a deposit address',
-    test: () => usage.track('nowpayments', () => axios.get(`${String(env.nowpaymentsApiBase || 'https://api.nowpayments.io/v1').replace(/\/+$/, '')}/status`, { timeout: 10000 })) },
-  x402_bazaar: { what: 'The x402 services directory (AI agents page)', keys: [], fallback: 'None' },
   indexnow: { what: 'Telling search engines about new pages', keys: ['INDEXNOW_KEY'], fallback: 'None; search engines find pages anyway' },
   'airdrop-tree': { what: 'Airdrop claim lists RektBull adds', keys: [], fallback: 'None' },
 };

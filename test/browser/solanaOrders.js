@@ -17,7 +17,7 @@ const { b58encode } = require('../../public/guard');
 // The order program and executor, pinned in the page's signing guard (public/guard.js), which checks what the wallet signs.
 const PROGRAM = b58encode(new Uint8Array(32).fill(41));
 const EXECUTOR = b58encode(new Uint8Array(32).fill(42));
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', TRADING_ENABLED: 'true', SOLANA_ORDERS_PROGRAM_ID: PROGRAM, SOLANA_ORDERS_EXECUTOR: EXECUTOR });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', TRADING_ENABLED: 'true', SOLANA_ORDERS_PROGRAM_ID: PROGRAM, SOLANA_ORDERS_EXECUTOR: EXECUTOR });
 const USER = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
 const TOKEN = 'Ce9JBbxPQx2cAJjhFi9NEkmqGJGTVFBTHmYSGFTwpump';
 const SIGNATURE = '5'.repeat(88);

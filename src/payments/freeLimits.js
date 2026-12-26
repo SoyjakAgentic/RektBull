@@ -1,24 +1,29 @@
 /**
- * The daily free allowances, by product key: the HTTP routes and the MCP
- * server's tools share them, so a free check costs the same allowance
- * whichever way it's asked for. Signed in, a wallet gets the higher number;
+ * The daily free allowances, by product key. Signed in, a wallet gets the higher number;
  * without signing in, the counter is keyed by a hashed IP address.
  */
 const env = require('../config/env');
-const { takeAllowance } = require('./gate');
+const db = require('../config/db');
 
 const FREE_LIMITS = {
   home_lookup: { account: 120, anonymous: 30 },
-  home_checkup: { account: 10, anonymous: 3 },
-  approval_preview: { account: 10, anonymous: 3 },
   claims_check: { account: 30, anonymous: 5 },
   claims_prepare: { account: 30, anonymous: 10 },
-  yield_wallet: { account: 30, anonymous: 5 },
-  yield_prepare: { account: 30, anonymous: 10 },
-  governance_check: { account: 60, anonymous: 10 },
-  discover_flags: { account: 100, anonymous: 20 },
   portfolio: { account: 30, anonymous: 5 },
 };
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+/** Takes one of today's `limit` uses of `key` for `subject` (an account, or a hashed IP). True if there was one left. */
+async function takeAllowance(subject, key, limit) {
+  const { rows } = await db.query(
+    `INSERT INTO free_usage (subject, product, day, count) VALUES ($1, $2, $3, 1)
+     ON CONFLICT (subject, product, day) DO UPDATE SET count = free_usage.count + 1
+     WHERE free_usage.count < $4 RETURNING count`,
+    [subject, key, today(), limit],
+  );
+  return rows.length === 1;
+}
 
 /** Takes one use of `key` for this request's account or IP. { ok, limit, signedIn } */
 async function takeFree(req, key) {
@@ -29,4 +34,4 @@ async function takeFree(req, key) {
   return { ok, limit, signedIn };
 }
 
-module.exports = { FREE_LIMITS, takeFree };
+module.exports = { FREE_LIMITS, takeFree, takeAllowance };

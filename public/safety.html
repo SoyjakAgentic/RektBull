@@ -11,76 +11,18 @@
 
   <section class="pagehead">
     <div class="wrap">
-      <span class="eyebrow">Safety desk</span>
-      <h1>Check it before it <em>costs you</em></h1>
-      <p>Check a token before you buy it, clean up what apps can still take from your wallet, and get alerts when something changes. Every finding names its source.</p>
-      <nav class="jump" aria-label="On this page"><a href="#check-card">Token check</a><a href="#approvals-card">Approvals</a><a href="#monitor-card">Risk monitor</a><a href="#account-card">Account and Safety Pro</a></nav>
+      <span class="eyebrow">Alerts</span>
+      <h1>Know when something <em>changes</em></h1>
+      <p>Alerts from your agents and RektBull, sent where you choose. Every alert says why, and where the facts come from.</p>
+      <nav class="jump" aria-label="On this page"><a href="#alerts-card">Alerts</a><a href="#account-card">Account</a></nav>
     </div>
   </section>
   <main class="tool">
-    <section class="card" id="check-card">
-      <h2>Check a token before you buy it</h2>
-      <p class="muted">Can it be sold back? What does it tax? What can its owner change? Who holds it? Every finding names its source, and anything we couldn't check is listed as such.</p>
-      <div class="grid">
-        <label>Chain<select id="chain"></select></label>
-        <label class="wide">Token address
-          <input id="token" placeholder="0x… (or a Solana mint address)" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row">
-        <!--svc-inline:token_quick_check--><button id="quick" class="primary">Quick check<span class="price" id="quick-price"></span></button><!--/svc-inline:token_quick_check-->
-        <!--svc-inline:token_report--><button id="report">Full report<span class="price" id="report-price"></span></button><!--/svc-inline:token_report-->
-        <!--svc-inline:launch_check--><button id="launch" title="Was its early supply bundled by insiders, and are they selling?">Launch check<span class="price" id="launch-price"></span></button><!--/svc-inline:launch_check-->
-      </div>
-      <p class="small muted">New token? The <strong>launch check</strong> looks at its largest buyers in the first hour: where their funds came from, wallets sharing a funder, links back to the deployer, and what they hold now.</p>
-      <p id="check-msg" class="msg"></p>
-      <div id="result" hidden></div>
-    </section>
-
-    <!--agent:contract_audit-->
-    <section class="card" id="audit-card">
-      <h2>Audit a contract <span class="tag">First pass</span></h2>
-      <p class="muted">A first-pass security review of a verified contract, and a proxy's implementation with it: Slither's detectors on the contract compiled as it was verified, checks from an audit checklist, the compiler's known bugs, and who holds power over it, explained in plain English, with a downloadable PDF report. These are flags for a person to confirm, not a full audit, and nothing in it is financial advice.</p>
-      <div class="grid">
-        <label>Chain<select id="audit-chain"></select></label>
-        <label class="wide">Contract address
-          <input id="audit-address" placeholder="0x…" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row"><button id="audit" class="primary">Run the audit<span class="price" id="audit-price"></span></button></div>
-      <p id="audit-msg" class="msg"></p>
-      <div id="audit-result" hidden></div>
-    </section><!--/agent:contract_audit-->
-
-    <!--svc:approval_cleanup--><section class="card" id="approvals-card">
-      <h2>Clean up your approvals</h2>
-      <p class="muted">Every app you've traded with may still be allowed to take your tokens. Most approval scams use exactly that. See what's open on Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain, which approvals are risky and why, and revoke them from your wallet.</p>
-      <div class="grid">
-        <label class="wide">Wallet address
-          <input id="a-wallet" placeholder="0x…" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row">
-        <button id="a-preview">Free preview</button>
-        <button id="a-cleanup" class="primary">Full cleanup<span class="price" id="a-price"></span></button>
-      </div>
-      <p id="a-msg" class="msg"></p>
-      <div id="a-summary" hidden></div>
-      <div id="a-result" hidden></div>
-    </section><!--/svc:approval_cleanup-->
-
-    <section class="card" id="monitor-card">
-      <h2>Risk monitor <span id="m-unread" class="tag" hidden></span></h2>
-      <p class="muted">RektBull checks your wallets every day and tells you when something changes: a new risky approval, a spender that gets flagged, a contract you approved that has its code replaced, or a stablecoin you hold losing its peg. Every alert says why, and where the facts come from.</p>
-      <div id="m-off" class="small" hidden></div>
-      <div id="m-on" hidden>
-        <div id="m-wallets"></div>
-        <div class="grid">
-          <label class="wide">Watch a wallet<input id="m-wallet" placeholder="0x…" autocomplete="off" spellcheck="false"></label>
-          <label>Name (optional)<input id="m-label" maxlength="60" placeholder="e.g. main"></label>
-        </div>
-        <button id="m-add">Watch this wallet</button>
-        <p id="m-msg" class="msg"></p>
+    <section class="card" id="alerts-card">
+      <h2>Your alerts <span id="al-unread" class="tag" hidden></span></h2>
+      <p class="muted">What your agents and RektBull raise for your account: a coin you hold at risk, a followed wallet's trade, a position near liquidation, a wallet linked to your account. Every alert says why, and where the facts come from.</p>
+      <p id="al-off" class="small">Sign in to see your alerts and choose where they go.</p>
+      <div id="al-on" hidden>
         <h3>Where should alerts go?</h3>
         <p class="muted small">Get alerts without coming back here. Critical and high-risk alerts are sent straight away.</p>
         <div id="ch-list"></div>
@@ -94,85 +36,35 @@
         <div class="row"><button id="ch-email-add">Send confirmation email</button><button id="ch-test" class="link">Send a test alert</button></div>
         <p id="ch-msg" class="msg"></p>
         <h3>Alerts</h3>
-        <div class="row"><button id="m-read" class="link">Mark all as read</button></div>
-        <div id="m-alerts" class="small muted">No alerts yet.</div>
+        <div class="row"><button id="al-read" class="link">Mark all as read</button></div>
+        <p id="al-msg" class="msg"></p>
+        <div id="al-list" class="small muted">No alerts yet.</div>
       </div>
     </section>
 
     <section class="card" id="account-card">
       <h2>Your account</h2>
-      <p class="muted">Sign in with your wallet for {{free_points}} free points a month: a quick check is 1 point, an approval cleanup 5. Signing in costs nothing and moves no funds.</p>
+      <p class="muted">Sign in with your wallet to see your alerts and choose where they go. Signing in costs nothing and moves no funds.</p>
       <div id="wallets" class="row"></div>
       <button id="signin" class="primary" disabled>Sign in with this wallet</button>
       <p id="connect-msg" class="msg"></p>
-
-      <div id="account" hidden>
-        <div class="facts">
-          <div>Credits<strong id="balance">–</strong></div>
-          <div>Free points left this month<strong id="points-left">–</strong></div>
-          <div>Safety Pro<strong id="pass">none</strong></div>
-        </div>
-        <div id="ai-meter" class="meter" hidden>
-          <div class="meter-head"><span>AI allowance</span><strong id="ai-left"></strong></div>
-          <div class="meter-bar" role="progressbar" aria-label="AI allowance used" aria-valuemin="0" aria-valuemax="100"><span id="ai-bar"></span></div>
-          <p id="ai-note" class="small muted"></p>
-          <div id="ai-topup" class="small">
-            <p><strong>AI top-up:</strong> <span id="ai-topup-left"></span>. Used once the 30-day allowance runs out, dollar for dollar at what each AI run costs; it never expires.</p>
-            <div class="row">
-              <label class="inline">Pay with <select id="ai-topup-pay"><option value="credits">credits</option><option value="points">RektBull Points</option></select></label>
-              <span id="ai-topup-buttons"></span>
-            </div>
-            <p id="ai-topup-msg" class="msg"></p>
-          </div>
-        </div>
-        <p id="points-note" class="small muted"></p>
-
-        <h3>Top up credits with USDT or USDC</h3>
-        <p class="muted small">You're charged only when a check succeeds; a run that fails is given back. Credits don't expire.</p>
-        <div id="topup-off" class="msg bad" hidden></div>
-        <div id="topup-form" class="grid">
-          <label>Chain<select id="t-chain"></select></label>
-          <label>Coin<select id="t-coin"></select></label>
-          <label>Amount (USD)<input id="t-amount" type="number" min="5" step="1" value="10"></label>
-        </div>
-        <div class="row"><button id="t-direct" class="primary" hidden>Pay from this wallet</button><button id="t-create">Get a deposit address</button><button id="t-np" hidden>Pay with any coin (NOWPayments)</button></div>
-        <p id="t-how" class="small muted" hidden><strong>Pay from this wallet</strong> sends it straight from the wallet you signed in with, and it's matched to your account by that wallet. <strong>From an exchange or another wallet</strong>, get your deposit address and send it there.</p>
-        <p id="t-np-note" class="small muted" hidden>NOWPayments takes many coins and networks on its own payment page, and charges a fee per payment; USDT and USDC sent here have none.</p>
-        <div id="invoice" hidden></div>
-        <p id="topup-msg" class="msg"></p>
-
-      </div>
       <div id="data-card" hidden>
         <h3>Your data</h3>
         <p class="muted small">What RektBull keeps and why is on the <a href="/privacy">privacy page</a>.</p>
         <div class="row"><button id="d-export">Download my data</button></div>
-        <label class="small">To delete your personal data (email, alert channels, watched wallets and alerts, extension links, trading settings), type DELETE<input id="d-confirm" autocomplete="off" spellcheck="false"></label>
+        <label class="small">To delete your personal data (email, alert channels and alerts, trading settings), type DELETE<input id="d-confirm" autocomplete="off" spellcheck="false"></label>
         <div class="row"><button id="d-delete" class="danger">Delete my data</button></div>
         <p id="d-msg" class="msg"></p>
       </div>
-      <div id="pro-card">
-        <h3>Safety Pro</h3>
-        <p id="pro-what" class="small"></p>
-        <p class="muted small">Bought from your credits. Nothing renews automatically, and buying again extends it.</p>
-        <div id="passes" class="row"></div>
-        <p id="pass-msg" class="msg"></p>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>For bots and AI agents</h2>
-      <p class="muted small">No account needed: pay per call with <a href="https://www.x402.org/">x402</a> (USDC on Base). <code>POST /v1/tokens/quick-check</code><!--svc-inline:token_report--> and <code>POST /v1/tokens/report</code><!--/svc-inline:token_report--> with <code>{"chain", "token_address"}</code>; <code>POST /v1/approvals/cleanup</code> with <code>{"wallet"}</code>; <code>POST /v1/governance/summary</code> with <code>{"proposal_id"}</code> (a Snapshot proposal); <code>POST /v1/presign/check</code> with a wallet request (<code>{"chain_id", "from", "origin", "method", "params"}</code>); prices and payment options at <a href="/v1/catalog"><code>/v1/catalog</code></a>.</p>
     </section>
   </main>
 
-  <!--#footer:An automated check of known patterns, not financial advice or proof of safety.-->
+  <!--#footer:Alerts report what RektBull's checks found, with their sources: not financial advice or proof of safety.-->
   <script src="/vendor/ethers.umd.min.js"></script>
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
-  <script src="/safety.js"></script>
-  <script src="/approvals.js"></script>
-  <script src="/monitor.js"></script>
+  <script src="/alerts.js"></script>
   <script src="/mydata.js"></script>
 </body>
 </html>

@@ -21,9 +21,9 @@ const crypto = require('crypto');
 const PUB = path.join(__dirname, '..', '..', 'public');
 const PARTS = __dirname;
 
-const PAGES = { '/': 'home.html', '/discover': 'discover.html', '/markets': 'markets.html', '/opportunities': 'opportunities.html', '/portfolio': 'portfolio.html', '/research': 'research.html', '/safety': 'safety.html', '/find': 'find.html', '/trade': 'trade.html', '/perps': 'perps.html', '/aster': 'aster.html', '/gmx': 'gmx.html', '/predictions': 'predictions.html', '/points': 'points.html', '/launches': 'launches.html', '/governance': 'governance.html', '/extension': 'extension.html', '/developers': 'developers.html', '/agents': 'agents.html', '/about': 'about.html', '/privacy': 'privacy.html', '/terms': 'terms.html' };
-// Find money and Governance sit under Opportunities in the menu; Perps and the other desks under Trade.
-const MENU = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
+const PAGES = { '/': 'home.html', '/portfolio': 'portfolio.html', '/research': 'research.html', '/safety': 'safety.html', '/find': 'find.html', '/trade': 'trade.html', '/perps': 'perps.html', '/aster': 'aster.html', '/gmx': 'gmx.html', '/predictions': 'predictions.html', '/points': 'points.html', '/launches': 'launches.html', '/agents': 'agents.html', '/about': 'about.html', '/privacy': 'privacy.html', '/terms': 'terms.html' };
+// Perps and the other desks sit under Trade in the menu.
+const MENU = { '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
 // Pages outside the menu and the sitemap (noindex): one token's page, the admin panel, the Telegram Mini App, not found.
 const OTHER = { '/token': ['token.html', '/launches'], '/admin': ['admin.html', '/admin'], '/tg': ['tg.html', null], '/404': ['404.html', '/404'] };
 
@@ -98,7 +98,7 @@ function assetPaths(text, prefix) {
  *   <!--agent:ID-->…<!--/agent:ID-->                         an agent's parts: [data-agent], hidden when it's not listed
  *   <!--#agent-links-->                                     the listed agents' pages
  *   <!--#banner-->, <!--#facts-->                           the admin's banner; the "At a glance" facts (/v1/glance)
- *   {{price:ID}} and the rest (payments/catalog fill())     today's figure, [data-fill], the default until then
+ *   {{fee:ID}} (payments/catalog fill())                    today's fee rate, [data-fill], the default until then
  * In <head> and the structured data a figure is the default (search engines read the page as built).
  */
 function slots(html, { defaults }) {
@@ -111,7 +111,7 @@ function slots(html, { defaults }) {
     .replace('<!--#agent-links-->', () => `<span data-agent-links>${defaults.agentLinks.map(a => `<a href="/agents/${esc(a.slug)}">${esc(a.name)}</a>`).join(' · ')}</span>`)
     .replace('<!--#banner-->', '<div data-banner></div>')
     .replace('<!--#facts-->', '<div data-glance></div>');
-  const FILL = /\{\{(?:(?:price|usd|points|fee|profee_note|profee):[a-z0-9_]+|free_points|ai_allowance)\}\}/g;
+  const FILL = /\{\{fee:[a-z0-9_]+\}\}/g;
   const plain = s => s.replace(FILL, m => defaults.fill(m));
   const at = out.indexOf('</head>');
   out = plain(out.slice(0, at)) + out.slice(at)

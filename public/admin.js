@@ -4,14 +4,12 @@
   'use strict';
   const { el, say, api, toast } = window.RB;
   const $ = id => document.getElementById(id);
-  const money = c => (c % 100 === 0 ? `$${(c / 100).toLocaleString('en-US')}` : `$${(c / 100).toFixed(2)}`);
   const pct = b => `${b / 100}%`;
-  const show = (k, v) => (k === 'price_cents' ? money(v) : k.endsWith('fee_bps') ? pct(v) : `${v} point${v === 1 ? '' : 's'}`);
-  // A fee is a share of what's claimed or moved: its $0 price means nothing, so it isn't shown.
-  const describe = vals => Object.entries(vals || {}).filter(([k]) => !(k === 'price_cents' && 'fee_bps' in vals)).map(([k, v]) => (k === 'pro_fee_bps' ? `${pct(v)} with Safety Pro` : show(k, v))).join(' · ') || '–';
-  const NAMES = { price_cents: 'Price ($)', points: 'Points', fee_bps: 'Fee (%)', pro_fee_bps: 'Safety Pro fee (%)' };
-  const toInput = (k, v) => (k === 'price_cents' ? (v / 100).toFixed(2) : k.endsWith('fee_bps') ? String(v / 100) : String(v));
-  const fromInput = (k, s) => (k === 'price_cents' ? Math.round(Number(s) * 100) : k.endsWith('fee_bps') ? Math.round(Number(s) * 100) : Number(s));
+  // Every editable rate is a fee in basis points, a share of what's claimed or redeemed.
+  const describe = vals => Object.values(vals || {}).map(pct).join(' · ') || '–';
+  const NAMES = { fee_bps: 'Fee (%)' };
+  const toInput = (_k, v) => String(v / 100);
+  const fromInput = (_k, s) => Math.round(Number(s) * 100);
 
   /** Asks why, then sends the change; a stale sign-in asks for a fresh one. */
   async function change(msgId, what, method, path, body = {}, after = null) {
@@ -96,16 +94,16 @@
       el('p', { class: 'small' }, r ? `Track record: ${r.resolved} researched forecasts scored; AI Brier ${r.brier_ai} vs market ${r.brier_market}; AI beat the market ${r.ai_beat_market} times; AI cost $${r.ai_cost_usd}.` : 'No researched forecast has resolved yet.'),
       box('polymarket', 'Run Polymarket forecasts'), ' ', box('polymarket_proposals', 'Offer Polymarket proposals'), el('br'),
       num('markets', 'Markets screened'), ' ', num('refresh_hours', 'Every (hours)'), ' ', num('research_per_day', 'Researched a day'), ' ',
-      num('web_searches', 'Searches each'), ' ', num('edge_pct', 'Edge (points)'), ' ', num('proposal_usd', 'Price to act on a proposal ($)', '0.01'), el('br'),
-      el('p', { class: 'small' }, f.auto ? (f.auto.why_off ? `Automatic trading: ${f.auto.why_off}` : `Automatic trading: ${f.auto.active} users with an active key; ${f.auto.filled_24h} entries filled in 24 hours ($${f.auto.filled_usd_24h}), fees $${f.auto.fees_usd_24h}.`) : ''),
+      num('web_searches', 'Searches each'), ' ', num('edge_pct', 'Edge (points)'), el('br'),
+      el('p', { class: 'small' }, f.auto ? (f.auto.why_off ? `Automatic trading: ${f.auto.why_off}` : `Automatic trading: ${f.auto.active} users with an active key; ${f.auto.filled_24h} entries filled in 24 hours ($${f.auto.filled_usd_24h}).`) : ''),
       box('polymarket_auto', 'Place automated Polymarket entries (Session Keys)'), el('br'),
       el('p', { class: 'small' }, f.memes ? `Meme picks: ${f.memes.picks.scored_24h} scored at 24 hours (median ${f.memes.picks.median_24h_pct ?? '—'}%, all the rest ${f.memes.all_passed.median_24h_pct ?? '—'}%).` : ''),
       box('memes', 'Run meme coin picks'), ' ', box('meme_proposals', 'Offer meme proposals'), el('br'),
       el('p', { class: 'small' }, f.hyperliquid ? `Hyperliquid entries (${f.hyperliquid.mode}): ${f.hyperliquid.overall.signals} signals, ${f.hyperliquid.overall.scored} scored, average ${f.hyperliquid.overall.avg_r ?? '—'}R net, take-profit ${f.hyperliquid.overall.win_rate_pct ?? '—'}% of the time. Offer them only once the average is positive over many signals.` : ''),
       box('hyperliquid', 'Run Hyperliquid entry rules (shadow)'), ' ', box('hyperliquid_proposals', 'Offer Hyperliquid entry proposals'), el('br'),
       num('meme_refresh_minutes', 'Every (minutes)'), ' ', num('meme_picks', 'Picks a run'), ' ', num('meme_min_liquidity_usd', 'Min liquidity ($)'), ' ',
-      num('meme_min_volume_usd', 'Min 24h volume ($)'), ' ', num('meme_min_buys', 'Min buys (24h)'), ' ', num('meme_expiry_hours', 'Picks expire after (hours)'), ' ', num('meme_proposal_usd', 'Price to act ($)', '0.01'), el('br'),
-      num('auto_edge_pct', 'Automated edge (points)'), ' ', num('auto_fee_pct', 'Fee on fills (%)', '0.1'), ' ', num('auto_fee_min_usd', 'Minimum fee ($)', '0.01'), ' ',
+      num('meme_min_volume_usd', 'Min 24h volume ($)'), ' ', num('meme_min_buys', 'Min buys (24h)'), ' ', num('meme_expiry_hours', 'Picks expire after (hours)'), el('br'),
+      num('auto_edge_pct', 'Automated edge (points)'), ' ',
       num('auto_min_order_usd', 'Smallest entry ($)'), el('br'));
     const read = () => Object.fromEntries([...wrap.querySelectorAll('[data-k]')].map(i => [i.dataset.k, i.type === 'checkbox' ? i.checked : Number(i.value)]));
     wrap.append(
@@ -148,7 +146,7 @@
 
   function prices(p) {
     $('prices').querySelector('tbody').replaceChildren(...p.products.map(x => {
-      const inputs = x.editable.map(k => el('label', { class: 'inline' }, NAMES[k], ' ', el('input', { type: 'number', step: k === 'price_cents' ? '0.01' : k === 'points' ? '1' : '0.01', min: '0', value: toInput(k, x.current[k]), 'data-k': k, size: '7' })));
+      const inputs = x.editable.map(k => el('label', { class: 'inline' }, NAMES[k], ' ', el('input', { type: 'number', step: '0.01', min: '0', value: toInput(k, x.current[k]), 'data-k': k, size: '7' })));
       const row = el('tr', {},
         el('td', {}, el('strong', {}, x.title), el('div', { class: 'sub' }, x.id, x.changed ? ' · changed' : '')),
         el('td', {}, describe(x.current)),
@@ -164,18 +162,6 @@
         ]));
       return row;
     }));
-    const fp = p.free_points;
-    const fpIn = k => el('label', { class: 'inline' }, { per_month: 'A month', new_wallet: 'New wallet', per_ip_per_day: 'Per IP a day (signed out)' }[k], ' ', el('input', { type: 'number', min: '0', step: '1', value: fp.current[k], 'data-k': k, size: '5' }));
-    $('points').replaceChildren(...Object.keys(fp.current).map(fpIn), el('button', { class: 'btn', type: 'button', onclick: () => {
-      const body = {};
-      for (const i of $('points').querySelectorAll('input')) body[i.dataset.k] = Number(i.value);
-      change('prices-msg', `Free points: ${JSON.stringify(body)}`, 'PUT', '/v1/admin/free-points', body);
-    } }, 'Save'), el('span', { class: 'small muted' }, `Defaults: ${fp.defaults.per_month} a month, ${fp.defaults.new_wallet} for a new wallet, ${fp.defaults.per_ip_per_day} per IP a day.`));
-    const ai = p.ai_allowance;
-    $('ai').replaceChildren(
-      el('label', { class: 'inline' }, 'Every 30 days ($) ', el('input', { id: 'ai-usd', type: 'number', min: '0', step: '0.01', value: (ai.cents_per_30_days / 100).toFixed(2), size: '6' })),
-      el('button', { class: 'btn', type: 'button', onclick: () => change('prices-msg', `AI allowance: ${money(Math.round(Number($('ai-usd').value) * 100))} every 30 days`, 'PUT', '/v1/admin/ai-allowance', { cents_per_30_days: Math.round(Number($('ai-usd').value) * 100) }) }, 'Save'),
-      el('span', { class: 'small muted' }, `Default ${money(ai.default_cents)}; at most the 30-day pass price (${money(ai.limits[1])}), so a pass never loses money on AI.`));
   }
 
   function agents(list) {
@@ -233,20 +219,17 @@
 
   async function loadDash() {
     const d = await api('GET', `/v1/admin/dashboard?days=${$('dash-days').value}`);
-    const r = d.revenue;
+    const f = d.fees;
     $('dash').replaceChildren(
       el('div', { class: 'tiles' },
-        tile('Money in', money(r.total_cents), `deposits ${money(r.deposits_cents)} · checkout ${money(r.hosted_checkout_cents)} · x402 ${money(r.x402_cents)}`),
-        tile('Fees paid in tokens', `${r.claim_fees_paid + r.yield_fees_paid}`, `${r.claim_fees_paid} claim · ${r.yield_fees_paid} yield move`),
-        tile('Active Safety Pro', String(d.passes.active_accounts), `${d.passes.bought.reduce((s, p) => s + p.bought, 0)} bought in the period`),
+        tile('Trading fees', `$${f.total_usd.toFixed(2)}`, 'credited to signed-in accounts'),
+        tile('Fees paid in tokens', `${f.claim_fees_paid}`, 'claims'),
         tile('AI spend', `$${d.ai.total_usd.toFixed(2)}`, 'estimated at list prices'),
         tile('Accounts', String(d.accounts.total), `${d.accounts.new} new`)),
-      el('h3', {}, 'Paid runs that worked'),
-      table(['Product', 'Paid with', 'Runs', 'Charged'], d.runs.map(x => el('tr', {}, el('td', {}, x.product), el('td', {}, x.payment_method), el('td', { class: 'num' }, x.runs), el('td', { class: 'num' }, money(x.cents))))),
-      el('h3', {}, 'Runs that failed (never charged)'),
-      table(['Product', 'Runs', 'Last error'], d.failed_runs.map(x => el('tr', {}, el('td', {}, x.product), el('td', { class: 'num' }, x.runs), el('td', { class: 'small' }, x.last_error || '–')))),
-      el('p', { class: 'small muted' }, `Credits spent: ${money(d.spent_from_credits.runs_cents)} on runs, ${money(d.spent_from_credits.passes_cents)} on passes; ${money(d.spent_from_credits.refunded_cents)} refunded, ${money(d.spent_from_credits.adjustments_cents)} added by admins. AI by day: ${d.ai.by_day.map(x => `${x.day} $${x.usd.toFixed(2)}`).join(', ') || 'none'}.`),
-      el('p', { class: 'source' }, `From ${r.source}; ${d.ai.source}.`));
+      el('h3', {}, 'Fees by source'),
+      table(['Source', 'Fees', 'USD'], f.by_source.map(x => el('tr', {}, el('td', {}, x.label || x.source), el('td', { class: 'num' }, x.fees), el('td', { class: 'num' }, `$${x.usd.toFixed(2)}`)))),
+      el('p', { class: 'small muted' }, `AI by day: ${d.ai.by_day.map(x => `${x.day} $${x.usd.toFixed(2)}`).join(', ') || 'none'}.`),
+      el('p', { class: 'source' }, `From ${f.source}; ${d.ai.source}.`));
   }
 
   async function loadServices() {
@@ -276,24 +259,11 @@
     const a = await api('GET', `/v1/admin/accounts/${encodeURIComponent(q)}`);
     const acc = a.account;
     const act = (what, method, path, body) => change('acct-msg', `${acc.wallet}: ${what}`, method, `/v1/admin/accounts/${acc.id}${path}`, body, () => loadAccount(q));
-    const cents = el('input', { type: 'number', min: '0.01', step: '0.01', size: '7', placeholder: '$' });
-    const days = el('input', { type: 'number', min: '1', max: '365', step: '1', size: '5', placeholder: 'days' });
     $('acct').replaceChildren(
-      el('p', {}, el('strong', {}, acc.wallet), ` · account ${acc.id} · since ${when(acc.created_at)} · credits ${money(acc.credits_cents)}`, acc.blocked ? el('span', { class: 'tag bad' }, 'BLOCKED') : ''),
-      el('p', { class: 'small muted' }, `Watches ${a.watched_wallets} wallet(s); agents on: ${a.agents.filter(x => x.enabled).map(x => x.agent).join(', ') || 'none'}; alert channels: ${a.alert_channels.map(c => `${c.kind}${c.disabled ? ' (off)' : c.verified ? '' : ' (unverified)'}`).join(', ') || 'none'}.`),
+      el('p', {}, el('strong', {}, acc.wallet), ` · account ${acc.id} · since ${when(acc.created_at)}`, acc.blocked ? el('span', { class: 'tag bad' }, 'BLOCKED') : ''),
+      el('p', { class: 'small muted' }, `Agents on: ${a.agents.filter(x => x.enabled).map(x => x.agent).join(', ') || 'none'}; alert channels: ${a.alert_channels.map(c => `${c.kind}${c.disabled ? ' (off)' : c.verified ? '' : ' (unverified)'}`).join(', ') || 'none'}.`),
       el('div', { class: 'row' },
-        el('label', { class: 'inline' }, 'Add credits ', cents), el('button', { class: 'btn', type: 'button', onclick: () => act(`add ${money(Math.round(Number(cents.value) * 100))} credits`, 'POST', '/credits', { cents: Math.round(Number(cents.value) * 100) }) }, 'Add'),
-        el('label', { class: 'inline' }, 'Safety Pro ', days), el('button', { class: 'btn', type: 'button', onclick: () => act(`add ${days.value} days of Safety Pro`, 'POST', '/pass', { days: Number(days.value) }) }, 'Extend'),
-        el('button', { class: acc.blocked ? 'btn' : 'btn danger', type: 'button', onclick: () => { if (acc.blocked || window.confirm('Block this wallet? It is signed out and can\'t sign in again.')) act(acc.blocked ? 'unblock' : 'block', 'PUT', '/blocked', { blocked: !acc.blocked }); } }, acc.blocked ? 'Unblock' : 'Block')),
-      el('h3', {}, 'Passes'),
-      table(['Pass', 'From', 'Until', ''], a.passes.map(p => el('tr', {}, el('td', {}, p.product), el('td', { class: 'small' }, when(p.starts_at)), el('td', { class: 'small' }, when(p.ends_at)), el('td', {}, p.active ? el('span', { class: 'tag' }, 'active') : '')))),
-      el('h3', {}, 'Latest runs'),
-      table(['When', 'Product', 'Paid with', 'Price', 'Result', ''], a.runs.map(r => el('tr', {},
-        el('td', { class: 'small' }, when(r.created_at)), el('td', {}, r.product), el('td', {}, r.payment_method), el('td', { class: 'num' }, money(r.price_cents)),
-        el('td', {}, r.status, r.error ? el('div', { class: 'sub' }, r.error) : ''),
-        el('td', {}, r.refunded ? el('span', { class: 'small muted' }, 'refunded') : r.payment_method === 'credits' && r.status === 'succeeded' ? el('button', { class: 'btn', type: 'button', onclick: () => act(`refund the ${r.product} run (${money(r.price_cents)})`, 'POST', '/refund', { run_id: r.id }) }, 'Refund') : '')))),
-      el('h3', {}, 'Credits ledger'),
-      table(['When', 'Change', 'Why', 'Ref'], a.ledger.map(l => el('tr', {}, el('td', { class: 'small' }, when(l.created_at)), el('td', { class: 'num' }, `${l.delta_cents > 0 ? '+' : '−'}${money(Math.abs(l.delta_cents))}`), el('td', {}, l.reason), el('td', { class: 'small' }, l.ref)))));
+        el('button', { class: acc.blocked ? 'btn' : 'btn danger', type: 'button', onclick: () => { if (acc.blocked || window.confirm('Block this wallet? It is signed out and can\'t sign in again.')) act(acc.blocked ? 'unblock' : 'block', 'PUT', '/blocked', { blocked: !acc.blocked }); } }, acc.blocked ? 'Unblock' : 'Block')));
   }
 
   async function loadTools() {
@@ -304,8 +274,6 @@
       el('td', {}, el('strong', {}, x.name), el('div', { class: 'sub' }, x.slug), x.official_url ? el('div', { class: 'sub' }, x.official_url) : ''),
       el('td', {}, x.chain), el('td', { class: 'num' }, x.entries ?? '–'), el('td', { class: 'small' }, when(x.ends_at)),
       el('td', {}, el('button', { class: 'btn', type: 'button', onclick: () => change('tools-msg', `${x.name}: ${x.active ? 'stop offering' : 'offer again'}`, 'PUT', `/v1/admin/tools/airdrops/${x.id}`, { active: !x.active }, loadTools) }, x.active ? 'Stop offering' : 'Offer again')))) : [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, 'None added yet.'))]));
-    $('invoices').querySelector('tbody').replaceChildren(...(t.hosted_invoices.length ? t.hosted_invoices.map(i => el('tr', {},
-      el('td', { class: 'small' }, when(i.created_at)), el('td', { class: 'small' }, window.RB.short(i.wallet)), el('td', { class: 'num' }, money(i.amount_cents)), el('td', {}, i.product || 'credits'), el('td', {}, i.status))) : [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, 'None yet.'))]));
   }
 
   /* ── tabs ── */
@@ -347,33 +315,6 @@
     } catch (err) {
       say('xc-fees-msg', err.status === 401 ? 'Your sign-in is older than 15 minutes, or ended. Sign in again, then claim again.' : err.message, 'bad');
     }
-  }
-
-  /* ── Unmatched top-ups: credit one to the account it was made for, or dismiss it ── */
-  async function loadUnmatched() {
-    const { unmatched } = await api('GET', '/v1/admin/topups/unmatched');
-    if (!unmatched.length) return $('unmatched').replaceChildren(el('p', { class: 'small muted' }, 'None waiting.'));
-    $('unmatched').replaceChildren(el('div', { class: 'tablewrap' }, el('table', { class: 'rank' },
-      el('thead', {}, el('tr', {}, ...['Seen', 'Chain', 'Amount', 'From', 'Top-up for', 'Why', ''].map(h => el('th', {}, h)))),
-      el('tbody', {}, ...unmatched.map(u => el('tr', {},
-        el('td', {}, new Date(u.seen_at).toLocaleString('en-GB')),
-        el('td', {}, u.chain),
-        el('td', {}, `${u.amount} ${u.token}`),
-        el('td', {}, el('code', {}, u.from)),
-        el('td', {}, u.topup ? `account ${u.topup.account_id} (${u.topup.wallet}), $${(u.topup.amount_cents / 100).toFixed(2)}, ${u.topup.status}` : '-'),
-        el('td', { class: 'small' }, u.reason, el('br'), el('code', { class: 'small' }, u.tx_hash)),
-        el('td', {}, ...(u.topup ? [el('button', { class: 'btn', type: 'button', onclick: () => resolveUnmatched(u, 'credit') }, 'Credit')] : []),
-          el('button', { class: 'btn', type: 'button', onclick: () => resolveUnmatched(u, 'dismiss') }, 'Dismiss'))))))));
-  }
-  async function resolveUnmatched(u, action) {
-    const what = action === 'credit' ? `Credit ${u.amount} ${u.token} to account ${u.topup.account_id}` : `Dismiss ${u.amount} ${u.token} from ${u.from}`;
-    const reason = window.prompt(`${what}.\n\nWhy? (kept in the change log)`);
-    if (reason === null) return;
-    try {
-      const out = await api('POST', `/v1/admin/topups/unmatched/${u.id}`, { action, reason });
-      say('unmatched-msg', out.resolution === 'credited' ? `Credited $${(out.credited_cents / 100).toFixed(2)}.` : 'Dismissed.', 'ok');
-      await loadUnmatched();
-    } catch (err) { say('unmatched-msg', err.message, 'bad'); }
   }
 
   /* ── Referrals: totals, the payout float, withdrawals waiting, top referrers (freeze, partner rate) ── */
@@ -460,7 +401,7 @@
     refChange(`Set ${x.code}'s partner rate to ${pct === '' ? 'standard' : `${pct}%`}`, 'PUT', `/v1/admin/referrals/${x.account_id}/partner`, { pct: pct === '' ? null : Number(pct) });
   }
 
-  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => Promise.all([loadUnmatched().catch(err => say('unmatched-msg', err.message, 'bad')), loadReferrals().catch(err => say('referrals-msg', err.message, 'bad'))]), controls: async () => {}, log: async () => {} };
+  const LOADERS = { dash: () => Promise.all([loadHealth(), loadDash(), loadCrosschain().catch(err => say('xc-fees-msg', err.message, 'bad'))]), services: loadServices, tools: loadTools, accounts: () => loadReferrals().catch(err => say('referrals-msg', err.message, 'bad')), controls: async () => {}, log: async () => {} };
   // The tab is one of these names, found in the list: a name from the address bar never picks the function itself
   // ("#constructor" used to, and threw).
   const TABS = Object.keys(LOADERS);

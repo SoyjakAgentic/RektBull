@@ -15,16 +15,15 @@
  *     forecast (forecasts/), when the AI's probability beats the price by
  *     `auto_edge_pct` points at medium or high confidence: a fill-and-kill buy
  *     at no worse than the forecast's price limit, between `auto_min_order_usd`
- *     and the user's limits. The fee, from Safety Pro AI credits, is
- *     `auto_fee_pct` of what fills, at least `auto_fee_min_usd`, charged only
- *     when an entry fills. The worker researches the forecast and writes its
+ *     and the user's limits. Its fee is the AI builder code's, charged by
+ *     Polymarket on what fills (docs/POLYMARKET.md). The worker researches the forecast and writes its
  *     plan; the trade service places it (queueForecast, placePending), as it
  *     alone holds the key.
  *   - copies of a trader the user follows (polymarket/copy.js, the owner's
  *     widening of 3 December 2026): fill-and-kill buys within the user's price
  *     limit over the trader's price, and sales of only what copying bought, to
  *     follow the trader's exits. The money stays in the user's Polymarket
- *     wallet. No AI-credit fee: the AI builder code is the fee.
+ *     wallet. The AI builder code is the fee here too.
  * Every buy counts against the same per-order and 24-hour limits.
  *
  * Orders are signed by RektBull's key (KMS in production) with the Deposit
@@ -215,7 +214,7 @@ function disclosures() {
     can_do: 'The key can place orders on Polymarket\'s order book for your Polymarket wallet. Polymarket doesn\'t let it withdraw your money.',
     limits: 'Your per-order and daily limits, your stop date, the markets and the traders copied are enforced by RektBull\'s servers, not onchain: Polymarket has no such limits for Session Keys.',
     what_it_does: `Two things, each only if you turn it on. The AI's entries: buys from a researched AI forecast at medium or high confidence that beats the price by at least ${s.auto_edge_pct} points, as a fill-and-kill order at no worse than the forecast's limit price, at least $${s.auto_min_order_usd}; they're never sold for you. Copies of traders you follow: a fill-and-kill buy when the trader buys, at no more than their price plus your limit, and, if you choose, a fill-and-kill sale of what copying bought when the trader sells, at no less than their price minus your limit. It never sells anything else you hold, and the money from a sale stays in your Polymarket wallet.`,
-    fee: `RektBull's AI builder fee of ${require('./builders').pct(require('./builders').ai().takerBps)} of what fills, on every automated order (the AI's entries and copies, buys and sales), charged by Polymarket on the fill. The AI's entries also carry RektBull's automation fee of ${s.auto_fee_pct}% of what fills, at least $${s.auto_fee_min_usd}, from your Safety Pro AI credits; copies don't. Nothing is charged for an order that doesn't fill. Polymarket's own fee and the profit share on winnings redeemed through RektBull apply as usual.`,
+    fee: `RektBull's AI builder fee of ${require('./builders').pct(require('./builders').ai().takerBps)} of what fills, on every automated order (the AI's entries and copies, buys and sales), charged by Polymarket on the fill. Nothing is charged for an order that doesn't fill. Polymarket's own fee and the profit share on winnings redeemed through RektBull apply as usual.`,
     revoking: 'Ending the key stops RektBull at once, and Polymarket cancels any open orders it placed (this can take a few minutes).',
     servers: 'Automated orders are sent from RektBull\'s servers, not your browser, so RektBull checks your country when you turn this on and each time you come back, and stops if you\'re in a place where Polymarket isn\'t offered.',
     most_you_can_lose: `What's in your Polymarket wallet. Keep there only what you are willing to let it trade. ${RISK_LINE}`,
@@ -241,7 +240,7 @@ async function overview(account, country = null) {
   return {
     enabled: !whyOff(), why_off: whyOff(), automation_on: !!fsettings().polymarket_auto,
     disclosures: disclosures(), session: present(s), max_stop_days: MAX_STOP_DAYS, min_order_usd: fsettings().auto_min_order_usd,
-    orders: rows.map(o => ({ id: o.id, market: o.market, outcome: o.outcome, amount_usd: Number(o.amount_usd), price_limit: Number(o.price_limit), status: o.status, filled_usd: o.filled_usd === null ? null : Number(o.filled_usd), fee_usd: o.fee_usd === null ? null : Number(o.fee_usd), error: o.error, created_at: o.created_at })),
+    orders: rows.map(o => ({ id: o.id, market: o.market, outcome: o.outcome, amount_usd: Number(o.amount_usd), price_limit: Number(o.price_limit), status: o.status, filled_usd: o.filled_usd === null ? null : Number(o.filled_usd), error: o.error, created_at: o.created_at })),
   };
 }
 
@@ -295,8 +294,6 @@ async function stop(account) {
 }
 
 /* ── placing an automated entry ── */
-
-const feeFor = (filledUsd, s = fsettings()) => Math.round(Math.max(s.auto_fee_min_usd, filledUsd * s.auto_fee_pct / 100) * 100) / 100;
 
 /** What the key bought in the last 24 hours: the AI's entries and copied buys alike (sales don't count). */
 async function usedToday(sessionId, client = db) {
@@ -374,8 +371,6 @@ async function place(sess, forecast, plan) {
   if (why) return null;
   // Both pauses hold for the AI's entries too (audit B, finding 7): the Predictions desk's, and the automatic-trading stop.
   if (await services.isPaused('predictions') || await stops.isStopped('auto_trading')) return null;
-  const proposals = require('../forecasts/proposals');
-  if (!(await proposals.canPay(sess.account_id))) return null; // no AI credits left for the fee
   const id = crypto.randomUUID();
   // The 24-hour check and the insert under the session's lock: copies buy for the same session (audit B, finding 3).
   const row = await withSessionLock(sess.id, async c => {
@@ -390,9 +385,9 @@ async function place(sess, forecast, plan) {
   if (!row) return null; // the day's limit is used up, or this forecast already traded for this user
   const amount = Number(row.amount_usd);
   const finish = async (status, extra = {}) => {
-    const { rows: [u] } = await db.query(`UPDATE polymarket_auto_orders SET status = $2, clob_order_id = $3, filled_usd = $4, fee_usd = $5, fee_paid_from = $6, error = $7,
+    const { rows: [u] } = await db.query(`UPDATE polymarket_auto_orders SET status = $2, clob_order_id = $3, filled_usd = $4, error = $5,
       unknown_at = CASE WHEN $2 = 'unknown' THEN now() END WHERE id = $1 RETURNING *`,
-      [id, status, extra.order_id || null, extra.filled_usd ?? null, extra.fee_usd ?? null, extra.paid_from || null, extra.error ? String(extra.error).slice(0, 300) : null]);
+      [id, status, extra.order_id || null, extra.filled_usd ?? null, extra.error ? String(extra.error).slice(0, 300) : null]);
     return u;
   };
   let sent = false; // the order is on its way: from here a lost answer leaves its outcome unknown, not failed
@@ -429,13 +424,8 @@ async function place(sess, forecast, plan) {
     // makingAmount: the pUSD paid for a BUY (six decimals), when Polymarket matched any of it.
     const filledUsd = answer.status === 'matched' ? Number(answer.makingAmount || 0) / 1e6 : 0;
     if (!(filledUsd > 0)) return finish('unfilled', { order_id: answer.orderID, filled_usd: 0 });
-    const fee = feeFor(filledUsd, s);
-    // It filled: a failure to charge the fee from here on never turns the order into a failure.
-    const paidFrom = await proposals.chargeCredits(sess.account_id, fee, `auto:${id}`, `Automated Polymarket buy: ${forecast.market}`)
-      .catch(err => { logger.error('automation fee not charged on a filled Polymarket entry', { order: id, error: err.message }); return null; });
-    logger.info('automated Polymarket entry filled', { account: sess.account_id, filled_usd: filledUsd, fee });
-    return finish('filled', paidFrom ? { order_id: answer.orderID, filled_usd: filledUsd, fee_usd: fee, paid_from: paidFrom }
-      : { order_id: answer.orderID, filled_usd: filledUsd, error: 'The automation fee couldn\'t be charged; nothing was taken for it.' });
+    logger.info('automated Polymarket entry filled', { account: sess.account_id, filled_usd: filledUsd });
+    return finish('filled', { order_id: answer.orderID, filled_usd: filledUsd });
   } catch (err) {
     if (sent && !(err instanceof db.HoldLost && !posting)) return finish('unknown', { error: `No answer from Polymarket (${err.message}): it may have filled. RektBull is checking, and counts it at its full amount until then.` });
     if (err instanceof db.HoldLost) return finish('failed', { error: `Not sent: ${err.message} just before it was sent. Nothing was sent.` });
@@ -488,14 +478,14 @@ async function tick() {
 /** For the admin panel: whether it can run, and what it did in the last day. */
 async function adminSummary() {
   const { rows: [a] } = await db.query(`SELECT COUNT(*)::int AS n FROM polymarket_sessions WHERE status = 'active'`);
-  const { rows: [o] } = await db.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(filled_usd), 0)::float AS usd, COALESCE(SUM(fee_usd), 0)::float AS fees
+  const { rows: [o] } = await db.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(filled_usd), 0)::float AS usd
     FROM polymarket_auto_orders WHERE status = 'filled' AND created_at > now() - interval '24 hours'`);
-  return { why_off: whyOff(), active: a.n, filled_24h: o.n, filled_usd_24h: Math.round(o.usd * 100) / 100, fees_usd_24h: Math.round(o.fees * 100) / 100 };
+  return { why_off: whyOff(), active: a.n, filled_24h: o.n, filled_usd_24h: Math.round(o.usd * 100) / 100 };
 }
 
 function publicConfig() { return { enabled: !whyOff(), session_signer: env.polymarketSessionAddress || null }; }
 
 module.exports = {
   AutoRefused, disclosures, overview, start, stop, setAiEntries, batchSettled, place, fromForecast, queueForecast, placePending, tick, publicConfig, adminSummary,
-  feeFor, blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, clobCredentials, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
+  blockedReason, exitBlockedReason, usedToday, withSessionLock, withKeyHeld, clobCredentials, finalAnswer, reconcile, getOrder, outcomeOf, sendAsSession, whyOff, current, setSignerForTests, resetCredentials, MAX_STOP_DAYS,
 };

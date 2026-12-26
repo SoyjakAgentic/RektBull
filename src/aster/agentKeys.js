@@ -15,7 +15,7 @@
  *   - The user's wallet approves that address (ApproveAgent "rektbull-auto") and signs terms for it; the grant claims the
  *     key (claim). A key belongs to one account for good and to one grant.
  *   - Once the grant ends, or after 24 hours unapproved, the trade service has the signing service shred it (retire).
- * Keys are free: no AI credits and no fee for them.
+ * Keys are free: no fee for them.
  */
 const crypto = require('crypto');
 const db = require('../config/db');

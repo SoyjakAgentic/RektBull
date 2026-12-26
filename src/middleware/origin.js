@@ -7,8 +7,8 @@
  * every request it forwards (a Transform Rule), and with ORIGIN_SECRET set, a request without it is refused.
  *
  * Only then is the visitor's own address taken from the proxy's header (CLIENT_IP_HEADER, e.g. CF-Connecting-IP):
- * otherwise every visitor would look like one of Cloudflare's addresses, and the per-address limits (free points,
- * free previews, the API's rate limit) would be shared by everyone. Without the lock that header is ignored, since
+ * otherwise every visitor would look like one of Cloudflare's addresses, and the per-address limits (free
+ * previews, the API's rate limit) would be shared by everyone. Without the lock that header is ignored, since
  * anyone could send it.
  */
 const crypto = require('crypto');

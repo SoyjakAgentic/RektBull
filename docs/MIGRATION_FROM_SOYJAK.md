@@ -10,10 +10,9 @@ from Soyjak, one piece at a time, each as a separate, confirmed step.
 |---|---|
 | `backend/src/services/tokenRisk.js` | `src/services/tokenRisk.js` (providers swapped; Robinhood Chain not yet) |
 | `backend/src/services/etherscanApi.js` | `src/providers/explorer.js` (adds Etherscan → Blockscout fallback) |
-| `backend/src/services/x402Facilitator.js` | `src/payments/facilitator.js` |
-| `backend/src/services/depositAddress.js` (EVM part) | `src/payments/depositAddress.js` |
-| `backend/src/services/tokenRegistry.js` (stablecoins) | `src/payments/stablecoins.js` |
-| `backend/src/services/cryptoWatcher.js` (idea) | `src/payments/watcher.js` (rewritten: credits per deposit, reorg check) |
+
+The payment rails ported here (the x402 facilitator, deposit addresses, stablecoins and the deposit watcher) were
+removed on 26 December 2026: RektBull sells nothing and takes no deposits.
 
 ## Candidates to move next
 
@@ -25,8 +24,7 @@ from Soyjak, one piece at a time, each as a separate, confirmed step.
 | Prices and NFT data | `tokenPrice.js`, `nftMarket.js`, `cryptoPricing.js` | Yes |
 | Yield data and risk | `yieldRates.js`, `yieldRiskRules.js`, `yieldRiskWatcher.js` | Yes (read-only data and alerts) |
 | Wallet safety and Wallet Guardian | `walletSafety.js`, `walletGuardian.js`, `walletGuardianRules.js` | Yes (read-only: holds no key, signs nothing) |
-| Solana | `solanaWatcher.js`, `solanaBalancesAt.js`, Solana deposit pool | Later, with Solana payments |
-| x402 extras | `x402Pricing.js`, `x402Eligibility.js`, `x402AnomalyTracking.js` | Review; RektBull's pricing lives in `payments/catalog.js` |
+| Solana | `solanaWatcher.js`, `solanaBalancesAt.js` | Not needed (RektBull takes no deposits) |
 
 ## The agents themselves
 

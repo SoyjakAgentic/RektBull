@@ -2,7 +2,7 @@
  * Drives the Launches desk's "Wallets you follow" card in a real browser
  * (Playwright's Chromium), with the wallet tracker as a stand-in: signed out,
  * following a wallet, its trades with a checked buy, a new trade marked as it
- * arrives 10 seconds later, the free limit, stopping, and phone width. The page's
+ * arrives 10 seconds later, the 25-wallet limit, stopping, and phone width. The page's
  * other cards (the sniper, the AI picks, the top wallets) read the database, so it
  * needs one; their live feeds and prices are stand-ins:
  *
@@ -31,11 +31,11 @@ let sellComing = false;
 const trade = (tx, side, token, symbol, amount, other, usd, at) => ({ chain: 'base', chain_name: 'Base', wallet: W, label: 'Smart money', side, token, symbol, amount, other, usd, tx, tx_url: `https://basescan.org/tx/${tx}`, at, buy: `/trade?chain=base&token=${token}&side=buy#trade-card`, page: `/token?chain=base&token=${token}` });
 wt.list = async () => {
   if (sellComing && trades.length === 1) trades.unshift(trade('0x' + '2'.repeat(64), 'sell', MEME, 'MEME', 500000, { native: true, symbol: 'ETH', amount: null }, 210.5, ago(2)));
-  return { wallets: followed.map((w, i) => ({ id: i + 1, address: w.address, family: 'evm', label: w.label || null, created_at: ago(600), copy: w.copy || null })), copy_limits: { min_usd: 5, max_usd: 10000 }, limit: 5, free_limit: 5, pro_limit: 25, safety_pro: false, alerts_on: true, chains: ['Base'], trades: followed.length ? trades : [], source: 'stand-in transfers', note: 'Not advice.' };
+  return { wallets: followed.map((w, i) => ({ id: i + 1, address: w.address, family: 'evm', label: w.label || null, created_at: ago(600), copy: w.copy || null })), copy_limits: { min_usd: 5, max_usd: 10000 }, limit: 25, alerts_on: true, chains: ['Base'], trades: followed.length ? trades : [], source: 'stand-in transfers', note: 'Not advice.' };
 };
 wt.follow = async (_id, { address, label }) => {
   const w = wt.parseAddress(address);
-  if (followed.length >= 5) throw new wt.TrackerRefused('You can follow up to 5 wallets for free, and 25 with Safety Pro. Stop following one first, or get Safety Pro.', 402, { offer: 'pro_30d' });
+  if (followed.length >= wt.WALLET_LIMIT) throw new wt.TrackerRefused(`You can follow up to ${wt.WALLET_LIMIT} wallets; stop following one first.`, 409);
   followed.push({ address: w.address, label });
   if (!trades.length) trades.push(trade('0x' + '1'.repeat(64), 'buy', MEME, 'MEME', 1234567, { token: USDC, symbol: 'USDC', amount: 1500 }, 1500, ago(120)));
   return wt.list();
@@ -57,7 +57,7 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  page.on('console', m => { if (m.type() === 'error' && !/status of (400|401|402)/.test(m.text())) errors.push(m.text()); });
+  page.on('console', m => { if (m.type() === 'error' && !/status of (400|401|409)/.test(m.text())) errors.push(m.text()); });
   // Prompts are answered from this queue (the copy settings), confirms accepted.
   const answers = [];
   page.on('dialog', d => (d.type() === 'prompt' ? d.accept(answers.length ? answers.shift() : d.defaultValue()) : d.accept()));
@@ -82,7 +82,7 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
     await page.click('#f-form button[type=submit]');
     await page.waitForFunction(() => /Following\./.test(document.getElementById('f-msg').textContent));
     // The page says "Following" and then reloads the card, so wait for it.
-    await page.waitForFunction(() => document.getElementById('f-status').textContent === '1 of 5 wallets');
+    await page.waitForFunction(() => document.getElementById('f-status').textContent === '1 of 25 wallets');
     assert.match(await page.textContent('#f-wallets'), /Smart money \(0x0000…aa01\)/);
     assert.match(await page.textContent('#f-trades li:first-child'), /Smart money bought 1\.23M MEME for 1,500 USDC \(about \$1,500\).*Base · 2 min ago/s);
     assert.equal(await page.getAttribute('#f-trades li:first-child a.primary', 'href'), `/trade?chain=base&token=${MEME}&side=buy#trade-card`);
@@ -99,16 +99,16 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
     assert.equal(await page.locator('#f-trades li:first-child a.primary').count(), 0, 'a sale offers the token page, not a buy');
     console.log('✔ 10 seconds later, a new trade appears by itself, marked new');
 
-    for (let i = 1; i < 5; i++) {
+    for (let i = 1; i < 25; i++) {
       await page.fill('#f-address', addr(0x5000 + i));
       await page.click('#f-form button[type=submit]');
-      await page.waitForFunction(n => document.getElementById('f-status').textContent === `${n} of 5 wallets`, i + 1);
+      await page.waitForFunction(n => document.getElementById('f-status').textContent.startsWith(`${n} of 25 wallets`), i + 1);
     }
     await page.fill('#f-address', addr(0x6000));
     await page.click('#f-form button[type=submit]');
-    await page.waitForFunction(() => /up to 5 wallets for free/.test(document.getElementById('f-msg').textContent));
-    assert.equal(await page.getAttribute('#f-msg a', 'href'), '/safety#pro-card');
-    console.log('✔ the free limit says so, with Safety Pro offered');
+    await page.waitForFunction(() => /up to 25 wallets; stop following one first/.test(document.getElementById('f-msg').textContent));
+    assert.equal(await page.locator('#f-msg a').count(), 0, 'nothing to buy');
+    console.log('✔ the 25-wallet limit says so');
 
     // A copy button on a wallet's buys: $25, a stop-loss at down 30%, no take-profit, selling when it sells.
     answers.push('25', '30', '');
@@ -118,7 +118,7 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
     console.log('✔ a copy button on a wallet\'s buys');
 
     await page.click('#f-wallets .watched:first-child button:has-text("Stop following")');
-    await page.waitForFunction(() => document.getElementById('f-status').textContent === '4 of 5 wallets');
+    await page.waitForFunction(() => document.getElementById('f-status').textContent === '24 of 25 wallets');
     console.log('✔ stop following');
 
     await page.setViewportSize({ width: 375, height: 800 });

@@ -9,8 +9,8 @@ days, Banana Gun 10% + boosts; referred users commonly get 10% off):
 | The referrer | **30%** (`REFERRAL_REFERRER_CASH_BPS`) | **10%** (`REFERRAL_REFERRER_POINTS_BPS`) |
 | The referred user | **10%** (`REFERRAL_REFEREE_CASH_BPS`) | **20%** (`REFERRAL_REFEREE_POINTS_BPS`), instead of the usual 30% Points rebate (a third of it as cash instead) |
 
-In the most expensive case RektBull keeps 60% of the fee in cash. Points cost RektBull only what they're spent on
-(subscriptions, AI credits). One level only: no rewards for a referral's referrals.
+In the most expensive case RektBull keeps 60% of the fee in cash. Points cost RektBull nothing until the token
+launch (nothing is sold for them). One level only: no rewards for a referral's referrals.
 
 - **The fee** is the one RektBull earns, exactly the fee the Points rebate is counted on (`rewards/points.js`
   `credit`): the 1% swap fee, the perps builder fees, Polymarket's builder fee and profit share, the cross-chain fee,

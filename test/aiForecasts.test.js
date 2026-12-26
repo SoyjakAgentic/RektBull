@@ -1,14 +1,14 @@
 /**
  * AI forecasts and proposals (forecasts/): the screen, research that keeps only
- * sources the web search returned, proposals charged to Safety Pro AI credits
- * only for users who asked, the switches, and scoring once a market resolves.
+ * sources the web search returned, proposals (free) offered only to users who
+ * asked, the switches, and scoring once a market resolves.
  * The model and Polymarket are stand-ins: nothing is spent. Needs TEST_DATABASE_URL.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '' });
 
 test('reading the model\'s JSON', () => {
   const { lastJson } = require('../src/forecasts/polymarket');
@@ -58,10 +58,9 @@ test('screen, research, propose, resolve', { skip: !DB && 'set TEST_DATABASE_URL
   assert.deepEqual(await forecasts.tick(), { off: true }, 'off until switched on');
   const turnOn = v => settings.set('forecasts', v, { wallet: '0xadmin', action: 'forecasts', reason: 'test' });
 
-  // A user with Safety Pro who asked for Polymarket proposals, and one who didn't.
+  // A user who asked for Polymarket proposals, and one who didn't.
   const { rows: [a] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'a1'.repeat(20)}') RETURNING id`);
   const { rows: [b] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'b2'.repeat(20)}') RETURNING id`);
-  for (const id of [a.id, b.id]) await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [id]);
   await proposals.saveSettings(a.id, { polymarket: true, max_per_day: 3 });
 
   await t.test('forecasts on, proposals off: forecasts are made and logged, nobody is offered anything', async () => {
@@ -75,25 +74,21 @@ test('screen, research, propose, resolve', { skip: !DB && 'set TEST_DATABASE_URL
     assert.match(r.reasoning, /How it resolves: Official announcement/);
   });
 
-  await t.test('proposals on: offered free to the user who asked; acting on one is charged to their AI credits, once', async () => {
+  await t.test('proposals on: offered to the user who asked; acting on one is free, and works once', async () => {
     await turnOn({ polymarket: true, polymarket_proposals: true });
     await db.query(`DELETE FROM ai_forecasts WHERE stage = 'research'`); // research alpha again today
     const out = await forecasts.tick({ force: true });
     assert.equal(out.offered, 1);
     const list = await proposals.list(a.id);
     assert.equal(list.length, 1);
-    assert.deepEqual([list[0].side, list[0].asset_id, list[0].price_limit, list[0].price_usd, list[0].paid_from], ['Yes', 'alpha-yes', 0.67, 0.25, null]);
+    assert.deepEqual([list[0].side, list[0].asset_id, list[0].price_limit], ['Yes', 'alpha-yes', 0.67]);
+    assert.equal(list[0].price_usd, undefined, 'no price: proposals are free');
     assert.equal(list[0].forecast.ai_prob, 0.75);
     assert.equal((await proposals.list(b.id)).length, 0, 'not offered to a user who didn\'t ask');
-    const allowance = require('../src/payments/aiAllowance');
-    assert.equal((await allowance.status(a.id)).used_usd, 0, 'offering it costs nothing');
     const approved = await proposals.act(a.id, list[0].id, 'approved');
     assert.equal(approved.status, 'approved');
-    assert.equal(approved.paid_from, 'allowance');
-    assert.equal((await allowance.status(a.id)).used_usd, 0.25, 'acting on it: $0.25 from the 30-day allowance');
     await assert.rejects(proposals.act(a.id, list[0].id, 'dismissed'), /Only an offered proposal/);
-    await assert.rejects(proposals.act(a.id, list[0].id, 'approved'), /Only an offered proposal/, 'never charged twice');
-    assert.equal((await allowance.status(a.id)).used_usd, 0.25);
+    await assert.rejects(proposals.act(a.id, list[0].id, 'approved'), /Only an offered proposal/, 'approved once');
     // An order from it: the account's own approved proposal, for its outcome, a buy.
     assert.equal((await proposals.forOrder(a.id, list[0].id, { asset_id: 'alpha-yes', side: 'BUY' })).id, list[0].id);
     await assert.rejects(proposals.forOrder(a.id, list[0].id, { asset_id: 'alpha-no', side: 'BUY' }), /isn't the outcome/);

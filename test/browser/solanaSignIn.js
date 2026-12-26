@@ -14,7 +14,7 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 const base58 = require('../../src/lib/base58');
 
 (async () => {

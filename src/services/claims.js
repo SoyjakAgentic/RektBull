@@ -16,7 +16,7 @@
  *             whether it's already claimed, onchain.
  *
  * Checking is free. Claiming through RektBull costs a share of what arrives
- * (5%; an admin can set a lower Safety Pro rate), as a plain ERC-20 transfer to RektBull's fee
+ * (5%, one rate for everyone; an admin setting), as a plain ERC-20 transfer to RektBull's fee
  * wallet that the user signs next to the claim: no approval, and the
  * wallet shows it. The share is of what the simulation shows arriving in
  * the wallet, not what the claim says. There's no fee when the token can't
@@ -33,11 +33,10 @@ const prices = require('../providers/prices');
 const { track } = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const merkle = require('../lib/merkle');
-const { multicall } = require('./approvals');
-const presign = require('./presign');
+const { multicall } = require('../providers/multicall');
+const simulation = require('./simulation');
 const tokenRisk = require('./tokenRisk');
 const { product } = require('../payments/catalog');
-const passes = require('../payments/passes');
 
 const CHAINS = require('../providers/chains').WALLET_EVM;
 const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain' };
@@ -71,11 +70,9 @@ class ClaimRefused extends Error {
 
 /* ── the fee ── */
 
-/** The fee rate for this account: 5%, or the Safety Pro rate with an active pass (also 5% unless an admin lowers it). */
-async function feeFor(accountId) {
-  const p = product('airdrop_claim');
-  const pro = accountId ? await passes.covering(accountId, 'airdrop_claim') : null;
-  return { bps: pro ? p.pro_fee_bps : p.fee_bps, pro: !!pro, standard_bps: p.fee_bps, pro_bps: p.pro_fee_bps };
+/** The fee rate: one rate for everyone, 5% unless an admin changes it (docs/PAYMENTS.md). */
+async function feeFor() {
+  return { bps: product('airdrop_claim').fee_bps };
 }
 const pct = bps => `${bps / 100}%`;
 
@@ -276,7 +273,7 @@ async function find(wallet) {
 async function check(wallet, { accountId } = {}) {
   const f = await find(wallet);
   const claimable = f.items.filter(i => i.status === 'claimable');
-  const fee = await feeFor(accountId);
+  const fee = await feeFor();
   return {
     wallet, checked_at: new Date().toISOString(),
     items: f.items.map(publicItem),
@@ -288,8 +285,8 @@ async function check(wallet, { accountId } = {}) {
     },
     sources: f.sources,
     not_checked: f.notChecked,
-    fee: { bps: fee.bps, rate: pct(fee.bps), safety_pro: fee.pro, standard_rate: pct(fee.standard_bps), pro_rate: pct(fee.pro_bps) },
-    note: `Checking is free. Claim through RektBull and ${pct(fee.bps)} of what arrives goes to RektBull, in a transfer you sign with the claim${fee.pro_bps >= fee.standard_bps ? '' : fee.pro ? ' (Safety Pro rate)' : `; ${pct(fee.pro_bps)} with Safety Pro`}. Claiming on the project's own site is always free. Nothing found means nothing in these sources, not nothing anywhere.`,
+    fee: { bps: fee.bps, rate: pct(fee.bps) },
+    note: `Checking is free. Claim through RektBull and ${pct(fee.bps)} of what arrives goes to RektBull, in a transfer you sign with the claim. Claiming on the project's own site is always free. Nothing found means nothing in these sources, not nothing anywhere.`,
   };
 }
 
@@ -320,12 +317,12 @@ const failure = results => results.find(r => r.status === '0x0' || r.error);
 /** What the claim calls alone deliver to the wallet, from a simulation; refuses anything that isn't a plain claim. */
 async function simulateClaims(chain, wallet, calls, chosen) {
   let results;
-  try { results = await presign.simulate(chain, wallet, calls); } catch (err) {
+  try { results = await simulation.simulate(chain, wallet, calls); } catch (err) {
     throw new ClaimRefused(`The claim couldn't be simulated on ${nameOf(chain)} (${err.message}), so RektBull won't prepare it. Try again later.`, 503);
   }
   const failed = failure(results);
   if (failed) throw new ClaimRefused(`The claim would fail onchain${failed.error?.message ? `: ${failed.error.message}` : ''}.`);
-  const { moves, nfts, approvalsGiven, outgoing } = presign.readLogs(wallet, results);
+  const { moves, nfts, approvalsGiven, outgoing } = simulation.readLogs(wallet, results);
   if (approvalsGiven.length) throw new ClaimRefused('The simulation shows the claim approving a spender for your tokens. A claim never needs that, so it isn\'t prepared.');
   if (outgoing.length || nfts.some(n => n.direction === 'out')) throw new ClaimRefused('The simulation shows something leaving your wallet. A claim never needs that, so it isn\'t prepared.');
   const received = {};
@@ -366,7 +363,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
   const received = await simulateClaims(chain, wallet, calls, chosen);
 
   // The fee: a share of what arrives, in a plain transfer per token.
-  const fee = await feeFor(accountId);
+  const fee = await feeFor();
   const feeWallet = env.claimFeeWalletEvm || null;
   const lines = chosen.map(i => ({ item: i, received: received[i.token.address], fee: 0n, fee_reason: null }));
   for (const l of lines) {
@@ -380,7 +377,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
   while (lines.some(l => l.fee > 0n)) {
     const charged = lines.filter(l => l.fee > 0n);
     let results;
-    try { results = await presign.simulate(chain, wallet, [...calls, ...charged.map(feeCall)]); } catch (err) {
+    try { results = await simulation.simulate(chain, wallet, [...calls, ...charged.map(feeCall)]); } catch (err) {
       throw new ClaimRefused(`The claim couldn't be simulated on ${nameOf(chain)} (${err.message}). Try again later.`, 503);
     }
     if (failure(results.slice(0, calls.length))) throw new ClaimRefused('The claim fails when simulated with the fee; try again later.');
@@ -392,7 +389,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
     });
     if (changed) continue;
     // Nothing but the fees may leave, and no more than each fee.
-    const { outgoing, approvalsGiven } = presign.readLogs(wallet, results);
+    const { outgoing, approvalsGiven } = simulation.readLogs(wallet, results);
     const out = {};
     for (const o of outgoing) out[o.token] = (out[o.token] || 0n) + o.amount;
     const bad = approvalsGiven.length || Object.entries(out).some(([t, v]) => v > (charged.find(l => l.item.token.address === t)?.fee || 0n));
@@ -435,7 +432,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
     calls: all,
     atomic: charged.length > 0,
     summary,
-    fee: { bps: charged.length ? fee.bps : 0, rate: pct(fee.bps), safety_pro: fee.pro, to: charged.length ? feeWallet : null },
+    fee: { bps: charged.length ? fee.bps : 0, rate: pct(fee.bps), to: charged.length ? feeWallet : null },
     warnings,
     note: charged.length
       ? `Your wallet shows ${all.length} call${all.length === 1 ? '' : 's'}: the claim, then ${charged.length === 1 ? 'a transfer' : 'transfers'} of ${pct(fee.bps)} of what arrives to RektBull's fee wallet. Wallets that can bundle them send them together, so the fee is paid only if the claim works. No approval is asked for, and RektBull never holds your tokens.`
@@ -555,9 +552,9 @@ async function addProgram(p, adminId, { fetchTree = url => track('airdrop-tree',
     const raw = await rpc.evmRpc(p.chain, 'eth_call', [{ to: p.distributor, data: ci.encodeFunctionData(claimedFrag, argsFor(claimedFrag, e)) }, 'latest']);
     if (ci.decodeFunctionResult(claimedFrag, raw)[0] === true) continue;
     const call = { to: p.distributor, data: ifaceOf(claimFrag).encodeFunctionData(claimFrag, argsFor(claimFrag, e)) };
-    const results = await presign.simulate(p.chain, e.account, [call]);
+    const results = await simulation.simulate(p.chain, e.account, [call]);
     if (failure(results)) throw new ClaimRefused(`A claim for ${e.account} fails when simulated${failure(results).error?.message ? `: ${failure(results).error.message}` : ''}. Check claim_signature.`);
-    const { moves } = presign.readLogs(e.account, results);
+    const { moves } = simulation.readLogs(e.account, results);
     if (!(moves[p.token] > 0n)) throw new ClaimRefused(`A simulated claim for ${e.account} didn't deliver ${p.token}.`);
     simulated = { account: e.account, received: moves[p.token].toString() };
     break;

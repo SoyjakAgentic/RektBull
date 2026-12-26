@@ -15,8 +15,8 @@
 
   function card(a, signedIn, data) {
     const live = signedIn && data;
-    // Without Safety Pro (or a watched wallet) the agent can't run: its switch shows off, with the reason below.
-    const blocked = live && ['needs_pro', 'needs_wallets'].includes(a.status.state);
+    // Without a watched wallet the agent can't run: its switch shows off, with the reason below.
+    const blocked = live && a.status.state === 'needs_wallets';
     const toggle = el('input', { type: 'checkbox', role: 'switch', 'aria-label': `${a.name} on`, ...(a.enabled && live && !blocked ? { checked: '' } : {}), ...(!live || blocked ? { disabled: '' } : {}) });
     toggle.addEventListener('change', () => save(a, { enabled: toggle.checked }, toggle));
     const schedule = a.schedules.length > 1 && live
@@ -24,10 +24,8 @@
       : el('span', {}, live ? a.schedule : a.default_schedule);
     if (schedule.tagName === 'SELECT') schedule.addEventListener('change', () => save(a, { every_hours: Number(schedule.value) }, schedule));
     const state = !signedIn ? null
-      : a.status.state === 'needs_pro' ? el('a', { href: '/safety#pro-card', class: 'small' }, 'Part of Safety Pro')
-        : a.status.state === 'needs_wallets' ? el('a', { href: '/safety#monitor-card', class: 'small' }, a.status.text)
-          : a.status.state === 'needs_setup' ? el('span', { class: 'small muted' }, a.status.text)
-            : el('span', { class: `small ${a.enabled ? 'up' : 'muted'}` }, a.status.text);
+      : a.status.state === 'needs_setup' ? el('span', { class: 'small muted' }, a.status.text)
+        : el('span', { class: `small ${a.enabled ? 'up' : 'muted'}` }, a.status.text);
     const last = live && (a.last_run_at || a.last_error) ? el('p', { class: 'small muted last' },
       a.last_error ? el('span', { class: 'risk' }, a.last_error) : `Last run ${ago(a.last_run_at)}: ${a.last_result?.text || ''}${a.last_result?.alerts ? ` · ${a.last_result.alerts} alert${a.last_result.alerts === 1 ? '' : 's'} sent` : ''}`,
       a.last_result?.not_checked?.length ? el('span', { class: 'block' }, `Not checked: ${a.last_result.not_checked.join('; ')}`) : null) : null;
@@ -40,7 +38,7 @@
         el('dt', {}, 'Runs'), el('dd', {}, schedule),
         el('dt', {}, 'Alerts'), el('dd', {}, a.alerts),
         el('dt', {}, 'Price'), el('dd', {}, a.price)),
-      a.tokens && live && a.status.state !== 'needs_pro' ? tokens(a) : null,
+      a.tokens && live ? tokens(a) : null,
       el('div', { class: 'agent-foot' }, state, el('span', { class: 'small' }, el('a', { href: `/agents/${a.id.replace(/_/g, '-')}` }, 'How it works'), ' · ', el('a', { href: a.desk.href }, `Open ${a.desk.name}`))),
       last);
   }
@@ -57,7 +55,7 @@
     });
     return el('div', { class: 'tokens' },
       a.tokens.length ? el('ul', { class: 'plain' }, ...a.tokens.map((t, i) => el('li', {},
-        el('a', { href: a.id === 'graduation_watch' ? `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}` : `/safety?chain=${t.chain}&token=${encodeURIComponent(t.token)}#check-card`, class: 'mono' }, `${t.label || short(t.token)}`),
+        el('a', { href: `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}`, class: 'mono' }, `${t.label || short(t.token)}`),
         ` on ${CHAINS[t.chain] || t.chain} `,
         el('button', { class: 'link', type: 'button', onclick: e => save(a, { tokens: a.tokens.filter((_, j) => j !== i), tokens_from: a.tokens }, e.target) }, 'Remove')))) : null,
       el('p', { class: 'small muted' }, `${a.tokens.length} of ${a.max_tokens} tokens.`),
@@ -90,7 +88,7 @@
       const d = await api('GET', '/v1/my-agents');
       $('ma-alerts').replaceChildren(
         d.alert_channels.length ? `Alerts go to ${d.alert_channels.map(k => KINDS[k] || k).join(', ')}. ` : el('span', { class: 'risk' }, 'No alert channel yet: alerts only show on the Safety page. '),
-        el('a', { href: '/safety#monitor-card' }, d.alert_channels.length ? 'Change' : 'Add Telegram, email or browser'),
+        el('a', { href: '/safety#alerts-card' }, d.alert_channels.length ? 'Change' : 'Add Telegram, email or browser'),
         d.unread_alerts ? ` · ${d.unread_alerts} unread` : '');
       $('ma-list').replaceChildren(...d.agents.map(a => card(a, true, d)));
       if (!keepMsg) say('ma-msg', '');

@@ -22,7 +22,6 @@ are done. The launch as a whole (the Safety desk, the site, deployment, legal):
 
 The Trade Router passed (November 2026). Still to audit ([AUDIT_BRIEF.md](AUDIT_BRIEF.md), section 1):
 
-- `RektBullYieldRouter.sol`, again, with its changes since November 2026;
 - `RektBullMemeRouter.sol`;
 - the Solana order program, with budgets and its DEX venues (`dex_buy`, `dex_sell`);
 - `RektBullMemeBudgets.sol` and `RektBullMemeHold.sol`;
@@ -37,7 +36,6 @@ Each is off until its steps are done. The steps are the owner's unless they say 
 | Feature | Waits for | Then | Details |
 |---|---|---|---|
 | Automatic trading on the Trade Router: Base, then Ethereum and Arbitrum | Real-wallet testing | Deploy each router from your hardware wallet (the scripts are ready and rehearsed); the KMS session key and the trade service, with one Base Sepolia transaction signed by it; `SESSION_KEY_ADDRESS` and `AUTO_TRADING_NETWORKS`; `_DEPLOY_TRADE=true` | [ROUTER_DEPLOYMENT.md](ROUTER_DEPLOYMENT.md), [LAUNCH_PLAN.md](LAUNCH_PLAN.md) section 8 |
-| Automatic yield rebalancing | The Yield Router's re-audit | Deploy it, set `YIELD_ROUTERS`, test with MetaMask's EIP-7702 prompt, the setup page (code, section 4), `YIELD_AUTO_ENABLED`, the legal review | [YIELD_ROUTER.md](YIELD_ROUTER.md) |
 | Limit orders, stop-losses and take-profits on BNB Chain and Base (the Meme Router) | The audit | Deploy it; the executor's KMS key; `MEME_ORDERS_ENABLED`, `MEME_ROUTERS`, `MEME_ORDERS_EXECUTOR` | [MEME_ROUTER.md](MEME_ROUTER.md) |
 | Solana orders, the graduation sniper and automatic copy buys on Solana | The audit | The program's keypair made offline; deployed from your hardware wallet, then made final; the lookup table; the executor's KMS key; a devnet run; the Yellowstone stream; a few days of watching graduations before setting the sniper's defaults | [SOLANA_ORDERS.md](SOLANA_ORDERS.md) "Deploying", [SNIPER.md](SNIPER.md) "Before switching it on" |
 | The sniper and automatic copy buys on BNB Chain and Base launchpads | The audit | Deploy the Meme Budgets contract; `MEME_BUDGETS_ENABLED`, `MEME_BUDGETS`, `MEME_BUDGETS_EXECUTOR`, `KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION` | [SNIPER.md](SNIPER.md) "BNB Chain and Base" |
@@ -55,7 +53,6 @@ Each is off until its steps are done. The steps are the owner's unless they say 
 
 | Item | Notes |
 |---|---|
-| The setup page for automatic yield rebalancing | The API is built |
 | Zora and Flaunch coins in budgets (Base) | They trade only through their own v4 hooks, priced in other coins: a two-step buy and a reviewed hook, decided separately ([BUDGET_ORDERS.md](BUDGET_ORDERS.md)) |
 | Aster: Points on its fills, take-profit and stop-loss from the page, Telegram commands | [ASTER.md](ASTER.md), "Not yet" |
 | Signing in the Telegram Mini App without leaving Telegram (WalletConnect) | Waits for the owner's decision on its licence ([MOBILE.md](MOBILE.md)) |
@@ -75,7 +72,7 @@ Each is off until its steps are done. The steps are the owner's unless they say 
 | — | Sign-in for Coinbase wallets not deployed yet (EIP-6492) | PR #8, `src/auth/erc6492.js` |
 | Stage 3c | New Graduations: an alert when any coin graduates from Virtuals', four.meme's or pump.fun's curve and passes RektBull's token, bundle and (on Solana) mint checks; a check that couldn't run fails it; at most 60 checks an hour and 10 alerts a day; each with its checks, sources and a buy to review. Free, off until switched on with one tap on the Live card's "Just graduated" column. Migration 107 (docs/LAUNCHES.md) | `src/services/newGraduations.js`, `public/launches.js` |
 | Stage 3b | Graduation Watch: an alert when a coin on Virtuals', four.meme's or pump.fun's curve is 90% sold, and when it graduates, for coins the user holds through RektBull and up to 10 they add ("Alert me at graduation" on the Live card's nearest-to-graduating column, the token page, `/agents`); each coin read from the launchpad every 15 seconds, once for everyone. Free, on unless switched off. Migration 106 (docs/LAUNCHES.md) | `src/services/graduationWatch.js`, `public/launches.js`, `public/token.js` |
-| Stage 3a | The Wallet Tracker: follow up to 5 wallets free (25 with Safety Pro) on Base, Ethereum, Arbitrum and BNB Chain; each buy or sell read from the chain's Transfer events every 5 seconds and alerted within seconds, with the token check and bundle check run and the buy ready to sign; the "Wallets you follow" card on `/launches`. Migration 025 (docs/WALLET_TRACKER.md) | `src/services/walletTracker.js`, `public/follow.js` |
+| Stage 3a | The Wallet Tracker: follow up to 25 wallets, free, on Base, Ethereum, Arbitrum and BNB Chain; each buy or sell read from the chain's Transfer events every 5 seconds and alerted within seconds, with the token check and bundle check run and the buy ready to sign; the "Wallets you follow" card on `/launches`. Migration 025 (docs/WALLET_TRACKER.md) | `src/services/walletTracker.js`, `public/follow.js` |
 | Stage 1 (Virtuals) | Virtuals' current launchpad, BondingV5 with FRouterV3: tokens bought and sold on its curve, its anti-sniper tax and "Project 60 days" drain risk read from its contracts and shown before a buy; the old Bonding kept for selling only (docs/LAUNCHES.md) | `src/services/launchpads.js`, `src/trade/rules.js`, `src/trade/calls.js`, `contracts/scripts/curveCheck.js` |
 | Stage 1d | Protected sending on `/trade`: a speed setting for trades the user signs (Standard leaves the fee to the wallet; Fast and Fastest offer the 75th and 95th percentile priority fee of the chain's last 20 blocks, never 0, each step sent with it; none on Arbitrum, which orders by arrival), and one-click "add protected network": Flashbots Protect on Ethereum, PancakeSwap MEV Guard or 48 Club on BNB Chain (48 Club's own check shows when the wallet uses it), each with its caveats from its documentation; Base and Arbitrum need none (no public mempool). Migration 024 | `src/trade/fees.js`, `public/trade.js` |
 | Stage 1c | The live launch feed on `/launches`: new launches, nearest to graduating and just graduated, read from Clanker's, Zora's, Virtuals' and four.meme's own contract events every 10 seconds while the page is open; new ones highlighted as they arrive; each card with its flags, the token page and a checked buy (docs/LAUNCHES.md) | `src/services/liveLaunches.js`, `public/launches.js` |

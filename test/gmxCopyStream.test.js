@@ -11,7 +11,7 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 const RECEIVER = '0x' + 'b1'.repeat(20);
 Object.assign(process.env, {
-  DATABASE_URL: DB || '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, RPC_WS_ARBITRUM: 'wss://arbitrum.example/stand-in-key', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '',
+  DATABASE_URL: DB || '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, RPC_WS_ARBITRUM: 'wss://arbitrum.example/stand-in-key', JWT_SECRET: 'test-secret',
 });
 for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
 const env = require('../src/config/env');

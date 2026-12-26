@@ -103,7 +103,7 @@ test('trades the user signs are offered on twelve chains, the eight added by mea
     assert.ok(PROTECTED[key], `${c.label}: a protected-sending note`);
     if (!['base', 'ethereum', 'arbitrum'].includes(key)) assert.ok(common.includes(`'0x${c.chainId.toString(16)}': { chainId: '0x${c.chainId.toString(16)}'`), `${c.label}: the page can add it to a wallet`);
   }
-  // The wallet-wide scans (checkup, portfolio, approvals, claims) stay on the six chains they read before.
+  // The wallet-wide scans (portfolio, claims) stay on the six chains they read before.
   assert.deepEqual(WALLET_EVM, ['ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bsc']);
   // HyperEVM isn't covered by GoPlus: its check is the 0x sell test, the explorer and RPC.
   assert.equal(EVM.hyperevm.goplus, undefined);

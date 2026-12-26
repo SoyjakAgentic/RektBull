@@ -117,7 +117,6 @@
       await load();
     } catch (err) {
       say('f-msg', err.message, 'bad');
-      if (err.status === 402) $('f-msg').append(' ', el('a', { href: '/safety#pro-card' }, 'See Safety Pro'));
     }
   });
 

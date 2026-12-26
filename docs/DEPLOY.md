@@ -21,8 +21,8 @@ Migrations run on start.
 Everything runs in **one Google Cloud region**: the five services, the image registry, the site's bucket, the KMS key
 rings and the reserved outbound address. It's one setting, `REGION`:
 
-- on the build trigger as the substitution `_REGION` (`cloudbuild.yaml` and `analyzer/cloudbuild.yaml` have no default,
-  and stop at their first step until it's given);
+- on the build trigger as the substitution `_REGION` (`cloudbuild.yaml` has no default, and stops at its first step
+  until it's given);
 - in the shell for this guide's commands, set once: `export REGION=…`.
 
 **No region is chosen yet.** Choose one before the first KMS command. A KMS key ring can never be moved or deleted. A
@@ -48,8 +48,7 @@ address itself (below).
 | `rektbull-signer` | Its own Hyperliquid reads (the approval and the account it trades for) | Hyperliquid's terms |
 | `rektbull-api` | The page's manual Hyperliquid and Aster requests, relayed (`/v1/hyperliquid/exchange`, `/v1/aster/relay`) | Each venue's terms |
 | | Polymarket's relayer (Deposit Wallet creation, the Session Key's authorization) | Polymarket's page covers orders only; the relayer isn't said either way |
-| | NOWPayments invoices | Its terms (below) |
-| | The Claude API (reports) | Anthropic's supported regions |
+| | The Claude API (the admin panel's key test) | Anthropic's supported regions |
 | `rektbull-worker` | The Claude API (forecasts, digest, picks); data reads (prices, Polymarket's Gamma and Data APIs, DexScreener, GeckoTerminal) | Anthropic's supported regions; the data providers name no country list we found |
 | `rektbull-checks` | 0x quotes and RPC simulations | 0x's API licence asks for lawful use; it names no country list we found |
 
@@ -71,11 +70,10 @@ Solana fills reach Jito's block engines fastest from nearby. Set `SOLANA_JITO_UR
 | Polymarket | **Blocked:** Iran, Syria, Cuba, North Korea, Crimea, Donetsk, Luhansk. **Close-only on the API too:** the United States, the United Kingdom, France, Germany, Italy, Belgium, Poland, Slovakia, Slovenia, Russia, Belarus, Australia, New Zealand, Singapore, Taiwan, Thailand, Brazil, Argentina, British Columbia, Ontario, Alberta, Quebec, and others on the page. **Close-only on the website only** (the API isn't restricted): Ireland, Japan, the Netherlands, South Korea, Malta (sports). | docs.polymarket.com/developers/CLOB/geoblock |
 | Hyperliquid | The United States, Ontario, and places under comprehensive US sanctions | Its Terms of Use, as [HYPERLIQUID.md](HYPERLIQUID.md#region-blocks) records them. Its terms page didn't load for an automated read; read it by hand before choosing. |
 | Aster | The United States, Canada, the United Kingdom, China, North Korea, Russia, Ukraine, Cuba, Iran, Venezuela, Syria | Its Terms & Conditions, as [ASTER.md](ASTER.md) records them. docs.asterdex.com refuses automated reads; read it by hand before choosing. |
-| NOWPayments | Not rendered to residents or citizens of the European Union, the United Kingdom, the United States, the United Arab Emirates or Russia | Its terms (nowpayments.io/doc/fd-tos.pdf, §15.1). This is about the merchant, a company in Panama, more than the server, but it reserves the right to block. |
 | Claude API | Supported: the list includes Switzerland, Finland, the Netherlands, Ireland, Japan, Panama, the United States | platform.claude.com/docs/en/api/supported-regions |
 
 So **no US region will do**: Polymarket, Hyperliquid and Aster all exclude it. London is out for Polymarket and
-Aster. An EU region is out for NOWPayments, and an EU company would need a MiCA licence for EU clients. On these lists
+Aster. An EU company would need a MiCA licence for EU clients. On these lists
 alone, the regions left include Zurich (`europe-west6`) and Tokyo (`asia-northeast1`):
 
 - **Zurich:** on none of the lists above. Switzerland's gambling regulator (Gespa) has blocked polymarket.com for
@@ -112,8 +110,7 @@ are by country, so the same country answer covers them.
 4. **Secrets** in Secret Manager, named as in `cloudbuild.yaml` (the full
    list, and which service reads each, is in [LAUNCH_PLAN.md](LAUNCH_PLAN.md)
    section 4). Every secret named there must exist, or the deploy fails.
-5. Non-secret settings (`X402_PAY_TO`, `CRYPTO_DEPOSIT_XPUB`,
-   `PAYMENT_CHAINS`, `RPC_URLS_*`, `PROVIDER_DAILY_LIMITS`, `ADMIN_WALLETS`,
+5. Non-secret settings (`RPC_URLS_*`, `PROVIDER_DAILY_LIMITS`, `ADMIN_WALLETS`,
    `PUBLIC_URL`, `SIWE_*`, …) as environment variables on the services, set
    once with `gcloud run services update --update-env-vars`. Deploys keep them:
    `cloudbuild.yaml` only updates `SERVICE_ROLE`. `RPC_URLS_*` hold API keys
@@ -140,25 +137,22 @@ have the page reviewed by a lawyer for the places you serve.
 
 ## Alerts: Telegram, email, browser push
 
-The risk monitor sends alerts to whatever each user links. Each channel is
+Agents send alerts to whatever each user links. Each channel is
 optional; one that isn't set up shows as "not available yet" on the page.
 Set `PUBLIC_URL=https://rektbull.com` so links in alerts point to the site.
 
 **Telegram** (free):
 1. In Telegram, message @BotFather: `/newbot`, name it **RektBull** (it sends
-   alerts and is the Group Guard bot, so the name is what group members see)
-   and get its token. `/setprivacy` → Enable, and `/setjoingroups` → Enable.
-   Group Guard is made an admin in each group, and admins receive every
-   message even with privacy on; members' joins come as `chat_member`
-   updates, which Telegram sends only when listed in `allowed_updates` below.
-   Give it the bull's calm face as its picture (`public/brand/`).
+   alerts, and Channel Poster posts with it in project channels, so the name is
+   what their readers see) and get its token. `/setprivacy` → Enable. Give it
+   the bull's calm face as its picture (`public/brand/`).
 2. Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` (without @), and
    `TELEGRAM_WEBHOOK_SECRET` (a long random string: `openssl rand -hex 32`).
 3. Point Telegram at the web service, with the same secret:
    ```bash
    curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
      -d url=https://rektbull.com/v1/telegram/webhook \
-     -d secret_token=$TELEGRAM_WEBHOOK_SECRET -d 'allowed_updates=["message","edited_message","my_chat_member","chat_member","callback_query"]'
+     -d secret_token=$TELEGRAM_WEBHOOK_SECRET -d 'allowed_updates=["message","my_chat_member","callback_query"]'
    ```
    Requests without that secret are refused.
 
@@ -185,43 +179,10 @@ The worker sends due alerts every 20 seconds, retrying a failed send after
 (bot blocked, browser unsubscribed, address rejected) is switched off and the
 user sees why.
 
-## The contract analyzer (Contract Audit)
-
-Slither runs in its own small service, `analyzer/` (ported from Soyjak): its
-own image and Cloud Run service, so the API's image stays Node-only and a
-large analysis gets its own memory. It compiles each contract with the solc
-version it was verified with (installed on first use and checked against its
-published hash) and runs Slither's detectors; nothing in a contract is run.
-
-1. Build and deploy it (once, and again only when Slither is upgraded):
-   ```bash
-   gcloud builds submit analyzer --config analyzer/cloudbuild.yaml --substitutions=_REGION=$REGION
-   ```
-   It deploys `rektbull-analyzer`: private (`--no-allow-unauthenticated`),
-   2 CPU and 4 GiB, one analysis per instance, scaled to zero between audits
-   (the first audit after a quiet spell waits a few seconds to start).
-2. Let the worker call it, and only the worker (it runs the audits):
-   ```bash
-   gcloud run services add-iam-policy-binding rektbull-analyzer --region=<region> \
-     --member=serviceAccount:rektbull-worker@<project>.iam.gserviceaccount.com --role=roles/run.invoker
-   ```
-   On Cloud Run each call carries an ID token for that account
-   (`src/services/contractAudit.js`).
-3. Set `ANALYZER_URL` on `rektbull-worker` to the service's `run.app` address.
-   Unset, or if it's down, each audit fails and is given back: nobody is charged.
-
-An audit can take a few minutes, longer than a proxy in front of the site
-(Cloudflare) lets one request run, so it runs on the worker
-(`src/payments/backgroundRuns.js`): the API charges and queues it and answers
-at once with its id, and the page reads it back from `GET /v1/runs/:id`. A
-failed audit is given back; an x402 payment is settled only after it succeeds. CI builds the image, checks
-it finds the bugs planted in `analyzer/test/vulnerable.json`, and runs
-`test/contractAudit.test.js` against it.
-
 ## Domain: rektbull.com
 
 - `rektbull.com` is Cloudflare's Worker in front of the load balancer below ("Hosting"): the pages from the bucket,
-  the API under `/v1` from `rektbull-api`; the extension and the Snap call `https://rektbull.com`. Redirect
+  the API under `/v1` from `rektbull-api`. Redirect
   `www.rektbull.com` to it.
 - Register `rektbull.app` and redirect it to `rektbull.com`.
 - **Email authentication before any alert email goes out:** SPF, DKIM and
@@ -307,7 +268,7 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
    gcloud compute url-maps add-path-matcher rektbull --global --path-matcher-name=site \
      --new-hosts=origin.rektbull.com --default-backend-bucket=rektbull-site-pages \
      --backend-bucket-path-rules='/b/*=rektbull-site-assets,/tg=rektbull-site-tg' \
-     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/mcp=rektbull-api,/mcp/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
+     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
    ```
    (`/research`, `/agents` and the other desks are pages; `/research/<week>`, `/agents/<agent>` and `/dapps` are
    rendered by the API.)

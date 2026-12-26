@@ -80,8 +80,7 @@
     $('tp-buys').replaceChildren(...BUYS.map(usd => el('a', { class: 'btn primary', href: tradeLink({ chain, token, side: 'buy', amount: usd }) }, `Buy $${usd}`)));
     $('tp-more').replaceChildren(
       el('a', { class: 'btn', href: tradeLink({ chain, token, side: 'buy' }) }, 'Another amount'),
-      el('a', { class: 'btn', href: tradeLink({ chain, token, side: 'sell' }) }, 'Sell'),
-      el('a', { class: 'btn', href: `/safety?chain=${chain}&token=${token}#check-card` }, 'Full token check'));
+      el('a', { class: 'btn', href: tradeLink({ chain, token, side: 'sell' }) }, 'Sell'));
     if (p.launchpad?.curve && p.launchpad.id === 'fourmeme' && p.launchpad.state === 'curve') {
       $('tp-more').append(el('span', { class: 'small muted' }, ' On four.meme\'s curve: pay with BNB, USDT or USDC.'));
     }

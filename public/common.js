@@ -506,47 +506,12 @@
     }
   });
 
-  /* What things cost, and what to say when a run needs paying for. */
-  const catalog = { products: {}, free_points: null, ready: null };
+  /* RektBull's fee rates (the catalog), for the pages that name them. */
+  const catalog = { products: {}, ready: null };
   catalog.ready = api('GET', '/v1/catalog').then(c => {
     for (const p of c.products) catalog.products[p.id] = p;
-    catalog.free_points = c.free_points;
     return catalog;
   }).catch(() => catalog);
-
-  /** " · 1 point or $0.25", " · $3.00 (in Safety Pro's AI allowance)" */
-  function priceLabel(p) {
-    if (!p) return '';
-    if (p.paused) return ' · paused for now';
-    if (p.price_cents === 0) return ' · free (signed in)';
-    return ` · ${p.points ? `${p.points} point${p.points === 1 ? '' : 's'} or ` : ''}${p.price_usd}${p.in_pro_ai_allowance ? ' (in Safety Pro\'s AI allowance)' : ''}`;
-  }
-
-  /** The message for a 402: how to pay, and the Safety Pro nudge. */
-  function paymentMessage(p, err) {
-    const per = catalog.free_points?.per_month || 30;
-    const pro = catalog.products.pro_30d;
-    const proText = pro ? ` Safety Pro covers it, and every other Safety desk check, for ${pro.price_usd} for 30 days.` : '';
-    if (!state.token) {
-      return p.points
-        ? `Sign in with your wallet below (free): you get ${per} free points a month, and this costs ${p.points}.`
-        : `${p.title} costs ${p.price_usd}. Sign in below, then top up credits or get Safety Pro.`;
-    }
-    const bal = err?.data?.credits_balance_cents;
-    const credits = `${p.price_usd} from credits${bal !== undefined ? ` (you have ${usd(bal)})` : ''}`;
-    if (p.points) return `You've used this month's free points.${proText} Or pay ${credits}. You weren't charged.`;
-    return `${p.title} costs ${credits}.${p.in_pro_ai_allowance ? ` Safety Pro's AI allowance covers it, and resets every 30 days.` : proText} You weren't charged.`;
-  }
-
-  /** "Paid with 5 free points", "Paid with your Safety Pro pass", ... */
-  function paidLabel(run) {
-    if (!run?.paid_with) return '';
-    const how = {
-      points: `${run.points} free point${run.points === 1 ? '' : 's'}`, pass: 'your Safety Pro pass',
-      credits: `${usd(run.price_cents || 0)} from credits`, x402: `${usd(run.price_cents || 0)} by x402`, free: 'a free check',
-    }[run.paid_with] || run.paid_with;
-    return ` · Paid with ${how}, charged because it completed`;
-  }
 
   /* A small Markdown reader for AI-written text (reports, summaries): headings, lists, paragraphs, bold and code.
    * Builds text nodes only; the report's text is never parsed as HTML. */
@@ -629,7 +594,7 @@
   window.RB = {
     walletApps, isPhone,
     sendCalls, sleep, markdown, toast,
-    state, el, say, api, short, usd, request, check, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
+    state, el, say, api, short, usd, request, check, switchChain, catalog,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
     connect, signIn, link, SOL_CHAIN, base58, solSend, solSign, solCanSign,

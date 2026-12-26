@@ -18,11 +18,10 @@ const { fakeKms, agentKeyFor, RING } = require('./helpers/fakeKms');
 const DB = process.env.TEST_DATABASE_URL;
 const OWNER = ethers.Wallet.createRandom().address.toLowerCase();
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', HL_AGENT_KEY_STORAGE: 'hsm', KMS_HL_AGENT_KEY_RING: RING, HL_WEIGHT_PER_MINUTE: '100000',
   HL_AGENT_KEYS_PER_ACCOUNT_DAY: '2', HL_AGENT_KEYS_MAX: '3', ADMIN_WALLETS: OWNER,
 });
-require('../src/providers/llama').protocols = async () => [];
 const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');

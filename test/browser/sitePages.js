@@ -7,7 +7,7 @@
  */
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test' });
 
 (async () => {
   // What the admin panel would have set: stood in for, so each kind shows.
@@ -20,11 +20,11 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
     return {
       ...s,
       banner: { text: 'Maintenance <b>tonight</b>', level: 'warn', link: '/about' },
-      services: { ...s.services, token_report: 'on', token_quick_check: 'hidden', trade: 'hidden' },
+      agents: { ...s.agents, channel_poster: 'off' },
+      services: { ...s.services, claims: 'hidden', trade: 'hidden' },
       pages: { '/trade': { noindex: true, notice: 'Trade desk is paused for now. Still open here: Sells.' } },
-      agents: { ...s.agents, contract_audit: 'off' },
-      agent_links: [{ slug: 'wallet-checkup', name: 'Wallet <Checkup>' }],
-      fills: { ...s.fills, 'price:token_quick_check': '$0.40' },
+      agent_links: [{ slug: 'token-watch', name: 'Token <Watch>' }],
+      fills: { ...s.fills, 'fee:airdrop_claim': '4%' },
     };
   };
   require('../../src/pages/glance').facts = async route => (route === '/research' ? {
@@ -42,16 +42,14 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (/Content Security Policy/i.test(m.text())) violations.push(m.text()); });
   try {
-    await page.goto(url + '/safety');
+    await page.goto(url + '/find');
     await page.locator('.site-banner').waitFor();
     assert.equal(await page.textContent('.site-banner .wrap'), 'Maintenance <b>tonight</b> More', 'the banner as text, never markup');
     assert.equal(await page.getAttribute('.site-banner a', 'href'), '/about');
     assert.equal(await page.getAttribute('.site-banner', 'class'), 'site-banner warn');
-    assert.ok(await page.locator('#report').isVisible(), 'a service built hidden is shown once it\'s on');
-    assert.ok(!(await page.locator('[data-svc="token_quick_check"]').first().isVisible()), 'a hidden service\'s parts are hidden');
+    assert.ok(!(await page.locator('[data-svc="claims"]').first().isVisible()), 'a hidden service\'s parts are hidden');
     assert.ok(!(await page.locator('.bar .nav a[href="/trade"]').isVisible()), 'the menu\'s Trade link too');
-    assert.ok(!(await page.locator('#audit-card').isVisible()), 'an agent switched off: its card is hidden');
-    assert.equal(await page.locator('[data-fill="price:token_quick_check"]').first().textContent(), '$0.40', 'today\'s price');
+    assert.equal(await page.locator('[data-fill="fee:airdrop_claim"]').first().textContent(), '4%', 'today\'s fee rate');
     assert.ok(await page.evaluate(() => getComputedStyle(document.querySelector('.bar')).position === 'sticky'), 'the build\'s stylesheet loaded');
     assert.ok(await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('800 40px "Bricolage Grotesque"'); }), 'and its fonts');
     // The policy: a script the page didn't load from its build never runs.
@@ -59,7 +57,7 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
     assert.ok(violations.length >= 1, 'and the browser says why');
     violations.length = 0;
     assert.ok(await page.evaluate(() => typeof window.RBGuard === 'object' && Object.isFrozen(window.RB_PINS)), 'the guard and its pins loaded from the build');
-    console.log('✔ the banner, services, agents and prices from /v1/site, as text; only the build\'s scripts run');
+    console.log('✔ the banner, services and fee rates from /v1/site, as text; only the build\'s scripts run');
 
     await page.goto(url + '/trade');
     await page.locator('[data-service-notice]').waitFor();
@@ -69,9 +67,9 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
     console.log('✔ a hidden desk: its notice, out of search');
 
     await page.goto(url + '/agents');
-    await page.locator('[data-agent-links] a', { hasText: 'Wallet <Checkup>' }).waitFor();
+    await page.locator('[data-agent-links] a', { hasText: 'Token <Watch>' }).waitFor();
     assert.equal(await page.locator('[data-agent-links] a').count(), 1);
-    assert.ok(!(await page.getByText('On request:').isVisible()), 'the switched-off audit isn\'t offered');
+    assert.ok(!(await page.locator('a[href="/agents/channel-poster"]').isVisible()), 'the switched-off Channel Poster isn\'t offered');
 
     await page.goto(url + '/research');
     await page.locator('section.glance').waitFor();
@@ -85,7 +83,7 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
 
     await page.goto(url + '/');
     assert.ok(calls >= 1);
-    await page.goto(url + '/agents/wallet-checkup');
+    await page.goto(url + '/agents/token-watch');
     assert.ok(await page.evaluate(() => getComputedStyle(document.querySelector('.bar')).position === 'sticky'), 'a server-rendered page: the build\'s stylesheet');
     assert.ok(await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('800 40px "Bricolage Grotesque"'); }), 'and fonts, from a sandboxed page');
     assert.equal(await page.evaluate(() => typeof window.RB), 'undefined', 'no script runs there');

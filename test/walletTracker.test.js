@@ -1,7 +1,7 @@
 /**
  * The wallet tracker: buys and sells told apart from transfers in a block's
  * Transfer logs (no network), then, against a real Postgres, following
- * wallets within the free and Safety Pro limits, and one read of a chain with
+ * wallets within the 25-wallet limit, and one read of a chain with
  * every provider a stand-in: the trade recorded once, an alert for each
  * follower with its checks and a ready buy, and where the chain was read up to.
  */
@@ -79,12 +79,11 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   t.after(() => db.getPool().end());
 
   const wt = require('../src/services/walletTracker');
-  const passes = require('../src/payments/passes');
   const { rows: [a] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'ab'.repeat(20)}') RETURNING id`);
   const { rows: [b] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'cd'.repeat(20)}') RETURNING id`);
   const { rows: [c] } = await db.query(`INSERT INTO accounts (wallet) VALUES ('0x${'ef'.repeat(20)}') RETURNING id`);
 
-  // Following: addresses checked; Solana recognised, and refused while the Solana stream isn't set up; 5 free, 25 with Safety Pro.
+  // Following: addresses checked; Solana recognised, and refused while the Solana stream isn't set up; up to 25, free.
   await assert.rejects(wt.follow(a.id, { address: 'nope' }), /isn't a wallet address/);
   await assert.rejects(wt.follow(a.id, { address: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU' }), /needs RektBull's Solana stream, which isn't switched on here yet/);
   let l = await wt.follow(a.id, { address: W.toUpperCase().replace('0X', '0x'), label: 'Smart money' });
@@ -92,13 +91,11 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   for (let i = 1; i < 5; i++) await wt.follow(a.id, { address: T(0x5000 + i) });
   await wt.follow(a.id, { address: W }); // following again: no new row, the name kept
   assert.equal((await wt.list(a.id)).wallets.length, 5);
-  await assert.rejects(wt.follow(a.id, { address: T(0x6000) }), err => err.status === 402 && err.offer === 'pro_30d' && /up to 5 wallets for free, and 25 with Safety Pro/.test(err.message));
-  const realCovering = passes.covering;
-  passes.covering = async id => (id === a.id ? { ends_at: new Date(Date.now() + 86400000) } : null);
-  l = await wt.follow(a.id, { address: T(0x6000) });
-  assert.deepEqual([l.wallets.length, l.limit, l.safety_pro], [6, 25, true]);
-  passes.covering = realCovering;
-  l = await wt.unfollow(a.id, l.wallets.find(w => w.address === T(0x6000)).id);
+  const extra = Array.from({ length: 20 }, (_, k) => T(0x6000 + k));
+  for (const address of extra) l = await wt.follow(a.id, { address });
+  assert.deepEqual([l.wallets.length, l.limit, l.safety_pro], [25, 25, undefined], 'one limit for everyone');
+  await assert.rejects(wt.follow(a.id, { address: T(0x7000) }), err => err.status === 409 && /up to 25 wallets; stop following one first/.test(err.message));
+  for (const address of extra) l = await wt.unfollow(a.id, l.wallets.find(w => w.address === address).id);
   assert.equal(l.wallets.length, 5);
   await assert.rejects(wt.unfollow(b.id, l.wallets[0].id), /not found/, 'only your own');
   await wt.follow(b.id, { address: W });

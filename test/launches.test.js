@@ -13,18 +13,18 @@ const T = n => '0x' + String(n).repeat(40).slice(0, 40);
 const hoursAgo = h => new Date(Date.now() - h * 3600000).toISOString();
 
 test('the feed: newest first, warning signs, GoPlus for the newest few', async () => {
-  const discover = require('../src/services/discover');
+  const tokenSignals = require('../src/services/tokenSignals');
   const launches = require('../src/services/launches');
-  const realTokens = discover.tokens, realFlags = discover.flags;
+  const realTokens = tokenSignals.tokens, realFlags = tokenSignals.flags;
   const flagged = [];
-  discover.tokens = async ({ list, chain }) => ({
+  tokenSignals.tokens = async ({ list, chain }) => ({
     list, chain, source: 'GeckoTerminal newest pools on Base (refreshed every 5 minutes)',
     tokens: Array.from({ length: 10 }, (_, i) => ({
       token: { address: T(i + 1).toUpperCase().replace('0X', '0x'), symbol: `T${i}`, name: `Token ${i}` }, pool: T(9), dex: i % 2 ? 'uniswap-v4-base' : 'aerodrome-base', quote: 'WETH',
       created_at: hoursAgo(10 - i), liquidity_usd: 1000 * i, signals: [{ level: 'warn', text: 'Pool opened recently', source: 'GeckoTerminal' }],
     })),
   });
-  discover.flags = async ({ token }) => { flagged.push(token); return { flags: [{ level: 'bad', text: 'Flagged as a honeypot', source: 'GoPlus' }] }; };
+  tokenSignals.flags = async ({ token }) => { flagged.push(token); return { flags: [{ level: 'bad', text: 'Flagged as a honeypot', source: 'GoPlus' }] }; };
   try {
     const f = await launches.feed({ chain: 'base' });
     assert.deepEqual(f.tokens.map(t => t.symbol), ['T9', 'T8', 'T7', 'T6', 'T5', 'T4', 'T3', 'T2', 'T1', 'T0'], 'newest first');
@@ -35,7 +35,7 @@ test('the feed: newest first, warning signs, GoPlus for the newest few', async (
     assert.equal(f.tokens[8].flags, null);
     assert.match(f.note, /Nothing here is a recommendation or financial advice/);
     assert.deepEqual(launches.parse({ chain: 'solana' }), { error: 'chain must be one of: base, ethereum, arbitrum, bsc.' });
-  } finally { discover.tokens = realTokens; discover.flags = realFlags; }
+  } finally { tokenSignals.tokens = realTokens; tokenSignals.flags = realFlags; }
 });
 
 test('a buy of a young token gets the bundle check; an established one doesn\'t', async () => {
@@ -76,17 +76,17 @@ test('a buy of a young token gets the bundle check; an established one doesn\'t'
     assert.deepEqual([(await launches.forTrade({ chain: 'polygon', token: T(7) })).young, checks > 0], [true, true]);
     assert.deepEqual(await launches.forTrade({ chain: 'elysium', token: T(8) }), { young: false, risk: 'ok', detail: 'not checked on this chain' });
 
-    const discover = require('../src/services/discover');
-    const realFlags = discover.flags;
-    discover.flags = async () => ({ flags: [{ level: 'ok', text: 'None of GoPlus\'s red flags', source: 'GoPlus' }] });
+    const tokenSignals = require('../src/services/tokenSignals');
+    const realFlags = tokenSignals.flags;
+    tokenSignals.flags = async () => ({ flags: [{ level: 'ok', text: 'None of GoPlus\'s red flags', source: 'GoPlus' }] });
     try {
       created = hoursAgo(2);
       const c = await launches.card({ chain: 'base', token: T(8).toUpperCase().replace('0X', '0x') });
       assert.equal(c.token, T(8));
       assert.equal(c.young, true);
-      assert.equal(c.launch_check, `/safety?chain=base&token=${T(8)}#check-card`);
+      assert.equal(c.launch_check, undefined, 'no paid launch check: a buy runs it');
       await assert.rejects(launches.card({ chain: 'base', token: 'nope' }), /contract address/);
-    } finally { discover.flags = realFlags; }
+    } finally { tokenSignals.flags = realFlags; }
   } finally { dexscreener.market = realMarket; ls.check = realCheck; }
 });
 
@@ -109,7 +109,7 @@ test('Meme Watch: liquidity pulled, a new flag, the stop-loss and insiders selli
   const market = { source: 'DexScreener', pairs: 1, price_usd: 0.1, liquidity_usd_total: 50000, token_symbol: 'MEME', first_pair_created_at: hoursAgo(3) };
   require('../src/providers/dexscreener').market = async () => ({ ...market });
   let flags = [{ level: 'ok', text: 'None of GoPlus\'s red flags', source: 'GoPlus' }];
-  require('../src/services/discover').flags = async () => ({ flags });
+  require('../src/services/tokenSignals').flags = async () => ({ flags });
   const ls = require('../src/services/launchSafety');
   ls.check = async () => ({ verdict: 'bundle_found', groups: [{ funder: '0x' + 'f0'.repeat(20), funder_kind: 'wallet', bought_pct: 20, holds_pct: 20, wallets: [{ address: '0x' + 'e1'.repeat(20) }] }], flags: [] });
   let held = 20;

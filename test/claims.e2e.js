@@ -108,7 +108,7 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
 
   // The service, pointed at the local node.
   Object.assign(process.env, {
-    DATABASE_URL: DB, JWT_SECRET: 'test', RPC_URLS_BASE_SEPOLIA: `http://127.0.0.1:${PORT}`, NEW_WALLET_CHECK_CHAINS: '',
+    DATABASE_URL: DB, JWT_SECRET: 'test', RPC_URLS_BASE_SEPOLIA: `http://127.0.0.1:${PORT}`,
     CLAIM_FEE_WALLET_EVM: feeWallet, ADMIN_WALLETS: admin.address,
   });
   require('../src/providers/chains').EVM['base-sepolia'] = { chainId: 84532 };
@@ -117,7 +117,7 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
   require('../src/providers/prices').usdPrices = async ids => Object.fromEntries(ids.filter(id => id.endsWith(RWD)).map(id => [id, 1]));
   require('../src/providers/prices').usdPrice = async () => 3000;
   // eth_simulateV1, played by the node: each call sent from the wallet, then all rolled back.
-  require('../src/services/presign').simulate = async (_chain, from, calls) => {
+  require('../src/services/simulation').simulate = async (_chain, from, calls) => {
     const snap = await provider.send('evm_snapshot', []);
     try {
       await provider.send('hardhat_impersonateAccount', [from]);
@@ -156,10 +156,7 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
   };
   const mkAccount = async wallet => issueToken((await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet.toLowerCase()])).rows[0]);
   const adminToken = await mkAccount(admin.address);
-  const proToken = await mkAccount(me);
-  await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) SELECT id, 'pro_30d', now(), now() + interval '30 days' FROM accounts WHERE wallet = $1`, [me]);
-  // The claim fee is 5% for everyone by default (23 November 2026); an admin can still set a lower Safety Pro rate. Test that path.
-  await require('../src/admin/settings').set('price:airdrop_claim', { pro_fee_bps: 300 }, { wallet: admin.address, action: 'price', reason: 'test the Safety Pro rate' });
+  const meToken = await mkAccount(me);
   const program = { slug: 'test-drop', name: 'Test Drop', chain: 'base-sepolia', distributor: distributor.target, token: AIR, format: 'uniswap', tree_url: 'https://example.org/tree.json', official_url: 'https://example.org/claim', source: 'the project\'s announcement' };
 
   await t.test('an airdrop is added only when its tree matches the distributor onchain', async () => {
@@ -174,18 +171,20 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
     assert.equal(added.checks.simulated_claim.received, (100n * 10n ** 18n).toString(), 'a real claim was simulated');
 
     assert.equal((await call(adminToken, 'POST', '/v1/admin/airdrops', { ...program, slug: 'x2', tree_url: 'http://example.org/t.json' })).status, 400, 'trees come over https');
-    assert.equal((await call(proToken, 'POST', '/v1/admin/airdrops', { ...program, slug: 'x3' })).status, 403, 'only admins add airdrops');
+    assert.equal((await call(meToken, 'POST', '/v1/admin/airdrops', { ...program, slug: 'x3' })).status, 403, 'only admins add airdrops');
     assert.deepEqual((await call(null, 'GET', '/v1/claims/programs')).body.programs.map(p => p.slug), ['test-drop']);
   });
 
   let found;
-  await t.test('the free check finds the airdrop and Merkl rewards, each checked onchain, at 5% (3% with a lower Safety Pro rate set)', async () => {
+  await t.test('the free check finds the airdrop and Merkl rewards, each checked onchain, at 5% (one rate for everyone, 3% once an admin lowers it)', async () => {
     const anon = await call(null, 'POST', '/v1/claims/check', { wallet: claimer.address });
     assert.equal(anon.status, 200, JSON.stringify(anon.body));
     assert.equal(anon.body.fee.rate, '5%');
-    const pro = await call(proToken, 'POST', '/v1/claims/check', { wallet: claimer.address });
-    assert.equal(pro.body.fee.rate, '3%');
-    assert.equal(pro.body.fee.safety_pro, true);
+    // The claim fee is one rate for everyone (an admin setting): lowered to 3%, signed in or not.
+    await require('../src/admin/settings').set('price:airdrop_claim', { fee_bps: 300 }, { wallet: admin.address, action: 'price', reason: 'test a lower rate' });
+    const pro = await call(meToken, 'POST', '/v1/claims/check', { wallet: claimer.address });
+    assert.deepEqual([pro.body.fee.rate, pro.body.fee.bps, pro.body.fee.safety_pro], ['3%', 300, undefined]);
+    assert.equal((await call(null, 'POST', '/v1/claims/check', { wallet: claimer.address })).body.fee.rate, '3%', 'the same for everyone');
     found = Object.fromEntries(pro.body.items.map(i => [i.token.symbol, i]));
     assert.deepEqual(Object.keys(found).sort(), ['AIR', 'PTS', 'RWD']);
     for (const i of Object.values(found)) {
@@ -203,16 +202,16 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
     assert.ok(pro.body.sources.every(s => s.read));
   });
 
-  await t.test('a Merkl claim is prepared with a 3% fee for RWD, and none for points that can\'t move', async () => {
+  await t.test('a Merkl claim is prepared with the 3% rate then set for RWD, and none for points that can\'t move', async () => {
     honeypot = RWD;
-    const refused = await call(proToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.RWD.id] });
+    const refused = await call(meToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.RWD.id] });
     assert.equal(refused.status, 422);
     assert.match(refused.body.message, /can't be sold/);
     honeypot = null;
     cache._memory.clear(); // GoPlus's answer is cached a day
     await db.query(`DELETE FROM cache WHERE key LIKE 'claims:goplus:%'`);
 
-    const p = await call(proToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.RWD.id, found.PTS.id] });
+    const p = await call(meToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.RWD.id, found.PTS.id] });
     assert.equal(p.status, 200, JSON.stringify(p.body));
     assert.equal(p.body.calls.length, 2, 'the claim, and one fee transfer');
     assert.equal(p.body.atomic, true);
@@ -240,6 +239,8 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
   });
 
   await t.test('the airdrop claim, signed out, carries the 5% fee', async () => {
+    // The admin puts the rate back: claims prepared from then on carry the default 5% (the RWD claim above kept its 3%).
+    await require('../src/admin/settings').set('price:airdrop_claim', null, { wallet: admin.address, action: 'price_default', reason: 'back to the default' });
     const p = await call(null, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.AIR.id] });
     assert.equal(p.status, 200, JSON.stringify(p.body));
     assert.deepEqual([p.body.summary[0].fee, p.body.summary[0].keep], ['5.0', '95.0']);
@@ -251,9 +252,9 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
   });
 
   await t.test('what was claimed isn\'t found again, and can\'t be prepared again', async () => {
-    const again = await call(proToken, 'POST', '/v1/claims/check', { wallet: claimer.address });
+    const again = await call(meToken, 'POST', '/v1/claims/check', { wallet: claimer.address });
     assert.deepEqual(again.body.items, []);
-    const p = await call(proToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.AIR.id] });
+    const p = await call(meToken, 'POST', '/v1/claims/prepare', { wallet: claimer.address, chain: 'base-sepolia', ids: [found.AIR.id] });
     assert.equal(p.status, 422);
     assert.match(p.body.message, /wasn't found/);
   });
