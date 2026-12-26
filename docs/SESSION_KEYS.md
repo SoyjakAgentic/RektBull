@@ -320,7 +320,8 @@ cost is a few dollars a month in total.
   proposal runs them again and takes as confirmed only the high risks the user
   confirmed when it was proposed (their ids, kept with it): one that is new by
   then is asked again (a 422 naming it; the proposal stays open, and approving
-  with `acknowledge_risks: true` confirms it).
+  with `acknowledge_risks` set to the ids in that 422's `risks` confirms those
+  alone, so a risk that turns up after the refusal is asked again too).
 - **The 1% fee** is taken by 0x inside the swap, in the base asset.
 - **KMS signer** (`src/trade/kmsSigner.js`): signs transactions, messages and
   typed data with a secp256k1 HSM key, converting KMS's DER signatures to

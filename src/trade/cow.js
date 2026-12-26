@@ -227,7 +227,9 @@ async function quote(account, input = {}) {
     if (plan.quote.taxBps > 0) throw refuse(`This token charges a ${plan.quote.taxBps / 100}% tax on transfers, which CoW's settlement can't fill: use the Trade card's swap.`);
     checks = plan.checks.filter(c => c.check !== 'tax').concat({ check: 'tax', ok: true, detail: 'no transfer tax (CoW can\'t fill taxed tokens)', source: '0x quote' });
     sellAmount = plan.quote.sellAmount;
-    zeroexBuy = plan.quote.buyAmount; // 0x's firm quote for this same buy, RektBull's fee taken: CoW's price is held to it
+    // 0x's firm quote for this same buy, held to the same fee terms as CoW's: RektBull's fee taken (by 0x, or, where 0x
+    // refused it, taken off here as CoW's partner fee takes it), so the gap compared is price alone.
+    zeroexBuy = plan.quote.fee ? plan.quote.buyAmount : plan.quote.buyAmount * BigInt(10000 - feeBps) / 10000n;
     valueUsd = Number(input.amount_usd);
   } else {
     const fraction = Number(input.sell_fraction ?? 1);

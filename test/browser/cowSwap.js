@@ -159,6 +159,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', SWAP_FEE_WALL
     await page.fill('#cow-fraction', '50');
     await page.click('#cow-quote');
     await page.locator('#cow-plan', { hasText: 'Sell 500 RUG for USDC on Base' }).waitFor();
+    // 0x can't price this sale here, so the comparison is shown as not run, not ticked; the sale still goes ahead.
+    await page.locator('#cow-plan li.risk', { hasText: 'Not checked: CoW\'s price couldn\'t be compared with 0x\'s' }).waitFor();
     await page.click('#cow-go');
     await page.locator('#cow-msg', { hasText: 'Order placed' }).waitFor();
     assert.equal(sent.length, 2, 'one more transaction: the token\'s own approval');

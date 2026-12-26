@@ -219,12 +219,18 @@ async function approve(account, id, input = {}) {
   if (walletFor(account, row.chain) !== row.wallet && String(walletFor(account, row.chain) || '').toLowerCase() !== String(row.wallet).toLowerCase()) {
     throw Object.assign(new Error('This trade was proposed from a wallet that is no longer linked to your account.'), { status: 409 });
   }
+  // Confirming again names the risks the user read (the refusal's risks[].id): a blanket yes would also cover a risk that
+  // turned up after that refusal, which they never saw.
+  const more = input?.acknowledge_risks;
+  if (more !== undefined && !(Array.isArray(more) && more.every(id => typeof id === 'string' && id.length <= 100))) {
+    throw Object.assign(new Error('acknowledge_risks on approval is the list of risk ids you confirm (the ids in the refusal\'s risks)'), { status: 400 });
+  }
   let p;
   try {
     p = await prepare({
       accountId: account.id, wallet: row.wallet, chain: row.chain, side: row.side, token: row.token, base: row.base,
-      // Only the risks confirmed when it was proposed, unless the user confirms again now (the risks a refusal showed).
-      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: input?.acknowledge_risks === true ? true : (row.plan?.acknowledged_risks || []), exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
+      // Only the risks confirmed when it was proposed, and those the user names now (risks a refusal showed them).
+      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: [...new Set([...(row.plan?.acknowledged_risks || []), ...(more || [])])], exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
       signOnly: isSolana(row.chain) && !!input?.sign_only,
     });
   } catch (err) {

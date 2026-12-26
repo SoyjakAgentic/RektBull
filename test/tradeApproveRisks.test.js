@@ -31,6 +31,7 @@ const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(Bi
 
 const MINT = { id: 'mint_authority', severity: 'high', title: 'New tokens can still be minted' };
 const NEW = { id: 'holder_concentration', severity: 'high', title: 'One wallet now holds 60% of the supply' };
+const THIRD = { id: 'lp_unlocked', severity: 'high', title: 'Its liquidity is no longer locked' };
 
 test('TD-5: a high risk that is new at approval is not approved on an earlier acknowledgement', { skip: !DB && 'set TEST_DATABASE_URL' }, async t => {
   const db = require('../src/config/db');
@@ -78,8 +79,14 @@ test('TD-5: a high risk that is new at approval is not approved on an earlier ac
   // Before the user taps Approve, the re-check finds a high risk they were never shown: asked again, for it alone.
   risk = { verdict: 'high', flags: [MINT, NEW] };
   await assert.rejects(proposals.approve(account, p.id), e => e.needsAcknowledgement === true && e.risks.map(f => f.id).join() === NEW.id);
-  // Once they confirm it (the refusal showed it), it's approved, both recorded as confirmed.
-  const approved = await proposals.approve(account, p.id, { acknowledge_risks: true });
+  // A blanket yes isn't taken on approval: the confirmation names the risks the refusal showed.
+  await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: true }), e => e.status === 400);
+  // Confirming the shown risk while a third has turned up since the refusal: asked again, for the third alone.
+  risk = { verdict: 'high', flags: [MINT, NEW, THIRD] };
+  await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: [NEW.id] }), e => e.needsAcknowledgement === true && e.risks.map(f => f.id).join() === THIRD.id);
+  // Once they confirm what was shown (here, the one risk new since it was proposed), it's approved, both recorded.
+  risk = { verdict: 'high', flags: [MINT, NEW] };
+  const approved = await proposals.approve(account, p.id, { acknowledge_risks: [NEW.id] });
   assert.equal(approved.status, 'approved');
   assert.deepEqual(approved.plan.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority', NEW.id]);
 

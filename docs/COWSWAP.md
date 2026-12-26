@@ -30,10 +30,10 @@ Avalanche and Robinhood Chain** (CoW's API slugs `mainnet`, `base`, `arbitrum_on
 - **CoW's price is held to 0x's** for the same trade (Trade desk audit, TD-7): the minimum the wallet signs comes from
   CoW's quote, so a quote far below the market would become the order's limit. Before slippage, with CoW's network
   cost put back (0x's price leaves the gas to the wallet): a buy's amount after RektBull's fee against the Trade
-  desk's own firm 0x quote for it (its fee taken too), a sale's amount before the fee against 0x's price with no fee.
+  desk's own firm 0x quote for it (its fee taken too; where 0x refused the fee, the same 1% is taken off its amount), a sale's amount before the fee against 0x's price with no fee.
   More than `COW_MAX_PRICE_GAP_BPS` (3%) below is refused, and the page points to the Trade card's swap. A buy that
   can't be compared isn't prepared; a sale 0x can't price still goes (a way out isn't blocked by an outage), and its
-  checks say the comparison couldn't run, and why.
+  checks say the comparison couldn't run, and why (the page marks it "Not checked", never a tick).
 - **The order the wallet signs** (EIP-712, domain "Gnosis Protocol" v2 on GPv2Settlement
   `0x9008D19f58AAbD9eD0D60971565AA8510560ab41`): sell exactly the amount, `feeAmount` 0 (the network cost is in the
   price, as CoW requires), receive at least the quote less RektBull's fee and the user's slippage
