@@ -26,7 +26,6 @@ const crosschain = require('../trade/crosschain');
 const gmx = require('../gmx/constants');
 const gmxSubaccount = require('../gmx/subaccount');
 const polymarket = require('../polymarket/contracts');
-const yieldVenues = require('../yield/venues');
 const launchpads = require('../services/launchpads');
 const memeRouterParams = require('../trade/memeRouterParams');
 const privateSend = require('../trade/privateSend');
@@ -87,17 +86,6 @@ function build(e = env) {
   contract(8453, launchpads.ADDR.bondingV5, 'Virtuals bonding (v5)', 'virtuals');
   spender(8453, launchpads.ADDR.frouter, 'Virtuals router');
   spender(8453, launchpads.ADDR.frouterV3, 'Virtuals router (v3)');
-  // Yield venues (src/yield/venues.js) and the Yield Router (YIELD_ROUTERS).
-  for (const v of yieldVenues.VENUES) {
-    const id = chainIdOf(v.chain);
-    if (v.kind === 'aave') { contract(id, v.pool, v.name, 'aave'); spender(id, v.pool, v.name); }
-    if (v.kind === 'comet') { contract(id, v.comet, v.name, 'comet'); spender(id, v.comet, v.name); }
-    if (v.kind === 'spark') { contract(id, v.vault, v.name, 'erc4626'); spender(id, v.vault, v.name); }
-  }
-  for (const [chain, addr] of Object.entries(e.yieldRouters || {})) {
-    contract(chainIdOf(chain), addr, 'RektBull Yield Router', 'yield_router');
-    spender(chainIdOf(chain), addr, 'RektBull Yield Router', { unlimited: true, operator: true });
-  }
   // Wrapped native coins (deposit() to wrap, for the Meme Router's buys).
   for (const [chain, p] of Object.entries(memeRouterParams.PARAMS)) contract(p.chainId || chainIdOf(chain), p.wrapped, 'Wrapped native coin', 'wrapped');
   // RektBull's own contracts: the Meme Router, meme budgets and DEX budgets (addresses are settings, by chain name).
@@ -147,7 +135,7 @@ function build(e = env) {
   const evmPayees = {};
   for (const [name, addr] of [
     ['RektBull swap fee wallet', e.swapFeeWalletEvm], ['RektBull claim fee wallet', e.claimFeeWalletEvm],
-    ['RektBull yield fee wallet', e.yieldFeeWalletEvm], ['RektBull Polymarket fee wallet', e.polymarketFeeWallet],
+    ['RektBull Polymarket fee wallet', e.polymarketFeeWallet],
     ['RektBull treasury', e.topupTreasuryEvm], ['RektBull x402 treasury', e.x402PayTo],
   ]) if (isAddr(addr)) evmPayees[lower(addr)] = name;
 

@@ -308,7 +308,7 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
    gcloud compute url-maps add-path-matcher rektbull --global --path-matcher-name=site \
      --new-hosts=origin.rektbull.com --default-backend-bucket=rektbull-site-pages \
      --backend-bucket-path-rules='/b/*=rektbull-site-assets,/tg=rektbull-site-tg' \
-     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/mcp=rektbull-api,/mcp/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
+     --backend-service-path-rules='/v1=rektbull-api,/v1/*=rektbull-api,/research/*=rektbull-api,/dapps=rektbull-api,/dapps/*=rektbull-api,/agents/*=rektbull-api,/sitemap.xml=rektbull-api,/llms.txt=rektbull-api,/health=rektbull-api'
    ```
    (`/research`, `/agents` and the other desks are pages; `/research/<week>`, `/agents/<agent>` and `/dapps` are
    rendered by the API.)

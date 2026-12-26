@@ -32,7 +32,7 @@ function createApp() {
     windowMs: 60 * 1000, limit: perMinute, standardHeaders: 'draft-7', legacyHeaders: false,
     // Every page load reads /v1/site and a data page /v1/glance (in memory, or memoized for minutes), so they're left out
     // of the limit, like the pages themselves were when the server rendered those bits into them.
-    skip: req => (!req.path.startsWith('/v1/') && req.path !== '/mcp') || req.path === '/v1/site' || req.path === '/v1/glance' || isProtective(req),
+    skip: req => !req.path.startsWith('/v1/') || req.path === '/v1/site' || req.path === '/v1/glance' || isProtective(req),
   }));
   app.use(rateLimit({
     windowMs: 60 * 1000, limit: perMinute, standardHeaders: 'draft-7', legacyHeaders: false,
@@ -67,13 +67,7 @@ function createApp() {
   });
   // The MCP server (and the API's reference) are for any client, browsers on other sites included:
   // a bearer token, never a cookie, so no origin can act as a signed-in user.
-  app.use(['/mcp', '/v1/openapi.json', '/v1/developers'], (req, res, next) => {
-    res.set({ 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, mcp-protocol-version, mcp-session-id', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-max-age': '600', 'cross-origin-resource-policy': 'cross-origin' });
-    if (req.method === 'OPTIONS') return res.status(204).end();
-    next();
-  });
   app.use(optionalAuth);
-  app.use(require('./mcp/server').router);
   app.use(routes);
 
   // The pages and their files (the wallet signs everything; no page holds a key): built once (src/pages/site.js). In
@@ -134,24 +128,6 @@ function createApp() {
     } catch (err) { next(err); }
   });
 
-  // Protocol records: /dapps and /dapps/<slug>, rendered on the server (src/pages/dappPage.js).
-  const dappPage = require('./pages/dappPage');
-  const records = async () => dappPage.eligible(await require('./providers/llama').protocols());
-  const recordShell = SHELL.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Facts from DefiLlama and Merkl, each with its source. A record is never proof that a protocol is safe. Not advice.-->');
-  app.get('/dapps', async (req, res, next) => {
-    try {
-      res.type('html').set('cache-control', 'public, max-age=600').send(serverPage(recordShell, dappPage.index(await records(), base), '/discover'));
-    } catch (err) { next(err); }
-  });
-  app.get('/dapps/:slug', async (req, res, next) => {
-    if (!/^[a-z0-9-]{1,80}$/.test(req.params.slug)) return next();
-    try {
-      const d = await dappPage.gather(req.params.slug);
-      if (!d) return next();
-      res.type('html').set('cache-control', 'public, max-age=600').send(serverPage(recordShell, dappPage.page(d, base), '/discover'));
-    } catch (err) { next(err); }
-  });
-
   // One page per AI agent: /agents/<slug>, rendered on the server (src/pages/agentPage.js).
   const agentPage = require('./pages/agentPage');
   const agentShell = SHELL.replace(/<!--#footer:[\s\S]*?-->/, '<!--#footer:Agents send what RektBull\'s checks found, each with its source; a clean result is never proof that something is safe. Not advice.-->');
@@ -164,12 +140,10 @@ function createApp() {
   // What changes with what's published: the sitemap and llms.txt (robots.txt is built with the pages).
   const text = (type, maxAge) => (_req, res, body) => res.type(type).set('cache-control', `public, max-age=${maxAge}`).send(body);
   app.get('/sitemap.xml', async (req, res) => {
-    const [weeks, dapps] = await Promise.all([published(), records().catch(() => [])]);
+    const weeks = await published();
     text('application/xml', 3600)(req, res, seo.sitemap(base, [
       ...weeks.map(w => ({ loc: `${base}/research/${w.week_start}`, lastmod: w.published_at ? new Date(w.published_at).toISOString().slice(0, 10) : null })),
       ...agentPage.list().map(a => ({ loc: `${base}/agents/${a.slug}` })),
-      ...(dapps.length ? [{ loc: `${base}/dapps` }] : []),
-      ...dapps.map(p => ({ loc: `${base}/dapps/${p.slug}` })),
     ]));
   });
   app.get('/llms.txt', async (req, res) => text('text/plain; charset=utf-8', 3600)(req, res, seo.llms(base, await published())));

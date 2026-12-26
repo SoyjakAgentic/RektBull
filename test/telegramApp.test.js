@@ -20,7 +20,6 @@ Object.assign(process.env, {
   TELEGRAM_BOT_TOKEN: BOT, HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_WEIGHT_PER_MINUTE: '100000',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
-require('../src/providers/llama').protocols = async () => [];
 const webapp = require('../src/telegram/webapp');
 
 /** Launch data signed as Telegram signs it (core.telegram.org/bots/webapps). */

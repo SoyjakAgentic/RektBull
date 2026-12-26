@@ -9,10 +9,7 @@
  * nothing in it rests on the AI's word:
  *   1. Facts: gathered from RektBull's own data, each with its source (the
  *      week's hacks; stablecoins off their peg or losing supply; DeFi's money
- *      and fees and the biggest movers; opportunities: new and large reward
- *      campaigns with their protocol's record, the best stablecoin rates on
- *      the venues RektBull reads, open votes in the DAOs it tracks). Stored
- *      as they were.
+ *      locked, DEX volume and fees). Stored as they were.
  *   2. Draft: the writer turns only those facts into the digest, citing each
  *      fact's source, never predicting or recommending.
  *   3. Fact-check: a separate pass removes every sentence the facts don't
@@ -99,7 +96,7 @@ async function gatherFacts(start, end) {
     }
   });
   await part('DeFi totals', async () => {
-    const o = await require('./markets').overview();
+    const o = await require('../research/marketFacts').overview();
     if (o.tvl) add('Where the money is', `Money locked in DeFi: ${usd(o.tvl.usd)}, ${o.tvl.change_7d_pct >= 0 ? 'up' : 'down'} ${Math.abs(o.tvl.change_7d_pct)}% on the week`, o.sources.tvl);
     if (o.dex_volume) add('Where the money is', `DEX trading in the last 24 hours: ${usd(o.dex_volume.usd_24h)}`, o.sources.dex_volume);
     if (o.fees) add('Where the money is', `Fees users paid in the last 24 hours: ${usd(o.fees.usd_24h)}`, o.sources.fees);
@@ -107,44 +104,10 @@ async function gatherFacts(start, end) {
     for (const n of o.not_checked) facts.not_checked.push(n);
   });
   await part('stablecoin pegs', async () => {
-    const s = await require('./markets').stablecoinList({ limit: 40 });
+    const s = await require('../research/marketFacts').stablecoinList({ limit: 40 });
     const flagged = s.stablecoins.filter(c => c.signals.some(x => x.level !== 'ok'));
     if (!flagged.length) add('Stablecoins', 'All of the 40 largest US dollar stablecoins were within 0.5% of their peg, with no supply down 10% in a week', s.source);
     for (const c of flagged.slice(0, 6)) add('Stablecoins', `${c.symbol} (${usd(c.supply_usd)} supply): ${c.signals.filter(x => x.level !== 'ok').map(x => x.text).join('; ')}`, s.source, { symbol: c.symbol });
-  });
-  await part('dapp movers', async () => {
-    const d = await require('./discover').dapps({ limit: 100 });
-    const moved = d.dapps.filter(x => x.change_7d_pct !== null && x.tvl_usd >= 5e8).sort((a, b) => a.change_7d_pct - b.change_7d_pct);
-    for (const x of moved.slice(0, 3)) if (x.change_7d_pct < -5) add('Where the money is', `${x.name} (${x.category}): TVL ${usd(x.tvl_usd)}, down ${Math.abs(x.change_7d_pct)}% on the week`, 'DefiLlama protocols');
-    for (const x of moved.slice(-3).reverse()) if (x.change_7d_pct > 5) add('Where the money is', `${x.name} (${x.category}): TVL ${usd(x.tvl_usd)}, up ${x.change_7d_pct}% on the week`, 'DefiLlama protocols');
-  });
-  // Opportunities: the same three kinds as the Opportunities page (earn, rates, vote); claims are per wallet, so they're a link.
-  await part('reward campaigns', async () => {
-    const c = await require('./opportunities').campaigns({ limit: 100 });
-    const caveat = x => { const bad = x.signals.filter(s => s.level === 'bad').map(s => s.text); return bad.length ? ` Note: ${bad.join('; ')}.` : ''; };
-    const fresh = c.campaigns.filter(x => x.started_at && x.started_at >= iso(start) && x.started_at < iso(end));
-    add('Opportunities', `${c.total} live reward campaigns with $50K or more in them on RektBull's six chains${fresh.length ? `, ${fresh.length} of them started this week` : ''}`, 'Merkl', { count: c.total });
-    for (const x of fresh.slice(0, 3)) add('Opportunities', `New: ${x.name} (${x.chain_name}, ${x.action_label.toLowerCase()}): ${x.apr_pct}% extra rewards a year, ${usd(x.tvl_usd)} in it.${caveat(x)}`, 'Merkl; DefiLlama for the protocol\'s record');
-    for (const x of c.campaigns.filter(y => !fresh.includes(y)).slice(0, 3)) add('Opportunities', `${x.name} (${x.chain_name}, ${x.action_label.toLowerCase()}): ${x.apr_pct}% extra rewards a year, ${usd(x.tvl_usd)} in it.${caveat(x)}`, 'Merkl; DefiLlama for the protocol\'s record');
-  });
-  await part('stablecoin rates', async () => {
-    const rates = (await require('../yield/rates').listRates()).filter(r => r.apy_pct !== null && r.supply_open);
-    for (const asset of ['USDC', 'USDT']) {
-      const best = rates.filter(r => r.asset === asset).sort((a, b) => b.apy_pct - a.apy_pct)[0];
-      if (best) add('Opportunities', `Highest ${asset} supply rate among the venues RektBull reads: ${best.name} on ${best.chain_label}, ${best.apy_pct}% a year (it changes with demand)`, best.source || `${best.name}'s contracts onchain`);
-    }
-  });
-  await part('DAO votes', async () => {
-    const governors = require('./governors');
-    const open = [];
-    for (const reg of governors.REGISTRY) {
-      const g = await governors.readGovernor(reg.chain, reg.address).catch(() => null);
-      if (!g) continue;
-      for (const p of await governors.openProposals(g).catch(() => [])) if (p.state === 'Active') open.push({ gov: { ...g, name: reg.name }, p });
-    }
-    open.sort((a, b) => (a.p.hours_left ?? 1e9) - (b.p.hours_left ?? 1e9));
-    if (!open.length) add('Opportunities', 'No onchain vote open in the DAOs RektBull tracks (Uniswap, Compound, ENS, Gitcoin, Hop, Arbitrum)', 'Each governor onchain');
-    for (const { gov, p } of open.slice(0, 4)) add('Opportunities', `${gov.name} vote open: "${p.title}"${p.deadline?.at ? `, closing ${p.deadline.at.slice(0, 10)}${p.deadline.estimated ? ' (estimated)' : ''}` : ''}`, 'Each governor onchain');
   });
   return facts;
 }
@@ -155,7 +118,7 @@ const SYSTEM = `You write RektBull Research's weekly digest for crypto users, fr
 Rules:
 - Use only the facts given. Never add a fact, number, name, cause or context that isn't in them, and never guess.
 - After each sentence that states a fact, put its source in brackets, exactly as given, e.g. "[DefiLlama hacks]".
-- Never predict prices or outcomes, never recommend buying, selling, moving funds, joining a campaign or voting, and never call anything safe. Opportunities are listed as facts, with any risk the facts mention.
+- Never predict prices or outcomes, never recommend buying, selling, moving funds, and never call anything safe.
 - Plain English, short sentences, no hype. Numbers as given.
 Write Markdown with these sections, in this order, leaving out any with no facts:
 ## The week in brief
@@ -163,7 +126,6 @@ Write Markdown with these sections, in this order, leaving out any with no facts
 ## Hacks
 ## Stablecoins
 ## Where the money is
-## Opportunities
 About 400 words in all.`;
 
 const CHECK_SYSTEM = `You are RektBull Research's fact-checker. You get a draft digest and the facts it may use.

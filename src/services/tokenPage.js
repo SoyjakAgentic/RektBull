@@ -24,7 +24,7 @@ const { cached } = require('../lib/cache');
 const dexscreener = require('../providers/dexscreener');
 const gt = require('../providers/geckoterminal');
 const goplus = require('../providers/goplus');
-const discover = require('./discover');
+const tokenSignals = require('./tokenSignals');
 const launchpads = require('./launchpads');
 const { DEAD } = require('./tokenRisk');
 const rpc = require('../providers/rpc');
@@ -174,9 +174,9 @@ async function page(input) {
   if (chain === 'solana') return solanaPage(token);
   const [m, gp, pad, flags] = await Promise.all([
     market(chain, token).catch(err => ({ not_checked: `DexScreener: ${err.message}` })),
-    discover.goplusReport(chain, token).catch(err => ({ not_checked: err.message })),
+    tokenSignals.goplusReport(chain, token).catch(err => ({ not_checked: err.message })),
     launchpads.identify(chain, token).catch(err => ({ launchpad: null, not_checked: `the launchpads couldn't be read: ${err.message}` })),
-    discover.flags({ chain, token }),
+    tokenSignals.flags({ chain, token }),
   ]);
   const pool = poolAddress(chain, m.main_pair?.address);
 
@@ -238,7 +238,7 @@ async function solanaPage(token) {
     holders,
     creator: { not_checked: 'not read for Solana tokens yet; the full token check shows who can still mint or freeze it' },
     launchpad: null,
-    flags: await discover.flags({ chain, token }),
+    flags: await tokenSignals.flags({ chain, token }),
     note: NOTE,
   };
 }

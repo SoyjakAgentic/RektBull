@@ -4,7 +4,7 @@
  * agents run by the worker (wallet checkup, claim assistant, token watch),
  * each alert raised once and sent to the linked channel with its sources,
  * a failed run kept for retry, the jobs that already ran elsewhere obeying
- * their switch (wallet guardian, DAO votes, yield watch, trading exits).
+ * their switch (wallet guardian, trading exits).
  * Runs only when TEST_DATABASE_URL is set.
  */
 const test = require('node:test');
@@ -29,12 +29,13 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
 
   // The desks' checks, as stand-ins.
   const home = require('../src/services/home');
-  let checkup = { approvals: ['bad', '2 approvals worth revoking, of 9 open'], claims: ['ok', 'Nothing unclaimed in the sources checked'] };
+  let checkup = { approvals: ['bad', '2 approvals worth revoking, of 9 open'] };
   home.checkup = async wallet => ({
     wallet, checked_at: new Date().toISOString(),
     parts: [
       ...Object.entries(checkup).map(([id, [status, headline]]) => ({ id, title: id === 'approvals' ? 'What apps can still take' : 'Unclaimed airdrops and rewards', ok: true, status, headline, source: `${id} source`, href: `/${id}` })),
-      { id: 'governance', title: 'DAO votes', ok: false, status: 'unknown', headline: 'Couldn\'t be checked just now', reason: 'Snapshot didn\'t answer' },
+      // Until the claims check answers, it's a part that couldn't run.
+      ...(checkup.claims ? [] : [{ id: 'claims', title: 'Unclaimed airdrops and rewards', ok: false, status: 'unknown', headline: 'Couldn\'t be checked just now', reason: 'Merkl didn\'t answer' }]),
     ],
   });
   const claims = require('../src/services/claims');
@@ -59,7 +60,7 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
 
   /* ── the catalog, and an account's agents ── */
   const cat = (await (await fetch(base + '/v1/my-agents/catalog')).json()).agents;
-  assert.deepEqual(cat.map(a => a.id), ['wallet_checkup', 'wallet_guardian', 'claim_assistant', 'token_watch', 'launch_safety', 'dao_votes', 'yield_watch', 'meme_watch', 'graduation_watch', 'new_graduations', 'wallet_tracker', 'perps_guard', 'trading_agent']);
+  assert.deepEqual(cat.map(a => a.id), ['wallet_checkup', 'wallet_guardian', 'claim_assistant', 'token_watch', 'launch_safety', 'meme_watch', 'graduation_watch', 'new_graduations', 'wallet_tracker', 'perps_guard', 'trading_agent']);
   assert.ok(cat.every(a => a.does && a.alerts && a.desk.href.startsWith('/')), 'each says what it does, what it alerts and where its desk is');
   assert.equal((await fetch(base + '/v1/my-agents')).status, 401, 'an account\'s agents need sign-in');
 
@@ -74,7 +75,7 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   /* ── settings, and what's refused ── */
   assert.equal((await call('PATCH', '/v1/my-agents/token_watch', { enabled: true })).status, 402, 'Token Watch is Safety Pro');
   assert.match((await call('PATCH', '/v1/my-agents/wallet_checkup', { every_hours: 12 })).body.message, /one of: 24, 168/);
-  assert.match((await call('PATCH', '/v1/my-agents/dao_votes', { every_hours: 24 })).body.message, /fixed: every hour/);
+  assert.match((await call('PATCH', '/v1/my-agents/perps_guard', { every_hours: 24 })).body.message, /fixed: every 5 minutes/);
   assert.match((await call('PATCH', '/v1/my-agents/wallet_checkup', { enabled: 'yes' })).body.message, /true or false/);
   assert.equal((await call('PATCH', '/v1/my-agents/nope', { enabled: true })).status, 404);
   assert.match((await call('PATCH', '/v1/my-agents/claim_assistant', { tokens: [] })).body.message, /Only Token Watch/);
@@ -90,14 +91,14 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.equal(alerts[0].severity, 'high', 'a part that\'s bad makes the summary high');
   assert.equal(alerts[0].title, 'Your wallet checkup: 2 approvals worth revoking, of 9 open');
   assert.ok(alerts[0].detail.reasons.some(r => r.source === 'approvals source'), 'each part with its source');
-  assert.ok(alerts[0].detail.reasons.some(r => /DAO votes: couldn't be checked \(Snapshot didn't answer\)/.test(r.text)), 'a part that couldn\'t run says why');
+  assert.ok(alerts[0].detail.reasons.some(r => /Unclaimed airdrops and rewards: couldn't be checked \(Merkl didn't answer\)/.test(r.text)), 'a part that couldn\'t run says why');
   await dispatch.tick();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, `https://rektbull.test/?wallet=${acct.wallet}#results`);
   assert.equal(sent[0].action, 'See your checkup');
   mine = (await call('GET', '/v1/my-agents')).body;
   assert.match(one('wallet_checkup').last_result.text, /What apps can still take: 2 approvals worth revoking/);
-  assert.deepEqual(one('wallet_checkup').last_result.not_checked, ['DAO votes']);
+  assert.deepEqual(one('wallet_checkup').last_result.not_checked, ['Unclaimed airdrops and rewards']);
   assert.equal(one('wallet_checkup').last_result.alerts, 1);
   const next = (await db.query(`SELECT next_run_at - last_run_at AS gap FROM agent_settings WHERE agent = 'wallet_checkup'`)).rows[0].gap;
   assert.equal(next.days, 7, 'next run a week later');
@@ -218,9 +219,6 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   assert.equal(Number(checked.hours), 12, 'on the schedule chosen here');
   assert.equal((await monitor.list(acct.id)).every_hours, 12);
 
-  assert.equal(await myAgents.isOn(acct.id, 'dao_votes'), true);
-  await call('PATCH', '/v1/my-agents/dao_votes', { enabled: false });
-  assert.equal(await myAgents.isOn(acct.id, 'dao_votes'), false);
 
   const exits = require('../src/trade/exits');
   const p = { account_id: String(acct.id), wallet: acct.wallet, token: '0x' + '77'.repeat(20) };

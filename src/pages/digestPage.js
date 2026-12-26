@@ -35,7 +35,7 @@ function summary(d) {
   const plain = String(d.text || '').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'))
     .map(l => l.replace(/^[-*]\s+/, '')).join(' ')
     .replace(/\*\*/g, '').replace(/\s*\[[^\]]+\]/g, '').replace(/\s+/g, ' ').trim();
-  const fallback = `Hacks, stablecoins, money flows and opportunities for the week of ${shortDay(d.week_start)}, each fact with its source. Not advice.`;
+  const fallback = `Hacks, stablecoins and money flows for the week of ${shortDay(d.week_start)}, each fact with its source. Not advice.`;
   if (plain.length < 70) return fallback;
   if (plain.length <= 155) return plain;
   const cut = plain.slice(0, 154);

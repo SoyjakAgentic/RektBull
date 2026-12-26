@@ -12,7 +12,7 @@ For RektBull's owners. Open `/admin` and sign in with a wallet listed in
   with who made it, when, and the value before and after (`admin_log`).
 - **Limits:** each value has bounds, so a typo can't set an audit to $0.
 - **What it can't do:** move money, show or change an API key, or change a
-  contract. The 1% trade fee and the 0.1% yield fee are fixed in the audited
+  contract. The 1% trade fee is fixed in the audited
   contracts. The one claim it can start is RektBull's own cross-chain fee
   balance at Relay, paid only to the fee wallet and only on that wallet's own
   signature (below, and docs/CROSSCHAIN.md).
@@ -23,10 +23,9 @@ For RektBull's owners. Open `/admin` and sign in with a wallet listed in
 
 | What | Can change | Limits |
 |---|---|---|
-| Paid runs (quick check, report, launch check, contract audit, pre-sign check, proposal summary, approval cleanup) | Price, and points where a run takes points | Free ($0: signed in, capped a day) to $1,000; 1 to 100 points |
+| Paid runs (quick check, report, launch check, contract audit, pre-sign check, approval cleanup) | Price, and points where a run takes points | Free ($0: signed in, capped a day) to $1,000; 1 to 100 points |
 | Safety Pro, 30 and 365 days | Price | $1 to $1,000 |
 | Claim fee | Standard and Safety Pro rate | 0% to 10%; Safety Pro no higher than standard |
-| Yield move fee | Nothing | Fixed by the Yield Router |
 | Free points | A month, a new wallet's, per IP a day | 0 to 1,000; a new wallet no more than everyone |
 | Safety Pro AI allowance | Dollars every 30 days | $0 up to the 30-day pass price |
 
@@ -91,14 +90,12 @@ Each service is in one of three states:
   | Trade desk, including Launches buys | Buys, and new automatic-trading permissions and intents | Sells, cancels, revokes |
   | Perps (Hyperliquid) | Opening or adding to positions, leverage and margin changes, new agent approvals | Closing, cancelling, revoking |
   | Predictions (Polymarket) | Buys, approvals, wallet set-up, funding, new automatic trading | Selling, redeeming, withdrawing, stopping automatic trading, sending what was prepared |
-  | Yield moves | Deposits and moves, new automatic permissions | Withdrawals to the wallet, revokes |
   | Airdrop and unclaimed-funds finder | New checks and claims | Confirming a claim already sent |
-  | Governance votes | New votes | — |
   | Free wallet checkup | New checkups | — |
 
 - **Users see:** a plain message ("… is paused by RektBull for now. Nothing
   was charged. Still open: …"). The Safety page turns a paused check's button
-  off, the catalog and the developer reference mark it `paused`, and the API
+  off, the catalog marks it `paused`, and the API
   answers `503 service_paused`.
 - **How a switch is kept:** it's read from the database on every request, so
   it takes effect at once on every instance. Each change needs a reason and is
@@ -116,7 +113,6 @@ Each service is in one of three states:
   every buy RektBull's key makes (the AI's entries and automatic copies); a copied
   sale of what copying bought still goes out, as it does under a pause
   (docs/POLYMARKET.md, "Copy trading").
-- **Automatic yield moves:** no automatic deposits or moves are sent.
 
 A stop is read from the database on every pass of the trade service, so it
 takes effect within one tick. It never stops a user acting from their own

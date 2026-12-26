@@ -432,12 +432,6 @@ const env = {
   // Claim fees: the share of claimed airdrops and rewards sent to RektBull, in a
   // transfer the user signs next to the claim (receive-only wallet; unset = no fee).
   claimFeeWalletEvm: (process.env.CLAIM_FEE_WALLET_EVM || '').toLowerCase(),
-  // The 0.1% yield move fee goes here (defaults to the claim fee wallet).
-  yieldFeeWalletEvm: (process.env.YIELD_FEE_WALLET_EVM || '').toLowerCase(),
-  // Automatic yield rebalancing (session keys and the Yield Router): built, and off until it's audited and switched on.
-  yieldAutoEnabled: process.env.YIELD_AUTO_ENABLED === 'true',
-  // {"8453": "0x…"}: the deployed Yield Router on each chain (none yet).
-  yieldRouters: json('YIELD_ROUTERS', {}),
 
   // Polymarket (docs/POLYMARKET.md). Off until switched on; orders are signed by the user's wallet and sent from their browser.
   polymarketEnabled: process.env.POLYMARKET_ENABLED === 'true',

@@ -39,17 +39,16 @@ If the guard or its pins didn't load, nothing is signed.
 ## The pins
 
 `src/pages/guardPins.js` builds them from the same constants the server's builders use (`src/trade/chains.js`,
-`cow.js`, `crosschain.js`, `src/gmx/constants.js`, `src/polymarket/contracts.js`, `src/yield/venues.js`,
+`cow.js`, `crosschain.js`, `src/gmx/constants.js`, `src/polymarket/contracts.js`,
 `src/services/launchpads.js`, `src/trade/networks.js`, `src/trade/solanaOrderProgram.js`) and from the address
-settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `YIELD_ROUTERS`, `MEME_BUDGETS_EXECUTOR`,
+settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `MEME_BUDGETS_EXECUTOR`,
 `DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
 `POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `CRYPTO_DEPOSIT_XPUB`, `SIWE_DOMAIN`, `SIWE_URI`, the Solana order program, executor and
 checker, and the fee wallets and treasuries).
 
 - `evm[chainId].contracts`: contracts a call may go to, each with a **kind**: the guard's own rule for its functions.
 - `evm[chainId].spenders`: who an approval may name. `unlimited` only for RektBull's audited routers and budgets and
-  Polymarket's exchanges; `operator` (setApprovalForAll) only for Polymarket's exchanges, adapters and Router and the
-  Yield Router.
+  Polymarket's exchanges; `operator` (setApprovalForAll) only for Polymarket's exchanges, adapters and Router.
 - `evmPayees`: RektBull's fee wallets and treasuries.
 - `signIn`: the domain and URI RektBull's sign-in messages name (`SIWE_DOMAIN`, `SIWE_URI`), so a page can't be made
   to sign another site's sign-in.
@@ -85,14 +84,13 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 | `gmx_subaccount` | GMX SubaccountRouter | the automatic-trading approval: one `multicall` naming one key, the one the page was given for the approval (`RBGuard.expect('agent', …)`), that adds it, sends it exactly the ETH the transaction carries and at most `GRANT_CAPS.maxFloatEth`, an order-action expiry within 30 days, a count and a top-up within the caps (`src/gmx/subaccount.js`); `removeSubaccount` always |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
 | `meme_budgets`, `dex_budgets` | RektBull's budgets | `openBudget` with the pinned executor (and, for DEX budgets, the pinned checker), `cancelBudget`, `withdraw`, `endPosition`; never `buy` or `sell` |
-| `yield_router`, `aave`, `comet`, `erc4626` | Yield Router and venues | supplies, deposits and withdrawals for the user only; Compound's `allow` only to the Yield Router |
 | `trade_router`, `spend_permissions`, `safe_module` | automatic trading | `setOperator`/`setSession` only to RektBull's session key; spend permissions only for the user, to the Trade Router |
 | `fourmeme`, `virtuals` | launchpads | four.meme's buy for the user, its sale's fee only to RektBull's fee wallet, at most 1% |
 | `merkl` | Merkl Distributor | claims for the user only |
 | `pm_ramp`, `pm_redeem` | Polymarket | wraps and unwraps to the user; redeems |
 | `cow`, `relay`, `lifi`, `wrapped` | CoW settlement, Relay, LI.FI, WETH | by address (see "What it can't check") |
 
-A call to any other contract passes only in shapes that can't move the user's money: a vote, a delegation to the user,
+A call to any other contract passes only in shapes that can't move the user's money:
 a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module, and Polymarket's
 `authorizeSessionSigner` (only RektBull's Session Key) and `revokeSessionSigner`. Anything else is refused.
 
@@ -109,7 +107,7 @@ a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module
 | Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |
 | Aster `ApproveAgent` | a key the page made itself, or the account's own automatic-trading key the page was given; `ApproveBuilder`/`UpdateBuilder` RektBull's builder at most RektBull's rate; `DelAgent`, `DelBuilder` |
 | RektBull Aster automatic-trading terms (`AsterAutoTradingTerms`) | for the user's account, and the key the page was given for the approval |
-| RektBull automatic-trading terms, Snapshot `Vote` | for the user |
+| RektBull automatic-trading terms | for the user |
 | RektBull GMX automatic-trading terms (`GmxAutoTradingTerms`) | for the user's account, and the key the page was given for the approval |
 | MetaMask `Delegation` | MetaMask's Delegation Manager; to RektBull's session key; limited to the Trade Router, to that key as redeemer, and to listed methods |
 | `Permit`, Permit2's `PermitSingle`/`PermitBatch`/`PermitTransferFrom` and witness forms | the spender is pinned |
@@ -190,7 +188,7 @@ runbook is docs/DEPLOY.md, "Hosting".
 ## Strictness (owner's choice, 14 December 2026: option a)
 
 The general rules above everywhere, pinned contracts by address, and full decoding of 0x and RektBull's own contracts
-(plus GMX, the yield venues, Polymarket's wallet calls and the automatic-trading set-up, which were cheap to decode).
+(plus GMX, Polymarket's wallet calls and the automatic-trading set-up, which were cheap to decode).
 
 ## Adding a contract or a flow
 
