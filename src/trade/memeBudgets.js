@@ -528,7 +528,8 @@ async function buyFor(chain, budgets, m, cfg) {
       if (m.copiedTx && await soldSince(chain, m.copyWallet, m.token, m.copiedTx)) { results.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
       results.push(await buyInto(b, m, cfg.contracts[chain], exec).catch(err => {
         logger.error('meme budgets: a buy failed', { budget: b.id, token: m.token, error: err.message });
-        return { budget: b.id, error: err.message };
+        // A provider limit refuses a read before its call is made, so nothing of this buy went out (fireClaimed retries).
+        return { budget: b.id, error: err.message, ...(err.isProviderLimit ? { limited: true } : {}) };
       }));
       if (results.at(-1).late) break;
     }
@@ -637,6 +638,13 @@ async function fireClaimed(chain, token, c, cfg, buyingNow) {
   // hold, a budget without room) is shown as skipped. The public feed says only that: each budget's own reason (what
   // its owner holds, its approval) is its owner's, kept in the log.
   if (!sent) {
+    // A budget's read refused by a provider limit (its own reason is the provider's, not the budget's): with no buy of it
+    // recorded, the graduation is taken again at the next pass, not lost. Its checks' freshness ends that in time.
+    if (results.some(x => x.limited) && !(await db.query(`SELECT 1 FROM meme_budget_trades WHERE chain = $1 AND token = $2 AND side = 'buy' AND reason = 'graduation'`, [chain, token])).rowCount) {
+      logger.warn('meme budgets: a graduation\'s buys were refused by a provider limit; taken again next pass', { chain, token });
+      await db.query(`UPDATE meme_snipe_candidates SET fired_at = NULL WHERE chain = $1 AND token = $2 AND state = 'passed'`, [chain, token]);
+      return { sent: 0, results };
+    }
     if (results.length) logger.info('meme budgets: a graduation no budget bought', { chain, token, reasons: results.map(x => x.skipped || x.error).filter(Boolean) });
     await skip(results.length ? 'No budget bought it.' : 'No budget was open for it.', recheck);
     return { sent: 0, results };

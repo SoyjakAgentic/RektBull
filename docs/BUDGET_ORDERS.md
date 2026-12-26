@@ -471,7 +471,8 @@ their hold (`blacklists`), whether the hold is one of its "liquidity pools"
   budget's buy. A read that fails stops the buy too. A graduation every budget
   skipped shows as skipped, never as bought (each budget's own reason is its
   owner's, not shown in the public feed); one whose reads failed before any buy
-  was tried is taken again at the next pass;
+  was tried, or none bought because a provider's limit refused a budget's reads
+  (nothing sent), is taken again at the next pass, while its checks are fresh;
 - at every exit check of a Virtuals coin a budget holds (every pass, as the other
   exits; each reading kept at most 30 seconds): any of them, read again then to
   confirm it, sells the position now (`virtuals_controls`), while a sale still works
