@@ -175,6 +175,11 @@ Object.assign(process.env, {
     assert.equal(bundles.length, sent + 1);
     const cut = bundles.at(-1).calls.map(c => C.ERC20.parseTransaction({ data: c.data }).args.map(String)[1]);
     assert.deepEqual(cut, ['250000000', '4999000000000000']);
+    // An exponent would round as it's read, so it's refused before anything is registered or sent.
+    await page.fill('#a-weth', '4.9999999999999999e-3');
+    await page.click('#a-approve');
+    await page.locator('#a-msg', { hasText: 'Type each amount as a plain number' }).waitFor();
+    assert.equal(bundles.length, sent + 1, 'nothing sent');
     console.log('✔ exact USDC and WETH approvals to GMX\'s Router, never unlimited');
 
     // A GMX trader followed automatically, then back to one tap.

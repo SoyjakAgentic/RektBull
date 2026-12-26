@@ -143,12 +143,11 @@
       // Cut to 6 decimals, never rounded up: the precision the approvals are encoded in, so what's sent, what the guard
       // holds them to and what the wallet approves are the same amount (#259 review).
       // Cut the typed digits before they become a number: Number() and toFixed both round (0.0049999999999999999 → 0.005).
-      const cut = s => (s.includes('.') ? s.slice(0, s.indexOf('.') + 7) : s);
+      // Only plain decimals are taken: an exponent (4.9999999999999999e-3) would round as it's read.
       const six = v => {
         const typed = String(v).trim();
-        if (/^\d*\.?\d*$/.test(typed)) return Number(cut(typed));
-        const n = Number(typed);
-        return Number.isFinite(n) ? Number(cut(/e/i.test(String(n)) ? n.toFixed(20) : String(n))) : n;
+        if (!/^\d*\.?\d*$/.test(typed) || !/\d/.test(typed)) throw new Error('Type each amount as a plain number, like 250 or 0.005.');
+        return Number(typed.includes('.') ? typed.slice(0, typed.indexOf('.') + 7) : typed);
       };
       const body = {};
       if ($('a-usdc').value !== '') body.usdc = six($('a-usdc').value);
