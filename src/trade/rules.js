@@ -17,8 +17,9 @@
  *
  * Checks 3 and 5 (and the bundle check) run at the same time; their results
  * are still weighed in this order, so the first failing check is the one
- * named. Given `seen` (a preview of the same trade, see proposals.preview),
- * check 6 runs alongside them too, on what the preview said the buy would get.
+ * named. Check 6 starts the moment the quote arrives, on exactly what it gets,
+ * while the other checks are still running (#249 review: no estimate from a
+ * preview stands for every token).
  *
  * The fee (1%, FEE_BPS) is taken by 0x inside the swap, in the base asset.
  */
@@ -132,38 +133,7 @@ async function tokenBalance(chainName, wallet, token) {
  * Runs every check and gets a firm quote for `wallet`. Returns the plan, or
  * throws TradeBlocked saying which check failed.
  */
-/**
- * What to price the sale back on alongside the click's own quote, from a preview of this same buy: 2% more tokens than
- * the preview said it gets (EARLY_ABOVE_BPS), so the click's own quote, a little better or worse, usually gets no more
- * than that (earlyBack); null when there's no such preview. The amount spent may have moved a little with the base
- * asset's price since: within EARLY_DRIFT_BPS the preview still stands for it.
- */
-const EARLY_ABOVE_BPS = 200n;
-const EARLY_DRIFT_BPS = 200n;
-const EARLY_WINDOW_BPS = 400n;
-/**
- * The early sale back (`back`, priced on `early`, a little more than the preview's amount) for what the click's own
- * quote gets (`now`). It's used only when `now` is no more than `early` and at most EARLY_WINDOW_BPS less, and then
- * scaled down to `now` (#249 review, second pass): a route that sells `early` sells fewer too, and selling fewer gets
- * at least the same price per token (a sale moves the price against itself, and a tax that grows with the sale's size
- * only takes more of the larger one), so the scaled return is a floor on what selling `now` returns: the loss is, if
- * anything, overstated. Otherwise (more tokens, far fewer, no answer, or no route for the larger amount) it's
- * undefined, and the sale back is priced again on `now` itself, its failure the check's.
- */
-function earlyBack(early, now, back) {
-  if (early === null || back === undefined || back === null) return undefined;
-  if (now > early || (early - now) * 10000n > early * EARLY_WINDOW_BPS || early === 0n) return undefined;
-  return back * now / early;
-}
-function earlyBuy(seen, baseKey, sellAmount) {
-  if (!seen || seen.base !== baseKey || !/^\d+$/.test(String(seen.buy_amount || '')) || !/^\d+$/.test(String(seen.sell_amount || ''))) return null;
-  const was = BigInt(seen.sell_amount), got = BigInt(seen.buy_amount), now = BigInt(sellAmount);
-  if (was === 0n || got === 0n) return null;
-  const drift = now > was ? now - was : was - now;
-  return drift * 10000n <= was * EARLY_DRIFT_BPS ? got + got * EARLY_ABOVE_BPS / 10000n : null;
-}
-
-async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, seen = null, timer = untimed }) {
+async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, timer = untimed }) {
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   const chain = tradeChain(chainName);
   if (!['buy', 'sell'].includes(side)) throw new TradeBlocked('side must be "buy" or "sell".');
@@ -217,14 +187,15 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     // What a sale straight back would return, or null when there's no route back.
     const sellBack = amount => zeroex.quote({ chainId: chain.chainId, sellToken: token, buyToken: base.address, sellAmount: amount, slippageBps: settings.slippage_bps, fee, indicative: true })
       .then(r => r.buyAmount, err => { if (err.isTradeBlocked) return null; throw err; });
-    // A preview of this same buy said what it gets: the sale back can be priced now, alongside the rest.
-    const early = earlyBuy(seen, baseKey, sellAmount);
+    // The sale back is priced on exactly what the quote gets, as soon as it arrives, while the token and bundle checks
+    // are still running.
+    const quoteP = timer.time('quote', zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: token, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee }));
     const [riskR, launchR, quoteR, backR] = await Promise.allSettled([
       timer.time('token_check', dd.quickCheck({ chain: chainName, token })),
       // A token under a week old also gets the bundle and insider check (services/launches.js).
       timer.time('bundle_check', require('../services/launches').forTrade({ chain: chainName, token })),
-      timer.time('quote', zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: token, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee })),
-      early === null ? Promise.resolve(undefined) : timer.time('sell_back', sellBack(early)),
+      quoteP,
+      quoteP.then(q => timer.time('sell_back', sellBack(q.buyAmount))),
     ]);
     const take = r => { if (r.status === 'rejected') throw r.reason; return r.value; };
 
@@ -257,10 +228,7 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     if (q.taxBps > settings.max_tax_bps) throw new TradeBlocked(`This token charges a ${q.taxBps / 100}% tax, above your ${settings.max_tax_bps / 100}% limit.`);
     checks.push({ check: 'tax', ok: true, detail: `${q.taxBps / 100}% (limit ${settings.max_tax_bps / 100}%)` });
 
-    // Priced alongside the quote on a little more than the preview's amount, and scaled down to what this quote gets
-    // when it's within the window (earlyBack); else, or if that early ask failed, priced again on what this quote gets.
-    let back = early === null ? undefined : earlyBack(early, q.buyAmount, backR.status === 'fulfilled' ? backR.value : undefined);
-    if (back === undefined) back = await timer.time('sell_back_again', sellBack(q.buyAmount));
+    const back = take(backR);
     if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
     const lossPct = Number((q.sellAmount - back) * 10000n / q.sellAmount) / 100;
     if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax sells, or its pool is thin.`);
@@ -510,4 +478,4 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
   };
 }
 
-module.exports = { prepare, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked, earlyBuy, earlyBack };
+module.exports = { prepare, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };

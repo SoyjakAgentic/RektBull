@@ -136,7 +136,7 @@ for (const name of Object.keys(TERMS)) {
 const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(BigInt(amount), 64); return [d.toString('base64'), 'base64']; };
 
 function stage(t, o = {}) {
-  const state = { built: [], sims: 0, sent: [], jupiter: [], reads: [], simSlots: [] };
+  const state = { built: [], sims: 0, sent: [], jupiter: [], reads: [], simSlots: [], orderAmounts: [] };
   jupiter.setTransport(async (p, params) => {
     state.jupiter.push(p);
     if (p === '/build') {
@@ -148,6 +148,7 @@ function stage(t, o = {}) {
       assert.equal(params.amount, String(TERMS[name][2]), 'the amount the fixture was built for');
       return b;
     }
+    if (p === '/order') state.orderAmounts.push(String(params.amount));
     if (p === '/order') return o.noRouteBack ? Promise.reject(Object.assign(new Error('no route'), { response: { status: 400, data: { error: 'no route' } } })) : { outAmount: String(o.back ?? 9600000) };
     throw new Error(`unexpected ${p}`);
   });
@@ -155,17 +156,18 @@ function stage(t, o = {}) {
   rpc.solanaRpc = async (method, params) => {
     if (method === 'getBalance') return { value: o.feeWalletLamports ?? 5_000_000 };
     if (method === 'getMultipleAccounts') {
-      state.reads.push({ addresses: params[0], commitment: params[1]?.commitment, sims: state.sims });
+      state.reads.push({ addresses: params[0], commitment: params[1]?.commitment, minSlot: params[1]?.minContextSlot, sims: state.sims });
+      const held = state.sims > 0 && o.heldAfter !== undefined ? o.heldAfter : o.held;
       return { context: { slot: 1000 + state.reads.length }, value: params[0].map(a => (TABLES[a] ? (o.tables?.[a] || TABLES[a]) : a === PUMP ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 1 }
         : a === USER ? { owner: '11111111111111111111111111111111', lamports: o.lamports ?? 1_000_000_000 }
-          : o.held !== undefined ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 2039280, data: tokenData(o.held) } : null)) };
+          : held !== undefined ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 2039280, data: tokenData(held) } : null)) };
     }
     if (method === 'simulateTransaction') {
       state.sims++;
       state.sent.push(params[0]);
       state.simSlots.push(params[1].minContextSlot);
       if (o.simErr) return { value: { err: { InstructionError: [3, { Custom: 6001 }] }, logs: ['Program log: Error: slippage tolerance exceeded'] } };
-      return { value: { err: null, unitsConsumed: 90000, accounts: [{ data: tokenData(o.delivered ?? 349604509500) }] } };
+      return { context: { slot: 5000 }, value: { err: null, unitsConsumed: 90000, accounts: [{ data: tokenData(o.delivered ?? 349604509500) }] } };
     }
     if (method === 'getRecentPrioritizationFees') return [{ prioritizationFee: 1000 }, { prioritizationFee: 50000 }, { prioritizationFee: 0 }];
     throw new Error(`unexpected ${method}`);
@@ -208,6 +210,9 @@ test('a buy: 1% of the SOL to the fee wallet, 99% swapped, every check named, si
   assert.ok(base >= 0, 'the baseline read');
   assert.equal(st.reads[base].sims, 0, 'read before the simulation');
   assert.deepEqual(st.simSlots, [1001 + base]);
+  // ...and read again after it, as of at least the simulation's own slot: nothing moved it in between (#249 review).
+  const again = st.reads.findIndex((r, i) => i > base && r.addresses.length === 1 && r.commitment === 'processed');
+  assert.ok(again > base && st.reads[again].sims === 1 && st.reads[again].minSlot === 5000, JSON.stringify(st.reads));
   // What the wallet gets: the fee transfer of 100,000 lamports is the last instruction, to the fee wallet.
   const tx = k.getTransactionDecoder().decode(Buffer.from(p.solana.transaction, 'base64'));
   const msg = k.getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
@@ -219,6 +224,18 @@ test('a buy: 1% of the SOL to the fee wallet, 99% swapped, every check named, si
   assert.equal(p.summary.priority_fee.speed, 'standard');
 });
 
+test('a buy whose token account moves between the baseline read and the simulation is refused: delivery can\'t be told (#249 review)', async t => {
+  // 1,000 tokens arrive from someone else after the baseline (0) was read: the simulation's balance would count them as
+  // the buy's. A withdrawal in between would make a sound buy look short. Either way: refused, nothing sent.
+  const st = stage(t, { held: 0, heldAfter: 1000, delivered: 349604509500 + 1000 });
+  await assert.rejects(buy(), /token account changed while this buy was being checked.*Nothing was sent/);
+  assert.equal(st.sims, 1);
+});
+test('a buy whose token account loses tokens between the baseline read and the simulation is refused too (#249 review)', async t => {
+  const st = stage(t, { held: 5000, heldAfter: 4000 });
+  await assert.rejects(buy(), /token account changed/);
+  assert.equal(st.sims, 1);
+});
 test('a buy is refused on the checks, before anything reaches the wallet', async t => {
   await t.test('a critical finding', async t2 => { stage(t2, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] } }); await refused(buy(), 'freeze'); });
   await t.test('sellability unknown', async t2 => { stage(t2, { risk: { verdict: 'incomplete', incomplete: 'Jupiter didn\'t answer.', flags: [] } }); await refused(buy(), 'couldn\'t check whether this token can be sold'); });
@@ -623,9 +640,10 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   const made = await call(solToken, 'POST', '/v1/trading/trades', { ...trade, seen: pv.body.seen });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.equal(made.body.calls.chain, 'solana');
-  // On a fresh preview of the same amount, the sale back is priced alongside the firm quote, not after it (a fast
-  // click), and every step's time is kept with the trade.
-  assert.deepEqual(staged.jupiter.slice(0, 3), ['/build', '/order', 'built'], JSON.stringify(staged.jupiter));
+  // The sale back is priced on exactly what the firm quote gets, so it starts once that quote is in, and runs while the
+  // transaction is simulated (#249 review); every step's time is kept with the trade.
+  assert.deepEqual(staged.jupiter.slice(0, 3), ['/build', 'built', '/order'], JSON.stringify(staged.jupiter));
+  assert.equal(staged.orderAmounts.at(-1), made.body.plan.summary.buy_amount, 'priced on what the buy gets');
   for (const step of ['settings', 'base_price', 'fee_wallet', 'balances', 'token_check', 'bundle_check', 'quote', 'sell_back', 'simulate']) {
     assert.ok(Number.isInteger(made.body.plan.timing.steps[step]), `${step}: ${JSON.stringify(made.body.plan.timing)}`);
   }

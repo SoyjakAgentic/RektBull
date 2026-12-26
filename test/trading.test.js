@@ -498,18 +498,20 @@ test('trading', async t => {
     assert.deepEqual(pv.plan.checks.map(c => c.check), ['per_trade_amount', 'token_risk', 'tax', 'sell_back']);
     assert.deepEqual({ ...pv.seen, quoted_at: undefined }, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', sell_amount: '100000000', buy_amount: '1000000', min_buy_amount: '990000', quoted_at: undefined });
 
-    // The trade on that preview: approved at once, with its wallet calls. The sale back was priced on
-    // the preview's amount, alongside the token check and the firm quote, not after them.
+    // The trade on that preview: approved at once, with its wallet calls. Its firm quote gets a little less than the
+    // preview did (still within what was shown).
     seen.length = 0;
+    buyOut = 995000n;
     const one = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv.seen });
+    buyOut = 1000000n;
     assert.equal(one.status, 'approved');
     assert.deepEqual(one.calls.calls.map(c => c.step), ['approve', 'swap']);
     assert.equal(one.plan.one_click, true);
     assert.equal(one.plan.timing.previewed, true);
     assert.ok(one.plan.timing.total_ms >= 0);
-    // The sale back is priced alongside the quote on 2% over what the preview got (1,000,000), then scaled down to what
-    // this quote gets: a floor for it (#249 review).
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1020000'], ['quote', '100000000']]);
+    // The sale back is priced on exactly what this quote gets (995,000), not on an estimate from the preview's amount:
+    // no estimate stands for every token (#249 review, a sale with a fixed cost).
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '995000'], ['quote', '100000000']]);
     // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
     for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
       assert.ok(Number.isInteger(one.plan.timing.steps[step]) && one.plan.timing.steps[step] >= 0, `${step}: ${JSON.stringify(one.plan.timing.steps)}`);
@@ -559,22 +561,22 @@ test('trading', async t => {
     // Within it, the trade goes ahead; a preview of another amount counts by its rate.
     buyOut = 995000n;
     assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 50, seen: fresh })).status, 'approved');
-    // The early sale back failing (here 0x timing out on it) doesn't fail the trade: it's priced again on what this
-    // quote gets, and that answer is the check's (#249 review, second pass).
+    // With a preview or without, the sale back is priced on exactly what this quote gets, never on an estimate from
+    // the preview's amount (#249 review, a sale with a fixed cost): more tokens than the preview, and its answer is the
+    // check's. A sale back that can't be priced (0x timing out on it) stops the trade: the check couldn't run.
     const early3 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
-    const realZx = zeroex.setTransport(async (path, params) => {
-      if (params.sellToken.toLowerCase() !== USDC && params.sellAmount === '1014900') { seen.push({ path, params }); throw new Error('0x timed out (test)'); }
-      return realZx(path, params);
-    });
-    seen.length = 0;
-    assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen })).status, 'approved');
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1014900'], ['price', '995000'], ['quote', '100000000']]);
-    zeroex.setTransport(realZx);
-    // More tokens than the early sale back priced: priced again on this quote's own, never assumed to have a route.
     buyOut = 1030000n;
     seen.length = 0;
     assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen })).status, 'approved');
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1014900'], ['price', '1030000'], ['quote', '100000000']]);
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1030000'], ['quote', '100000000']]);
+    const realZx = zeroex.setTransport(async (path, params) => {
+      if (params.sellToken.toLowerCase() !== USDC) throw new Error('0x timed out (test)');
+      return realZx(path, params);
+    });
+    const before3 = await count();
+    await assert.rejects(proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen }), /timed out/);
+    assert.equal(await count(), before3, 'nothing stored');
+    zeroex.setTransport(realZx);
     buyOut = 995000n;
     // No preview at all: every check still runs, in order, and the sale back is priced after the quote.
     seen.length = 0;
