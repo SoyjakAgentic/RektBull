@@ -136,7 +136,7 @@ for (const name of Object.keys(TERMS)) {
 const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(BigInt(amount), 64); return [d.toString('base64'), 'base64']; };
 
 function stage(t, o = {}) {
-  const state = { built: [], sims: 0, sent: [], jupiter: [] };
+  const state = { built: [], sims: 0, sent: [], jupiter: [], reads: [], simSlots: [] };
   jupiter.setTransport(async (p, params) => {
     state.jupiter.push(p);
     if (p === '/build') {
@@ -155,13 +155,15 @@ function stage(t, o = {}) {
   rpc.solanaRpc = async (method, params) => {
     if (method === 'getBalance') return { value: o.feeWalletLamports ?? 5_000_000 };
     if (method === 'getMultipleAccounts') {
-      return { value: params[0].map(a => (TABLES[a] ? (o.tables?.[a] || TABLES[a]) : a === PUMP ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 1 }
+      state.reads.push({ addresses: params[0], commitment: params[1]?.commitment, sims: state.sims });
+      return { context: { slot: 1000 + state.reads.length }, value: params[0].map(a => (TABLES[a] ? (o.tables?.[a] || TABLES[a]) : a === PUMP ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 1 }
         : a === USER ? { owner: '11111111111111111111111111111111', lamports: o.lamports ?? 1_000_000_000 }
           : o.held !== undefined ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 2039280, data: tokenData(o.held) } : null)) };
     }
     if (method === 'simulateTransaction') {
       state.sims++;
       state.sent.push(params[0]);
+      state.simSlots.push(params[1].minContextSlot);
       if (o.simErr) return { value: { err: { InstructionError: [3, { Custom: 6001 }] }, logs: ['Program log: Error: slippage tolerance exceeded'] } };
       return { value: { err: null, unitsConsumed: 90000, accounts: [{ data: tokenData(o.delivered ?? 349604509500) }] } };
     }
@@ -200,6 +202,12 @@ test('a buy: 1% of the SOL to the fee wallet, 99% swapped, every check named, si
   assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'token_risk', 'bundle', 'route', 'sell_back', 'simulation']);
   assert.match(p.checks.find(c => c.check === 'sell_back').detail, /loses 4\.0%/);
   assert.equal(st.sims, 1);
+  // The token account the delivery is measured against is read before the simulation starts, at the simulation's own
+  // commitment, and the simulation runs as of at least that read's slot (#249 review).
+  const base = st.reads.findIndex(r => r.addresses.length === 1 && r.commitment === 'processed');
+  assert.ok(base >= 0, 'the baseline read');
+  assert.equal(st.reads[base].sims, 0, 'read before the simulation');
+  assert.deepEqual(st.simSlots, [1001 + base]);
   // What the wallet gets: the fee transfer of 100,000 lamports is the last instruction, to the fee wallet.
   const tx = k.getTransactionDecoder().decode(Buffer.from(p.solana.transaction, 'base64'));
   const msg = k.getCompiledTransactionMessageDecoder().decode(tx.messageBytes);

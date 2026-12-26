@@ -507,9 +507,9 @@ test('trading', async t => {
     assert.equal(one.plan.one_click, true);
     assert.equal(one.plan.timing.previewed, true);
     assert.ok(one.plan.timing.total_ms >= 0);
-    // The sale back is priced alongside the quote on 1% under what the preview got (1,000,000), a floor for what this
-    // quote gets (#249 review).
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '990000'], ['quote', '100000000']]);
+    // The sale back is priced alongside the quote on 2% over what the preview got (1,000,000), then scaled down to what
+    // this quote gets: a floor for it (#249 review).
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1020000'], ['quote', '100000000']]);
     // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
     for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
       assert.ok(Number.isInteger(one.plan.timing.steps[step]) && one.plan.timing.steps[step] >= 0, `${step}: ${JSON.stringify(one.plan.timing.steps)}`);
@@ -559,6 +559,23 @@ test('trading', async t => {
     // Within it, the trade goes ahead; a preview of another amount counts by its rate.
     buyOut = 995000n;
     assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 50, seen: fresh })).status, 'approved');
+    // The early sale back failing (here 0x timing out on it) doesn't fail the trade: it's priced again on what this
+    // quote gets, and that answer is the check's (#249 review, second pass).
+    const early3 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    const realZx = zeroex.setTransport(async (path, params) => {
+      if (params.sellToken.toLowerCase() !== USDC && params.sellAmount === '1014900') { seen.push({ path, params }); throw new Error('0x timed out (test)'); }
+      return realZx(path, params);
+    });
+    seen.length = 0;
+    assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen })).status, 'approved');
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1014900'], ['price', '995000'], ['quote', '100000000']]);
+    zeroex.setTransport(realZx);
+    // More tokens than the early sale back priced: priced again on this quote's own, never assumed to have a route.
+    buyOut = 1030000n;
+    seen.length = 0;
+    assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen })).status, 'approved');
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1014900'], ['price', '1030000'], ['quote', '100000000']]);
+    buyOut = 995000n;
     // No preview at all: every check still runs, in order, and the sale back is priced after the quote.
     seen.length = 0;
     const blind = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });

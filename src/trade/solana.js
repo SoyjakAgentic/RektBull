@@ -262,9 +262,12 @@ function jupiterPrice(b) {
   return 0;
 }
 
-/** Runs the transaction in a simulation. Returns { units, accounts } or throws TradeBlocked saying why it would fail. */
-async function simulate(transaction, addresses) {
-  const r = await rpc.solanaRpc('simulateTransaction', [transaction, { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'processed', accounts: { encoding: 'base64', addresses } }]);
+/**
+ * Runs the transaction in a simulation. Returns { units, accounts } or throws TradeBlocked saying why it would fail.
+ * `minSlot`: the simulation runs on the chain as of at least that slot (a balance read there is its baseline).
+ */
+async function simulate(transaction, addresses, minSlot) {
+  const r = await rpc.solanaRpc('simulateTransaction', [transaction, { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'processed', ...(Number.isSafeInteger(minSlot) ? { minContextSlot: minSlot } : {}), accounts: { encoding: 'base64', addresses } }]);
   const v = r?.value;
   if (!v) throw new TradeBlocked('The trade couldn\'t be simulated just now. Nothing was sent; try again.');
   if (v.err) {
@@ -282,7 +285,7 @@ const tokenAmount = acct => (acct?.data?.[0] ? Buffer.from(acct.data[0], 'base64
  * tip account at the end, never through a lookup table (Jito's rule, and the guard must read it). When they make the
  * transaction too big, it's built without them (`tips` in the result says what went in).
  */
-async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [], tips = [] }) {
+async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [], tips = [], baseline = null }) {
   await checkLookupTables(b);
   const withTips = { extra: [...extra, ...tips.map(t => transferIx(wallet, t.account, t.lamports))], shown: [...shown, ...tips.map(t => t.account)] };
   let first;
@@ -290,9 +293,12 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
     first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), tables, ...withTips });
   } catch (err) {
     if (!(err.tooBig && tips.length)) throw err;
-    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown, baseline }), tipsLeftOut: true };
   }
-  const sim = await simulate(first.transaction, watch);
+  // A baseline read of what the simulation measures (a buy's token account) completes first, and the simulation runs on
+  // the chain as of at least its slot, so nothing seen in between counts as delivered or missing (#249 review).
+  const at = baseline ? await baseline : null;
+  const sim = await simulate(first.transaction, watch, at?.slot);
   const units = Math.min(CU_MAX, Math.ceil(Math.max(sim.units, 50_000) * CU_HEADROOM));
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
   // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
@@ -305,7 +311,7 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
     // The price instruction Sender needs (or a larger price) can tip it over the size: without the tips, as above
     // (#207 review).
     if (!(err.tooBig && tips.length)) throw err;
-    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown, baseline }), tipsLeftOut: true };
   }
   const priorityLamports = BigInt(Math.ceil(units * microLamports / 1e6));
   return { ...tx, sim, units, microLamports, tips, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
@@ -338,8 +344,12 @@ function tipView(asked, built, price) {
 /* ── The trade ─────────────────────────────────────────────────────────── */
 
 async function accounts(addresses) {
-  const r = await rpc.solanaRpc('getMultipleAccounts', [addresses, { encoding: 'base64' }]);
-  return r?.value || [];
+  return (await accountsAt(addresses)).value;
+}
+/** The accounts and the slot they were read at (null when the node doesn't say); `commitment` as the node's default. */
+async function accountsAt(addresses, commitment) {
+  const r = await rpc.solanaRpc('getMultipleAccounts', [addresses, { encoding: 'base64', ...(commitment ? { commitment } : {}) }]);
+  return { value: r?.value || [], slot: Number.isSafeInteger(r?.context?.slot) ? r.context.slot : null };
 }
 
 /** The mint's token program, from who owns the mint account. */
@@ -404,11 +414,13 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       early === null ? Promise.resolve(undefined) : timer.time('sell_back', sellBack(early)),
     ]);
     const [own] = take(walletR);
-    // The token account the simulation's delivery is measured against, read alongside the simulation itself so nothing
-    // moved in or out between the two (#249 review).
+    // The token account the simulation's delivery is measured against: read while the transaction is put together, and
+    // finished before the simulation starts, which runs as of at least that read's slot (assemble, #249 review).
     const simulated = async opts => {
-      const [sim, [pre]] = await Promise.all([timer.time('simulate', assemble(opts)), accounts([tokenAta])]);
-      return { ...sim, pre };
+      const baseline = accountsAt([tokenAta], 'processed'); // the simulation's own commitment
+      baseline.catch(() => {}); // awaited in assemble; a failure there is the simulation's
+      const sim = await timer.time('simulate', assemble({ ...opts, baseline }));
+      return { ...sim, pre: (await baseline).value[0] };
     };
     const have = BigInt(own?.lamports || 0);
     if (have < total + tipLamports + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus ${tipLamports ? `your ${fmtSol(tipLamports)} SOL tip and ` : ''}about 0.01 SOL for the network fee and new token accounts.`);
@@ -451,9 +463,9 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 
     // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included). Skipped by a snipe.
     if (!snipe) {
-      // Priced alongside the quote when it gets at least the preview's amount less 1%, up to 2% more (rules.earlyBack),
-      // else priced again on what this buy gets.
-      let back = early === null ? undefined : rules.earlyBack(early, terms.quotedOut, take(backR));
+      // Priced alongside the quote on a little more than the preview's amount, and scaled down to what this buy gets
+      // when it's within the window (rules.earlyBack); else, or if that early ask failed, priced again on what it gets.
+      let back = early === null ? undefined : rules.earlyBack(early, terms.quotedOut, backR.status === 'fulfilled' ? backR.value : undefined);
       if (back === undefined) back = await timer.time('sell_back_again', sellBack(terms.quotedOut));
       if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
       const lossPct = Number((total - back) * 10000n / total) / 100;

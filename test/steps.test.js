@@ -22,12 +22,12 @@ test('untimed: runs the work, keeps nothing', async () => {
   assert.equal(untimed.view(), null);
 });
 
-test('earlyBuy: 1% under the preview\'s amount, only for the same base and within 2% of what is spent', () => {
+test('earlyBuy: 2% over the preview\'s amount, only for the same base and within 2% of what is spent', () => {
   const { earlyBuy } = require('../src/trade/rules');
   const seen = { base: 'USDC', sell_amount: '100000000', buy_amount: '1000000' };
-  assert.equal(earlyBuy(seen, 'USDC', 100000000n), 990000n, 'the same amount, less 1%');
-  assert.equal(earlyBuy(seen, 'USDC', 102000000n), 990000n, '2% more');
-  assert.equal(earlyBuy(seen, 'USDC', 98000000n), 990000n, '2% less');
+  assert.equal(earlyBuy(seen, 'USDC', 100000000n), 1020000n, 'the same amount, plus 2%');
+  assert.equal(earlyBuy(seen, 'USDC', 102000000n), 1020000n, '2% more spent');
+  assert.equal(earlyBuy(seen, 'USDC', 98000000n), 1020000n, '2% less spent');
   assert.equal(earlyBuy(seen, 'USDC', 102000001n), null, 'just over 2%');
   assert.equal(earlyBuy(seen, 'USDT', 100000000n), null, 'another base');
   assert.equal(earlyBuy(null, 'USDC', 100000000n), null, 'no preview');
@@ -35,12 +35,14 @@ test('earlyBuy: 1% under the preview\'s amount, only for the same base and withi
   assert.equal(earlyBuy({ ...seen, sell_amount: '0' }, 'USDC', 0n), null, 'nothing spent');
 });
 
-test('earlyBack: the early sale back stands, unscaled, only for the same or up to 2% more tokens; otherwise it is priced again (#249 review)', () => {
+test('earlyBack: the early sale back, priced on more tokens, is scaled down to the click\'s own, within 4% under it; otherwise priced again (#249 review)', () => {
   const { earlyBack } = require('../src/trade/rules');
   assert.equal(earlyBack(1000n, 1000n, 500n), 500n, 'the same amount');
-  assert.equal(earlyBack(1000n, 1020n, 500n), 500n, '2% more: a floor on what selling them returns');
-  assert.equal(earlyBack(1000n, 1021n, 500n), undefined, 'just over 2% more: priced again');
-  assert.equal(earlyBack(1000n, 999n, 500n), undefined, 'fewer tokens: priced again, never scaled');
-  assert.equal(earlyBack(1000n, 1000n, null), null, 'no route back for about this amount');
+  assert.equal(earlyBack(1000n, 980n, 500n), 490n, 'fewer tokens: the larger sale\'s price per token, a floor');
+  assert.equal(earlyBack(1000n, 960n, 500n), 480n, '4% fewer');
+  assert.equal(earlyBack(1000n, 959n, 500n), undefined, 'over 4% fewer: priced again');
+  assert.equal(earlyBack(1000n, 1001n, 500n), undefined, 'more tokens than were priced: priced again, never assumed to have a route');
+  assert.equal(earlyBack(1000n, 1000n, null), undefined, 'no route for the larger amount: priced again on the click\'s own');
+  assert.equal(earlyBack(1000n, 1000n, undefined), undefined, 'the early ask failed: priced again');
   assert.equal(earlyBack(null, 1000n, undefined), undefined, 'no preview');
 });

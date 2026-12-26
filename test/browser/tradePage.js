@@ -210,6 +210,63 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.ok(Number.isInteger(first.plan.timing.steps.quote), 'each check\'s own time');
     console.log(`✔ one click: straight to the wallet (approval of USDC to AllowanceHolder, then the swap) in ${first.plan.timing.click_to_prompt_ms} ms; the trade shows as submitted`);
 
+    // Only the terms on screen when the click began are traded on at once (#249 review, second pass). A preset clicked
+    // with no preview on screen, waiting on the one still coming, shows it and asks for another click; so does a click
+    // whose trade is edited while it waits, even with a fresh preview shown when it began.
+    const trades = [];
+    const onTrade = r => { if (r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/trades') trades.push(r); };
+    page.on('request', onTrade);
+    // A fresh preview first, so no quiet refresh starts during the case; then every preview takes 1.5 s.
+    const freshRead = page.waitForResponse(r => isPreview(r.request()));
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await freshRead;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      await new Promise(r => setTimeout(r, 1500));
+      await route.fulfill({ response: res, json: body });
+    });
+    const coming = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await coming; // no preview on screen, one on its way
+    // The main button waits for a preview of a buy; a preset doesn't.
+    assert.equal(await page.$eval('#go', b => b.disabled), true);
+    await page.locator('#presets button', { hasText: 'Buy $100' }).click();
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the preview that landed after the click is shown, not traded on');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ a preset clicked with no preview on screen: the preview that lands is shown, and needs another click');
+
+    let edit = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const n = edit++;
+      if (n === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      if (n === 1) await new Promise(r => setTimeout(r, 1500));
+      await route.fulfill({ response: res, json: body });
+    });
+    const read0 = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await read0;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(11, 11);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // a quiet refresh on its way, a fresh preview on screen
+    await page.click('#go');
+    await page.fill('#amount', '50'); // edited while the click waits
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    await page.locator('#plan', { hasText: /Buy \$50\.00 of 0x7a7a/ }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the click doesn\'t carry the edited trade on the earlier preview');
+    await page.unroute('**/v1/trading/preview');
+    page.off('request', onTrade);
+    await page.fill('#amount', '100');
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    console.log('✔ a trade edited while the click waits: shown again, and needs another click');
+
     // BNB Chain: its own base assets; a wallet that doesn't have the chain is asked to add it.
     await page.selectOption('#chain', 'bsc');
     assert.deepEqual(await page.$$eval('#base option', o => o.map(x => x.textContent)), ['USDT', 'USDC', 'BNB', 'WBNB']);

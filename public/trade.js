@@ -139,7 +139,7 @@
   // trade changes. Clicking within 30 seconds of it sends the trade straight to the wallet; the server
   // checks everything again on a fresh price, and refuses if the price is now past the preview's worst case.
   const FRESH_MS = 28 * 1000; // a little under the server's 30 seconds, for the round trip
-  const tradeState = { preview: null, previewing: null, seq: 0, ack: false, presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
+  const tradeState = { preview: null, previewing: null, seq: 0, edits: 0, ack: false, presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
   const isSell = () => $('side').value === 'sell';
   const SOL_MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
   const tokenOk = () => (isSolanaChain() ? SOL_MINT : /^0x[0-9a-fA-F]{40}$/).test($('token').value.trim());
@@ -240,6 +240,7 @@
     labelGo();
     clearTimeout(debounce);
     tradeState.preview = null;
+    tradeState.edits++; // a click waiting on a preview no longer trades on the one it saw (go)
     tradeState.seq++; // a preview still on its way is for the trade as it was
     $('go').disabled = !(isSell() && tokenOk());
     $('token-link').hidden = !tokenOk() || !Object.hasOwn(CHART_CHAINS, $('chain').value);
@@ -354,7 +355,9 @@
    * Kept fresh (a fast click): while this tab is visible and the user has been active on it in the last two minutes, a
    * preview REFRESH_AT_MS old is checked again quietly, so a click trades on it straight away instead of checking again
    * and asking for a second click. Each refresh is a whole preview (its quotes, its reads), so none runs on a hidden or
-   * idle tab: free data plans first. The click's own checks still run on the server, on a fresh price.
+   * idle tab: free data plans first. The click's own checks still run on the server, on a fresh price. Never for
+   * Snipe now: each of its previews starts the checks it skipped and their alert (solana.checkAfterSnipe), which a timer
+   * mustn't do for a coin the user may not buy; it has no token checks to wait for anyway (#249 review).
    */
   const REFRESH_AT_MS = 20 * 1000; // under FRESH_MS, with room for the preview itself
   const IDLE_MS = 2 * 60 * 1000;
@@ -364,7 +367,8 @@
     const pv = tradeState.preview;
     if (!pv || trading || tradeState.previewing || tradeState.refreshOff) return;
     if (document.visibilityState !== 'visible' || Date.now() - activeAt > IDLE_MS) return;
-    if (!matches(pv, input()) || Date.now() - Date.parse(pv.quoted_at) < REFRESH_AT_MS) return;
+    const i = input();
+    if (i.snipe || !matches(pv, i) || Date.now() - Date.parse(pv.quoted_at) < REFRESH_AT_MS) return;
     previewNow({ quiet: true });
   }
   setInterval(keepFresh, 1000);
@@ -377,14 +381,17 @@
   async function go() {
     const clickAt = performance.now();
     if (!tokenOk()) return say('trade-msg', 'Paste the token\'s address first.', 'bad');
-    // The terms on screen when the click began: a quiet refresh landing meanwhile isn't traded on unseen (#249 review).
+    // The terms on screen when the click began, and whether the form changes while the click waits: only those terms,
+    // for the trade as it was, are traded on at once. A preview landing meanwhile (a quiet refresh, or the first check
+    // of this trade) is shown and needs another click; so does any edit made during the wait (#249 review).
     const shown = tradeState.preview;
+    const editsAt = tradeState.edits;
     if (tradeState.previewing) await tradeState.previewing;
     const i = input();
     if (i.chain === 'solana' && !state.sol) return say('trade-msg', 'Connect your Solana wallet first (above: Phantom, Solflare, or MetaMask with Solana).', 'bad');
     if (i.chain === 'solana' && state.solanaWallet && state.sol.address !== state.solanaWallet) return say('trade-msg', `Your account's Solana wallet is ${short(state.solanaWallet)}, but ${short(state.sol.address)} is connected. Switch accounts in your wallet.`, 'bad');
-    let pv = shown && matches(shown, i) ? shown : tradeState.preview;
-    if (!matches(pv, i) || !fresh(pv)) {
+    let pv = tradeState.edits === editsAt && matches(shown, i) && fresh(shown) ? shown : null;
+    if (!pv) {
       // Not a preview of this trade, or an old one: check it now (unless the check that landed meanwhile already did),
       // and let the user look before trading.
       const landed = tradeState.preview;
