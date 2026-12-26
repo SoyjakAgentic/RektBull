@@ -26,6 +26,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
   await require('../../src/config/migrate').migrate();
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'high', flags: [{ id: 'upgradeable', severity: 'high', title: 'Its code can be replaced (a proxy)', evidence: 'Implementation: 0xabc' }] });
   const quoted = []; // 0x's transactions, as quoted
+  require('../../src/trade/zeroex').setSettlers(async () => [zeroexCall.SETTLER]); // 0x's registry, as the server reads it (TD-1)
   require('../../src/trade/zeroex').setTransport(async (path, params) => (params.sellToken.toLowerCase() === TOKEN
     ? (params.buyToken.toLowerCase() === '0x55d398326f99059ff775485246999027b3197955' // BNB Chain's USDT has 18 decimals
       ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(97n * 10n ** 18n), minBuyAmount: String(96n * 10n ** 18n) }

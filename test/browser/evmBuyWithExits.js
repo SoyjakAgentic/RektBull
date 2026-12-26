@@ -48,6 +48,7 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
   require('../../src/providers/dexscreener').pairs = async (c, tokens) => Object.fromEntries(tokens.map(t => [t, { price_usd: 0.1, symbol: 'BULL' }]));
   require('../../src/providers/prices').usdPrice = async () => 3000;
   require('../../src/trade/fees').suggest = async speed => ({ speed, none: 'Your wallet chooses the fee.' });
+  require('../../src/trade/zeroex').setSettlers(async () => [zeroexCall.SETTLER]); // 0x's registry, as the server reads it (TD-1)
   require('../../src/trade/zeroex').setTransport(async (path, params) => (params.buyToken.toLowerCase() === BULL
     ? { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 10n ** 13n), minBuyAmount: String(BigInt(params.sellAmount) * 99n * 10n ** 11n), issues: { allowance: { spender: AH } }, transaction: { to: AH, data: zeroexCall({ ...params, minBuyAmount: BigInt(params.sellAmount) * 99n * 10n ** 11n }), value: '0' } }
     : { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 97n / 10n ** 15n), minBuyAmount: '1' }));
