@@ -440,6 +440,9 @@ async function reducedSince(wallet, market, isLong, fromBlock, { exclude = [], h
     squidStatus { height }
     positionChanges(limit: 1000, orderBy: block_ASC, where: { account_eq: $a, market_eq: $m, collateralToken_eq: $c, isLong_eq: $l, type_eq: decrease, block_gte: $b }) { id orderKey sizeDeltaUsd block }
   }`;
+  // The position read at a block before the copy executed (a node behind the one that gave its receipt): nothing since
+  // can be counted against it, so it waits for a read that has the copy in it.
+  if (!(Number(head) >= Number(fromBlock))) return { wait: 'the node read the position at a block before the copy executed' };
   let r = null; let unread = null;
   try {
     r = await gmx.squid(q, { a: ethers.getAddress(wallet), m: ethers.getAddress(market), c: ethers.getAddress(C.ADDRESSES.usdc), l: isLong, b: Number(fromBlock) });
@@ -487,6 +490,20 @@ function positionDecrease(log) {
   } catch { return null; }
 }
 
+/**
+ * A copy's stop-loss move, in percent: the row's, never past where GMX liquidates the copy first (its leverage, this
+ * market's minimum collateral factor and a margin for GMX's fees), so brought in to just before it (GX2-7); refused
+ * (AutoRefused, `status`) when GMX's liquidation would come within a 0.1% move. null for a copy with none.
+ */
+function stopFor(row, s, status = 422) {
+  if (row.stop_loss_pct === null || row.stop_loss_pct === undefined) return null;
+  const stopPct = Number(row.stop_loss_pct);
+  const room = orders.stopRoomPct(s, row.leverage);
+  if (room === null || stopPct <= room) return stopPct;
+  if (!(room >= 0.1)) throw new AutoRefused(`GMX would liquidate this copy (${Number(row.leverage)}×) within a ${Math.max(room, 0).toFixed(2)}% move, before any stop-loss.`, status, 'stop_past_liquidation');
+  return Math.floor(room * 100) / 100;
+}
+
 /** The order request for a row, as the signing service takes it (and the calldata it will build, to estimate its gas). */
 async function request(row, g) {
   const m = await markets.market(row.market, { fresh: true });
@@ -498,6 +515,9 @@ async function request(row, g) {
   const fee = ex(row.kind === 'open' ? 'increase' : 'decrease');
   if (fee > env.gmxAutoMaxExecutionFeeWei) throw new AutoRefused('GMX\'s execution fee is over this server\'s cap just now.', 503, 'fee_high');
   if (row.kind === 'open') {
+    // A copy with a stop-loss that GMX's liquidation would always come first at its leverage in this market isn't
+    // opened: it could never be protected (GX2-7, and the #260 review).
+    stopFor(row, s);
     const price = row.is_long ? m.max_price : m.min_price;
     const collateral = BigInt(Math.round(Number(row.collateral_usdc) * 1e6));
     const sizeUsd = Number(row.size_usd);
@@ -511,14 +531,9 @@ async function request(row, g) {
     return { m, req: { ...base, kind: 'close', close: o }, params: { increase: false, sizeUsd: units30(o.size_usd), collateral: 0n, acceptablePrice: BigInt(o.acceptable_price), fee } };
   }
   if (row.kind === 'stop') {
-    // Never past where GMX liquidates the copy first (its leverage, this market's minimum collateral factor and a margin
-    // for GMX's fees): a stop-loss there would never be reached, so it's brought in to just before it (GX2-7).
-    let stopPct = Number(row.stop_loss_pct);
-    const room = orders.stopRoomPct(s, row.leverage);
-    if (room !== null && stopPct > room) {
-      if (!(room >= 0.1)) throw new AutoRefused(`GMX would liquidate this copy (${Number(row.leverage)}×) within a ${Math.max(room, 0).toFixed(2)}% move, before any stop-loss.`, 422, 'stop_past_liquidation');
-      stopPct = Math.floor(room * 100) / 100;
-    }
+    // GMX raised this market's minimum collateral since the copy opened, so that its liquidation comes first: it waits
+    // (and holds new opens, STOP_HOLD_MS) rather than giving the stop-loss up; once the position is closed, it's failed.
+    const stopPct = stopFor(row, s, 503);
     const pct = BigInt(Math.round(stopPct * 100)); // basis points
     const ref = row.is_long ? m.min_price : m.max_price;
     const trigger = row.is_long ? (ref * (10000n - pct)) / 10000n : (ref * (10000n + pct)) / 10000n;
@@ -628,7 +643,9 @@ async function grantFor(row, g) {
   if (row.kind === 'open') return { result: await fail(row, 'Not sent: automatic GMX trading isn\'t on.') };
   const { rows: [now] } = await db.query(`${GRANT_SQL} WHERE g.account_id = $1 AND g.status = 'active'`, [row.account_id]);
   if (now && now.wallet === g.wallet && now.subaccount && now.terms_issued_at) {
-    const { rows: [moved] } = await db.query(`UPDATE gmx_auto_intents SET grant_id = $2 WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id, now.id]);
+    // Its old key signed nothing for it (recover asked just before), so a nonce it was claimed at there is dropped: on
+    // the new key it holds none until it's claimed there (#260 review).
+    const { rows: [moved] } = await db.query(`UPDATE gmx_auto_intents SET grant_id = $2, nonce = NULL WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id, now.id]);
     if (!moved) return { result: { id: row.id, status: 'skipped' } };
     return { row: moved, g: now };
   }

@@ -294,7 +294,8 @@ ended grant's key while it's kept (not shredded, its ETH not yet being sent back
 waiting on that key gives up after 30 minutes, so the key can be retired. A row claimed before (its nonce read) may
 already be signed and on its way: it's never failed as unsent by the grant ending, the trader closing or the follow
 stopping; the signing service is asked first (`/internal/signer/gmx/intent`). A close of a copy opened under an
-earlier grant is sent with the key of the grant now on.
+earlier grant is sent with the key of the grant now on; one claimed under the ended grant moves only once the signing
+service shows its old key signed nothing for it, and holds none of that key's nonces on the new one.
 
 **Copies.** A follow of a GMX trader (`gmx/copy.js`) with `automatic: true` is copied under the account's active grant.
 Each pass that reads the trader queues, from their signals of the last hour (each once, so a pass that stops partway
@@ -305,8 +306,9 @@ loses none):
   capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount (never copied when
   the trader's leverage couldn't be read, rather than at the user's cap). Not sent while `gmx_copy` (or, for a copy of a
   Hyperliquid trader, `perps_copy`) is paused, checked again just before it's signed, nor while an earlier copy's
-  stop-loss of the account has waited over 5 minutes to be placed (no new copy without the last one's protection). Not
-  sent once the trader has closed that
+  stop-loss of the account has waited over 5 minutes to be placed (no new copy without the last one's protection), nor
+  with a stop-loss GMX's liquidation would always come before at the copy's leverage in that market (within a 0.1%
+  move). Not sent once the trader has closed that
   position (as recorded, and as read from GMX's Reader just before it's sent, as a one-tap copy is: unread, it waits,
   within those 2 minutes), once the price has moved more than the follow's `max_drift_pct` against the user since the trader's entry,
   or without the USDC in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
@@ -315,8 +317,9 @@ loses none):
 - once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then (brought in, if it
   would trigger after GMX liquidates the copy at its leverage, to just before: `orders.stopRoomPct`), sized as a close
   is (below): of what's left of the copy, so never of a position the user opened of their own after closing it by
-  hand. It keeps trying while the grant is on (it's never given up while the copy is open; once the position is
-  closed, it's failed as not needed);
+  hand. It keeps trying while the grant is on (it's never given up while the copy is open, nor when GMX has since raised
+  the market's minimum collateral so its liquidation comes first: it waits; once the position is closed, it's failed as
+  not needed);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less
   whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a
@@ -324,7 +327,8 @@ loses none):
   read, and from the EventEmitter's own `PositionDecrease` events after it, the position and its decreases both read at
   one block, so neither has a decrease the other misses (a node that hasn't reached that block is waited for);
   while the indexer is more than 40 blocks behind the chain, or can't be read, a copy executed within the last 10,000
-  blocks (about 40 minutes) is read from the chain's `PositionDecrease` events alone; an older one waits), but not the account's other automatic copies'
+  blocks (about 40 minutes) is read from the chain's `PositionDecrease` events alone; an older one waits; and a
+  position read at a block before the copy executed, a node behind the one that gave its receipt, waits too), but not the account's other automatic copies'
   closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
   than the position. A reduction that isn't a copy's own order counts against copies at most once in all: each close
   records how much of each decrease (by its order key) it counted as its copy's, and no other copy counts that again
