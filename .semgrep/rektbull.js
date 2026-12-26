@@ -40,10 +40,25 @@ const stripe = require('stripe');
 eval(code);
 
 app.get('/a/:id', async (req, res) => {
-  // ruleid: rektbull-request-into-sql
+  // ruleid: rektbull-request-into-sql, rektbull-sql-text-through-guard
   await db.query(`SELECT * FROM runs WHERE id = '${req.params.id}'`);
   // ok: rektbull-request-into-sql
   await db.query('SELECT * FROM runs WHERE id = $1', [req.params.id]);
+  // ruleid: rektbull-sql-text-through-guard
+  await db.query(`SELECT * FROM ${table} WHERE id = $1`, [id]);
+  // ruleid: rektbull-sql-text-through-guard
+  await c.query(`UPDATE accounts SET ${COLUMN[kind]} = $2 WHERE id = $1`, [id, w]);
+  // ruleid: rektbull-sql-text-through-guard
+  await db.query(`SELECT 1 FROM t WHERE id = $1 ${held}`, [id]);
+  // ok: rektbull-sql-text-through-guard
+  await db.query(`SELECT * FROM ${ident(table, TABLES)} WHERE id = $1`, [id]);
+  const col = ident(COLUMN[kind], COLUMN);
+  // ok: rektbull-sql-text-through-guard
+  await c.query(`UPDATE accounts SET ${col} = $2 WHERE id = $1`, [id, w]);
+  // ok: rektbull-sql-text-through-guard
+  await db.query(`SELECT 1 FROM t WHERE id = $1 ${fixed(held, ['', 'FOR SHARE'])}`, [id]);
+  // ok: rektbull-sql-text-through-guard
+  await db.query(`SELECT 1 FROM t WHERE status IN ${COUNTED}`);
   // ruleid: rektbull-request-into-command-or-path
   res.sendFile(path.join(__dirname, req.params.id));
   const f = FONTS[req.params.id];

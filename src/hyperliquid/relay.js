@@ -79,7 +79,7 @@ function checkOrder(o, i, hip3, auto) {
   const what = `order ${i + 1}`;
   if (!o || typeof o !== 'object') bad(`${what} isn't an order`);
   only(o, ['a', 'b', 'p', 's', 'r', 't', 'c'], what);
-  checkAsset(o.a, what, hip3, auto);
+  checkAsset(o.a, what, hip3, auto && !o.r); // reviewed for automatic trading: what opens (a close always goes; SG2-5)
   if (typeof o.b !== 'boolean' || typeof o.r !== 'boolean') bad(`${what}: b and r must be true or false`);
   if (!isNum(o.p) || !isNum(o.s)) bad(`${what}: price and size must be positive numbers, as strings`);
   if (o.c !== undefined && !isHex(o.c, 16)) bad(`${what}: c must be a 16-byte hex id`);

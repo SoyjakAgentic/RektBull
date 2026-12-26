@@ -263,6 +263,7 @@ function build(input, { book, platformFee = null, builder, takerBps, makerBps, w
     if (moved > slip) throw new OrderRefused(`Filling this would move the price ${moved.toFixed(1)}% past the best ${side === 'BUY' ? 'ask' : 'bid'} (${market.best}), more than your ${slip}% limit. Use a smaller amount or a limit order.`, 'price_impact');
     amounts = marketAmounts({ side, usd: usd?.toFixed(p.size), shares: input.size, limitPrice: market.price.toFixed(p.price), tick, minSize });
   }
+  if (input.asset_id !== undefined && String(input.asset_id) !== String(book.asset_id)) throw new OrderRefused('The order book given is another outcome\'s: nothing was prepared.', 'wrong_book');
   const order = orderStruct({ walletType, wallet, signer, assetId: book.asset_id, side, makerAmount: amounts.makerAmount, takerAmount: amounts.takerAmount, builder, now });
   const td = typedData(order, book);
   const price = Number(amounts.price);

@@ -8,6 +8,8 @@
  *   signer - the signing service: the only role allowed to sign with a Hyperliquid agent key, and only what passes the
  *            user's signed terms and the market rules (src/signer/)
  *   all    - all of them (local development)
+ *   migrate - the migration job, run once per deploy before the services (cloudbuild.yaml): applies both schemas'
+ *            migrations and the database users' rights (deploy/db-grants.sql) under the migration user, then exits
  */
 // Production: the pinned public settings the service doesn't set itself come from the committed file the image carries
 // (deploy/public-settings.json), so changing one is a commit and a deploy; the boot check below refuses any other value.
@@ -23,12 +25,23 @@ const jobs = require('./admin/jobs');
 
 async function main() {
   const role = env.serviceRole;
+  if (role === 'migrate') {
+    // The only process that changes the schema (docs/DEPLOY.md, "The database users"): it holds the migration user.
+    await migrate();
+    await require('./signer/ledger').migrate();
+    await require('./config/migrate').grants();
+    await require('./signer/ledger').end();
+    logger.info('migrations applied');
+    process.exit(0);
+  }
   // Production: refuse to start unless this service's public settings are the ones the site and its signing guard were
   // built from (deploy/public-settings.json; src/pages/site.js).
   require('./pages/site').checkSettings(env);
-  // The signing service's database role may only add to the signature log (key_signatures) and keep its own schema, and
-  // the checks service's only to its records (docs/DEPLOY.md): neither changes the main schema.
-  if (env.databaseUrl && role !== 'signer' && role !== 'checks') await migrate();
+  // Migrations are applied only by the migration job (role migrate), or here in one-process development; the API, the
+  // worker and the trade service check them. No service's database user can change the schema (docs/DEPLOY.md, "The
+  // database users"): the signing service's and the checks service's read and write only their own records.
+  if (env.databaseUrl && role === 'all') await migrate();
+  else if (env.databaseUrl && role !== 'signer' && role !== 'checks') await require('./config/migrate').requireApplied();
   else if (!env.databaseUrl) logger.warn('DATABASE_URL is not set: sign-in, payments and the cache database are off');
 
   if (role === 'web' || role === 'all') {
@@ -142,8 +155,9 @@ async function main() {
     require('./routes/checks').app().listen(env.port, () => logger.info(`checks service listening on ${env.port}`));
   }
   if (role === 'signer' || role === 'all') {
-    // Its own records, under its own database role (SIGNER_DATABASE_URL): applied before it answers anyone.
-    await require('./signer/ledger').migrate().catch(err => {
+    // Its own records, under its own database role (SIGNER_DATABASE_URL): migrated (in development) or checked before it
+    // answers anyone.
+    await (role === 'all' ? require('./signer/ledger').migrate() : require('./signer/ledger').requireApplied()).catch(err => {
       if (role === 'signer') throw err;
       logger.warn('signing service records not set up: automatic Hyperliquid trading signs nothing until they are', { error: err.message });
     });

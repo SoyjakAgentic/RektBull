@@ -48,6 +48,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
 const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
@@ -313,7 +314,7 @@ async function stop(account, id, { close = false } = {}) {
   }
   // Opens this follow queued and hasn't sent yet are cancelled with it (audit B, finding 9); closes go ahead.
   for (const table of ['hl_auto_intents', 'aster_auto_intents']) {
-    await db.query(`UPDATE ${table} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
+    await db.query(`UPDATE ${ident(table, ['hl_auto_intents', 'aster_auto_intents'])} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
       WHERE follow_id = $1 AND status = 'queued' AND side <> 'close'`, [id]);
   }
   // On GMX, an open not sent yet is cancelled the same way; one already on its way is left to the copy's record (a
@@ -360,7 +361,7 @@ const fenced = (lease, after) => ({ before: c => lease.fence(c), after });
 
 /** A close recorded with its order: only a copy still open, so two reads can't both close it. */
 async function closedBy(c, t, column, intentId, reason) {
-  const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', ${column} = $2, reason = $3, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, intentId, reason]);
+  const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', ${ident(column, ['close_intent'])} = $2, reason = $3, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, intentId, reason]);
   if (!rowCount) throw new Error('this copy was closed meanwhile');
 }
 

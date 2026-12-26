@@ -7,14 +7,17 @@
  *   auto_trading  no automatic trades or stop-loss / take-profit exits are
  *                 sent; trades already queued are cancelled, not delayed (a
  *                 trade sent later would be at a different price). Trades
- *                 already sent are still confirmed.
+ *                 already sent are still confirmed. On Polymarket it holds
+ *                 every buy the Session Key makes (polymarket/auto.js
+ *                 blockedReason); a copied sale of what copying bought still
+ *                 goes out (exitBlockedReason).
  */
 const settings = require('./settings');
 
 const STOPS = {
   auto_trading: {
     name: 'Automatic trading',
-    does: 'Stops automatic trades and stop-loss / take-profit exits, and cancels trades waiting to be sent. Users can still trade from their own wallet, and can always revoke.',
+    does: 'Stops automatic trades and stop-loss / take-profit exits, and cancels trades waiting to be sent. On Polymarket it stops every automatic buy; a copied sale of what copying bought still goes out. Users can still trade from their own wallet, and can always revoke.',
   },
 };
 

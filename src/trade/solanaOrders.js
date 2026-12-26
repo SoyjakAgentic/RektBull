@@ -32,6 +32,8 @@
 const crypto = require('crypto');
 const env = require('../config/env');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
+const RESENT = ['solana_order_fills', 'sol_budget_trades']; // the transactions sent again publicly (resendPublic: here and trade/sniper.js)
 const logger = require('../config/logger');
 const { cached } = require('../lib/cache');
 const { isSolanaAddress, encode: b58encode } = require('../lib/base58');
@@ -916,7 +918,7 @@ async function sendSigned(wire, tips, markPublic, held = null, forfeit = null) {
 }
 
 /** Never sent the usual way from now on (its signed bytes dropped): it lands only if a private route already had it. */
-const forfeitOf = (table, signature) => () => db.query(`UPDATE ${table} SET raw_tx = NULL WHERE signature = $1`, [signature]);
+const forfeitOf = (table, signature) => () => db.query(`UPDATE ${ident(table, RESENT)} SET raw_tx = NULL WHERE signature = $1`, [signature]);
 
 /**
  * The same signed transaction the usual way, once its private routes haven't landed it in the grace period, and only
@@ -940,7 +942,7 @@ async function resendPublic(row, table, held, what) {
     logger.warn(`${what} not resent; tried again next pass`, { id: row.id, error: err.message });
     return 'failed';
   }
-  await db.query(`UPDATE ${table} SET public_at = now() WHERE id = $1`, [row.id]);
+  await db.query(`UPDATE ${ident(table, RESENT)} SET public_at = now() WHERE id = $1`, [row.id]);
   logger.warn(`${what} hadn't landed privately; sent the usual way too`, { id: row.id, signature: row.signature, via: row.sent_via });
   return 'sent';
 }

@@ -98,6 +98,33 @@ rules:
               - pattern: $DB.query($SQL)
           - focus-metavariable: $SQL
 
+  - id: rektbull-sql-text-through-guard
+    message: >-
+      A variable is put into a query's SQL text. A value goes as a parameter ($1, $2, ...); a table or column name goes
+      through ident(name, allowed), and a piece of SQL the code picks through fixed(text, allowed) (src/lib/sqlText.js),
+      each from the caller's own fixed list, at the query or in the const the query uses. A module constant
+      (UPPER_CASE) is fixed text already.
+    severity: ERROR
+    languages: [javascript]
+    paths:
+      include: [/src/]
+    patterns:
+      - pattern-either:
+          - pattern: $DB.query(`...${$X}...`, ...)
+          - pattern: query(`...${$X}...`, ...)
+      # A variable or what's read from one (a.b, a[b]); an UPPER_CASE constant's own value is fixed text. Calls (a
+      # function building SQL from the code's constants) and literals aren't taken here.
+      - metavariable-regex:
+          metavariable: $X
+          regex: ^(?:[a-z]\w*(?:\.\w+|\[[^\]]*\])*|[A-Z][A-Z0-9_]*\[[^\]]*\])$
+      - pattern-not-inside: |
+          const $X = ident(...);
+          ...
+      - pattern-not-inside: |
+          const $X = fixed(...);
+          ...
+      - focus-metavariable: $X
+
   - id: rektbull-request-into-command-or-path
     message: >-
       A request's value reaches a shell command or a file path. Map it through a fixed list instead.

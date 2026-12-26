@@ -18,7 +18,8 @@
  * the slippage.
  *
  * Exits are the service's (take-profit, a stop-loss above the floor, a time limit, Meme Watch seeing launch-bundle
- * wallets sell, the copied wallet selling), never below the contract's floor, never blocked by a pause.
+ * wallets sell, the copied wallet selling, Virtuals' controls reaching a Virtuals coin or the hold: virtualsControls.js),
+ * never below the contract's floor, never blocked by a pause.
  *
  * The executor is its own KMS key (KMS_MEME_BUDGET_EXECUTOR_KEY_VERSION), sending one transaction at a time under a
  * Postgres advisory lock; on BNB Chain to privacy RPCs first (privateSend.js), as the Meme Router's fills are.
@@ -143,13 +144,31 @@ const rpcProvider = chain => {
 let providerFor = rpcProvider;
 const provider = chain => providerFor(chain);
 
+// Each read is counted against its RPC endpoint's daily limit and switch (usage.track; exits are never refused).
+const rpcName = chain => { try { return `rpc:${new URL(rpcUrls(chain)[0]).hostname}`; } catch { return 'rpc'; } };
 async function read(chain, to, iface, fn, args = []) {
-  const raw = await provider(chain).call({ to, data: iface.encodeFunctionData(fn, args) });
+  const raw = await usage.track(rpcName(chain), () => provider(chain).call({ to, data: iface.encodeFunctionData(fn, args) }));
   const r = iface.decodeFunctionResult(fn, raw);
   return r.length === 1 ? r[0] : r;
 }
 const B = tx.BUDGETS;
 const ERC20 = tx.ERC20;
+const virtuals = require('./virtualsControls');
+
+// A user's hold: an address the contract derives from theirs (CREATE2), so it never changes; kept once read.
+const holds = new Map();
+async function holdOf(chain, contract, owner) {
+  const key = `${chain}:${contract}:${owner}`;
+  if (!holds.has(key)) holds.set(key, String(await read(chain, contract, B, 'holdOf', [owner])).toLowerCase());
+  return holds.get(key);
+}
+/** A Virtuals coin on Base, on its curve or graduated to Uniswap v2 (the only coins budgets trade there in a v2 pool). */
+const isVirtuals = (chain, venue) => chain === 'base' && (venue === tx.VENUE.virtuals_curve || venue === tx.VENUE.v2);
+/** Virtuals' early warning for one user's hold (virtualsControls.js): what's changed from the usual, read from the coin. */
+async function virtualsWarnings(chain, contract, owner, token, { fresh = false } = {}) {
+  const c = await virtuals.controls(read, token, { owner, hold: await holdOf(chain, contract, owner) }, { fresh });
+  return { controls: c, list: virtuals.warnings(c) };
+}
 
 /**
  * The contract as deployed, kept 10 minutes: code there, a fee of at most 1%, the chain's wrapped coin, and the
@@ -399,6 +418,14 @@ async function checkCoin(chain, token, check) {
   const market = await marketP;
   checks.push({ check: 'launchpad', ok: !market.none, detail: market.none || `${market.pad.name}'s coin, on ${tx.VENUE_NAMES[market.venue]}, in ${market.quote.symbol}`, source: market.pad?.source || 'the launchpads\' contracts onchain' });
   if (market.none) return fail(`Budgets can't buy it: ${market.none}.`);
+  if (market.pad?.launchpad === 'virtuals') {
+    // Virtuals' early warning: a tax above its usual 1% stops the buys (each budget's hold is checked at its own buy).
+    const t = await virtuals.taxes(read, token).catch(err => ({ error: err.message }));
+    const w = t.error ? [] : virtuals.warnings({ ...t });
+    checks.push({ check: 'virtuals_controls', ok: !t.error && !w.length, detail: t.error ? `couldn't run: ${t.error}` : w.length ? virtuals.describe(w) : `${t.buy_tax_bps / 100}% tax on buys and ${t.sell_tax_bps / 100}% on sales, Virtuals' usual`, source: virtuals.SOURCE });
+    if (t.error) return fail(`Virtuals' taxes on it couldn't be read (${t.error}).`);
+    if (w.length) return fail(`Virtuals has changed its controls on it: ${virtuals.describe(w)}.`);
+  }
   const risk = await riskP;
   if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
   const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
@@ -423,6 +450,13 @@ async function buyInto(b, m, contract, exec) {
   ]);
   if (String(ob.owner).toLowerCase() !== b.owner) return { budget: b.id, skipped: 'the budget is gone (cancelled)' };
   if (BigInt(pos.budgetId) !== 0n && BigInt(pos.budgetId) !== id && BigInt(pos.amount) > 0n) return { budget: b.id, skipped: 'the user holds this coin under another budget' };
+  if (isVirtuals(chain, m.venue)) {
+    // Virtuals' early warning, for this user's hold: nothing is bought into a hold Virtuals' controls have reached.
+    // Read now, never from the cache: what decides a buy is what the coin shows at it.
+    const vw = await virtualsWarnings(chain, contract, b.owner, m.token, { fresh: true }).catch(err => ({ error: err.message }));
+    if (vw.error) return { budget: b.id, skipped: `Virtuals' controls on it couldn't be read (${vw.error})` };
+    if (vw.list.length) return { budget: b.id, skipped: `Virtuals has changed its controls on it: ${virtuals.describe(vw.list)}` };
+  }
   const r = tx.room(ob, recent, Math.floor(Date.now() / 1000));
   let amount = r.amount;
   if (held < amount) amount = held;
@@ -494,13 +528,14 @@ async function buyFor(chain, budgets, m, cfg) {
       if (m.copiedTx && await soldSince(chain, m.copyWallet, m.token, m.copiedTx)) { results.push({ budget: b.id, skipped: SOLD_SINCE }); break; }
       results.push(await buyInto(b, m, cfg.contracts[chain], exec).catch(err => {
         logger.error('meme budgets: a buy failed', { budget: b.id, token: m.token, error: err.message });
-        return { budget: b.id, error: err.message };
+        // A provider limit refuses a read before its call is made, so nothing of this buy went out (fireClaimed retries).
+        return { budget: b.id, error: err.message, ...(err.isProviderLimit ? { limited: true } : {}) };
       }));
       if (results.at(-1).late) break;
     }
     return results;
   });
-  return out || [{ skipped: 'another sender held the lock: the next pass buys' }];
+  return out || [{ skipped: 'another sender held the lock: the next pass buys', busy: true }];
 }
 
 /* ── The graduation sniper ── */
@@ -550,6 +585,17 @@ async function fire(chain, token) {
   const { rows: [c] } = await db.query(
     `UPDATE meme_snipe_candidates SET fired_at = now() WHERE chain = $1 AND token = $2 AND state = 'passed' AND graduated_at IS NOT NULL AND fired_at IS NULL RETURNING *`, [chain, token]);
   if (!c) return { skipped: 'not a passed candidate that graduated, or already taken' };
+  let buying = false;
+  try {
+    return await fireClaimed(chain, token, c, cfg, () => { buying = true; });
+  } catch (err) {
+    // A read refused or failed before any buy was tried (a provider's limit, a node down): the graduation is taken
+    // again at the next pass, not lost (its checks' freshness ends it in time).
+    if (!buying) await db.query(`UPDATE meme_snipe_candidates SET fired_at = NULL WHERE chain = $1 AND token = $2 AND state = 'passed'`, [chain, token]);
+    throw err;
+  }
+}
+async function fireClaimed(chain, token, c, cfg, buyingNow) {
   const skip = async (reason, recheck = null) => {
     await db.query(`UPDATE meme_snipe_candidates SET state = 'skipped', reason = $3, recheck = $4 WHERE chain = $1 AND token = $2`, [chain, token, reason, recheck ? JSON.stringify(recheck) : null]);
     return { skipped: reason };
@@ -580,9 +626,31 @@ async function fire(chain, token) {
   recheck.mcap = whole(mcap);
   await db.query(`UPDATE meme_snipe_candidates SET recheck = $3, mcap_at_graduation = $4 WHERE chain = $1 AND token = $2`, [chain, token, JSON.stringify(recheck), mcap.toString()]);
   const budgets = await budgetsFor(chain, 'snipe', market.quote.address);
+  buyingNow();
   const results = await buyFor(chain, budgets, { token, symbol: c.symbol, venue: tx.VENUE.v2, reason: 'graduation' }, cfg);
+  const sent = results.filter(x => x.sent).length;
+  if (results.length === 1 && results[0].busy) {
+    // Another pass held the sender: this graduation is taken again at the next pass, not lost.
+    await db.query(`UPDATE meme_snipe_candidates SET fired_at = NULL WHERE chain = $1 AND token = $2 AND state = 'passed'`, [chain, token]);
+    return { sent: 0, results };
+  }
+  // "Bought at graduation" only if a buy was sent: a graduation every budget skipped (Virtuals' controls on the user's
+  // hold, a budget without room) is shown as skipped. The public feed says only that: each budget's own reason (what
+  // its owner holds, its approval) is its owner's, kept in the log.
+  if (!sent) {
+    // A budget's read refused by a provider limit (its own reason is the provider's, not the budget's): with no buy of it
+    // recorded, the graduation is taken again at the next pass, not lost. Its checks' freshness ends that in time.
+    if (results.some(x => x.limited) && !(await db.query(`SELECT 1 FROM meme_budget_trades WHERE chain = $1 AND token = $2 AND side = 'buy' AND reason = 'graduation'`, [chain, token])).rowCount) {
+      logger.warn('meme budgets: a graduation\'s buys were refused by a provider limit; taken again next pass', { chain, token });
+      await db.query(`UPDATE meme_snipe_candidates SET fired_at = NULL WHERE chain = $1 AND token = $2 AND state = 'passed'`, [chain, token]);
+      return { sent: 0, results };
+    }
+    if (results.length) logger.info('meme budgets: a graduation no budget bought', { chain, token, reasons: results.map(x => x.skipped || x.error).filter(Boolean) });
+    await skip(results.length ? 'No budget bought it.' : 'No budget was open for it.', recheck);
+    return { sent: 0, results };
+  }
   await db.query(`UPDATE meme_snipe_candidates SET state = 'sniped' WHERE chain = $1 AND token = $2`, [chain, token]);
-  return { sent: results.filter(x => x.sent).length, results };
+  return { sent, results };
 }
 
 /* ── Copy buys ── */
@@ -704,26 +772,71 @@ async function exits(cfg) {
       }
       if (market.venue === tx.VENUE.fourmeme_curve) amount -= amount % lp().FOURMEME_SELL_UNIT; // four.meme sells whole multiples of 10^9 units
       if (amount === 0n) continue;
+      // Virtuals' early warning: once Virtuals' controls reach the coin or this hold, it's sold while a sale still works
+      // (within the floor, as any exit), and the user is told what happened: the sale sent, or why it couldn't be. A
+      // warning seen in the cache is read again now before it starts a sale. A read that fails leaves the usual rules.
+      let vw = null;
+      let blockedSeen = false; // the owner's wallet blocked in the latest reading, fresh or not: never told to withdraw then
+      if (isVirtuals(p.chain, market.venue)) {
+        const notRead = err => { logger.warn('meme budgets: Virtuals\' controls not read', { position: p.id, error: err.message }); return null; };
+        vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token).catch(notRead);
+        blockedSeen = Boolean(vw?.controls?.owner_blocked);
+        if (vw?.list.length) {
+          vw = await virtualsWarnings(p.chain, p.contract, p.owner, p.token, { fresh: true }).catch(notRead);
+          if (vw) blockedSeen = Boolean(vw.controls?.owner_blocked);
+        }
+      }
+      const warned = vw?.list.length ? vw : null;
+      // One notice per reading of the controls (each warning names the values seen) and outcome: what RektBull did about it.
+      const warnUser = async (outcome, title, then) => alertPosition(p, await noticeKey(p, `${warned.list.map(w => w.id).join(',')}:${outcome}`), `Virtuals changed its controls on it: ${title}`,
+        `${virtuals.describe(warned.list)}. Virtuals coins' own code allows this at any time (your budget's disclosure says so). ${then}`);
+      const withdraw = () => (blockedSeen ? ' Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now.' : ' You can also withdraw it to your wallet on the Launches page.');
       const exec = await execOf(p.chain);
       const sim = await simulate(p.chain, p.contract, exec.address, tx.sellData(p.owner, p.token, market.venue, amount, tx.MAX_UINT));
-      if (sim.delivered === undefined) { await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `a sale is refused by the contract: ${sim.error}`]); continue; }
+      if (sim.delivered === undefined) {
+        await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `a sale is refused by the contract: ${sim.error}`]);
+        if (warned) await warnUser('refused', 'RektBull can\'t sell it now', `RektBull tried to sell it, but the contract refuses the sale now (${sim.error}). Nothing was sent; it keeps trying.${withdraw()}`);
+        continue;
+      }
       const valueNet = sim.delivered;
       await db.query('UPDATE meme_budget_positions SET last_value = $2 WHERE id = $1', [p.id, valueNet.toString()]);
-      const why = await exitReason({ ...p, cost: onchain.cost.toString() }, valueNet);
+      const why = warned ? { reason: 'virtuals_controls', text: virtuals.describe(warned.list) } : await exitReason({ ...p, cost: onchain.cost.toString() }, valueNet);
       if (!why) continue;
       const floor = tx.floorOf({ cost: onchain.cost, amount: onchain.amount, maxLossBps: onchain.maxLossBps }, amount);
       const q = quoteBy(p.chain, p.quote);
       if (sim.floor !== undefined || valueNet < floor) {
         await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `below the exit rule's floor: ${fmt(whole(valueNet))} ${q.symbol} now, ${fmt(whole(floor))} ${q.symbol} needed`]);
-        await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but it would bring ${fmt(whole(valueNet))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor))} ${q.symbol}, which no sale can go below. RektBull keeps trying while it can't; you can also withdraw the coins to your wallet on the Launches page and sell them yourself.`);
+        const under = `it would bring ${fmt(whole(valueNet))} ${q.symbol}, under your budget's floor of ${fmt(whole(floor))} ${q.symbol}, which no sale can go below. Nothing was sent; RektBull keeps trying while it can't`;
+        if (warned) await warnUser('floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell it, but ${under}.${withdraw()}`);
+        else await alertPosition(p, 'below_floor', `it can't sell below your exit rule (${p.max_loss_bps / 100}%)`, `RektBull would sell ${p.symbol || short(p.token)} (${why.text}), but ${under}${blockedSeen ? '. Virtuals has blocked your wallet from receiving the coin, so it can\'t be withdrawn now.' : '; you can also withdraw the coins to your wallet on the Launches page and sell them yourself.'}`);
         continue;
       }
       const slipped = valueNet * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
       const minOut = slipped > floor ? slipped : floor;
       await db.query(`UPDATE meme_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
-      const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, market.venue, amount, minOut > 0n ? minOut : 1n),
-        { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, venue: market.venue, amount_in: amount, min_out: minOut, reason: why.reason }));
-      if (hash) sold++;
+      const hash = await withSender(async () => {
+        // The position inspected, still the one in that slot (a buy since, a position ended and another begun, isn't sold
+        // on what was read for this one): read again under the sender, or left for the next pass.
+        const still = await read(p.chain, p.contract, B, 'positions', [p.owner, p.token]);
+        if (BigInt(still.amount) !== BigInt(onchain.amount) || BigInt(still.cost) !== BigInt(onchain.cost)) return null;
+        if (!(await db.query(`SELECT 1 FROM meme_budget_positions WHERE id = $1 AND state = 'open'`, [p.id])).rowCount) return null;
+        return send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, market.venue, amount, minOut > 0n ? minOut : 1n),
+          { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, venue: market.venue, amount_in: amount, min_out: minOut, reason: why.reason });
+      });
+      // A hash is returned for a sale the chain refused too (send() records it failed): only one sent, or already landed
+      // (confirmTrades() takes no sender lock, so it may have read its receipt by now), is on its way. One failed since it
+      // went out (it reverted) was sent: only a refusal before it went out ("not sent: ...") is told as nothing sent.
+      const out = hash ? (await db.query('SELECT state, error FROM meme_budget_trades WHERE tx_hash = $1', [hash])).rows[0] : null;
+      const went = out?.state === 'sent' || out?.state === 'landed';
+      if (went) sold++;
+      if (out && warned) {
+        if (went) await warnUser('sent', 'RektBull has sent a sale of it', `RektBull has sent a sale of it, never below your exit rule's floor (a sale pays you in VIRTUAL, which the coin doesn't control). Its result shows on the Launches page once it lands.`);
+        else {
+          const why = String(out.error || 'no reason given');
+          const notSent = /^not sent: /.test(why);
+          await warnUser('refused', 'RektBull can\'t sell it now', `RektBull tried to sell it, but the sale ${notSent ? 'was refused' : 'didn\'t go through'} (${why.replace(/^not sent: /, '').slice(0, 160)}).${notSent ? ' Nothing was sent;' : ''} it keeps trying.${withdraw()}`);
+        }
+      }
     } catch (err) {
       logger.error('meme budgets: an exit failed', { position: p.id, error: err.message });
       await db.query(`UPDATE meme_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, `RektBull's sniper: ${err.message}`.slice(0, 500)]);
@@ -959,15 +1072,34 @@ async function alertPosition(p, id, title, text) {
 }
 
 /**
+ * A Virtuals notice's key: one per reading and outcome, and a reading seen again after another (a tax of 2%, then 3%,
+ * then 2% again) is a new notice. The same reading and outcome as the position's latest notice keeps its key, so a
+ * reading that stays the same is told once.
+ */
+async function noticeKey(p, reading) {
+  const prefix = `meme-budget:pos:${p.id}:virtuals:`;
+  const { rows: [last] } = await db.query(`SELECT dedupe_key FROM monitor_alerts WHERE account_id = $1 AND starts_with(dedupe_key, $2) ORDER BY id DESC LIMIT 1`, [p.account_id, prefix]);
+  const m = last && /^(\d+):(.*)$/.exec(last.dedupe_key.slice(prefix.length));
+  if (m && m[2] === reading) return `virtuals:${m[1]}:${reading}`;
+  return `virtuals:${m ? Number(m[1]) + 1 : 1}:${reading}`;
+}
+
+/**
  * The trade service's pass: budgets and positions read back, trades confirmed, exits sold (never stopped); then,
  * unless the emergency stop is on, graduations watched and candidates checked, missed snipes and copies fired.
  */
 async function tick() {
   const cfg = config();
   if (cfg.off || !env.databaseUrl) return { skipped: cfg.off || 'no database' };
-  await reconcile();
-  await confirmTrades();
-  await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
+  // A notice stored but never queued to the user's channels (raise() stores it, then queues it): queued again.
+  await require('../alerts/dispatch').requeueUnsent('meme_order').catch(err => logger.warn('meme budgets: notices not queued again', { error: err.message }));
+  // Reading back, confirming and exits protect money already in positions: never refused by a daily limit (a landed buy
+  // left unread would never be watched for its exit).
+  await usage.protective(async () => {
+    await reconcile();
+    await confirmTrades();
+    await missedSales().catch(err => logger.warn('meme budgets: missed sales not checked', { error: err.message }));
+  });
   const sold = await usage.protective(() => exits(cfg));
   if (await require('../admin/stops').isStopped('auto_trading')) return { sold, stopped: true };
   for (const chain of Object.keys(cfg.contracts)) await watchGraduations(chain).catch(err => logger.warn('meme budgets: graduations not read', { chain, error: err.message }));
@@ -990,7 +1122,7 @@ async function listen() {
     if (msg.channel === COPY_CHANNEL && /^\d+$/.test(msg.payload)) {
       fireCopy(Number(msg.payload)).catch(err => logger.error('meme budgets: a copy failed', { signal: msg.payload, error: err.message }));
     } else if (msg.channel === EXIT_CHANNEL && !exiting) {
-      exiting = exits(config()).catch(err => logger.error('meme budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
+      exiting = usage.protective(() => exits(config())).catch(err => logger.error('meme budgets: exits failed', { error: err.message })).finally(() => { exiting = null; });
     }
   });
   client.on('error', err => { logger.warn('meme budgets: the listener\'s connection failed; the trade tick does what it missed', { error: err.message }); listener = null; client.release(err); setTimeout(() => listen().catch(() => {}), 5000).unref(); });
@@ -1057,7 +1189,7 @@ function disclosure({ chain, kind, symbol, total, day, buy, maxLossPct, usd }) {
     contract: `The contract (RektBull's Meme Budgets) enforces your limits even if RektBull were hacked: the amounts, the market-cap ceiling, buying only the launchpads' own coins on ${pads}, the coins only to your own hold, and no sale for less than what the coins cost less ${maxLossPct}%.`,
     launchpads: chain === 'bsc'
       ? 'Before a coin graduates, four.meme controls how it can be transferred (its transfer mode), for every holder, yours included. Your coins on its curve can move only as four.meme allows.'
-      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. Clanker coins have no such control.",
+      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. RektBull reads these controls from the coin before each buy and while it holds one: if Virtuals blocks your wallet or your hold, makes your hold a \"liquidity pool\", or raises the tax above its usual 1%, budgets stop buying that coin and sell what your hold has of it, never below your floor, and you're told. That watch is RektBull's service, not the contract, and it can't stop Virtuals acting faster than a sale lands. Clanker coins have no such control.",
     exits: 'When to sell (the take-profit, the stop-loss, the time limit) is RektBull\'s service, never below that floor. You can change them at any time without signing. You can withdraw any coin to your own wallet at any time, and cancel the budget at any time; nothing RektBull does can stop either (only a coin\'s own code can stop its transfers: see above).',
     ...(maxLossPct >= 100 ? { any_price: 'Your exit rule allows a sale at any price: exits never get stuck in a crash, but if RektBull were hacked it could sell your coins for almost nothing. The most at stake is still your budget.' } : {}),
   };
@@ -1241,4 +1373,5 @@ module.exports = {
   prepare, confirm, cancel, withdraw, setExits, list, recent, defaults, disclosure, graduationMcap,
   _setProvider: fn => { providerFor = fn || rpcProvider; providers.clear(); },
   _setExecutor: fn => { testExecutor = fn; },
+  _virtualsWarnings: virtualsWarnings,
 };
