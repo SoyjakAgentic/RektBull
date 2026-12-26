@@ -49,6 +49,30 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
   require('../../src/trade/fees').suggest = async (chain, speed) => (speed === 'standard' ? { speed, none: 'Your wallet chooses the fee.' } : chain === 'arbitrum'
     ? { speed, none: 'Arbitrum orders transactions as they arrive.' }
     : { speed, max_priority_fee_per_gas: speed === 'fast' ? '0x3b9aca00' : '0x77359400', max_fee_per_gas: '0x2cb417800', base_fee_per_gas: '0x12a05f200', source: 'stand-in' });
+  // "Stop all automatic trading": the plan permissions.stop gives, as a stand-in (it reads Base Sepolia), so the page's
+  // part is what's driven here: it sends each call from the wallet and lists what only a Safe can send (TS2-1, TS2-2).
+  const stops = [];
+  let ownerLeft = false; // the next plan: a Safe the wallet no longer owns, its session still live
+  const permissions = require('../../src/trade/permissions');
+  permissions.stop = async (account, chainId) => {
+    stops.push({ wallet: account.wallet, chainId });
+    const n = require('../../src/trade/networks').network(chainId);
+    const I = new ethers.Interface(['function revoke()', 'function incrementNonce(address)', 'function revokeFor(address)']);
+    const safe = '0x' + '42'.repeat(20);
+    if (ownerLeft) {
+      return { chain_id: chainId, other_chains: [], revoked: [], calls: [],
+        safe_calls: [{ safe, by: 'owner', to: n.safeModule, data: I.encodeFunctionData('revokeFor', [safe]), step: 'Your signed-in wallet is no longer an owner of this Safe, and its session is still live: one of its current owners sends this from their own wallet to end it', value: '0x0' }] };
+    }
+    return {
+      chain_id: chainId, other_chains: [8453], revoked: [],
+      calls: [
+        { to: n.router, data: I.encodeFunctionData('revoke', []), step: 'Clear your limits on the Trade Router', value: '0x0' },
+        { to: n.mm.NonceEnforcer, data: I.encodeFunctionData('incrementNonce', [n.delegationManager]), step: 'End every delegation you signed for automatic trading (MetaMask\'s nonce)', value: '0x0' },
+        { to: n.safeModule, data: I.encodeFunctionData('revokeFor', [safe]), step: 'End your Safe\'s session on the RektBull Safe Module', value: '0x0' },
+      ],
+      safe_calls: [{ safe, by: 'safe', to: n.router, data: I.encodeFunctionData('revoke', []), step: 'Submit from the Safe itself: clear its limits on the Trade Router', value: '0x0' }],
+    };
+  };
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
   require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
@@ -412,6 +436,29 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.getByRole('button', { name: 'Link my Safe' }).click();
     await page.locator('#limits-msg', { hasText: /not a Safe on this network|not an owner/ }).waitFor();
     console.log('✔ Safe: the setup transactions are listed; linking someone else\'s Safe is refused');
+
+    // "Stop all automatic trading": RektBull's plan, then each call from the wallet, and the Safe's own step listed,
+    // with MetaMask selected (the Safe's setup panel hidden).
+    await page.selectOption('#w-type', 'metamask');
+    const before = sent.length;
+    await page.getByRole('button', { name: 'Stop all automatic trading' }).click();
+    await page.locator('#limits-msg', { hasText: 'RektBull\'s key can\'t trade for you there any more' }).waitFor();
+    assert.deepEqual(stops, [{ wallet: wallet.address.toLowerCase(), chainId: 84532 }]);
+    const n84532 = require('../../src/trade/networks').network(84532);
+    assert.deepEqual(sent.slice(before).map(t => t.to.toLowerCase()), [n84532.router, n84532.mm.NonceEnforcer.toLowerCase(), n84532.safeModule], 'the router\'s revoke, MetaMask\'s nonce, the Safe\'s session: each from the wallet');
+    assert.ok(sent.slice(before).every(t => t.from.toLowerCase() === wallet.address.toLowerCase()));
+    await page.locator('#limits-msg', { hasText: 'submit the step listed below from the Safe itself' }).waitFor();
+    await page.locator('#limits-msg', { hasText: 'You also had automatic trading on network 8453' }).waitFor();
+    assert.ok(await page.locator('#stop-calls li', { hasText: 'Submit from the Safe itself' }).isVisible(), 'the Safe\'s step is shown with MetaMask selected');
+    console.log('✔ stop: RektBull stops, the wallet ends the delegations and the Safe\'s session onchain, the Safe\'s own step is shown, and the other network is named');
+    // A Safe the wallet no longer owns, its session still live: not finished, and a current owner sends the step.
+    ownerLeft = true;
+    await page.getByRole('button', { name: 'Stop all automatic trading' }).click();
+    await page.locator('#limits-msg.bad', { hasText: 'Not finished on' }).waitFor();
+    assert.match(await page.textContent('#limits-msg'), /One of its current owners must send the step listed below from their own wallet; until then RektBull's key can still trade for it\./);
+    assert.ok(await page.locator('#stop-calls li', { hasText: 'one of its current owners sends this from their own wallet' }).isVisible());
+    assert.doesNotMatch(await page.textContent('#limits-msg'), /can't trade for you there any more/);
+    console.log('✔ stop: a Safe whose session only another owner can end is shown as not finished');
 
     await page.setViewportSize({ width: 375, height: 800 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
