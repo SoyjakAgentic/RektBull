@@ -90,7 +90,7 @@ const SOURCES = {
       .filter(c => c.protocol?.defillama_slug === s.protocol_slug)
       .map(c => ({
         key: `campaign:${c.id}`,
-        text: `A Merkl reward campaign is live on ${c.protocol.name} (${c.chain}): ${c.name}.\n\nWhat taking part involves, and the protocol's record: https://rektbull.com/opportunities\n\nSource: Merkl. Not advice; rewards change and are never guaranteed.`,
+        text: `A Merkl reward campaign is live on ${c.protocol.name} (${c.chain}): ${c.name}.${c.protocol.url ? `\n\nThe protocol: ${c.protocol.url}` : ''}\n\nSource: Merkl. Not advice; rewards change and are never guaranteed.`,
       }));
   },
 };

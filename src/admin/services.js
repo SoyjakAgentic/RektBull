@@ -37,9 +37,6 @@ const SERVICES = {
     default_state: 'hidden',
   },
   launch_check: { name: 'Launch check (bundles and insiders)', group: 'Checks', stops: 'New checks run on their own (the Trade desk still runs it before a buy).', shown: 'its button on the Safety page' },
-  presign_check: { name: 'Pre-sign check', group: 'Checks', stops: 'New checks from the page, the extension and the MetaMask Snap.', shown: 'its tile on the home page' },
-  governance_summary: { name: 'Proposal summary', group: 'Checks', stops: 'New summaries.' },
-  approval_cleanup: { name: 'Approval cleanup', group: 'Checks', stops: 'New cleanups. Revokes the wallet already signed still go through.', shown: 'its card on the Safety page' },
   // Desks.
   trade: { name: 'Trade desk (swaps, including Launches buys)', group: 'Trading', stops: 'Buys, and new automatic-trading permissions and intents.', open: 'Sells, cancels and revokes.', page: '/trade', shown: 'the Trade menu link, its tiles and links' },
   crosschain: { name: 'Cross-chain swaps (Relay, LI.FI)', group: 'Trading', stops: 'New quotes.', open: 'Swaps already sent: their status is still checked, and refunds are Relay\'s and LI.FI\'s own.', shown: 'its card on the Trade page' },
@@ -54,10 +51,7 @@ const SERVICES = {
   predictions: { name: 'Predictions (Polymarket)', group: 'Trading', stops: 'Buys, approvals, wallet set-up, funding and new automatic trading.', open: 'Selling, redeeming, withdrawing, stopping automatic trading, and sending what was already prepared.', page: '/predictions', shown: 'links to the Predictions page' },
   predictions_copy: { name: 'Polymarket copy trading', group: 'Trading', stops: 'New follows, and automatic copies of a trader\'s buys.', open: 'Automatic copies of a trader\'s sales (of what copying bought), one-tap copies of sales, alerts, and stopping a follow.', shown: 'its card on the Predictions page' },
   referral_payouts: { name: 'Referral payouts (withdrawals of referral cash)', group: 'Rewards', stops: 'Sending withdrawals from RektBull\'s payout wallets (they wait, queued).', open: 'Earning referral cash and Points, and asking to withdraw.', shown: 'the Withdraw button on the Points page' },
-  yield: { name: 'Yield moves', group: 'Find money', stops: 'Deposits and moves, and new automatic permissions.', open: 'Withdrawals to the wallet and revokes.', shown: 'its card on the Find money page' },
   claims: { name: 'Airdrop and unclaimed-funds finder', group: 'Find money', stops: 'New checks and claims.', open: 'Confirming a claim the wallet already sent.', shown: 'its cards on the Find money page' },
-  governance_votes: { name: 'Governance votes', group: 'Save money', stops: 'Preparing and sending new votes.' },
-  checkup: { name: 'Free wallet checkup', group: 'Home', stops: 'New checkups.' },
 };
 const PAGE_OF = Object.fromEntries(Object.entries(SERVICES).filter(([, s]) => s.page).map(([id, s]) => [s.page, id]));
 

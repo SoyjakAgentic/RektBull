@@ -21,7 +21,7 @@ const LIMITS = {
   free_points: [0, 1000],
 };
 /** Fees that aren't the panel's to change, and why. */
-const FIXED = { yield_move: 'Fixed at 0.1%: the audited Yield Router charges exactly this, so the prepared moves must too.' };
+const FIXED = {};
 
 /**
  * Free points: every signed-in wallet gets this many a month (UTC), spent on
@@ -34,17 +34,17 @@ const FREE_POINTS = Object.defineProperties({}, Object.fromEntries(Object.keys(D
 }])));
 
 const SAFETY_PRO = {
-  covers: ['token_quick_check', 'approval_cleanup', 'token_report', 'risk_monitor', 'presign_check', 'airdrop_claim', 'yield_proposals', 'governance_summary', 'launch_check'],
-  fair_use_per_day: { token_quick_check: 200, approval_cleanup: 20, presign_check: 500, launch_check: 30 },
+  // 'risk_monitor' is the key the Safety Pro agents and the wallet tracker's larger limit check the pass by.
+  covers: ['token_quick_check', 'token_report', 'risk_monitor', 'airdrop_claim', 'launch_check'],
+  fair_use_per_day: { token_quick_check: 200, launch_check: 30 },
   // AI runs are counted at what they cost RektBull in Claude usage, up to $2 in each 30 days of the
   // pass (src/payments/aiAllowance.js); then they're paid like any other run.
-  ai_allowance: Object.defineProperties({ uses: ['token_report', 'governance_summary'] }, {
+  ai_allowance: Object.defineProperties({ uses: ['token_report'] }, {
     cents_per_30_days: { enumerable: true, get: () => settings.get('ai_allowance')?.cents_per_30_days ?? DEFAULT_AI_ALLOWANCE_CENTS },
   }),
-  monitor: { wallets: 3, every_hours: 24 },
   follow: { wallets: 25 }, // the wallet tracker: 5 wallets free, 25 with Safety Pro (src/services/walletTracker.js)
 };
-const PRO_TEXT = 'Unlimited token checks and approval cleanups (fair use), an AI allowance every 30 days for its AI runs, such as proposal summaries (an answer already written for someone else uses none of it; once it is used up, they are paid like any run until it resets), pre-sign checks in the RektBull extension, the risk monitor (up to 3 wallets checked every day for new risky approvals, flagged or upgraded spenders, and stablecoin depegs), yield proposals (where your stablecoins and ETH could earn more, with the moves prepared for your wallet to sign, and alerts when a venue you hold turns risky), DAO votes: alerts when a vote opens or is about to close for a wallet you watch, and the wallet tracker for up to 25 wallets instead of 5.';
+const PRO_TEXT = 'Unlimited token checks (fair use), an AI allowance every 30 days for its AI runs, such as token reports (an answer already written for someone else uses none of it; once it is used up, they are paid like any run until it resets), the Token Watch and Launch Safety agents, and the wallet tracker for up to 25 wallets instead of 5.';
 
 const PRODUCTS = {
   token_quick_check: {
@@ -70,40 +70,6 @@ const PRODUCTS = {
     description: 'Was a new token\'s early supply bundled by insiders, and are they selling? The largest buyers in its first hour, where each one\'s funds came from, wallets sharing a funder, links back to the deployer, and what they hold now. Every finding with its source.',
     price_cents: 50,
     points: 2,
-    x402: true,
-  },
-  contract_audit: {
-    kind: 'run',
-    title: 'Contract audit',
-    description: 'A first-pass security review of a verified contract (and a proxy\'s implementation): Slither\'s ~100 detectors on the contract compiled as it was verified, pattern checks from an audit checklist, the compiler\'s known bugs, and who holds power over it, explained in plain English, with a downloadable PDF report. Flags for a person to confirm, not a full audit. Not financial advice.',
-    price_cents: 9900,
-    points: null,
-    x402: true,
-    x402_timeout_seconds: 900, // it runs for minutes on the worker, then settles (payments/backgroundRuns.js)
-  },
-  presign_check: {
-    kind: 'run',
-    title: 'Pre-sign check',
-    description: 'Before you sign: what a transaction or signature would do, simulated, with every spender, recipient and the site itself checked.',
-    price_cents: 10,
-    points: 1,
-    x402: true,
-  },
-  governance_summary: {
-    kind: 'run',
-    title: 'Proposal summary',
-    description: 'A DAO proposal in plain English, from its own text: what would change, what money and powers it moves, what each choice does, and what the text doesn\'t say. Never a recommendation.',
-    // $1 from 23 November 2026 (the owner): well above 4 times its AI cost.
-    price_cents: 100,
-    points: 5,
-    x402: true,
-  },
-  approval_cleanup: {
-    kind: 'run',
-    title: 'Approval cleanup',
-    description: 'Every token and NFT permission your wallet has given, on six chains: which are risky and why, how much they could take, and the transactions to revoke them (your wallet signs).',
-    price_cents: 100,
-    points: 5,
     x402: true,
   },
   // Find money: not charged through the gate. When RektBull prepares a claim,
@@ -132,18 +98,6 @@ const PRODUCTS = {
     price_cents: 0,
     fee_bps: 1000,
     pro_fee_bps: 1000,
-    x402: false,
-  },
-  // Yield proposals are in Safety Pro; each move RektBull prepares carries a
-  // 0.1% fee, a plain transfer in the moved asset that the user signs with
-  // the move (exits to the wallet are free).
-  yield_move: {
-    kind: 'fee',
-    title: 'Yield move fee',
-    description: 'Yield proposals are part of Safety Pro. Each move RektBull prepares carries 0.1% of the amount moved, sent to RektBull in a transfer you sign with the move. Withdrawals to your wallet are free.',
-    price_cents: 0,
-    fee_bps: 10,
-    pro_fee_bps: 10,
     x402: false,
   },
   pro_30d: {

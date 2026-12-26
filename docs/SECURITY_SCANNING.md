@@ -12,8 +12,8 @@ a reason a reviewer can check against the code, so accepting a finding is itself
 |---|---|---|---|
 | `semgrep` | Semgrep 1.185.0 (open-source, runs without an account; no code leaves the CI machine) | Semgrep's public rule sets for JavaScript, Node, Express, Python, Rust, Solidity, Dockerfiles, GitHub Actions and secrets (warnings and errors); RektBull's own rules (below) | `.semgrep/triage.json` |
 | `secrets` | gitleaks 8.30.1 | Keys, tokens and passwords anywhere in the git history | `.gitleaks.toml` (public addresses, made-up test values) |
-| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`, `snap/`), `solana/Cargo.lock`, `analyzer/requirements.txt`, from OSV (GitHub's advisories, RustSec, PyPA) | `osv-scanner.toml` in the lockfile's own directory (`contracts/`, `snap/`, `solana/`), which covers only that directory's lockfiles; each entry expires and is looked at again |
-| `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Python analyzer and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
+| `dependencies` | OSV-Scanner 2.7.1 | Known vulnerabilities in every lockfile: `package-lock.json` (root, `contracts/`), `solana/Cargo.lock`, from OSV (GitHub's advisories, RustSec) | `osv-scanner.toml` in the lockfile's own directory (`contracts/`, `solana/`), which covers only that directory's lockfiles; each entry expires and is looked at again |
+| `codeql` | GitHub CodeQL (`security-extended`) | Data-flow analysis of the JavaScript, the Solana fixture scripts (Python) and the workflows | Results and dismissals in the repository's **Security** tab, **Code scanning** |
 | `slither` (in `test.yml`) | Slither 0.11.6 | RektBull's contracts | `contracts/slither.triage.json` |
 | `medusa` (in `fuzz.yml`) | Medusa 1.5.1, Foundry 1.10.1 | Every invariant suite (`contracts/test/*.invariant.t.sol`), under a second, coverage-guided fuzzer: below | None: a broken property is a bug |
 | `halmos` (in `fuzz.yml`) | Halmos 0.3.3, Foundry 1.10.1 | The Meme Budgets, DEX Budgets, Trade Router and Safe Module rules, for every value of each check's arguments: below | None: a counterexample is a bug |
@@ -32,7 +32,7 @@ tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updat
 | `rektbull-kms-only-in-signers` | Google Cloud KMS is reached only through `src/trade/kmsSigner.js` and `src/trade/solanaExecutor.js` |
 | `rektbull-no-local-private-key` | A key in the server's memory is only a `DEV_*` test key, refused in production first |
 | `rektbull-no-card-processor` | Crypto payments only |
-| `rektbull-no-eval` | No code built from strings in the app, the pages, the extension or the Snap |
+| `rektbull-no-eval` | No code built from strings in the app or the pages |
 | `rektbull-request-into-sql` | A request's value never reaches a query's SQL text |
 | `rektbull-request-into-command-or-path` | A request's value never reaches a shell command or a file path, except through a fixed table |
 | `rektbull-request-into-redirect` | A request's value never decides where a redirect goes (a sponsored link's click is named in the rule: the request gives only its id, and the address is the one an admin stored, re-checked for phishing) |
@@ -135,7 +135,7 @@ SOLANA_LINTS=/path/to/solana-lints node scripts/lints.mjs
 
 1. Read the finding against the code. Fix it if it's real.
 2. A vulnerable dependency: update it, or add an npm `overrides` entry for the fixed release, if that release is at
-   least two weeks old. Run the tests; for `snap/`, also check that `snap.manifest.json` still matches its bundle.
+   least two weeks old. Run the tests.
 3. Only if it can't reach users, or it's a false alarm, add it to that scanner's exceptions file with the reason.
    Never to get CI green without reading it. A dependency's goes in the `osv-scanner.toml` next to the lockfile it was
    found in: the same package in another directory is a separate review.
@@ -218,6 +218,10 @@ SOLANA_LINTS=/path/to/solana-lints node scripts/lints.mjs
   `snap/`'s test tools would also have been ignored in the app's own lockfile. Now `contracts/`, `snap/` and `solana/`
   each have their own file, OSV-Scanner applies each only to the lockfiles in its directory (it doesn't look in parent
   directories), and the root and `analyzer/` have none.
+
+- **26 December 2026:** `analyzer/` (the contract audit's Slither service), `snap/` and `extension/` were removed with
+  the services they served, and with them their lockfiles and `snap/osv-scanner.toml`. The entries above that name them
+  are kept as they were.
 
 ## Not run here, for the owner to decide
 

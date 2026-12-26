@@ -7,8 +7,8 @@ who does each step, and how we know it worked.*
 ## 0. What launches, and what doesn't
 
 **Launch = the Safety desk and the trade desk.** Token quick check and report,
-approval cleanup, the pre-sign check, the risk monitor with Telegram, email and
-browser alerts, free points, credits, Safety Pro, x402, and the privacy page.
+the launch check, the AI agents with Telegram, email and browser alerts, free
+points, credits, Safety Pro, x402, and the privacy page.
 Plus whatever we finish from section 1 before the date.
 
 **The trade desk** was switched back on for launch on 4 November 2026 (the
@@ -27,12 +27,15 @@ owner's audit of the Trade Router passed). It opens in two stages:
 | What | Why | How it stays off |
 |---|---|---|
 | Automatic trading (stage 2 above) | The Trade Router isn't deployed on Base yet | `AUTO_TRADING_NETWORKS={}`; `rektbull-trade` isn't deployed (`_DEPLOY_TRADE=false` in `cloudbuild.yaml`); no KMS key is made yet |
-| Browser extension in the stores | Its listing must point at a live site and privacy page | Section 6, after launch |
-| MetaMask Snap | Same, and MetaMask allowlisting needs a live API | Section 6, after launch |
-| Listing in the MCP Registry | The registry needs `rektbull.com/mcp` live, and a DNS record proving the domain | Section 6, after launch ([MCP_REGISTRY.md](MCP_REGISTRY.md)) |
 | Solana payments | Not built | Solana stays token checks only |
 
 ## 1. Before deployment: finish the planned desks
+
+*Removed on 26 December 2026, to keep RektBull on trading: Discover, Markets, Opportunities, the AI-agent protocols
+list, Yield and Earn, Governance, the Developer API and the MCP server; then the free wallet checkup, approval
+cleanup, the wallet monitor, the pre-sign check (extension and Snap), the contract audit, Group Guard, and the Wallet
+Checkup, Wallet Guardian and Claim Assistant agents. The build log below is kept as it was; nothing in it that names
+them is deployed.*
 
 Decided 2 November 2026: the Safety Pro features and the other planned desks
 are built before we deploy. Each is its own PR, in this order unless we change it:
@@ -168,7 +171,7 @@ are built before we deploy. Each is its own PR, in this order unless we change i
      (`x402_services`, `agent_protocols`). Nothing to set at deploy.
    - ✅ Site-wide with Markets: gzip on every response, and ethers loaded only
      on `/safety` and `/trade` (a first visit went from 762 KB to about 164 KB).
-5. Anything that needs paid data (tax report, business services) waits until
+5. Anything that needs paid data (business services) waits until
    after launch, when there's revenue to pay for it.
 
 When a desk is done, tick it here and add what it needs at deploy time
@@ -184,7 +187,6 @@ When a desk is done, tick it here and add what it needs at deploy time
 | DNS for rektbull.com | ✔ adds the records | Gives the records; checks them |
 | Deploy | Merges to `main` (the trigger deploys) | Watches the build; fixes failures in a PR |
 | Smoke test (section 5) | ✔ the wallet steps (signing, a $5 top-up) | Writes and runs the automated part; reads logs |
-| Store and Snap submissions (section 6) | ✔ accounts, payment, submitting | Packages, writes listings and answers, fixes review findings |
 | Legal review (section 7) | ✔ hires the lawyer | Prepares the pages and a summary of data flows |
 
 **Never send Claude, or put in any repo, chat or issue:** a seed phrase, a
@@ -234,7 +236,7 @@ land where you can't reach them.
 |---|---|---|
 | `rektbull-database-url` | Postgres URL with `sslmode=require` | api, worker |
 | `rektbull-jwt-secret` | `openssl rand -hex 32` | api, worker |
-| `rektbull-anthropic-api-key` | Anthropic key | api, worker (the digest, meme picks, forecasts and contract audits run there) |
+| `rektbull-anthropic-api-key` | Anthropic key | api, worker (the digest, meme picks and forecasts run there) |
 | `rektbull-cdp-api-key-id`, `rektbull-cdp-api-key-secret` | CDP key | api, worker (it settles an x402-paid audit once it succeeds) |
 | `rektbull-etherscan-api-key` | Etherscan key | api, worker |
 | `rektbull-blockscout-api-key` | Blockscout key | api, worker |
@@ -259,7 +261,6 @@ printf %s "$VALUE" | gcloud secrets create rektbull-jwt-secret --data-file=-
 | `PUBLIC_URL`, `SIWE_URI` | ✔ | ✔ | `https://rektbull.com` |
 | `SIWE_DOMAIN` | ✔ | | `rektbull.com` |
 | `OPERATOR_NAME`, `PRIVACY_CONTACT` | ✔ | | The person or company responsible; an address someone reads |
-| `ANALYZER_URL` | | ✔ | The contract analyzer's `run.app` address (DEPLOY.md, "The contract analyzer"), on the worker: it runs the audits. Unset, every audit fails and is given back |
 | `INDEXNOW_KEY` | ✔ | | Optional: a random 32-character hex string (`openssl rand -hex 16`). Tells Bing, which feeds ChatGPT's and Copilot's search, when a digest is published. Set it in `deploy/public-settings.json` (not on the services): CI publishes its proof file from there, and the services read it from there |
 | `SAME_AS` | ✔ | | Optional: RektBull's official profile URLs, comma-separated (e.g. the X account), once they exist. Ties the brand together for search and AI answers |
 | `OPERATOR_POSTAL_ADDRESS` | ✔ | ✔ | A postal address for the newsletter's footer (a PO box is fine); without it no newsletter is sent |
@@ -342,7 +343,7 @@ gcloud run services update rektbull-api --region=$REGION \
 
 10. `rektbull.com` goes through Cloudflare's Worker to the load balancer
     (ADMIN.md, "Cloudflare in front"; DEPLOY.md, "Hosting"). The website, the
-    API (`/v1`), the extension and the Snap all use `rektbull.com`. Redirect
+    API (`/v1`) use `rektbull.com`. Redirect
     `www.rektbull.com` and `rektbull.app` to it.
 11. Client IPs come from Cloudflare's header (`CLIENT_IP_HEADER`, with the
     origin lock on), so the proxy hops in between don't matter; check the
@@ -361,7 +362,7 @@ gcloud run services update rektbull-api --region=$REGION \
 
 Automated (Claude, against `https://rektbull.com`):
 
-- [ ] `/`, `/safety`, `/extension`, `/privacy` load, with the stylesheet;
+- [ ] `/`, `/safety`, `/trade`, `/privacy` load, with the stylesheet;
       `/privacy` shows the real `OPERATOR_NAME` and `PRIVACY_CONTACT`.
 - [ ] `/research`: subscribe a test address, confirm it from the email,
       then publish the first digest and check it arrives with the postal
@@ -369,11 +370,11 @@ Automated (Claude, against `https://rektbull.com`):
 - [ ] `/trade` says "Trading is switched off on this server for now." until
       `TRADING_ENABLED` is set, and automatic trading says it opens when the
       router is deployed.
-- [ ] A free approval preview on a known wallet; a token quick check without
+- [ ] A Home lookup of a known wallet; a token quick check without
       signing in uses the per-IP free allowance and names its sources.
 - [ ] A sign-in message names `rektbull.com` (no domain warning in the wallet).
 - [ ] An x402 call without payment answers 402 with the right `payTo` and price.
-- [ ] CORS: `/v1/presign/check` answers the Snap's preflight; `/v1/credits` doesn't.
+- [ ] CORS: `/v1/credits` answers no other origin's preflight.
 - [ ] Security headers present; HTTP redirects to HTTPS.
 
 By hand (you, with a real wallet and small amounts):
@@ -383,14 +384,11 @@ By hand (you, with a real wallet and small amounts):
       derivation; credits arrive after confirmations.
 - [ ] Buy Safety Pro (30 days) from credits; the page shows it.
 - [ ] If NOWPayments is on: a $5 top-up in another coin; the credits arrive, and the payment reaches your Safe.
-- [ ] Run an approval cleanup on a wallet with one old approval; sign the revoke.
-- [ ] Add a wallet to the risk monitor; link Telegram, email (confirm the
+- [ ] Turn on an agent (Token Watch); link Telegram, email (confirm the
       link, check it isn't in spam) and browser push; send a test alert to each.
-- [ ] Load the unpacked extension; link it; on a test site, a signature
-      request shows RektBull's verdict.
 - [ ] Find money: check your wallet on `/find`; claim one small Merkl reward
       or airdrop and see the fee arrive in the fee wallet.
-- [ ] Download your data; delete it; the extension link stops working.
+- [ ] Download your data; delete it; your alert channels are gone.
 - [ ] Sweep the $5 deposit with your own wallet, to prove you can reach deposits.
 
 **E. Watch the first week**
@@ -411,49 +409,9 @@ against the newer database. The last good commit is always one with this
 hosting (the first deployment is this build, CLAUDE.md "Pre-launch"), so a
 rollback never crosses back to an API that served its own pages.
 
-## 6. After launch: extension, Snap and the MCP Registry
+## 6. After launch
 
-**Browser extension** (`npm run extension:zip`):
-
-*Rule (decided 4 November 2026): the extension keeps one purpose, checking a
-transaction or signature before the wallet signs it, and nothing is added that
-could risk store rejection. Features that live on the site (portfolio, claims,
-yield, trading, voting) stay there; the extension may only link to them.*
-
-1. Chrome Web Store: developer account ($5 once), listing (Claude writes the
-   text, the permission reasons and the screenshots), privacy policy link
-   `https://rektbull.com/privacy`, single-purpose statement. Review takes
-   days to a few weeks; the `<all_urls>` content script gets extra scrutiny.
-2. Microsoft Edge Add-ons: the same package, free.
-3. Safari only if users ask ($99/year, needs a Mac build).
-
-**MetaMask Snap** (`snap/`):
-1. Test the `SNAP_ENV=test` build in MetaMask Flask against the live site.
-2. Run Snapper (Sayfer's Snap scanner), with your go-ahead first: it runs
-   code from npm.
-3. Publish `@rektbull/presign-check` to npm: an npm account with 2FA, an `NPM_TOKEN`
-   secret on GitHub, and a publish workflow Claude adds then.
-4. Ask MetaMask to allowlist it (network access, so it can call rektbull.com):
-   their form, with a short demo video you record. No audit is required for
-   these permissions.
-5. Until it's allowlisted, only Flask can install it; say so on `/extension`.
-
-**MCP Registry** (`server.json`; the full guide is [MCP_REGISTRY.md](MCP_REGISTRY.md)):
-
-*You run the commands and add the DNS record; Claude guides each step and
-checks the record and the listing. About 30 minutes, free.*
-
-- [ ] Once `https://rektbull.com/mcp` answers in public, install
-      `mcp-publisher`.
-- [ ] Make the key pair outside the repo, and keep `key.pem` in your password
-      manager (never in the repo, a chat or the server).
-- [ ] Add a **new** TXT record on the root of `rektbull.com`:
-      `v=MCPv1; k=ed25519; p=…` (alongside the SPF record, not replacing it).
-      Claude checks it.
-- [ ] `mcp-publisher login dns --domain rektbull.com …`, then
-      `mcp-publisher validate` and `mcp-publisher publish` from the repo.
-- [ ] Claude checks that `com.rektbull/mcp` is listed and its address answers.
-- [ ] Later, with your go-ahead: other MCP directories (Claude's, Cursor's).
+Nothing to submit: the browser extension, the MetaMask Snap and the MCP server were removed (26 December 2026).
 
 ## 7. Legal and before telling the public
 
@@ -463,8 +421,7 @@ checks the record and the listing. About 30 minutes, free.*
       is financial, investment, legal or tax advice or a recommendation: in
       every footer, in full on `/about#not-advice` (every desk named), as a
       notice on Find money, Governance, Trade and Opportunities, in the
-      results of yield proposals and proposal summaries, and on every page of
-      the contract audit's PDF.
+      results of yield proposals and proposal summaries.
 - [ ] The lawyer still confirms that the yield proposals and governance tools
       don't count as regulated investment advice where we serve: a
       disclaimer states our position, but regulators look at what a feature

@@ -33,8 +33,8 @@ const prices = require('../providers/prices');
 const { track } = require('../providers/usage');
 const { cached } = require('../lib/cache');
 const merkle = require('../lib/merkle');
-const { multicall } = require('./approvals');
-const presign = require('./presign');
+const { multicall } = require('../providers/multicall');
+const simulation = require('./simulation');
 const tokenRisk = require('./tokenRisk');
 const { product } = require('../payments/catalog');
 const passes = require('../payments/passes');
@@ -320,12 +320,12 @@ const failure = results => results.find(r => r.status === '0x0' || r.error);
 /** What the claim calls alone deliver to the wallet, from a simulation; refuses anything that isn't a plain claim. */
 async function simulateClaims(chain, wallet, calls, chosen) {
   let results;
-  try { results = await presign.simulate(chain, wallet, calls); } catch (err) {
+  try { results = await simulation.simulate(chain, wallet, calls); } catch (err) {
     throw new ClaimRefused(`The claim couldn't be simulated on ${nameOf(chain)} (${err.message}), so RektBull won't prepare it. Try again later.`, 503);
   }
   const failed = failure(results);
   if (failed) throw new ClaimRefused(`The claim would fail onchain${failed.error?.message ? `: ${failed.error.message}` : ''}.`);
-  const { moves, nfts, approvalsGiven, outgoing } = presign.readLogs(wallet, results);
+  const { moves, nfts, approvalsGiven, outgoing } = simulation.readLogs(wallet, results);
   if (approvalsGiven.length) throw new ClaimRefused('The simulation shows the claim approving a spender for your tokens. A claim never needs that, so it isn\'t prepared.');
   if (outgoing.length || nfts.some(n => n.direction === 'out')) throw new ClaimRefused('The simulation shows something leaving your wallet. A claim never needs that, so it isn\'t prepared.');
   const received = {};
@@ -380,7 +380,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
   while (lines.some(l => l.fee > 0n)) {
     const charged = lines.filter(l => l.fee > 0n);
     let results;
-    try { results = await presign.simulate(chain, wallet, [...calls, ...charged.map(feeCall)]); } catch (err) {
+    try { results = await simulation.simulate(chain, wallet, [...calls, ...charged.map(feeCall)]); } catch (err) {
       throw new ClaimRefused(`The claim couldn't be simulated on ${nameOf(chain)} (${err.message}). Try again later.`, 503);
     }
     if (failure(results.slice(0, calls.length))) throw new ClaimRefused('The claim fails when simulated with the fee; try again later.');
@@ -392,7 +392,7 @@ async function prepare({ wallet, chain, ids }, { accountId = null } = {}) {
     });
     if (changed) continue;
     // Nothing but the fees may leave, and no more than each fee.
-    const { outgoing, approvalsGiven } = presign.readLogs(wallet, results);
+    const { outgoing, approvalsGiven } = simulation.readLogs(wallet, results);
     const out = {};
     for (const o of outgoing) out[o.token] = (out[o.token] || 0n) + o.amount;
     const bad = approvalsGiven.length || Object.entries(out).some(([t, v]) => v > (charged.find(l => l.item.token.address === t)?.fee || 0n));
@@ -555,9 +555,9 @@ async function addProgram(p, adminId, { fetchTree = url => track('airdrop-tree',
     const raw = await rpc.evmRpc(p.chain, 'eth_call', [{ to: p.distributor, data: ci.encodeFunctionData(claimedFrag, argsFor(claimedFrag, e)) }, 'latest']);
     if (ci.decodeFunctionResult(claimedFrag, raw)[0] === true) continue;
     const call = { to: p.distributor, data: ifaceOf(claimFrag).encodeFunctionData(claimFrag, argsFor(claimFrag, e)) };
-    const results = await presign.simulate(p.chain, e.account, [call]);
+    const results = await simulation.simulate(p.chain, e.account, [call]);
     if (failure(results)) throw new ClaimRefused(`A claim for ${e.account} fails when simulated${failure(results).error?.message ? `: ${failure(results).error.message}` : ''}. Check claim_signature.`);
-    const { moves } = presign.readLogs(e.account, results);
+    const { moves } = simulation.readLogs(e.account, results);
     if (!(moves[p.token] > 0n)) throw new ClaimRefused(`A simulated claim for ${e.account} didn't deliver ${p.token}.`);
     simulated = { account: e.account, received: moves[p.token].toString() };
     break;

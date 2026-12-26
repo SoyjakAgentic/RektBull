@@ -10,7 +10,6 @@ Crypto only. Every paid run goes through the same payment gate
 | **NOWPayments** | Credits or a pass, paid in any coin NOWPayments takes, on its own page; forwarded to RektBull's payout wallet. A fee per payment | Yes | `payments/nowpayments.js` |
 | **Free points** | 30 a month per signed-in wallet (10 for a wallet with no transactions yet) | Yes | `payments/points.js` |
 | **Safety Pro** (a pass) | Every Safety desk check for a fixed time | Yes | `payments/passes.js` |
-| **Yield move fee** | Each yield move RektBull prepares: 0.1% of the amount moved, in the moved asset (exits to the wallet are free) | No (proposals need Safety Pro) | `yield/proposals.js` |
 | **Polymarket profit share** | Winnings redeemed through `/predictions`: 10% of the profit, a pUSD transfer in the same batch | Yes (wallet sign-in) | `polymarket/wallets.js` (`profitShare`) |
 | **AI builder fee** (Polymarket) | Orders from an AI proposal or an automatic entry: 1% of what fills taking liquidity, 0.5% resting, charged by Polymarket on the fill | Yes (wallet sign-in) | `polymarket/builders.js` |
 | **AI proposal fee** | Acting on a Polymarket AI proposal: $0.25 of Safety Pro AI credits, once (seeing it is free). Meme coin picks are free (docs/MEME_PROPOSALS.md) | Yes (Safety Pro) | `forecasts/proposals.js` |
@@ -37,8 +36,6 @@ charged.
 | Run | Points | Price | Safety Pro |
 |---|---|---|---|
 | Token quick check | 1 | $0.25 | Included (fair use 200 a day) |
-| Approval cleanup | 5 | $1 | Included (fair use 20 a day) |
-| Proposal summary (AI, governance) | 5 | $1 (from 23 November 2026) | Included (fair use 50 a day) |
 | Token report (AI) | — | **Free** (signed in, 10 a day); paused and hidden for now | — |
 
 **Free runs.** An admin can set any run's price to $0. The owner made the token
@@ -73,9 +70,7 @@ use points: 3 a day signed out, 10 signed in.
 
 **The $1 question:** x402 client libraries default to refusing more than
 about $1 a call unless the payer raises the limit. The $0.25 quick check
-works with default clients. The $99 contract audit accepts x402 too, but
-most callers will need to raise their limit or use credits; the catalog says
-so in `x402_note`.
+works with default clients.
 
 **Setup:** `X402_PAY_TO` (an address you control, ideally a hardware wallet
 or Safe), `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` from the Coinbase Developer
@@ -242,23 +237,6 @@ The fee wallet fills with many different tokens: keep it cold and
 receive-only (a Safe or hardware wallet); only the owner sells from it.
 Tokens received as fees are likely income when they arrive in many places:
 ask an accountant.
-
-## Yield move fees
-
-Yield proposals are part of Safety Pro; the free check shows a wallet's
-positions, its idle money and how much more it could earn. Each move
-RektBull prepares (withdraw, then deposit elsewhere, or a deposit from the
-wallet) carries **0.1% of the amount moved**, in that asset, as a plain
-`transfer` to `YIELD_FEE_WALLET_EVM` (the claim fee wallet when unset),
-after the withdrawal and before the deposit. The same rules as the claim
-fee: no approval, nothing held, bundled with the move (`atomicRequired`)
-where the wallet can, skipped when worth less than its gas. The rules count
-the fee: a move must earn back its gas and fee within 30 days. Withdrawals to
-the wallet are free and never refused.
-
-When automatic rebalancing is switched on (built, off), its fee is the same
-0.1%, enforced onchain by the Yield Router: a constant cap in the contract,
-paid only to the fixed fee wallet.
 
 ## Trade fees
 

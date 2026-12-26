@@ -63,7 +63,7 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
     const ov = await asAdmin('GET', '/v1/admin/overview');
     const byId = Object.fromEntries(ov.body.services.map(s => [s.id, s]));
     assert.deepEqual([byId.token_report.state, byId.token_report.paused, byId.token_report.hidden, byId.token_report.default_state], ['hidden', true, true, 'hidden']);
-    for (const id of ['token_quick_check', 'launch_check', 'presign_check', 'governance_summary', 'approval_cleanup', 'trade', 'perps', 'predictions', 'yield', 'claims', 'governance_votes', 'checkup']) assert.equal(byId[id].paused, false, id);
+    for (const id of ['token_quick_check', 'launch_check', 'trade', 'perps', 'predictions', 'claims']) assert.equal(byId[id].paused, false, id);
     assert.match(byId.trade.open, /Sells, cancels and revokes/);
     assert.equal((await call('PUT', '/v1/admin/services/trade', { paused: true, reason: 'not an admin' })).status, 403);
     assert.equal((await asAdmin('PUT', '/v1/admin/services/trade', { paused: true })).status, 400, 'a reason is required');
@@ -111,7 +111,7 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
   });
 
   await t.test('desks: new work stops, every way out stays open', async () => {
-    for (const id of ['trade', 'perps', 'predictions', 'yield', 'claims', 'governance_votes', 'checkup']) {
+    for (const id of ['trade', 'perps', 'predictions', 'claims']) {
       assert.equal((await asAdmin('PUT', `/v1/admin/services/${id}`, { paused: true, reason: 'test' })).status, 200, id);
     }
     // Trade desk: buys refused; a sell gets past the switch (and is refused later for its own reasons, or not).
@@ -132,15 +132,8 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
     assert.ok(!paused(await call('POST', '/v1/polymarket/wallet/transactions', { kind: 'withdraw' })), 'withdrawing stays open');
     assert.ok(paused(await call('POST', '/v1/polymarket/auto/start', { accept: true })));
     assert.ok(!paused(await call('POST', '/v1/polymarket/auto/stop', {})), 'stopping automatic trading stays open');
-    // Yield: a move or deposit refused; a withdrawal to the wallet gets through.
-    const w = { wallet: USER, chain: 'base', asset: 'USDC', amount_usd: 10 };
-    assert.ok(paused(await call('POST', '/v1/yield/moves/prepare', { ...w, to: 'aave' })));
-    assert.ok(!paused(await call('POST', '/v1/yield/moves/prepare', { ...w, chain: 'nowhere', from: 'aave' })), 'withdrawing stays open');
-    assert.ok(paused(await call('POST', '/v1/yield/auto/permissions', {})));
-    // Claims, votes, the checkup.
+    // Claims.
     assert.ok(paused(await call('POST', '/v1/claims/check', { wallet: USER })));
-    assert.ok(paused(await call('POST', '/v1/governance/votes/prepare', {})));
-    assert.ok(paused(await call('POST', '/v1/checkup', { wallet: USER })));
     const r = await call('POST', '/v1/trading/preview', { chain: 'base', side: 'buy' });
     assert.match(r.body.message, /Trade desk .* is paused by RektBull for now\. Nothing was charged\. Still open: Sells, cancels and revokes\./);
     // Back on.
@@ -174,9 +167,9 @@ test('service switches and free runs', { skip: !DB && 'set TEST_DATABASE_URL to 
     // A hidden check: its button on the Safety page; the token report is hidden by default, so built hidden.
     const safety = await page('/safety');
     assert.match(safety, /<span class="slot" data-svc="token_report" hidden><button id="report"/);
-    // ...and every other mention of it: the API note, the Research tile, About, Agents, llms.txt.
+    // ...and every other mention of it: the API note, the Research tile, About, llms.txt.
     assert.match(safety, /<span class="slot" data-svc="token_report" hidden> and <code>POST \/v1\/tokens\/report<\/code><\/span>/);
-    for (const p of ['/research', '/about', '/agents']) assert.match(await page(p), /data-svc="token_report" hidden/, p);
+    for (const p of ['/research', '/about']) assert.match(await page(p), /data-svc="token_report" hidden/, p);
     assert.equal(hidden.services.token_report, 'hidden');
     assert.doesNotMatch(await page('/research'), /<span class="price">\$0\.00/);
     assert.doesNotMatch(await page('/llms.txt'), /full token report/);

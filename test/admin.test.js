@@ -43,37 +43,34 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   /* ── who may use it ── */
   assert.equal((await call('GET', '/v1/admin/overview', null, null)).status, 401);
   assert.equal((await call('GET', '/v1/admin/overview', null, issueToken(user))).status, 403, 'not an admin wallet');
-  assert.equal((await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900, reason: 'launch offer' }, issueToken(user))).status, 403);
-  const old = await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900, reason: 'launch offer' }, stale);
+  assert.equal((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' }, issueToken(user))).status, 403);
+  const old = await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' }, stale);
   assert.equal(old.status, 401);
   assert.equal(old.body.error, 'sign_in_again', 'a change needs a sign-in from the last 15 minutes');
   const ov = await call('GET', '/v1/admin/overview', null, stale);
   assert.equal(ov.status, 200, 'reading is fine with an older sign-in');
-  assert.deepEqual(ov.body.stops.map(s => [s.id, s.on]), [['auto_trading', false], ['auto_yield', false]]);
-  assert.equal(ov.body.prices.products.find(p => p.id === 'yield_move').editable.length, 0, 'the yield fee is fixed');
-  assert.equal(ov.body.agents.length, 16);
+  assert.deepEqual(ov.body.stops.map(s => [s.id, s.on]), [['auto_trading', false]]);
+  assert.equal(ov.body.agents.length, 9, 'the eight agents and Channel Poster');
   assert.match(await page('/admin'), /<meta name="robots" content="noindex">/);
 
   /* ── prices: checked, logged, and everywhere at once ── */
-  assert.equal((await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900 })).status, 400, 'a reason is required');
-  assert.match((await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: -1, reason: 'oops' })).body.message, /from \$0 to \$1,000/);
-  assert.match((await call('PUT', '/v1/admin/prices/contract_audit', { points: 3, reason: 'try' })).body.message, /only price_cents/);
-  assert.match((await call('PUT', '/v1/admin/prices/yield_move', { fee_bps: 5, reason: 'try' })).body.message, /audited Yield Router/);
+  assert.equal((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900 })).status, 400, 'a reason is required');
+  assert.match((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: -1, reason: 'oops' })).body.message, /from \$0 to \$1,000/);
+  assert.match((await call('PUT', '/v1/admin/prices/token_report', { points: 3, reason: 'try' })).body.message, /only price_cents/);
   assert.match((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, pro_fee_bps: 500, reason: 'try' })).body.message, /Safety Pro fee can't be more/);
 
-  const set = await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900, reason: 'launch offer' });
+  const set = await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' });
   assert.equal(set.status, 200);
-  assert.deepEqual(set.body.product.current, { price_cents: 4900 });
-  assert.equal((await call('GET', '/v1/catalog', null, null)).body.products.find(p => p.id === 'contract_audit').price_cents, 4900);
-  assert.match(await page('/agents/contract-audit'), /\$49 an audit/);
-  assert.match(await page('/agents/contract-audit'), /"price":"49"/, 'the structured data offer too');
-  assert.match(await page('/llms.txt'), /contract audit \$49\)/);
-  const unpaid = await call('POST', '/v1/contracts/audit', { chain: 'base', address: '0x' + '12'.repeat(20) }, null);
+  assert.deepEqual(set.body.product.current, { price_cents: 4900, points: 2 });
+  assert.equal((await call('GET', '/v1/catalog', null, null)).body.products.find(p => p.id === 'launch_check').price_cents, 4900);
+  assert.match(await page('/agents/launch-safety'), /or \$49 on the Safety page/);
+  assert.match(await page('/llms.txt'), /launch check \$49\)/);
+  const unpaid = await call('POST', '/v1/launch/check', { chain: 'base', token: '0x' + '12'.repeat(20) }, null);
   assert.equal(unpaid.status, 402);
-  assert.equal(unpaid.body.message, 'Contract audit costs $49.00.', 'the paid route reads the price on each request');
+  assert.equal(unpaid.body.message, 'Launch check costs $49.00.', 'the paid route reads the price on each request');
 
   await call('PUT', '/v1/admin/prices/pro_30d', { price_cents: 1200, reason: 'new price' });
-  assert.match(await page('/agents/wallet-guardian'), /Safety Pro: \$12 for 30 days or \$79 for a year/);
+  assert.match(await page('/agents/token-watch'), /part of Safety Pro \(\$12 for 30 days\)/);
   assert.match((await call('PUT', '/v1/admin/ai-allowance', { cents_per_30_days: 1300, reason: 'more AI' })).body.message, /from \$0 to \$12/, 'never more than the pass costs');
   assert.equal((await call('PUT', '/v1/admin/ai-allowance', { cents_per_30_days: 300, reason: 'more AI' })).status, 200);
   assert.equal(require('../src/payments/catalog').SAFETY_PRO.ai_allowance.cents_per_30_days, 300);
@@ -84,13 +81,13 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal((await call('GET', '/v1/site', null, null)).body.fills.free_points, '40');
   assert.match((await call('PUT', '/v1/admin/free-points', { new_wallet: 50, reason: 'more for new' })).body.message, /new wallet can't get more/);
 
-  const back = await call('DELETE', '/v1/admin/prices/contract_audit', { reason: 'offer over' });
-  assert.deepEqual(back.body.product.current, { price_cents: 9900 });
+  const back = await call('DELETE', '/v1/admin/prices/launch_check', { reason: 'offer over' });
+  assert.deepEqual(back.body.product.current, { price_cents: 50, points: 2 });
   const { body: { log } } = await call('GET', '/v1/admin/log?key=price', null);
   assert.deepEqual(log.map(l => [l.action, l.key, l.before, l.after, l.reason, l.wallet]).slice(0, 3), [
-    ['price_default', 'price:contract_audit', { price_cents: 4900 }, null, 'offer over', ADMIN],
+    ['price_default', 'price:launch_check', { price_cents: 4900 }, null, 'offer over', ADMIN],
     ['price', 'price:pro_30d', null, { price_cents: 1200 }, 'new price', ADMIN],
-    ['price', 'price:contract_audit', null, { price_cents: 4900 }, 'launch offer', ADMIN],
+    ['price', 'price:launch_check', null, { price_cents: 4900 }, 'launch offer', ADMIN],
   ]);
 
   /* ── an agent hidden: unlisted, still working by its link ── */
@@ -116,19 +113,6 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal(await require('../src/services/myAgents').isOn(user.id, 'token_watch'), false);
   assert.match(await page('/agents/token-watch'), /Paused for now/);
 
-  await call('PUT', '/v1/admin/agents/contract_audit', { state: 'off', reason: 'analyzer upgrade' });
-  await require('../src/payments/credits').add(user.id, 20000, 'adjustment', 'test:topup');
-  const before = await require('../src/payments/credits').balance(user.id);
-  const refused = await call('POST', '/v1/contracts/audit', { chain: 'base', address: '0x' + '12'.repeat(20) }, issueToken(user));
-  assert.equal(refused.status, 503);
-  assert.equal(refused.body.error, 'agent_paused');
-  assert.equal(await require('../src/payments/credits').balance(user.id), before, 'nothing charged');
-  // The Safety and Agents pages stop offering it: its parts are slots the page hides by /v1/site.
-  assert.match(await page('/safety'), /<div class="slot" data-agent="contract_audit">[\s\S]*?id="audit-card"/);
-  assert.match(await page('/agents'), /<div class="slot" data-agent="contract_audit"><p><strong>On request:/);
-  assert.equal((await call('GET', '/v1/site', null, null)).body.agents.contract_audit, 'off');
-  await call('PUT', '/v1/admin/agents/contract_audit', { state: 'active', reason: 'back' });
-  assert.equal((await call('GET', '/v1/site', null, null)).body.agents.contract_audit, 'active');
   assert.equal((await call('PUT', '/v1/admin/agents/nope', { state: 'off', reason: 'no such' })).status, 404);
 
   /* ── emergency stops ── */

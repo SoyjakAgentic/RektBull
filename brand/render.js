@@ -9,8 +9,6 @@
  *   public/brand/stickers/bull-<mood>.png   512 px, transparent, white border: to post anywhere
  *   public/favicon.svg, favicon-48.png, apple-touch-icon.png, icon-512.png, og.png
  *   brand/memes/*.png   1080 px captioned memes for launch posts (not served)
- *   extension/icons/icon{16,32,48,128}.png, snap/images/icon.svg
- *     (after changing the Snap's icon: `cd snap && npm run build` to update its shasum)
  */
 const fs = require('fs');
 const path = require('path');
@@ -38,7 +36,6 @@ async function render() {
   }
   write(out('public', 'brand', 'mark.svg'), mark());
   write(out('public', 'favicon.svg'), mark());
-  write(out('snap', 'images', 'icon.svg'), mark({ size: 64 }));
 
   const { chromium } = require('playwright');
   const browser = await chromium.launch();
@@ -56,9 +53,6 @@ async function render() {
   await shot(centered(mark({ size: 48 }), 48, 48, 'transparent'), 48, 48, out('public', 'favicon-48.png'), true);
   await shot(centered(bull('calm', { size: 150 }), 180, 180, '#edf1f8'), 180, 180, out('public', 'apple-touch-icon.png'));
   await shot(centered(bull('calm', { size: 440 }), 512, 512, '#ffffff'), 512, 512, out('public', 'icon-512.png'));
-  for (const s of [16, 32, 48]) await shot(centered(mark({ size: s }), s, s, 'transparent'), s, s, out('extension', 'icons', `icon${s}.png`), true);
-  // Chrome asks for 16 px of transparent space around a 96 px image in the 128 px icon.
-  await shot(centered(bull('calm', { size: 96 }), 128, 128, 'transparent'), 128, 128, out('extension', 'icons', 'icon128.png'), true);
 
   // Stickers: transparent, white border, to post anywhere.
   for (const m of MOODS) await shot(centered(bull(m, { size: 512, sticker: true }), 512, 512, 'transparent'), 512, 512, out('public', 'brand', 'stickers', `bull-${m}.png`), true);

@@ -9,7 +9,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
-require('../src/providers/llama').protocols = async () => [];
 const agentPage = require('../src/pages/agentPage');
 const { fill } = require('../src/payments/catalog');
 
@@ -21,7 +20,7 @@ const graph = html => [...html.matchAll(/<script type="application\/ld\+json">([
 const plain = html => html.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<[^>]+>/g, ' ').replace(/&#39;/g, '\'').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 
 test('a page for each agent, written for a real search', async () => {
-  assert.deepEqual(agentPage.list().map(a => a.slug), ['wallet-checkup', 'wallet-guardian', 'claim-assistant', 'token-watch', 'launch-safety', 'dao-votes', 'yield-watch', 'meme-watch', 'graduation-watch', 'new-graduations', 'wallet-tracker', 'perps-guard', 'trading-agent', 'group-guard', 'channel-poster', 'contract-audit']);
+  assert.deepEqual(agentPage.list().map(a => a.slug), ['token-watch', 'launch-safety', 'meme-watch', 'graduation-watch', 'new-graduations', 'wallet-tracker', 'perps-guard', 'trading-agent', 'channel-poster']);
   const titles = new Set();
   for (const { id, slug } of agentPage.list()) {
     const p = agentPage.PAGES[id];
@@ -57,18 +56,18 @@ test('a page for each agent, written for a real search', async () => {
   assert.match((await get('/agents/trading-agent')).body, /No one can promise that, and RektBull doesn&#39;t\./, 'the trading agent is sold on its limits, not on returns');
 });
 
-test('the identity: crypto safety and AI agents, across the site', async () => {
+test('the identity: trading with checks first, and AI agents, across the site', async () => {
   const home = (await get('/')).body;
-  assert.match(home, /<title>Crypto Safety and AI Agents: Free Wallet Checkup \| RektBull<\/title>/);
-  assert.match(home, /<a href="\/agents">AI agents<\/a> watch it all for you/);
-  assert.match(graph(home).find(x => x['@type'] === 'Organization').description, /AI agents that watch your wallet/);
+  assert.match(home, /<title>Crypto Trading With Token Checks and AI Agents \| RektBull<\/title>/);
+  assert.match(home, /<a href="\/agents">AI agents<\/a> watch your coins and positions/);
+  assert.match(graph(home).find(x => x['@type'] === 'Organization').description, /AI agents that watch your coins and positions/);
   const about = (await get('/about')).body;
   for (const { slug } of agentPage.list()) assert.ok(about.includes(`href="/agents/${slug}"`), `About links ${slug}`);
   const tab = (await get('/agents')).body;
   for (const { slug } of agentPage.list()) assert.ok(tab.includes(`href="/agents/${slug}"`), `the tab links ${slug} in its HTML`);
   const llms = (await get('/llms.txt')).body;
-  assert.match(llms, /^> Crypto safety and AI agents:/m);
-  assert.match(llms, /## AI agents\n- \[Wallet Checkup\]\(https:\/\/rektbull\.test\/agents\/wallet-checkup\): An AI agent that checks your wallet every week/);
+  assert.match(llms, /^> Crypto trading with checks first:/m);
+  assert.match(llms, /## AI agents\n- \[Token Watch\]\(https:\/\/rektbull\.test\/agents\/token-watch\): /);
   const map = (await get('/sitemap.xml')).body;
   for (const { slug } of agentPage.list()) assert.ok(map.includes(`<loc>https://rektbull.test/agents/${slug}</loc>`), slug);
 });

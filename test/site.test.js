@@ -85,7 +85,7 @@ test('the slots: what changes after a deploy is left for the page\'s script, wit
   const head = safety.slice(0, safety.indexOf('</head>'));
   assert.ok(!head.includes('data-fill'));
   assert.match(text(built.files.get('research')), /<div data-glance><\/div>/);
-  assert.match(text(built.files.get('agents')), /<span data-agent-links><a href="\/agents\/wallet-checkup">Wallet Checkup<\/a> · /);
+  assert.match(text(built.files.get('agents')), /<span data-agent-links><a href="\/agents\/token-watch">Token Watch<\/a> · /);
   // A desk hidden by default is built out of the index: no canonical link, noindex (a pause is the page script's).
   assert.match(text(built.files.get('perps')), /<link rel="canonical"/);
   const services = require('../src/admin/services');
@@ -158,7 +158,7 @@ test('the server: everything it answers is sandboxed; its own pages run no scrip
   assert.deepEqual(Object.keys(s).sort(), ['agent_links', 'agents', 'banner', 'fills', 'pages', 'services']);
   assert.equal(s.fills['price:token_quick_check'], '$0.25');
   assert.equal(s.services.token_report, 'hidden');
-  const agent = await fetch(`${base}/agents/wallet-checkup`);
+  const agent = await fetch(`${base}/agents/token-watch`);
   assert.match(agent.headers.get('content-security-policy'), /^sandbox;/);
   const html = await agent.text();
   assert.ok(scriptTags(html).every(([attrs]) => /application\/ld\+json/.test(attrs)), 'no script');
@@ -192,7 +192,7 @@ test('production: the API serves no page, no script and no stylesheet; its own p
     assert.match(r.headers.get('content-type'), /application\/json/, `${p}: not even a not-found page`);
     assert.match(r.headers.get('content-security-policy'), /^sandbox;/, p);
   }
-  const html = await (await fetch(`${base}/agents/wallet-checkup`)).text();
+  const html = await (await fetch(`${base}/agents/token-watch`)).text();
   assert.match(html, /<link rel="stylesheet" href="\/b\/abc1234\/site\.css">/);
   assert.match(html, /href="\/b\/abc1234\/fonts\/bricolage\.woff2"/);
   assert.equal((await fetch(`${base}/v1/site`)).status, 200);

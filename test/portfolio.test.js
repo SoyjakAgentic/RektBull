@@ -14,8 +14,8 @@ Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ..
 const explorer = require('../src/providers/explorer');
 const rpc = require('../src/providers/rpc');
 const prices = require('../src/providers/prices');
-const approvals = require('../src/services/approvals');
-const positions = require('../src/yield/positions');
+const mc = require('../src/providers/multicall');
+const positions = require('../src/defi/positions');
 const pf = require('../src/services/portfolio');
 const cache = require('../src/lib/cache');
 
@@ -29,7 +29,7 @@ const DEPEG = '0x' + 'f4'.repeat(20);
 const tx = (contract, symbol, name, decimals, from = '0x' + '99'.repeat(20)) => ({ contractAddress: contract, tokenSymbol: symbol, tokenName: name, tokenDecimal: String(decimals), from });
 const BAL = { [USDC]: 1500e6, [FAKE]: 5000e6, [LINKY]: 1e18, [MEME]: 1e24, [TRADED]: 10e18, [DEPEG]: 100e18 };
 
-const stub = ({ explorerDown = [], slowApprovals = false } = {}) => {
+const stub = ({ explorerDown = [], slowPositions = false } = {}) => {
   cache._memory.clear();
   explorer.explorerGet = async (chain, params) => {
     if (explorerDown.includes(chain)) throw new Error('no explorer answered');
@@ -39,7 +39,7 @@ const stub = ({ explorerDown = [], slowApprovals = false } = {}) => {
       tx(TRADED, 'GOOD', 'Good Token', 18), tx(TRADED, 'GOOD', 'Good Token', 18, W), tx(DEPEG, 'USDE', 'Ethena USDe', 18),
     ] };
   };
-  approvals.multicall = async (chain, calls) => calls.map(c => {
+  mc.multicall = async (chain, calls) => calls.map(c => {
     if (c.fn === 'decimals') return { ok: true, value: [Object.values(pf.MAJOR[chain]).includes(c.target) && c.target !== pf.MAJOR[chain].WETH ? 6 : 18] };
     const raw = chain === 'base' ? BAL[c.target] || 0 : 0;
     return { ok: true, value: [BigInt(raw)] };
@@ -49,8 +49,7 @@ const stub = ({ explorerDown = [], slowApprovals = false } = {}) => {
     const p = { [`base:${USDC}`]: 1, [`base:${FAKE}`]: 1, [`base:${MEME}`]: 0.000001, [`base:${TRADED}`]: 3, [`base:${DEPEG}`]: 0.97, 'coingecko:ethereum': 2500 };
     return Object.fromEntries(ids.filter(id => p[id] !== undefined).map(id => [id, p[id]]));
   };
-  positions.read = async () => ({ positions: [{ chain: 'base', asset: 'USDC', amount: '1000', usd: 1000, protocol: 'aave', name: 'Aave v3', status: 'open' }], not_read: [] });
-  approvals.preview = slowApprovals ? () => new Promise(r => setTimeout(r, 500)) : async () => ({ summary: { open: 4, to_revoke: 1, value_at_risk_usd: 1500 } });
+  positions.read = slowPositions ? () => new Promise(r => setTimeout(r, 500)) : async () => ({ positions: [{ chain: 'base', asset: 'USDC', amount: '1000', usd: 1000, protocol: 'aave', name: 'Aave v3', status: 'open' }], not_read: [] });
 };
 
 test('holdings: found from transfers, read onchain, valued; totals by kind and chain', async () => {
@@ -67,7 +66,6 @@ test('holdings: found from transfers, read onchain, valued; totals by kind and c
   assert.deepEqual(r.by_chain.map(c => [c.chain, c.usd]), [['base', 7628]]);
   assert.equal(r.stable_pct, Math.round((1500 + 97 + 1000) / 7628 * 10000) / 100);
   assert.deepEqual(r.positions.map(p => [p.protocol, p.usd]), [['Aave v3', 1000]]);
-  assert.deepEqual(r.risk, { to_revoke: 1, open: 4, value_at_risk_usd: 1500, href: `/safety?wallet=${W}#approvals-card` });
   for (const s of r.sources) assert.ok(s);
 });
 
@@ -88,14 +86,14 @@ test('the facts on holdings: lookalikes, links in names, only received, off peg;
 });
 
 test('a chain or part that can\'t be read is named; the major tokens are still read', async () => {
-  stub({ explorerDown: ['base'], slowApprovals: true });
+  stub({ explorerDown: ['base'], slowPositions: true });
   const before = pf.PART_MS;
   require('../src/services/portfolio').PART_MS = 50;
   try {
     const r = await pf.portfolio('0x' + 'ab'.repeat(20)); // another wallet: the earlier reads are cached
     assert.ok(r.not_read.some(n => n.chain === 'base' && /tokens beyond the major ones/.test(n.what)));
-    assert.ok(r.not_read.some(n => n.what === 'approvals' && /took too long/.test(n.reason)));
-    assert.equal(r.risk, null);
+    assert.ok(r.not_read.some(n => /DeFi positions/.test(n.what) && /took too long/.test(n.reason)));
+    assert.deepEqual(r.positions, []);
     assert.ok(r.holdings.some(h => h.symbol === 'USDC'), 'the real USDC is always checked');
     assert.ok(!r.holdings.some(h => h.symbol === 'GOOD'), 'tokens only the explorer knows about aren\'t');
   } finally { require('../src/services/portfolio').PART_MS = before; }

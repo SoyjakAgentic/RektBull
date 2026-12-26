@@ -1,7 +1,6 @@
 /**
  * Home: what a pasted address is (with stand-in chains that answer the way
- * real contracts do), the free checkup from every desk (with each desk's
- * check as a stand-in), and both through the API with their daily limits.
+ * real contracts do), and through the API with its daily limit.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -73,7 +72,7 @@ test('identify: a token, a governor, a Safe, an NFT collection, a contract, a wa
 
   r = await look(A('2'));
   assert.equal(r.kind, 'governor');
-  assert.equal(r.next[0].href, `/governance?chain=base&governor=${A('2')}#spaces-card`);
+  assert.deepEqual(r.next, [], 'a governor is a contract: no desk of its own');
 
   r = await look(A('3'));
   assert.equal(r.kind, 'wallet', 'a Safe is checked like a wallet');
@@ -93,7 +92,7 @@ test('identify: a token, a governor, a Safe, an NFT collection, a contract, a wa
   r = await look(A('9'));
   assert.equal(r.kind, 'wallet');
   assert.match(r.summary, /^A wallet: there's no contract at this address on Ethereum, Base/);
-  assert.equal(r.next[1].href, `/safety?wallet=${A('9')}#approvals-card`);
+  assert.deepEqual(r.next.map(n => n.href), [`/portfolio?wallet=${A('9')}`, `/find?wallet=${A('9')}`]);
 });
 
 test('identify: a chain that can\'t be read is named, never assumed empty', async () => {
@@ -107,43 +106,7 @@ test('identify: a chain that can\'t be read is named, never assumed empty', asyn
   unreadable = new Set();
 });
 
-/* The four desks' free checks, as stand-ins. */
-const stub = () => {
-  require('../src/services/approvals').preview = async () => ({ summary: { open: 9, to_revoke: 2, by_severity: { critical: 1, high: 0, medium: 1, low: 7 }, value_at_risk_usd: 1234.5, not_priced: 1, chains_read: ['base'], chains_not_read: [{ chain: 'bsc', reason: 'no explorer answered' }] } });
-  require('../src/services/claims').check = async () => ({ summary: { claimable: 2, claimable_usd: 41.2, not_priced: 0, chains: ['base', 'arbitrum'] }, sources: [{ name: 'Merkl rewards' }, { name: 'Airdrops RektBull added' }], not_checked: [], fee: { standard_rate: '5%', pro_rate: '5%' } });
-  require('../src/yield/proposals').summary = async () => ({ positions: [], idle: [{ chain: 'base', asset: 'USDC', usd: 900 }, { chain: 'base', asset: 'ETH', gas: true, usd: 50 }], total_in_positions_usd: 0, not_read: [], proposals_count: 1, extra_per_year_usd: 38.7 });
-  require('../src/services/governance').check = async () => { throw new Error('Snapshot hub didn\'t answer'); };
-};
-
-test('checkup: every desk\'s free check at once, each with its source; one that fails says why', async () => {
-  stub();
-  const r = await home.checkup(A('9'));
-  const by = Object.fromEntries(r.parts.map(p => [p.id, p]));
-  assert.deepEqual(r.parts.map(p => p.id), ['approvals', 'claims', 'yield', 'governance']);
-  assert.equal(by.approvals.status, 'bad');
-  assert.equal(by.approvals.headline, '2 approvals worth revoking, of 9 open');
-  assert.equal(by.approvals.facts[2].value, '$1,234.50 + 1 not priced');
-  assert.deepEqual(by.approvals.not_checked, [{ check: 'approvals on BNB Chain', reason: 'no explorer answered' }]);
-  assert.match(by.approvals.action, /5 points or \$1/);
-  assert.equal(by.claims.headline, '2 unclaimed rewards worth $41.20');
-  assert.equal(by.claims.source, 'Merkl rewards and Airdrops RektBull added, each claim verified onchain');
-  assert.match(by.claims.action, /checking is free; 5% of what arrives\)/);
-  assert.equal(by.yield.headline, 'Could earn about $38.70 more a year');
-  assert.equal(by.yield.facts[1].value, '$900', 'gas money isn\'t idle money');
-  assert.match(by.yield.action, /0\.1% per move/);
-  assert.deepEqual([by.governance.ok, by.governance.status, by.governance.reason], [false, 'unknown', 'Snapshot hub didn\'t answer']);
-  for (const p of r.parts.filter(x => x.ok)) assert.ok(p.source, `${p.id} names its source`);
-  assert.equal(by.governance.href, `/governance?wallet=${A('9')}`);
-});
-
-test('checkup: a check that takes too long is reported, not waited on forever', async () => {
-  stub();
-  require('../src/services/governance').check = () => new Promise(resolve => setTimeout(resolve, 300));
-  const r = await home.checkup(A('9'), { timeoutMs: 50 });
-  assert.match(r.parts[3].reason, /took too long; open the desk/);
-});
-
-test('API: lookup and checkup, free with a daily limit', { skip: !DB && 'set TEST_DATABASE_URL' }, async t => {
+test('API: lookup, free with a daily limit', { skip: !DB && 'set TEST_DATABASE_URL' }, async t => {
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
@@ -162,13 +125,9 @@ test('API: lookup and checkup, free with a daily limit', { skip: !DB && 'set TES
   assert.equal(r.body.kind, 'token');
   assert.equal((await post('/v1/lookup', { query: 'nope' })).status, 400);
 
-  stub();
-  r = await post('/v1/checkup', { wallet: A('9') });
-  assert.equal(r.status, 200);
-  assert.equal(r.body.parts.length, 4);
-  assert.equal((await post('/v1/checkup', { wallet: 'nope' })).status, 400, 'bad input isn\'t counted');
-  for (let i = 0; i < 2; i++) assert.equal((await post('/v1/checkup', { wallet: A('9') })).status, 200);
-  r = await post('/v1/checkup', { wallet: A('9') });
+  const limit = require('../src/payments/freeLimits').FREE_LIMITS.home_lookup.anonymous;
+  for (let i = 1; i < limit; i++) assert.equal((await post('/v1/lookup', { query: A('1') })).status, 200);
+  r = await post('/v1/lookup', { query: A('1') });
   assert.equal(r.status, 429);
-  assert.match(r.body.message, /3 a day without signing in/);
+  assert.match(r.body.message, new RegExp(`${limit} a day without signing in`));
 });

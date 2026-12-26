@@ -29,7 +29,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
       ],
       positions: [{ kind: 'position', chain: 'ethereum', chain_name: 'Ethereum', protocol: 'Aave v3', symbol: 'USDC', amount: 1000, usd: 1000, signals: [] }],
       unpriced: [{ kind: 'token', chain: 'base', chain_name: 'Base', symbol: 'USDC', name: 'USD Coin', address: FAKE, amount: 5000, price: 1, usd: 5000, signals: [{ level: 'bad', text: 'Named USDC but isn\'t the real USDC contract on Base: a common scam airdrop. Don\'t approve, swap or send it.', source: 'RektBull\'s list of major token contracts' }], check: `/safety?chain=base&token=${FAKE}` }],
-      risk: { to_revoke: 1, open: 4, value_at_risk_usd: 1500, href: `/safety?wallet=${wallet}#approvals-card` }, flagged: 2,
+      flagged: 2,
       not_read: [{ chain: 'bsc', what: 'tokens beyond the major ones', reason: 'the explorer didn\'t answer' }],
       sources: ['Token transfers from the chain explorers', 'Prices from DefiLlama'], note: 'Values are at DefiLlama\'s current prices.',
     };
@@ -50,10 +50,9 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await page.locator('#p-result').waitFor();
     assert.equal(await page.textContent('#s-total'), '$7.6K');
     assert.equal(await page.textContent('#s-stable'), '34%');
-    assert.match(await page.textContent('#p-risk'), /1 approval worth revoking.*could take \$1\.5K.*2 holdings are flagged below/s);
-    assert.equal(await page.getAttribute('#p-risk a', 'href'), `/safety?wallet=${W}#approvals-card`);
+    assert.equal(await page.textContent('#p-risk'), '2 holdings are flagged below.');
     assert.equal(await page.locator('#by-chain .bar-row').count(), 2);
-    console.log('✔ the overview: total, tokens, DeFi, stablecoins; approvals at risk first; each chain\'s share');
+    console.log('✔ the overview: total, tokens, DeFi, stablecoins; flagged holdings first; each chain\'s share');
 
     const rows = await page.locator('#holdings tbody tr').allTextContents();
     assert.match(rows[0], /ETH.*Base.*\$5K.*65\.5%/s);
@@ -64,7 +63,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await page.getByText('Show them').click();
     assert.match(await page.textContent('#unpriced'), /Named USDC but isn't the real USDC contract/);
     assert.match(await page.textContent('#notread-sum'), /Couldn't read 1 thing/);
-    assert.equal(await page.getAttribute('#n-opps', 'href'), `/opportunities?wallet=${W}`);
+    assert.equal(await page.getAttribute('#n-opps', 'href'), `/find?wallet=${W}`);
     console.log('✔ holdings with their facts, DeFi positions, lookalikes kept apart and folded away, what couldn\'t be read');
 
     await page.goto(`${url}/portfolio?wallet=${W}`);

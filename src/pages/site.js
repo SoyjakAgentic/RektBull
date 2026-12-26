@@ -21,9 +21,9 @@ const crypto = require('crypto');
 const PUB = path.join(__dirname, '..', '..', 'public');
 const PARTS = __dirname;
 
-const PAGES = { '/': 'home.html', '/discover': 'discover.html', '/markets': 'markets.html', '/opportunities': 'opportunities.html', '/portfolio': 'portfolio.html', '/research': 'research.html', '/safety': 'safety.html', '/find': 'find.html', '/trade': 'trade.html', '/perps': 'perps.html', '/aster': 'aster.html', '/gmx': 'gmx.html', '/predictions': 'predictions.html', '/points': 'points.html', '/launches': 'launches.html', '/governance': 'governance.html', '/extension': 'extension.html', '/developers': 'developers.html', '/agents': 'agents.html', '/about': 'about.html', '/privacy': 'privacy.html', '/terms': 'terms.html' };
-// Find money and Governance sit under Opportunities in the menu; Perps and the other desks under Trade.
-const MENU = { '/find': '/opportunities', '/governance': '/opportunities', '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
+const PAGES = { '/': 'home.html', '/portfolio': 'portfolio.html', '/research': 'research.html', '/safety': 'safety.html', '/find': 'find.html', '/trade': 'trade.html', '/perps': 'perps.html', '/aster': 'aster.html', '/gmx': 'gmx.html', '/predictions': 'predictions.html', '/points': 'points.html', '/launches': 'launches.html', '/agents': 'agents.html', '/about': 'about.html', '/privacy': 'privacy.html', '/terms': 'terms.html' };
+// Perps and the other desks sit under Trade in the menu.
+const MENU = { '/perps': '/trade', '/aster': '/trade', '/gmx': '/trade', '/predictions': '/trade' };
 // Pages outside the menu and the sitemap (noindex): one token's page, the admin panel, the Telegram Mini App, not found.
 const OTHER = { '/token': ['token.html', '/launches'], '/admin': ['admin.html', '/admin'], '/tg': ['tg.html', null], '/404': ['404.html', '/404'] };
 

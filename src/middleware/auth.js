@@ -2,9 +2,8 @@ const env = require('../config/env');
 const { readToken } = require('../auth/siwe');
 
 /**
- * Sets req.account from a Bearer token, if there is a valid one. An
- * extension token (scope 'extension') counts only on the few routes it's
- * for, and only while it isn't revoked.
+ * Sets req.account from a Bearer token, if there is a valid one. A Telegram
+ * Mini App token (scope 'telegram') counts only on its own routes.
  */
 async function optionalAuth(req, _res, next) {
   try {
@@ -14,8 +13,7 @@ async function optionalAuth(req, _res, next) {
       // The Telegram Mini App's token (telegram/webapp.js): its own routes only.
       if (!require('../telegram/webapp').allowed(req.method, req.path)) account = null;
     } else if (account?.scope) {
-      const ext = require('../auth/extensionTokens');
-      if (account.scope !== 'extension' || !ext.allowed(req.method, req.path) || !(await ext.isActive(account.jti))) account = null;
+      account = null; // no other scope is issued
     }
     // A wallet blocked in the admin panel is treated as signed out (admin/accounts.js).
     const { isBlocked } = require('../admin/accounts');
@@ -74,7 +72,7 @@ async function currentWallets(req, res, next) {
 }
 
 /**
- * An admin: a full session (not an extension's or Telegram's) signed in by a wallet in ADMIN_WALLETS (`sw`, the wallet
+ * An admin: a full session (not Telegram's) signed in by a wallet in ADMIN_WALLETS (`sw`, the wallet
  * that signed), never one merely linked to an admin's account (re-review RR-B3).
  */
 const isAdmin = account => !!account && !account.scope && !!account.sw && env.adminWallets.includes(String(account.sw).toLowerCase());

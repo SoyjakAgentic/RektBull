@@ -34,7 +34,7 @@ meme coins go to zero. Code picks by stated rules; the AI only explains them.
    - **Price:** the last hour between −10% and +50%, and not up more than 300%
      in 24 hours. No spike to chase.
    - **Warning signs:** none of the "bad" signs its trading shows
-     (`discover.poolSignals`).
+     (`tokenSignals.poolSignals`).
 
    Passing coins are ranked by turnover (24-hour volume against liquidity,
    capped at 10) times buying pressure (buys against sells, capped at 3),

@@ -13,7 +13,6 @@ const { paidRoute, takeAllowance } = require('../payments/gate');
 const services = require('../admin/services'); // admin-paused services (pausing never blocks a way out)
 const points = require('../payments/points');
 const { product: productOf } = require('../payments/catalog');
-const approvals = require('../services/approvals');
 const dd = require('../services/dueDiligence');
 const claude = require('../ai/claude');
 const usage = require('../providers/usage');
@@ -46,16 +45,6 @@ router.get('/v1/glance', async (req, res) => {
   res.json({ page: route, facts: await require('../pages/glance').facts(route) });
 });
 
-// For developers and agents: the API described (the Developers page reads this), and as OpenAPI.
-router.get('/v1/developers', (_req, res) => {
-  res.set('cache-control', 'public, max-age=300');
-  res.json({ ...require('../developers/api').reference(), mcp: { url: `${env.publicUrl}/mcp`, tools: require('../mcp/tools').list() }, openapi: `${env.publicUrl}/v1/openapi.json` });
-});
-router.get('/v1/openapi.json', (_req, res) => {
-  res.set('cache-control', 'public, max-age=300');
-  res.json(require('../developers/api').openapi(env.publicUrl));
-});
-
 router.get('/v1/payment-methods', (_req, res) => res.json({
   x402: { enabled: x402.enabled(), network: env.x402Network, asset: 'USDC' },
   nowpayments: { enabled: require('../payments/nowpayments').enabled(), note: 'Any coin NOWPayments takes, on its own payment page; it charges a fee per payment. USDT/USDC top-ups here have none.' },
@@ -74,7 +63,7 @@ router.post('/v1/auth/verify', async (req, res) => {
 });
 
 // Link the other kind of wallet to the signed-in account: it signs a link message, like a sign-in.
-// Not from an extension token: only a full sign-in can change the account's wallets.
+// Not from a Telegram Mini App token: only a full sign-in can change the account's wallets.
 const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to change your wallets.' }) : next());
 router.post('/v1/auth/link/nonce', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.createChallenge({ address: req.body?.address, chainId: req.body?.chain_id, kind: req.body?.kind, linkAccountId: req.account.id }));
@@ -283,57 +272,11 @@ router.post('/v1/tokens/report', paidRoute('token_report', {
   run: input => dd.fullReport(input),
 }));
 
-// ── Contract Audit: a first-pass review of a verified contract, with Slither in the analyzer service ──
-const contractAudit = require('../services/contractAudit');
-// It takes minutes, so it runs on the worker (payments/backgroundRuns.js): charged and queued here, answered at once
-// with 202 and the run's id, read back at GET /v1/runs/:id. `run` below is used only for a charge that can't be queued.
-router.post('/v1/contracts/audit', paidRoute('contract_audit', {
-  background: true,
-  validate: req => contractAudit.parse(req.body),
-  // Kept by run id, so the PDF report can be downloaded later by whoever holds the run id (the buyer).
-  run: async (input, req, { runId }) => {
-    const result = await contractAudit.run(input);
-    await contractAudit.saveReport(runId, req.account?.id || null, input, result);
-    return { ...result, report_pdf: `/v1/contracts/audit/${runId}/report.pdf` };
-  },
-}));
-// A paid run that runs on the worker: queued, running, then its result (or why it failed, and that it was given back).
-router.get('/v1/runs/:id', async (req, res) => {
-  const r = await require('../payments/backgroundRuns').read(req.params.id, req.account);
-  if (!r) return res.status(404).json({ error: 'not_found', message: 'No run with that id for this account.' });
-  res.json(r);
-});
-router.get('/v1/contracts/audit/:runId/report.pdf', async (req, res, next) => {
-  try {
-    const r = await contractAudit.report(req.params.runId);
-    if (!r) return res.status(404).json({ error: 'not_found', message: 'No completed audit with that report id.' });
-    const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });
-    res.set('content-type', 'application/pdf').set('content-disposition', `attachment; filename="rektbull-audit-${r.chain}-${r.address}-${String(r.created_at.toISOString()).slice(0, 10)}.pdf"`).set('cache-control', 'private, max-age=3600').send(pdf);
-  } catch (err) { next(err); }
-});
-
 // ── Launch Safety: was a new token's supply bundled at launch, and are the bundlers selling? ──
 const launchSafety = require('../services/launchSafety');
 router.post('/v1/launch/check', paidRoute('launch_check', { validate: req => launchSafety.parse(req.body), run: input => launchSafety.check(input) }));
 
-// ── Approval cleanup: a free preview (how many, how much at risk), then the paid cleanup ──
 const { FREE_LIMITS } = require('../payments/freeLimits');
-const PREVIEWS_PER_DAY = FREE_LIMITS.approval_preview;
-
-router.post('/v1/approvals/preview', async (req, res) => {
-  const input = approvals.parseOwner(req.body);
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  const [subject, limit] = req.account ? [`account:${req.account.id}`, PREVIEWS_PER_DAY.account] : [require('../privacy/ipKey').ipSubject(req.ip), PREVIEWS_PER_DAY.anonymous];
-  if (!(await takeAllowance(subject, 'approval_preview', limit))) {
-    return res.status(429).json({ error: 'daily_limit', message: `Free previews are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
-  }
-  res.json(await approvals.preview(input.owner, { refresh: input.refresh }));
-});
-
-router.post('/v1/approvals/cleanup', paidRoute('approval_cleanup', {
-  validate: req => approvals.parseOwner(req.body),
-  run: input => approvals.cleanup(input.owner, { refresh: input.refresh }),
-}));
 
 // ── Find money: airdrops and unclaimed rewards (checking is free; claims carry a share as their fee) ──
 const claims = require('../services/claims');
@@ -366,117 +309,6 @@ router.post('/v1/claims/:id/confirm', claimCall(req => {
 }));
 router.get('/v1/claims/programs', claimCall(async () => ({ programs: await claims.programs() })));
 
-// ── Find money: yield proposals (Safety Pro), moves the wallet signs with a 0.1% fee ──
-const yieldProposals = require('../yield/proposals');
-const yieldVenues = require('../yield/venues');
-const YIELD_LIMITS = { wallet: FREE_LIMITS.yield_wallet, prepare: FREE_LIMITS.yield_prepare };
-const yieldCall = fn => async (req, res) => {
-  try {
-    res.json(await fn(req));
-  } catch (err) {
-    if (err instanceof yieldVenues.YieldRefused) return res.status(err.status).json({ error: err.status === 402 ? 'safety_pro_required' : 'refused', message: err.message, ...(err.offer ? { offer: err.offer } : {}) });
-    throw err;
-  }
-};
-const yieldLimit = kind => async (req, res, next) => {
-  const limits = YIELD_LIMITS[kind];
-  const [subject, limit] = req.account ? [`account:${req.account.id}`, limits.account] : [require('../privacy/ipKey').ipSubject(req.ip), limits.anonymous];
-  if (!env.databaseUrl || await takeAllowance(subject, `yield_${kind}`, limit)) return next();
-  res.status(429).json({ error: 'daily_limit', message: `This is limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
-};
-router.get('/v1/yield/rates', yieldCall(async () => ({
-  rates: await require('../yield/rates').listRates(),
-  ...(env.databaseUrl ? await require('../yield/risk').current() : { warnings: [] }),
-  sources: ['Each venue\'s own contracts onchain', 'DefiLlama yields (a cross-check, and reward APYs, which the rules don\'t count)'],
-})));
-router.post('/v1/yield/wallet', validated(claims.parseWallet), yieldLimit('wallet'), yieldCall(req => yieldProposals.summary(req.input.wallet)));
-router.post('/v1/yield/proposals', validated(claims.parseWallet), yieldCall(async req => {
-  await yieldProposals.requirePro(req.account?.id);
-  return yieldProposals.scan(req.input.wallet);
-}));
-// A move with no venue to go to is a withdrawal to the wallet: never paused.
-router.post('/v1/yield/moves/prepare', services.gate('yield', req => !req.body?.to), validated(yieldProposals.parseMove), yieldLimit('prepare'), yieldCall(req => yieldProposals.prepare(req.input, { accountId: req.account?.id || null })));
-router.post('/v1/yield/moves/:id/confirm', yieldCall(req => {
-  if (!/^[0-9a-f-]{36}$/.test(req.params.id)) throw new yieldVenues.YieldRefused('No such move.', 404);
-  return yieldProposals.confirm(req.params.id, req.body?.tx_hashes);
-}));
-
-// Automatic rebalancing: built, switched off (YIELD_AUTO_ENABLED); permissions are refused while it's off.
-const yieldAuto = require('../yield/auto');
-const autoCall = fn => async (req, res) => {
-  try {
-    res.json(await fn(req));
-  } catch (err) {
-    if (err instanceof yieldAuto.AutoRefused || err instanceof yieldVenues.YieldRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-router.get('/v1/yield/auto', (_req, res) => res.json({
-  enabled: env.yieldAutoEnabled, routers: env.yieldRouters,
-  note: env.yieldAutoEnabled ? 'Automatic rebalancing uses a limited, revocable permission that may only call the RektBull Yield Router.' : 'Automatic rebalancing is built and switched off until the Yield Router is audited. Proposals you sign yourself work now.',
-}));
-router.get('/v1/yield/auto/setup', autoCall(req => yieldAuto.setupCalls(Number(req.query.chain_id), { limits: Object.fromEntries(['USDC', 'USDT', 'WETH'].filter(a => Number(req.query[a]) > 0).map(a => [a, Number(req.query[a])])), days: Number(req.query.days) || 30 })));
-router.post('/v1/yield/auto/permissions', requireEvmWallet, services.gate('yield'), autoCall(async req => {
-  await yieldProposals.requirePro(req.account.id);
-  return yieldAuto.register(req.account, req.body || {}, { sessionKey: env.sessionKeyAddress });
-}));
-router.get('/v1/yield/auto/permissions', requireAuth, autoCall(async req => ({ permissions: await yieldAuto.list(req.account) })));
-router.delete('/v1/yield/auto/permissions/:id', requireAuth, autoCall(req => yieldAuto.revoke(req.account, req.params.id)));
-
-// ── Save money: the governance assistant (Snapshot votes; summaries are a paid run; votes are signed by the wallet) ──
-const governance = require('../services/governance');
-const govCall = (fn, status = 200) => async (req, res) => {
-  try {
-    res.status(status).json(await fn(req));
-  } catch (err) {
-    if (err instanceof governance.GovernanceRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-const GOV_CHECKS = FREE_LIMITS.governance_check;
-router.post('/v1/governance/check', validated(claims.parseWallet), async (req, res, next) => {
-  const [subject, limit] = req.account ? [`account:${req.account.id}`, GOV_CHECKS.account] : [require('../privacy/ipKey').ipSubject(req.ip), GOV_CHECKS.anonymous];
-  if (!env.databaseUrl || await takeAllowance(subject, 'governance_check', limit)) return next();
-  res.status(429).json({ error: 'daily_limit', message: `Free checks are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
-}, govCall(req => governance.check(req.input.wallet, { accountId: req.account?.id || null })));
-router.post('/v1/governance/summary', paidRoute('governance_summary', {
-  validate: req => (claude.available() ? governance.parseProposalId(req.body) : { error: 'Summaries are not available yet: the AI key is not configured' }),
-  run: input => governance.summarize(input),
-}));
-router.post('/v1/governance/votes/prepare', services.gate('governance_votes'), validated(governance.parseVote), govCall(req => governance.prepareVote(req.input)));
-router.post('/v1/governance/votes', services.gate('governance_votes'), govCall(req => governance.submitVote(req.body || {}, { accountId: req.account?.id || null }), 201));
-// On-chain governors: votes and delegations are transactions the wallet sends; prepared and simulated here.
-const governorsSvc = require('../services/governors');
-const onchainCall = fn => async (req, res) => {
-  try { res.json(await fn(req)); } catch (err) {
-    if (err instanceof governorsSvc.GovernorRefused || err instanceof governance.GovernanceRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-router.post('/v1/governance/onchain/votes/prepare', validated(governance.parseOnchainVote), onchainCall(req => governorsSvc.prepareVote(req.input)));
-router.post('/v1/governance/onchain/delegate/prepare', validated(governance.parseDelegate), onchainCall(req => governorsSvc.prepareDelegate(req.input)));
-router.get('/v1/governance/governors', requireAuth, onchainCall(async req => ({ registry: governorsSvc.REGISTRY, governors: await governance.savedGovernors(req.account.id) })));
-router.post('/v1/governance/governors', requireAuth, onchainCall(req => governance.addGovernor(req.account.id, { chain: req.body?.chain, address: req.body?.address })));
-router.delete('/v1/governance/governors/:chain/:address', requireAuth, onchainCall(req => governance.removeGovernor(req.account.id, req.params.chain, req.params.address)));
-router.get('/v1/governance/spaces', requireAuth, govCall(async req => ({ spaces: await governance.savedSpaces(req.account.id) })));
-router.post('/v1/governance/spaces', requireAuth, govCall(req => governance.addSpace(req.account.id, req.body?.space), 201));
-router.delete('/v1/governance/spaces/:space', requireAuth, govCall(req => governance.removeSpace(req.account.id, req.params.space)));
-
-// ── Discover: rankings, categories, chains, trending and new tokens (free, cached), each with its safety facts ──
-const discover = require('../services/discover');
-const discoverCall = (parse, fn) => async (req, res) => {
-  const input = parse ? parse(req.query) : {};
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  try {
-    res.set('cache-control', 'public, max-age=60');
-    res.json(await fn(input, req));
-  } catch (err) {
-    if (err instanceof discover.DiscoverRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-const FLAGS_PER_DAY = FREE_LIMITS.discover_flags;
-
 // ── Launches: new tokens with their checks (free, cached); buying and selling goes through the Trade desk ──
 const launches = require('../services/launches');
 const launchCall = fn => async (req, res) => {
@@ -484,7 +316,7 @@ const launchCall = fn => async (req, res) => {
     res.set('cache-control', 'public, max-age=60');
     res.json(await fn(req));
   } catch (err) {
-    if (err instanceof launches.LaunchesRefused || err instanceof discover.DiscoverRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
+    if (err instanceof launches.LaunchesRefused || err instanceof require('../services/tokenSignals').TokenSignalsRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
     throw err;
   }
 };
@@ -521,65 +353,6 @@ router.get('/v1/tokens/:chain/:token/page', tokenPageCall(60, req => tokenPage.p
 router.get('/v1/tokens/:chain/:token/trades', tokenPageCall(10, req => tokenPage.trades(req.params)));
 // 10 seconds in the browser, under the charts' quickest refresh (1-minute candles: every 20 seconds), as the perps charts'.
 router.get('/v1/tokens/:chain/:token/candles', tokenPageCall(10, req => tokenPage.candles({ ...req.params, size: req.query.size })));
-router.get('/v1/discover/dapps', discoverCall(discover.parseDapps, input => discover.dapps(input)));
-router.get('/v1/discover/categories', discoverCall(q => (q.chain && !discover.CHAIN_NAMES[q.chain] ? { error: 'unknown chain' } : { chain: q.chain || null }), input => discover.categories(input)));
-router.get('/v1/discover/chains', discoverCall(null, () => discover.chainList()));
-router.get('/v1/discover/tokens', discoverCall(discover.parseTokens, input => discover.tokens(input)));
-router.get('/v1/discover/flags', async (req, res, next) => {
-  const input = discover.parseFlags(req.query);
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  const [subject, limit] = req.account ? [`account:${req.account.id}`, FLAGS_PER_DAY.account] : [require('../privacy/ipKey').ipSubject(req.ip), FLAGS_PER_DAY.anonymous];
-  if (env.databaseUrl && !(await takeAllowance(subject, 'discover_flags', limit))) {
-    return res.status(429).json({ error: 'daily_limit', message: `Free flags are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}. The quick check is always available.` });
-  }
-  res.json(await discover.flags(input));
-});
-
-// ── Markets: DeFi in numbers, stablecoins and their pegs, the largest tokens (free, cached) ──
-const markets = require('../services/markets');
-const marketsCall = fn => async (req, res) => {
-  try {
-    res.set('cache-control', 'public, max-age=60');
-    res.json(await fn(req));
-  } catch (err) {
-    if (err instanceof markets.MarketsRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-router.get('/v1/markets/overview', marketsCall(() => markets.overview()));
-router.get('/v1/markets/stablecoins', marketsCall(() => markets.stablecoinList()));
-router.get('/v1/markets/tokens', marketsCall(() => markets.tokens()));
-
-// ── Opportunities: live incentive campaigns (Merkl), each with what it would cost to take part (free, cached) ──
-const opportunities = require('../services/opportunities');
-router.get('/v1/opportunities/campaigns', async (req, res) => {
-  const input = opportunities.parseCampaigns(req.query);
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  try {
-    res.set('cache-control', 'public, max-age=60');
-    res.json(await opportunities.campaigns(input));
-  } catch (err) {
-    if (err instanceof opportunities.OpportunitiesRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-});
-
-// ── Agents: onchain AI-agent protocols, and the x402 services agents can pay per call (free, cached) ──
-const agents = require('../services/agents');
-const agentsCall = (parse, fn) => async (req, res) => {
-  const input = parse(req.query);
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  try {
-    res.set('cache-control', 'public, max-age=300');
-    res.json(await fn(input));
-  } catch (err) {
-    if (err instanceof agents.AgentsRefused || err instanceof discover.DiscoverRefused) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-router.get('/v1/agents/protocols', agentsCall(agents.parseProtocols, input => agents.protocols(input)));
-router.get('/v1/agents/x402', agentsCall(agents.parseX402, input => agents.x402Services(input)));
-
 // ── Portfolio: what a wallet holds on six chains, its value, and the facts on each holding (free, a daily limit) ──
 const portfolio = require('../services/portfolio');
 const PORTFOLIO_PER_DAY = FREE_LIMITS.portfolio;
@@ -697,14 +470,14 @@ router.post('/v1/newsletter/unsubscribe', async (req, res) => {
   res.status(ok ? 200 : 400).json(ok ? { ok: true } : { error: 'bad_link', message: 'That unsubscribe link isn\'t valid.' });
 });
 
-// ── Home: what a pasted address is, and a wallet's free checks from every desk at once ──
+// ── Home: what a pasted address is ──
 const home = require('../services/home');
-const HOME_LIMITS = { lookup: FREE_LIMITS.home_lookup, checkup: FREE_LIMITS.home_checkup };
+const HOME_LIMITS = { lookup: FREE_LIMITS.home_lookup };
 const homeLimit = kind => async (req, res, next) => {
   const limits = HOME_LIMITS[kind];
   const [subject, limit] = req.account ? [`account:${req.account.id}`, limits.account] : [require('../privacy/ipKey').ipSubject(req.ip), limits.anonymous];
   if (!env.databaseUrl || await takeAllowance(subject, `home_${kind}`, limit)) return next();
-  res.status(429).json({ error: 'daily_limit', message: `Free ${kind === 'lookup' ? 'lookups' : 'checkups'} are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
+  res.status(429).json({ error: 'daily_limit', message: `Free lookups are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
 };
 const homeCall = fn => async (req, res) => {
   try {
@@ -715,25 +488,6 @@ const homeCall = fn => async (req, res) => {
   }
 };
 router.post('/v1/lookup', validated(home.parseQuery), homeLimit('lookup'), homeCall(req => home.identify(req.input)));
-router.post('/v1/checkup', services.gate('checkup'), validated(claims.parseWallet), homeLimit('checkup'), homeCall(req => home.checkup(req.input.wallet, { accountId: req.account?.id || null })));
-
-// ── The risk monitor (Safety Pro) ──
-const monitor = require('../services/monitor');
-const monitorCall = fn => async (req, res) => {
-  try {
-    res.json(await fn(req));
-  } catch (err) {
-    if (err instanceof monitor.MonitorRefused) {
-      return res.status(err.status).json({ error: err.status === 402 ? 'safety_pro_required' : 'refused', message: err.message, ...(err.offer ? { offer: err.offer } : {}) });
-    }
-    throw err;
-  }
-};
-router.get('/v1/monitor', requireAuth, monitorCall(req => monitor.list(req.account.id)));
-router.post('/v1/monitor/wallets', requireAuth, monitorCall(req => monitor.watch(req.account.id, req.body || {})));
-router.delete('/v1/monitor/wallets/:id', requireAuth, monitorCall(req => monitor.unwatch(req.account.id, req.params.id)));
-router.get('/v1/monitor/alerts', requireAuth, monitorCall(async req => ({ alerts: await monitor.alerts(req.account.id, { unreadOnly: req.query.unread === '1' }) })));
-router.post('/v1/monitor/alerts/read', requireAuth, monitorCall(req => monitor.markRead(req.account.id, req.body?.ids)));
 
 // ── AI agents: each agent's switch, schedule and settings; the runs happen in the worker ──
 const myAgents = require('../services/myAgents');
@@ -802,6 +556,10 @@ const channelCall = fn => async (req, res) => {
     throw err;
   }
 };
+// The inbox: every alert raised for the account, newest first.
+const alertInbox = require('../alerts/inbox');
+router.get('/v1/alerts', requireAuth, async (req, res) => res.json({ alerts: await alertInbox.alerts(req.account.id, { unreadOnly: req.query.unread === '1' }), unread: await alertInbox.unread(req.account.id) }));
+router.post('/v1/alerts/read', requireAuth, async (req, res) => res.json(await alertInbox.markRead(req.account.id, req.body?.ids)));
 router.get('/v1/alerts/channels', requireAuth, channelCall(req => alertChannels.list(req.account.id)));
 router.post('/v1/alerts/channels/telegram', requireAuth, (req, res, next) => {
   // No blocks by default; an admin can set some (compliance/regions.js "telegram").
@@ -819,35 +577,15 @@ router.post('/v1/telegram/webhook', channelCall(req => alertChannels.telegramUpd
 // Links from emails: they land on the page with the outcome.
 router.get('/v1/alerts/confirm-email', async (req, res) => {
   const ok = await alertChannels.confirmEmail(req.query.code);
-  res.redirect(302, `/safety?email=${ok ? 'confirmed' : 'expired'}#monitor-card`);
+  res.redirect(302, `/safety?email=${ok ? 'confirmed' : 'expired'}#alerts-card`);
 });
 const unsubscribe = async (req, res) => {
   const ok = await alertChannels.unsubscribe(req.query.c, req.query.t);
   if (req.method === 'POST') return res.status(ok ? 200 : 400).json({ ok });
-  res.redirect(302, `/safety?email=${ok ? 'unsubscribed' : 'bad-link'}#monitor-card`);
+  res.redirect(302, `/safety?email=${ok ? 'unsubscribed' : 'bad-link'}#alerts-card`);
 };
 router.get('/v1/alerts/unsubscribe', unsubscribe);
 router.post('/v1/alerts/unsubscribe', unsubscribe); // one-click unsubscribe (RFC 8058)
-
-// ── The pre-sign check (the extension calls it before a wallet signs) ──
-const presign = require('../services/presign');
-router.post('/v1/presign/check', paidRoute('presign_check', {
-  validate: req => { try { return presign.parse(req.body); } catch (err) { if (err instanceof presign.PresignRefused) return { error: err.message }; throw err; } },
-  run: input => presign.check(input),
-  record: input => ({ method: input.method, chain_id: input.chainId }), // not what was signed, nor where
-}));
-
-// ── Linking the browser extension ──
-const extensionTokens = require('../auth/extensionTokens');
-router.post('/v1/extension/tokens', requireAuth, async (req, res) => {
-  if (req.account.scope) return res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to link the extension.' });
-  res.status(201).json(await extensionTokens.issue(req.account, req.body?.label));
-});
-router.get('/v1/extension/tokens', requireAuth, async (req, res) => res.json({ tokens: await extensionTokens.list(req.account.id) }));
-router.delete('/v1/extension/tokens/:jti', requireAuth, async (req, res) => {
-  const ok = await extensionTokens.revoke(req.account.id, req.params.jti);
-  res.status(ok ? 200 : 404).json(ok ? { ok } : { error: 'not_found' });
-});
 
 router.use(require('./trading'));
 router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Watch exits on Solana (the order program)

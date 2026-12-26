@@ -14,7 +14,7 @@ const USER = '0x' + 'ab'.repeat(20);
 const SECRET = 'etherscan-secret-value-123';
 
 test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, ETHERSCAN_API_KEY: SECRET, PROVIDER_DAILY_LIMITS: '{"coingecko":100}' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, ETHERSCAN_API_KEY: SECRET, PROVIDER_DAILY_LIMITS: '{"merkl":100}' });
   delete process.env.RESEND_API_KEY;
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
   const db = require('../src/config/db');
@@ -38,8 +38,8 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
 
   /* ── external services ── */
   const usage = require('../src/providers/usage');
-  await usage.track('coingecko', async () => 'ok');
-  await assert.rejects(usage.track('coingecko', async () => { throw new Error('upstream 500 apikey=abc123'); }));
+  await usage.track('merkl', async () => 'ok');
+  await assert.rejects(usage.track('merkl', async () => { throw new Error('upstream 500 apikey=abc123'); }));
   // Usage and job runs are written in the background: wait for the rows, not a fixed time (a slow runner took longer).
   const until = async (sql, ok) => {
     for (let i = 0; i < 100; i++) {
@@ -47,26 +47,26 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
       await new Promise(r => setTimeout(r, 50));
     }
   };
-  await until(`SELECT calls, errors FROM provider_usage WHERE provider = 'coingecko'`, r => r[0]?.calls === 2 && r[0]?.errors === 1);
+  await until(`SELECT calls, errors FROM provider_usage WHERE provider = 'merkl'`, r => r[0]?.calls === 2 && r[0]?.errors === 1);
   const list = await call('GET', '/v1/admin/providers');
   assert.equal(list.status, 200);
   assert.ok(!list.text.includes(SECRET), 'a key is never sent');
   const eth = list.body.providers.find(p => p.name === 'etherscan');
   assert.deepEqual(eth.keys, [{ name: 'ETHERSCAN_API_KEY', set: true }]);
   assert.deepEqual(list.body.providers.find(p => p.name === 'resend').keys, [{ name: 'RESEND_API_KEY', set: false }]);
-  const cg = list.body.providers.find(p => p.name === 'coingecko');
+  const cg = list.body.providers.find(p => p.name === 'merkl');
   assert.equal(cg.calls_today, 2);
   assert.equal(cg.errors_today, 1);
   assert.equal(cg.last_error, 'upstream 500 apikey=…', 'a key in an error is cut out');
   assert.equal(cg.limit, 100);
 
-  assert.equal((await call('PUT', '/v1/admin/providers/coingecko', { off: true, reason: 'abuse test' })).status, 200);
-  await assert.rejects(usage.track('coingecko', async () => 'never called'), e => e.isProviderLimit && /switched off in the admin panel/.test(e.message), 'callers see a refusal, so their fallback runs');
-  await call('PUT', '/v1/admin/providers/coingecko', { off: false, daily_limit: 2, reason: 'tighter' });
-  await assert.rejects(usage.track('coingecko', async () => 'x'), e => e.isProviderLimit, 'the admin\'s daily limit replaces the setting\'s');
-  assert.equal((await call('PUT', '/v1/admin/providers/coingecko', { daily_limit: 0, reason: 'zero' })).status, 400);
+  assert.equal((await call('PUT', '/v1/admin/providers/merkl', { off: true, reason: 'abuse test' })).status, 200);
+  await assert.rejects(usage.track('merkl', async () => 'never called'), e => e.isProviderLimit && /switched off in the admin panel/.test(e.message), 'callers see a refusal, so their fallback runs');
+  await call('PUT', '/v1/admin/providers/merkl', { off: false, daily_limit: 2, reason: 'tighter' });
+  await assert.rejects(usage.track('merkl', async () => 'x'), e => e.isProviderLimit, 'the admin\'s daily limit replaces the setting\'s');
+  assert.equal((await call('PUT', '/v1/admin/providers/merkl', { daily_limit: 0, reason: 'zero' })).status, 400);
   assert.equal((await call('PUT', '/v1/admin/providers/nope', { off: true, reason: 'nothing' })).status, 404);
-  assert.equal((await call('PUT', '/v1/admin/providers/coingecko', { daily_usd: 5, reason: 'wrong' })).status, 400, 'only Claude has a budget');
+  assert.equal((await call('PUT', '/v1/admin/providers/merkl', { daily_usd: 5, reason: 'wrong' })).status, 400, 'only Claude has a budget');
   assert.equal((await call('POST', '/v1/admin/providers/goplus/test')).status, 400, 'no test call for it');
   require('../src/admin/providers').KNOWN.telegram.test = async () => { throw new Error('Telegram getMe: Unauthorized token=zzz'); };
   const tg = await call('POST', '/v1/admin/providers/telegram/test');
@@ -89,7 +89,7 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   await credits.add(user.id, 2000, 'deposit', 'deposit:base:0xtx:0');
   await credits.add(user.id, 900, 'deposit', 'nowpayments:7');
   await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), NULL, 'token_report', 'x402', 300, 'succeeded'), (gen_random_uuid(), $1, 'token_report', 'credits', 300, 'failed')`, [user.id]);
-  const runId = (await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), $1, 'approval_cleanup', 'credits', 100, 'succeeded') RETURNING id`, [user.id])).rows[0].id;
+  const runId = (await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), $1, 'launch_check', 'credits', 100, 'succeeded') RETURNING id`, [user.id])).rows[0].id;
   await credits.spend(user.id, 100, 'run', `run:${runId}`);
   const x402Run = (await db.query(`SELECT id FROM runs WHERE payment_method = 'x402'`)).rows[0].id;
   const dash = (await call('GET', '/v1/admin/dashboard?days=7')).body;
@@ -102,15 +102,15 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   /* ── health ── */
   const jobs = require('../src/admin/jobs');
   await jobs.run('alerts', async () => {});
-  await jobs.run('monitor', async () => { throw new Error('RPC down'); });
-  await until(`SELECT name FROM job_runs WHERE name IN ('alerts', 'monitor')`, r => r.length === 2);
+  await jobs.run('agents', async () => { throw new Error('RPC down'); });
+  await until(`SELECT name FROM job_runs WHERE name IN ('alerts', 'agents')`, r => r.length === 2);
   const health = (await call('GET', '/v1/admin/health')).body;
   assert.equal(health.jobs.find(j => j.name === 'alerts').state, 'ok');
-  assert.equal(health.jobs.find(j => j.name === 'monitor').state, 'late', 'it never worked, so it is late');
-  assert.equal(health.jobs.find(j => j.name === 'monitor').last_error, 'RPC down');
+  assert.equal(health.jobs.find(j => j.name === 'agents').state, 'late', 'it never worked, so it is late');
+  assert.equal(health.jobs.find(j => j.name === 'agents').last_error, 'RPC down');
   assert.equal(health.jobs.find(j => j.name === 'research').state, 'never');
-  assert.ok(health.problems.includes('monitor: hasn\'t run'));
-  assert.ok(health.problems.includes('coingecko: switched off') === false && health.problems.includes('claude: switched off'));
+  assert.ok(health.problems.includes('agents: hasn\'t run'));
+  assert.ok(health.problems.includes('merkl: switched off') === false && health.problems.includes('claude: switched off'));
 
   /* ── accounts ── */
   const look = (await call('GET', `/v1/admin/accounts/${USER}`)).body;
@@ -142,12 +142,12 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   // The built pages show it from /v1/site, as text (public/common.js); the server-rendered ones get it as escaped HTML.
   assert.deepEqual((await call('GET', '/v1/site')).body.banner, { text: 'Maintenance <b>tonight</b> 22:00 UTC', level: 'warn', link: '/about' });
   assert.match(await (await fetch(base + '/privacy')).text(), /<div data-banner><\/div>/);
-  const digest = await (await fetch(base + '/agents/wallet-checkup')).text();
+  const digest = await (await fetch(base + '/agents/token-watch')).text();
   assert.match(digest, /<div class="site-banner warn" role="status"><div class="wrap">Maintenance &lt;b&gt;tonight&lt;\/b&gt; 22:00 UTC <a href="\/about">More<\/a><\/div><\/div>/, 'plain text, escaped');
   assert.match((await call('PUT', '/v1/admin/banner', { text: 'x', link: '//evil.example', reason: 'test' })).body.message, /page on RektBull/, 'never another host');
   await call('PUT', '/v1/admin/banner', { text: '', reason: 'done' });
   assert.equal((await call('GET', '/v1/site')).body.banner, null);
-  const after = await (await fetch(base + '/agents/wallet-checkup')).text();
+  const after = await (await fetch(base + '/agents/token-watch')).text();
   assert.ok(!after.includes('site-banner') && !after.includes('<!--#banner-->'));
 
   /* ── tools: the airdrop list, switched with a log row ── */

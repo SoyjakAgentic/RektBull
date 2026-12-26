@@ -52,7 +52,7 @@ export default defineConfig({
       chainId: 84532,
       forking: { url: BASE_SEPOLIA_RPC },
     },
-    // The Yield Router's tests run on a copy of Base mainnet, against the real Aave, Compound and Spark.
+    // A copy of Base mainnet, for the tests that run against the real launchpads and DEXes.
     baseMainnetFork: {
       type: 'edr-simulated',
       chainType: 'l1',

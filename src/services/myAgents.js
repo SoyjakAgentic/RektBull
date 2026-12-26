@@ -2,12 +2,9 @@
  * AI agents: the jobs that run for you, each with an on switch, a schedule
  * and alerts (Telegram, email, browser push, through src/alerts/dispatch).
  *
- * Every agent runs a check a desk already has; nothing is built twice. Three
- * agents are new schedules run here (the wallet checkup, the claim assistant
- * and the token watch). Four were already running elsewhere and only take
- * their switch (and, for the wallet guardian, its schedule) from here: the
- * wallet guardian (services/monitor), DAO votes (services/governance), the
- * yield watch (yield/risk) and the trading agent's exits (trade/exits).
+ * Every agent runs a check a desk already has; nothing is built twice. Some
+ * run on a schedule here (runs_here); the others run where they always did and
+ * only take their switch from here (the trading agent's exits: trade/exits).
  *
  * What an agent never does: decide a fact, sign, or move money. Alerts carry
  * the reasons with their sources; a check that couldn't run says so.
@@ -15,7 +12,6 @@
 const db = require('../config/db');
 const logger = require('../config/logger');
 const passes = require('../payments/passes');
-const { SAFETY_PRO } = require('../payments/catalog');
 const agentStates = require('../admin/agentStates');
 
 class AgentsRefused extends Error {
@@ -52,24 +48,6 @@ const RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
  */
 const AGENTS = [
   {
-    id: 'wallet_checkup', name: 'Wallet Checkup', was: 'Crypto Assistant', desk: { name: 'Home', href: '/' },
-    does: 'Runs the free checkup on your wallet: approvals worth revoking, unclaimed rewards, idle stablecoins and ETH, and DAO votes. Sends you the result, with each part\'s source.',
-    alerts: 'A summary after each run (weekly), or only when something changed (daily).',
-    plan: 'free', every: [24, 168], default_every: 168, default_on: false, runs_here: true, wallets: 'signed_in',
-  },
-  {
-    id: 'wallet_guardian', name: 'Wallet Guardian', was: 'Wallet Guardian', desk: { name: 'Safety', href: '/safety#monitor-card' },
-    does: 'Watches up to 3 wallets for new risky approvals, spenders that get flagged, contracts you approved that had their code replaced, and stablecoins you hold going off peg.',
-    alerts: 'Each new risk, once, with the reasons and their sources.',
-    plan: 'pro', every: [12, 24], default_every: SAFETY_PRO.monitor.every_hours, default_on: true, runs_here: false, wallets: 'watched',
-  },
-  {
-    id: 'claim_assistant', name: 'Claim Assistant', was: 'Airdrop Claim Assistant', desk: { name: 'Find money', href: '/find' },
-    does: 'Re-checks your wallet for unclaimed airdrops and rewards (Merkl campaigns and the airdrops RektBull adds), each verified onchain. When you claim, your wallet signs.',
-    alerts: 'When something new becomes claimable.',
-    plan: 'free', every: [24, 168], default_every: 24, default_on: false, runs_here: true, wallets: 'signed_in_and_watched',
-  },
-  {
     id: 'token_watch', name: 'Token Watch', was: 'Pre-Trade Safety Check', desk: { name: 'Safety', href: '/safety#check-card' },
     does: `Re-checks up to ${TOKEN_WATCH_MAX} tokens you hold or plan to buy, every day: can it still be sold, did its tax or owner powers change, did GoPlus flag it.`,
     alerts: 'When a token gets a new medium, high or critical flag.',
@@ -80,18 +58,6 @@ const AGENTS = [
     does: `Checks up to ${LAUNCH_SAFETY_MAX} new tokens for a bundled launch: early buyers funded from the same wallet, links back to the deployer, and how much they bought. Then keeps watching those wallets.`,
     alerts: 'When a bundle is found, and when its wallets start selling.',
     plan: 'pro', every: [6, 24], default_every: 6, default_on: false, runs_here: true, wallets: 'none',
-  },
-  {
-    id: 'dao_votes', name: 'DAO Votes', was: 'DAO Governance Digest', desk: { name: 'Governance', href: '/governance' },
-    does: 'Watches the DAOs your watched wallets can vote in, on Snapshot and onchain governors, and writes a plain-English summary of any proposal on request.',
-    alerts: 'When a vote opens that you can cast, and a day before it closes if you haven\'t voted.',
-    plan: 'pro', every: [], default_every: 1, default_on: true, runs_here: false, wallets: 'watched',
-  },
-  {
-    id: 'yield_watch', name: 'Yield Watch', was: 'Yield Rebalance Advisor', desk: { name: 'Find money', href: '/find#yield-card' },
-    does: 'Watches the lending venues your watched wallets use (Aave v3, Compound v3, Spark) for exploits, runs, frozen markets and broken oracles. Proposals to move are prepared on the desk for your wallet to sign.',
-    alerts: 'When a venue you hold turns risky, with "withdraw now" when it\'s critical.',
-    plan: 'pro', every: [], default_every: 1 / 12, default_on: true, runs_here: false, wallets: 'watched',
   },
   {
     id: 'meme_watch', name: 'Meme Watch', was: 'Meme Coin Trader (alerts and a ready-made sell)', desk: { name: 'Launches', href: '/launches' },
@@ -169,10 +135,9 @@ async function everyHours(accountId, agentId) {
 
 /** Each agent with this account's switch, schedule, status and last run. */
 async function list(accountId) {
-  const [rows, pro, watched, unread, channels] = await Promise.all([
+  const [rows, pro, unread, channels] = await Promise.all([
     rowsFor(accountId),
     passes.covering(accountId, 'risk_monitor'),
-    db.query('SELECT count(*)::int AS n FROM monitored_wallets WHERE account_id = $1', [accountId]),
     db.query('SELECT count(*)::int AS n FROM monitor_alerts WHERE account_id = $1 AND read_at IS NULL', [accountId]),
     db.query('SELECT kind FROM alert_channels WHERE account_id = $1 AND verified_at IS NOT NULL AND disabled_at IS NULL', [accountId]),
   ]);
@@ -187,7 +152,6 @@ async function list(accountId) {
     let status;
     if (c.state === 'off') status = { state: 'paused', text: 'Paused by RektBull for now; your settings are kept' };
     else if (a.plan === 'pro' && !pro) status = { state: 'needs_pro', text: 'Part of Safety Pro' };
-    else if (a.wallets === 'watched' && !watched.rows[0].n) status = { state: 'needs_wallets', text: 'Watch a wallet on the Safety page first' };
     else if (a.id === 'trading_agent' && !trading.rows[0].n) status = { state: 'needs_setup', text: 'Set limits on the Trade desk first' };
     else if (TOKEN_LISTS[a.id] && a.id !== 'graduation_watch' && !(r?.settings?.tokens || []).length) status = { state: 'needs_setup', text: 'Add a token to watch' };
     else if (a.id === 'wallet_tracker' && !followed.rows[0].n) status = { state: 'needs_setup', text: 'Follow a wallet on the Launches page' };
@@ -200,7 +164,7 @@ async function list(accountId) {
     };
   });
   return {
-    agents, safety_pro: !!pro, ...(pro ? { pro_until: pro.ends_at } : {}), watched_wallets: watched.rows[0].n,
+    agents, safety_pro: !!pro, ...(pro ? { pro_until: pro.ends_at } : {}),
     unread_alerts: unread.rows[0].n, alert_channels: [...new Set(channels.rows.map(c => c.kind))],
   };
 }
@@ -291,12 +255,6 @@ async function update(accountId, agentId, body = {}) {
       current?.settings?.tokens === undefined ? null : JSON.stringify(current.settings.tokens)],
   );
   if (!rowCount) throw new AgentsRefused(STALE_LIST(a), 409);
-  if (agentId === 'wallet_guardian' && enabled && current && !current.enabled) {
-    await db.query(`UPDATE monitored_wallets SET next_check_at = now(), last_error = NULL WHERE account_id = $1`, [accountId]);
-  } else if (agentId === 'wallet_guardian' && body.every_hours !== undefined) {
-    // The monitor's own schedule: the next check comes no later than the new interval.
-    await db.query('UPDATE monitored_wallets SET next_check_at = LEAST(next_check_at, COALESCE(last_checked_at, now()) + make_interval(hours => $2)) WHERE account_id = $1', [accountId, every]);
-  }
   return (await list(accountId)).agents.find(x => x.id === agentId);
 }
 
@@ -384,7 +342,7 @@ const RUNNERS = {
   async meme_watch({ account, row }) {
     const ls = require('./launchSafety');
     const dexscreener = require('../providers/dexscreener');
-    const discover = require('./discover');
+    const tokenSignals = require('./tokenSignals');
     const { CHAINS } = require('./launches');
     const { TRADE_CHAINS } = require('../trade/chains');
     const settings = await require('../trade/rules').settingsFor(account.id);
@@ -473,7 +431,7 @@ const RUNNERS = {
         // what the mint says (a freeze or mint authority set again, or still set).
         const f = pos.chain === 'solana'
           ? { ...((await require('./solanaLaunches').mintFlags([pos.token]))[pos.token] || { not_checked: 'the mint couldn\'t be read' }) }
-          : await discover.flags(token);
+          : await tokenSignals.flags(token);
         const flagSource = pos.chain === 'solana' ? 'Solana RPC (the mint)' : 'GoPlus';
         if (f.not_checked) notChecked.push(`${name()}: ${flagSource} ${f.not_checked}`);
         else {
@@ -522,70 +480,6 @@ const RUNNERS = {
     return {
       alerts, snapshot: { positions: now },
       result: { text: held.length ? `${held.length} token${held.length === 1 ? '' : 's'} watched` : 'No tokens bought through RektBull to watch yet', not_checked: notChecked.slice(0, 10) },
-    };
-  },
-
-  /** The free checkup on the signed-in wallet. Weekly: a summary every run. Daily: only when the headlines changed. */
-  async wallet_checkup({ account, row, every }) {
-    if (!account.wallet) {
-      return { alerts: [], snapshot: row?.snapshot || {}, result: { text: 'The checkup reads EVM chains: link an EVM wallet to your account to have it checked.', not_checked: ['Wallet checkup'] } };
-    }
-    const r = await require('./home').checkup(account.wallet, { accountId: account.id });
-    const headlines = r.parts.map(p => `${p.id}:${p.status}:${p.headline}`).sort().join('|');
-    const actionable = r.parts.filter(p => ['bad', 'warn', 'good'].includes(p.status));
-    const unknown = r.parts.filter(p => !p.ok);
-    const changed = row?.snapshot?.headlines !== headlines;
-    const alerts = [];
-    if (every >= 168 || changed) {
-      const worst = r.parts.some(p => p.status === 'bad') ? 'high' : actionable.length ? 'medium' : 'low';
-      alerts.push({
-        kind: 'checkup', severity: worst, dedupe: `checkup:${account.wallet}:${r.checked_at.slice(0, 13)}`,
-        title: actionable.length ? `Your wallet checkup: ${actionable.map(p => p.headline.charAt(0).toLowerCase() + p.headline.slice(1)).join('; ')}` : 'Your wallet checkup: nothing to act on in the sources checked',
-        detail: {
-          reasons: [
-            ...r.parts.filter(p => p.ok).map(p => ({ text: `${p.title}: ${p.headline}.`, source: p.source })),
-            ...unknown.map(p => ({ text: `${p.title}: couldn't be checked (${p.reason}).`, source: 'RektBull' })),
-          ],
-          parts: r.parts.map(p => ({ id: p.id, status: p.status, headline: p.headline, href: p.href })),
-        },
-      });
-    }
-    return {
-      alerts: alerts.map(a => ({ ...a, wallet: account.wallet })),
-      snapshot: { headlines },
-      result: { text: r.parts.map(p => `${p.title}: ${p.headline}`).join(' · '), not_checked: unknown.map(p => p.title) },
-    };
-  },
-
-  /** New claimable rewards on the signed-in wallet and the watched ones. Each item is alerted once per amount. */
-  async claim_assistant({ account, row }) {
-    const wallets = await walletsFor(account, 'signed_in_and_watched');
-    const claims = require('./claims');
-    const seen = { ...(row?.snapshot?.seen || {}) };
-    const alerts = [];
-    const notChecked = [];
-    let claimable = 0, usd = 0;
-    for (const w of wallets) {
-      let c;
-      try { c = await claims.check(w, { accountId: account.id }); } catch (err) { notChecked.push(`${w}: ${err.message}`); continue; }
-      for (const n of c.not_checked) notChecked.push(`${n.check} (${n.reason})`);
-      for (const i of c.items.filter(x => x.status === 'claimable')) {
-        claimable++; usd += i.claimable_usd || 0;
-        const key = `${w}:${i.id}`;
-        const amount = String(i.claimable_raw ?? '');
-        if (seen[key] === amount) continue;
-        seen[key] = amount;
-        const worth = i.claimable_usd ? ` worth $${i.claimable_usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '';
-        alerts.push({
-          kind: 'claimable', severity: 'medium', wallet: w, dedupe: `claim:${key}:${amount}`,
-          title: `You can claim ${i.name}${worth}`,
-          detail: { reasons: [{ text: `${i.name} on ${claims.CHAIN_NAMES?.[i.chain] || i.chain}, verified onchain. Claim from your own wallet; checking is free.`, source: i.source_label }], item: { id: i.id, chain: i.chain } },
-        });
-      }
-    }
-    return {
-      alerts, snapshot: { seen },
-      result: { text: claimable ? `${claimable} unclaimed${usd ? ` worth $${Math.round(usd * 100) / 100}` : ''} across ${wallets.length} wallet${wallets.length === 1 ? '' : 's'}` : `Nothing unclaimed in the sources checked (${wallets.length} wallet${wallets.length === 1 ? '' : 's'})`, not_checked: notChecked.slice(0, 10) },
     };
   },
 
@@ -688,14 +582,6 @@ const RUNNERS = {
     };
   },
 };
-
-async function walletsFor(account, which) {
-  const own = account.wallet ? [account.wallet.toLowerCase()] : []; // a Solana-only account has no EVM wallet of its own
-  if (which === 'signed_in') return own;
-  if (!(await passes.covering(account.id, 'risk_monitor'))) return own;
-  const { rows } = await db.query('SELECT wallet FROM monitored_wallets WHERE account_id = $1', [account.id]);
-  return [...new Set([...own, ...rows.map(r => r.wallet.toLowerCase())])];
-}
 
 /** Runs one agent for one account now, stores what it saw and raises its alerts. */
 async function runOne(row) {
