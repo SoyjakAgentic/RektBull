@@ -26,34 +26,43 @@ const pct = bps => `${Number(bps) / 100}%`;
 
 /**
  * The coin's controls as they stand for one user's hold: { owner_blocked, hold_blocked, hold_is_pool, buy_tax_bps,
- * sell_tax_bps }, kept 30 seconds. `read(chain, to, iface, fn, args)` is the caller's. A read that fails throws.
+ * sell_tax_bps }. `read(chain, to, iface, fn, args)` is the caller's. A read that fails throws. Kept 30 seconds for the
+ * exit checks' passes, every value read in the same 30 seconds (its taxes too, never one cached before); `fresh` reads
+ * them all now, for what's acted on: a buy, or a sale the warning alone would start.
  */
-async function controls(read, token, { owner, hold }) {
-  return cached(`virtuals:controls:${token}:${owner}:${hold}`, 30, async () => {
+async function controls(read, token, { owner, hold }, { fresh = false } = {}) {
+  const now = async () => {
     const [ownerBlocked, holdBlocked, holdIsPool, t] = await Promise.all([
       read('base', token, AGENT, 'blacklists', [owner]), read('base', token, AGENT, 'blacklists', [hold]),
-      read('base', token, AGENT, 'isLiquidityPool', [hold]), taxes(read, token),
+      read('base', token, AGENT, 'isLiquidityPool', [hold]), readTaxes(read, token),
     ]);
     return { owner_blocked: !!ownerBlocked, hold_blocked: !!holdBlocked, hold_is_pool: !!holdIsPool, ...t };
-  });
+  };
+  return fresh ? now() : cached(`virtuals:controls:${token}:${owner}:${hold}`, 30, now);
 }
 
-/** The coin's taxes alone (for the checks before any budget's buy): { buy_tax_bps, sell_tax_bps }, kept 30 seconds. */
-async function taxes(read, token) {
-  return cached(`virtuals:taxes:${token}`, 30, async () => {
-    const [buyTax, sellTax] = await Promise.all([read('base', token, AGENT, 'projectBuyTaxBasisPoints'), read('base', token, AGENT, 'projectSellTaxBasisPoints')]);
-    return { buy_tax_bps: Number(buyTax), sell_tax_bps: Number(sellTax) };
-  });
+async function readTaxes(read, token) {
+  const [buyTax, sellTax] = await Promise.all([read('base', token, AGENT, 'projectBuyTaxBasisPoints'), read('base', token, AGENT, 'projectSellTaxBasisPoints')]);
+  return { buy_tax_bps: Number(buyTax), sell_tax_bps: Number(sellTax) };
 }
 
-/** What's changed from Virtuals' usual, in plain words: [{ id, text }], empty when nothing has. */
+/**
+ * The coin's taxes alone, for the checks before any budget's buy: { buy_tax_bps, sell_tax_bps }, kept 30 seconds. Each
+ * budget's buy reads its hold's controls, taxes included, again then (controls with `fresh`).
+ */
+const taxes = (read, token) => cached(`virtuals:taxes:${token}`, 30, () => readTaxes(read, token));
+
+/**
+ * What's changed from Virtuals' usual, in plain words: [{ id, text }], empty when nothing has. Each id names the value
+ * seen (a tax with its rate), so a change of it is a new warning, and the same reading seen again isn't.
+ */
 function warnings(c) {
   const out = [];
   if (c.owner_blocked) out.push({ id: 'owner_blocked', text: 'Virtuals\' token admin has blocked your wallet from receiving the coin, so it can\'t be withdrawn from your hold' });
   if (c.hold_blocked) out.push({ id: 'hold_blocked', text: 'Virtuals\' token admin has blocked your hold from receiving the coin' });
-  if (c.hold_is_pool) out.push({ id: 'hold_is_pool', text: `Virtuals' token admin has marked your hold a "liquidity pool", so every transfer of the coin out of it pays its buy tax (${pct(c.buy_tax_bps)} now)` });
-  if (c.buy_tax_bps > USUAL_TAX_BPS) out.push({ id: 'buy_tax', text: `its tax on buys is ${pct(c.buy_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}` });
-  if (c.sell_tax_bps > USUAL_TAX_BPS) out.push({ id: 'sell_tax', text: `its tax on sales is ${pct(c.sell_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}` });
+  if (c.hold_is_pool) out.push({ id: `hold_is_pool_${c.buy_tax_bps}`, text: `Virtuals' token admin has marked your hold a "liquidity pool", so every transfer of the coin out of it pays its buy tax (${pct(c.buy_tax_bps)} now)` });
+  if (c.buy_tax_bps > USUAL_TAX_BPS) out.push({ id: `buy_tax_${c.buy_tax_bps}`, text: `its tax on buys is ${pct(c.buy_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}` });
+  if (c.sell_tax_bps > USUAL_TAX_BPS) out.push({ id: `sell_tax_${c.sell_tax_bps}`, text: `its tax on sales is ${pct(c.sell_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}` });
   return out;
 }
 

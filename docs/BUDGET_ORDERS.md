@@ -466,14 +466,19 @@ their hold (`blacklists`), whether the hold is one of its "liquidity pools"
 `projectSellTaxBasisPoints`; 1% each way on every coin read):
 - before a budget buys a Virtuals coin: a tax above 1% fails the coin's checks
   (the check `virtuals_controls`, naming the coin's contract as its source), and
-  a blocked wallet or hold, or a hold made a pool, stops that budget's buy. A read
-  that fails stops the buy too;
+  each budget's buy reads its hold's controls again, then and there (never from the
+  cache): a blocked wallet or hold, a hold made a pool, or a tax above 1% stops that
+  budget's buy. A read that fails stops the buy too. A graduation every budget
+  skipped shows as skipped, with why, never as bought;
 - at every exit check of a Virtuals coin a budget holds (every pass, as the other
-  exits): any of them sells the position now (`virtuals_controls`), while a sale
-  still works (a sale pays VIRTUAL, which the coin doesn't control), never below
-  the floor, and the user is told once per change. Their wallet blocked, they
-  aren't told to withdraw, since they can't. A read that fails leaves the usual
-  exit rules.
+  exits; each reading kept at most 30 seconds): any of them, read again then to
+  confirm it, sells the position now (`virtuals_controls`), while a sale still works
+  (a sale pays VIRTUAL, which the coin doesn't control), never below the floor. The
+  user is told what happened, once for each reading (a tax that changes again is a
+  new notice): the sale sent, the contract refusing it now, or the sale held at the
+  floor. Their wallet blocked, they aren't told to withdraw, since they can't. A read
+  that fails leaves the usual exit rules. Each notice is queued to the user's alert
+  channels in the same transaction that saves it.
 
 That watch is the trade service's rule, not the contract's, and the page says so:
 a blacklist emits no event and Virtuals can act within one block, so it lowers

@@ -309,7 +309,7 @@ async function update(accountId, agentId, body = {}) {
  * it to save one), so a switch-off or a pause either comes first, and nothing is saved, or waits for it (#236 review);
  * and an alert whose queueing fails isn't saved at all.
  */
-async function raise(accountId, alerts, { whileOn } = {}) {
+async function raise(accountId, alerts, { whileOn, atomic = false } = {}) {
   if (whileOn) {
     let n = 0;
     for (const a of alerts) {
@@ -326,6 +326,16 @@ async function raise(accountId, alerts, { whileOn } = {}) {
       });
     }
     return n;
+  }
+  if (atomic) {
+    // The alert and its deliveries in one transaction: never saved without being queued to the account's channels. A
+    // caller that raises it again on its next pass (the budgets' notices) uses this; one whose alert can stop being due
+    // keeps it stored and has it queued again later (Graduation Watch).
+    return db.tx(async client => {
+      const ids = await insertAlerts(client, accountId, alerts);
+      if (ids.length) await require('../alerts/dispatch').enqueue(ids, { client });
+      return ids.length;
+    });
   }
   const ids = await insertAlerts(db, accountId, alerts);
   if (ids.length) await require('../alerts/dispatch').enqueue(ids);

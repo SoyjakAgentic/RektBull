@@ -73,6 +73,7 @@ function standIn() {
             if (from?.toLowerCase() !== pos[1].toLowerCase()) throw revert('NotExecutor');
             if (BigInt(Math.floor(Date.now() / 1000)) > pos[5]) throw revert('SellEnded');
             if (amount > pos[7]) throw revert('OverPosition');
+            if (s.refuseSell) throw revert('NotExecutor'); // a test's stand-in for a sale the contract refuses now
             const gross = amount / (s.sellRate.get(token.toLowerCase()) ?? 1n);
             const delivered = gross - gross / 100n;
             const floor = tx.floorOf({ cost: pos[6], amount: pos[7], maxLossBps: pos[3] }, amount);

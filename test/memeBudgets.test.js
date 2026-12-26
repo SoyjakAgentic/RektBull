@@ -1092,6 +1092,18 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   assert.equal(BigInt(sniped.mcap_at_graduation), 18n * E18 * 10n ** 27n / (200_000_000n * E18), 'the pool\'s price times the supply');
   assert.ok(sniped.recheck.checks.find(c => c.check === 'liquidity').ok);
   assert.deepEqual(await budgets.fire('bsc', GRAD), { skipped: 'not a passed candidate that graduated, or already taken' }, 'once');
+  // A graduation every budget skipped is shown as skipped, with why, never as "Bought at graduation" (sniped).
+  const GRAD2 = '0x' + '8b'.repeat(20);
+  await db.query(`INSERT INTO meme_snipe_candidates (chain, token, symbol, launchpad, state, checks, checked_at, graduated_at) VALUES ('bsc', $1, 'GRAD2', 'fourmeme', 'passed', '[]', now(), now())`, [GRAD2]);
+  pads.set(GRAD2, 'graduated');
+  chain.hold(GRAD2, '0x' + '0'.repeat(40), 0n);
+  chain.pairs.set(`${GRAD2}:${WBNB}`, { pair: '0x' + '9b'.repeat(20), coinReserve: 200_000_000n * E18, quoteReserve: 18n * E18 });
+  chain.setBudget('bsc', 8n, { ...openedS, owner: ethers.ZeroAddress });
+  const none = await budgets.fire('bsc', GRAD2);
+  chain.setBudget('bsc', 8n, openedS);
+  assert.equal(none.sent, 0, JSON.stringify(none));
+  const { rows: [skipped] } = await db.query('SELECT state, reason FROM meme_snipe_candidates WHERE token = $1', [GRAD2]);
+  assert.deepEqual([skipped.state, skipped.reason], ['skipped', 'No budget bought it: the budget is gone (cancelled).']);
 
   // ── 6. Cancelling and withdrawing: the user's own calls; a cancelled budget read back ──
   const cancel = await budgets.cancel(account, bid);

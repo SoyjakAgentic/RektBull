@@ -15,6 +15,7 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, { DATABASE_URL: DB || '', JWT_SECRET: 'test-secret' });
 const virtuals = require('../src/trade/virtualsControls');
+const cache = require('../src/lib/cache');
 
 const COIN = '0x' + 'a7'.repeat(20); // a graduated Virtuals coin
 const VIRTUAL = '0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b';
@@ -24,7 +25,8 @@ test('the words for each of Virtuals\' controls; nothing when all is as usual', 
   const usual = { owner_blocked: false, hold_blocked: false, hold_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 100 };
   assert.deepEqual(virtuals.warnings(usual), []);
   const all = virtuals.warnings({ owner_blocked: true, hold_blocked: true, hold_is_pool: true, buy_tax_bps: 2500, sell_tax_bps: 150 });
-  assert.deepEqual(all.map(w => w.id), ['owner_blocked', 'hold_blocked', 'hold_is_pool', 'buy_tax', 'sell_tax']);
+  assert.deepEqual(all.map(w => w.id), ['owner_blocked', 'hold_blocked', 'hold_is_pool_2500', 'buy_tax_2500', 'sell_tax_150'], 'each names the value seen');
+  assert.notEqual(virtuals.warnings({ ...usual, buy_tax_bps: 300 })[0].id, virtuals.warnings({ ...usual, buy_tax_bps: 200 })[0].id, 'a tax that changes again is a new warning');
   assert.match(all[0].text, /blocked your wallet from receiving the coin, so it can't be withdrawn from your hold/);
   assert.match(all[2].text, /marked your hold a "liquidity pool", so every transfer of the coin out of it pays its buy tax \(25% now\)/);
   assert.match(all[3].text, /tax on buys is 25%, above Virtuals' usual 1%/);
@@ -40,6 +42,18 @@ test('the words for each of Virtuals\' controls; nothing when all is as usual', 
   assert.ok(asked.every(a => a[0] === 'base' && a[1] === COIN));
   assert.deepEqual(asked.filter(a => a[2] !== 'projectBuyTaxBasisPoints' && a[2] !== 'projectSellTaxBasisPoints').map(a => a.slice(2)), [['blacklists', 'me'], ['blacklists', 'my-hold'], ['isLiquidityPool', 'my-hold']]);
   await assert.rejects(virtuals.controls(read, COIN, { owner: 'me', hold: 'hold-down' }), /timeout/);
+
+  // Kept 30 seconds, every value read together: never a tax cached earlier (by taxes()) carried into a new reading.
+  // `fresh` reads them all now.
+  cache._memory.clear();
+  let tax = 100;
+  const read2 = async (chain, to, iface, fn) => (fn === 'blacklists' || fn === 'isLiquidityPool' ? false : tax);
+  assert.equal((await virtuals.taxes(read2, COIN)).buy_tax_bps, 100);
+  tax = 700;
+  assert.equal((await virtuals.controls(read2, COIN, { owner: 'me', hold: 'h' })).buy_tax_bps, 700, 'read with the rest, not taken from taxes()\'s cache');
+  tax = 900;
+  assert.equal((await virtuals.controls(read2, COIN, { owner: 'me', hold: 'h' })).buy_tax_bps, 700, 'kept for the exit checks\' passes');
+  assert.equal((await virtuals.controls(read2, COIN, { owner: 'me', hold: 'h' }, { fresh: true })).buy_tax_bps, 900, 'fresh: read now');
 });
 
 test('the budget page says what the watch does, and that it is RektBull\'s service, not the contract', () => {
@@ -52,7 +66,6 @@ test('the budget page says what the watch does, and that it is RektBull\'s servi
 test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold has, within the floor', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const env = require('../src/config/env');
   const db = require('../src/config/db');
-  const cache = require('../src/lib/cache');
   const tx = require('../src/trade/memeBudgetTx');
   const budgets = require('../src/trade/memeBudgets');
   const { standIn, E18, CONTRACT } = require('./helpers/budgetChain');
@@ -92,6 +105,7 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
 
   const { rows: [{ id: acct }] } = await db.query(`INSERT INTO accounts (wallet) VALUES ($1) RETURNING id`, [owner]);
   await db.query(`INSERT INTO followed_wallets (account_id, address, family, auto_copy) VALUES ($1, $2, 'evm', true)`, [acct, FOLLOWED]);
+  await db.query(`INSERT INTO alert_channels (account_id, kind, target, verified_at) VALUES ($1, 'telegram', '123', now())`, [acct]);
   const until = new Date(Date.now() + 7 * 86400_000);
   const { rows: [b] } = await db.query(
     `INSERT INTO meme_budgets (account_id, chain, contract, budget_id, owner, executor, quote, quote_symbol, kind, per_trade, period_max, period_secs, max_buys, total_max, max_mcap, max_loss_bps, valid_until, state, confirmed_at)
@@ -137,6 +151,19 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
     unset();
   }
   assert.equal(chain.sent.length, 0, 'nothing bought while Virtuals\' controls reach it');
+  // A clean reading in the cache doesn't let a buy through: each budget's buy reads its hold again then.
+  await fresh();
+  await budgets._virtualsWarnings('base', CONTRACT.base, owner, COIN); // cached: all as usual
+  coin.blocked.add(hold);
+  assert.match((await copy()).results[0].skipped, /blocked your hold/, 'read at the buy, not from the cache');
+  coin.blocked.delete(hold);
+  // Each read is counted against its RPC endpoint (usage.track).
+  const usage = require('../src/providers/usage');
+  const counted = () => [...usage._counts.entries()].filter(([k]) => k.startsWith('rpc')).reduce((n, [, v]) => n + v, 0);
+  const before = counted();
+  await fresh();
+  await budgets._virtualsWarnings('base', CONTRACT.base, owner, COIN);
+  assert.ok(counted() >= before + 5, 'the five control reads counted');
   await fresh();
   const bought = await copy();
   assert.equal(bought.sent, 1, `with all as usual, it's bought: ${JSON.stringify(bought)}`);
@@ -167,7 +194,8 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   assert.equal(st.reason, 'virtuals_controls');
   const { rows: told } = await db.query(`SELECT title, detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%Virtuals changed%'`, [acct]);
   assert.equal(told.length, 1);
-  assert.match(told[0].detail.reasons[0].text, /^Virtuals' token admin has blocked your wallet .*RektBull is selling it now, while a sale still works and never below your exit rule's floor: a sale pays you in VIRTUAL, which the coin doesn't control\.$/);
+  assert.match(told[0].title, /RektBull has sent a sale of it$/, 'told once it\'s sent, not before');
+  assert.match(told[0].detail.reasons[0].text, /^Virtuals' token admin has blocked your wallet .*RektBull has sent a sale of it, never below your exit rule's floor/);
   assert.doesNotMatch(told[0].detail.reasons[0].text, /withdraw it to your wallet/);
 
   // The sale didn't land; the price has fallen under the floor, and the hold is a pool now too: nothing sent, the
@@ -181,5 +209,29 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   const { rows: alerts } = await db.query(`SELECT title, detail FROM monitor_alerts WHERE account_id = $1 ORDER BY id`, [acct]);
   assert.equal(alerts.filter(a => /Virtuals changed/.test(a.title)).length, 2, 'told again for the new change, once');
   const floored = alerts.find(a => /exit rule/.test(a.title));
-  assert.match(floored.detail.reasons[0].text, /\(Virtuals has blocked your wallet from receiving the coin, so it can't be withdrawn now\)\.$/);
+  assert.match(floored.title, /Virtuals changed its controls on it: it can't sell below your exit rule/);
+  assert.match(floored.detail.reasons[0].text, /Nothing was sent; RektBull keeps trying while it can't\. Virtuals has blocked your wallet from receiving the coin, so it can't be withdrawn now\.$/);
+
+  // The tax rises again while the sale is held: a new notice, for the new reading.
+  coin.buyTax = 300;
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  coin.buyTax = 400;
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  const { rows: taxed2 } = await db.query(`SELECT detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%Virtuals changed%' AND detail::text LIKE '%tax on buys%' ORDER BY id`, [acct]);
+  assert.deepEqual(taxed2.map(a => a.detail.reasons[0].text.match(/tax on buys is (\d+)%/)[1]), ['3', '4'], 'each change of the tax told');
+
+  // The contract refuses the sale now: the user is told that, never that it's being sold.
+  chain.sellRate.set(COIN, 1000n);
+  const refuse = chain.refuseSell; chain.refuseSell = true;
+  coin.blocked.delete(owner); coin.pools.delete(hold); coin.buyTax = 100; coin.blocked.add(hold);
+  await fresh(); await due(); await budgets.exits(budgets.config());
+  chain.refuseSell = refuse;
+  const { rows: [refused] } = await db.query(`SELECT title, detail FROM monitor_alerts WHERE account_id = $1 AND title LIKE '%can''t sell it now%'`, [acct]);
+  assert.ok(refused, 'told the sale is refused');
+  assert.match(refused.detail.reasons[0].text, /the contract refuses the sale now .*Nothing was sent; it keeps trying\. You can also withdraw it to your wallet on the Launches page\.$/);
+
+  // Every notice was queued to the user's alert channels with it (one transaction).
+  const { rows: [{ n: unqueued }] } = await db.query(
+    `SELECT count(*)::int AS n FROM monitor_alerts a WHERE a.account_id = $1 AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`, [acct]);
+  assert.equal(unqueued, 0, 'no notice saved without its delivery');
 });
