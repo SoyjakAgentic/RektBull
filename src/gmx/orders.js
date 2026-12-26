@@ -333,4 +333,17 @@ async function referralLive() {
   catch (err) { logger.warn('GMX referral lookup failed', { code: env.gmxReferralCode, error: err.message }); return false; }
 }
 
-module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+/**
+ * How far the price can move against a position at `lev` before GMX liquidates it, in percent, less a margin for GMX's
+ * fees (GX2-7): GMX liquidates once the collateral left is under the market's minimum collateral factor of the size
+ * (MIN_COLLATERAL_FACTOR in its DataStore, `s` from chain.settings({ market })), before its closing, borrowing and
+ * funding fees. A stop-loss must trigger within this to be reached. null when the factor or the leverage is unknown.
+ */
+const LIQ_FEE_MARGIN_PCT = 0.5;
+function stopRoomPct(s, lev) {
+  if (!(Number(lev) > 0) || !(s?.MIN_COLLATERAL_FACTOR > 0n)) return null;
+  const mcf = Number((s.MIN_COLLATERAL_FACTOR * 1000000n) / C.PRECISION) / 10000; // percent of the size
+  return 100 / Number(lev) - mcf - LIQ_FEE_MARGIN_PCT;
+}
+
+module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, stopRoomPct, LIQ_FEE_MARGIN_PCT, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };

@@ -195,10 +195,17 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   // The trader's leverage is read now, not the one recorded: they've since added collateral (5×).
   const btcShort = (collateral, collateralToken) => position({ account: L, market: BTC_MARKET, isLong: false, sizeUsd: 10000n * e30, tokens: 16666667n, collateral, collateralToken, at: now });
   chainState.accounts[L] = [btcShort(2000n * 10n ** 6n)];
-  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 2 });
+  // A stop-loss GMX's liquidation would come first at 40× is refused (GX2-7: under 100 / 40 less GMX's minimum collateral
+  // and fees); 1% is taken.
+  await assert.rejects(copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 2 }), err => err.status === 400 && /under 1\.5 at up to 40×/.test(err.message));
+  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 1 });
   assert.deepEqual([(await copy.prepare(acct, openSig.id)).copy.trader_leverage, (await copy.prepare(acct, openSig.id)).summary.leverage], [5, 5]);
   // A higher cap takes the trader's leverage, brought down to what GMX allows on BTC (25×, less RektBull's room: 22.5×).
+  // There GMX liquidates within a 0.44% move (4% minimum collateral here), before any stop-loss: a copy with one is
+  // refused, never sent with a stop-loss that can't be reached (GX2-7). Without one, it's prepared.
   chainState.accounts[L] = [btcShort(300n * 10n ** 6n)];
+  await refused(copy.prepare(acct, openSig.id), 'stop_past_liquidation');
+  await copy.update(acct, follow.id, { stop_loss_pct: null });
   assert.equal((await copy.prepare(acct, openSig.id)).summary.leverage, 22.5);
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
