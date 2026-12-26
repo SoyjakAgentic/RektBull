@@ -176,24 +176,13 @@ function alertFor(w, coin, kind, wallet) {
 
 /* ── the loop ── */
 
-// A severity's rank in SQL, as src/alerts/dispatch.js ranks it.
-const RANK_SQL = col => `(CASE ${col} WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)`;
-
 /** One pass: the coins read, what changed kept, and the alerts that are due raised. */
 async function tick() {
   if (agentStates.isOff('graduation_watch')) return { skipped: 'off' };
-  // An alert stored but never queued (raise() inserts, then queues: a failed queue leaves it unsent): queued again on a
-  // later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates). Only those
-  // a channel would take (on, and its severity at least the channel's, as dispatch.enqueue() decides) and that was
-  // already verified when the alert was raised (a channel linked later isn't sent older alerts), newest first; enqueue()
-  // adds only the deliveries missing. First, so it runs even while nobody watches a coin.
-  const { rows: unsent } = await db.query(
-    `SELECT a.id FROM monitor_alerts a WHERE a.kind = 'graduation_watch' AND a.created_at > now() - interval '1 day'
-       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
-       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
-         AND ${RANK_SQL('a.severity')} >= ${RANK_SQL('c.min_severity')})
-     ORDER BY a.id DESC LIMIT 200`);
-  if (unsent.length) await require('../alerts/dispatch').enqueue(unsent.map(r => r.id), { channelsThen: true }).catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
+  // An alert stored but never queued (raise() stores it, then queues it: a failed queue leaves it unsent): queued again on
+  // a later pass for a day, whether or not it's still due (a 90% alert stops being due once the coin graduates)
+  // (dispatch.requeueUnsent). First, so it runs even while nobody watches a coin.
+  await require('../alerts/dispatch').requeueUnsent('graduation_watch').catch(err => logger.warn('graduation watch: alerts not queued', { error: err.message }));
 
   const ws = await watchers();
   if (!ws.length) return { coins: 0, alerts: 0 };

@@ -37,6 +37,23 @@ async function enqueue(alertIds, { channelsThen = false, client = db } = {}) {
   return rowCount;
 }
 
+/**
+ * Alerts of `kind` stored but never queued (a raise stores the alert, then queues it: a failed queue leaves it unsent),
+ * queued again for a day after they're raised. Only those a channel would take (on, its severity at least the channel's,
+ * as enqueue() decides) that was already verified when the alert was raised (a channel linked later isn't sent older
+ * alerts), newest first; enqueue() adds only the deliveries missing.
+ */
+async function requeueUnsent(kind) {
+  const { rows } = await db.query(
+    `SELECT a.id FROM monitor_alerts a WHERE a.kind = $1 AND a.created_at > now() - interval '1 day'
+       AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
+       AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
+         AND (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
+          >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END))
+     ORDER BY a.id DESC LIMIT 200`, [kind]);
+  return rows.length ? enqueue(rows.map(r => r.id), { channelsThen: true }) : 0;
+}
+
 /** Sends one alert on one channel. */
 async function sendOne(channel, alert) {
   const m = message(alert);
@@ -100,4 +117,4 @@ async function sendTest(accountId) {
   return { sent, failed };
 }
 
-module.exports = { enqueue, tick, sendOne, sendTest, RANK, BACKOFF_MINUTES };
+module.exports = { enqueue, requeueUnsent, tick, sendOne, sendTest, RANK, BACKOFF_MINUTES };
