@@ -478,7 +478,8 @@ their hold (`blacklists`), whether the hold is one of its "liquidity pools"
   (a sale pays VIRTUAL, which the coin doesn't control), never below the floor. The
   user is told what happened, once for each reading (a tax that changes again, back
   to an earlier value too, is a new notice): the sale sent (only once the chain has
-  taken it), the sale refused, or the sale held at the floor. Their wallet blocked in
+  taken it, landed already or not), the sale refused (nothing sent) or failed after
+  it was sent (it reverted), or the sale held at the floor. Their wallet blocked in
   the latest reading, they aren't told to withdraw, since they can't. A read that
   fails leaves the usual exit rules. The sale is of the position that was read: one
   changed since (a buy, another position in its place) is read again at the next

@@ -254,6 +254,23 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   assert.equal((await alertsNow('%has sent a sale%')).length, 1, 'never "has sent a sale" for it (only the first, real one)');
   await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE state = 'sent'`);
 
+  // A sale already confirmed landed (confirmTrades() takes no sender lock) by the time its outcome is read: told as sent,
+  // never as refused (#251 review).
+  {
+    const base = chain.provider(8453);
+    budgets._setProvider(() => ({ ...base, broadcastTransaction: async raw => {
+      const r = await base.broadcastTransaction(raw);
+      await db.query(`UPDATE meme_budget_trades SET state = 'landed' WHERE state = 'sent' AND side = 'sell'`);
+      return r;
+    } }));
+    const refusals = (await alertsNow("%can't sell it now%")).length;
+    chain.sellRate.set(COIN, 1001n); // another price: not the refused sale's own transaction again
+    try { await fresh(); await due(); await budgets.exits(budgets.config()); } finally { budgets._setProvider(name => chain.provider({ bsc: 56, base: 8453 }[name])); chain.sellRate.set(COIN, 1000n); }
+    assert.equal((await alertsNow('%has sent a sale%')).length, 2, 'told it was sent');
+    assert.equal((await alertsNow("%can't sell it now%")).length, refusals, 'not told it was refused');
+    await db.query(`UPDATE meme_budget_trades SET state = 'failed' WHERE state IN ('sent', 'landed')`);
+  }
+
   // The position changes between its reading and its sale (a buy since): nothing is sold on the old reading.
   const { rows: [pos] } = await db.query('SELECT * FROM meme_budget_positions WHERE token = $1', [COIN]);
   const base = chain.provider(8453);

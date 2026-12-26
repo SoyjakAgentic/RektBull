@@ -815,12 +815,19 @@ async function exits(cfg) {
         return send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, market.venue, amount, minOut > 0n ? minOut : 1n),
           { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, venue: market.venue, amount_in: amount, min_out: minOut, reason: why.reason });
       });
-      // A hash is returned for a sale the chain refused too (send() records it failed): only one still sent is on its way.
+      // A hash is returned for a sale the chain refused too (send() records it failed): only one sent, or already landed
+      // (confirmTrades() takes no sender lock, so it may have read its receipt by now), is on its way. One failed since it
+      // went out (it reverted) was sent: only a refusal before it went out ("not sent: ...") is told as nothing sent.
       const out = hash ? (await db.query('SELECT state, error FROM meme_budget_trades WHERE tx_hash = $1', [hash])).rows[0] : null;
-      if (out?.state === 'sent') sold++;
+      const went = out?.state === 'sent' || out?.state === 'landed';
+      if (went) sold++;
       if (out && warned) {
-        if (out.state === 'sent') await warnUser('sent', 'RektBull has sent a sale of it', `RektBull has sent a sale of it, never below your exit rule's floor (a sale pays you in VIRTUAL, which the coin doesn't control). Its result shows on the Launches page once it lands.`);
-        else await warnUser('refused', 'RektBull can\'t sell it now', `RektBull tried to sell it, but the sale was refused (${String(out.error || 'no reason given').replace(/^not sent: /, '').slice(0, 160)}). Nothing was sent; it keeps trying.${withdraw()}`);
+        if (went) await warnUser('sent', 'RektBull has sent a sale of it', `RektBull has sent a sale of it, never below your exit rule's floor (a sale pays you in VIRTUAL, which the coin doesn't control). Its result shows on the Launches page once it lands.`);
+        else {
+          const why = String(out.error || 'no reason given');
+          const notSent = /^not sent: /.test(why);
+          await warnUser('refused', 'RektBull can\'t sell it now', `RektBull tried to sell it, but the sale ${notSent ? 'was refused' : 'didn\'t go through'} (${why.replace(/^not sent: /, '').slice(0, 160)}).${notSent ? ' Nothing was sent;' : ''} it keeps trying.${withdraw()}`);
+        }
       }
     } catch (err) {
       logger.error('meme budgets: an exit failed', { position: p.id, error: err.message });
