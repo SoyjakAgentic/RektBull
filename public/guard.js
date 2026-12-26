@@ -174,7 +174,9 @@
     const fail = why => { throw new Error(why); };
     const hex = String(data || '').toLowerCase();
     const fn = L && L.functions && Object.prototype.hasOwnProperty.call(L.functions, hex.slice(0, 10)) ? L.functions[hex.slice(0, 10)] : null;
-    if (!fn) fail(`calls a LI.FI function (${hex.slice(0, 10)}) that isn't one of the reviewed bridges' (only those are read)`);
+    // The selector is named only as hex: the data is the API's, and the message reaches the page.
+    const sel = /^0x[0-9a-f]{8}/.test(hex) ? hex.slice(0, 10) : 'an unreadable selector';
+    if (!fn) fail(`calls LI.FI with selector ${sel}, which isn't one of the reviewed bridges' functions (only those are read)`);
     const coder = E.AbiCoder.defaultAbiCoder();
     let args;
     try { args = coder.decode(fn.types, '0x' + hex.slice(10)); } catch { args = null; }

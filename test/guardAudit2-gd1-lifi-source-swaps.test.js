@@ -74,3 +74,10 @@ test('GD-1 guard: the same transaction is refused', async () => {
   await send(lifiWithFee()); // control
   await assert.rejects(send(robbed()), err => err.code === 'rb_guard', 'the guard passed a LI.FI call whose fee step forwards 99 USDC to the attacker');
 });
+
+test('GD-1: an unknown LI.FI selector is named only as hex', () => {
+  const { readLifi } = require('../public/guard');
+  const L = { functions: {} };
+  assert.throws(() => readLifi(require('ethers'), L, '0x12345678' + '00'.repeat(32), {}), /selector 0x12345678, which isn't one of the reviewed/);
+  assert.throws(() => readLifi(require('ethers'), L, '<img src=x onerror=alert(1)>', {}), err => /an unreadable selector/.test(err.message) && !/</.test(err.message));
+});
