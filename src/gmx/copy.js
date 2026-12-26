@@ -89,6 +89,8 @@ const presentSignal = s => ({
 
 /* ── following ── */
 
+const FOLLOW_LIQ_MARGIN_PCT = 1; // GMX's minimum collateral factor on its main markets (0.5%) plus orders.LIQ_FEE_MARGIN_PCT
+
 function checkSettings(body, prev = null) {
   const pick = (k, d) => (body[k] === undefined || body[k] === '' ? (prev ? prev[k] : d) : body[k]);
   const collateral = Number(pick('collateral_usdc', 20));
@@ -98,8 +100,12 @@ function checkSettings(body, prev = null) {
   let sl = pick('stop_loss_pct', 10);
   if (sl !== null) {
     sl = Number(sl);
-    // A stop past 100 / leverage would trigger after liquidation: it must come first, at the most leverage a copy can use.
-    if (!(sl >= 0.5 && sl < 100 / lev)) no(`stop_loss_pct must be at least 0.5 and under ${Math.floor(10000 / lev) / 100} at up to ${lev}× (or null for none).`);
+    // It must trigger before GMX liquidates, at the most leverage a copy can use: GMX liquidates once what's left of the
+    // collateral is under its minimum collateral factor of the size, before its fees, so well short of 100 / leverage
+    // (GX2-7). FOLLOW_LIQ_MARGIN_PCT covers that on GMX's main markets; a market that needs more has the stop-loss
+    // brought in when it's placed (orders.stopRoomPct).
+    const most = 100 / lev - FOLLOW_LIQ_MARGIN_PCT;
+    if (!(sl >= 0.5 && sl < most)) no(`stop_loss_pct must be at least 0.5 and under ${Math.floor(most * 100) / 100} at up to ${lev}× (GMX liquidates before a ${Math.floor(10000 / lev) / 100}% move), or null for none.`);
   }
   const drift = Number(pick('max_drift_pct', 1));
   if (!(drift >= 0.1 && drift <= 10)) no('max_drift_pct must be 0.1 to 10 (how far the price may have moved against you since the trader\'s entry).');
@@ -475,7 +481,15 @@ async function prepare(account, id, input = {}) {
     no(`The price has moved ${Math.round(drift * 10000) / 100}% against you since the trader's entry (${Number(entry.toPrecision(6))}, now ${Number(m.price.toPrecision(6))}), more than your ${limit}%: it isn't chased.`, 409, 'moved');
   }
   const lev = Math.max(1.1, Math.min(traderLev, Number(f.max_leverage)));
-  const sl = f.stop_loss_pct === null ? null : Number(f.stop_loss_pct);
+  let sl = f.stop_loss_pct === null ? null : Number(f.stop_loss_pct);
+  if (sl) {
+    // Never past where GMX liquidates this copy first, in this market at this leverage (GX2-7): brought in to just before.
+    const room = orders.stopRoomPct(await chain.settings({ market: s.market }), lev);
+    if (room !== null && sl > room) {
+      if (!(room >= 0.1)) no(`GMX would liquidate this copy (${Math.round(lev * 10) / 10}×) within a ${Math.max(room, 0).toFixed(2)}% move, before any stop-loss: lower the follow's leverage.`, 409, 'stop_past_liquidation');
+      sl = Math.floor(room * 100) / 100;
+    }
+  }
   const body = {
     market: s.market, side, collateral: String(input.collateral ?? f.collateral_usdc), leverage: Math.round(lev * 10) / 10,
     ...(sl ? { stop_loss: priceText(m.price * (s.is_long ? 1 - sl / 100 : 1 + sl / 100)) } : {}),

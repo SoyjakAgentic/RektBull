@@ -317,11 +317,13 @@ async function stop(account, id, { close = false } = {}) {
     await db.query(`UPDATE ${ident(table, ['hl_auto_intents', 'aster_auto_intents'])} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
       WHERE follow_id = $1 AND status = 'queued' AND side <> 'close'`, [id]);
   }
-  // On GMX, an open not sent yet is cancelled the same way; one already on its way is left to the copy's record (a
-  // close asked for below is queued as soon as it executes, gmx/hlCopy.js closeWhenDone).
+  // On GMX, an open never claimed is cancelled the same way; one claimed before (it may be signed and on its way: its
+  // answer lost, GX2-1), or already on its way, is left to gmx/auto.js (which asks the signing service, and fails it only
+  // if nothing was signed, as the follow is stopped) and to the copy's record (a close asked for below is queued as soon
+  // as it executes, gmx/hlCopy.js closeWhenDone).
   if (!close) {
     await db.query(`UPDATE gmx_auto_intents SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
-      WHERE hl_follow_id = $1 AND status = 'queued' AND kind = 'open'`, [id]);
+      WHERE hl_follow_id = $1 AND status = 'queued' AND kind = 'open' AND nonce IS NULL`, [id]);
   }
   const closes = [];
   if (close && f.venue === 'aster') return { follow: presentFollow(row), closes: await require('../aster/copy').closeAll(account, f) };

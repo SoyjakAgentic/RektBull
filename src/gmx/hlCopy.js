@@ -26,10 +26,14 @@ const pct = x => Math.round(x * 10000) / 100;
 const ALIAS = { WETH: 'ETH', WBTC: 'BTC', 'BTC.B': 'BTC', 'WBTC.B': 'BTC' };
 const coinOf = symbol => { const s = String(symbol || '').toUpperCase(); return ALIAS[s] || s; };
 
-/** The GMX market for a Hyperliquid coin on one side, read now, or null: the deepest on that side, when GMX lists one. */
-async function marketFor(coin, side) {
+/**
+ * The GMX market for a Hyperliquid coin on one side, read now, or null: the deepest on that side, when GMX lists one,
+ * among `allowed` (the terms' markets) when they name any (GX2-10).
+ */
+async function marketFor(coin, side, allowed = null) {
   if (!/^[A-Z0-9]{2,15}$/.test(coin)) return null; // HIP-3 markets (dex:NAME) have no GMX twin
-  const list = (await markets.read({ fresh: true })).filter(m => coinOf(m.symbol) === coin);
+  const only = allowed?.length ? new Set(allowed.map(a => String(a).toLowerCase())) : null;
+  const list = (await markets.read({ fresh: true })).filter(m => coinOf(m.symbol) === coin && (!only || only.has(m.market)));
   const depth = m => (side === 'long' ? m.liquidity_long_usd : m.liquidity_short_usd) || 0;
   return list.sort((a, b) => depth(b) - depth(a))[0] || null;
 }
@@ -62,11 +66,13 @@ async function copyOpen(f, p, lease = UNFENCED) {
   if (await services.isPaused('gmx_auto') || await services.isPaused('gmx') || await services.isPaused('perps_copy')) {
     return skip('Copying onto GMX is paused by RektBull for now: nothing was opened.');
   }
+  // In the markets the account's terms allow, when they name any (queueHl refuses any other).
+  const { rows: [grant] } = await db.query(`SELECT markets FROM gmx_auto_grants WHERE account_id = $1 AND status = 'active'`, [f.account_id]);
   let m;
-  try { m = await marketFor(p.coin, p.side); } catch (err) {
+  try { m = await marketFor(p.coin, p.side, grant?.markets); } catch (err) {
     return skip(`GMX's markets couldn't be read (${err.message}), so nothing was opened.`);
   }
-  if (!m) return skip(`${p.coin} has no market on GMX with USDC collateral, so nothing was opened.`);
+  if (!m) return skip(`${p.coin} has no market on GMX with USDC collateral${grant?.markets?.length ? ' that your terms allow' : ''}, so nothing was opened.`);
   const { rows: [prev] } = await db.query(
     `SELECT t.*, i.status AS open_status FROM hl_copy_trades t LEFT JOIN gmx_auto_intents i ON i.id = t.gmx_open_intent
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
@@ -105,17 +111,25 @@ async function copyOpen(f, p, lease = UNFENCED) {
 }
 
 /**
- * The trader closed (or the user stopped copying with a close) before the copy's open executed on GMX. Still queued: it
- * isn't sent at all. Being sent or awaiting GMX's keepers: its close is queued as soon as it executes (gmx/auto.js,
- * afterDone), never left open because the trader's close was seen first.
+ * The trader closed (or the user stopped copying with a close) before the copy's open executed on GMX, as read before.
+ * Decided under a lock on the open (gmx/auto.js readBack marks it executed and reads close_wanted_at in one transaction
+ * on that row, so the two can't miss each other: GX2-5): still queued and never claimed, it isn't sent at all; claimed
+ * (it may be signed and on its way: GX2-1), being sent or awaiting GMX's keepers, its close is queued as soon as it
+ * executes (afterDone); executed meanwhile, { done: true }, for the caller to close it now.
  */
 async function closeWhenDone(lease, t, why) {
   return db.tx(async c => {
     await lease.fence(c);
-    const { rowCount } = await c.query(`UPDATE gmx_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE id = $1 AND status = 'queued'`,
-      [t.gmx_open_intent, `Cancelled: ${why.toLowerCase()}, so it wasn't sent.`]);
-    if (rowCount) {
+    const { rows: [open] } = await c.query('SELECT status, nonce, filled_usd FROM gmx_auto_intents WHERE id = $1 FOR UPDATE', [t.gmx_open_intent]);
+    if (open?.status === 'done') return { done: true, filled_usd: open.filled_usd };
+    if (open?.status === 'queued' && (open.nonce === null || open.nonce === undefined)) {
+      await c.query(`UPDATE gmx_auto_intents SET status = 'cancelled', error = $2, finished_at = now() WHERE id = $1 AND status = 'queued'`,
+        [t.gmx_open_intent, `Cancelled: ${why.toLowerCase()}, so it wasn't sent.`]);
       await c.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, `${why}: it wasn't sent.`]);
+      return { cancelled: true };
+    }
+    if (!open || ['failed', 'cancelled'].includes(open.status)) {
+      await c.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, `${why}: it hadn't opened, so there was nothing to close.`]);
       return { cancelled: true };
     }
     await c.query(`UPDATE hl_copy_trades SET close_wanted_at = now(), reason = $2 WHERE id = $1 AND status = 'open'`, [t.id, `${why}: it's closed as soon as GMX executes it.`]);
@@ -132,7 +146,11 @@ async function copyClose(f, p, lease = UNFENCED) {
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
     return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
   }
-  if (t.open_status !== 'done') return closeWhenDone(lease, t, 'The trader closed before your copy executed on GMX');
+  if (t.open_status !== 'done') {
+    const w = await closeWhenDone(lease, t, 'The trader closed before your copy executed on GMX');
+    if (!w.done) return w;
+    if (!(Number(w.filled_usd) > 0)) return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
+  }
   try {
     // close_of: the close is sized to what this copy opened, less what else closed of it (gmx/auto.js, leftOfCopy).
     await auto.queueHl(f.account_id, { kind: 'close', close_of: t.gmx_open_intent }, {
@@ -157,15 +175,24 @@ async function closeAll(account, f) {
   const closes = [];
   for (const t of open) {
     if (t.open_status !== 'done') {
-      closes.push({ coin: t.coin, ...(await closeWhenDone(UNFENCED, t, 'You stopped copying before this copy executed on GMX')) });
-      continue;
+      const w = await closeWhenDone(UNFENCED, t, 'You stopped copying before this copy executed on GMX');
+      if (!w.done) { closes.push({ coin: t.coin, ...w }); continue; }
     }
     try {
-      const intent = await auto.queueHl(account.id, { kind: 'close', close_of: t.gmx_open_intent });
-      await db.query(`UPDATE hl_copy_trades SET status = 'closed', gmx_close_intent = $2, reason = 'Closed when you stopped copying.', closed_at = now() WHERE id = $1`, [t.id, intent.id]);
+      // Only while the copy is still open, in the same transaction as its close (as copyClose): a close the watcher
+      // copied meanwhile is the copy's one close, never a second of the same size (GX2-6).
+      const intent = await auto.queueHl(account.id, { kind: 'close', close_of: t.gmx_open_intent }, {
+        inTx: {
+          after: async (c, row) => {
+            const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', gmx_close_intent = $2, reason = 'Closed when you stopped copying.', closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, row.id]);
+            if (!rowCount) throw new auto.AutoRefused('This copy was already being closed.', 409, 'already_closing');
+          },
+        },
+      });
       closes.push({ coin: t.coin, intent: { id: intent.id, status: intent.status } });
     } catch (err) {
       if (!(err instanceof auto.AutoRefused)) throw err;
+      if (err.code === 'already_closing') { closes.push({ coin: t.coin, note: err.message }); continue; }
       closes.push({ coin: t.coin, error: `${err.message} Close it on the GMX page.` });
     }
   }
