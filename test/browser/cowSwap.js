@@ -46,7 +46,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', SWAP_FEE_WALL
     throw new Error(`unexpected CoW call ${method} ${p}`);
   });
   const rules = require('../../src/trade/rules');
-  rules.prepare = async () => ({ checks: [{ check: 'token_risk', ok: true, detail: 'verdict low', source: 'GoPlus, RektBull' }], quote: { sellAmount: 100000000n, taxBps: 0 } });
+  rules.prepare = async () => ({ checks: [{ check: 'token_risk', ok: true, detail: 'verdict low', source: 'GoPlus, RektBull' }], quote: { sellAmount: 100000000n, buyAmount: 59000000000000000n, taxBps: 0 } }); // 0x's quote for the same buy (CoW's price is held to it)
   const ERC20 = new ethers.Interface(['function balanceOf(address) view returns (uint256)', 'function allowance(address,address) view returns (uint256)', 'function decimals() view returns (uint8)', 'function symbol() view returns (string)']);
   const allowances = {}; // token -> what the wallet approved CoW's vault relayer for
   const rpc = require('../../src/providers/rpc');
@@ -159,6 +159,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', SWAP_FEE_WALL
     await page.fill('#cow-fraction', '50');
     await page.click('#cow-quote');
     await page.locator('#cow-plan', { hasText: 'Sell 500 RUG for USDC on Base' }).waitFor();
+    // 0x can't price this sale here, so the comparison is shown as not run, not ticked; the sale still goes ahead.
+    await page.locator('#cow-plan li.risk', { hasText: 'Not checked: CoW\'s price couldn\'t be compared with 0x\'s' }).waitFor();
     await page.click('#cow-go');
     await page.locator('#cow-msg', { hasText: 'Order placed' }).waitFor();
     assert.equal(sent.length, 2, 'one more transaction: the token\'s own approval');

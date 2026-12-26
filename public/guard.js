@@ -55,6 +55,7 @@
   const ORDER_TUPLE = '(address account,address executor,address tokenIn,address tokenOut,uint256 amountIn,uint256 minAmountOut,uint64 validAfter,uint64 validUntil,uint64 epoch,uint256 salt)';
   const GMX_CREATE_ORDER = 'function createOrder(((address receiver,address cancellationReceiver,address callbackContract,address uiFeeReceiver,address market,address initialCollateralToken,address[] swapPath) addresses,(uint256 sizeDeltaUsd,uint256 initialCollateralDeltaAmount,uint256 triggerPrice,uint256 acceptablePrice,uint256 executionFee,uint256 callbackGasLimit,uint256 minOutputAmount,uint256 validFromTime) numbers,uint8 orderType,uint8 decreasePositionSwapType,bool isLong,bool shouldUnwrapNativeToken,bool autoCancel,bytes32 referralCode,bytes32[] dataList) params) payable returns (bytes32)';
   const SPEND_PERMISSION = '(address account, address spender, address token, uint160 allowance, uint48 period, uint48 start, uint48 end, uint256 salt, bytes extraData)';
+  const LIFI_BRIDGE_DATA = 'tuple(bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall)';
   const ABI = {
     generic: [
       'function approve(address spender, uint256 amount)',
@@ -88,6 +89,8 @@
     zeroex: ['function exec(address operator, address token, uint256 amount, address target, bytes data)'],
     settler: ['function execute((address recipient, address buyToken, uint256 minAmountOut) slippage, bytes[] actions, bytes32 zid)'],
     cow: ['function invalidateOrder(bytes orderUid)'],
+    // Relay's Depository: a deposit for the user's own order (src/trade/crosschain.js checkRelay).
+    relay: ['function depositNative(address depositor, bytes32 id) payable', 'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)'],
     merkl: ['function claim(address[] users, address[] tokens, uint256[] amounts, bytes32[][] proofs)'],
     gmx: [
       GMX_CREATE_ORDER,
@@ -278,8 +281,20 @@
         if (minOut === 0n) no('the 0x swap accepts getting nothing back');
         return true;
       },
-      relay: () => true,
-      lifi: () => true,
+      relay(ctx, p) {
+        if (!ctx.isUser(p.args[0])) no(`the Relay deposit is made for ${short(p.args[0])}, not your wallet`);
+        if (p.name === 'depositErc20' && p.value > 0n) no('the Relay token deposit sends coins with it');
+        return true;
+      },
+      // LI.FI's Diamond: every facet takes its BridgeData first (src/trade/crosschain.js checkLifi).
+      lifi(ctx, p, data) {
+        let bd = null;
+        try { bd = E.AbiCoder.defaultAbiCoder().decode([LIFI_BRIDGE_DATA], '0x' + String(data || '').slice(10), true)[0]; } catch { bd = null; }
+        if (!bd) no('the LI.FI call doesn\'t carry the bridge data RektBull\'s pages send');
+        if (!ctx.isUser(bd.receiver)) no(`the LI.FI bridge pays ${short(bd.receiver)}, not your wallet`);
+        if (bd.hasDestinationCall) no('the LI.FI bridge hands what arrives to a contract call instead of your wallet');
+        return true;
+      },
       cow: (ctx, p) => p.name === 'invalidateOrder',
       merkl(ctx, p) {
         if (p.name !== 'claim') return false;
@@ -411,7 +426,7 @@
         const p = parse(pinned.kind, data, value);
         if (p && KINDS[pinned.kind](ctx, p) !== false) return;
       } else if (pinned && KINDS[pinned.kind]) {
-        if (KINDS[pinned.kind](ctx, { name: null, args: [] }) !== false) return;
+        if (KINDS[pinned.kind](ctx, { name: null, args: [] }, data) !== false) return;
       }
       const g = parse('generic', data, value);
       if (g) {
@@ -666,6 +681,7 @@
     const SYSTEM = '11111111111111111111111111111111';
     const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
     const TOKEN22 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+    const COMPUTE = 'ComputeBudget111111111111111111111111111111';
     const ATA = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
     const WSOL = 'So11111111111111111111111111111111111111112';
 
@@ -726,6 +742,8 @@
         delegate: findPda([utf8bytes('delegate')], S.orderProgram),
       } : null;
       const keyBytes = (data, at) => b58encode(data.slice(at, at + 32));
+      const le = (d, from, n) => d.slice(from, from + n).reduce((t, b, i) => t + BigInt(b) * (1n << BigInt(8 * i)), 0n);
+      const budget = { limit: null, price: null };
       for (const ix of tx.instructions) {
         const program = key(ix.program);
         if (!program || !S.programs[program]) no(`the Solana transaction calls ${short(program || 'a program from a lookup table')}, which RektBull's pages don't use`);
@@ -772,8 +790,23 @@
           }
           continue;
         }
-        // Pinned venues and helpers (Compute Budget, Memo, Jupiter, pump.fun, PumpSwap, Relay): their own instructions,
+        if (program === COMPUTE) {
+          // The priority fee is paid by you whatever the trade does: one price, one limit, together at most the cap.
+          if (d[0] === 2 || d[0] === 3) {
+            const which = d[0] === 2 ? 'limit' : 'price';
+            if (budget[which] !== null) no(`it sets the compute unit ${which} twice`);
+            if (d.length !== (d[0] === 2 ? 5 : 9)) no('its compute budget can\'t be read');
+            budget[which] = le(d, 1, d[0] === 2 ? 4 : 8);
+          }
+          continue;
+        }
+        // Pinned venues and helpers (Memo, Jupiter, pump.fun, PumpSwap, Relay): their own instructions,
         // signed by the user alone (checked above). Where a swap pays out is the server's check (src/trade/solana.js).
+      }
+      if (budget.price !== null && S.priorityMaxLamports) {
+        // With no limit set, Solana allows up to 1,400,000 units: counted at that.
+        const lamports = (budget.price * (budget.limit ?? 1_400_000n) + 999_999n) / 1_000_000n;
+        if (lamports > BigInt(S.priorityMaxLamports)) no(`it pays up to ${Number(lamports) / 1e9} SOL of priority fee, over the ${Number(S.priorityMaxLamports) / 1e9} SOL RektBull's pages ever ask`);
       }
     }
 
