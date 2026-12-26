@@ -136,15 +136,19 @@ for (const name of Object.keys(TERMS)) {
 const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(BigInt(amount), 64); return [d.toString('base64'), 'base64']; };
 
 function stage(t, o = {}) {
-  const state = { built: [], sims: 0, sent: [] };
+  const state = { built: [], sims: 0, sent: [], jupiter: [], reads: [], simSlots: [], orderAmounts: [] };
   jupiter.setTransport(async (p, params) => {
+    state.jupiter.push(p);
     if (p === '/build') {
       state.built.push(params);
+      await new Promise(r => setTimeout(r, 20)); // a firm quote takes a while: what starts alongside it starts first
+      state.jupiter.push('built');
       const name = params.inputMint === WSOL ? 'buy-pump' : 'sell-pump';
       const b = fixture(name);
       assert.equal(params.amount, String(TERMS[name][2]), 'the amount the fixture was built for');
       return b;
     }
+    if (p === '/order') state.orderAmounts.push(String(params.amount));
     if (p === '/order') return o.noRouteBack ? Promise.reject(Object.assign(new Error('no route'), { response: { status: 400, data: { error: 'no route' } } })) : { outAmount: String(o.back ?? 9600000) };
     throw new Error(`unexpected ${p}`);
   });
@@ -152,15 +156,18 @@ function stage(t, o = {}) {
   rpc.solanaRpc = async (method, params) => {
     if (method === 'getBalance') return { value: o.feeWalletLamports ?? 5_000_000 };
     if (method === 'getMultipleAccounts') {
-      return { value: params[0].map(a => (TABLES[a] ? (o.tables?.[a] || TABLES[a]) : a === PUMP ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 1 }
+      state.reads.push({ addresses: params[0], commitment: params[1]?.commitment, minSlot: params[1]?.minContextSlot, sims: state.sims });
+      const held = state.sims > 0 && o.heldAfter !== undefined ? o.heldAfter : o.held;
+      return { context: { slot: 1000 + state.reads.length }, value: params[0].map(a => (TABLES[a] ? (o.tables?.[a] || TABLES[a]) : a === PUMP ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 1 }
         : a === USER ? { owner: '11111111111111111111111111111111', lamports: o.lamports ?? 1_000_000_000 }
-          : o.held !== undefined ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 2039280, data: tokenData(o.held) } : null)) };
+          : held !== undefined ? { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', lamports: 2039280, data: tokenData(held) } : null)) };
     }
     if (method === 'simulateTransaction') {
       state.sims++;
       state.sent.push(params[0]);
+      state.simSlots.push(params[1].minContextSlot);
       if (o.simErr) return { value: { err: { InstructionError: [3, { Custom: 6001 }] }, logs: ['Program log: Error: slippage tolerance exceeded'] } };
-      return { value: { err: null, unitsConsumed: 90000, accounts: [{ data: tokenData(o.delivered ?? 349604509500) }] } };
+      return { context: { slot: 5000 }, value: { err: null, unitsConsumed: 90000, accounts: [{ data: tokenData(o.delivered ?? 349604509500) }] } };
     }
     if (method === 'getRecentPrioritizationFees') return [{ prioritizationFee: 1000 }, { prioritizationFee: 50000 }, { prioritizationFee: 0 }];
     throw new Error(`unexpected ${method}`);
@@ -197,6 +204,15 @@ test('a buy: 1% of the SOL to the fee wallet, 99% swapped, every check named, si
   assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'token_risk', 'bundle', 'route', 'sell_back', 'simulation']);
   assert.match(p.checks.find(c => c.check === 'sell_back').detail, /loses 4\.0%/);
   assert.equal(st.sims, 1);
+  // The token account the delivery is measured against is read before the simulation starts, at the simulation's own
+  // commitment, and the simulation runs as of at least that read's slot (#249 review).
+  const base = st.reads.findIndex(r => r.addresses.length === 1 && r.commitment === 'processed');
+  assert.ok(base >= 0, 'the baseline read');
+  assert.equal(st.reads[base].sims, 0, 'read before the simulation');
+  assert.deepEqual(st.simSlots, [1001 + base]);
+  // ...and read again after it, as of at least the simulation's own slot: nothing moved it in between (#249 review).
+  const again = st.reads.findIndex((r, i) => i > base && r.addresses.length === 1 && r.commitment === 'processed');
+  assert.ok(again > base && st.reads[again].sims === 1 && st.reads[again].minSlot === 5000, JSON.stringify(st.reads));
   // What the wallet gets: the fee transfer of 100,000 lamports is the last instruction, to the fee wallet.
   const tx = k.getTransactionDecoder().decode(Buffer.from(p.solana.transaction, 'base64'));
   const msg = k.getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
@@ -208,6 +224,18 @@ test('a buy: 1% of the SOL to the fee wallet, 99% swapped, every check named, si
   assert.equal(p.summary.priority_fee.speed, 'standard');
 });
 
+test('a buy whose token account moves between the baseline read and the simulation is refused: delivery can\'t be told (#249 review)', async t => {
+  // 1,000 tokens arrive from someone else after the baseline (0) was read: the simulation's balance would count them as
+  // the buy's. A withdrawal in between would make a sound buy look short. Either way: refused, nothing sent.
+  const st = stage(t, { held: 0, heldAfter: 1000, delivered: 349604509500 + 1000 });
+  await assert.rejects(buy(), /token account changed while this buy was being checked.*Nothing was sent/);
+  assert.equal(st.sims, 1);
+});
+test('a buy whose token account loses tokens between the baseline read and the simulation is refused too (#249 review)', async t => {
+  const st = stage(t, { held: 5000, heldAfter: 4000 });
+  await assert.rejects(buy(), /token account changed/);
+  assert.equal(st.sims, 1);
+});
 test('a buy is refused on the checks, before anything reaches the wallet', async t => {
   await t.test('a critical finding', async t2 => { stage(t2, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] } }); await refused(buy(), 'freeze'); });
   await t.test('sellability unknown', async t2 => { stage(t2, { risk: { verdict: 'incomplete', incomplete: 'Jupiter didn\'t answer.', flags: [] } }); await refused(buy(), 'couldn\'t check whether this token can be sold'); });
@@ -236,13 +264,14 @@ test('a buy is refused on the checks, before anything reaches the wallet', async
 
 test('Snipe now: before the risk checks once the user confirms, the transaction still checked and simulated, the checks after as an alert', async t => {
   // A coin the checks would stop (a critical risk, no route back): a snipe doesn't wait for them.
-  stage(t, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] }, noRouteBack: true });
+  const st = stage(t, { risk: { verdict: 'critical', flags: [{ severity: 'critical', title: 'Its issuer can freeze any holder\'s tokens' }] }, noRouteBack: true });
   const after = [];
   const real = solana.checkAfterSnipe;
   solana.checkAfterSnipe = x => { after.push(x); return Promise.resolve(null); };
   t.after(() => { solana.checkAfterSnipe = real; });
   await assert.rejects(buy({ snipe: true }), err => err.needsAcknowledgement && err.risks[0].id === 'unchecked' && /no token check, no bundle or insider check, no check that it can be sold back/.test(err.risks[0].title));
   assert.equal(after.length, 0, 'nothing runs before the user confirms');
+  assert.deepEqual(st.jupiter, [], 'and no Jupiter quote or build is spent on it (#249 review)');
   const p = await buy({ snipe: true, acknowledgeRisks: true });
   assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'unchecked', 'route', 'simulation'], 'the transaction is still checked and simulated');
   const c = p.checks.find(x => x.check === 'unchecked');
@@ -584,7 +613,7 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
   t.after(() => db.getPool().end());
-  stage(t);
+  const staged = stage(t);
   const { createApp } = require('../src/app');
   const { issueToken } = require('../src/auth/siwe');
   const server = createApp().listen(0);
@@ -607,9 +636,18 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
   const pv = await call(solToken, 'POST', '/v1/trading/preview', trade);
   assert.equal(pv.status, 200, JSON.stringify(pv.body));
   assert.equal(pv.body.plan.summary.fee.amount, '0.0001');
+  staged.jupiter.length = 0;
   const made = await call(solToken, 'POST', '/v1/trading/trades', { ...trade, seen: pv.body.seen });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.equal(made.body.calls.chain, 'solana');
+  // The sale back is priced on exactly what the firm quote gets, so it starts once that quote is in, and runs while the
+  // transaction is simulated (#249 review); every step's time is kept with the trade.
+  assert.deepEqual(staged.jupiter.slice(0, 3), ['/build', 'built', '/order'], JSON.stringify(staged.jupiter));
+  assert.equal(staged.orderAmounts.at(-1), made.body.plan.summary.buy_amount, 'priced on what the buy gets');
+  for (const step of ['settings', 'base_price', 'fee_wallet', 'balances', 'token_check', 'bundle_check', 'quote', 'sell_back', 'simulate']) {
+    assert.ok(Number.isInteger(made.body.plan.timing.steps[step]), `${step}: ${JSON.stringify(made.body.plan.timing)}`);
+  }
+  assert.equal(made.body.plan.timing.previewed, true);
   assert.ok(made.body.calls.transaction.length > 100);
   assert.equal(made.body.fees.speed, 'standard');
   const { rows: [row] } = await db.query('SELECT wallet, chain FROM trade_proposals WHERE id = $1', [made.body.id]);
@@ -617,8 +655,10 @@ test('through the API: Solana trades from the account\'s Solana wallet, previewe
 
   assert.equal((await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: '0x' + 'ab'.repeat(32) })).status, 400, 'an EVM hash for a Solana trade');
   const sig = '3'.repeat(87);
-  const sent = await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: sig });
+  const sent = await call(solToken, 'POST', `/v1/trading/proposals/${made.body.id}/submitted`, { tx_hash: sig, click_to_prompt_ms: 512, page_timing: { checks_ms: 430, guard_ms: 60 } });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const timing = (await db.query(`SELECT plan->'timing' AS t FROM trade_proposals WHERE id = $1`, [made.body.id])).rows[0].t;
+  assert.deepEqual([timing.click_to_prompt_ms, timing.page], [512, { checks_ms: 430, guard_ms: 60 }], 'the page\'s times, kept');
   assert.equal(sent.body.tx_hash, sig, 'the signature as sent: base58 is case-sensitive');
 
   // The trade service confirms it from the transaction's token balances, signed by the wallet; the fee counts as far

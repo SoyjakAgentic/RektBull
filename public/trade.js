@@ -139,7 +139,7 @@
   // trade changes. Clicking within 30 seconds of it sends the trade straight to the wallet; the server
   // checks everything again on a fresh price, and refuses if the price is now past the preview's worst case.
   const FRESH_MS = 28 * 1000; // a little under the server's 30 seconds, for the round trip
-  const tradeState = { preview: null, previewing: null, seq: 0, ack: false, presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
+  const tradeState = { preview: null, previewing: null, seq: 0, edits: 0, ack: false, presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
   const isSell = () => $('side').value === 'sell';
   const SOL_MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
   const tokenOk = () => (isSolanaChain() ? SOL_MINT : /^0x[0-9a-fA-F]{40}$/).test($('token').value.trim());
@@ -175,6 +175,12 @@
     const list = sell ? tradeState.presets.sell : tradeState.presets.buy;
     $('presets').replaceChildren(...list.map(v => el('button', { class: 'preset', onclick: () => {
       $(sell ? 'fraction' : 'amount').value = String(v);
+      // An edit too: a click still waiting on a check sends only the trade as it was when it began, so it mustn't send the
+      // earlier amount or fraction now (#249 review); this preset's own click trades what it set.
+      tradeState.edits++;
+      // And a check still on its way is of the earlier amount or fraction: it isn't shown, so the page never shows one
+      // trade while the form says another, and this click checks what it set (#249 review).
+      tradeState.seq++;
       labelGo();
       go();
     } }, sell ? `Sell ${v}%` : `Buy $${v}`)));
@@ -236,9 +242,11 @@
   let debounce = null;
   function changed({ keepAck = false } = {}) {
     if (!keepAck) tradeState.ack = false;
+    tradeState.refreshOff = false;
     labelGo();
     clearTimeout(debounce);
     tradeState.preview = null;
+    tradeState.edits++; // a click waiting on a preview no longer trades on the one it saw (go)
     tradeState.seq++; // a preview still on its way is for the trade as it was
     $('go').disabled = !(isSell() && tokenOk());
     $('token-link').hidden = !tokenOk() || !Object.hasOwn(CHART_CHAINS, $('chain').value);
@@ -255,22 +263,29 @@
   $('x-stop').addEventListener('change', () => { $('x-copy').disabled = !$('x-stop').checked; });
   for (const id of ['x-stop-pct', 'x-take-pct']) $(id).addEventListener('input', () => changed({ keepAck: true }));
 
-  /** Runs every check on a firm price and shows it. Resolves to the preview, or null if the trade can't go ahead. */
-  async function previewNow() {
+  /**
+   * Runs every check on a firm price and shows it. Resolves to the preview, or null if the trade can't go ahead.
+   * `quiet`: a background refresh (keepFresh below), which leaves the page's message alone and, if it fails, keeps the
+   * preview shown until it's too old to trade on (a click then checks it again the usual way, and shows why).
+   */
+  async function previewNow({ quiet = false } = {}) {
     if (!tokenOk() || !state.config?.enabled) return null;
     clearTimeout(debounce);
     const seq = ++tradeState.seq;
     const i = input();
-    say('trade-msg', 'Checking…');
-    const run = api('POST', '/v1/trading/preview', i).then(pv => {
+    if (!quiet) say('trade-msg', 'Checking…');
+    // A background refresh says so: it isn't a sale the user asked for, so it doesn't take the capacity kept for exits
+    // (src/lib/protective.js) (#249 review).
+    const run = api('POST', '/v1/trading/preview', quiet ? { ...i, refresh: true } : i).then(pv => {
       if (seq !== tradeState.seq) return null;
       tradeState.preview = pv;
       showPlan(pv);
       $('go').disabled = false;
-      say('trade-msg', '');
+      if (!quiet) say('trade-msg', '');
       return pv;
     }, err => {
       if (seq !== tradeState.seq) return null;
+      if (quiet) { tradeState.refreshOff = true; return null; } // tried again only once the trade changes (changed)
       tradeState.preview = null;
       if (err.data?.needs_acknowledgement) showRisks(err.data);
       else { $('plan').hidden = true; say('trade-msg', err.message, 'bad'); }
@@ -344,6 +359,28 @@
   }
   setInterval(showAge, 1000);
 
+  /*
+   * Kept fresh (a fast click): while this tab is visible and the user has been active on it in the last two minutes, a
+   * preview REFRESH_AT_MS old is checked again quietly, so a click trades on it straight away instead of checking again
+   * and asking for a second click. Each refresh is a whole preview (its quotes, its reads), so none runs on a hidden or
+   * idle tab: free data plans first. The click's own checks still run on the server, on a fresh price. Never for
+   * Snipe now: each of its previews starts the checks it skipped and their alert (solana.checkAfterSnipe), which a timer
+   * mustn't do for a coin the user may not buy; it has no token checks to wait for anyway (#249 review).
+   */
+  const REFRESH_AT_MS = 20 * 1000; // under FRESH_MS, with room for the preview itself
+  const IDLE_MS = 2 * 60 * 1000;
+  let activeAt = Date.now();
+  for (const ev of ['pointermove', 'pointerdown', 'keydown', 'wheel', 'focusin']) document.addEventListener(ev, () => { activeAt = Date.now(); }, { passive: true });
+  function keepFresh() {
+    const pv = tradeState.preview;
+    if (!pv || trading || tradeState.previewing || tradeState.refreshOff) return;
+    if (document.visibilityState !== 'visible' || Date.now() - activeAt > IDLE_MS) return;
+    const i = input();
+    if (i.snipe || !matches(pv, i) || Date.now() - Date.parse(pv.quoted_at) < REFRESH_AT_MS) return;
+    previewNow({ quiet: true });
+  }
+  setInterval(keepFresh, 1000);
+
   $('go').addEventListener('click', () => go());
 
   /** One click: the checked trade straight to the wallet, on a preview under 30 seconds old. */
@@ -352,15 +389,25 @@
   async function go() {
     const clickAt = performance.now();
     if (!tokenOk()) return say('trade-msg', 'Paste the token\'s address first.', 'bad');
+    // The terms on screen when the click began, and whether the form changes while the click waits: only those terms,
+    // for the trade as it was, are traded on at once. A preview landing meanwhile (a quiet refresh, or the first check
+    // of this trade) is shown and needs another click; so does any edit made during the wait (#249 review).
+    const shown = tradeState.preview;
+    const editsAt = tradeState.edits;
     if (tradeState.previewing) await tradeState.previewing;
     const i = input();
     if (i.chain === 'solana' && !state.sol) return say('trade-msg', 'Connect your Solana wallet first (above: Phantom, Solflare, or MetaMask with Solana).', 'bad');
     if (i.chain === 'solana' && state.solanaWallet && state.sol.address !== state.solanaWallet) return say('trade-msg', `Your account's Solana wallet is ${short(state.solanaWallet)}, but ${short(state.sol.address)} is connected. Switch accounts in your wallet.`, 'bad');
-    let pv = tradeState.preview;
-    if (!matches(pv, i) || !fresh(pv)) {
-      // Not a preview of this trade, or an old one: check it now, and let the user look before trading.
-      pv = await previewNow();
+    let pv = tradeState.edits === editsAt && matches(shown, i) && fresh(shown) ? shown : null;
+    if (!pv) {
+      // Not a preview of this trade, or an old one: check it now (unless the check that landed meanwhile already did),
+      // and let the user look before trading.
+      const landed = tradeState.preview;
+      pv = landed && landed !== shown && matches(landed, i) && fresh(landed) ? landed : await previewNow();
       if (pv) say('trade-msg', 'Checked again on the current price. Click again to trade.');
+      // A sale goes ahead when its check can't run (it's how you get out), but only the sale as it was when this click
+      // began: one changed while the click waited needs another click, whether or not its new check ran (#249 review).
+      if (!pv && isSell() && tradeState.edits !== editsAt) return say('trade-msg', 'You changed this sale while it was being checked, and the new check couldn\'t run. Click again to sell as it is now.', 'warn');
       if (pv || !isSell()) return;
     }
     // Checked and set with no wait in between, so two clicks (the button, a preset) can't both send.
@@ -370,9 +417,18 @@
     $('go').disabled = true;
     let t = null, txHash = null;
     const run = { steps: null, sent: [], stopped: null }; // this trade's own record of what it sent (sendCalls)
+    // How long this click took, step by step, for the owner's click-speed view: the checks as this page waited for them,
+    // the signing guard, and the moment the wallet was asked (common.js signClock).
+    RB.signClock.reset();
+    let checksMs = null, toPrompt = null;
+    const checked = async body => { const at = performance.now(); try { return await api('POST', '/v1/trading/trades', body); } finally { checksMs = Math.round(performance.now() - at); } };
+    const timed = () => {
+      const c = RB.signClock.read();
+      return { click_to_prompt_ms: c.askedAt !== null ? Math.round(c.askedAt - clickAt) : toPrompt, page_timing: { checks_ms: checksMs, ...(c.guardMs !== null ? { guard_ms: c.guardMs } : {}) } };
+    };
     try {
       say('trade-msg', 'Checking again on a fresh price…');
-      t = await api('POST', '/v1/trading/trades', { ...i, ...(pv ? { seen: pv.seen } : {}) });
+      t = await checked({ ...i, ...(pv ? { seen: pv.seen } : {}) });
       // Your tip changed since the check you saw (a settings change in another tab): show the new one first (#207 review).
       const tipNow = tipsKey(t.plan?.summary?.tip?.routes), tipSeen = tipsKey(pv?.plan?.summary?.tip?.routes);
       if (pv && tipNow !== tipSeen) {
@@ -390,17 +446,17 @@
         if (!window.confirm(`${wrongTip}\n\nSend this trade without a tip instead, the usual way (your wallet sends it)?`)) return say('trade-msg', wrongTip, 'bad');
         const { sign_only: _signOnly, ...untipped } = i;
         say('trade-msg', 'Checking again without a tip…');
-        t = await api('POST', '/v1/trading/trades', { ...untipped, ...(pv ? { seen: pv.seen } : {}) });
+        t = await checked({ ...untipped, ...(pv ? { seen: pv.seen } : {}) });
       }
       say('trade-msg', 'Confirm in your wallet…');
-      const toPrompt = Math.round(performance.now() - clickAt);
-      if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, toPrompt);
+      toPrompt = Math.round(performance.now() - clickAt); // stands in if the wallet was never asked through RB (common.js)
+      if (t.chain === 'solana' && t.calls.private) txHash = await sendTipped(t, timed);
       else if (t.chain === 'solana') txHash = await sendSolana(t.calls);
       else {
         await switchChain(chainHex(t.chain || i.chain));
         txHash = await sendCalls(t.calls, t.fees, run);
       }
-      if (!t.calls.private) await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, click_to_prompt_ms: toPrompt, ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
+      if (!t.calls.private) await api('POST', `/v1/trading/proposals/${t.id}/submitted`, { tx_hash: txHash, ...timed(), ...(t.chain !== 'solana' && run.steps ? { step_hashes: run.steps } : {}) });
       const note = run.stopped ? stoppedNote(run) : '';
       say('trade-msg', `Sent: ${short(txHash)}. RektBull will confirm it onchain.${note ? ' ' + note : ''}`, note ? 'warn' : 'ok');
       if (t.exit_orders?.length) await signExits(t.exit_orders);
@@ -467,6 +523,7 @@
       throw new Error('the wallet has not sent the trade yet');
     } catch (err) {
       if (!/method|support|4200|-32601|unsupported/i.test(String(err.code) + ' ' + err.message)) throw err;
+      RB.signClock.again();
     }
     // One at a time: each step waits for the one before it (a curve buy spends what the swap before it delivered).
     // Every step is checked by the guard first, so one it would refuse stops the trade before anything is sent.
@@ -547,7 +604,7 @@
    * A Solana trade with your tip: the wallet signs it (only), and RektBull sends it to the routes it tips, which marks it
    * sent. If it hasn't landed after the grace period, the same signed transaction goes the usual way too (it lands once).
    */
-  async function sendTipped(t, toPrompt) {
+  async function sendTipped(t, timed) {
     const calls = t.calls;
     // Checked before the setup too, so nothing is paid for a trade the page would refuse (#207 review), and again after
     // it: the tip saved here can change in another tab while the wallet asks.
@@ -565,7 +622,7 @@
     // couldn't send it just then (#207 review).
     let r;
     for (let i = 0; ; i++) {
-      try { r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, click_to_prompt_ms: toPrompt }); break; } catch (err) {
+      try { r = await api('POST', `/v1/trading/proposals/${t.id}/send`, { transaction: signed, ...timed() }); break; } catch (err) {
         if (i >= 2 || (err.status && err.status < 500)) throw err;
         await sleep(1000 * 2 ** i);
       }

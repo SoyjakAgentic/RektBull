@@ -17,8 +17,9 @@
  *
  * Checks 3 and 5 (and the bundle check) run at the same time; their results
  * are still weighed in this order, so the first failing check is the one
- * named. Given `seen` (a preview of the same trade, see proposals.preview),
- * check 6 runs alongside them too, on what the preview said the buy would get.
+ * named. Check 6 starts the moment the quote arrives, on exactly what it gets,
+ * while the other checks are still running (#249 review: no estimate from a
+ * preview stands for every token).
  *
  * The fee (1%, FEE_BPS) is taken by 0x inside the swap, in the base asset.
  */
@@ -29,6 +30,7 @@ const { tradeChain, NATIVE } = require('./chains');
 const zeroex = require('./zeroex');
 const { basePrice } = require('../providers/prices');
 const { evmRpc } = require('../providers/rpc');
+const { untimed } = require('../lib/steps');
 const dd = require('../services/dueDiligence');
 
 const { TradeBlocked } = zeroex;
@@ -131,7 +133,7 @@ async function tokenBalance(chainName, wallet, token) {
  * Runs every check and gets a firm quote for `wallet`. Returns the plan, or
  * throws TradeBlocked saying which check failed.
  */
-async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, seen = null }) {
+async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, timer = untimed }) {
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   const chain = tradeChain(chainName);
   if (!['buy', 'sell'].includes(side)) throw new TradeBlocked('side must be "buy" or "sell".');
@@ -142,19 +144,22 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
   if (!base) throw new TradeBlocked(`base must be one of: ${Object.keys(chain.bases).join(', ')}.`);
   if (token === base.address) throw new TradeBlocked('That is the base asset itself; name the token to buy or sell.');
 
-  const settings = await settingsFor(accountId);
-  const price = await basePrice(base);
+  // Read side by side: none of these needs another (each but the settings is cached).
+  // A token a launchpad made: Virtuals' (Base) and four.meme's (BNB Chain) are traded on their bonding curves until they graduate.
+  const [settings, price, fw, pad] = await Promise.all([
+    timer.time('settings', settingsFor(accountId)),
+    timer.time('base_price', basePrice(base)),
+    // The fee wallet must exist on this chain to receive the fee (trade/feeWallet.js): a Safe not deployed here would
+    // strand it. A buy waits until it is; a sale goes through without the fee, since a way out is never blocked.
+    timer.time('fee_wallet', require('./feeWallet').status(chainName)),
+    timer.time('launchpad', ['base', 'bsc'].includes(chainName) ? require('../services/launchpads').identify(chainName, token).catch(() => ({ launchpad: null })) : { launchpad: null }),
+  ]);
   const checks = [];
-  // The fee wallet must exist on this chain to receive the fee (trade/feeWallet.js): a Safe not deployed here would
-  // strand it. A buy waits until it is; a sale goes through without the fee, since a way out is never blocked.
-  const fw = await require('./feeWallet').status(chainName);
   if (!fw.ready && side === 'buy') throw new TradeBlocked(`${fw.detail}, so buys on ${chain.label} are paused until it is: no fee is sent to an address RektBull can't spend from. Sales still work.`);
   const feeTo = fw.ready && fw.kind !== 'none' ? env.swapFeeWalletEvm : null;
   if (!fw.ready) checks.push({ check: 'fee_wallet', ok: true, detail: `${fw.detail}: this sale carries no RektBull fee`, source: 'RPC eth_getCode on each Trade desk chain' });
   const fee = swapFee(base, feeTo);
 
-  // A token a launchpad made: Virtuals' (Base) and four.meme's (BNB Chain) are traded on their bonding curves until they graduate.
-  const pad = ['base', 'bsc'].includes(chainName) ? await require('../services/launchpads').identify(chainName, token).catch(() => ({ launchpad: null })) : { launchpad: null };
   if (pad.launchpad === 'fourmeme' && pad.state === 'curve') {
     return fourMemeCurve({ chainName, chain, wallet, side, token, base, baseKey, price, settings, checks, amountUsd, sellFraction, acknowledgeRisks, pad, feeTo });
   }
@@ -182,14 +187,15 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     // What a sale straight back would return, or null when there's no route back.
     const sellBack = amount => zeroex.quote({ chainId: chain.chainId, sellToken: token, buyToken: base.address, sellAmount: amount, slippageBps: settings.slippage_bps, fee, indicative: true })
       .then(r => r.buyAmount, err => { if (err.isTradeBlocked) return null; throw err; });
-    // A preview of this same buy said what it gets: the sale back can be priced now, alongside the rest.
-    const early = seen && seen.base === baseKey && seen.sell_amount === sellAmount.toString() && /^\d+$/.test(String(seen.buy_amount || '')) && BigInt(seen.buy_amount) > 0n ? BigInt(seen.buy_amount) : null;
+    // The sale back is priced on exactly what the quote gets, as soon as it arrives, while the token and bundle checks
+    // are still running.
+    const quoteP = timer.time('quote', zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: token, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee }));
     const [riskR, launchR, quoteR, backR] = await Promise.allSettled([
-      dd.quickCheck({ chain: chainName, token }),
+      timer.time('token_check', dd.quickCheck({ chain: chainName, token })),
       // A token under a week old also gets the bundle and insider check (services/launches.js).
-      require('../services/launches').forTrade({ chain: chainName, token }),
-      zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: token, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee }),
-      early === null ? Promise.resolve(undefined) : sellBack(early),
+      timer.time('bundle_check', require('../services/launches').forTrade({ chain: chainName, token })),
+      quoteP,
+      quoteP.then(q => timer.time('sell_back', sellBack(q.buyAmount))),
     ]);
     const take = r => { if (r.status === 'rejected') throw r.reason; return r.value; };
 
@@ -222,15 +228,7 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     if (q.taxBps > settings.max_tax_bps) throw new TradeBlocked(`This token charges a ${q.taxBps / 100}% tax, above your ${settings.max_tax_bps / 100}% limit.`);
     checks.push({ check: 'tax', ok: true, detail: `${q.taxBps / 100}% (limit ${settings.max_tax_bps / 100}%)` });
 
-    let back;
-    if (early === null) back = await sellBack(q.buyAmount);
-    else {
-      // Priced on the preview's amount. Getting fewer tokens now, the sale back is scaled down with them
-      // (a sale's price per token only improves as it gets smaller, so this never flatters the result);
-      // getting more, the smaller sale's return stands, which understates it.
-      const b = take(backR);
-      back = b === null ? null : (q.buyAmount >= early ? b : b * q.buyAmount / early);
-    }
+    const back = take(backR);
     if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
     const lossPct = Number((q.sellAmount - back) * 10000n / q.sellAmount) / 100;
     if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax sells, or its pool is thin.`);
@@ -241,11 +239,11 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
 
   const fraction = Number(sellFraction ?? 1);
   if (!(fraction > 0 && fraction <= 1)) throw new TradeBlocked('sell_fraction must be above 0 and at most 1 (1 sells everything).');
-  const balance = await tokenBalance(chainName, wallet, token);
+  const balance = await timer.time('balance', tokenBalance(chainName, wallet, token));
   if (balance === 0n) throw new TradeBlocked('Your wallet holds none of this token.');
   const sellAmount = balance * BigInt(Math.round(fraction * 10000)) / 10000n;
   if (sellAmount === 0n) throw new TradeBlocked('That fraction of your holding rounds to nothing.');
-  const q = await zeroex.quote({ chainId: chain.chainId, sellToken: token, buyToken: base.address, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee });
+  const q = await timer.time('quote', zeroex.quote({ chainId: chain.chainId, sellToken: token, buyToken: base.address, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee }));
   checks.push({ check: 'sell', ok: true, detail: 'Sells skip the buy checks: a sale is how you get out.' });
   return plan({ chainName, chain, side, token, base, baseKey, price, quote: q, valueUsd: unitsToUsd(q.minBuyAmount, price, base.decimals), sellFraction: fraction, checks, wallet });
 }
