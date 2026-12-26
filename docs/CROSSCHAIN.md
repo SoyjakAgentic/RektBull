@@ -78,16 +78,28 @@ A quote is used only when all of these hold; otherwise it's refused and the page
   quote's `details.recipient`, every payment in its order, and every refund (only to the user's own wallets).
   LI.FI: `action.toAddress`.
 - **RektBull's fee is in the quote, at the rate asked** (within rounding; a fee higher than asked is refused too).
-- **Only the provider's own contracts.** Every transaction goes to them, and an approval only to them, only for
-  this swap's amount. The addresses are pinned in the code, not taken from the provider, and were checked onchain on
-  all six EVM chains (30 November 2026):
-  - Relay: Depository `0x4cd00e387622c35bddb9b4c962c136462338bc31`, RelayRouter v3.2
-    `0x0729e2a4716d9f7dd17858d5d504426d228697f7` and its ApprovalProxy `0x5567954cd026cebfe486062cb75848e0f1c12e58`,
-    the v3 pair `0xb92fe925dc43a0ecde6c8b1a2709c170ec4fff4f` / `0xccc88a9d1b4ed6b0eaba998850414b24f1c315be`, and
-    RelayReceiver `0xa5f565650890fba1824ee0f21ebbbf660a179934`. On Solana, only Relay's Depository program
-    `99vQwtBwYtrqqD9YSXbdum3KBdxPAVxYTaQ3cfnJSrN2` (and the compute budget), and only the user's wallet signs.
-  - LI.FI: its Diamond, `0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae`.
+- **Only the provider's own contracts, and what the transaction itself does.** Every transaction goes to them, and
+  an approval only to them, only for this swap's amount. The addresses are pinned in the code, not taken from the
+  provider, and were checked onchain on all six EVM chains (30 November 2026). The calldata is read, not only the
+  quote's JSON (Trade desk audit, TD-3, December 2026):
+  - Relay: only its Depository `0x4cd00e387622c35bddb9b4c962c136462338bc31`, and only one deposit:
+    `depositErc20(depositor, token, amount, id)` or `depositNative(depositor, id)`, from the user's wallet, of
+    exactly the token and amount asked, for the quote's order (`protocol.v2.orderId`, whose payments and refunds are
+    the ones checked above), with at most an approval of the token to the Depository for that amount. Relay's routers
+    and approval proxies (RelayRouter v3.2 `0x0729e2a4…`, v3 `0xb92fe925…`, their ApprovalProxies, RelayReceiver)
+    run multicalls whose destination the calldata doesn't show, so a quote through them is refused and LI.FI is tried.
+    On Solana, only Relay's Depository program `99vQwtBwYtrqqD9YSXbdum3KBdxPAVxYTaQ3cfnJSrN2` (and the compute
+    budget, which RektBull leaves out and sets itself), only the user's wallet signs, and one deposit: `deposit_native`
+    or `deposit_token` (of the token sent), of exactly the amount asked (the u64 after the 8-byte instruction name),
+    for the quote's order (the 32 bytes after it).
+  - LI.FI: its Diamond, `0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae`, and the transaction's own `BridgeData` (every
+    LI.FI facet's first argument): the receiver is the user's wallet, the destination chain the one asked, no call at
+    the other end (`hasDestinationCall` false), the bridge a reviewed one and the one the quote names, the integrator
+    RektBull's, and, with no swap first, the token sent. To Solana, LI.FI's receiver isn't an EVM address, so LI.FI
+    isn't used there (Relay is).
   - The amount: exactly what the user asked to send, and coins sent only when the native coin is what's sent.
+  - The browser's signing guard reads the same: a Relay deposit only for the user's wallet, a LI.FI bridge only to it
+    and with no call at the end (docs/SIGNING_GUARD.md).
 - **LI.FI: only reviewed bridges** (`LIFI_BRIDGES`, sent to LI.FI as `allowBridges` and checked in the route):
   across, stargateV2, cctp, cctpFast, relaydepository, mayan, mayanMCTP, mayanFastMCTP, arbitrum, polygon, near.
 - **A simulation.** EVM: every transaction, in order, from the user's wallet (`eth_simulateV1`). Solana: the

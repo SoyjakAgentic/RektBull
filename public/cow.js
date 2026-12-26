@@ -96,7 +96,7 @@
       el('p', {}, `You get about ${nice(q.expected_buy_formatted)} ${q.buy_symbol || ''}, and at least ${nice(q.min_buy_formatted)} (your ${q.slippage_bps / 100}% slippage), at your own wallet ${short(q.wallet)}. If no solver can fill it at that within ${Math.round(config.order_valid_seconds / 60)} minutes, nothing is sold.`),
       el('p', { class: 'small' }, `Fees: RektBull ${f.rektbull.bps / 100}% (${money(f.rektbull.usd)}${f.rektbull.how ? `, ${f.rektbull.how}` : ''}) · network ${nice(f.network.amount)} ${f.network.symbol || ''} (${money(f.network.usd)}, ${f.network.how})${f.protocol_bps ? ` · CoW ${f.protocol_bps / 100}%` : ''}.`),
       q.approval ? el('p', { class: 'small' }, `First, your wallet approves exactly ${nice(q.sell_formatted)} ${q.sell_symbol || ''} for CoW's vault relayer (a transaction), then signs the order (a signature only).`) : el('p', { class: 'small' }, 'Your wallet signs the order: a signature only, nothing is sent from it.'),
-      el('ul', { class: 'small' }, ...(q.checks || []).map(ch => el('li', {}, `✓ ${ch.detail} `, ch.source ? el('span', { class: 'muted' }, `(${ch.source})`) : ''))),
+      el('ul', { class: 'small' }, ...(q.checks || []).map(ch => el('li', ch.ok === false ? { class: 'risk' } : {}, `${ch.ok === false ? '⚠ Not checked:' : '✓'} ${ch.detail} `, ch.source ? el('span', { class: 'muted' }, `(${ch.source})`) : ''))),
     ];
     $('cow-plan').replaceChildren(...lines);
     $('cow-plan').hidden = false;

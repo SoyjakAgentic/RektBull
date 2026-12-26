@@ -131,6 +131,26 @@ async function tokenBalance(chainName, wallet, token) {
  * Runs every check and gets a firm quote for `wallet`. Returns the plan, or
  * throws TradeBlocked saying which check failed.
  */
+/**
+ * The high risks still to acknowledge. `ack`: true (the user confirmed the risks just shown to them) or the ids they
+ * confirmed when the trade was proposed (approving one: audit TD-5): a high risk that is new since then is asked again.
+ */
+const unacknowledged = (ack, high) => (ack === true ? [] : high.filter(f => !(Array.isArray(ack) && ack.includes(f.id))));
+/** Refuses with needsAcknowledgement while any high risk isn't acknowledged; returns the ids now acknowledged. */
+function acknowledge(ack, high, message = left => `RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`) {
+  const left = unacknowledged(ack, high);
+  if (left.length) {
+    const err = new TradeBlocked(message(left));
+    err.needsAcknowledgement = true;
+    err.risks = left;
+    throw err;
+  }
+  return high.map(f => f.id);
+}
+
+/** The risk ids a prepared trade's checks record as acknowledged: what approving it later may take as confirmed. */
+const acknowledgedIn = checks => [...new Set((checks || []).flatMap(c => c.acknowledged || []))];
+
 async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, seen = null }) {
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   const chain = tradeChain(chainName);
@@ -205,13 +225,8 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
       ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
     ];
-    if (high.length && !acknowledgeRisks) {
-      const err = new TradeBlocked(`RektBull's checks found ${high.length} high risk${high.length > 1 ? 's' : ''}: ${high.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
-      err.needsAcknowledgement = true;
-      err.risks = high;
-      throw err;
-    }
-    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: high.length ? high.map(f => f.id) : [] });
+    const acked = acknowledge(acknowledgeRisks, high);
+    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });
     if (launch.young) {
       checks.push(launch.risk === 'unknown'
         ? { check: 'bundle', ok: false, detail: `the bundle check couldn't run (${launch.detail}); you confirmed going ahead without it`, flags: [] }
@@ -282,13 +297,11 @@ async function virtualsCurve({ chainName, chain, wallet, side, token, base, base
         ? `Virtuals' anti-sniper tax is running on this new token: ${buyTax}% to buy and ${sellTax}% to sell now${anti.starts_at ? ', at its highest until trading opens' : anti.ends_at ? `, falling to 0 in about ${minutesLeft(anti.ends_at)} minute${minutesLeft(anti.ends_at) === 1 ? '' : 's'}` : ''}. That's above your ${settings.max_tax_bps / 100}% limit: wait, or raise the limit in your trading settings.`
         : `The launchpad's taxes (${buyTax}% to buy, ${sellTax}% to sell) are above your ${settings.max_tax_bps / 100}% limit.`);
     }
-    if (pad.project_60_days && !acknowledgeRisks) {
-      const err = new TradeBlocked('This is a "Project 60 days" Virtuals launch: Virtuals\' operators can withdraw all the money and tokens from its curve (FRouterV3.drainPrivatePool), and if they do you can\'t sell. Read it, then confirm to go ahead.');
-      err.needsAcknowledgement = true;
-      err.risks = [{ id: 'virtuals_project_60_days', severity: 'high', title: 'Virtuals\' operators can drain this curve ("Project 60 days")', evidence: 'BondingV5.tokenLaunchParams: isProject60days = true; FRouterV3.drainPrivatePool lets the BE_OPS role take its money and tokens', source: 'Virtuals\' BondingV5 and FRouterV3 contracts (verified source)' }];
-      throw err;
+    if (pad.project_60_days) {
+      const acked = acknowledge(acknowledgeRisks, [{ id: 'virtuals_project_60_days', severity: 'high', title: 'Virtuals\' operators can drain this curve ("Project 60 days")', evidence: 'BondingV5.tokenLaunchParams: isProject60days = true; FRouterV3.drainPrivatePool lets the BE_OPS role take its money and tokens', source: 'Virtuals\' BondingV5 and FRouterV3 contracts (verified source)' }],
+        () => 'This is a "Project 60 days" Virtuals launch: Virtuals\' operators can withdraw all the money and tokens from its curve (FRouterV3.drainPrivatePool), and if they do you can\'t sell. Read it, then confirm to go ahead.');
+      checks.push({ check: 'drain_risk', ok: true, detail: 'A "Project 60 days" launch: Virtuals\' operators can drain its curve. You confirmed you\'ve read this.', source: 'Virtuals\' BondingV5 contract', acknowledged: acked });
     }
-    if (pad.project_60_days) checks.push({ check: 'drain_risk', ok: true, detail: 'A "Project 60 days" launch: Virtuals\' operators can drain its curve. You confirmed you\'ve read this.', source: 'Virtuals\' BondingV5 contract' });
     const usd = Number(amountUsd);
     if (!(usd > 0)) throw new TradeBlocked('amount_usd must be a positive number for a buy.');
     if (usd > settings.max_trade_usd) throw new TradeBlocked(`$${usd} is over your per-trade amount of $${settings.max_trade_usd}. Change it in your trading settings.`);
@@ -337,13 +350,8 @@ async function curveBundleCheck({ chainName, token, checks, acknowledgeRisks }) 
     ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'RektBull couldn\'t check this new token for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
-  if (high.length && !acknowledgeRisks) {
-    const err = new TradeBlocked(`RektBull's checks found ${high.length} high risk${high.length > 1 ? 's' : ''}: ${high.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
-    err.needsAcknowledgement = true;
-    err.risks = high;
-    throw err;
-  }
-  checks.push({ check: 'bundle', ok: true, detail: `launch check: ${launch.detail}`, flags: launch.flags || [] });
+  const acked = acknowledge(acknowledgeRisks, high);
+  checks.push({ check: 'bundle', ok: true, detail: `launch check: ${launch.detail}`, flags: launch.flags || [], acknowledged: acked });
 }
 
 /**
@@ -480,4 +488,4 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
   };
 }
 
-module.exports = { prepare, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };
+module.exports = { prepare, acknowledge, acknowledgedIn, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };

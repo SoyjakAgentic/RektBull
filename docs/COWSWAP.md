@@ -27,6 +27,13 @@ Avalanche and Robinhood Chain** (CoW's API slugs `mainnet`, `base`, `arbitrum_on
 - **CoW's quote is checked** against what was asked: the same tokens, the same amount, a sell order, not partly
   fillable, ERC-20 balances, RektBull's appData, and **the receiver is the signed-in wallet**, never anything from
   the request. A quote that differs is refused, not signed.
+- **CoW's price is held to 0x's** for the same trade (Trade desk audit, TD-7): the minimum the wallet signs comes from
+  CoW's quote, so a quote far below the market would become the order's limit. Before slippage, with CoW's network
+  cost put back (0x's price leaves the gas to the wallet): a buy's amount after RektBull's fee against the Trade
+  desk's own firm 0x quote for it (its fee taken too; where 0x refused the fee, the same 1% is taken off its amount), a sale's amount before the fee against 0x's price with no fee.
+  More than `COW_MAX_PRICE_GAP_BPS` (3%) below is refused, and the page points to the Trade card's swap. A buy that
+  can't be compared isn't prepared; a sale 0x can't price still goes (a way out isn't blocked by an outage), and its
+  checks say the comparison couldn't run, and why (the page marks it "Not checked", never a tick).
 - **The order the wallet signs** (EIP-712, domain "Gnosis Protocol" v2 on GPv2Settlement
   `0x9008D19f58AAbD9eD0D60971565AA8510560ab41`): sell exactly the amount, `feeAmount` 0 (the network cost is in the
   price, as CoW requires), receive at least the quote less RektBull's fee and the user's slippage
@@ -74,5 +81,6 @@ it, as with the Trade card's swaps.
 - The admin panel's **CoW Swap** switch (and the **Trade desk** switch) stop new buys. Sales, placing an order
   already quoted, following open orders and cancelling never stop.
 - `COW_API_URL` (`https://api.cow.fi`), `COW_APP_CODE` (`RektBull`), `COW_ORDER_VALID_SECONDS` (1200, 120 to 3600),
-  `COW_DAO_SHARE_BPS` (2500). No API key.
+  `COW_DAO_SHARE_BPS` (2500), `COW_MAX_PRICE_GAP_BPS` (300, 50 to 2000: how far below 0x's price a CoW quote may be).
+  No API key for CoW (0x's, `ZEROEX_API_KEY`, prices the comparison).
 - The worker follows open orders every 15 seconds (`job('cow')`).

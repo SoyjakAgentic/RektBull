@@ -79,6 +79,7 @@ test('through the trade path: a buy on a chain without the Safe is refused; a sa
   const AH = '0x0000000000001ff3684f28c67538d4d072c22734';
   const TOKEN = '0x' + '7a'.repeat(20);
   const asked = [];
+  require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
   require('../src/trade/zeroex').setTransport(async (path, params) => {
     asked.push(params);
     // Buying the token: 1,000 of it; selling it back: 98% of what was paid (a 2% round trip).

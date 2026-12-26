@@ -39,20 +39,22 @@ const CHAINS = {
   solana: { label: 'Solana', evm: false, relayId: 792703809, lifiId: 1151111081099710, native: 'SOL', tokens: { USDC: ['EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 6], USDT: ['Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', 6] }, tx: h => `https://solscan.io/tx/${h}` },
 };
 
-// Relay's contracts (GET /chains, 30 November 2026; the same addresses, and code, on all six EVM chains): the
-// Depository (deposits and the approval it asks for), the v3.2 router and approval proxy (current since
-// 26 October 2026), the v3 pair (still live), and the receiver.
-const RELAY_EVM = new Set([
-  '0x4cd00e387622c35bddb9b4c962c136462338bc31', // Depository
-  '0x0729e2a4716d9f7dd17858d5d504426d228697f7', // RelayRouter v3.2
-  '0x5567954cd026cebfe486062cb75848e0f1c12e58', // ApprovalProxy v3.2
-  '0xb92fe925dc43a0ecde6c8b1a2709c170ec4fff4f', // RelayRouter v3
-  '0xccc88a9d1b4ed6b0eaba998850414b24f1c315be', // ApprovalProxy v3
-  '0xa5f565650890fba1824ee0f21ebbbf660a179934', // RelayReceiver
-]);
+// Relay's Depository (GET /chains, 30 November 2026; the same address, and code, on all six EVM chains): the only
+// Relay contract a quote may send to or ask an approval for (audit TD-3). Relay's routers and approval proxies run
+// arbitrary multicalls whose destination can't be read from the calldata, so a quote that goes through them is refused
+// (LI.FI is tried instead).
 const RELAY_SOLANA_DEPOSITORY = '99vQwtBwYtrqqD9YSXbdum3KBdxPAVxYTaQ3cfnJSrN2';
+const RELAY_DEPOSITORY = '0x4cd00e387622c35bddb9b4c962c136462338bc31';
+// The only Depository calls a quote may carry, and their layouts: on EVM, depositNative and depositErc20 (Relay's
+// Depository, verified source); on Solana, the Anchor instructions deposit_native and deposit_token (sha256("global:…")
+// first 8 bytes), each then the amount (u64) and the order's id (32 bytes), as Relay's saved quotes show.
+const RELAY_DEPOSIT = new ethers.Interface(['function depositNative(address depositor, bytes32 id) payable', 'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)']);
+const SOL_DEPOSIT_NATIVE = '0d9e0ddf5fd51c06';
+const SOL_DEPOSIT_TOKEN = '0b9c60da27a3b413';
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
 const LOOKUP_TABLE_PROGRAM = 'AddressLookupTab1e1111111111111111111111111';
+// What every LI.FI facet takes first (ILiFi.BridgeData, LI.FI's contracts' verified source).
+const LIFI_BRIDGE_DATA = 'tuple(bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall)';
 // LI.FI's Diamond: the same address on all six EVM chains (its code checked onchain, 30 November 2026).
 const LIFI_DIAMOND = '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae';
 
@@ -179,35 +181,73 @@ function checkRelay(q, x) {
   if (!items.length) throw refuse('Relay\'s quote has nothing to send: not using it.');
   if (items.some(i => i.kind !== 'transaction')) throw refuse('Relay\'s quote asks for a signature, not a transaction RektBull can check: not using it.');
   let calls;
+  // The order the deposit is for: the one whose payments and refunds were checked above.
+  const orderId = String(q.protocol?.v2?.orderId || '').toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(orderId) || !order) throw refuse('Relay\'s quote names no order for its deposit, so where the deposit goes can\'t be checked: not using it.');
   if (CHAINS[x.fromChain].evm) {
     let value = 0n;
+    let deposits = 0;
+    const depositOk = (data, v) => {
+      let call = null;
+      try { call = RELAY_DEPOSIT.parseTransaction({ data, value: v }); } catch { call = null; }
+      if (!call) throw refuse('Relay\'s quote calls its Depository for something other than a deposit: not using it.');
+      if (lower(call.args.depositor) !== x.sender) throw refuse(`Relay's deposit is made for ${call.args.depositor}, not your wallet: not using it.`);
+      if (lower(call.args.id) !== orderId) throw refuse('Relay\'s deposit is for another order than the one quoted: not using it.');
+      if (call.name === 'depositNative') {
+        if (!x.from.native || v !== x.amount) throw refuse('Relay\'s deposit sends a different amount of coin than you asked: not using it.');
+      } else {
+        if (x.from.native || lower(call.args.token) !== lower(x.from.address) || call.args.amount !== x.amount || v !== 0n) throw refuse('Relay\'s deposit spends another token or amount than you asked: not using it.');
+      }
+    };
     calls = items.map(({ id, data: t }) => {
       if (Number(t.chainId) !== CHAINS[x.fromChain].relayId) throw refuse(`Relay's quote has a transaction on chain ${t.chainId}, not ${CHAINS[x.fromChain].label}: not using it.`);
       if (t.from && lower(t.from) !== x.sender) throw refuse('Relay\'s quote has a transaction from another wallet: not using it.');
       const to = lower(t.to);
       const v = BigInt(t.value || 0);
-      if (!RELAY_EVM.has(to)) {
+      if (to === RELAY_DEPOSITORY) {
+        // Only a deposit, read from its calldata (audit TD-3): from the user, of exactly this amount of the token sent,
+        // for the order checked above (its payments and refunds go only to the user). The router's and approval proxy's
+        // calls are arbitrary multicalls whose destination can't be read here, so they aren't used.
+        depositOk(t.data, v);
+        deposits += 1;
+      } else if (to === lower(x.from.address) && !x.from.native) {
         let approve = null;
-        try { approve = to === lower(x.from.address) ? ERC20.decodeFunctionData('approve', t.data) : null; } catch { approve = null; }
-        if (!approve) throw refuse(`Relay's quote sends a transaction to ${t.to}, not one of Relay's contracts: not using it.`);
-        if (!RELAY_EVM.has(lower(approve[0]))) throw refuse(`Relay's quote asks for an approval to ${approve[0]}, not one of Relay's contracts: not using it.`);
+        try { approve = ERC20.decodeFunctionData('approve', t.data); } catch { approve = null; }
+        if (!approve) throw refuse(`Relay's quote sends a transaction to ${t.to}, not Relay's Depository: not using it.`);
+        if (lower(approve[0]) !== RELAY_DEPOSITORY) throw refuse(`Relay's quote asks for an approval to ${approve[0]}, not Relay's Depository: not using it.`);
         if (approve[1] > x.amount) throw refuse('Relay\'s quote asks to approve more than this swap spends: not using it.');
         if (v > 0n) throw refuse('Relay\'s approval sends coins with it: not using it.');
+      } else {
+        throw refuse(`Relay's quote sends a transaction to ${t.to}, not Relay's Depository: not using it.`);
       }
       value += v;
       return { step: id, to, data: t.data || '0x', value: ethers.toQuantity(v), ...(t.gas ? { gas: ethers.toQuantity(BigInt(t.gas) * 12n / 10n) } : {}) };
     });
     if (value !== (x.from.native ? x.amount : 0n)) throw refuse(x.from.native ? 'Relay\'s quote sends a different amount of coin than you asked: not using it.' : 'Relay\'s quote sends coins with a token swap: not using it.');
-    checks.push({ check: 'contracts', ok: true, detail: `every transaction goes to Relay's own contracts${calls.some(c => c.step === 'approve') ? ', and the approval only to them, for this amount' : ''}`, source: 'RektBull\'s list of Relay\'s contracts (GET /chains, checked onchain)' });
+    if (deposits !== 1) throw refuse(`Relay's quote makes ${deposits} deposits, not one: not using it.`);
+    checks.push({ check: 'contracts', ok: true, detail: `one deposit to Relay's Depository, read from its calldata: from your wallet, of exactly what you asked, for the order checked above${calls.some(c => c.step === 'approve') ? '; the approval only to the Depository, for this amount' : ''}`, source: 'RektBull\'s reading of the transaction (Relay\'s Depository, GET /chains, checked onchain)' });
   } else {
     const ixs = items.flatMap(i => i.data?.instructions || []);
     if (!ixs.length) throw refuse('Relay\'s quote has no Solana instructions: not using it.');
+    let deposits = 0;
     for (const ix of ixs) {
       if (![RELAY_SOLANA_DEPOSITORY, COMPUTE_BUDGET].includes(ix.programId)) throw refuse(`Relay's quote calls the program ${ix.programId}, not Relay's Depository: not using it.`);
       for (const key of ix.keys || []) if (key.isSigner && key.pubkey !== x.sender) throw refuse('Relay\'s quote needs another signer than your wallet: not using it.');
+      if (ix.programId !== RELAY_SOLANA_DEPOSITORY) continue; // compute budget: left out (solanaTransaction sets its own)
+      // A deposit, read from its data (audit TD-3): deposit_native or deposit_token, of exactly the amount asked, for the
+      // order checked above; a token deposit names the token sent.
+      const data = Buffer.from(String(ix.data || ''), /^[0-9a-f]*$/i.test(ix.data || '') ? 'hex' : 'base64');
+      const kind = data.subarray(0, 8).toString('hex');
+      if (data.length !== 48 || ![SOL_DEPOSIT_NATIVE, SOL_DEPOSIT_TOKEN].includes(kind)) throw refuse('Relay\'s quote calls its Depository for something other than a deposit: not using it.');
+      if ((kind === SOL_DEPOSIT_NATIVE) !== !!x.from.native) throw refuse('Relay\'s deposit is of another asset than you asked: not using it.');
+      if (kind === SOL_DEPOSIT_TOKEN && !(ix.keys || []).some(key => key.pubkey === x.from.address)) throw refuse('Relay\'s deposit is of another token than you asked: not using it.');
+      if (data.readBigUInt64LE(8) !== x.amount) throw refuse(`Relay's deposit is of ${data.readBigUInt64LE(8)}, not the ${x.amount} you asked: not using it.`);
+      if ('0x' + data.subarray(16, 48).toString('hex') !== orderId) throw refuse('Relay\'s deposit is for another order than the one quoted: not using it.');
+      deposits += 1;
     }
+    if (deposits !== 1) throw refuse(`Relay's quote makes ${deposits} deposits, not one: not using it.`);
     calls = { instructions: ixs, tables: [...new Set(items.flatMap(i => i.data?.addressLookupTableAddresses || []))] };
-    checks.push({ check: 'contracts', ok: true, detail: 'the transaction calls only Relay\'s Depository program, and only your wallet signs it', source: 'RektBull\'s check of Relay\'s instructions' });
+    checks.push({ check: 'contracts', ok: true, detail: 'one deposit to Relay\'s Depository program, read from its data: exactly what you asked, for the order checked above; only your wallet signs it', source: 'RektBull\'s reading of Relay\'s instructions' });
   }
 
   const out = d.currencyOut || {};
@@ -273,6 +313,19 @@ function checkLifi(q, x) {
   if (lower(t.to) !== LIFI_DIAMOND) throw refuse(`LI.FI's quote sends a transaction to ${t.to}, not LI.FI's own contract: not using it.`);
   if (Number(t.chainId) !== CHAINS[x.fromChain].lifiId) throw refuse('LI.FI\'s transaction is on another chain: not using it.');
   if (t.from && lower(t.from) !== x.sender) throw refuse('LI.FI\'s transaction is from another wallet: not using it.');
+  // The transaction's own terms (audit TD-3): every LI.FI facet takes ILiFi.BridgeData first, so what is bridged where is
+  // read from the bytes the user signs, not only from the quote's JSON.
+  let bd = null;
+  try { bd = ethers.AbiCoder.defaultAbiCoder().decode([LIFI_BRIDGE_DATA], '0x' + String(t.data || '').slice(10), true)[0]; } catch { bd = null; }
+  if (!bd) throw refuse('LI.FI\'s transaction doesn\'t carry the bridge data RektBull reads: not using it.');
+  if (!CHAINS[x.toChain].evm) throw refuse(`LI.FI's transaction to ${CHAINS[x.toChain].label} names its receiver in a way RektBull doesn't read yet: not using it.`);
+  if (lower(bd.receiver) !== lower(x.recipient)) throw refuse(`LI.FI's transaction bridges to ${bd.receiver}, not your own wallet: not using it.`);
+  if (Number(bd.destinationChainId) !== CHAINS[x.toChain].lifiId) throw refuse('LI.FI\'s transaction bridges to another chain: not using it.');
+  if (bd.hasDestinationCall) throw refuse('LI.FI\'s transaction hands what arrives to a contract call instead of your wallet: not using it.');
+  if (!bridges.has(bd.bridge) || !crossed.includes(bd.bridge)) throw refuse(`LI.FI's transaction bridges through ${bd.bridge}, not the reviewed bridge its quote names: not using it.`);
+  if (bd.integrator !== env.lifiIntegrator) throw refuse('LI.FI\'s transaction names another integrator than RektBull: not using it.');
+  if (!bd.hasSourceSwaps && lower(bd.sendingAssetId) !== lower(x.from.native ? ethers.ZeroAddress : x.from.address)) throw refuse('LI.FI\'s transaction bridges another token than you sent: not using it.');
+  checks.push({ check: 'transaction', ok: true, detail: `the transaction itself bridges through ${bd.bridge} to your own wallet on ${CHAINS[x.toChain].label}, with no call at the other end`, source: 'RektBull\'s reading of the transaction (LI.FI\'s BridgeData)' });
   if (!x.from.native && lower(e.approvalAddress) !== LIFI_DIAMOND) throw refuse(`LI.FI asks for an approval to ${e.approvalAddress}, not its own contract: not using it.`);
   const value = BigInt(t.value || 0);
   if (value !== (x.from.native ? x.amount : 0n)) throw refuse(x.from.native ? 'LI.FI\'s transaction sends a different amount of coin than you asked: not using it.' : 'LI.FI\'s transaction sends coins with a token swap: not using it.');
@@ -636,5 +689,5 @@ function config() {
 module.exports = {
   quote, submitted, get, list, refresh, refreshOpen, config, present,
   checkRelay, checkLifi, choose, relayBody, lifiParams, tokenOf, lifiMismatch,
-  CHAINS, RELAY_EVM, RELAY_SOLANA_DEPOSITORY, LIFI_DIAMOND, QUOTE_TTL_MS,
+  CHAINS, RELAY_DEPOSITORY, RELAY_SOLANA_DEPOSITORY, LIFI_DIAMOND, QUOTE_TTL_MS,
 };
